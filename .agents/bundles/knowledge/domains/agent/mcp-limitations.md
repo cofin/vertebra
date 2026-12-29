@@ -55,7 +55,7 @@ sources:
   resource: repo:src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore
   title: SyncCacheStore-backed distributed MCP task store
 - id: mcp-tasks-handlers
-  resource: repo:src/py/vertebra/agent/mcp/_core/tasks.py::TaskHandlers
+  resource: repo:src/py/vertebra/agent/mcp/_core/streams.py::TaskHandlers
   title: MCP Tasks RPC handlers, flat 2025-11-25 Task mapping, and tasks/result wait
 - id: mcp-lifecycle
   resource: repo:src/py/vertebra/agent/mcp/_core/lifecycle.py::LifecycleHandlers
@@ -76,7 +76,7 @@ sources:
   resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
   title: SSE replay broker with per-frame SyncCacheStore slots and shared-log polling
 - id: a2a-task-cache
-  resource: repo:src/py/vertebra/agent/a2a/task_cache.py::CacheA2ATaskStore
+  resource: repo:src/py/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore
   title: SyncCacheStore-backed A2A task store
 - id: a2a-push
   resource: repo:src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher

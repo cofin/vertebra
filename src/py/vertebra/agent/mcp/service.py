@@ -61,11 +61,9 @@ from vertebra.agent.mcp._core.base import (
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
 from vertebra.agent.mcp._core.lifecycle import LifecycleHandlers, compile_middleware_chain
-from vertebra.agent.mcp._core.resources import ResourceHandlers
-from vertebra.agent.mcp._core.skills import SkillHandlers
-from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers
+from vertebra.agent.mcp._core.resources import ResourceHandlers, SkillHandlers
+from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers, TaskHandlers
 from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration, SubscriptionHandlers
-from vertebra.agent.mcp._core.tasks import TaskHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
 from vertebra.agent.mcp.catalog_pages import CatalogPageCache
 from vertebra.agent.mcp.controllers import coerce_prompt_messages

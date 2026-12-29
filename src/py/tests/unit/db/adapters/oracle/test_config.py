@@ -26,7 +26,7 @@ from vertebra.db.driver import (
     InterfaceError,
 )
 from vertebra.extensions.sqlspec.adapters.oracle import OracleAsyncConfig, OracleSyncConfig
-from vertebra.extensions.sqlspec.adapters.oracle._typing import OracleConnectionParams, OraclePoolParams
+from vertebra.extensions.sqlspec.adapters.oracle.config import OracleConnectionParams, OraclePoolParams
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

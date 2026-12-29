@@ -57,18 +57,9 @@ sources:
 - id: src-utils-humanize-py
   resource: repo:src/py/vertebra/utils/humanize.py
   title: Python implementation module (src/py/vertebra/utils/humanize.py)
-- id: src-utils-uuids-py
-  resource: repo:src/py/vertebra/utils/uuids.py
-  title: Python implementation module (src/py/vertebra/utils/uuids.py)
-- id: src-utils-dispatch-py
-  resource: repo:src/py/vertebra/utils/dispatch.py
-  title: Python implementation module (src/py/vertebra/utils/dispatch.py)
 - id: src-utils-schema-py
   resource: repo:src/py/vertebra/utils/schema.py
   title: Python implementation module (src/py/vertebra/utils/schema.py)
-- id: src-utils-type-converters-py
-  resource: repo:src/py/vertebra/utils/type_converters.py
-  title: Python implementation module (src/py/vertebra/utils/type_converters.py)
 - id: src-utils-type-guards-py
   resource: repo:src/py/vertebra/utils/type_guards.py
   title: Python implementation module (src/py/vertebra/utils/type_guards.py)
@@ -78,9 +69,6 @@ sources:
 - id: src-utils-module-loader-py
   resource: repo:src/py/vertebra/utils/module_loader.py
   title: Python implementation module (src/py/vertebra/utils/module_loader.py)
-- id: src-utils-correlation-py
-  resource: repo:src/py/vertebra/utils/correlation.py
-  title: Python implementation module (src/py/vertebra/utils/correlation.py)
 - id: src-utils-serializers-init-py
   resource: repo:src/py/vertebra/utils/serializers/__init__.py
   title: Python implementation module (src/py/vertebra/utils/serializers/__init__.py)
@@ -121,7 +109,7 @@ sources:
 <!-- truth: start -->
 - No module under `src/py/vertebra` outside `utils/serializers/` calls `msgspec.json.encode`, `msgspec.json.decode`, `msgspec.msgpack.encode`, `msgspec.msgpack.decode`, `json.dumps`, `json.loads`, or `orjson`.
 - With `msgspec>=0.23.0`, JSON and MessagePack bind thread-local `Encoder` instances directly (keyed by `(enc_hook, decimal_format, uuid_format)`), and `encode_json_bytes` fast-paths `dict`, `list`, and `msgspec.Struct` inputs directly past Pydantic attribute probes. Typed decoder tables publish copy-on-write snapshots [^codec-pool][^json-codec].
-- `vertebra.utils.{text,humanize,uuids}` re-export mandatory compiled Rust functions directly from `vertebra._vertebra` (`vertebra-core::{text,id}`) and stdlib `uuid` without wrapper overhead, pure-Python `_py_*` fallback tables, or `_load_uuid_utils` test hooks, and `import_optional` fast-paths `sys.modules.get(module_name)` hits before probing `module_available`.
+- `vertebra.utils.{text,humanize}` re-export mandatory compiled Rust functions directly from `vertebra._vertebra` (`vertebra-core::text`) without wrapper overhead or pure-Python `_py_*` fallback tables, callers use stdlib `uuid` or `_vertebra.{uuid4_u128,uuid7_u128,nanoid_generate}` for IDs, and `import_optional` fast-paths `sys.modules.get(module_name)` hits before probing `module_available`.
 - `BaseStruct` and `FrozenBaseStruct` inherit `gc=True`. Set `gc=False` only after checking that all fields hold primitives or acyclic values. A frozen struct can still contain a mutable container that points back to it [^gc-bases].
 - `async_` dispatches to `SyncPool.default()` only when `sys._is_gil_enabled()` returns `False`, and `SyncPool`, `CapacityLimiter`, and `PortalManager` rebuild their executor, semaphores, or provider when `os.getpid()` changes.
 - `vertebra.utils.config_tools` reads `[tool.vertebra]` (falling back to `[tool.vtb]`) and `vertebra.telemetry.LoggingConfig` reads `[tool.vertebra.logging]`.
@@ -182,10 +170,9 @@ Cancellation marks the bridge stopped, cancels pending cross-thread I/O, and wai
 
 - [`text.py`](../../../../../src/py/vertebra/utils/text.py)[^src-utils-text-py] & [`vertebra-core/src/text.rs`](../../../../../src/rs/vertebra-core/src/text.rs)[^src-vertebra-core-src-text-rs]: Single-pass, zero-regex Rust state machines exposed directly on mandatory `vertebra._vertebra` (with zero pure-Python `_py_*` fallback tables or `_LATIN_FOLD_MAP` duplicates) for `snake_case`, `camelize`, `pascalize`, `kebabize`, `slugify`, `quote_identifier`, `quote_backtick_identifier`, `quote_bracket_identifier`, `quote_dialect_identifier`, `split_qualified_identifier`, `normalize_identifier`, `validate_identifier`, $O(1)$ `truncate_utf8_bytes` (`floor_char_boundary`), and `truncate`.
 - [`humanize.py`](../../../../../src/py/vertebra/utils/humanize.py)[^src-utils-humanize-py] & [`vertebra-core/src/text.rs`](../../../../../src/rs/vertebra-core/src/text.rs): Rust-backed human-friendly formatting, English noun inflection, and unit parsing bound directly to `vertebra._vertebra` (`humanize`, `titleize`, `pluralize`, `singularize`, `ordinalize`, `humanize_bytes`, `parse_bytes`, `humanize_duration`, `parse_duration`, `humanize_number`, `humanize_rate`).
-- [`uuids.py`](../../../../../src/py/vertebra/utils/uuids.py)[^src-utils-uuids-py] & [`vertebra-core/src/id.rs`](../../../../../src/rs/vertebra-core/src/id.rs)[^src-vertebra-core-src-id-rs]: `uuid3`, `uuid4`, `uuid5`, `uuid6`, `uuid7`, `nanoid`, `uuid_from_string`, `uuid_from_bytes`, and `uuid_from_int`. `uuid4()`, `uuid7()` (lock-free `AtomicU64` monotonic millisecond + 12-bit sequence counter), and `nanoid()` bind directly to `_vertebra.{uuid4_u128,uuid7_u128,nanoid_generate}` while `uuid3`, `uuid5`, and `uuid6` delegate to stdlib `uuid` without `_UuidBackend` or `_load_uuid_utils` test hooks.
-- [`dispatch.py`](../../../../../src/py/vertebra/utils/dispatch.py)[^src-utils-dispatch-py], [`schema.py`](../../../../../src/py/vertebra/utils/schema.py)[^src-utils-schema-py], [`type_converters.py`](../../../../../src/py/vertebra/utils/type_converters.py)[^src-utils-type-converters-py], and [`type_guards.py`](../../../../../src/py/vertebra/utils/type_guards.py)[^src-utils-type-guards-py]: $O(1)$ MRO-cached `TypeDispatcher[T]`, `transform_dict_keys`, `to_schema`, `to_value_type`, `build_decimal_converter`, `build_nested_decimal_normalizer`, `build_uuid_coercions`, `time_iso_convert`, and runtime type guards (`is_readable`, `is_async_readable`, `is_typed_dict`, `is_attrs_schema`, `is_schema`, `is_schema_or_dict`, `is_schema_or_dict_sequence`, `get_msgspec_rename_config`, `extract_dataclass_fields`, `extract_dataclass_items`, `supports_close`).
-- [`module_loader.py`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-utils-module-loader-py] & [`config_tools.py`](../../../../../src/py/vertebra/utils/config_tools.py)[^src-utils-config-tools-py]: `import_app`, `import_string`, `import_optional` (fast-pathing `sys.modules.get(module_name)` hits and honoring `sys.modules[name] is None` before cached `module_available` probes), `import_optional_attr`, `module_to_os_path`, `ensure_module`, `ensure_{pyarrow,numpy,pandas}`, `lazy_exports`, `SingletonMeta`, `get_env`, `get_env_with_aliases`, `is_env_set`, `find_pyproject_toml`, `read_pyproject_section` (reading `[tool.vertebra]` with `[tool.vtb]` fallback), `get_config_val`, `get_config_val_with_aliases`, and `parse_odbc_connection_string`.
-- [`correlation.py`](../../../../../src/py/vertebra/utils/correlation.py)[^src-utils-correlation-py]: `CorrelationContext` (`context()`, `extract_from_headers()`, `to_headers()`, `get_correlation_adapter()`).
+- [`vertebra-core/src/id.rs`](../../../../../src/rs/vertebra-core/src/id.rs)[^src-vertebra-core-src-id-rs]: Native `uuid4_u128`, `uuid7_u128` (lock-free `AtomicU64` monotonic millisecond + 12-bit sequence counter), and `nanoid_generate` are exposed directly on `vertebra._vertebra`; standard UUID construction uses stdlib `uuid`.
+- [`schema.py`](../../../../../src/py/vertebra/utils/schema.py)[^src-utils-schema-py] and [`type_guards.py`](../../../../../src/py/vertebra/utils/type_guards.py)[^src-utils-type-guards-py]: `to_schema`, `to_value_type`, `can_vectorcall_hydrate_schema`, `time_iso_convert`, and runtime type guards (`is_typed_dict`, `is_attrs_schema`, `is_schema`, `is_schema_or_dict`, `extract_dataclass_fields`). SQLSpec decimal and UUID converters come directly from `sqlspec.core.type_converter`.
+- [`module_loader.py`](../../../../../src/py/vertebra/utils/module_loader.py)[^src-utils-module-loader-py] & [`config_tools.py`](../../../../../src/py/vertebra/utils/config_tools.py)[^src-utils-config-tools-py]: `import_app`, `import_string`, `import_optional` (fast-pathing `sys.modules.get(module_name)` hits and honoring `sys.modules[name] is None` before cached `module_available` probes), `import_optional_attr`, `ensure_module`, `ensure_pyarrow`, `lazy_exports`, `get_env`, `is_env_set`, `find_pyproject_toml`, and `read_pyproject_section` (reading `[tool.vertebra]` with `[tool.vtb]` fallback).
 
 Provenance sources: [^src-vertebra-py-src-text-rs], [^src-utils-serializers-numpy-py], [^src-utils-concurrency-py].
 
@@ -199,14 +186,10 @@ Code generation reads the serialized field name from each msgspec descriptor. Ty
 [^src-utils-init-py]: `src/py/vertebra/utils/__init__.py` — Python implementation module (src/py/vertebra/utils/__init__.py).
 [^src-utils-text-py]: `src/py/vertebra/utils/text.py` — Python implementation module (src/py/vertebra/utils/text.py).
 [^src-utils-humanize-py]: `src/py/vertebra/utils/humanize.py` — Python implementation module (src/py/vertebra/utils/humanize.py).
-[^src-utils-uuids-py]: `src/py/vertebra/utils/uuids.py` — Python implementation module (src/py/vertebra/utils/uuids.py).
-[^src-utils-dispatch-py]: `src/py/vertebra/utils/dispatch.py` — Python implementation module (src/py/vertebra/utils/dispatch.py).
 [^src-utils-schema-py]: `src/py/vertebra/utils/schema.py` — Python implementation module (src/py/vertebra/utils/schema.py).
-[^src-utils-type-converters-py]: `src/py/vertebra/utils/type_converters.py` — Python implementation module (src/py/vertebra/utils/type_converters.py).
 [^src-utils-type-guards-py]: `src/py/vertebra/utils/type_guards.py` — Python implementation module (src/py/vertebra/utils/type_guards.py).
 [^src-utils-config-tools-py]: `src/py/vertebra/utils/config_tools.py` — Python implementation module (src/py/vertebra/utils/config_tools.py).
 [^src-utils-module-loader-py]: `src/py/vertebra/utils/module_loader.py` — Python implementation module (src/py/vertebra/utils/module_loader.py).
-[^src-utils-correlation-py]: `src/py/vertebra/utils/correlation.py` — Python implementation module (src/py/vertebra/utils/correlation.py).
 [^src-utils-serializers-init-py]: `src/py/vertebra/utils/serializers/__init__.py` — Python implementation module (src/py/vertebra/utils/serializers/__init__.py).
 [^src-utils-serializers-json-py]: `src/py/vertebra/utils/serializers/_json.py` — Python implementation module (src/py/vertebra/utils/serializers/_json.py).
 [^src-utils-serializers-msgpack-py]: `src/py/vertebra/utils/serializers/_msgpack.py` — Python implementation module (src/py/vertebra/utils/serializers/_msgpack.py).

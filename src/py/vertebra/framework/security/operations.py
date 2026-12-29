@@ -6,7 +6,6 @@ import hmac
 import logging
 import math
 import threading
-import uuid
 import weakref
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -21,7 +20,8 @@ from vertebra.framework.security.events import (
     SecurityEventSink,
     emit_security_event,
 )
-from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _utc_now
+from vertebra.framework.security.policy import VerificationUnavailable
+from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _new_event_id, _utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict
@@ -60,6 +60,7 @@ __all__ = (
     "RateLimitUnavailable",
     "RateLimited",
     "UnlimitedRateLimiter",
+    "_check_rate_limit",
 )
 
 LOGIN = "local.login"
@@ -452,11 +453,6 @@ _SUBJECT_DIGEST_LABEL = b"vertebra:rate-limit:subject\x00"
 _logger = logging.getLogger(__name__)
 
 
-def _new_event_id() -> str:
-    """Return a fresh opaque hex event identifier."""
-    return uuid.uuid4().hex
-
-
 class _AsyncLockEntry:
     """Reference-counted ``asyncio.Lock`` entry scoped to one event loop and key."""
 
@@ -465,6 +461,22 @@ class _AsyncLockEntry:
     def __init__(self) -> None:
         self.lock = asyncio.Lock()
         self.waiters = 0
+
+
+async def _check_rate_limit(
+    guard: OperationRateLimitGuard | None,
+    operation: str,
+    *,
+    client_key: str | None,
+    identifier: str | None,
+) -> RateLimited | VerificationUnavailable | None:
+    """Evaluate ``guard`` for ``operation``, translating backend outages into ``VerificationUnavailable``."""
+    if guard is None:
+        return None
+    decision = await guard.check(operation, client_key=client_key, identifier=identifier)
+    if isinstance(decision, RateLimitUnavailable):
+        return VerificationUnavailable(retry_after=decision.retry_after)
+    return decision
 
 
 class _KeyedAsyncLocks:

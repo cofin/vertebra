@@ -5,16 +5,17 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
+    from vertebra.extensions.sqlspec.adapters.duckdb.config import (
+        DuckDBAsyncConfig,
         DuckDBAsyncConnectionContext,
         DuckDBAsyncSessionContext,
         DuckDBConnectionParams,
         DuckDBDriverFeatures,
         DuckDBPoolParams,
+        DuckDBSyncConfig,
         DuckDBSyncConnectionContext,
         DuckDBSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.duckdb.config import DuckDBAsyncConfig, DuckDBSyncConfig
     from vertebra.extensions.sqlspec.adapters.duckdb.core import (
         ARROW_MIN_ROWS,
         DUCKDB_COPY_FILENAME_FOLLOWS_QUERY,
@@ -30,11 +31,12 @@ if TYPE_CHECKING:
         map_duckdb_exception,
         order_duckdb_copy_parameters,
     )
-    from vertebra.extensions.sqlspec.adapters.duckdb.data_dictionary import (
+    from vertebra.extensions.sqlspec.adapters.duckdb.driver import (
         DuckDBAsyncDataDictionary,
+        DuckDBAsyncDriver,
         DuckDBSyncDataDictionary,
+        DuckDBSyncDriver,
     )
-    from vertebra.extensions.sqlspec.adapters.duckdb.driver import DuckDBAsyncDriver, DuckDBSyncDriver
     from vertebra.extensions.sqlspec.adapters.duckdb.events import DuckDBEventQueueStore
     from vertebra.extensions.sqlspec.adapters.duckdb.litestar import DuckDBLitestarStore
 
@@ -73,16 +75,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "DuckDBAsyncConfig",
             "DuckDBAsyncConnectionContext",
             "DuckDBAsyncSessionContext",
             "DuckDBConnectionParams",
             "DuckDBDriverFeatures",
             "DuckDBPoolParams",
+            "DuckDBSyncConfig",
             "DuckDBSyncConnectionContext",
             "DuckDBSyncSessionContext",
         ),
-        ".config": ("DuckDBAsyncConfig", "DuckDBSyncConfig"),
         ".core": (
             "ARROW_MIN_ROWS",
             "DUCKDB_COPY_FILENAME_FOLLOWS_QUERY",
@@ -98,8 +101,12 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
             "map_duckdb_exception",
             "order_duckdb_copy_parameters",
         ),
-        ".data_dictionary": ("DuckDBAsyncDataDictionary", "DuckDBSyncDataDictionary"),
-        ".driver": ("DuckDBAsyncDriver", "DuckDBSyncDriver"),
+        ".driver": (
+            "DuckDBAsyncDataDictionary",
+            "DuckDBAsyncDriver",
+            "DuckDBSyncDataDictionary",
+            "DuckDBSyncDriver",
+        ),
         ".events": ("DuckDBEventQueueStore",),
         ".litestar": ("DuckDBLitestarStore",),
     },

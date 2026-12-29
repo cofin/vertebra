@@ -1,10 +1,9 @@
 """JSONResponse lazily subclassing ``starlette.responses.JSONResponse``."""
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from vertebra.extensions.web.fastpath_base import register_buffered_response_type
+from vertebra.extensions.web.fastpath_base import AsgiJSONResponseImpl, register_buffered_response_type
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
     from starlette.responses import JSONResponse as _StarletteJSONResponse
@@ -12,21 +11,9 @@ if TYPE_CHECKING:
 __all__ = ("JSONResponse",)
 
 
-class _JSONResponseImpl:
-    """Starlette ``JSONResponse`` subclass rendering payloads directly via ``encode_json_bytes``."""
-
-    def render(self, content: Any) -> bytes:
-        """Encode ``content`` directly to UTF-8 JSON bytes via msgspec."""
-        if isinstance(content, bytes):
-            return content
-        if isinstance(content, memoryview):
-            return bytes(content)
-        return encode_json_bytes(content)
-
-
 if TYPE_CHECKING:
 
-    class JSONResponse(_JSONResponseImpl, _StarletteJSONResponse):
+    class JSONResponse(AsgiJSONResponseImpl, _StarletteJSONResponse):
         """Starlette ``JSONResponse`` subclass rendering payloads directly via ``encode_json_bytes``."""
 
 
@@ -34,7 +21,7 @@ __getattr__, __dir__ = make_host_binder(
     __name__,
     {
         "JSONResponse": HostBindingSpec(
-            impl_cls=_JSONResponseImpl,
+            impl_cls=AsgiJSONResponseImpl,
             host_module="starlette.responses",
             host_attr="JSONResponse",
             package="starlette",

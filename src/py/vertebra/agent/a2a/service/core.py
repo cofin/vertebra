@@ -9,13 +9,12 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from threading import Lock
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
 
 from vertebra.agent.a2a import config as _a2a_config
 from vertebra.agent.a2a import push as _a2a_push
-from vertebra.agent.a2a import task_cache as _a2a_task_cache
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
     A2APushConfigPage,
@@ -36,14 +35,17 @@ from vertebra.agent.a2a.models import (
 )
 from vertebra.agent.a2a.policy import FileUriPolicyError
 from vertebra.agent.a2a.service import execution, streaming, v03
-from vertebra.agent.a2a.service.shared import get_owner_key, serialize_struct
 from vertebra.agent.a2a.tasks import (
     TASK_NOT_CANCELABLE,
     TASK_NOT_FOUND,
     UNSUPPORTED_OPERATION,
     A2ATaskStore,
+    CacheA2ATaskStore,
     CancellationListener,
     MessageKey,
+    parse_task_page_token,
+    parse_timestamp,
+    task_page_token,
 )
 from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
 from vertebra.agent.core.cursor import paginate_sequence
@@ -54,7 +56,7 @@ from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody
 from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.utils.concurrency import run_sync
-from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.serializers import encode_json_bytes, to_json_builtins
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.registry import ToolRegistry
@@ -148,7 +150,7 @@ class A2AService(StreamHostMixin):
     ) -> None:
         self.config = config if config is not None else _a2a_config.A2AConfig()
         self._owned_sync_cache = None
-        self._owned_task_store: _a2a_task_cache.CacheA2ATaskStore | None = None
+        self._owned_task_store: CacheA2ATaskStore | None = None
         self._owns_push_dispatcher = False
         self._owned_stream_broker: CacheSseStreamBroker | None = None
 
@@ -156,7 +158,7 @@ class A2AService(StreamHostMixin):
         if resolved_task_store is None:
             if self.config.cache_url is not None:
                 sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
-                cache_task_store = _a2a_task_cache.CacheA2ATaskStore(
+                cache_task_store = CacheA2ATaskStore(
                     store=sync_cache,
                     key_prefix="vtb:a2a:task:",
                     max_tasks=self.config.max_tasks,
@@ -493,17 +495,17 @@ class A2AService(StreamHostMixin):
         self._validate_history_length(history_length)
         if not 1 <= page_size <= 100:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Page size must be in 1-100"))
-        cutoff = _a2a_task_cache.parse_timestamp(status_timestamp_after)
+        cutoff = parse_timestamp(status_timestamp_after)
         if status_timestamp_after is not None and cutoff is None:
             raise JSONRPCException(JSONRPCError(code=INVALID_PARAMS, message="Invalid status timestamp"))
         owner_id = self._scoped_owner(context, tenant)
         scope = hashlib.sha256(encode_json_bytes([owner_id, context_id, status, status_timestamp_after])).hexdigest()
-        boundary = _a2a_task_cache.parse_task_page_token(page_token, scope) if page_token else None
+        boundary = parse_task_page_token(page_token, scope) if page_token else None
         page, total = self.task_store.task_page(
             owner_id, context_id=context_id, status=status, not_before=cutoff, before=boundary, limit=page_size + 1
         )
         items = page[:page_size]
-        next_page_token = _a2a_task_cache.task_page_token(scope, items[-1]) if len(page) > page_size else None
+        next_page_token = task_page_token(scope, items[-1]) if len(page) > page_size else None
         return A2ATaskPage(
             tasks=tuple(self._task_view(task, history_length, include_artifacts=include_artifacts) for task in items),
             total_size=total,
@@ -932,3 +934,17 @@ class A2AService(StreamHostMixin):
     @staticmethod
     def _status_frame(update: TaskStatusUpdateEvent) -> SseFrame:
         return SseFrame(event=update.kind, data=encode_json_bytes(update))
+
+
+def get_owner_key(context: AgentContext | None) -> str:
+    """Derive caller ownership key from AgentContext identity."""
+    if context is not None:
+        key = context.identity.owner_key()
+        if key:
+            return key
+    return "default:anonymous"
+
+
+def serialize_struct(obj: Any) -> dict[str, Any]:
+    """Serialize msgspec Struct to a standard Python dictionary."""
+    return cast("dict[str, Any]", to_json_builtins(obj))

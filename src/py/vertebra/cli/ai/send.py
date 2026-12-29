@@ -14,7 +14,7 @@ from vertebra.agent.a2a.service import A2AService, serialize_struct
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.models import ACPSessionUpdate
 from vertebra.agent.services import AgentServices
-from vertebra.cli.ai._helpers import fetch_remote_json, validate_exclusive_ai_sources
+from vertebra.cli.ai._helpers import fetch_remote_json, remote_options, validate_exclusive_ai_sources
 from vertebra.cli.plugin_registry import app_options, command_app_options_provided, resolve_command_env
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.http_client import AsyncHttpClient
@@ -26,15 +26,18 @@ __all__ = ("send",)
 @click.command("send")
 @click.argument("message")
 @app_options
-@click.option("--url", default=None, help="Remote A2A http(s):// or ACP ws(s):// endpoint URL")
+@remote_options(
+    url_help="Remote A2A http(s):// or ACP ws(s):// endpoint URL",
+    token_help="Optional Bearer access token for remote calls",
+    timeout_help="Request timeout in seconds",
+    show_timeout_default=True,
+    json_help="Emit raw JSON response",
+)
 @click.option("--command", default=None, help="Local ACP subprocess command string")
 @click.option("--tenant", default=None, help="Optional A2A tenant identifier (sent via X-A2A-Tenant)")
 @click.option("--context-id", default=None, help="Optional A2A conversation context identifier")
 @click.option("--skill-id", default=None, help="Optional A2A skill identifier attached in message metadata")
 @click.option("--cwd", default=None, help="Workspace directory passed to ACP session/new")
-@click.option("--token", "bearer_token", default=None, help="Optional Bearer access token for remote calls")
-@click.option("--timeout", "timeout_s", type=float, default=30.0, show_default=True, help="Request timeout in seconds")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit raw JSON response")
 def send(
     ctx: click.Context,
     message: str,

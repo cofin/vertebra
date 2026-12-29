@@ -5,21 +5,23 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.postgres._typing import (
+    from vertebra.extensions.sqlspec.adapters.postgres.config import (
+        PostgresAsyncConfig,
         PostgresAsyncConnectionContext,
         PostgresAsyncSessionContext,
         PostgresConnectionParams,
         PostgresDriverFeatures,
         PostgresPoolParams,
+        PostgresSyncConfig,
         PostgresSyncConnectionContext,
         PostgresSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.postgres.config import PostgresAsyncConfig, PostgresSyncConfig
-    from vertebra.extensions.sqlspec.adapters.postgres.data_dictionary import (
+    from vertebra.extensions.sqlspec.adapters.postgres.driver import (
         PostgresAsyncDataDictionary,
+        PostgresAsyncDriver,
         PostgresSyncDataDictionary,
+        PostgresSyncDriver,
     )
-    from vertebra.extensions.sqlspec.adapters.postgres.driver import PostgresAsyncDriver, PostgresSyncDriver
     from vertebra.extensions.sqlspec.adapters.postgres.events import (
         PostgresAsyncEventsBackend,
         PostgresEventQueueStore,
@@ -51,18 +53,23 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "PostgresAsyncConfig",
             "PostgresAsyncConnectionContext",
             "PostgresAsyncSessionContext",
             "PostgresConnectionParams",
             "PostgresDriverFeatures",
             "PostgresPoolParams",
+            "PostgresSyncConfig",
             "PostgresSyncConnectionContext",
             "PostgresSyncSessionContext",
         ),
-        ".config": ("PostgresAsyncConfig", "PostgresSyncConfig"),
-        ".data_dictionary": ("PostgresAsyncDataDictionary", "PostgresSyncDataDictionary"),
-        ".driver": ("PostgresAsyncDriver", "PostgresSyncDriver"),
+        ".driver": (
+            "PostgresAsyncDataDictionary",
+            "PostgresAsyncDriver",
+            "PostgresSyncDataDictionary",
+            "PostgresSyncDriver",
+        ),
         ".events": ("PostgresAsyncEventsBackend", "PostgresEventQueueStore", "PostgresSyncEventsBackend"),
         ".litestar": ("PostgresLitestarStore",),
     },

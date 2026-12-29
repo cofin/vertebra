@@ -16,8 +16,9 @@ from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec.driver._helpers import URL_ALIAS_KEYS
+from vertebra.extensions.sqlspec.driver._helpers import URL_ALIAS_KEYS, extract_url_alias
 from vertebra.extensions.sqlspec.driver.contexts import (
+    InitializedConnections,
     _AdapterAsyncConnectionContext,
     _AdapterAsyncSessionContext,
     _AdapterSyncConnectionContext,
@@ -70,6 +71,9 @@ class LazyStoreAttr:
         )
 
 
+_MISSING_HOOK: Final[Any] = object()
+
+
 class _AdapterLifecycleMixin:
     """Shared internal config resolution, pool derivation, and refcounted shared-pool lifecycle helpers."""
 
@@ -99,6 +103,22 @@ class _AdapterLifecycleMixin:
     )
     _DERIVE_META_KEYS: ClassVar[frozenset[str]] = _ADAPTER_META_KEYS | frozenset({"reset_session_on_release"})
     _URL_ALIAS_KEYS: ClassVar[tuple[str, ...]] = URL_ALIAS_KEYS
+    _POOL_ONLY_KEYS: ClassVar[frozenset[str]] = frozenset()
+    _RAW_CONN_POOL_KEYS: ClassVar[frozenset[str]] = frozenset()
+    _EXTRA_FEATURE_KEYS: ClassVar[frozenset[str]] = frozenset()
+    _STRIP_SETUP_KEYS: ClassVar[tuple[str, ...]] = ()
+    _POOL_KEY_ALIASES: ClassVar[tuple[tuple[str, str], ...]] = ()
+    _EXTRA_DEFAULT_FEATURES: ClassVar[Mapping[str, Any]] = {}
+    _DEFAULT_DSN: ClassVar[str] = ""
+    _RETRY_FEATURES_OVERRIDE_CONNECTION: ClassVar[bool] = False
+    _ODBC_ENABLED: ClassVar[bool] = False
+    _URL_ALIAS_FIELDS: ClassVar[tuple[str, ...]] = ()
+    _ENDPOINT_KEYS: ClassVar[frozenset[str]] = frozenset()
+    _INHERITED_ENDPOINT_FIELDS: ClassVar[tuple[str, ...]] = ()
+    _URL_INHERITED_FIELDS: ClassVar[tuple[str, ...]] = ()
+    _URL_QUERY_INHERITED_KEYS: ClassVar[tuple[str, ...]] = ()
+    _INHERITED_ALIAS_GUARDS: ClassVar[Mapping[str, tuple[str, ...]]] = {}
+    _DERIVE_FEATURE_KEYS: ClassVar[frozenset[str]] = frozenset()
     _RETRY_FEATURE_KEYS: ClassVar[tuple[str, ...]] = (
         "connector_retry_count",
         "connector_retry_delay",
@@ -111,6 +131,7 @@ class _AdapterLifecycleMixin:
     _POOL_MODE_DIRECT: ClassVar[int] = 4
 
     if TYPE_CHECKING:
+        is_async: ClassVar[bool]
         connection_type: ClassVar[type[Any]]
         _config_cls: ClassVar[type[Any]]
         driver_type: ClassVar[type[Any]]
@@ -120,6 +141,295 @@ class _AdapterLifecycleMixin:
         driver_features: dict[str, Any]
         _cached_pool_ref: Any
         _cached_pool_mode: int
+
+    def _init_adapter_mixin(
+        self,
+        resolved_cfg: Any,
+        *,
+        bind_key: str,
+        broker: Any,
+        share_pool: bool,
+        arrow_threshold_rows: int,
+        statement_config: StatementConfig | None,
+        connection_config: dict[str, Any],
+        connection_instance: Any = None,
+        migration_config: dict[str, Any] | None = None,
+        driver_features: dict[str, Any] | None = None,
+        extension_config: dict[str, Any] | None = None,
+        observability_config: Any | None = None,
+        replicas: Any | None = None,
+        is_replica: bool = False,
+        user_hook: Any = _MISSING_HOOK,
+        track_connections: bool = True,
+    ) -> None:
+        """Initialize connection tracking, `on_connection_create` reattachment, and base adapter config."""
+        adapter: Any = self
+        resolved_hook: Any = None
+        if track_connections:
+            adapter._initialized_conns = InitializedConnections()
+            if user_hook is _MISSING_HOOK:
+                resolved_hook = (
+                    driver_features.pop("on_connection_create", None) if driver_features is not None else None
+                )
+            else:
+                resolved_hook = user_hook
+            adapter._user_connection_hook = resolved_hook
+        base_init = AsyncAdapterConfig.__init__ if self.is_async else SyncAdapterConfig.__init__
+        base_init(
+            adapter,
+            resolved_cfg,
+            bind_key=bind_key,
+            broker=broker,
+            share_pool=share_pool,
+            arrow_threshold_rows=arrow_threshold_rows,
+            statement_config=statement_config,
+            connection_config=connection_config,
+            connection_instance=connection_instance,
+            migration_config=migration_config,
+            driver_features=driver_features,
+            extension_config=extension_config,
+            observability_config=observability_config,
+            replicas=replicas,
+            is_replica=is_replica,
+        )
+        if resolved_hook is not None:
+            self.driver_features["on_connection_create"] = resolved_hook
+
+    @staticmethod
+    def _is_odbc_connection_string(value: str) -> bool:
+        """Return whether `value` looks like a semicolon-delimited ODBC connection string."""
+        stripped = value.strip()
+        return ";" in stripped and "=" in stripped and "://" not in stripped
+
+    @classmethod
+    def _normalize_odbc_url_aliases(cls, source: dict[str, Any]) -> None:
+        """Normalize `conninfo` and URL-formatted `connection_string` onto `url` while preserving ODBC strings."""
+        conninfo_val = source.pop("conninfo", None)
+        if isinstance(conninfo_val, str) and conninfo_val.strip() and "url" not in source and "dsn" not in source:
+            if cls._is_odbc_connection_string(conninfo_val):
+                source.setdefault("connection_string", conninfo_val.strip())
+            else:
+                source["url"] = conninfo_val.strip()
+        conn_str = source.get("connection_string")
+        if (
+            isinstance(conn_str, str)
+            and conn_str.strip()
+            and not cls._is_odbc_connection_string(conn_str)
+            and "://" in conn_str
+            and "url" not in source
+            and "dsn" not in source
+        ):
+            source["url"] = source.pop("connection_string").strip()
+
+    @classmethod
+    def _prepare_adapter_setup[ConfigT](
+        cls,
+        config: ConfigT | Mapping[str, Any] | str | None,
+        *,
+        build_fn: Callable[..., ConfigT],
+        share_pool: bool | None,
+        broker: Any,
+        connection_config: Mapping[str, Any] | None,
+        driver_features: Mapping[str, Any] | None,
+        reset_session_on_release: bool | None,
+        kwargs: Mapping[str, Any],
+        use_retry_resolver: bool = False,
+        force_unpooled: bool = False,
+        allow_str_path: bool = False,
+        extra_build_exclude: frozenset[str] = frozenset(),
+    ) -> tuple[ConfigT, Any, bool, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Normalize connection params, pool options, features, and native config via class constants."""
+        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
+        if isinstance(config, Mapping):
+            raw_conn.update(config)
+        elif isinstance(config, str) and config.strip():
+            stripped = config.strip()
+            if cls._ODBC_ENABLED and cls._is_odbc_connection_string(stripped):
+                raw_conn.setdefault("connection_string", stripped)
+            elif allow_str_path and "://" not in stripped:
+                raw_conn.setdefault("database", stripped)
+            else:
+                raw_conn.setdefault("url", stripped)
+
+        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
+        for feat_key, feat_default in cls._EXTRA_DEFAULT_FEATURES.items():
+            features.setdefault(feat_key, feat_default)
+        if reset_session_on_release is not None:
+            features["reset_session_on_release"] = bool(reset_session_on_release)
+
+        filtered_kwargs: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if key == "reset_session_on_release":
+                features.setdefault("reset_session_on_release", bool(value))
+            elif key in cls._EXTRA_FEATURE_KEYS:
+                features.setdefault(key, value)
+            elif key in cls._POOL_ONLY_KEYS or key in cls._RAW_CONN_POOL_KEYS:
+                raw_conn[key] = value
+            else:
+                filtered_kwargs[key] = value
+                raw_conn[key] = value
+
+        resolved_share_pool = False if force_unpooled else cls._resolve_share_pool(share_pool, raw_conn)
+        excluded = cls._POOL_ONLY_KEYS | extra_build_exclude
+        build_conn = {k: v for k, v in raw_conn.items() if k not in excluded}
+        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in excluded}
+        for alias_key, target_key in cls._POOL_KEY_ALIASES:
+            if alias_key in raw_conn and target_key not in build_conn:
+                build_conn[target_key] = int(raw_conn[alias_key])
+        for strip_key in cls._STRIP_SETUP_KEYS:
+            build_conn.pop(strip_key, None)
+            build_overrides.pop(strip_key, None)
+        if cls._ODBC_ENABLED:
+            cls._normalize_odbc_url_aliases(build_conn)
+            cls._normalize_odbc_url_aliases(build_overrides)
+        elif cls._URL_ALIAS_FIELDS:
+            for source in (build_conn, build_overrides):
+                for alias in cls._URL_ALIAS_FIELDS:
+                    alias_val = source.pop(alias, None)
+                    if isinstance(alias_val, str) and alias_val.strip() and "url" not in source and "dsn" not in source:
+                        source["url"] = alias_val
+
+        explicit_cfg = cast("ConfigT | None", config if isinstance(config, cls._config_cls) else None)
+        target_broker = None if force_unpooled else broker
+        if use_retry_resolver:
+            resolved_cfg, resolved_broker = cls._resolve_retry_engine_config(
+                explicit_cfg,
+                config_cls=cls._config_cls,
+                default_dsn=cls._DEFAULT_DSN,
+                build_fn=build_fn,
+                share_pool=resolved_share_pool,
+                broker=target_broker,
+                connection_config=build_conn,
+                driver_features=features,
+                kwargs=build_overrides,
+                retry_features_override_connection=cls._RETRY_FEATURES_OVERRIDE_CONNECTION,
+            )
+        else:
+            resolved_cfg, resolved_broker = cls._resolve_engine_config(
+                explicit_cfg,
+                build_fn=build_fn,
+                share_pool=resolved_share_pool,
+                broker=target_broker,
+                connection_config=build_conn,
+                driver_features=features,
+                kwargs=build_overrides,
+            )
+        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features, filtered_kwargs
+
+    def _url_supplied_fields(self, url: str) -> set[str]:
+        """Return config field names explicitly supplied by a replica or override URL."""
+        _ = url
+        return set()
+
+    def _should_inherit_url_field(self, field_key: str, base_val: Any, override_url: str) -> bool:
+        """Return whether `field_key` with value `base_val` should be inherited across `override_url`."""
+        _ = (field_key, base_val, override_url)
+        return True
+
+    def _apply_inherited_endpoint_fields(
+        self,
+        merged_conn: dict[str, Any],
+        extra_conn_updates: Mapping[str, Any],
+        base_cfg: Any,
+        fallback_endpoint_fields: tuple[str, ...] | None,
+    ) -> None:
+        """Populate unset endpoint, auth, and TLS fields in `merged_conn` from `base_cfg`."""
+        inherit_fields = (
+            fallback_endpoint_fields if fallback_endpoint_fields is not None else self._INHERITED_ENDPOINT_FIELDS
+        )
+        for field_key in inherit_fields:
+            alias_guards = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
+            if (
+                field_key not in merged_conn
+                and field_key not in extra_conn_updates
+                and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
+            ):
+                base_val = getattr(base_cfg, field_key, None)
+                if base_val is not None:
+                    merged_conn[field_key] = base_val
+
+    def _derive_url_pool(
+        self,
+        overrides: Mapping[str, Any],
+        *,
+        always_inherit_endpoint: bool = True,
+        reconcile_retry: bool = False,
+        fallback_endpoint_fields: tuple[str, ...] | None = None,
+    ) -> Any:
+        """Clone an endpoint/URL-backed adapter preserving unset auth, TLS, and retry fields."""
+        adapter: Any = self
+        merged_features = self._merge_derived_features(adapter, overrides)
+        merged_conn: dict[str, Any] = dict(adapter.connection_config)
+        override_conn = overrides.get("connection_config")
+        if isinstance(override_conn, Mapping):
+            merged_conn.update(override_conn)
+
+        conn_overrides = overrides.get("connection_config_overrides")
+        extra_conn_updates: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
+        for key, value in overrides.items():
+            if key in self._DERIVE_META_KEYS:
+                continue
+            if key in adapter.driver_features or key in self._DERIVE_FEATURE_KEYS:
+                merged_features[key] = value
+            else:
+                extra_conn_updates[key] = value
+
+        explicit_conn_keys: set[str] = set(extra_conn_updates)
+        if isinstance(override_conn, Mapping):
+            explicit_conn_keys.update(override_conn)
+        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
+        base_cfg = adapter.driver_config
+        if url_override_val is not None:
+            for alias in self._URL_ALIAS_KEYS:
+                merged_conn.pop(alias, None)
+            for endpoint_key in self._ENDPOINT_KEYS:
+                if endpoint_key not in extra_conn_updates:
+                    merged_conn.pop(endpoint_key, None)
+            url_supplied = self._url_supplied_fields(url_override_val)
+            for supplied_key in url_supplied:
+                if supplied_key not in explicit_conn_keys:
+                    merged_conn.pop(supplied_key, None)
+            for field_key in self._URL_INHERITED_FIELDS:
+                alias_guards = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
+                if (
+                    field_key not in merged_conn
+                    and field_key not in extra_conn_updates
+                    and field_key not in url_supplied
+                    and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
+                ):
+                    base_val = getattr(base_cfg, field_key, None)
+                    if base_val is not None and self._should_inherit_url_field(field_key, base_val, url_override_val):
+                        merged_conn[field_key] = base_val
+        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or (
+            always_inherit_endpoint and not any(k in merged_conn for k in self._ENDPOINT_KEYS)
+        ):
+            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
+                for alias in self._URL_ALIAS_KEYS:
+                    merged_conn.pop(alias, None)
+            self._apply_inherited_endpoint_fields(
+                merged_conn,
+                extra_conn_updates,
+                base_cfg,
+                fallback_endpoint_fields,
+            )
+        for field_key, alias_guards in self._INHERITED_ALIAS_GUARDS.items():
+            if field_key not in extra_conn_updates and any(alias in extra_conn_updates for alias in alias_guards):
+                merged_conn.pop(field_key, None)
+        merged_conn.update(extra_conn_updates)
+        if reconcile_retry:
+            self._reconcile_derived_retry_keys(
+                adapter,
+                merged_conn,
+                explicit_conn=extra_conn_updates,
+                merged_features=merged_features,
+                feature_overrides=overrides.get("driver_features_overrides"),
+            )
+        return self._clone_derived_adapter(
+            adapter,
+            overrides,
+            connection_config=merged_conn,
+            driver_features=merged_features,
+        )
 
     def register_pool_destroy_hook(self, hook: Callable[[], Any]) -> None:
         """Register a callback invoked before closing the underlying database pool."""

@@ -15,16 +15,14 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.core import BigQueryCore
     from vertebra.db.adapters.bigquery.driver import (
         AsyncBigQueryDriver,
+        AsyncBigQueryPipeline,
         SyncBigQueryDriver,
+        SyncBigQueryPipeline,
     )
     from vertebra.db.adapters.bigquery.embeddings import BigQueryEmbeddingPushdown
     from vertebra.db.adapters.bigquery.object_tables import (
         ObjectRef,
         ObjectTableConfig,
-    )
-    from vertebra.db.adapters.bigquery.pipeline import (
-        AsyncBigQueryPipeline,
-        SyncBigQueryPipeline,
     )
     from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
 
@@ -52,7 +50,6 @@ __lazy_modules__ = [
     "vertebra.db.adapters.bigquery.core",
     "vertebra.db.adapters.bigquery.object_tables",
     "vertebra.db.adapters.bigquery.driver",
-    "vertebra.db.adapters.bigquery.pipeline",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -65,14 +62,14 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
         "DEFAULT_BIGQUERY_STORAGE_ENDPOINT",
     ),
     "AsyncBigQueryDriver": ("vertebra.db.adapters.bigquery.driver", "AsyncBigQueryDriver"),
-    "AsyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.pipeline", "AsyncBigQueryPipeline"),
+    "AsyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.driver", "AsyncBigQueryPipeline"),
     "BigQueryConfig": ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
     "BigQueryCore": ("vertebra.db.adapters.bigquery.core", "BigQueryCore"),
     "BigQueryDryRunResult": ("vertebra.db.adapters.bigquery.config", "BigQueryDryRunResult"),
     "ObjectRef": ("vertebra.db.adapters.bigquery.object_tables", "ObjectRef"),
     "ObjectTableConfig": ("vertebra.db.adapters.bigquery.object_tables", "ObjectTableConfig"),
     "SyncBigQueryDriver": ("vertebra.db.adapters.bigquery.driver", "SyncBigQueryDriver"),
-    "SyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.pipeline", "SyncBigQueryPipeline"),
+    "SyncBigQueryPipeline": ("vertebra.db.adapters.bigquery.driver", "SyncBigQueryPipeline"),
 }
 
 __getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)

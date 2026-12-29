@@ -82,10 +82,9 @@ from vertebra.extensions.django.fastpath import (
 from vertebra.extensions.django.mail import EmailConfig
 from vertebra.extensions.django.mcp import ToolRegistry, dispatch_mcp_request
 from vertebra.extensions.django.templatetags.vertebra_vite import vite_asset, vite_hmr_client
-from vertebra.extensions.django.vite import clear_vite_bridges
 from vertebra.framework.frontend.vite import ViteBridge as NeutralViteBridge
 from vertebra.framework.frontend.vite import ViteConfig as NeutralViteConfig
-from vertebra.framework.frontend.vite import get_active_vite_bridge, register_vite_bridge
+from vertebra.framework.frontend.vite import clear_vite_bridges, get_active_vite_bridge, register_vite_bridge
 from vertebra.framework.security import AuthenticatedPrincipal, JWKSUnavailableError
 from vertebra.framework.security import JWKSVerifier as NeutralJWKSVerifier
 from vertebra.framework.storage import AsyncStorageRegistry as NeutralAsyncStorageRegistry
@@ -789,7 +788,6 @@ modules = (
     "vertebra.extensions.django.cache",
     "vertebra.extensions.django.channels",
     "vertebra.extensions.django.checks",
-    "vertebra.extensions.django.config",
     "vertebra.extensions.django.drf",
     "vertebra.extensions.django.fastpath",
     "vertebra.extensions.django.mail",
@@ -803,9 +801,7 @@ modules = (
     "vertebra.extensions.django.security",
     "vertebra.extensions.django.storage",
     "vertebra.extensions.django.tasks",
-    "vertebra.extensions.django.templates",
     "vertebra.extensions.django.templatetags.vertebra_vite",
-    "vertebra.extensions.django.vite",
     "vertebra.extensions.django.management.commands.vertebra_worker",
 )
 for mod_name in modules:
@@ -1243,7 +1239,7 @@ def test_django_email_backend_settings_tls_attachments_and_single_loop(
         run_calls += 1
         return orig_run(coro, *args, **kwargs)
 
-    monkeypatch.setattr("vertebra.extensions.django.mail.run_async", _counting_run)
+    monkeypatch.setattr("vertebra.extensions.django.mail.run_coro_sync", _counting_run)
     sent = mem_backend.send_messages([multi, {"subject": "Second", "to": ["a@example.test"]}])
     assert sent == 2
     assert run_calls == 1

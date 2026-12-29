@@ -48,12 +48,9 @@ from vertebra.typing import (
 from vertebra.typing import (
     RawHeaders as PublicRawHeaders,
 )
-from vertebra.utils.dispatch import TypeDispatcher
 from vertebra.utils.module_loader import (
     MissingDependencyError,
     ensure_module,
-    ensure_numpy,
-    ensure_pandas,
     import_optional,
     reset_dependency_cache,
 )
@@ -171,31 +168,6 @@ def test_module_loader_caches_imported_modules_and_ensure_module(monkeypatch: py
         assert import_optional("json") is mod1
     finally:
         reset_dependency_cache()
-
-
-@pytest.mark.parametrize(
-    ("pkg_name", "expected_install", "loader_fn"),
-    [
-        ("numpy", "numpy", ensure_numpy),
-        ("pandas", "pandas", ensure_pandas),
-    ],
-)
-def test_optional_array_loaders_raise_missing_dependency_error(
-    monkeypatch: pytest.MonkeyPatch,
-    pkg_name: str,
-    expected_install: str,
-    loader_fn: Any,
-) -> None:
-    """Optional numpy and pandas loaders report their package and install hint when absent."""
-    monkeypatch.setitem(sys.modules, pkg_name, None)
-    reset_dependency_cache(pkg_name)
-    try:
-        with pytest.raises(MissingDependencyError) as pkg_exc:
-            loader_fn()
-        assert pkg_exc.value.package == pkg_name
-        assert pkg_exc.value.install_package == expected_install
-    finally:
-        reset_dependency_cache(pkg_name)
 
 
 def test_tool_provider_contract_and_policy_error_exports() -> None:
@@ -417,63 +389,6 @@ def test_concurrent_dependency_cache_and_optional_dependency_access() -> None:
                 future.result()
     finally:
         reset_dependency_cache()
-
-
-def test_concurrent_type_dispatcher_register_get_and_clear_cache() -> None:
-    """Concurrent TypeDispatcher writes, MRO lookups, and cache clears avoid errors and stale entries."""
-
-    class Base:
-        pass
-
-    class Mid(Base):
-        pass
-
-    class Leaf(Mid):
-        pass
-
-    class Sibling(Base):
-        pass
-
-    dispatcher: TypeDispatcher[str] = TypeDispatcher()
-    dispatcher.register(Base, "base-init")
-
-    thread_count = 8
-    iterations = 150
-    barrier = threading.Barrier(thread_count)
-    valid_handlers = {"base-init", "base-v1", "base-v2", "mid-v1", "mid-v2"}
-
-    def _worker(worker_id: int) -> None:
-        barrier.wait()
-        for step in range(iterations):
-            if worker_id == 0:
-                dispatcher.register(Base, "base-v1" if step % 2 == 0 else "base-v2")
-            elif worker_id == 1:
-                dispatcher.register_all(
-                    [
-                        (Base, "base-v1"),
-                        (Mid, "mid-v1" if step % 2 == 0 else "mid-v2"),
-                    ]
-                )
-            elif worker_id == 2:
-                dispatcher.clear_cache()
-            else:
-                resolved_leaf = dispatcher.get(Leaf)
-                resolved_instance = dispatcher.get(Leaf())
-                resolved_sibling = dispatcher.get(Sibling)
-                assert resolved_leaf in valid_handlers
-                assert resolved_instance in valid_handlers
-                assert resolved_sibling in {"base-init", "base-v1", "base-v2"}
-
-    with ThreadPoolExecutor(max_workers=thread_count) as pool:
-        futures = [pool.submit(_worker, idx) for idx in range(thread_count)]
-        for future in futures:
-            future.result()
-
-    dispatcher.register(Mid, "mid-final")
-    dispatcher.register(Base, "base-final")
-    assert dispatcher.get(Leaf) == "mid-final"
-    assert dispatcher.get(Leaf()) == "mid-final"
-    assert dispatcher.get(Sibling) == "base-final"
 
 
 def test_concurrent_lazy_typing_getattr_returns_single_identity() -> None:

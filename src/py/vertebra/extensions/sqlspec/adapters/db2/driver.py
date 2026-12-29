@@ -1,21 +1,45 @@
-"""IBM Db2 LUW synchronous and asynchronous SQLSpec drivers over Vertebra DRDA."""
+"""IBM Db2 LUW synchronous and asynchronous SQLSpec drivers and data dictionaries over Vertebra DRDA."""
 
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 from sqlspec.core import ParameterStyle, StatementConfig
-from sqlspec.driver import validate_savepoint_name
+from sqlspec.data_dictionary.dialects.db2 import Db2VersionInfo
+from sqlspec.data_dictionary.dialects.db2.dictionary import (
+    Db2AsyncDataDictionary as _UpstreamDb2AsyncDataDictionary,
+)
+from sqlspec.data_dictionary.dialects.db2.dictionary import (
+    Db2SyncDataDictionary as _UpstreamDb2SyncDataDictionary,
+)
 
 from vertebra.extensions.sqlspec.adapters.db2.core import (
     default_statement_config,
     map_db2_exception,
 )
-from vertebra.extensions.sqlspec.adapters.db2.data_dictionary import (
-    DB2AsyncDataDictionary,
-    DB2SyncDataDictionary,
-)
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-__all__ = ("DB2AsyncDriver", "DB2SyncDriver")
+__all__ = (
+    "DB2AsyncDataDictionary",
+    "DB2AsyncDriver",
+    "DB2SyncDataDictionary",
+    "DB2SyncDriver",
+    "Db2VersionInfo",
+)
+
+
+class DB2SyncDataDictionary(_UpstreamDb2SyncDataDictionary):
+    """Synchronous IBM Db2 data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "db2"
+
+
+class DB2AsyncDataDictionary(_UpstreamDb2AsyncDataDictionary):
+    """Asynchronous IBM Db2 data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "db2"
 
 
 class _DB2DriverMixin:
@@ -49,15 +73,6 @@ class DB2SyncDriver(_DB2DriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = DB2SyncDataDictionary
 
-    def create_savepoint(self, name: str) -> None:
-        """Create a Db2 savepoint via native hook or ``SAVEPOINT <name> ON ROLLBACK RETAIN CURSORS``."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"SAVEPOINT {valid} ON ROLLBACK RETAIN CURSORS")
-
 
 class DB2AsyncDriver(_DB2DriverMixin, BaseAsyncDriver):
     """Asynchronous IBM Db2 SQLSpec driver backed by Vertebra ``AsyncDB2Driver``."""
@@ -65,12 +80,3 @@ class DB2AsyncDriver(_DB2DriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = DB2AsyncDataDictionary
-
-    async def create_savepoint(self, name: str) -> None:
-        """Create a Db2 savepoint asynchronously via native hook or ``SAVEPOINT`` SQL."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"SAVEPOINT {valid} ON ROLLBACK RETAIN CURSORS")

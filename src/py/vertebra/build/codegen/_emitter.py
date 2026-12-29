@@ -2,7 +2,7 @@
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.build.codegen._ir import (
@@ -13,6 +13,8 @@ from vertebra.build.codegen._ir import (
     NamedTypeRef,
     ObjectType,
     PrimitiveType,
+    RawType,
+    StreamType,
     TupleType,
     TypeNode,
     UnionType,
@@ -29,13 +31,309 @@ if TYPE_CHECKING:
     from vertebra.build.codegen.metadata import RouteMetadata
 
 __all__ = (
+    "CHANNEL_PATH_PARAM_RE",
     "SchemaEmitter",
     "_BaseValidatorEmitter",
     "allocate_safe_ts_identifier",
+    "extract_path_params",
     "format_ts_property_key",
+    "render_path_params_ts",
+    "render_ts_path_interpolation_runtime",
+    "render_type_node_ts",
     "sanitize_ts_identifier",
     "unwrap_annotated",
 )
+
+_BASE_PATH_PARAM_SOURCE = (
+    r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
+    r"|<([A-Za-z0-9_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
+    r"|:([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
+)
+_CHANNEL_PATH_PARAM_SOURCE = _BASE_PATH_PARAM_SOURCE + r"|\*([A-Za-z_][A-Za-z0-9_]*)(?=/|$)"
+_PATH_PARAM_RE = re.compile(_BASE_PATH_PARAM_SOURCE)
+CHANNEL_PATH_PARAM_RE = re.compile(_CHANNEL_PATH_PARAM_SOURCE)
+_ROUTE_NUMERIC_PARAM_TYPES: frozenset[str] = frozenset({"int", "i64", "u64", "float", "f64", "number"})
+_BOOLEAN_PARAM_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
+_TS_ROUTE_PARAM_PATTERN = _BASE_PATH_PARAM_SOURCE.replace("/", r"\/")
+_TS_CHANNEL_PARAM_PATTERN = _CHANNEL_PATH_PARAM_SOURCE.replace("/", r"\/")
+
+
+def extract_path_params(
+    path: str,
+    *,
+    include_bare_star: bool = False,
+    numeric_types: frozenset[str] = _ROUTE_NUMERIC_PARAM_TYPES,
+) -> list[tuple[str, str]]:
+    """Extract ordered unique ``(param_name, ts_type)`` pairs from a URL or channel path template."""
+    pattern = CHANNEL_PATH_PARAM_RE if include_bare_star else _PATH_PARAM_RE
+    params: dict[str, str] = {}
+    for match in pattern.finditer(path):
+        curly_name = match.group(2)
+        curly_type = match.group(3)
+        angle_type = match.group(4)
+        angle_name = match.group(5)
+        colon_name = match.group(6)
+        bare_star_name = match.group(7) if include_bare_star else None
+        if colon_name and match.start() > 0 and path[match.start() - 1] != "/":
+            continue
+        if bare_star_name and match.start() > 0 and path[match.start() - 1] != "/":
+            continue
+        name = curly_name or angle_name or colon_name or bare_star_name
+        if not name:
+            continue
+        raw_type = (curly_type or (angle_type[:-1] if angle_type else "") or "").lower()
+        if raw_type in numeric_types:
+            ts_type = "number"
+        elif raw_type in _BOOLEAN_PARAM_TYPES:
+            ts_type = "boolean"
+        else:
+            ts_type = "string"
+        params.setdefault(name, ts_type)
+    return list(params.items())
+
+
+def render_path_params_ts(params: Sequence[tuple[str, str]]) -> str:
+    """Render a readonly TypeScript parameter object type (or ``Record<never, never>``)."""
+    if not params:
+        return "Record<never, never>"
+    fields = "; ".join(f"readonly {format_ts_property_key(name)}: {ts_type}" for name, ts_type in params)
+    return f"{{ {fields} }}"
+
+
+def render_ts_path_interpolation_runtime(
+    *,
+    pattern_name: str,
+    decode_fn_name: str,
+    interpolate_fn_name: str,
+    query_fn_name: str,
+    query_type: str,
+    param_label: str,
+    missing_context: str,
+    traversal_detail: str,
+    include_bare_star: bool = False,
+    expand_query_arrays: bool = False,
+    multiline_pattern_decl: bool = False,
+) -> tuple[str, ...]:
+    """Emit shared TypeScript parameter interpolation, traversal checks, and query-encoding helpers."""
+    ts_pattern = _TS_CHANNEL_PARAM_PATTERN if include_bare_star else _TS_ROUTE_PARAM_PATTERN
+    pattern_lines = (
+        (f"const {pattern_name} =", f"  /{ts_pattern}/g;")
+        if multiline_pattern_decl
+        else (f"const {pattern_name} = /{ts_pattern}/g;",)
+    )
+    bare_star_arg = ("      bareStarName: string | undefined,",) if include_bare_star else ()
+    prefix_guard = (
+        '      if ((colonName || bareStarName) && offset > 0 && full[offset - 1] !== "/") {'
+        if include_bare_star
+        else '      if (colonName && offset > 0 && full[offset - 1] !== "/") {'
+    )
+    param_name_line = (
+        '      const paramName = curlyName ?? angleName ?? colonName ?? bareStarName ?? "";'
+        if include_bare_star
+        else '      const paramName = curlyName ?? angleName ?? colonName ?? "";'
+    )
+    catch_all_line = (
+        '      const isCatchAll = star === "*" || Boolean(bareStarName) || curlyType === "path" || angleType === "path:";'
+        if include_bare_star
+        else '      const isCatchAll = star === "*" || curlyType === "path" || angleType === "path:";'
+    )
+    empty_catchall_lines = (
+        (
+            "        if (raw.length === 0) {",
+            f'          throw new Error(`Invalid {param_label} "${{paramName}}": empty value is not allowed`);',
+            "        }",
+        )
+        if include_bare_star
+        else ()
+    )
+    query_loop_lines = (
+        (
+            "    if (Array.isArray(v)) {",
+            "      for (const item of v) {",
+            "        if (item === undefined || item === null) continue;",
+            "        pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);",
+            "      }",
+            "    } else {",
+            "      pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",
+            "    }",
+        )
+        if expand_query_arrays
+        else ("    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);",)
+    )
+    return (
+        *pattern_lines,
+        "",
+        f"function {decode_fn_name}(value: string): string {{",
+        "  try {",
+        "    return decodeURIComponent(value);",
+        "  } catch {",
+        "    return value;",
+        "  }",
+        "}",
+        "",
+        f"function {interpolate_fn_name}(",
+        "  template: string,",
+        "  params?: Readonly<Record<string, string | number | boolean>>,",
+        "): string {",
+        "  return template.replace(",
+        f"    {pattern_name},",
+        "    (",
+        "      match: string,",
+        "      star: string | undefined,",
+        "      curlyName: string | undefined,",
+        "      curlyType: string | undefined,",
+        "      angleType: string | undefined,",
+        "      angleName: string | undefined,",
+        "      colonName: string | undefined,",
+        *bare_star_arg,
+        "      offset: number,",
+        "      full: string,",
+        "    ): string => {",
+        prefix_guard,
+        "        return match;",
+        "      }",
+        param_name_line,
+        "      if (!params || !Object.hasOwn(params, paramName)) {",
+        f'        throw new Error(`Missing required {param_label} "${{paramName}}"{missing_context}"${{template}}"`);',
+        "      }",
+        "      const rawValue = params[paramName];",
+        "      if (rawValue === undefined || rawValue === null) {",
+        f'        throw new Error(`Missing required {param_label} "${{paramName}}"{missing_context}"${{template}}"`);',
+        "      }",
+        "      const raw = String(rawValue);",
+        catch_all_line,
+        "      if (isCatchAll) {",
+        *empty_catchall_lines,
+        "        const segments: string[] = [];",
+        '        for (const segment of raw.split("/")) {',
+        "          if (segment.length === 0) {",
+        f'            throw new Error(`Invalid {param_label} "${{paramName}}": empty segment is not allowed`);',
+        "          }",
+        f"          const decoded = {decode_fn_name}(segment);",
+        "          if (",
+        '            segment === "." ||',
+        '            segment === ".." ||',
+        '            decoded === "." ||',
+        '            decoded === ".." ||',
+        '            decoded.includes("/") ||',
+        '            segment.includes("\\\\") ||',
+        '            segment.includes("\\0") ||',
+        '            decoded.includes("\\\\") ||',
+        '            decoded.includes("\\0")',
+        "          ) {",
+        f'            throw new Error(`Invalid {param_label} "${{paramName}}": {traversal_detail}`);',
+        "          }",
+        "          segments.push(encodeURIComponent(segment));",
+        "        }",
+        '        return segments.join("/");',
+        "      }",
+        f"      const decoded = {decode_fn_name}(raw);",
+        "      if (",
+        "        raw.length === 0 ||",
+        '        raw === "." ||',
+        '        raw === ".." ||',
+        '        decoded === "." ||',
+        '        decoded === ".." ||',
+        '        raw.includes("/") ||',
+        '        decoded.includes("/") ||',
+        '        raw.includes("\\\\") ||',
+        '        raw.includes("\\0") ||',
+        '        decoded.includes("\\\\") ||',
+        '        decoded.includes("\\0")',
+        "      ) {",
+        f'        throw new Error(`Invalid {param_label} "${{paramName}}": "${{raw}}"`);',
+        "      }",
+        "      return encodeURIComponent(raw);",
+        "    },",
+        "  );",
+        "}",
+        "",
+        f"function {query_fn_name}(",
+        "  url: string,",
+        f"  query?: Readonly<Record<string, {query_type}>>,",
+        "): string {",
+        "  if (!query) {",
+        "    return url;",
+        "  }",
+        "  const pairs: string[] = [];",
+        "  for (const [k, v] of Object.entries(query)) {",
+        "    if (v === undefined || v === null) continue;",
+        *query_loop_lines,
+        "  }",
+        '  return pairs.length > 0 ? `${url}?${pairs.join("&")}` : url;',
+        "}",
+    )
+
+
+def render_type_node_ts(
+    node: TypeNode,
+    *,
+    fallback_type: str = "unknown",
+    named_ref: Callable[[str], str] | None = None,
+    object_ref: Callable[[ObjectType], str | None] | None = None,
+    readonly_fields: bool = False,
+    sort_fields: bool = False,
+    empty_object: str | None = None,
+    optional_field: Callable[[ObjectType, str], bool] | None = None,
+    paren_union_in_array: bool = True,
+    paren_union_str: bool = False,
+    generic_override: Callable[[GenericType, Callable[[TypeNode], str]], str | None] | None = None,
+    recurse_stream: bool = True,
+) -> str:
+    """Render a ``TypeNode`` IR tree into a TypeScript type expression."""
+
+    def _render(cur: TypeNode) -> str:
+        if isinstance(cur, AnnotatedType):
+            return _render(cur.base)
+        if isinstance(cur, UnknownType):
+            return fallback_type
+        if isinstance(cur, NamedTypeRef):
+            return named_ref(cur.name) if named_ref is not None else cur.name
+        if isinstance(cur, PrimitiveType):
+            return cur.kind
+        if isinstance(cur, LiteralType):
+            return cur.to_typescript()
+        if isinstance(cur, RawType):
+            return cur.typescript
+        if isinstance(cur, ObjectType):
+            if object_ref is not None:
+                ref = object_ref(cur)
+                if ref is not None:
+                    return ref
+            if empty_object is not None and not cur.fields:
+                return empty_object
+            prefix = "readonly " if readonly_fields else ""
+            field_names = sorted(cur.fields) if sort_fields else cur.fields
+            parts = ["{"]
+            for field_name in field_names:
+                field_type = cur.fields[field_name]
+                is_opt = (
+                    optional_field(cur, field_name) if optional_field is not None else field_name in cur.optional_fields
+                )
+                opt_mark = "?" if is_opt else ""
+                parts.append(f"{prefix}{format_ts_property_key(field_name)}{opt_mark}: {_render(field_type)};")
+            parts.append("}")
+            return " ".join(parts)
+        if isinstance(cur, ArrayType):
+            inner = _render(cur.item)
+            if (paren_union_str and " | " in inner) or (paren_union_in_array and isinstance(cur.item, UnionType)):
+                return f"({inner})[]"
+            return f"{inner}[]"
+        if isinstance(cur, TupleType):
+            return f"[{', '.join(_render(item) for item in cur.items)}]"
+        if isinstance(cur, UnionType):
+            return " | ".join(_render(variant) for variant in cur.variants)
+        if isinstance(cur, GenericType):
+            if generic_override is not None:
+                overridden = generic_override(cur, _render)
+                if overridden is not None:
+                    return overridden
+            return f"{cur.name}<{', '.join(_render(param) for param in cur.params)}>"
+        if isinstance(cur, StreamType):
+            return f"AsyncIterable<{_render(cur.item)}>" if recurse_stream else cur.to_typescript()
+        return cur.to_typescript()
+
+    return _render(node)
 
 
 def format_ts_property_key(name: str) -> str:
@@ -404,52 +702,33 @@ class _BaseValidatorEmitter(SchemaEmitter):
         recursive_defaults: Mapping[str, bool],
     ) -> str:
         """Render a TypeScript type expression for a structural alias, mapping recursive refs appropriately."""
-        if isinstance(node, AnnotatedType):
-            return self._structural_ts(node.base, input_mode=input_mode, recursive_defaults=recursive_defaults)
-        if isinstance(node, NamedTypeRef):
-            return self._structural_named_ref(node.name, input_mode=input_mode, recursive_defaults=recursive_defaults)
-        if isinstance(node, ObjectType):
-            if node.name and node.name in self._declared:
-                return self._structural_named_ref(
-                    node.name, input_mode=input_mode, recursive_defaults=recursive_defaults
-                )
-            parts = ["{"]
-            for field_name, field_type in node.fields.items():
-                is_opt = (
-                    field_name in node.optional_fields or field_name in node.defaults
-                    if input_mode
-                    else field_name in node.optional_fields and field_name not in node.defaults
-                )
-                opt_mark = "?" if is_opt else ""
-                field_ts = self._structural_ts(field_type, input_mode=input_mode, recursive_defaults=recursive_defaults)
-                parts.append(f"{format_ts_property_key(field_name)}{opt_mark}: {field_ts};")
-            parts.append("}")
-            return " ".join(parts)
-        if isinstance(node, ArrayType):
-            inner = self._structural_ts(node.item, input_mode=input_mode, recursive_defaults=recursive_defaults)
-            return f"({inner})[]" if isinstance(node.item, UnionType) else f"{inner}[]"
-        if isinstance(node, TupleType):
-            rendered_items = (
-                self._structural_ts(i, input_mode=input_mode, recursive_defaults=recursive_defaults) for i in node.items
-            )
-            return f"[{', '.join(rendered_items)}]"
-        if isinstance(node, UnionType):
-            return " | ".join(
-                self._structural_ts(v, input_mode=input_mode, recursive_defaults=recursive_defaults)
-                for v in node.variants
-            )
-        if isinstance(node, GenericType):
-            if node.name in {"Set", "ReadonlySet"} and node.params:
-                inner = self._structural_ts(
-                    node.params[0], input_mode=input_mode, recursive_defaults=recursive_defaults
-                )
-                return f"Set<{inner}>"
-            if node.name == "Record" and len(node.params) == 2:
-                k = self._structural_ts(node.params[0], input_mode=input_mode, recursive_defaults=recursive_defaults)
-                v = self._structural_ts(node.params[1], input_mode=input_mode, recursive_defaults=recursive_defaults)
-                return f"Record<{k}, {v}>"
-            return node.to_typescript()
-        return node.to_typescript()
+
+        def _named(name: str) -> str:
+            return self._structural_named_ref(name, input_mode=input_mode, recursive_defaults=recursive_defaults)
+
+        def _obj_ref(cur: ObjectType) -> str | None:
+            return _named(cur.name) if cur.name and cur.name in self._declared else None
+
+        def _is_opt(cur: ObjectType, field_name: str) -> bool:
+            if input_mode:
+                return field_name in cur.optional_fields or field_name in cur.defaults
+            return field_name in cur.optional_fields and field_name not in cur.defaults
+
+        def _generic(cur: GenericType, render: Callable[[TypeNode], str]) -> str:
+            if cur.name in {"Set", "ReadonlySet"} and cur.params:
+                return f"Set<{render(cur.params[0])}>"
+            if cur.name == "Record" and len(cur.params) == 2:
+                return f"Record<{render(cur.params[0])}, {render(cur.params[1])}>"
+            return cur.to_typescript()
+
+        return render_type_node_ts(
+            node,
+            named_ref=_named,
+            object_ref=_obj_ref,
+            optional_field=_is_opt,
+            generic_override=_generic,
+            recurse_stream=False,
+        )
 
     def _emit_type_alias(self, name: str) -> str:
         return f"export type {name} = {self._infer_type}<typeof {name}Schema>;"

@@ -24,6 +24,7 @@ from vertebra.framework.security.principal import (
     JWKSUnavailableError,
     NoCredentials,
     Principal,
+    SecurityContext,
 )
 from vertebra.framework.security.surface import (
     _decode_request_raw_path,
@@ -36,6 +37,7 @@ from vertebra.utils.concurrency import run_sync
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
+    from vertebra.di import DependencyKey, Provider
     from vertebra.framework.security.plugin.core import SecurityPlugin
 
 __all__ = (
@@ -53,6 +55,7 @@ __all__ = (
     "authenticate_cookie_jwt_sync",
     "authenticate_iap_by_name",
     "challenge_headers",
+    "collect_guard_security_keys",
     "enforce_security_epoch_async",
     "evaluate_mechanisms_async",
     "evaluate_mechanisms_sync",
@@ -832,6 +835,17 @@ def _coerce_resolved_identity(principal: Principal[Any], resolved: Any) -> Princ
     if isinstance(resolved, Principal):
         return resolved
     return msgspec.structs.replace(principal, user=resolved)
+
+
+def collect_guard_security_keys(providers: "Mapping[DependencyKey, Provider]") -> "list[DependencyKey]":
+    """Return the first non-seed security provider key consulted when evaluating security guards."""
+    candidates: tuple[DependencyKey, ...] = (Principal, "principal")
+    candidates = (SecurityContext, "security_context", *candidates)
+    for key in candidates:
+        provider = providers.get(key)
+        if provider is not None and not provider.is_seed:
+            return [key]
+    return []
 
 
 def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | None:

@@ -15,7 +15,7 @@ plan_revision: 1
 plan_commit: 6c2bf6a
 state_revision: 2
 current_task: null
-last_reviewed_commit: null
+last_reviewed_commit: "167052ec0"
 generated:
   by: agent:antigravity
   at: "2026-12-28T15:15:00Z"
@@ -92,4 +92,4 @@ Chapter 1 delivers all correctness fixes on `feat/hot-path-debloat` before perfo
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Chapter 1 complete; ready for PR #1 review.
+- Chapter 1 complete on branch `feat/hot-path-debloat` (`167052ec0`, PR [#683](https://github.com/cofin/vertebra/pull/683)).

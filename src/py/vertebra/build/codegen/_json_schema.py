@@ -19,12 +19,8 @@ from vertebra.build.codegen._ir import (
     UnionType,
     UnknownType,
 )
-from vertebra.build.codegen.markers import (
-    BodyKwarg,
-    Dependency,
-    ParameterKwarg,
-    ParameterLocation,
-)
+from vertebra.di import Dependency
+from vertebra.framework.params import BodyKwarg, ParameterKwarg, ParameterLocation
 from vertebra.framework.params.markers import _Location, _SkipValidation
 from vertebra.typing import UNSET, Empty
 

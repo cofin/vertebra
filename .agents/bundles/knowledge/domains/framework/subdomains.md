@@ -115,8 +115,8 @@ sources:
     resource: repo:src/py/vertebra/extensions/broker/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/broker/plugin.py)"
   - id: src-extensions-grpc-plugin-py
-    resource: repo:src/py/vertebra/extensions/grpc/plugin.py
-    title: "gRPC InitPlugin integration (src/py/vertebra/extensions/grpc/plugin.py)"
+    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin
+    title: "gRPC InitPlugin integration (src/py/vertebra/extensions/grpc/registry.py)"
   - id: src-extensions-web-state-py
     resource: repo:src/py/vertebra/extensions/web/state.py
     title: "Shared Starlette and FastAPI app.state, channels, and storage helpers (src/py/vertebra/extensions/web/state.py)"
@@ -130,8 +130,8 @@ sources:
     resource: repo:src/py/vertebra/extensions/web/docs.py
     title: "Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal mounting (src/py/vertebra/extensions/web/docs.py)"
   - id: src-extensions-litestar-mcp-init-py
-    resource: repo:src/py/vertebra/extensions/litestar/mcp/__init__.py
-    title: "Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py)"
+    resource: repo:src/py/vertebra/extensions/litestar/mcp.py
+    title: "Python implementation module (src/py/vertebra/extensions/litestar/mcp.py)"
   - id: src-extensions-litestar-plugin-py
     resource: repo:src/py/vertebra/extensions/litestar/plugin.py
     title: "Python implementation module (src/py/vertebra/extensions/litestar/plugin.py)"
@@ -212,7 +212,7 @@ sources:
 
 ## 3. Agent Protocols (`vertebra.agent`, `litestar-mcp`) & Background Infrastructure (`queues`, `channels`, `stores`, `email`)
 
-- **Native `vertebra.agent.{mcp,a2a}` & Optional Litestar Integration (`litestar-mcp`)**: `vertebra.framework` does not export `mcp` or `a2a` subdomains; native MCP (`2026-07-28`) and A2A (`1.0`) protocol harnesses live in [`vertebra.agent`](../../../../../src/py/vertebra/agent/__init__.py)[^src-agent-init-py] (`MCPCore`, `ToolRegistry`, `A2AService`, `AgentPlugin`; see [MCP & A2A Protocol Harness](../agent/mcp-and-a2a-protocol-harness.md)). Litestar applications integrate optionally through [`vertebra.extensions.litestar.mcp`](../../../../../src/py/vertebra/extensions/litestar/mcp/__init__.py)[^src-extensions-litestar-mcp-init-py] (`create_mcp_plugin`, `JSONRPCFrameClassifier`, `ObjectStoreSkillSource`, `WellKnownAgentCardOffload` over `litestar-mcp` `LitestarMCP` / `LitestarA2A`), discovered by [`VertebraPlugin`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] (`mcp_endpoint`, `a2a_endpoint`) and paired with Rust's [`WellKnownDiscoveryCache`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs] (`/.well-known/agent-card.json`, `/.well-known/mcp.json`, `/.well-known/oauth-protected-resource`).
+- **Native `vertebra.agent.{mcp,a2a}` & Optional Litestar Integration (`litestar-mcp`)**: `vertebra.framework` does not export `mcp` or `a2a` subdomains; native MCP (`2026-07-28`) and A2A (`1.0`) protocol harnesses live in [`vertebra.agent`](../../../../../src/py/vertebra/agent/__init__.py)[^src-agent-init-py] (`MCPCore`, `ToolRegistry`, `A2AService`, `AgentPlugin`; see [MCP & A2A Protocol Harness](../agent/mcp-and-a2a-protocol-harness.md)). Litestar applications integrate optionally through [`vertebra.extensions.litestar.mcp`](../../../../../src/py/vertebra/extensions/litestar/mcp.py)[^src-extensions-litestar-mcp-init-py] (`create_mcp_plugin`, `JSONRPCFrameClassifier`, `ObjectStoreSkillSource`, `WellKnownAgentCardOffload` over `litestar-mcp` `LitestarMCP` / `LitestarA2A`), discovered by [`VertebraPlugin`](../../../../../src/py/vertebra/extensions/litestar/plugin.py)[^src-extensions-litestar-plugin-py] (`mcp_endpoint`, `a2a_endpoint`) and paired with Rust's [`WellKnownDiscoveryCache`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs] (`/.well-known/agent-card.json`, `/.well-known/mcp.json`, `/.well-known/oauth-protected-resource`).
 - **[`queues`](../../../../../src/py/vertebra/framework/queues/__init__.py)[^src-framework-queues-init-py], [`realtime/channels.py`](../../../../../src/py/vertebra/framework/realtime/channels.py)[^src-framework-channels-py], [`stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py], [`email`](../../../../../src/py/vertebra/framework/email/__init__.py)[^src-framework-email-init-py]**: `QueueService`, `@task`, `TaskLane` (`CPU`/`IO`/`AGENT`), `TaskRetryPolicy`, and `CronSchedule`; `ChannelsBackend`; `KeyValueStore` and `NamespacedStore` (`key_prefix`-scoped `delete_all`, `PX` TTLs); `EmailService`, `EmailMessage`, and `EmailConfig` (`memory`, `smtp`, `resend`, `sendgrid`, `mailgun`, `ses`).
 - **[`vertebra.cache`](../../../../../src/py/vertebra/cache/__init__.py)[^src-cache-init-py]**: Framework-neutral store package exporting `SyncCacheStore`, `AsyncCacheStore`, and `CacheStats` lazily with zero ORM or extension imports. Stores accept `bytes` values, return `None` on miss, isolate `clear()` and `delete_prefix()` by `key_prefix`, and support `memory://`, `shm://`, `valkey(s)://`, `redis(s)://`, `s3://`, `gs://`, `az://`, `r2://`, `oci://`, and `file://` URLs.
 
@@ -235,7 +235,7 @@ sources:
 | `AgentPlugin` | [`agent/plugin.py`](../../../../../src/py/vertebra/agent/plugin.py)[^src-agent-plugin-py] | `InitPlugin`, `ReceiveRoutePlugin` | Configures `AppConfig` state and `TypeDependency` providers for `AgentRuntime`, plus `MCPCore` when `mcp` is configured and `A2AService` when `a2a` is configured, registers `tools=[...]` (`@tool`, `PromptEntry`, `ResourceEntry`, `ToolProvider`), and mounts native protocols through `on_app_ready`. |
 | `CodegenPlugin` | [`build/codegen/plugin.py`](../../../../../src/py/vertebra/build/codegen/plugin.py)[^src-build-codegen-plugin-py] | `InitPlugin` | Installs `CodegenConfig` under `state["codegen"]` across Vertebra and Litestar `AppConfig` instances and runs `emit_all` for TypeScript, Zod, Valibot, OpenAPI, Protobuf, and procedure outputs. |
 | `BrokerPlugin` | [`extensions/broker/plugin.py`](../../../../../src/py/vertebra/extensions/broker/plugin.py)[^src-extensions-broker-plugin-py] | `InitPlugin` | Wires `SyncBrokerTransport` / `AsyncBrokerTransport` and metrics state into Vertebra or Litestar `AppConfig`, composes order-independently with `ZPagesPlugin`, and records `DbPoolRecorder` telemetry. |
-| `GrpcPlugin` | [`extensions/grpc/plugin.py`](../../../../../src/py/vertebra/extensions/grpc/plugin.py)[^src-extensions-grpc-plugin-py] | `InitPlugin` | Registers `GrpcServiceRegistry`, `@grpc_method` handlers, native protobuf routes, optional ASGI mounts, and `TypeDependency[GrpcServiceRegistry]` providers on `Vertebra`. |
+| `GrpcPlugin` | [`extensions/grpc/registry.py`](../../../../../src/py/vertebra/extensions/grpc/registry.py)[^src-extensions-grpc-plugin-py] | `InitPlugin` | Registers `GrpcServiceRegistry`, `@grpc_method` handlers, native protobuf routes, optional ASGI mounts, and `TypeDependency[GrpcServiceRegistry]` providers on `Vertebra`. |
 
 ## Passkeys and native OAuth
 
@@ -325,12 +325,12 @@ The browser passkey integration fixture uses a Chromium virtual authenticator fo
 [^src-agent-plugin-py]: `src/py/vertebra/agent/plugin.py` — Python implementation module (src/py/vertebra/agent/plugin.py).
 [^src-build-codegen-plugin-py]: `src/py/vertebra/build/codegen/plugin.py` — Python implementation module (src/py/vertebra/build/codegen/plugin.py).
 [^src-extensions-broker-plugin-py]: `src/py/vertebra/extensions/broker/plugin.py` — Python implementation module (src/py/vertebra/extensions/broker/plugin.py).
-[^src-extensions-grpc-plugin-py]: `src/py/vertebra/extensions/grpc/plugin.py` — `GrpcPlugin` `InitPlugin` integration.
+[^src-extensions-grpc-plugin-py]: `src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin` — `GrpcPlugin` `InitPlugin` integration.
 [^src-extensions-web-state-py]: `src/py/vertebra/extensions/web/state.py` — Shared Starlette and FastAPI `app.state`, channels, and storage helpers.
 [^src-extensions-web-offload-py]: `src/py/vertebra/extensions/web/offload.py` — Shared ASGI middleware, static mount, and OpenAPI offload helpers.
 [^src-extensions-web-vite-py]: `src/py/vertebra/extensions/web/vite.py` — Shared Vite and Inertia extension base for Starlette and FastAPI.
 [^src-extensions-web-docs-py]: `src/py/vertebra/extensions/web/docs.py` — Shared Starlette and FastAPI OpenAPI/AsyncAPI docs portal mounting.
-[^src-extensions-litestar-mcp-init-py]: `src/py/vertebra/extensions/litestar/mcp/__init__.py` — Python implementation module (src/py/vertebra/extensions/litestar/mcp/__init__.py).
+[^src-extensions-litestar-mcp-init-py]: `src/py/vertebra/extensions/litestar/mcp.py` — Python implementation module (src/py/vertebra/extensions/litestar/mcp.py).
 [^src-extensions-litestar-plugin-py]: `src/py/vertebra/extensions/litestar/plugin.py` — Python implementation module (src/py/vertebra/extensions/litestar/plugin.py).
 [^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust implementation module (src/rs/vertebra-http/src/discovery.rs).
 [^src-framework-expiry-py]: `src/py/vertebra/framework/expiring_store.py` — `ExpiringStore` with heap-ordered reclamation, capacity rejection, and matched `take`.

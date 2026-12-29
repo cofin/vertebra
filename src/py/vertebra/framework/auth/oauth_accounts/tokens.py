@@ -4,9 +4,14 @@ from datetime import UTC, datetime
 
 import msgspec
 
-from vertebra.framework.auth._common import aware_utc, is_strict_text
 from vertebra.framework.auth.oauth import ProviderTokenSet
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
 __all__ = (

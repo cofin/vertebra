@@ -112,19 +112,6 @@ from vertebra.extensions.fastapi.fastpath import (
     CompiledRoute,
     dispatch_handler_direct,
 )
-from vertebra.extensions.fastapi.queues import (
-    QueueService as FastAPIQueueService,
-)
-from vertebra.extensions.fastapi.queues import (
-    attach_queue_service as attach_fastapi_queue_service,
-)
-from vertebra.extensions.fastapi.queues import (
-    get_queue_service as get_fastapi_queue_service,
-)
-from vertebra.extensions.fastapi.queues import (
-    queue_lifespan as fastapi_queue_lifespan,
-)
-from vertebra.extensions.fastapi.router import extract_routes
 from vertebra.extensions.flask import VertebraPlugin as FlaskVertebraPlugin
 from vertebra.extensions.flask import vertebra_route
 from vertebra.extensions.litestar.fastpath import (
@@ -135,9 +122,22 @@ from vertebra.extensions.litestar.router import RouterTable as LitestarRouterTab
 from vertebra.extensions.starlette import VertebraPlugin as StarletteVertebraPlugin
 from vertebra.extensions.starlette.fastpath import serialize_buffered_response
 from vertebra.extensions.web import threadpool as _web_threadpool
+from vertebra.extensions.web.asgi_plugin import extract_fastapi_routes as extract_routes
 from vertebra.framework.app import Vertebra
 from vertebra.framework.frontend.vite import clear_vite_bridges
 from vertebra.framework.queues import MemoryQueueBackend, task
+from vertebra.framework.queues import (
+    QueueService as FastAPIQueueService,
+)
+from vertebra.framework.queues import (
+    attach_queue_service as attach_fastapi_queue_service,
+)
+from vertebra.framework.queues import (
+    get_queue_service as get_fastapi_queue_service,
+)
+from vertebra.framework.queues import (
+    queue_lifespan as fastapi_queue_lifespan,
+)
 from vertebra.server.mounts.spec import _instantiate_mount_runners
 from vertebra.server.routing.compiled import get_attached_fastpath, resolve_fastpath_provider
 from vertebra.server.routing.direct import attach_framework_fastpath
@@ -963,21 +963,9 @@ def test_fastapi_plugin_testclient_fastpath_direct_dispatch() -> None:
 @pytest.mark.parametrize(
     "submodule",
     [
-        "config",
         "plugin",
-        "offload",
-        "openapi",
-        "router",
         "fastpath",
-        "responses",
         "dependencies",
-        "channels",
-        "mcp",
-        "queues",
-        "security",
-        "storage",
-        "store",
-        "vite",
     ],
 )
 def test_fastapi_subprocess_import_isolation_and_missing_dependency(submodule: str) -> None:
@@ -2101,8 +2089,8 @@ def test_fastapi_fastpath_import_does_not_load_starlette_extension_and_registers
         "assert isinstance(initial_types, frozenset)\n"
         "assert 'vertebra.extensions.starlette' not in sys.modules\n"
         "assert 'vertebra.extensions.starlette.responses' not in sys.modules\n"
-        "responses_mod = importlib.import_module('vertebra.extensions.fastapi.responses')\n"
-        "json_cls = responses_mod.JSONResponse\n"
+        "fastapi_mod = importlib.import_module('vertebra.extensions.fastapi')\n"
+        "json_cls = fastapi_mod.JSONResponse\n"
         "resp = json_cls({'fast': True}, status_code=201)\n"
         "assert json_cls in fastpath_mod.BUFFERED_RESPONSE_TYPES\n"
         "fastpath_base = importlib.import_module('vertebra.extensions.web.fastpath_base')\n"
@@ -3053,3 +3041,20 @@ async def test_fastapi_top_level_max_body_size_disables_plain_route_bypass() -> 
     )
     assert limited.status == 413
     assert endpoint_calls == []
+
+
+def test_fastapi_vite_extension_skips_global_bridge_registration_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastAPI ViteExtension skips global bridge registration unless register_bridge=True."""
+    registered: list[str] = []
+    monkeypatch.setattr(
+        "vertebra.extensions.web.vite.register_vite_bridge",
+        lambda _bridge, *, name="default": registered.append(name),
+    )
+    app = FastAPI()
+    ext = ViteExtension(config=ViteConfig(asset_url="/static/"))
+    assert ext.init_app(app) is app
+    assert registered == []
+    assert ext.init_app(app, bridge_name="custom", register_bridge=True) is app
+    assert registered == ["custom"]

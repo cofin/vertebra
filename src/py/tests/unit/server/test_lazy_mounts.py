@@ -21,7 +21,7 @@ from vertebra.framework.middleware import CORSConfig
 from vertebra.server import worker as worker_module
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, partition_batch
 from vertebra.server.mounts import runners as mount_runners_module
-from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.runners import MountedAppRunner
 from vertebra.server.mounts.spec import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,

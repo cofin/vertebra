@@ -35,7 +35,7 @@ from vertebra.utils.module_loader import ensure_pyarrow
 if TYPE_CHECKING:
     from sqlspec.storage import StorageDestination, StorageFormat, StorageTelemetry
 
-    from vertebra.extensions.sqlspec.adapters.bigquery._typing import BigQueryDriverFeatures
+    from vertebra.extensions.sqlspec.adapters.bigquery.config import BigQueryDriverFeatures
 
 __all__ = (
     "BigQueryAsyncDriver",

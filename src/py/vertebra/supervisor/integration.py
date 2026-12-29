@@ -75,7 +75,7 @@ def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:
         or mod_name.startswith("starlette")
         or (hasattr(app, "user_middleware") and hasattr(app, "routes") and hasattr(app, "state"))
     ):
-        _ensure_asgi_plugin_integration(app, "vertebra.extensions.starlette.plugin", native=native)
+        _ensure_asgi_plugin_integration(app, "vertebra.extensions.web.asgi_plugin", native=native)
     elif _is_django_app(app, cls_name, mod_name):
         _ensure_django_integration(app, native=native)
     elif _is_flask_app(app):
@@ -244,11 +244,10 @@ def _get_configured_django_settings() -> Any:
 
 def _ensure_django_integration(app: Any, *, native: bool) -> None:
     """Attach or reuse a Django ``VertebraPlugin`` so middleware offloads export for ``vtb run``."""
-    config_mod = import_optional("vertebra.extensions.django.config")
     plugin_mod = import_optional("vertebra.extensions.django.plugin")
-    if config_mod is None or plugin_mod is None:
+    if plugin_mod is None:
         return
-    config_cls = config_mod.VertebraConfig
+    config_cls = plugin_mod.VertebraConfig
     plugin_cls = plugin_mod.VertebraPlugin
 
     plugin = getattr(app, "__vertebra_django_plugin__", None)
@@ -324,7 +323,7 @@ def _enter_framework_lifespans(
     for framework_cls, mod_prefix, plugin_path, fn_name, pass_path in (
         ("Litestar", "litestar", "vertebra.extensions.litestar.plugin", "enter_litestar_server_lifespan", True),
         ("FastAPI", "fastapi", "vertebra.extensions.fastapi.plugin", "enter_fastapi_server_lifespan", False),
-        ("Starlette", "starlette", "vertebra.extensions.starlette.plugin", "enter_starlette_server_lifespan", False),
+        ("Starlette", "starlette", "vertebra.extensions.web.asgi_plugin", "enter_starlette_server_lifespan", False),
     ):
         if cls_name == framework_cls or mod_name.startswith(mod_prefix):
             plugin_mod = import_optional(plugin_path)

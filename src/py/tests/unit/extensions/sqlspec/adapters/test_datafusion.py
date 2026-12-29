@@ -20,18 +20,16 @@ from tests._support import enter_context, settle
 from tests._support.sql import RecordingAsyncConn, RecordingSyncConn
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.driver import DataFusionEngine
-from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
+from vertebra.extensions.sqlspec.adapters.datafusion.config import (
+    DataFusionAsyncConfig,
     DataFusionAsyncConnectionContext,
     DataFusionAsyncSessionContext,
     DataFusionConnectionParams,
     DataFusionDriverFeatures,
     DataFusionPoolParams,
+    DataFusionSyncConfig,
     DataFusionSyncConnectionContext,
     DataFusionSyncSessionContext,
-)
-from vertebra.extensions.sqlspec.adapters.datafusion.config import (
-    DataFusionAsyncConfig,
-    DataFusionSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     build_connection_config,

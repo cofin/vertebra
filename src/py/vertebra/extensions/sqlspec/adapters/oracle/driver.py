@@ -1,23 +1,19 @@
 """Oracle synchronous and asynchronous SQLSpec drivers over Vertebra native Oracle."""
 
 import inspect
+import logging
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, overload
 
 from sqlspec import SQLResult
 from sqlspec.core import SQL, ParameterStyle, StatementConfig
-from sqlspec.driver import validate_savepoint_name
 from sqlspec.exceptions import DialectNotSupportedError
 from sqlspec.storage import StorageBridgeJob
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.oracle.core import OracleCore
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec.adapters.oracle._typing import (
-    OracleAsyncSessionlessTransactionContext,
-    OracleSyncSessionlessTransactionContext,
-)
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
     apply_oracle_transaction_priority,
     apply_oracle_transaction_priority_async,
@@ -32,16 +28,26 @@ from vertebra.extensions.sqlspec.adapters.oracle.data_dictionary import (
 )
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver, callable_accepts_param
 from vertebra.extensions.sqlspec.driver.projection import JsonMode, WireFormat, raw_result, validate_projection
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional_attr
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     from sqlspec.builder import QueryBuilder
     from sqlspec.core import StatementFilter
     from sqlspec.core.statement import Statement
     from sqlspec.driver import ExecutionResult
     from sqlspec.typing import StatementParameters
 
-__all__ = ("OracleAsyncDriver", "OracleSyncDriver")
+__all__ = (
+    "OracleAsyncDriver",
+    "OracleAsyncSessionlessTransactionContext",
+    "OracleSyncDriver",
+    "OracleSyncSessionlessTransactionContext",
+)
+
+_logger = logging.getLogger(__name__)
 
 
 class _OracleDriverMixin:
@@ -53,6 +59,11 @@ class _OracleDriverMixin:
     _cache_hit_supports_list_names: ClassVar[bool] = True
     _enable_raw_select_executor: ClassVar[bool] = True
     _execution_parameter_style: ClassVar[ParameterStyle | None] = ParameterStyle.NAMED_COLON
+    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
+        "SAVEPOINT {name}",
+        "",
+        "ROLLBACK TO SAVEPOINT {name}",
+    )
 
     if TYPE_CHECKING:
         connection: Any
@@ -267,7 +278,7 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         defer_round_trip: bool = True,
         resume: bool = False,
         rollback_on_error: bool = True,
-    ) -> OracleSyncSessionlessTransactionContext:
+    ) -> "OracleSyncSessionlessTransactionContext":
         """Scope a synchronous Oracle 26ai sessionless transaction and suspend on clean exit."""
         return OracleSyncSessionlessTransactionContext(
             self,
@@ -423,22 +434,6 @@ class OracleSyncDriver(_OracleDriverMixin, BaseSyncDriver):
         self._check_pending_exception(exc_handler)
         return self._build_arrow_load_job(table, rows_processed, telemetry)
 
-    def create_savepoint(self, name: str) -> None:
-        """Create an Oracle transaction savepoint via native driver hook or `SAVEPOINT` SQL."""
-        valid = validate_savepoint_name(name)
-        savepoint_fn = getattr(self.connection, "savepoint", None)
-        if callable(savepoint_fn):
-            savepoint_fn(valid)
-            return
-        self.connection.execute(f"SAVEPOINT {valid}")
-
-    def release_savepoint(self, name: str) -> None:
-        """Validate Oracle savepoint name (`RELEASE SAVEPOINT` is a no-op on Oracle)."""
-        valid = validate_savepoint_name(name)
-        release_fn = getattr(self.connection, "release_savepoint", None)
-        if callable(release_fn):
-            release_fn(valid)
-
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind Oracle session VPD context via `DBMS_SESSION` or package proc and return predicate SQL."""
         sql, params = self._build_tenant_context(predicate)
@@ -584,7 +579,7 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         defer_round_trip: bool = True,
         resume: bool = False,
         rollback_on_error: bool = True,
-    ) -> OracleAsyncSessionlessTransactionContext:
+    ) -> "OracleAsyncSessionlessTransactionContext":
         """Scope an asynchronous Oracle 26ai sessionless transaction and suspend on clean exit."""
         return OracleAsyncSessionlessTransactionContext(
             self,
@@ -740,22 +735,6 @@ class OracleAsyncDriver(_OracleDriverMixin, BaseAsyncDriver):
         self._check_pending_exception(exc_handler)
         return self._build_arrow_load_job(table, rows_processed, telemetry)
 
-    async def create_savepoint(self, name: str) -> None:
-        """Create an asynchronous Oracle transaction savepoint."""
-        valid = validate_savepoint_name(name)
-        savepoint_fn = getattr(self.connection, "savepoint", None)
-        if callable(savepoint_fn):
-            await cast("Any", savepoint_fn)(valid)
-            return
-        await self.connection.execute(f"SAVEPOINT {valid}")
-
-    async def release_savepoint(self, name: str) -> None:
-        """Validate Oracle savepoint name asynchronously."""
-        valid = validate_savepoint_name(name)
-        release_fn = getattr(self.connection, "release_savepoint", None)
-        if callable(release_fn):
-            await cast("Any", release_fn)(valid)
-
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind Oracle VPD context and return tenant predicate SQL."""
         sql, params = self._build_tenant_context(predicate)
@@ -876,3 +855,132 @@ def _normalize_sessionless_txid(txid: Any, fallback: bytes | None = None) -> byt
     if fallback is not None:
         return fallback
     return b""
+
+
+class _OracleSessionlessTransactionContextBase:
+    """Shared validation and state for sync/async Oracle 26ai sessionless transaction contexts."""
+
+    __slots__ = ("_defer_round_trip", "_driver", "_resume", "_rollback_on_error", "_timeout", "_transaction_id")
+
+    def __init__(
+        self,
+        driver: Any,
+        *,
+        transaction_id: str | bytes | None = None,
+        timeout: int = 60,
+        defer_round_trip: bool = True,
+        resume: bool = False,
+        rollback_on_error: bool = True,
+    ) -> None:
+        """Validate sessionless transaction parameters and bind target driver."""
+        raw_resume: Any = resume
+        raw_rollback: Any = rollback_on_error
+        if not isinstance(raw_resume, bool) or not isinstance(raw_rollback, bool):
+            msg = "resume and rollback_on_error must be bool"
+            raise ImproperConfigurationError(msg)
+        self._transaction_id = validate_sessionless_transaction_args(
+            transaction_id, timeout=timeout, is_resume=resume, defer_round_trip=defer_round_trip
+        )
+        self._driver = driver
+        self._timeout = timeout
+        self._defer_round_trip = defer_round_trip
+        self._resume = resume
+        self._rollback_on_error = rollback_on_error
+
+
+class OracleSyncSessionlessTransactionContext(_OracleSessionlessTransactionContextBase):
+    """Begin or resume an Oracle 26ai sessionless transaction and suspend on clean exit."""
+
+    __slots__ = ()
+
+    def __enter__(self) -> bytes:
+        """Begin a new sessionless transaction or resume a suspended one."""
+        if self._resume:
+            return cast(
+                "bytes",
+                self._driver.resume_sessionless_transaction(
+                    cast("str | bytes", self._transaction_id),
+                    timeout=self._timeout,
+                    defer_round_trip=self._defer_round_trip,
+                ),
+            )
+        return cast(
+            "bytes",
+            self._driver.begin_sessionless_transaction(
+                self._transaction_id,
+                timeout=self._timeout,
+                defer_round_trip=self._defer_round_trip,
+            ),
+        )
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: "TracebackType | None",
+    ) -> Literal[False]:
+        """Suspend on clean exit or roll back / suspend when exiting with an error."""
+        if self._driver.sessionless_transaction_id is None:
+            return False
+        if exc_type is None:
+            self._driver.suspend_sessionless_transaction()
+        else:
+            try:
+                if self._rollback_on_error:
+                    self._driver.rollback()
+                else:
+                    self._driver.suspend_sessionless_transaction()
+            except BaseException as cleanup_error:
+                _logger.debug("Oracle sessionless transaction cleanup failed", exc_info=True)
+                if exc_val is not None:
+                    exc_val.add_note(f"Oracle sessionless transaction cleanup failed: {cleanup_error}")
+        return False
+
+
+class OracleAsyncSessionlessTransactionContext(_OracleSessionlessTransactionContextBase):
+    """Asynchronously begin or resume an Oracle 26ai sessionless transaction and suspend on clean exit."""
+
+    __slots__ = ()
+
+    async def __aenter__(self) -> bytes:
+        """Asynchronously begin a new sessionless transaction or resume a suspended one."""
+        if self._resume:
+            return cast(
+                "bytes",
+                await self._driver.resume_sessionless_transaction(
+                    cast("str | bytes", self._transaction_id),
+                    timeout=self._timeout,
+                    defer_round_trip=self._defer_round_trip,
+                ),
+            )
+        return cast(
+            "bytes",
+            await self._driver.begin_sessionless_transaction(
+                self._transaction_id,
+                timeout=self._timeout,
+                defer_round_trip=self._defer_round_trip,
+            ),
+        )
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: "TracebackType | None",
+    ) -> Literal[False]:
+        """Suspend on clean exit or roll back / suspend when exiting with an error."""
+        if self._driver.sessionless_transaction_id is None:
+            return False
+        if exc_type is None:
+            await self._driver.suspend_sessionless_transaction()
+        else:
+            try:
+                if self._rollback_on_error:
+                    await self._driver.rollback()
+                else:
+                    await self._driver.suspend_sessionless_transaction()
+            except BaseException as cleanup_error:
+                _logger.debug("Oracle sessionless transaction cleanup failed", exc_info=True)
+                if exc_val is not None:
+                    exc_val.add_note(f"Oracle sessionless transaction cleanup failed: {cleanup_error}")
+        return False

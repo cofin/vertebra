@@ -1,9 +1,15 @@
-"""SQL Server (MSSQL) synchronous and asynchronous SQLSpec drivers over Vertebra TDS 7.4."""
+"""SQL Server (MSSQL) synchronous and asynchronous SQLSpec drivers and data dictionaries."""
 
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 from sqlspec.core import ParameterStyle, StatementConfig
-from sqlspec.driver import validate_savepoint_name
+from sqlspec.data_dictionary.dialects.mssql import MssqlVersionInfo
+from sqlspec.data_dictionary.dialects.mssql.dictionary import (
+    MssqlAsyncDataDictionary as _UpstreamMssqlAsyncDataDictionary,
+)
+from sqlspec.data_dictionary.dialects.mssql.dictionary import (
+    MssqlSyncDataDictionary as _UpstreamMssqlSyncDataDictionary,
+)
 
 from vertebra.db.rls import TenantPredicate
 from vertebra.extensions.sqlspec.adapters.mssql.core import (
@@ -12,13 +18,31 @@ from vertebra.extensions.sqlspec.adapters.mssql.core import (
     default_statement_config,
     map_mssql_exception,
 )
-from vertebra.extensions.sqlspec.adapters.mssql.data_dictionary import (
-    MSSQLAsyncDataDictionary,
-    MSSQLSyncDataDictionary,
-)
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-__all__ = ("MSSQLAsyncDriver", "MSSQLSyncDriver")
+__all__ = (
+    "MSSQLAsyncDataDictionary",
+    "MSSQLAsyncDriver",
+    "MSSQLSyncDataDictionary",
+    "MSSQLSyncDriver",
+    "MssqlVersionInfo",
+)
+
+
+class MSSQLSyncDataDictionary(_UpstreamMssqlSyncDataDictionary):
+    """Synchronous SQL Server data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "mssql"
+
+
+class MSSQLAsyncDataDictionary(_UpstreamMssqlAsyncDataDictionary):
+    """Asynchronous SQL Server data dictionary backed by SQLSpec's shared dialect base."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "mssql"
 
 
 class _MSSQLDriverMixin:
@@ -51,22 +75,6 @@ class MSSQLSyncDriver(_MSSQLDriverMixin, BaseSyncDriver):
 
     _data_dictionary_cls = MSSQLSyncDataDictionary
 
-    def create_savepoint(self, name: str) -> None:
-        """Create a T-SQL savepoint via `SAVE TRANSACTION <name>`."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            fn(valid)
-            return
-        self.connection.execute(f"SAVE TRANSACTION {valid}")
-
-    def release_savepoint(self, name: str) -> None:
-        """Validate a savepoint name (releasing a savepoint is a no-op on T-SQL)."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            fn(valid)
-
     def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""
         sql, parameters = build_session_context_sql(str(predicate.tenant_value), predicate.config)
@@ -80,22 +88,6 @@ class MSSQLAsyncDriver(_MSSQLDriverMixin, BaseAsyncDriver):
     __slots__ = ()
 
     _data_dictionary_cls = MSSQLAsyncDataDictionary
-
-    async def create_savepoint(self, name: str) -> None:
-        """Create a T-SQL savepoint asynchronously via `SAVE TRANSACTION <name>`."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
-            return
-        await self.connection.execute(f"SAVE TRANSACTION {valid}")
-
-    async def release_savepoint(self, name: str) -> None:
-        """Validate a savepoint name asynchronously (releasing a savepoint is a no-op on T-SQL)."""
-        valid = validate_savepoint_name(name)
-        fn = getattr(self.connection, "release_savepoint", None)
-        if callable(fn):
-            await cast("Any", fn)(valid)
 
     async def apply_tenant_predicate(self, predicate: TenantPredicate) -> str:
         """Asynchronously bind SQL Server session context via ``sp_set_session_context`` and return predicate SQL."""

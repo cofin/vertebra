@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, overlo
 from vertebra._vertebra import OperationalError
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
-from vertebra.db.adapters.sybase.pipeline import AsyncSybasePipeline, SyncSybasePipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.schema import to_value_type
@@ -30,7 +30,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncSybaseDriver",
+    "AsyncSybasePipeline",
     "SyncSybaseDriver",
+    "SyncSybasePipeline",
 )
 
 
@@ -255,7 +257,7 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         """Return a native ``SyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self) -> SyncSybasePipeline:
+    def pipeline(self) -> "SyncSybasePipeline":
         """Create a new synchronous transactional query pipeline bound to this driver."""
         return SyncSybasePipeline(self)
 
@@ -445,16 +447,6 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
             return client.fetch_rows(sql, parameters, list_names=True)
         return client.fetch_rows(sql, parameters)
 
-    def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query via ``fetch_rows`` and return positional row tuples."""
-        rows, _ = self._ensure_open().fetch_rows(sql, parameters)
-        return rows
-
     def select(
         self,
         sql: str,
@@ -575,7 +567,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         """Return a native ``AsyncSybaseCursor`` bound to this driver's client."""
         return self._ensure_open().cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self) -> AsyncSybasePipeline:
+    def pipeline(self) -> "AsyncSybasePipeline":
         """Create a new asynchronous transactional query pipeline bound to this driver."""
         return AsyncSybasePipeline(self)
 
@@ -772,17 +764,6 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
             return await client.fetch_rows(sql, parameters, list_names=True)
         return await client.fetch_rows(sql, parameters)
 
-    async def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query asynchronously via ``fetch_rows`` and return positional row tuples."""
-        client = await self._ensure_open_async()
-        rows, _ = await client.fetch_rows(sql, parameters)
-        return rows
-
     async def select(
         self,
         sql: str,
@@ -906,3 +887,31 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
             msg = f"{type(self).__name__} is closed"
             raise OperationalError(msg)
         return client
+
+
+class SyncSybasePipeline(_SyncSQLPipelineBase[SyncSybaseDriver]):
+    """Synchronous Sybase ASE query pipeline with delayed commit and ``SAVE TRANSACTION`` nesting."""
+
+    __slots__ = ()
+
+    _release_savepoint_on_commit = False
+
+    _driver: SyncSybaseDriver
+
+    def __init__(self, driver: SyncSybaseDriver) -> None:
+        """Initialize a pipeline bound to the given Sybase ASE driver without performing I/O."""
+        super().__init__(driver)
+
+
+class AsyncSybasePipeline(_AsyncSQLPipelineBase[AsyncSybaseDriver]):
+    """Asynchronous Sybase ASE query pipeline with delayed commit and ``SAVE TRANSACTION`` nesting."""
+
+    __slots__ = ()
+
+    _release_savepoint_on_commit = False
+
+    _driver: AsyncSybaseDriver
+
+    def __init__(self, driver: AsyncSybaseDriver) -> None:
+        """Initialize a pipeline bound to the given Sybase ASE driver without performing I/O."""
+        super().__init__(driver)

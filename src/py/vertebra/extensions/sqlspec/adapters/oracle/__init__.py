@@ -5,18 +5,17 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.oracle._typing import (
+    from vertebra.extensions.sqlspec.adapters.oracle.config import (
+        OracleAsyncConfig,
         OracleAsyncConnectionContext,
         OracleAsyncSessionContext,
-        OracleAsyncSessionlessTransactionContext,
         OracleConnectionParams,
         OracleDriverFeatures,
         OraclePoolParams,
+        OracleSyncConfig,
         OracleSyncConnectionContext,
         OracleSyncSessionContext,
-        OracleSyncSessionlessTransactionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.oracle.config import OracleAsyncConfig, OracleSyncConfig
     from vertebra.extensions.sqlspec.adapters.oracle.core import (
         OracleSessionContextConfig,
         build_duality_etag_update_sql,
@@ -27,7 +26,12 @@ if TYPE_CHECKING:
         OracleAsyncDataDictionary,
         OracleSyncDataDictionary,
     )
-    from vertebra.extensions.sqlspec.adapters.oracle.driver import OracleAsyncDriver, OracleSyncDriver
+    from vertebra.extensions.sqlspec.adapters.oracle.driver import (
+        OracleAsyncDriver,
+        OracleAsyncSessionlessTransactionContext,
+        OracleSyncDriver,
+        OracleSyncSessionlessTransactionContext,
+    )
     from vertebra.extensions.sqlspec.adapters.oracle.events import (
         OracleAsyncEventsBackend,
         OracleEventQueueStore,
@@ -65,18 +69,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "OracleAsyncConfig",
             "OracleAsyncConnectionContext",
             "OracleAsyncSessionContext",
-            "OracleAsyncSessionlessTransactionContext",
             "OracleConnectionParams",
             "OracleDriverFeatures",
             "OraclePoolParams",
+            "OracleSyncConfig",
             "OracleSyncConnectionContext",
             "OracleSyncSessionContext",
-            "OracleSyncSessionlessTransactionContext",
         ),
-        ".config": ("OracleAsyncConfig", "OracleSyncConfig"),
         ".core": (
             "OracleSessionContextConfig",
             "build_duality_etag_update_sql",
@@ -84,7 +87,12 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
             "inject_duality_view_etag",
         ),
         ".data_dictionary": ("OracleAsyncDataDictionary", "OracleSyncDataDictionary"),
-        ".driver": ("OracleAsyncDriver", "OracleSyncDriver"),
+        ".driver": (
+            "OracleAsyncDriver",
+            "OracleAsyncSessionlessTransactionContext",
+            "OracleSyncDriver",
+            "OracleSyncSessionlessTransactionContext",
+        ),
         ".events": ("OracleAsyncEventsBackend", "OracleEventQueueStore", "OracleSyncEventsBackend"),
         ".litestar": ("OracleLitestarStore",),
     },

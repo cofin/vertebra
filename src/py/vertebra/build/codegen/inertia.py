@@ -7,21 +7,19 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.build.codegen._emitter import allocate_safe_ts_identifier, format_ts_property_key, unwrap_annotated
+from vertebra.build.codegen._emitter import (
+    allocate_safe_ts_identifier,
+    format_ts_property_key,
+    render_type_node_ts,
+    unwrap_annotated,
+)
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
-    AnnotatedType,
-    ArrayType,
     GenericType,
-    LiteralType,
     NamedTypeRef,
     ObjectType,
     PrimitiveType,
-    RawType,
-    StreamType,
-    TupleType,
     TypeNode,
-    UnionType,
     UnknownType,
 )
 from vertebra.build.codegen.metadata import (
@@ -412,44 +410,17 @@ def _render_inline_ts(
 ) -> str:
     """Render a TypeScript type string preserving named recursive references."""
     rec_map: Mapping[str, str] = recursive_map if recursive_map is not None else {}
-    if isinstance(node, AnnotatedType):
-        return _render_inline_ts(node.base, fallback_type=fallback_type, recursive_map=rec_map)
-    if isinstance(node, UnknownType):
-        return fallback_type
-    if isinstance(node, NamedTypeRef):
-        return rec_map.get(node.name, fallback_type)
-    if isinstance(node, PrimitiveType):
-        return node.kind
-    if isinstance(node, LiteralType):
-        return node.to_typescript()
-    if isinstance(node, RawType):
-        return node.typescript
-    if isinstance(node, ArrayType):
-        item_ts = _render_inline_ts(node.item, fallback_type=fallback_type, recursive_map=rec_map)
-        if " | " in item_ts:
-            return f"({item_ts})[]"
-        return f"{item_ts}[]"
-    if isinstance(node, TupleType):
-        rendered = ", ".join(
-            _render_inline_ts(item, fallback_type=fallback_type, recursive_map=rec_map) for item in node.items
-        )
-        return f"[{rendered}]"
-    if isinstance(node, UnionType):
-        return " | ".join(
-            _render_inline_ts(variant, fallback_type=fallback_type, recursive_map=rec_map) for variant in node.variants
-        )
-    if isinstance(node, GenericType):
-        rendered = ", ".join(
-            _render_inline_ts(param, fallback_type=fallback_type, recursive_map=rec_map) for param in node.params
-        )
-        return f"{node.name}<{rendered}>"
-    if isinstance(node, StreamType):
-        return f"AsyncIterable<{_render_inline_ts(node.item, fallback_type=fallback_type, recursive_map=rec_map)}>"
-    if isinstance(node, ObjectType):
-        if node.name and node.name in rec_map:
-            return rec_map[node.name]
-        return _render_object_body(node, fallback_type=fallback_type, recursive_map=rec_map)
-    return fallback_type
+    return render_type_node_ts(
+        node,
+        fallback_type=fallback_type,
+        named_ref=lambda name: rec_map.get(name, fallback_type),
+        object_ref=lambda cur: rec_map.get(cur.name) if cur.name and cur.name in rec_map else None,
+        readonly_fields=True,
+        sort_fields=True,
+        empty_object="Record<string, never>",
+        paren_union_in_array=False,
+        paren_union_str=True,
+    )
 
 
 def _resolve_inertia_config(app: Any) -> InertiaConfig | None:

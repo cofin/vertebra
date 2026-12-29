@@ -3,21 +3,29 @@
 import ipaddress
 import math
 import socket
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
+from vertebra.agent.core.awaitables import maybe_await
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.validation import contains_control_or_whitespace
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.models import MCPConfig
 
 __all__ = (
+    "BLOCKED_LOCAL_HOSTNAMES",
+    "LOCAL_HOST_SUFFIXES",
+    "METADATA_HOSTNAMES",
+    "assert_safe_remote_url",
+    "check_remote_host",
     "cors_allow_origin",
     "is_disallowed_ip",
     "is_googleapis_https_url",
     "match_allowed_host",
     "origin_allowed",
+    "parse_http_authority",
     "parse_literal_ip",
     "require_non_negative_finite",
     "require_non_negative_int",
@@ -25,14 +33,18 @@ __all__ = (
     "require_positive_int",
     "resolve_os_host_ips",
     "validate_allowed_host_patterns",
+    "validate_resolved_ips",
     "validate_resource_segment",
 )
 
 _FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({",", "/", "?", "#", "@", "\\"})
 _MAX_PORT: int = 65535
-
-
 _CGNAT_NETWORK: Final = ipaddress.IPv4Network("100.64.0.0/10")
+METADATA_HOSTNAMES: Final[frozenset[str]] = frozenset({"169.254.169.254", "metadata.google.internal", "instance-data"})
+BLOCKED_LOCAL_HOSTNAMES: Final[frozenset[str]] = frozenset(
+    {"localhost", "localhost.localdomain", "metadata.google.internal", "metadata.goog"}
+)
+LOCAL_HOST_SUFFIXES: Final[tuple[str, ...]] = (".localhost", ".local")
 
 
 def is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool = False) -> bool:
@@ -91,6 +103,169 @@ def resolve_os_host_ips(host: str, port: int | None = None) -> tuple[str, ...]:
     """Resolve stream addresses in system order on a worker thread."""
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return tuple(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+def parse_http_authority(
+    url: str,
+    *,
+    require_https: bool = False,
+    allow_userinfo: bool = False,
+    strip_trailing_dot: bool = False,
+    label: str = "URL",
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str, str, int, str, str]:
+    """Parse and validate an HTTP(S) URL into ``(scheme, host, port, path, authority)``."""
+    if not url or not url.strip() or contains_control_or_whitespace(url):
+        raise error_cls(f"Invalid {label}: {url!r}")
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise error_cls(f"Disallowed {label} scheme {scheme!r}; only 'http' and 'https' are permitted")
+    if require_https and scheme != "https":
+        raise error_cls(f"Insecure HTTP {label} is disallowed; use HTTPS")
+    if not allow_userinfo and (parsed.username is not None or parsed.password is not None):
+        raise error_cls(f"{label} must not contain embedded credentials: {url!r}")
+    if not parsed.hostname:
+        raise error_cls(f"{label} is missing a valid hostname: {url!r}")
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise error_cls(f"Invalid {label} port in {url!r}") from exc
+    if port < 1 or port > _MAX_PORT:
+        raise error_cls(f"Invalid {label} port {port} in {url!r}")
+    host = parsed.hostname.lower()
+    if strip_trailing_dot:
+        host = host.rstrip(".")
+    if not host:
+        raise error_cls(f"{label} has empty hostname: {url!r}")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return scheme, host, port, path, parsed.netloc.lower()
+
+
+def check_remote_host(
+    host: str,
+    *,
+    allow_private: bool = False,
+    allow_loopback: bool = False,
+    blocked_hostnames: frozenset[str] = BLOCKED_LOCAL_HOSTNAMES,
+    blocked_suffixes: tuple[str, ...] = LOCAL_HOST_SUFFIXES,
+    label: str = "URL",
+    error_cls: type[Exception] = ValueError,
+) -> str | None:
+    """Validate a normalized hostname or literal IP against SSRF policy.
+
+    Returns ``None`` when ``allow_private`` is True or ``host`` is an already-validated
+    literal IP; otherwise returns ``host`` for DNS resolution.
+    """
+    if allow_private:
+        return None
+    if host == "localhost" and allow_loopback:
+        return None
+    if host in blocked_hostnames or host.endswith(blocked_suffixes):
+        raise error_cls(
+            f"{label} targets a disallowed local or internal host {host!r} (blocked by private-address policy)"
+        )
+    literal_addr = parse_literal_ip(host)
+    if literal_addr is not None:
+        if is_disallowed_ip(literal_addr, allow_loopback=allow_loopback):
+            raise error_cls(
+                f"{label} targets a disallowed private or non-global IP address {host!r}"
+                " (blocked by private-address policy)"
+            )
+        return None
+    return host
+
+
+def validate_resolved_ips(
+    resolved_ips: Sequence[str],
+    *,
+    host: str = "",
+    allow_loopback: bool = False,
+    allow_private_non_link_local: bool = False,
+    label: str = "URL",
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str, ...]:
+    """Validate DNS-resolved IP strings against outbound SSRF policy."""
+    if not resolved_ips:
+        raise error_cls(f"{label} resolved to no IP addresses")
+    validated: list[str] = []
+    for raw_ip in resolved_ips:
+        cleaned_ip = raw_ip.split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(cleaned_ip)
+        except ValueError as exc:
+            raise error_cls(f"{label} resolved to an invalid IP address {raw_ip!r}") from exc
+        if allow_private_non_link_local:
+            candidate: ipaddress.IPv4Address | ipaddress.IPv6Address = addr
+            if isinstance(candidate, ipaddress.IPv6Address) and candidate.ipv4_mapped is not None:
+                candidate = candidate.ipv4_mapped
+            if candidate.is_link_local or candidate.is_multicast or candidate.is_unspecified:
+                raise error_cls(f"{label} targets disallowed IP address: {addr}")
+        elif is_disallowed_ip(addr, allow_loopback=allow_loopback):
+            target = f" for {host!r}" if host else ""
+            raise error_cls(f"{label}{target} resolved to a disallowed private or non-global IP {cleaned_ip!r}")
+        validated.append(str(addr))
+    return tuple(validated)
+
+
+async def assert_safe_remote_url(
+    url: str,
+    *,
+    allow_private: bool = False,
+    allow_loopback: bool = False,
+    require_https: bool = False,
+    strip_trailing_dot: bool = False,
+    dns_resolver: Callable[[str, int], Sequence[str] | Awaitable[Sequence[str]]] | None = None,
+    enforce_os_dns: bool = True,
+    blocked_hostnames: frozenset[str] = BLOCKED_LOCAL_HOSTNAMES,
+    blocked_suffixes: tuple[str, ...] = LOCAL_HOST_SUFFIXES,
+    label: str = "URL",
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str, str, int]:
+    """Validate an outbound HTTP(S) URL and its DNS-resolved addresses asynchronously."""
+    scheme, host, port, _, _ = parse_http_authority(
+        url,
+        require_https=require_https,
+        strip_trailing_dot=strip_trailing_dot,
+        label=label,
+        error_cls=error_cls,
+    )
+    resolvable_host = check_remote_host(
+        host,
+        allow_private=allow_private,
+        allow_loopback=allow_loopback,
+        blocked_hostnames=blocked_hostnames,
+        blocked_suffixes=blocked_suffixes,
+        label=label,
+        error_cls=error_cls,
+    )
+    if resolvable_host is None:
+        return scheme, host, port
+    if dns_resolver is not None:
+        try:
+            raw_ips = await maybe_await(dns_resolver(resolvable_host, port))
+        except error_cls:
+            raise
+        except Exception as exc:
+            raise error_cls(f"{label} DNS resolution failed for {resolvable_host!r}") from exc
+        resolved_ips: Sequence[str] = tuple(str(ip) for ip in raw_ips)
+    elif enforce_os_dns:
+        try:
+            resolved_ips = await run_sync(resolve_os_host_ips, resolvable_host, port)
+        except OSError as exc:
+            raise error_cls(f"{label} DNS resolution failed for {resolvable_host!r}") from exc
+    else:
+        return scheme, host, port
+    validate_resolved_ips(
+        resolved_ips,
+        host=resolvable_host,
+        allow_loopback=allow_loopback,
+        label=label,
+        error_cls=error_cls,
+    )
+    return scheme, host, port
 
 
 def require_positive_int(value: Any, name: str) -> int:

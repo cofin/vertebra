@@ -6,7 +6,7 @@ import secrets
 import stat
 import sys
 import sysconfig
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -23,11 +23,14 @@ from vertebra.utils.config_tools import read_pyproject_section
 __all__ = (
     "TLS_PROFILE_CHOICES",
     "ServerLaunchEnv",
+    "export_reload_env",
+    "export_tls_files",
     "export_tls_profile",
     "is_free_threaded_runtime",
     "load_logging_pyproject_config",
     "load_workers_pyproject_config",
     "parse_lane_concurrency_map",
+    "resolve_server_command",
     "resolve_worker_lanes",
     "server_options",
     "write_text_atomic",
@@ -74,6 +77,70 @@ def write_text_atomic(path: Path, text: str, *, encoding: str = "utf-8") -> None
         with contextlib.suppress(OSError):
             tmp_path.unlink()
         raise
+
+
+def export_tls_files(
+    env: dict[str, str],
+    cert_file: str | None,
+    key_file: str | None,
+    *,
+    cert_option: str,
+    key_option: str,
+    require_existing: bool = False,
+) -> None:
+    """Validate and write resolved TLS certificate and key paths into ``env``."""
+    if cert_file and key_file:
+        cert_path = Path(cert_file).resolve()
+        key_path = Path(key_file).resolve()
+        if require_existing:
+            if not cert_path.is_file():
+                raise CLIError(
+                    f"SSL certificate file does not exist: {cert_path}",
+                    exit_code=EXIT_CONFIG_ERROR,
+                )
+            if not key_path.is_file():
+                raise CLIError(
+                    f"SSL key file does not exist: {key_path}",
+                    exit_code=EXIT_CONFIG_ERROR,
+                )
+        env["VERTEBRA_TLS_CERT"] = str(cert_path)
+        env["VERTEBRA_TLS_KEY"] = str(key_path)
+    elif cert_file or key_file:
+        raise CLIError(
+            f"Both {cert_option} and {key_option} must be provided together",
+            exit_code=EXIT_CONFIG_ERROR,
+        )
+
+
+def export_reload_env(
+    env: dict[str, str],
+    *,
+    reload: bool,
+    reload_dir: Sequence[str] = (),
+    reload_include: Sequence[str] = (),
+    reload_exclude: Sequence[str] = (),
+) -> None:
+    """Write ``VERTEBRA_RELOAD*`` variables into ``env`` for hot-reload execution."""
+    if reload:
+        env["VERTEBRA_RELOAD"] = "1"
+    if reload_dir:
+        env["VERTEBRA_RELOAD_DIRS"] = os.pathsep.join(reload_dir)
+    if reload_include:
+        env["VERTEBRA_RELOAD_INCLUDES"] = ",".join(reload_include)
+    if reload_exclude:
+        env["VERTEBRA_RELOAD_EXCLUDES"] = ",".join(reload_exclude)
+
+
+def resolve_server_command(builder: Callable[[], list[str]]) -> list[str]:
+    """Invoke ``builder`` and convert ``SystemExit`` into a configuration ``CLIError``."""
+    try:
+        return builder()
+    except SystemExit as exc:
+        raise CLIError(
+            str(exc),
+            hint="Ensure vertebra-server binary is available/built.",
+            exit_code=EXIT_CONFIG_ERROR,
+        ) from exc
 
 
 def export_tls_profile(env: dict[str, str], tls_profile: str, *, cert_option: str, key_option: str) -> None:

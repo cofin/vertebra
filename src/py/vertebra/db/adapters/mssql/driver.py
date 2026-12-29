@@ -4,7 +4,7 @@ import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, cast
 
-from vertebra._vertebra import NotFoundError, OperationalError
+from vertebra._vertebra import OperationalError
 from vertebra.db.adapters.mssql.change_stream import (
     AsyncMSSQLChangeStreamSource,
     MSSQLChangeConfig,
@@ -13,13 +13,12 @@ from vertebra.db.adapters.mssql.change_stream import (
 )
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQL_DIALECT_TAG, MSSQLCore
-from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.utils.schema import to_value_type
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -29,7 +28,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncMSSQLDriver",
+    "AsyncMSSQLPipeline",
     "SyncMSSQLDriver",
+    "SyncMSSQLPipeline",
 )
 
 
@@ -67,6 +68,7 @@ class _MSSQLDriverBase[ClientT: _MSSQLClientShape, DialerT](CommonDriverMixin[MS
 
     dialect: ClassVar[str] = "mssql"
     dialect_tag: ClassVar[int] = MSSQL_DIALECT_TAG
+    _cursor_backed: ClassVar[bool] = True
 
     _client: ClientT | None
     _client_token: str | None
@@ -171,7 +173,7 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             self._refresh_aad_token()
         return client.cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self) -> SyncMSSQLPipeline:
+    def pipeline(self) -> "SyncMSSQLPipeline":
         """Create a synchronous transactional query pipeline bound to this driver."""
         return SyncMSSQLPipeline(self)
 
@@ -340,115 +342,6 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
             cur = self._run_with_client(lambda c: c.cursor().executemany(sql, params))
         return max(int(cur.rowcount), 0)
 
-    def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query and return positional tuples."""
-        cur = self._execute_cursor(sql, parameters)
-        if cur.description is None:
-            return []
-        return cur.fetchall()
-
-    def execute_with_description(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute SQL and return `(rows, column_names)`."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return [], ()
-        names = tuple(col[0] for col in description)
-        return cur.fetchall(), names
-
-    def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query and return rows as dictionaries or hydrated `schema_type` instances."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return []
-        names = tuple(col[0] for col in description)
-        rows = cur.fetchall()
-        return self.hydrate_rows(rows, names, schema_type)
-
-    def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a query and return the first row or `None` when empty."""
-        cur = self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            return None
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    def select_value(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
-        cur = self._execute_cursor(sql, parameters)
-        row = cur.fetchone() if cur.description is not None else None
-        if row is None:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        val = row[0] if row else None
-        if value_type is not None and val is not None:
-            return to_value_type(val, value_type)
-        return val
-
-    def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute a query and return `(rows, total_count)`."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows, len(rows)
-
     def select_to_arrow(
         self,
         sql: str,
@@ -598,7 +491,7 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
             return cast("AsyncMSSQLCursor", _AsyncMSSQLTokenCursor(self, cur))
         return cur
 
-    def pipeline(self) -> AsyncMSSQLPipeline:
+    def pipeline(self) -> "AsyncMSSQLPipeline":
         """Create an asynchronous transactional query pipeline bound to this driver."""
         return AsyncMSSQLPipeline(self)
 
@@ -766,115 +659,6 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         else:
             cur = await self._run_with_client(lambda c: c.cursor().executemany(sql, params))
         return max(int(cur.rowcount), 0)
-
-    async def execute_tuples(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> list[tuple[Any, ...]]:
-        """Execute a query asynchronously and return positional tuples."""
-        cur = await self._execute_cursor(sql, parameters)
-        if cur.description is None:
-            return []
-        return await cur.fetchall()
-
-    async def execute_with_description(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...]]:
-        """Execute SQL asynchronously and return `(rows, column_names)`."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return [], ()
-        names = tuple(col[0] for col in description)
-        return await cur.fetchall(), names
-
-    async def select(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> list[Any]:
-        """Execute a `SELECT` query asynchronously and return rows as dictionaries or `schema_type` instances."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        if description is None:
-            return []
-        names = tuple(col[0] for col in description)
-        rows = await cur.fetchall()
-        return self.hydrate_rows(rows, names, schema_type)
-
-    async def select_one(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query asynchronously and return the first row, raising `NotFoundError` when 0 rows match."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = await cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    async def select_one_or_none(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any | None:
-        """Execute a query asynchronously and return the first row or `None` when empty."""
-        cur = await self._execute_cursor(sql, parameters)
-        description = cur.description
-        row = await cur.fetchone() if description is not None else None
-        if row is None or description is None:
-            return None
-        names = tuple(col[0] for col in description)
-        return self.hydrate_rows((row,), names, schema_type)[0]
-
-    async def select_value(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        value_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        """Execute a query asynchronously and return the first scalar column, raising `NotFoundError` when 0 rows match."""
-        cur = await self._execute_cursor(sql, parameters)
-        row = await cur.fetchone() if cur.description is not None else None
-        if row is None:
-            msg = "Query returned no rows"
-            raise NotFoundError(msg)
-        val = row[0] if row else None
-        if value_type is not None and val is not None:
-            return to_value_type(val, value_type)
-        return val
-
-    async def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute a query asynchronously and return `(rows, total_count)`."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows, len(rows)
 
     async def select_to_arrow(
         self,
@@ -1066,3 +850,27 @@ class _AsyncMSSQLTokenCursor:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._cursor, name)
+
+
+class SyncMSSQLPipeline(_SyncSQLPipelineBase[SyncMSSQLDriver]):
+    """Synchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
+
+    __slots__ = ()
+
+    _driver: SyncMSSQLDriver
+
+    def __init__(self, driver: SyncMSSQLDriver) -> None:
+        """Initialize a pipeline bound to the given SQL Server driver."""
+        super().__init__(driver)
+
+
+class AsyncMSSQLPipeline(_AsyncSQLPipelineBase[AsyncMSSQLDriver]):
+    """Asynchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
+
+    __slots__ = ()
+
+    _driver: AsyncMSSQLDriver
+
+    def __init__(self, driver: AsyncMSSQLDriver) -> None:
+        """Initialize a pipeline bound to the given SQL Server driver."""
+        super().__init__(driver)

@@ -18,6 +18,12 @@ from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
+from vertebra.agent.core.stream_host import (
+    decode_asgi_headers,
+    handle_asgi_lifespan,
+    read_asgi_body,
+    send_asgi_sse_stream,
+)
 from vertebra.agent.core.validation import cors_allow_origin
 from vertebra.agent.mcp.auth import (
     extract_missing_scopes,
@@ -38,7 +44,7 @@ from vertebra.agent.mcp.service import CACHEABLE_METHODS, PERMISSION_DENIED, MCP
 from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework.routing.router import Route
 from vertebra.server.discovery import DiscoveryDocument
-from vertebra.utils.concurrency import Portal, PortalProvider, TaskGroup
+from vertebra.utils.concurrency import Portal, PortalProvider
 from vertebra.utils.module_loader import MissingDependencyError, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict, validate_https_url
@@ -635,28 +641,15 @@ class AsgiMCPApp:
         """Handle an ASGI HTTP request or lifespan event and write the response to ``send``."""
         scope_type = scope.get("type") if hasattr(scope, "get") else None
         if scope_type == "lifespan":
-            while True:
-                message = await receive()
-                msg_type = message.get("type") if isinstance(message, Mapping) else None
-                if msg_type == "lifespan.startup":
-                    if self._on_startup is not None:
-                        try:
-                            await self._on_startup()
-                        except Exception as exc:
-                            _logger.exception("AsgiMCPApp lifespan startup failed")
-                            await send({"type": "lifespan.startup.failed", "message": str(exc)})
-                            return
-                    await send({"type": "lifespan.startup.complete"})
-                elif msg_type == "lifespan.shutdown":
-                    if self._on_shutdown is not None:
-                        try:
-                            await self._on_shutdown()
-                        except Exception as exc:
-                            _logger.exception("AsgiMCPApp lifespan shutdown failed")
-                            await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
-                            return
-                    await send({"type": "lifespan.shutdown.complete"})
-                    return
+            await handle_asgi_lifespan(
+                receive,
+                send,
+                on_startup=self._on_startup,
+                on_shutdown=self._on_shutdown,
+                log=_logger,
+                label="AsgiMCPApp",
+            )
+            return
         method = str(scope.get("method", "POST") if hasattr(scope, "get") else scope["method"]).upper()
         path = str(scope.get("path", self.config.path) if hasattr(scope, "get") else scope["path"])
         headers = self._extract_scope_headers(scope)
@@ -813,36 +806,7 @@ class AsgiMCPApp:
         receive: Callable[..., Any],
         send: Callable[..., Any],
     ) -> None:
-        await send({"type": "http.response.start", "status": status, "headers": raw_headers})
-        try:
-            async with TaskGroup() as tg:
-
-                async def _watch_disconnect() -> None:
-                    while True:
-                        try:
-                            event = await receive()
-                        except BaseException:
-                            _logger.debug("MCP disconnect watcher exiting after receive exception", exc_info=True)
-                            return
-                        if isinstance(event, Mapping) and event.get("type") == "http.disconnect":
-                            tg.cancel()
-                            return
-                        if isinstance(event, Mapping) and event.get("type") == "http.request":
-                            continue
-                        return
-
-                async def _pump_stream() -> None:
-                    try:
-                        async for chunk in stream:
-                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
-                        await send({"type": "http.response.body", "body": b"", "more_body": False})
-                    finally:
-                        tg.cancel()
-
-                tg.start_soon(_watch_disconnect)
-                tg.start_soon(_pump_stream)
-        finally:
-            await aclose_quietly(stream)
+        await send_asgi_sse_stream(status, raw_headers, stream, receive, send, log=_logger, label="MCP")
 
     @staticmethod
     def _scope_value(scope: Any, key: str) -> Any:
@@ -858,32 +822,13 @@ class AsgiMCPApp:
     @staticmethod
     def _extract_scope_headers(scope: Any) -> LoweredHeaders:
         raw = scope.get("headers") if hasattr(scope, "get") else None
-        if raw is None:
-            return LoweredHeaders()
-        if isinstance(raw, Mapping):
-            return LoweredHeaders.from_pairs((str(k), str(v)) for k, v in raw.items())
-        pairs: list[tuple[str, str]] = []
-        for item in raw:
-            if isinstance(item, tuple) and len(item) == 2:
-                k, v = item
-                key_str = k.decode("latin-1") if isinstance(k, (bytes, bytearray)) else str(k)
-                val_str = v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v)
-                pairs.append((key_str, val_str))
-        return LoweredHeaders.from_pairs(pairs)
+        return LoweredHeaders.from_pairs(decode_asgi_headers(raw))
 
     @staticmethod
     async def _read_scope_body(scope: Any, receive: Callable[..., Any]) -> bytes:
         if hasattr(scope, "body_bytes"):
             return bytes(scope.body_bytes())
-        chunks: list[bytes] = []
-        while True:
-            event = await receive()
-            chunk = event.get("body", b"")
-            if chunk:
-                chunks.append(bytes(chunk))
-            if not event.get("more_body", False):
-                break
-        return b"".join(chunks)
+        return await read_asgi_body(receive)
 
 
 class WsgiMCPApp:

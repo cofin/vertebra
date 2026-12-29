@@ -2,16 +2,21 @@
 
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import click
-from click.core import ParameterSource
 
-from vertebra.cli.plugin_registry import VertebraEnv, VertebraGroup
+from vertebra.cli.plugin_registry import (
+    VertebraGroup,
+    config_option_callback,
+    ensure_cli_state_dict,
+    find_app_plugin,
+    resolve_env_from_context,
+    validate_config_option_callback,
+)
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import ensure_module
 
 try:
     from sqlspec.cli import add_migration_commands
@@ -81,24 +86,15 @@ class _SQLSpecCLIGroup(VertebraGroup):
 
 def get_sqlspec_plugin(app: Any) -> "SQLSpecPlugin | None":
     """Return the registered ``SQLSpecPlugin`` attached to ``app``, or ``None`` if absent."""
-    if app is None:
-        return None
-    sqlspec_plugin_cls = ensure_module("vertebra.extensions.sqlspec.native").SQLSpecPlugin
-
-    plugins = getattr(app, "plugins", None)
-    if plugins is not None and hasattr(plugins, "get"):
-        try:
-            found = plugins.get(sqlspec_plugin_cls)
-            if isinstance(found, sqlspec_plugin_cls):
-                return cast("SQLSpecPlugin", found)
-        except KeyError:
-            pass
-    state = getattr(app, "state", None)
-    if isinstance(state, Mapping):
-        candidate = state.get("sqlspec_plugin")
-        if isinstance(candidate, sqlspec_plugin_cls):
-            return cast("SQLSpecPlugin", candidate)
-    return None
+    return cast(
+        "SQLSpecPlugin | None",
+        find_app_plugin(
+            app,
+            module_path="vertebra.extensions.sqlspec.native",
+            class_name="SQLSpecPlugin",
+            state_key="sqlspec_plugin",
+        ),
+    )
 
 
 def _resolve_config_paths(raw_paths: str) -> list[Any]:
@@ -130,8 +126,8 @@ def _resolve_config_paths(raw_paths: str) -> list[Any]:
 def sqlspec_group() -> None:
     """Manage SQLSpec database migrations."""
     ctx = click.get_current_context()
-    env = _resolve_env_from_context(ctx)
-    state = _ensure_cli_state_dict(ctx)
+    env = resolve_env_from_context(ctx)
+    state = ensure_cli_state_dict(ctx)
     if env is not None:
         state["app"] = env
 
@@ -157,53 +153,6 @@ def sqlspec_group() -> None:
     state["configs"] = []
 
 
-def _ensure_cli_state_dict(ctx: click.Context) -> dict[str, Any]:
-    """Normalize ``ctx.obj`` into a mutable dictionary while preserving any attached ``VertebraEnv``."""
-    current = ctx.obj
-    if isinstance(current, dict):
-        return current
-    state: dict[str, Any] = {}
-    if current is not None:
-        state["app"] = current
-    ctx.obj = state
-    return state
-
-
-def _config_option_callback(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
-    """Store explicit ``--config`` / ``SQLSPEC_CONFIG`` overrides on the Click context dictionary."""
-    if value is None or not value.strip():
-        return None
-    state = _ensure_cli_state_dict(ctx)
-    source = ctx.get_parameter_source(param.name or "config") if hasattr(ctx, "get_parameter_source") else None
-    current_source = state.get("config_source")
-    if source == ParameterSource.ENVIRONMENT and current_source == ParameterSource.COMMANDLINE:
-        return value
-    state["config_path"] = value
-    state["config_source"] = source
-    return value
-
-
-def _validate_config_option_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> bool:
-    """Store ``--validate-config`` on the Click context dictionary when enabled."""
-    if value:
-        state = _ensure_cli_state_dict(ctx)
-        state["validate_config"] = True
-    return value
-
-
-def _resolve_env_from_context(ctx: click.Context) -> VertebraEnv | None:
-    """Locate a ``VertebraEnv`` on ``ctx`` or its root Click context, if present."""
-    for candidate_ctx in (ctx, ctx.find_root()):
-        obj = candidate_ctx.obj
-        if isinstance(obj, VertebraEnv):
-            return obj
-        if isinstance(obj, dict):
-            nested = obj.get("app")
-            if isinstance(nested, VertebraEnv):
-                return nested
-    return None
-
-
 def _configure_sqlspec_group(group: click.Group) -> None:
     """Attach standalone config options and mount all SQLSpec migration commands."""
     group.params.extend(
@@ -216,7 +165,7 @@ def _configure_sqlspec_group(group: click.Group) -> None:
                 type=str,
                 envvar="SQLSPEC_CONFIG",
                 expose_value=False,
-                callback=_config_option_callback,
+                callback=config_option_callback,
             ),
             click.Option(
                 ["--validate-config"],
@@ -224,7 +173,7 @@ def _configure_sqlspec_group(group: click.Group) -> None:
                 default=False,
                 help="Validate configuration before executing migrations",
                 expose_value=False,
-                callback=_validate_config_option_callback,
+                callback=validate_config_option_callback,
             ),
         ]
     )

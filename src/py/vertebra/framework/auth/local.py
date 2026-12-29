@@ -14,18 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import msgspec
 
 from vertebra.di import Provider
-from vertebra.framework.auth._common import (
-    MAX_SECURITY_EPOCH,
-    aware_utc,
-    decode_b64url,
-    emit_auth_event,
-    encode_b64url,
-    is_strict_claim_text,
-    new_event_id,
-    set_utc_field,
-    utc_now,
-    valid_security_epoch,
-)
+from vertebra.framework.auth._common import emit_auth_event, set_utc_field
 from vertebra.framework.auth.accounts import (
     DEFAULT_REAUTHENTICATION_TTL,
     AccountLookup,
@@ -59,14 +48,39 @@ from vertebra.framework.security.operations import (
     REGISTRATION,
     OperationRateLimitGuard,
     RateLimited,
-    RateLimitUnavailable,
+    _check_rate_limit,
 )
 from vertebra.framework.security.policy import Authenticated, InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
+from vertebra.framework.security.refresh_tokens import _resolve_amr, _resolve_auth_time
+from vertebra.framework.security.revocation import (
+    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
+)
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
     SecurityEpochStore,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _decode_b64url as decode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _encode_b64url as encode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_claim_text as is_strict_claim_text,
+)
+from vertebra.framework.security.revocation import (
+    _new_event_id as new_event_id,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
+)
+from vertebra.framework.security.revocation import (
+    _valid_security_epoch as valid_security_epoch,
 )
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
@@ -1406,22 +1420,6 @@ def _is_compact_jwt(value: object) -> bool:
     return len(parts) == 3 and all(bool(part) and part.isascii() for part in parts)
 
 
-def _resolve_auth_time(evidence: AuthenticationEvidence | None, *, fallback: datetime) -> datetime:
-    if evidence is None or evidence.authenticated_at is None:
-        return fallback
-    if isinstance(evidence.authenticated_at, datetime):
-        return aware_utc(evidence.authenticated_at)
-    return datetime.fromtimestamp(float(evidence.authenticated_at), tz=UTC)
-
-
-def _resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
-    if evidence is None:
-        return ()
-    if evidence.amr:
-        return evidence.amr
-    return tuple(sorted(evidence.methods))
-
-
 def _parse_traits(raw: object) -> frozenset[AssuranceTrait]:
     if not isinstance(raw, list):
         return frozenset()
@@ -1444,18 +1442,3 @@ async def _verify_password(
     if callable(averify):
         return cast("PasswordVerificationResult", await maybe_await(averify(password, stored_hash)))
     return cast("PasswordVerificationResult", await maybe_await(await run_sync(hasher.verify, password, stored_hash)))
-
-
-async def _check_rate_limit(
-    guard: OperationRateLimitGuard | None,
-    operation: str,
-    *,
-    client_key: str | None,
-    identifier: str | None,
-) -> RateLimited | VerificationUnavailable | None:
-    if guard is None:
-        return None
-    decision = await guard.check(operation, client_key=client_key, identifier=identifier)
-    if isinstance(decision, RateLimitUnavailable):
-        return VerificationUnavailable(retry_after=decision.retry_after)
-    return decision

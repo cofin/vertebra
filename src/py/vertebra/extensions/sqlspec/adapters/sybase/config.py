@@ -1,22 +1,13 @@
-"""SAP ASE / Sybase synchronous and asynchronous SQLSpec adapter configurations."""
+"""SAP ASE / Sybase synchronous and asynchronous SQLSpec adapter configuration, schemas, and contexts."""
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self, TypedDict, cast
 from urllib.parse import parse_qsl, urlparse
 
 from sqlspec.core import StatementConfig
 
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SybaseConfig, SyncSybaseDriver
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
-from vertebra.extensions.sqlspec.adapters.sybase._typing import (
-    SybaseAsyncConnectionContext,
-    SybaseAsyncSessionContext,
-    SybaseConnectionParams,
-    SybaseDriverFeatures,
-    SybasePoolParams,
-    SybaseSyncConnectionContext,
-    SybaseSyncSessionContext,
-)
 from vertebra.extensions.sqlspec.adapters.sybase.core import build_connection_config
 from vertebra.extensions.sqlspec.adapters.sybase.driver import SybaseAsyncDriver, SybaseSyncDriver
 from vertebra.extensions.sqlspec.driver import (
@@ -24,12 +15,167 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
+    _AdapterAsyncConnectionContext,
+    _AdapterAsyncSessionContext,
     _AdapterLifecycleMixin,
+    _AdapterSyncConnectionContext,
+    _AdapterSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = ("SybaseAsyncConfig", "SybaseSyncConfig")
+if TYPE_CHECKING:
+    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSybaseDriver]
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSybaseDriver]
+    _SyncSessionBase = _AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+else:
+    _SyncConnectionBase = _AdapterSyncConnectionContext
+    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncSessionBase = _AdapterSyncSessionContext
+    _AsyncSessionBase = _AdapterAsyncSessionContext
+
+__all__ = (
+    "SybaseAsyncConfig",
+    "SybaseAsyncConnectionContext",
+    "SybaseAsyncSessionContext",
+    "SybaseConnectionParams",
+    "SybaseDriverFeatures",
+    "SybasePoolParams",
+    "SybaseSyncConfig",
+    "SybaseSyncConnectionContext",
+    "SybaseSyncSessionContext",
+)
+
+
+class SybaseConnectionParams(TypedDict, total=False):
+    """Typed connection parameters accepted by ``SybaseSyncConfig`` and ``SybaseAsyncConfig``."""
+
+    dsn: NotRequired[str]
+    """Sybase ASE connection DSN string."""
+    url: NotRequired[str]
+    """Sybase ASE connection URL string."""
+    connection_string: NotRequired[str]
+    """Alternative Sybase ASE connection string alias."""
+    host: NotRequired[str]
+    """Sybase ASE server hostname or IP address."""
+    server: NotRequired[str]
+    """Sybase ASE server hostname alias."""
+    address: NotRequired[str]
+    """Network address alias for Sybase ASE server."""
+    port: NotRequired[int]
+    """Sybase ASE TDS TCP port."""
+    database: NotRequired[str]
+    """Target Sybase ASE database catalog name."""
+    db: NotRequired[str]
+    """Short alias for target database catalog name."""
+    user: NotRequired[str]
+    """Authenticating Sybase ASE login username."""
+    uid: NotRequired[str]
+    """Short alias for authenticating username."""
+    password: NotRequired[str]
+    """Password credential for Sybase ASE authentication."""
+    pwd: NotRequired[str]
+    """Short alias for password credential."""
+    application_name: NotRequired[str]
+    """Client application name reported in the TDS 5.0 login record."""
+    charset: NotRequired[str]
+    """Client character set requested during TDS 5.0 login."""
+    packet_size: NotRequired[int]
+    """TDS 5.0 packet size in bytes (multiple of 512)."""
+    tls_mode: NotRequired[str]
+    """TLS negotiation mode (``disable``, ``prefer``, ``require``, ``verify-ca``, or ``verify-full``)."""
+    tls_profile: NotRequired[str]
+    """TLS profile (``compatible`` or ``strict``)."""
+    password_encryption: NotRequired[str]
+    """TDS 5.0 password encryption policy (``auto``, ``required``, or ``disabled``)."""
+    ca_pem: NotRequired[bytes | None]
+    """Optional custom root CA certificate bundle in PEM format."""
+    client_cert_pem: NotRequired[bytes | None]
+    """Optional mTLS client leaf certificate in PEM format."""
+    client_key_pem: NotRequired[bytes | None]
+    """Optional mTLS client private key in PEM format."""
+    server_name: NotRequired[str | None]
+    """Optional TLS SNI server name override."""
+    connect_timeout_ms: NotRequired[int]
+    """TCP and TDS 5.0 handshake timeout in milliseconds."""
+    connect_timeout: NotRequired[float | int]
+    """TCP and TDS 5.0 handshake timeout in seconds."""
+    query_timeout_ms: NotRequired[int]
+    """Per-statement execution timeout in milliseconds."""
+    enable_lowercase_column_names: NotRequired[bool]
+    """Lowercase result column names returned by queries."""
+    extra: NotRequired[dict[str, Any]]
+    """Additional backend-specific keyword parameters."""
+
+
+class SybasePoolParams(SybaseConnectionParams, total=False):
+    """Typed pool and registry-broker parameters extending ``SybaseConnectionParams``."""
+
+    min_size: NotRequired[int]
+    """Minimum warm connections retained in the pool."""
+    max_size: NotRequired[int]
+    """Maximum concurrent connections allowed in the pool."""
+    share_pool: NotRequired[bool]
+    """Share connection leases through the Vertebra SHM registry broker."""
+    statement_cache_size: NotRequired[int]
+    """Alias for maximum cached prepared statements per session."""
+    statement_cache_capacity: NotRequired[int]
+    """Maximum cached prepared statements per session."""
+
+
+class SybaseDriverFeatures(TypedDict, total=False):
+    """Typed feature flags and lifecycle callbacks for Sybase SQLSpec adapters."""
+
+    json_serializer: NotRequired[Callable[[Any], str]]
+    """Custom JSON serializer callable for parameter encoding."""
+    json_deserializer: NotRequired[Callable[[str], Any]]
+    """Custom JSON deserializer callable for result decoding."""
+    on_connection_create: NotRequired[Callable[[Any], Any]]
+    """Hook invoked with each newly established connection."""
+    reset_session_on_release: NotRequired[bool]
+    """Reset session state automatically when returning a connection."""
+    enable_events: NotRequired[bool]
+    """Enable SQLSpec event channel storage and dispatch."""
+    events_backend: NotRequired[Literal["poll_queue"]]
+    """Event channel backend implementation identifier."""
+
+
+class SybaseSyncConnectionContext(_SyncConnectionBase):
+    """Synchronous connection context manager acquiring native Sybase drivers and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "Sybase"
+    _connect_on_acquire: ClassVar[bool] = True
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK TRANSACTION"
+    _reset_sql: ClassVar[str | None] = "SET ROWCOUNT 0"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+
+class SybaseAsyncConnectionContext(_AsyncConnectionBase):
+    """Asynchronous connection context manager acquiring native Sybase drivers and running hooks."""
+
+    __slots__ = ()
+    _engine_label: ClassVar[str] = "Sybase"
+    _connect_on_acquire: ClassVar[bool] = True
+    _rollback_sql: ClassVar[str | None] = "ROLLBACK TRANSACTION"
+    _reset_sql: ClassVar[str | None] = "SET ROWCOUNT 0"
+    _check_closed_on_cleanup: ClassVar[bool] = True
+
+
+class SybaseSyncSessionContext(_SyncSessionBase):
+    """Synchronous session context manager building a fresh ``SybaseSyncDriver`` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SybaseSyncConnectionContext
+    _engine_label: ClassVar[str] = "Sybase"
+
+
+class SybaseAsyncSessionContext(_AsyncSessionBase):
+    """Asynchronous session context manager building a fresh ``SybaseAsyncDriver`` per session entry."""
+
+    __slots__ = ()
+    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SybaseAsyncConnectionContext
+    _engine_label: ClassVar[str] = "Sybase"
 
 
 class _SybaseConfigMixin(_AdapterLifecycleMixin):
@@ -109,7 +255,7 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         "password_encryption",
         "server_name",
     )
-    _INHERITED_ALIAS_GUARDS: ClassVar[dict[str, tuple[str, ...]]] = {
+    _INHERITED_ALIAS_GUARDS: ClassVar[Mapping[str, tuple[str, ...]]] = {
         "host": ("server", "address"),
         "database": ("db",),
         "user": ("uid",),
@@ -142,8 +288,9 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         **kwargs: Any,
     ) -> None:
         """Initialize SAP ASE / Sybase SQLSpec configuration supporting URLs, mappings, and replicas."""
-        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features = self._prepare_setup(
+        resolved_cfg, resolved_broker, resolved_share_pool, normalized_conn, features, _ = self._prepare_adapter_setup(
             config,
+            build_fn=build_connection_config,
             share_pool=share_pool,
             broker=broker,
             connection_config=connection_config,
@@ -151,9 +298,7 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
             reset_session_on_release=reset_session_on_release,
             kwargs=kwargs,
         )
-        self._initialized_conns = InitializedConnections()
-        self._user_connection_hook = features.pop("on_connection_create", None)
-        cast("Any", super()).__init__(
+        self._init_adapter_mixin(
             resolved_cfg,
             bind_key=bind_key,
             broker=resolved_broker,
@@ -169,106 +314,25 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
             replicas=replicas,
             is_replica=is_replica,
         )
-        if self._user_connection_hook is not None:
-            self.driver_features["on_connection_create"] = self._user_connection_hook
 
     def derive_pool(self, **overrides: Any) -> Self:
         """Clone this Sybase configuration with non-mutating connection or feature overrides."""
-        merged_features = self._merge_derived_features(self, overrides)
-
-        merged_conn: dict[str, Any] = dict(self.connection_config)
-        override_conn = overrides.get("connection_config")
-        if isinstance(override_conn, Mapping):
-            merged_conn.update(override_conn)
-
-        conn_overrides = overrides.get("connection_config_overrides")
-        extra_conn_updates: dict[str, Any] = dict(conn_overrides) if isinstance(conn_overrides, Mapping) else {}
-        for key, value in overrides.items():
-            if key in self._DERIVE_META_KEYS:
-                continue
-            if key in self.driver_features:
-                merged_features[key] = value
-            else:
-                extra_conn_updates[key] = value
-
-        explicit_conn_keys: set[str] = set(extra_conn_updates)
-        if isinstance(override_conn, Mapping):
-            explicit_conn_keys.update(override_conn)
-        url_override_val = extract_url_alias(extra_conn_updates, self._URL_ALIAS_KEYS)
-        base_cfg = self.driver_config
-        if url_override_val is not None:
-            for alias in self._URL_ALIAS_KEYS:
-                merged_conn.pop(alias, None)
-            for endpoint_key in self._ENDPOINT_KEYS:
-                if endpoint_key not in extra_conn_updates:
-                    merged_conn.pop(endpoint_key, None)
-            url_supplied = self._url_supplied_fields(url_override_val)
-            for supplied_key in url_supplied:
-                if supplied_key not in explicit_conn_keys:
-                    merged_conn.pop(supplied_key, None)
-            override_is_sybases = url_override_val.lower().startswith("sybases://")
-            for field_key in self._URL_INHERITED_FIELDS:
-                alias_guards = self._INHERITED_ALIAS_GUARDS.get(field_key, ())
-                if (
-                    field_key not in merged_conn
-                    and field_key not in extra_conn_updates
-                    and field_key not in url_supplied
-                    and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
-                ):
-                    base_val = getattr(base_cfg, field_key, None)
-                    if base_val is not None:
-                        if (
-                            field_key == "tls_mode"
-                            and override_is_sybases
-                            and str(base_val).strip().lower() in {"disable", "prefer"}
-                        ):
-                            continue
-                        merged_conn[field_key] = base_val
-        elif any(k in self._ENDPOINT_KEYS for k in extra_conn_updates) or not any(
-            k in merged_conn for k in self._ENDPOINT_KEYS
-        ):
-            if any(k in self._ENDPOINT_KEYS for k in extra_conn_updates):
-                for alias in self._URL_ALIAS_KEYS:
-                    merged_conn.pop(alias, None)
-            self._inherit_endpoint_fields(merged_conn, extra_conn_updates, base_cfg)
-        merged_conn.update(extra_conn_updates)
-
-        return cast(
-            "Self",
-            self._clone_derived_adapter(
-                self,
-                overrides,
-                connection_config=merged_conn,
-                driver_features=merged_features,
-            ),
-        )
+        return cast("Self", self._derive_url_pool(overrides))
 
     def get_signature_namespace(self) -> dict[str, Any]:
         """Return Sybase adapter types registered in Litestar's DI signature namespace."""
         namespace = cast("dict[str, Any]", cast("Any", super()).get_signature_namespace())
         return self._update_signature_namespace(namespace, self._SIGNATURE_NAMESPACE_TYPES)
 
-    @classmethod
-    def _inherit_endpoint_fields(
-        cls,
-        merged_conn: dict[str, Any],
-        extra_conn_updates: Mapping[str, Any],
-        base_cfg: SybaseConfig,
-    ) -> None:
-        """Populate unset endpoint, auth, and TLS fields in ``merged_conn`` from ``base_cfg``."""
-        for field_key in cls._INHERITED_ENDPOINT_FIELDS:
-            alias_guards = cls._INHERITED_ALIAS_GUARDS.get(field_key, ())
-            if (
-                field_key not in merged_conn
-                and field_key not in extra_conn_updates
-                and not any(alias in merged_conn or alias in extra_conn_updates for alias in alias_guards)
-            ):
-                base_val = getattr(base_cfg, field_key, None)
-                if base_val is not None:
-                    merged_conn[field_key] = base_val
+    def _should_inherit_url_field(self, field_key: str, base_val: Any, override_url: str) -> bool:
+        """Skip inheriting `tls_mode` `'disable'` or `'prefer'` onto TLS `sybases://` override URLs."""
+        return not (
+            field_key == "tls_mode"
+            and override_url.lower().startswith("sybases://")
+            and str(base_val).strip().lower() in {"disable", "prefer"}
+        )
 
-    @classmethod
-    def _url_supplied_fields(cls, url: str) -> set[str]:
+    def _url_supplied_fields(self, url: str) -> set[str]:
         """Return Sybase config fields explicitly supplied by a replica or override URL."""
         parsed = urlparse(url)
         supplied: set[str] = set()
@@ -279,7 +343,7 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
         query_keys = {key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)}
         if "tls_mode" in query_keys or "sslmode" in query_keys:
             supplied.add("tls_mode")
-        for key in cls._URL_QUERY_INHERITED_KEYS:
+        for key in self._URL_QUERY_INHERITED_KEYS:
             if key in query_keys:
                 supplied.add(key)
         return supplied
@@ -300,56 +364,6 @@ class _SybaseConfigMixin(_AdapterLifecycleMixin):
             msg = "Sybase replica endpoint must use sybase:// or sybases://"
             raise ImproperConfigurationError(msg)
         return {"connection_config_overrides": {"url": cleaned}}
-
-    @classmethod
-    def _prepare_setup(
-        cls,
-        config: SybaseConfig | SybaseConnectionParams | str | None,
-        *,
-        share_pool: bool | None,
-        broker: Any,
-        connection_config: SybaseConnectionParams | SybasePoolParams | Mapping[str, Any] | None,
-        driver_features: SybaseDriverFeatures | Mapping[str, Any] | None,
-        reset_session_on_release: bool | None,
-        kwargs: Mapping[str, Any],
-    ) -> tuple[SybaseConfig, Any, bool, dict[str, Any], dict[str, Any]]:
-        """Normalize Sybase connection parameters, pool options, and driver feature flags."""
-        raw_conn: dict[str, Any] = dict(connection_config) if isinstance(connection_config, Mapping) else {}
-        if isinstance(config, Mapping):
-            raw_conn.update(config)
-        elif isinstance(config, str) and config.strip():
-            raw_conn.setdefault("url", config.strip())
-
-        resolved_share_pool = cls._resolve_share_pool(share_pool, raw_conn)
-
-        features: dict[str, Any] = dict(driver_features) if isinstance(driver_features, Mapping) else {}
-        if reset_session_on_release is not None:
-            features["reset_session_on_release"] = bool(reset_session_on_release)
-
-        filtered_kwargs: dict[str, Any] = {}
-        for key, value in kwargs.items():
-            if key == "reset_session_on_release":
-                features.setdefault("reset_session_on_release", bool(value))
-            elif key in cls._POOL_ONLY_KEYS:
-                raw_conn[key] = value
-            else:
-                filtered_kwargs[key] = value
-                raw_conn[key] = value
-
-        build_conn = {k: v for k, v in raw_conn.items() if k not in cls._POOL_ONLY_KEYS}
-        build_overrides = {k: v for k, v in filtered_kwargs.items() if k not in cls._POOL_ONLY_KEYS}
-
-        explicit_cfg = config if isinstance(config, SybaseConfig) else None
-        resolved_cfg, resolved_broker = cls._resolve_engine_config(
-            explicit_cfg,
-            build_fn=build_connection_config,
-            share_pool=resolved_share_pool,
-            broker=broker,
-            connection_config=build_conn,
-            driver_features=features,
-            kwargs=build_overrides,
-        )
-        return resolved_cfg, resolved_broker, resolved_share_pool, raw_conn, features
 
 
 class SybaseSyncConfig(

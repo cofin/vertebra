@@ -13,13 +13,14 @@ from litestar_vite import ViteConfig as LitestarViteConfig
 from vertebra.extensions.litestar.asyncapi import create_asyncapi_plugin
 from vertebra.extensions.litestar.htmx import create_htmx_plugin
 from vertebra.extensions.litestar.vite import (
+    ViteBridge,
+    ViteConfig,
     _StaticAfterRequestHook,
     _StaticBeforeRequestHook,
     create_vite_plugin,
     get_vertebra_client_path,
     get_vertebra_client_vite_aliases,
 )
-from vertebra.extensions.litestar.vite.plugin import ViteBridge, ViteConfig
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
@@ -105,16 +106,16 @@ def test_vite_plugin_and_hooks_litestar_roundtrip() -> None:
 
 
 @pytest.mark.parametrize(
-    "module_name",
+    ("module_name", "check_target"),
     [
-        "vertebra.extensions.litestar.vite.plugin",
-        "vertebra.extensions.litestar.mcp.card",
-        "vertebra.extensions.litestar.mcp.plugin",
-        "vertebra.extensions.litestar.mcp.tasks",
+        ("vertebra.extensions.litestar.vite", "vite"),
+        ("vertebra.extensions.litestar.mcp", "mcp.card"),
+        ("vertebra.extensions.litestar.mcp", "mcp.plugin"),
+        ("vertebra.extensions.litestar.mcp", "mcp.tasks"),
     ],
 )
-def test_frontend_and_mcp_modules_import_with_host_packages_blocked(module_name: str) -> None:
-    """Vite and MCP Litestar submodules import cleanly when litestar, litestar_vite, and litestar_mcp are blocked."""
+def test_frontend_and_mcp_modules_import_with_host_packages_blocked(module_name: str, check_target: str) -> None:
+    """Vite and MCP Litestar modules import cleanly when litestar, litestar_vite, and litestar_mcp are blocked."""
     script = (
         "import importlib, sys\n"
         "for mod in ('litestar', 'litestar.response', 'litestar.params', 'litestar_vite', "
@@ -122,28 +123,28 @@ def test_frontend_and_mcp_modules_import_with_host_packages_blocked(module_name:
         "    sys.modules[mod] = None\n"
         f"imported = importlib.import_module({module_name!r})\n"
         "from vertebra.typing import MissingDependencyError\n"
-        f"if {module_name!r}.endswith('vite.plugin'):\n"
+        f"if {check_target!r} == 'vite':\n"
         "    try:\n"
         "        imported.create_vite_plugin()\n"
         "    except MissingDependencyError:\n"
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for create_vite_plugin')\n"
-        f"elif {module_name!r}.endswith('mcp.plugin'):\n"
+        f"elif {check_target!r} == 'mcp.plugin':\n"
         "    try:\n"
         "        imported.create_mcp_plugin()\n"
         "    except MissingDependencyError:\n"
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for create_mcp_plugin')\n"
-        f"elif {module_name!r}.endswith('mcp.tasks'):\n"
+        f"elif {check_target!r} == 'mcp.tasks':\n"
         "    try:\n"
         "        imported.create_shm_mcp_task_config()\n"
         "    except MissingDependencyError:\n"
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for create_shm_mcp_task_config')\n"
-        f"elif {module_name!r}.endswith('mcp.card'):\n"
+        f"elif {check_target!r} == 'mcp.card':\n"
         "    try:\n"
         "        imported.WellKnownAgentCardOffload.from_card({'name': 'a'})\n"
         "    except MissingDependencyError:\n"
@@ -164,7 +165,7 @@ def test_vite_static_before_request_hook_enforces_prefix_boundary() -> None:
     """_StaticBeforeRequestHook only strips asset_url on a slash segment boundary."""
     from types import SimpleNamespace
 
-    from vertebra.extensions.litestar.vite.plugin import _StaticBeforeRequestHook
+    from vertebra.extensions.litestar.vite import _StaticBeforeRequestHook
 
     hook = _StaticBeforeRequestHook(asset_url="/static/")
     req_sibling = SimpleNamespace(path="/static2/app.js", url=SimpleNamespace(path="/static2/app.js"))

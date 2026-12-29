@@ -20,6 +20,7 @@ from vertebra.cli.ai._helpers import (
     collect_mcp_tools,
     fetch_remote_json,
     find_mcp_target,
+    remote_options,
     resolve_a2a_card_url,
     resolve_litestar_mcp_plugin,
 )
@@ -52,7 +53,13 @@ class _SurfaceChoice(click.Choice[str]):
 
 @click.command("inspect")
 @app_options
-@click.option("--url", default=None, help="Remote MCP Streamable HTTP or A2A Agent Card URL")
+@remote_options(
+    url_help="Remote MCP Streamable HTTP or A2A Agent Card URL",
+    token_help="Optional Bearer token for remote --url requests",
+    timeout_help="Request timeout in seconds",
+    show_timeout_default=True,
+    json_help="Emit inspection report as JSON",
+)
 @click.option(
     "--only",
     "only_surfaces",
@@ -67,9 +74,6 @@ class _SurfaceChoice(click.Choice[str]):
     show_default=True,
     help="Remote protocol selection for --url targets",
 )
-@click.option("--token", "bearer_token", default=None, help="Optional Bearer token for remote --url requests")
-@click.option("--timeout", "timeout_s", type=float, default=30.0, show_default=True, help="Request timeout in seconds")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Emit inspection report as JSON")
 def inspect(
     ctx: click.Context,
     url: str | None,

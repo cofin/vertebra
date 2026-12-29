@@ -249,8 +249,8 @@ async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
     [
         ("SyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
         ("AsyncDuckDBDriver", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
-        ("SyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.pipeline"),
-        ("AsyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.pipeline"),
+        ("SyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
+        ("AsyncDuckDBPipeline", "vertebra.db.adapters.duckdb", "vertebra.db.adapters.duckdb.driver"),
     ],
 )
 def test_duckdb_driver_and_pipeline_resolution_identity(

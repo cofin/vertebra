@@ -51,11 +51,11 @@ from vertebra.build.codegen import (
 )
 from vertebra.build.codegen._ir import AnnotatedType, ArrayType, NamedTypeRef, ObjectType, PrimitiveType
 from vertebra.build.codegen._json_schema import json_schema_to_type_node
-from vertebra.build.codegen.markers import BodyKwarg
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaTypeGenConfig
+from vertebra.framework.params import BodyKwarg
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import CsrfConfig, SecurityConfig, SecurityPlugin
 from vertebra.utils.serializers import decode_json

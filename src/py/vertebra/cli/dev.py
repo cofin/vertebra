@@ -15,6 +15,8 @@ from vertebra.cli.banner.renderer import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.launch import (
     ServerLaunchEnv,
+    export_reload_env,
+    resolve_server_command,
     resolve_worker_lanes,
     server_options,
 )
@@ -132,17 +134,11 @@ def dev(
     resolved_interface = "asgi" if asgi and interface.lower() == "auto" else interface.lower()
     env["VERTEBRA_INTERFACE"] = resolved_interface
 
-    if not no_reload:
-        env["VERTEBRA_RELOAD"] = "1"
+    export_reload_env(env, reload=not no_reload)
     if verbose:
         env["VERTEBRA_TRACEBACKS_SHOW_LOCALS"] = "1"
 
-    try:
-        server_cmd = build_server_command()
-    except SystemExit as e:
-        raise CLIError(
-            str(e), hint="Ensure vertebra-server binary is available/built.", exit_code=EXIT_CONFIG_ERROR
-        ) from e
+    server_cmd = resolve_server_command(build_server_command)
 
     frontend_orch = None
     resolved_holder: list[Any] = []

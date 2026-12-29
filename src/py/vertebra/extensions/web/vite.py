@@ -3,15 +3,19 @@
 from typing import TYPE_CHECKING, Any
 
 from vertebra.extensions.web.state import set_app_state_attr
-from vertebra.framework.frontend.vite import ViteBridge, ViteConfig
+from vertebra.framework.frontend.vite import ViteBridge, ViteConfig, register_vite_bridge
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from vertebra.build.assets import AssetManifest, EarlyHintsSpec
+    from vertebra.framework.frontend.assets import AssetManifest, EarlyHintsSpec
     from vertebra.framework.frontend.inertia import InertiaConfig
 
-__all__ = ("BaseViteExtension",)
+__all__ = (
+    "BaseViteExtension",
+    "FastAPIViteExtension",
+    "ViteExtension",
+)
 
 
 class BaseViteExtension:
@@ -21,12 +25,12 @@ class BaseViteExtension:
 
     def __init__(
         self,
+        config: ViteConfig | None = None,
         *,
         manifest_path: "str | Path | None" = None,
         manifest: "AssetManifest | None" = None,
         early_hints: "EarlyHintsSpec | None" = None,
         inertia_config: "InertiaConfig | None" = None,
-        config: ViteConfig | None = None,
     ) -> None:
         resolved_config = config or ViteConfig(manifest_path=manifest_path)
         self._bridge = ViteBridge(resolved_config, manifest=manifest)
@@ -38,6 +42,11 @@ class BaseViteExtension:
     def bridge(self) -> ViteBridge:
         """Underlying neutral ``ViteBridge``."""
         return self._bridge
+
+    @property
+    def config(self) -> ViteConfig:
+        """Active ``ViteConfig``."""
+        return self._bridge.config
 
     @property
     def manifest(self) -> "AssetManifest | None":
@@ -73,3 +82,37 @@ class BaseViteExtension:
         set_app_state_attr(app, "asset_manifest", self._bridge.manifest)
         set_app_state_attr(app, "early_hints", self._bridge.early_hints)
         return app
+
+
+class ViteExtension(BaseViteExtension):
+    """Attaches ``ViteBridge``, ``AssetManifest``, and ``EarlyHintsSpec`` to a Starlette or FastAPI app."""
+
+    __slots__ = ()
+
+    def init_app(
+        self,
+        app: Any,
+        *,
+        bridge_name: str = "default",
+        register_bridge: bool = True,
+    ) -> Any:
+        """Optionally register the bridge under ``bridge_name`` and attach Vite state to ``app.state``."""
+        if register_bridge:
+            register_vite_bridge(self._bridge, name=bridge_name)
+        return self._attach_state(app)
+
+
+class FastAPIViteExtension(ViteExtension):
+    """FastAPI ``ViteExtension`` attaching app state without registering the global default bridge by default."""
+
+    __slots__ = ()
+
+    def init_app(
+        self,
+        app: Any,
+        *,
+        bridge_name: str = "default",
+        register_bridge: bool = False,
+    ) -> Any:
+        """Attach Vite state to ``app.state`` and optionally register the bridge under ``bridge_name``."""
+        return super().init_app(app, bridge_name=bridge_name, register_bridge=register_bridge)

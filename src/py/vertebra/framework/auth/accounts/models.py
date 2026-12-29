@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING, Any, Generic, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.auth._common import aware_utc, is_strict_text, valid_security_epoch
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
+from vertebra.framework.security.revocation import (
+    _valid_security_epoch as valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

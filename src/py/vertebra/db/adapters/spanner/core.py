@@ -13,8 +13,8 @@ from vertebra.db.driver._common import hydrate_query_rows
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.schema import time_iso_convert
 from vertebra.utils.serializers import encode_json
-from vertebra.utils.type_converters import time_iso_convert
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.spanner._native import (

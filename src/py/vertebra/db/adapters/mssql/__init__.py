@@ -19,8 +19,12 @@ if TYPE_CHECKING:
         MSSQLCore,
         rewrite_mssql_placeholders,
     )
-    from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
-    from vertebra.db.adapters.mssql.pipeline import AsyncMSSQLPipeline, SyncMSSQLPipeline
+    from vertebra.db.adapters.mssql.driver import (
+        AsyncMSSQLDriver,
+        AsyncMSSQLPipeline,
+        SyncMSSQLDriver,
+        SyncMSSQLPipeline,
+    )
     from vertebra.db.adapters.mssql.queue import AsyncMSSQLQueueStore, SyncMSSQLQueueStore
     from vertebra.db.arrow import ArrowCursor
     from vertebra.db.cloud import AzureEntraTokenProvider
@@ -51,7 +55,6 @@ __lazy_modules__ = [
     "vertebra.db.adapters.mssql.config",
     "vertebra.db.adapters.mssql.core",
     "vertebra.db.adapters.mssql.driver",
-    "vertebra.db.adapters.mssql.pipeline",
     "vertebra.db.adapters.mssql.queue",
     "vertebra.db.arrow",
     "vertebra.db.cloud.azure",
@@ -62,7 +65,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncMSSQLChangeStreamSource": ("vertebra.db.adapters.mssql.change_stream", "AsyncMSSQLChangeStreamSource"),
     "AsyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "AsyncMSSQLDriver"),
-    "AsyncMSSQLPipeline": ("vertebra.db.adapters.mssql.pipeline", "AsyncMSSQLPipeline"),
+    "AsyncMSSQLPipeline": ("vertebra.db.adapters.mssql.driver", "AsyncMSSQLPipeline"),
     "AsyncMSSQLQueueStore": ("vertebra.db.adapters.mssql.queue", "AsyncMSSQLQueueStore"),
     "AzureEntraTokenProvider": ("vertebra.db.cloud.azure", "AzureEntraTokenProvider"),
     "MSSQLChangeConfig": ("vertebra.db.adapters.mssql.change_stream", "MSSQLChangeConfig"),
@@ -73,7 +76,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "MemoryMSSQLCheckpointStore": ("vertebra.db.adapters.mssql.change_stream", "MemoryMSSQLCheckpointStore"),
     "SyncMSSQLChangeStreamSource": ("vertebra.db.adapters.mssql.change_stream", "SyncMSSQLChangeStreamSource"),
     "SyncMSSQLDriver": ("vertebra.db.adapters.mssql.driver", "SyncMSSQLDriver"),
-    "SyncMSSQLPipeline": ("vertebra.db.adapters.mssql.pipeline", "SyncMSSQLPipeline"),
+    "SyncMSSQLPipeline": ("vertebra.db.adapters.mssql.driver", "SyncMSSQLPipeline"),
     "SyncMSSQLQueueStore": ("vertebra.db.adapters.mssql.queue", "SyncMSSQLQueueStore"),
     "rewrite_mssql_placeholders": ("vertebra.db.adapters.mssql.core", "rewrite_mssql_placeholders"),
 }

@@ -16,8 +16,7 @@ from vertebra.extensions.litestar.fastpath import (
     DirectRouteDispatcher,
     compile_fastpath_routes,
 )
-from vertebra.extensions.litestar.mcp.a2a import LitestarA2AMount
-from vertebra.extensions.litestar.mcp.plugin import configure_app_mcp
+from vertebra.extensions.litestar.mcp import LitestarA2AMount, configure_app_mcp
 from vertebra.extensions.litestar.offload import (
     OffloadPlan,
     _has_app_blocking_middleware,

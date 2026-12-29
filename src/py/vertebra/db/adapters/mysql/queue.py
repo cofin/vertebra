@@ -1,6 +1,5 @@
 """MySQL and MariaDB-backed synchronous and asynchronous queue stores using FOR UPDATE SKIP LOCKED."""
 
-import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -11,16 +10,15 @@ from vertebra.db.driver.capabilities import (
     SyncQueueReleaseCapable,
 )
 from vertebra.db.driver.sql_queue import (
-    BaseAsyncSqlQueueStore,
-    BaseSyncSqlQueueStore,
+    AsyncClaimableSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
+    SyncClaimableSqlQueueStore,
     _BaseSqlQueueStore,
     parse_table_identifier,
     row_to_reservation,
     serialize_headers,
     serialize_metadata,
-    validate_positive_limit,
 )
 
 if TYPE_CHECKING:
@@ -38,6 +36,11 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
     __slots__ = ()
 
     _sql_dialect = SqlQueueDialect("mysql", "qmark", supports_returning=False)
+    _claim_mode = "select_update"
+
+    @staticmethod
+    def _is_ignored_ddl_error(exc: Exception) -> bool:
+        return _is_ignored_ddl_error(exc)
 
     def _select_entry_columns(self) -> str:
         return _ENTRY_SELECT_COLUMNS
@@ -330,7 +333,7 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
         return int(lowered["expires_at_ms"]) <= now_ms or str(lowered["owner_id"]) == owner_id
 
 
-class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueueReleaseCapable):
+class SyncMySQLQueueStore(_BaseMySQLQueueStore, SyncClaimableSqlQueueStore, SyncQueueReleaseCapable):
     """Synchronous MySQL and MariaDB queue store backed by FOR UPDATE SKIP LOCKED."""
 
     __slots__ = ()
@@ -352,72 +355,6 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueue
             lease_table_name=lease_table_name,
             unique_keys_table_name=unique_keys_table_name,
         )
-
-    def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in self._ddl_statements():
-            try:
-                self._driver.execute(stmt)
-            except Exception as exc:
-                if _is_ignored_ddl_error(exc):
-                    continue
-                raise
-
-    def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and return its assigned job identifier."""
-        jid = entry.job_id or uuid.uuid4().hex
-        self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        return jid
-
-    def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via FOR UPDATE SKIP LOCKED."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        results: list[QueueEntry] = []
-        with self._driver.transaction():
-            for row in self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
-                upd_sql, upd_params, lowered = self._claim_update_sql(
-                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-                )
-                self._driver.execute(upd_sql, upd_params)
-                results.append(self._decode_entry(lowered))
-        return results
-
-    def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        with self._driver.transaction():
-            row = self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
-            if row is None:
-                return None
-            upd_sql, upd_params, lowered = self._claim_update_sql(
-                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-            )
-            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
-                return None
-            self._driver.execute(upd_sql, upd_params)
-            return self._decode_entry(lowered)
-
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql, select_params = self._dead_letter_select_sql(job_id)
-        with self._driver.transaction():
-            row = self._driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                return None
-            self._driver.execute(
-                f"DELETE FROM {self._table_name} WHERE job_id = ? AND status = 'dead_letter'",
-                (job_id,),
-            )
-            return self._decode_entry(row)
 
     def reserve_identity(
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
@@ -481,7 +418,7 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, BaseSyncSqlQueueStore, SyncQueue
         return False
 
 
-class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQueueReleaseCapable):
+class AsyncMySQLQueueStore(_BaseMySQLQueueStore, AsyncClaimableSqlQueueStore, AsyncQueueReleaseCapable):
     """Asynchronous MySQL and MariaDB queue store backed by FOR UPDATE SKIP LOCKED."""
 
     __slots__ = ()
@@ -503,72 +440,6 @@ class AsyncMySQLQueueStore(_BaseMySQLQueueStore, BaseAsyncSqlQueueStore, AsyncQu
             lease_table_name=lease_table_name,
             unique_keys_table_name=unique_keys_table_name,
         )
-
-    async def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        for stmt in self._ddl_statements():
-            try:
-                await self._driver.execute(stmt)
-            except Exception as exc:
-                if _is_ignored_ddl_error(exc):
-                    continue
-                raise
-
-    async def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and return its assigned job identifier."""
-        jid = entry.job_id or uuid.uuid4().hex
-        await self._driver.execute(*self._enqueue_sql(entry, jid, self._now_ms()))
-        return jid
-
-    async def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via FOR UPDATE SKIP LOCKED."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        results: list[QueueEntry] = []
-        async with self._driver.transaction():
-            for row in await self._driver.select(*self._claim_select_sql(queues, now_ms=now_ms, limit=limit)):
-                upd_sql, upd_params, lowered = self._claim_update_sql(
-                    row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-                )
-                await self._driver.execute(upd_sql, upd_params)
-                results.append(self._decode_entry(lowered))
-        return results
-
-    async def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        now_ms = self._now_ms()
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        async with self._driver.transaction():
-            row = await self._driver.select_one_or_none(*self._claim_job_select_sql(job_id, now_ms))
-            if row is None:
-                return None
-            upd_sql, upd_params, lowered = self._claim_update_sql(
-                row, worker_id=worker_id, lease_until_ms=lease_until_ms, now_ms=now_ms
-            )
-            if expected_attempt is not None and lowered["attempt"] != expected_attempt:
-                return None
-            await self._driver.execute(upd_sql, upd_params)
-            return self._decode_entry(lowered)
-
-    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        select_sql, select_params = self._dead_letter_select_sql(job_id)
-        async with self._driver.transaction():
-            row = await self._driver.select_one_or_none(select_sql, select_params)
-            if row is None:
-                return None
-            await self._driver.execute(
-                f"DELETE FROM {self._table_name} WHERE job_id = ? AND status = 'dead_letter'",
-                (job_id,),
-            )
-            return self._decode_entry(row)
 
     async def reserve_identity(
         self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None

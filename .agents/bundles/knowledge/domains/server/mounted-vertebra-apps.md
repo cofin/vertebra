@@ -49,7 +49,7 @@ sources:
     resource: repo:src/py/vertebra/server/worker/runner.py
     title: "Mount tree walk, parent-first lifespans, mount runner builds, and WebSocket registry (src/py/vertebra/server/worker/runner.py)"
   - id: vertebra-mount
-    resource: repo:src/py/vertebra/server/mounts/nested.py::MountedAppRunner
+    resource: repo:src/py/vertebra/server/mounts/runners.py::MountedAppRunner
     title: "Runner serving a mounted Vertebra app and its protocol children"
   - id: matcher
     resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
@@ -112,7 +112,7 @@ Withdrawing a document keeps worker fallback by default. For the visibility wind
 Mount lifecycle, worker dispatch, and protocol adapters are covered in [Python Server, Worker Loop & Protocol Adapters Domain](worker-and-protocols.md) and [ASGI, RSGI & WSGI Runners](../../architecture/worker/asgi-and-wsgi-runners.md).
 
 [^worker]: `src/py/vertebra/server/worker/runner.py` — Mount tree walk, parent-first lifespans, mount runner builds, and WebSocket registry.
-[^vertebra-mount]: `src/py/vertebra/server/mounts/nested.py::MountedAppRunner` — Runner serving a mounted `Vertebra` app and its protocol children.
+[^vertebra-mount]: `src/py/vertebra/server/mounts/runners.py::MountedAppRunner` — Runner serving a mounted `Vertebra` app and its protocol children.
 [^matcher]: `src/rs/vertebra-py/src/router.rs::PyRouter` — PyO3 Router over `vertebra-core`'s matchit router, shared by the ingress, the worker, and the test client.
 [^dispatch]: `src/py/vertebra/server/dispatch/batch.py::partition_batch` — Batch partitioning with root discovery documents ahead of mounts.
 [^pipeline]: `src/py/vertebra/server/mounts/middleware.py::wrap_mount_runners` — Root Python middleware wrapper for ASGI, RSGI, and WSGI mounts.

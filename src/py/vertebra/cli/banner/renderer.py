@@ -12,7 +12,6 @@ import msgspec
 
 from vertebra import __version__
 from vertebra.build import BuildConfig
-from vertebra.cli.banner.logos import LOGO_COMPACT, get_logo
 from vertebra.cli.theme import (
     ACCENT,
     SECONDARY,
@@ -27,7 +26,33 @@ from vertebra.cli.theme import (
 from vertebra.utils.humanize import pluralize
 from vertebra.utils.module_loader import import_optional
 
-__all__ = ("StartupSummary", "inspect_app_summary", "render_banner", "render_shutdown", "render_startup_summary")
+__all__ = (
+    "LOGO_COMPACT",
+    "LOGO_FULL",
+    "LOGO_WIDTH_THRESHOLD",
+    "StartupSummary",
+    "get_logo",
+    "inspect_app_summary",
+    "render_banner",
+    "render_shutdown",
+    "render_startup_summary",
+)
+
+LOGO_FULL = """\
+█░█ █▀▀ █▀█ ▀█▀ █▀▀ █▄▄ █▀█ ▄▀█
+▀▄▀ ██▄ █▀▄  █  ██▄ █▄█ █▀▄ █▀█"""
+
+LOGO_COMPACT = "▜▄▛"
+
+LOGO_WIDTH_THRESHOLD = 80
+
+
+def get_logo(width: int) -> str:
+    """Select the logo variant based on terminal width."""
+    if width >= LOGO_WIDTH_THRESHOLD:
+        return LOGO_FULL
+    return LOGO_COMPACT
+
 
 _QUIET_LOG_LEVELS = frozenset({"warning", "warn", "error", "critical"})
 logger = logging.getLogger(__name__)

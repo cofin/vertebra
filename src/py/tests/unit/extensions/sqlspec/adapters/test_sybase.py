@@ -19,16 +19,17 @@ from tests._support.sql import (
     SavepointSyncConn,
 )
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SybaseConfig, SyncSybaseDriver
-from vertebra.extensions.sqlspec.adapters.sybase._typing import (
+from vertebra.extensions.sqlspec.adapters.sybase.config import (
+    SybaseAsyncConfig,
     SybaseAsyncConnectionContext,
     SybaseAsyncSessionContext,
     SybaseConnectionParams,
     SybaseDriverFeatures,
     SybasePoolParams,
+    SybaseSyncConfig,
     SybaseSyncConnectionContext,
     SybaseSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
 from vertebra.extensions.sqlspec.adapters.sybase.core import (
     SYBASE_TABLE_NOT_FOUND_ERROR,
     build_connection_config,

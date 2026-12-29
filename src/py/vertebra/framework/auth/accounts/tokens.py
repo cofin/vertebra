@@ -10,15 +10,26 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import msgspec
 
-from vertebra.framework.auth._common import (
-    aware_utc,
-    decode_b64url,
-    encode_b64url,
-    is_strict_text,
-    valid_security_epoch,
-)
 from vertebra.framework.auth.accounts.models import DEFAULT_TOKEN_ATTEMPTS, PurposeTokenGenerationError, TokenPurpose
 from vertebra.framework.email.base import EmailMessage
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _decode_b64url as decode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _encode_b64url as encode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
+from vertebra.framework.security.revocation import (
+    _read_entropy,
+)
+from vertebra.framework.security.revocation import (
+    _valid_security_epoch as valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -356,14 +367,14 @@ class PurposeTokenCodec:
         return "PurposeTokenCodec(pepper=<redacted>)"
 
     def _read_entropy(self, length: int) -> bytes:
-        try:
-            value = self._entropy(length)
-        except Exception:
-            _logger.exception("Purpose token entropy source failed")
-            raise PurposeTokenGenerationError from None
-        if type(value) is not bytes or len(value) != length:
-            raise PurposeTokenGenerationError
-        return value
+        return _read_entropy(
+            self._entropy,
+            length,
+            error_cls=PurposeTokenGenerationError,
+            require_exact_bytes=True,
+            logger=_logger,
+            log_message="Purpose token entropy source failed",
+        )
 
     def _digest(self, purpose: TokenPurpose, lookup: bytes, secret: bytes) -> bytes:
         payload = _PURPOSE_TOKEN_DOMAIN + purpose.value.encode("ascii") + b"\x00" + lookup + secret

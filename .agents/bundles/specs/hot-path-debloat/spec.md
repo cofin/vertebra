@@ -13,13 +13,13 @@ chapters:
   - ch03-python-modules
   - ch04-rust-ts-tools-ci
   - ch05-test-consolidation
-current_chapter: ch03-python-modules
-current_task: hot-path-debloat:ch03:t01
+current_chapter: ch04-rust-ts-tools-ci
+current_task: hot-path-debloat:ch04:t01
 planning_quality: standard
 plan_revision: 1
 plan_commit: 6c2bf6a
 state_revision: 3
-last_reviewed_commit: null
+last_reviewed_commit: "8c6a52667"
 generated:
   by: agent:antigravity
   at: "2026-12-28T15:15:00Z"
@@ -94,12 +94,13 @@ Profiling confirms external event loops remain 1-10% of worker CPU (ADR-012 stay
 
 ## 5. Implementation Plan
 
-- [x] ch01-tasks-and-queues — Requests in tasks, correct queues, and green CI (chapters/ch01-tasks-and-queues/spec.md)
-- [x] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
-- [ ] ch03-python-modules — Fewer Python modules (chapters/ch03-python-modules/spec.md)
+- [x] [167052e] ch01-tasks-and-queues — Requests in tasks, correct queues, and green CI (chapters/ch01-tasks-and-queues/spec.md)
+- [x] [d2afd79] ch02-hot-paths — Faster database and cache routes (chapters/ch02-hot-paths/spec.md)
+- [x] [8c6a526] ch03-python-modules — Fewer Python modules (chapters/ch03-python-modules/spec.md)
 - [ ] ch04-rust-ts-tools-ci — Less duplicate Rust, TypeScript, tools, and CI (chapters/ch04-rust-ts-tools-ci/spec.md)
 - [ ] ch05-test-consolidation — Smaller, faster tests (chapters/ch05-test-consolidation/spec.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Active chapter: `ch03-python-modules` (next stacked PR after `feat/hot-path-debloat-ch02`).
+- Chapters `ch01-tasks-and-queues`, `ch02-hot-paths`, and `ch03-python-modules` are complete and stacked on `feat/hot-path-debloat`, `feat/hot-path-debloat-ch02`, and `feat/hot-path-debloat-ch03`.
+- Next chapter: `ch04-rust-ts-tools-ci` (followed by `ch05-test-consolidation`).

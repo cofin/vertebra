@@ -4,7 +4,6 @@ import codecs
 import logging
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any, Final, Literal, NotRequired, Protocol, Self, TypedDict, cast, runtime_checkable
-from urllib.parse import urlsplit
 
 import msgspec
 
@@ -12,9 +11,9 @@ from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
 from vertebra.agent.core.context import current_agent_context
 from vertebra.agent.core.jsonrpc import callable_shape
 from vertebra.agent.core.validation import (
-    is_disallowed_ip,
+    check_remote_host,
     match_allowed_host,
-    parse_literal_ip,
+    parse_http_authority,
     require_positive_int,
     validate_allowed_host_patterns,
 )
@@ -27,11 +26,9 @@ from vertebra.agent.mcp.protocol import (
     encode_mcp_header_value,
 )
 from vertebra.agent.mcp.protocol import MCP_NAME_FIELDS as CORE_NAME_FIELDS
-from vertebra.agent.mcp.sse_text import sse_events
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.utils.http_client import HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json
-from vertebra.utils.validation import contains_control_or_whitespace
 
 __all__ = (
     "MAX_OUTPUT_SCHEMA_CHARS",
@@ -55,6 +52,7 @@ __all__ = (
     "mcp_request_headers",
     "sanitize_output_schema",
     "sanitize_tools_list_result",
+    "sse_events",
     "validate_mcp_server_url",
 )
 
@@ -309,37 +307,18 @@ def validate_mcp_server_url(
             characters or embedded credentials, fails ``allowed_hosts``, or targets a local or
             non-global IP address while ``allow_private_addresses`` is False.
     """
-    if not url or contains_control_or_whitespace(url):
-        msg = f"Invalid MCP server URL: {url!r}"
-        raise ValueError(msg)
     if allowed_hosts is not None and len(allowed_hosts) > 0:
         validate_allowed_host_patterns(allowed_hosts, "allowed_hosts")
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        msg = f"MCP server URL must use http or https with a valid hostname: {url!r}"
+    _, host, _, _, authority = parse_http_authority(url, label="MCP server URL")
+    if allowed_hosts and not match_allowed_host(authority, allowed_hosts):
+        msg = f"MCP server host {authority!r} is not in allowed_hosts"
         raise ValueError(msg)
-    if parsed.username is not None or parsed.password is not None:
-        msg = f"MCP server URL must not contain embedded credentials: {url!r}"
-        raise ValueError(msg)
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        msg = f"Invalid MCP server URL port: {url!r}"
-        raise ValueError(msg) from exc
-
-    host = parsed.hostname.lower()
-    if allowed_hosts and not match_allowed_host(parsed.netloc, allowed_hosts):
-        msg = f"MCP server host {parsed.netloc!r} is not in allowed_hosts"
-        raise ValueError(msg)
-    if not allow_private_addresses:
-        if host in _LOCAL_HOSTNAMES or host.endswith((".localhost", ".local")):
-            msg = f"MCP server host {host!r} is blocked by private-address policy"
-            raise ValueError(msg)
-        literal_addr = parse_literal_ip(host)
-        if literal_addr is not None and is_disallowed_ip(literal_addr):
-            msg = f"MCP server IP {host!r} is blocked by private-address policy"
-            raise ValueError(msg)
+    check_remote_host(
+        host,
+        allow_private=allow_private_addresses,
+        blocked_hostnames=_LOCAL_HOSTNAMES,
+        label="MCP server URL",
+    )
     return url
 
 
@@ -612,6 +591,31 @@ async def _read_all_bytes(response: bytes | HttpResponseStream | AsyncIterable[b
             await aclose_quietly(response)
         return b"".join(chunks)
     return await response.read()
+
+
+def sse_events(body: bytes, *, flush_at_end: bool = False) -> list[tuple[str | None, str]]:
+    """Split a buffered SSE body into ``(event, data)`` pairs with the WHATWG field rules."""
+    text = body.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    events: list[tuple[str | None, str]] = []
+    event: str | None = None
+    data: list[str] = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line:
+            if data:
+                events.append((event, "\n".join(data)))
+            event, data = None, []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            event = value
+        elif field == "data":
+            data.append(value)
+    if flush_at_end and data:
+        events.append((event, "\n".join(data)))
+    return events
 
 
 async def _iter_sse_chunks(

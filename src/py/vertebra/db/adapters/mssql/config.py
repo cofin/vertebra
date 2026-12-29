@@ -448,16 +448,6 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         raw = await resolve_fn(force_refresh=force_refresh)
         return self._validate_resolved_token(raw)
 
-    def create_sync_driver(self, **kwargs: Any) -> Any:
-        """Instantiate `SyncMSSQLDriver` bound to this configuration."""
-        sync_cls, _ = self.resolve_driver_classes()
-        return sync_cls(self, **kwargs)
-
-    def create_async_driver(self, **kwargs: Any) -> Any:
-        """Instantiate `AsyncMSSQLDriver` bound to this configuration."""
-        _, async_cls = self.resolve_driver_classes()
-        return async_cls(self, **kwargs)
-
     def build_sync_driver(self, registry: Any) -> Any:
         """Instantiate `SyncMSSQLDriver` with shared `LeaseBroker` and optional Cloud SQL dialer."""
         return build_dialer_driver(self, registry, sync=True)

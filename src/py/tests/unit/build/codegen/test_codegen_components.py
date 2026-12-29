@@ -7,14 +7,15 @@ import msgspec
 import pytest
 
 from vertebra.build.codegen._ir import NamedTypeRef, ObjectType, PrimitiveType
-from vertebra.build.codegen.markers import Dependency, ParameterKwarg
 from vertebra.build.codegen.metadata import (
     RouteCollector,
     RouteMetadata,
     normalize_components,
     visible_parameters,
 )
+from vertebra.di import Dependency
 from vertebra.framework.app import Vertebra
+from vertebra.framework.params import ParameterKwarg
 from vertebra.framework.routing.router import Route, WebSocketRouteOptions
 
 

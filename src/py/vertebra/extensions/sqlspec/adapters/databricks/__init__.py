@@ -6,16 +6,17 @@ from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.databricks.auth import DatabricksTokenProvider
-    from vertebra.extensions.sqlspec.adapters.databricks._typing import (
+    from vertebra.extensions.sqlspec.adapters.databricks.config import (
+        DatabricksAsyncConfig,
         DatabricksAsyncConnectionContext,
         DatabricksAsyncSessionContext,
         DatabricksConnectionParams,
         DatabricksDriverFeatures,
         DatabricksPoolParams,
+        DatabricksSyncConfig,
         DatabricksSyncConnectionContext,
         DatabricksSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.databricks.config import DatabricksAsyncConfig, DatabricksSyncConfig
     from vertebra.extensions.sqlspec.adapters.databricks.core import (
         build_connection_config,
         build_statement_config,
@@ -72,16 +73,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __all__,
     {
         "vertebra.db.adapters.databricks.auth": ("DatabricksTokenProvider",),
-        "._typing": (
+        ".config": (
+            "DatabricksAsyncConfig",
             "DatabricksAsyncConnectionContext",
             "DatabricksAsyncSessionContext",
             "DatabricksConnectionParams",
             "DatabricksDriverFeatures",
             "DatabricksPoolParams",
+            "DatabricksSyncConfig",
             "DatabricksSyncConnectionContext",
             "DatabricksSyncSessionContext",
         ),
-        ".config": ("DatabricksAsyncConfig", "DatabricksSyncConfig"),
         ".core": (
             "build_connection_config",
             "build_statement_config",

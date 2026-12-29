@@ -62,7 +62,7 @@ sources:
     resource: repo:src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app
     title: "Google AI Studio Build exporter"
   - id: aistudio-cli
-    resource: repo:src/py/vertebra/cli/ai/export.py
+    resource: repo:src/py/vertebra/cli/ai/__init__.py::export
     title: "vtb ai export command"
   - id: gemini-live
     resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
@@ -150,7 +150,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 [^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
 [^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
 [^aistudio-exporter]: `src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — AI Studio Build project generation for Python and Node 22 runtimes.
-[^aistudio-cli]: `src/py/vertebra/cli/ai/export.py` — `vtb ai export` options.
+[^aistudio-cli]: `src/py/vertebra/cli/ai/__init__.py::export` — `vtb ai export` options.
 [^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
 [^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

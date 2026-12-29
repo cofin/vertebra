@@ -14,7 +14,7 @@ from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.agent.services import AgentServices
 from vertebra.extensions.litestar.config import VertebraConfig
-from vertebra.extensions.litestar.mcp.plugin import (
+from vertebra.extensions.litestar.mcp import (
     bind_skill_sources,
     configure_app_mcp,
     mcp_descriptor_handler,

@@ -13,10 +13,10 @@ import msgspec
 import pytest
 
 from vertebra.build.codegen._ir import ObjectType, PrimitiveType
-from vertebra.build.codegen.markers import ParameterKwarg
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.build.codegen.valibot import ValibotGenerator
 from vertebra.framework.app import Vertebra
+from vertebra.framework.params import ParameterKwarg
 from vertebra.utils.serializers import encode_json
 
 _REPO_ROOT = Path(__file__).resolve().parents[6]

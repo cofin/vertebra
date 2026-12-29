@@ -30,6 +30,7 @@ from vertebra.extensions.django import (
     rows_to_structs,
 )
 from vertebra.extensions.django import orm as django_orm_module
+from vertebra.extensions.django.db import ArrowModel
 from vertebra.extensions.django.db.backends._cursor import (
     _named_param_keys,
     _NamedFormatCursorWrapper,
@@ -54,7 +55,6 @@ from vertebra.extensions.django.db.backends.spanner.base import (
     _format_to_spanner,
 )
 from vertebra.extensions.django.db.backends.sqlite3 import DatabaseWrapper as SQLiteDatabaseWrapper
-from vertebra.extensions.django.db.models import ArrowModel
 from vertebra.extensions.fastapi import provide_driver as fastapi_provide_driver
 from vertebra.extensions.flask import provide_driver as flask_provide_driver
 from vertebra.extensions.litestar import provide_driver as litestar_provide_driver

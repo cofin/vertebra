@@ -17,7 +17,6 @@ from vertebra.db.adapters.postgres.binds import (
     CompiledPostgresBinds,
     compile_postgres_binds,
 )
-from vertebra.db.adapters.postgres.options import build_native_client_options
 from vertebra.db.adapters.postgres.types import PostgresArrowResult
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import ProgrammingError
@@ -244,12 +243,6 @@ class PostgreSQLCore:
             )
             raise ImproperConfigurationError(msg)
         return direct_cfg
-
-    @staticmethod
-    def build_direct_client_kwargs(config: "PostgreSQLConfig", *, feature: str) -> dict[str, Any]:
-        """Resolve dedicated non-pooled ``AsyncPostgresClient`` keyword arguments from ``config``."""
-        direct_cfg = PostgreSQLCore.validate_direct_session_config(config, feature=feature)
-        return build_native_client_options(direct_cfg).to_client_kwargs()
 
     @staticmethod
     def validate_tenant_setting_name(setting_name: str) -> str:

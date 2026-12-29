@@ -6,15 +6,23 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from vertebra.framework.security import JWKSVerifier
+
 __all__ = (
     "HostBindingSpec",
+    "JWTAuthBackendImpl",
+    "get_fastapi_jwt_auth_backend",
+    "get_starlette_jwt_auth_backend",
     "make_host_binder",
 )
+
+_AUTH_BACKEND_LOCK = threading.Lock()
+_AUTH_BACKEND_CACHE: dict[tuple[str, bool], type[Any]] = {}
 
 
 class HostBindingSpec(msgspec.Struct, frozen=True):
@@ -137,3 +145,171 @@ def make_host_binder(
         return sorted(mod_keys | export_names | spec_map.keys())
 
     return _getattr, _dir
+
+
+class JWTAuthBackendImpl:
+    """Shared Starlette/FastAPI authentication backend delegating to ``JWTAuthGuard`` or ``JWKSVerifier``."""
+
+    __slots__ = (
+        "_auth_credentials_cls",
+        "_auth_error_cls",
+        "_guard",
+        "_header_name",
+        "_jwks_verifier",
+        "_raise_on_invalid",
+    )
+
+    def __init__(
+        self,
+        secret: str | bytes = b"",
+        *,
+        header_name: str = "authorization",
+        scheme: str = "Bearer",
+        leeway_secs: int = 60,
+        jwks_verifier: "JWKSVerifier | None" = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+        raise_on_invalid: bool = True,
+    ) -> None:
+        """Initialize the backend with an HMAC secret or a JWKS verifier.
+
+        ``issuer`` and ``audience`` apply to secret-verified tokens. A JWKS verifier
+        checks the values configured on its own ``JWKSConfig``, so combining them
+        with ``jwks_verifier`` is rejected.
+        """
+        if jwks_verifier is not None and (issuer is not None or audience is not None):
+            msg = "issuer and audience apply to secret verification; set them on JWKSConfig for jwks_verifier"
+            raise ValueError(msg)
+        jwt_auth_guard_cls = ensure_module("vertebra.framework.security").JWTAuthGuard
+        auth_mod = (
+            ensure_module("starlette.authentication", package="starlette")
+            if raise_on_invalid
+            else import_optional("starlette.authentication")
+        )
+        self._auth_credentials_cls = getattr(auth_mod, "AuthCredentials", None) if auth_mod is not None else None
+        self._auth_error_cls = getattr(auth_mod, "AuthenticationError", None) if auth_mod is not None else None
+        self._jwks_verifier = jwks_verifier
+        self._guard = (
+            jwt_auth_guard_cls(secret, leeway_secs=leeway_secs, issuer=issuer, audience=audience, scheme=scheme)
+            if jwks_verifier is None
+            else None
+        )
+        self._header_name = header_name.lower()
+        self._raise_on_invalid = raise_on_invalid
+
+    async def authenticate(self, conn: Any) -> tuple[Any, Any] | None:
+        """Validate Bearer JWT token on ``conn``, raising or returning ``None`` on invalid credentials."""
+        headers = getattr(conn, "headers", None) or {}
+        auth_val = headers.get(self._header_name)
+        if not auth_val or not isinstance(auth_val, str):
+            return None
+        try:
+            if self._jwks_verifier is not None:
+                principal = await self._jwks_verifier.verify_header(auth_val)
+            else:
+                assert self._guard is not None
+                principal = self._guard.verify_header(auth_val)
+        except ValueError as exc:
+            if self._raise_on_invalid and self._auth_error_cls is not None:
+                raise self._auth_error_cls("Invalid or expired credentials") from exc
+            return None
+        if principal is None:
+            if self._raise_on_invalid and self._auth_error_cls is not None:
+                raise self._auth_error_cls("Invalid or expired credentials")
+            return None
+        if self._auth_credentials_cls is not None:
+            return self._auth_credentials_cls(list(principal.scopes)), principal
+        return principal.scopes, principal
+
+
+class _StarletteJWTAuthBackendImpl(JWTAuthBackendImpl):
+    """Starlette authentication backend raising ``AuthenticationError`` on invalid credentials."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        secret: str | bytes = b"",
+        *,
+        header_name: str = "authorization",
+        scheme: str = "Bearer",
+        leeway_secs: int = 60,
+        jwks_verifier: "JWKSVerifier | None" = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(
+            secret,
+            header_name=header_name,
+            scheme=scheme,
+            leeway_secs=leeway_secs,
+            jwks_verifier=jwks_verifier,
+            issuer=issuer,
+            audience=audience,
+            raise_on_invalid=True,
+        )
+
+
+class _FastAPIJWTAuthBackendImpl(JWTAuthBackendImpl):
+    """FastAPI authentication backend returning ``None`` on invalid credentials."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        secret: str | bytes = b"",
+        *,
+        header_name: str = "authorization",
+        scheme: str = "Bearer",
+        leeway_secs: int = 60,
+        jwks_verifier: "JWKSVerifier | None" = None,
+        issuer: str | None = None,
+        audience: str | tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(
+            secret,
+            header_name=header_name,
+            scheme=scheme,
+            leeway_secs=leeway_secs,
+            jwks_verifier=jwks_verifier,
+            issuer=issuer,
+            audience=audience,
+            raise_on_invalid=False,
+        )
+
+
+def _get_jwt_auth_backend(*, module_name: str, raise_on_invalid: bool) -> type[Any]:
+    key = (module_name, raise_on_invalid)
+    cached = _AUTH_BACKEND_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _AUTH_BACKEND_LOCK:
+        cached = _AUTH_BACKEND_CACHE.get(key)
+        if cached is not None:
+            return cached
+        auth_mod = (
+            ensure_module("starlette.authentication", package="starlette")
+            if raise_on_invalid
+            else import_optional("starlette.authentication")
+        )
+        base_cls = getattr(auth_mod, "AuthenticationBackend", object) if auth_mod is not None else object
+        impl_cls = _StarletteJWTAuthBackendImpl if raise_on_invalid else _FastAPIJWTAuthBackendImpl
+        bases = (impl_cls,) if base_cls is object else (impl_cls, base_cls)
+        doc = (
+            "Starlette authentication backend delegating to neutral JWTAuthGuard or JWKSVerifier."
+            if raise_on_invalid
+            else "FastAPI authentication backend backed by framework JWTAuthGuard or JWKSVerifier."
+        )
+        created = type("JWTAuthBackend", bases, {"__module__": module_name, "__doc__": doc, "__slots__": ()})
+        _AUTH_BACKEND_CACHE[key] = created
+        return created
+
+
+def get_starlette_jwt_auth_backend() -> type[Any]:
+    """Lazily bind and cache Starlette's ``JWTAuthBackend`` class."""
+    return _get_jwt_auth_backend(module_name="vertebra.extensions.starlette", raise_on_invalid=True)
+
+
+def get_fastapi_jwt_auth_backend() -> type[Any]:
+    """Lazily bind and cache FastAPI's ``JWTAuthBackend`` class."""
+    return _get_jwt_auth_backend(module_name="vertebra.extensions.fastapi", raise_on_invalid=False)

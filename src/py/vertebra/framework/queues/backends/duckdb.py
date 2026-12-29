@@ -160,62 +160,47 @@ class DuckDBQueueBackend(_SqlQueueBackendBase[AsyncDuckDBQueueStore, SyncDuckDBQ
             owned_sync._closed = True
             owned_sync._bind_client(None)
 
+    def _set_duckdb_config(self, cfg: DuckDBConfig) -> None:
+        self._duckdb_config = cfg
+
     def _bind_stores(self, store: Any, sync_store: Any) -> None:
-        if isinstance(store, SyncDuckDBQueueStore):
-            self._sync_store = store
-            client = getattr(store._driver, "_client", None)
-            if client is not None and hasattr(client, "to_async"):
-                async_drv = AsyncDuckDBDriver(store._driver.config, _client=client.to_async())
-                self._store = AsyncDuckDBQueueStore(
-                    async_drv,
-                    table_name=store.table_name,
-                    lease_table_name=store.lease_table_name,
-                    unique_keys_table_name=store.unique_keys_table_name,
-                )
-            self._duckdb_config = store._driver.config
-            return
-        self._store = store
-        if sync_store is not None:
-            self._sync_store = sync_store
-        elif isinstance(store, AsyncDuckDBQueueStore):
-            client = getattr(store._driver, "_client", None)
-            if client is not None and hasattr(client, "to_sync"):
-                sync_drv = SyncDuckDBDriver(store._driver.config, _client=client.to_sync())
-                self._sync_store = SyncDuckDBQueueStore(
-                    sync_drv,
-                    table_name=store.table_name,
-                    lease_table_name=store.lease_table_name,
-                    unique_keys_table_name=store.unique_keys_table_name,
-                )
-            self._duckdb_config = store._driver.config
+        self._bind_embedded_stores(
+            store,
+            sync_store,
+            async_store_cls=AsyncDuckDBQueueStore,
+            sync_store_cls=SyncDuckDBQueueStore,
+            sync_driver_cls=SyncDuckDBDriver,
+            table_attrs=("table_name", "lease_table_name", "unique_keys_table_name"),
+            to_sync_driver=_duckdb_to_sync_driver,
+            to_async_driver=_duckdb_to_async_driver,
+            set_config=self._set_duckdb_config,
+        )
 
     def _bind_drivers(self, driver: Any, sync_driver: Any) -> None:
-        if isinstance(driver, SyncDuckDBDriver):
-            self._sync_store = SyncDuckDBQueueStore(driver)
-            client = getattr(driver, "_client", None)
-            if client is not None and hasattr(client, "to_async"):
-                async_drv = AsyncDuckDBDriver(driver.config, _client=client.to_async())
-                self._store = AsyncDuckDBQueueStore(async_drv)
-            self._duckdb_config = driver.config
-            return
-        if driver is not None:
-            self._store = AsyncDuckDBQueueStore(driver)
-            self._duckdb_config = getattr(driver, "config", self._duckdb_config)
-            if sync_driver is not None:
-                self._sync_store = SyncDuckDBQueueStore(sync_driver)
-            else:
-                client = getattr(driver, "_client", None)
-                if client is not None and hasattr(client, "to_sync"):
-                    sync_drv = SyncDuckDBDriver(driver.config, _client=client.to_sync())
-                    self._sync_store = SyncDuckDBQueueStore(sync_drv)
-            return
-        if sync_driver is not None:
-            self._sync_store = SyncDuckDBQueueStore(sync_driver)
-            self._duckdb_config = getattr(sync_driver, "config", self._duckdb_config)
-            client = getattr(sync_driver, "_client", None)
-            if client is not None and hasattr(client, "to_async"):
-                async_drv = AsyncDuckDBDriver(sync_driver.config, _client=client.to_async())
-                self._store = AsyncDuckDBQueueStore(async_drv)
+        self._bind_embedded_drivers(
+            driver,
+            sync_driver,
+            async_store_cls=AsyncDuckDBQueueStore,
+            sync_store_cls=SyncDuckDBQueueStore,
+            sync_driver_cls=SyncDuckDBDriver,
+            to_sync_driver=_duckdb_to_sync_driver,
+            to_async_driver=_duckdb_to_async_driver,
+            set_config=self._set_duckdb_config,
+        )
+
+
+def _duckdb_to_sync_driver(driver: Any, sync_driver_cls: type[SyncDuckDBDriver]) -> SyncDuckDBDriver | None:
+    client = getattr(driver, "_client", None)
+    if client is not None and hasattr(client, "to_sync"):
+        return sync_driver_cls(driver.config, _client=client.to_sync())
+    return None
+
+
+def _duckdb_to_async_driver(driver: Any) -> AsyncDuckDBDriver | None:
+    client = getattr(driver, "_client", None)
+    if client is not None and hasattr(client, "to_async"):
+        return AsyncDuckDBDriver(driver.config, _client=client.to_async())
+    return None
 
 
 def _resolve_duckdb_config(dsn: str | None) -> DuckDBConfig:

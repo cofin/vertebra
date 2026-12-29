@@ -41,13 +41,13 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/postgres/pipeline.py
     title: "SyncPostgresPipeline and AsyncPostgresPipeline unified exit contract"
   - id: src-sqlite-pipeline-py
-    resource: repo:src/py/vertebra/db/adapters/sqlite/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/sqlite/driver.py::SyncSQLitePipeline
     title: "SyncSQLitePipeline and AsyncSQLitePipeline unified exit contract"
   - id: src-mysql-pipeline-py
-    resource: repo:src/py/vertebra/db/adapters/mysql/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/mysql/driver.py::SyncMySQLPipeline
     title: "SyncMySQLPipeline and AsyncMySQLPipeline unified exit contract"
   - id: src-mssql-pipeline-py
-    resource: repo:src/py/vertebra/db/adapters/mssql/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/mssql/driver.py::SyncMSSQLPipeline
     title: "SyncMSSQLPipeline and AsyncMSSQLPipeline unified exit contract"
   - id: src-oracle-tenant-core
     resource: repo:src/py/vertebra/db/adapters/oracle/core.py
@@ -77,7 +77,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py
     title: "SQLSpec native pipeline dispatch and sequential stack execution"
   - id: src-db-duckdb-pipeline-py
-    resource: repo:src/py/vertebra/db/adapters/duckdb/pipeline.py
+    resource: repo:src/py/vertebra/db/adapters/duckdb/driver.py::SyncDuckDBPipeline
     title: "Delayed-commit SyncDuckDBPipeline and AsyncDuckDBPipeline with savepoint nesting"
   - id: src-db-arrow-py
     resource: repo:src/py/vertebra/db/arrow.py
@@ -222,7 +222,7 @@ Store keys use `spill_prefix.rstrip("/")`: a non-empty normalized prefix yields 
 | [`DataFusionEngine`](../../../../../src/py/vertebra/db/adapters/datafusion/driver.py)[^src-db-datafusion-driver-py] | Accepts `(config: DataFusionConfig \| None = None, *, ctx: Any = None)`, wires `DataFusionCore` across `register_table`, `register_arrow_table`, `register_parquet_from_store`, `explain_plan`, and `execute_arrow`, resolves `SessionContext` via `ensure_module("datafusion", package="datafusion")`, and propagates `MissingDependencyError` and `SessionContext.sql(...)` errors directly. |
 
 [^src-extensions-sqlspec-adapters-py]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — SQLSpec native pipeline dispatch and sequential stack execution.
-[^src-db-duckdb-pipeline-py]: `src/py/vertebra/db/adapters/duckdb/pipeline.py` — Delayed-commit SyncDuckDBPipeline and AsyncDuckDBPipeline with savepoint nesting.
+[^src-db-duckdb-pipeline-py]: `src/py/vertebra/db/adapters/duckdb/driver.py::SyncDuckDBPipeline` — Delayed-commit SyncDuckDBPipeline and AsyncDuckDBPipeline with savepoint nesting.
 [^src-db-arrow-py]: `src/py/vertebra/db/arrow.py` — Fail-loud ArrowCursor, write_arrow_shm, read_arrow_shm, and Arrow C Stream export.
 [^src-vertebra-py-db-rs]: `src/rs/vertebra-py/src/db/cursor.rs` — Native ArrowCursor.__arrow_c_stream__ PyCapsule export.
 [^src-db-cdc-py]: `src/py/vertebra/db/cdc.py` — Engine-neutral ChangeFeed with locked _next_id increments and spill hydration.
@@ -239,9 +239,9 @@ Store keys use `spill_prefix.rstrip("/")`: a non-empty normalized prefix yields 
 [^src-extensions-sqlspec-spanner-py]: `src/py/vertebra/extensions/sqlspec/adapters/spanner/driver.py` — Spanner SQLSpec parser and native parameter defaults.
 [^src-postgres-tenant-core]: `src/py/vertebra/db/adapters/postgres/core.py` — PostgreSQL tenant and session SQL builders.
 [^src-postgres-pipeline-py]: `src/py/vertebra/db/adapters/postgres/pipeline.py` — SyncPostgresPipeline and AsyncPostgresPipeline unified exit contract.
-[^src-sqlite-pipeline-py]: `src/py/vertebra/db/adapters/sqlite/pipeline.py` — SyncSQLitePipeline and AsyncSQLitePipeline unified exit contract.
-[^src-mysql-pipeline-py]: `src/py/vertebra/db/adapters/mysql/pipeline.py` — SyncMySQLPipeline and AsyncMySQLPipeline unified exit contract.
-[^src-mssql-pipeline-py]: `src/py/vertebra/db/adapters/mssql/pipeline.py` — SyncMSSQLPipeline and AsyncMSSQLPipeline unified exit contract.
+[^src-sqlite-pipeline-py]: `src/py/vertebra/db/adapters/sqlite/driver.py::SyncSQLitePipeline` — SyncSQLitePipeline and AsyncSQLitePipeline unified exit contract.
+[^src-mysql-pipeline-py]: `src/py/vertebra/db/adapters/mysql/driver.py::SyncMySQLPipeline` — SyncMySQLPipeline and AsyncMySQLPipeline unified exit contract.
+[^src-mssql-pipeline-py]: `src/py/vertebra/db/adapters/mssql/driver.py::SyncMSSQLPipeline` — SyncMSSQLPipeline and AsyncMSSQLPipeline unified exit contract.
 [^src-oracle-tenant-core]: `src/py/vertebra/db/adapters/oracle/core.py` — Oracle VPD trusted-package and SET_IDENTIFIER context SQL builders.
 [^src-oracle-pipeline-py]: `src/py/vertebra/db/adapters/oracle/pipeline.py` — SyncOraclePipeline and AsyncOraclePipeline delayed-commit batching.
 [^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py` — SyncOracleDriver and AsyncOracleDriver VPD reset-or-evict pool hooks.

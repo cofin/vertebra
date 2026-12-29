@@ -91,7 +91,7 @@ sources:
     resource: repo:src/py/vertebra/server/mounts/middleware.py::MiddlewareMountRunner
     title: "Root Python middleware around ASGI, RSGI, and WSGI mounts with bounded streams"
   - id: src-server-vertebra-mount-py
-    resource: repo:src/py/vertebra/server/mounts/nested.py::MountedAppRunner
+    resource: repo:src/py/vertebra/server/mounts/runners.py::MountedAppRunner
     title: "Buffered protocol children of a mounted Vertebra app"
   - id: src-server-responses-py
     resource: repo:src/py/vertebra/server/responses/coercion.py
@@ -180,7 +180,7 @@ The native finalizer tracks `vertebra.server.responses.streaming.submit_stream_f
 - `WsgiMountCapture` runs the application on a worker thread. It can return a materialized body or a file response directly. A generator hands off the first chunk before the producer continues. Closing the consumer wakes a writer blocked on a full queue.
 - `RsgiMountProtocol` tracks the response and exposes disconnects. A later response replaces the earlier one. File operations raise in the app. Stream sends honor backpressure and report a closed peer with `ConnectionResetError`. An app that exits without a response produces a 500.
 - **Stream hand-off**: [`_run_worker_middleware_request`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-mw-py], route middleware, flattened mounts, and nested mounts share one `PendingStream` owner (`vertebra.server.responses.streaming.PendingStream`, re-exported from `server.dispatch.batch`) that tags the placeholder response with a sentinel header and carries background tasks. When middleware returns the tagged placeholder or a rebuilt empty-body response preserving status or returning a `2xx` status other than `204`, `PendingStream.claim` attaches the stream and merges headers; returning a replacement response or raising calls `PendingStream.claim` / `PendingStream.abandon` to close unconsumed generators and cancel mounted app tasks. Each mount endpoint passes a multi-chunk body to `_StreamHolder.hand_off`, which registers via `PendingStream.current().mark(...)` and returns the placeholder (returning `None` outside a middleware scope so the endpoint reads whole with `_join`).
-- **Trailers and HTTP version**: [`_stream_async_iterable`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] reads `body_iter.trailers` after the last chunk and sends them on the final frame with `STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL`. Rebuilt mount requests use `Request.from_parts(..., http_version=...)` (default `"1.1"`), so children see the client's version ([`MountedAppRunner`](../../../../../src/py/vertebra/server/mounts/nested.py)[^src-server-vertebra-mount-py]).
+- **Trailers and HTTP version**: [`_stream_async_iterable`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] reads `body_iter.trailers` after the last chunk and sends them on the final frame with `STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL`. Rebuilt mount requests use `Request.from_parts(..., http_version=...)` (default `"1.1"`), so children see the client's version ([`MountedAppRunner`](../../../../../src/py/vertebra/server/mounts/runners.py)[^src-server-vertebra-mount-py]).
 
 ## Wire Helpers & `isinstance` Rule
 
@@ -201,7 +201,7 @@ The native finalizer tracks `vertebra.server.responses.streaming.submit_stream_f
 [^src-server-websocket-routes-py]: `src/py/vertebra/server/dispatch/websocket.py` — Native WebSocket route router and ASGI handler adapter (src/py/vertebra/server/dispatch/websocket.py).
 [^src-server-wsgi-adapter-py]: `src/py/vertebra/server/protocols/wsgi/adapter.py` — Python implementation module (src/py/vertebra/server/protocols/wsgi/adapter.py).
 [^src-server-mount-pipeline-py]: `src/py/vertebra/server/mounts/middleware.py::MiddlewareMountRunner` — Root Python middleware around ASGI, RSGI, and WSGI mounts with bounded streams.
-[^src-server-vertebra-mount-py]: `src/py/vertebra/server/mounts/nested.py::MountedAppRunner` — Buffered protocol children of a mounted `Vertebra` app.
+[^src-server-vertebra-mount-py]: `src/py/vertebra/server/mounts/runners.py::MountedAppRunner` — Buffered protocol children of a mounted `Vertebra` app.
 [^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Progressive stream frames and trailers on async body iterators.
 [^src-server-dispatch-mw-py]: `src/py/vertebra/server/dispatch/batch.py::_run_worker_middleware_request` — Worker middleware request runner and streamed placeholder hand-off.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/mod.rs` — Rust ASGI module root and submodule exports (src/rs/vertebra-py/src/asgi/mod.rs).

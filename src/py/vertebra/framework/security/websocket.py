@@ -1,14 +1,12 @@
 """WebSocket transport security, single-use connect tokens, and origin validation."""
 
-import base64
-import binascii
 import hashlib
 import hmac
 import inspect
 import secrets
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 from string import hexdigits
 from typing import Any, Protocol, runtime_checkable
@@ -21,6 +19,14 @@ from vertebra.framework.security.principal import (
     CredentialRestrictions,
     Principal,
     SecurityContext,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc,
+    _decode_b64url,
+    _encode_b64url,
+    _is_strict_text,
+    _read_entropy,
+    _utc_now,
 )
 from vertebra.utils.validation import FrozenDict
 
@@ -430,8 +436,8 @@ class WebSocketConnectTokenService:
                 msg = "Cannot issue WebSocket connect token for an expired credential"
                 raise ValueError(msg)
             expires_at = min(expires_at, normalized_credential_expiry)
-        token_id = _encode_token_segment(self._read_entropy(_TOKEN_ID_BYTES))
-        secret = _encode_token_segment(self._read_entropy(_TOKEN_SECRET_BYTES))
+        token_id = _encode_b64url(self._read_entropy(_TOKEN_ID_BYTES))
+        secret = _encode_b64url(self._read_entropy(_TOKEN_SECRET_BYTES))
         digest = _connect_token_digest(token_id, secret)
         authorization = WebSocketConnectAuthorization(
             token_id=token_id,
@@ -525,15 +531,12 @@ class WebSocketConnectTokenService:
         )
 
     def _read_entropy(self, length: int) -> bytes:
-        try:
-            raw = self._entropy(length)
-        except Exception as exc:
-            msg = "WebSocket connect token entropy is unavailable"
-            raise ValueError(msg) from exc
-        if len(raw) != length:
-            msg = "WebSocket connect token entropy returned unexpected length"
-            raise ValueError(msg)
-        return raw
+        return _read_entropy(
+            self._entropy,
+            length,
+            error_cls=ValueError,
+            error_message="WebSocket connect token entropy is unavailable",
+        )
 
     async def _store_consume(
         self,
@@ -777,11 +780,6 @@ _TOKEN_ID_CHARS = 22
 _TOKEN_SECRET_CHARS = 43
 _TOKEN_COMPONENTS = 3
 _DIGEST_BYTES = hashlib.sha256().digest_size
-_BASE64URL_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def _is_timestamp_expired(value: Any, current: datetime) -> bool:
@@ -891,22 +889,6 @@ async def _verify_epoch_and_revocation(
     return None
 
 
-def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        msg = "WebSocket connect token timestamp must be timezone-aware"
-        raise ValueError(msg)
-    return value.astimezone(UTC)
-
-
-def _is_strict_text(value: str) -> bool:
-    return (
-        value.__class__ is str
-        and bool(value)
-        and value == value.strip()
-        and all(ord(ch) >= _ASCII_CONTROL_LIMIT for ch in value)
-    )
-
-
 def _canonical_hostname(value: str) -> str | None:
     if ":" in value:
         try:
@@ -967,21 +949,8 @@ def _is_canonical_origin(value: str, *, native: bool) -> bool:
     return value == f"{parsed.scheme}://{serialized_host}{serialized_port}"
 
 
-def _encode_token_segment(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
 def _decode_token_segment(value: str, *, expected_bytes: int, expected_chars: int) -> bytes | None:
-    if len(value) != expected_chars or any(ch not in _BASE64URL_ALPHABET for ch in value):
-        return None
-    try:
-        encoded = value.encode("ascii")
-        decoded = base64.urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
-    except (binascii.Error, UnicodeError, ValueError):
-        return None
-    if len(decoded) != expected_bytes or _encode_token_segment(decoded) != value:
-        return None
-    return decoded
+    return _decode_b64url(value, expected_bytes=expected_bytes, expected_chars=expected_chars)
 
 
 def _connect_token_digest(token_id: str, secret: str) -> bytes:

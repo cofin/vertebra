@@ -5,12 +5,9 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.db.driver.capabilities import (
-    AsyncQueueCancelRequestCapable,
     AsyncQueueReleaseCapable,
     QueueEntry,
-    QueueHeartbeatResult,
     QueueReservation,
-    SyncQueueCancelRequestCapable,
     SyncQueueReleaseCapable,
 )
 from vertebra.db.driver.sql_queue import (
@@ -19,7 +16,6 @@ from vertebra.db.driver.sql_queue import (
     SqlQueueDialect,
     SqlStatement,
     _BaseSqlQueueStore,
-    normalize_job_ids,
     parse_headers,
     parse_metadata,
     parse_table_identifier,
@@ -55,6 +51,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
         supports_returning=True,
         has_dlq_table=True,
     )
+    _identity_max_retries = 5
     _dlq_table_name: str
     _events_table_name: str
 
@@ -556,6 +553,9 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
         """
         return sql, (cutoff_ms, cutoff_ms, limit)
 
+    def _cancel_sql(self, job_id: str) -> SqlStatement:
+        return self._cancel_task_sql(job_id, include_running=True)
+
     def _cancel_task_sql(self, job_id: str, *, include_running: bool = False) -> tuple[str, tuple[Any, ...]]:
         now_ms = self._now_ms()
         if include_running:
@@ -802,7 +802,7 @@ class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
         job_id: str,
         task_name: str,
         ttl_seconds: float | None,
-        expires_at_ms: int | None,
+        expires_at_ms: int | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
         now_ms = self._now_ms()
         resolved_expiry = (
@@ -914,7 +914,6 @@ class SyncSQLiteQueueStore(
     _BaseSQLiteQueueStore,
     BaseSyncSqlQueueStore,
     SyncQueueReleaseCapable,
-    SyncQueueCancelRequestCapable,
 ):
     """Synchronous SQLite queue store using atomic BEGIN IMMEDIATE transactions."""
 
@@ -1018,43 +1017,10 @@ class SyncSQLiteQueueStore(
         results = self._driver.execute_pipeline(ops)
         return int(results[0]) > 0
 
-    def request_cancel(self, job_id: str) -> bool:
-        """Flag an active claimed job as cancel-requested without clearing its worker lease."""
-        sql = f"UPDATE {self._table_name} SET cancel_requested = 1, updated_at_ms = ? WHERE task_id = ? AND status = 'claimed'"
-        return bool(self._driver.execute(sql, (self._now_ms(), job_id)) > 0)
-
-    def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
-        """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
-        if not ids:
-            return QueueHeartbeatResult()
-        rows = self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        return _build_heartbeat_result(ids, rows)
-
     def reap_stale(self, *, lease_seconds: float = 300.0, now_ms: int | None = None) -> int:
         """Reap expired claims back to ready status or dead-letter exhausted attempts."""
         results = self._driver.execute_pipeline(self._reap_stale_ops(lease_seconds=lease_seconds, now_ms=now_ms))
         return int(results[1])
-
-    def cancel(self, job_id: str) -> bool:
-        """Cancel a ready, scheduled, or claimed job."""
-        return self.cancel_task(job_id, include_running=True)
-
-    def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
-        """Cancel a pending or scheduled task, optionally including currently running claims."""
-        return bool(self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running)) > 0)
-
-    def cancel_claimed(
-        self,
-        job_id: str,
-        *,
-        attempt: int,
-        worker_id: str | None = None,
-        error: str | None = None,
-    ) -> bool:
-        """Cancel an active claimed task fenced by attempt and optional worker identifier."""
-        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
-        return bool(self._driver.execute(sql, params) > 0)
 
     def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""
@@ -1165,35 +1131,20 @@ class SyncSQLiteQueueStore(
         expires_at_ms: int | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None on success or the existing owner."""
-        for _ in range(5):
-            rows = self._driver.select(
-                *self._reserve_identity_sql(
-                    key,
-                    job_id=job_id,
-                    task_name=task_name,
-                    ttl_seconds=ttl_seconds,
-                    expires_at_ms=expires_at_ms,
-                )
-            )
-            if rows:
-                return None
-            existing = self.get_reservation(key)
-            if existing is not None:
-                return existing
-        msg = f"Failed to resolve identity reservation for key {key!r} after 5 attempts"
-        raise RuntimeError(msg)
+        return self._reserve_identity_with(
+            key,
+            lambda: self._reserve_identity_sql(
+                key,
+                job_id=job_id,
+                task_name=task_name,
+                ttl_seconds=ttl_seconds,
+                expires_at_ms=expires_at_ms,
+            ),
+        )
 
     def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""
         return self.get_reservation(key) is not None
-
-    def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
 
     def renew_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Extend an active distributed leader lease held by owner_id."""
@@ -1246,7 +1197,6 @@ class AsyncSQLiteQueueStore(
     _BaseSQLiteQueueStore,
     BaseAsyncSqlQueueStore,
     AsyncQueueReleaseCapable,
-    AsyncQueueCancelRequestCapable,
 ):
     """Asynchronous SQLite queue store using atomic BEGIN IMMEDIATE transactions."""
 
@@ -1351,45 +1301,10 @@ class AsyncSQLiteQueueStore(
         results = await self._driver.execute_pipeline(ops)
         return int(results[0]) > 0
 
-    async def request_cancel(self, job_id: str) -> bool:
-        """Flag an active claimed job as cancel-requested without clearing its worker lease."""
-        sql = f"UPDATE {self._table_name} SET cancel_requested = 1, updated_at_ms = ? WHERE task_id = ? AND status = 'claimed'"
-        return bool((await self._driver.execute(sql, (self._now_ms(), job_id))) > 0)
-
-    async def renew_claims(
-        self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
-    ) -> QueueHeartbeatResult:
-        """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = normalize_job_ids(job_ids)
-        if not ids:
-            return QueueHeartbeatResult()
-        rows = await self._driver.select(*self._renew_claims_sql(ids, worker_id=worker_id, lease_seconds=lease_seconds))
-        return _build_heartbeat_result(ids, rows)
-
     async def reap_stale(self, *, lease_seconds: float = 300.0, now_ms: int | None = None) -> int:
         """Reap expired claims back to ready status or dead-letter exhausted attempts."""
         results = await self._driver.execute_pipeline(self._reap_stale_ops(lease_seconds=lease_seconds, now_ms=now_ms))
         return int(results[1])
-
-    async def cancel(self, job_id: str) -> bool:
-        """Cancel a ready, scheduled, or claimed job."""
-        return await self.cancel_task(job_id, include_running=True)
-
-    async def cancel_task(self, job_id: str, *, include_running: bool = False) -> bool:
-        """Cancel a pending or scheduled task, optionally including currently running claims."""
-        return bool((await self._driver.execute(*self._cancel_task_sql(job_id, include_running=include_running))) > 0)
-
-    async def cancel_claimed(
-        self,
-        job_id: str,
-        *,
-        attempt: int,
-        worker_id: str | None = None,
-        error: str | None = None,
-    ) -> bool:
-        """Cancel an active claimed task fenced by attempt and optional worker identifier."""
-        sql, params = self._cancel_claimed_sql(job_id, attempt=attempt, worker_id=worker_id, error=error)
-        return bool((await self._driver.execute(sql, params)) > 0)
 
     async def retry_task(self, task_id: str) -> bytes | None:
         """Requeue a dead-lettered, cancelled, or expired task and return its payload bytes."""
@@ -1501,35 +1416,20 @@ class AsyncSQLiteQueueStore(
         expires_at_ms: int | None = None,
     ) -> QueueReservation | None:
         """Acquire a single-winner reservation, returning None on success or the existing owner."""
-        for _ in range(5):
-            rows = await self._driver.select(
-                *self._reserve_identity_sql(
-                    key,
-                    job_id=job_id,
-                    task_name=task_name,
-                    ttl_seconds=ttl_seconds,
-                    expires_at_ms=expires_at_ms,
-                )
-            )
-            if rows:
-                return None
-            existing = await self.get_reservation(key)
-            if existing is not None:
-                return existing
-        msg = f"Failed to resolve identity reservation for key {key!r} after 5 attempts"
-        raise RuntimeError(msg)
+        return await self._reserve_identity_with(
+            key,
+            lambda: self._reserve_identity_sql(
+                key,
+                job_id=job_id,
+                task_name=task_name,
+                ttl_seconds=ttl_seconds,
+                expires_at_ms=expires_at_ms,
+            ),
+        )
 
     async def has_identity(self, key: str) -> bool:
         """Return True if an active identity reservation exists for key."""
         return (await self.get_reservation(key)) is not None
-
-    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(await self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(await self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
 
     async def renew_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
         """Extend an active distributed leader lease held by owner_id."""
@@ -1643,23 +1543,6 @@ def _resolve_enqueue_result(default_job_id: str, pipeline_results: list[Any]) ->
     if existing_rows:
         return str(existing_rows[0]["task_id"])
     return default_job_id
-
-
-def _build_heartbeat_result(requested_ids: Sequence[str], rows: list[dict[str, Any]]) -> QueueHeartbeatResult:
-    """Construct a ``QueueHeartbeatResult`` from renewed claim rows."""
-    touched: set[str] = set()
-    cancel_requested: set[str] = set()
-    for row in rows:
-        tid = str(row["task_id"])
-        touched.add(tid)
-        if bool(row.get("cancel_requested")):
-            cancel_requested.add(tid)
-    missed = frozenset(requested_ids) - touched
-    return QueueHeartbeatResult(
-        touched_job_ids=frozenset(touched),
-        missed_job_ids=missed,
-        cancel_requested_job_ids=frozenset(cancel_requested),
-    )
 
 
 def _build_statistics(status_rows: list[dict[str, Any]], dlq_rows: list[dict[str, Any]]) -> dict[str, int]:

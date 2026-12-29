@@ -38,25 +38,25 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.extensions.sqlspec.adapters import DuckDBAsyncConfig, DuckDBSyncConfig
-from vertebra.extensions.sqlspec.adapters.bigquery._typing import (
+from vertebra.extensions.sqlspec.adapters.bigquery.config import (
     BigQueryAsyncConnectionContext,
     BigQueryAsyncSessionContext,
     BigQuerySyncConnectionContext,
     BigQuerySyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.databricks._typing import (
+from vertebra.extensions.sqlspec.adapters.databricks.config import (
     DatabricksAsyncSessionContext,
     DatabricksSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
+from vertebra.extensions.sqlspec.adapters.datafusion.config import (
     DataFusionAsyncSessionContext,
     DataFusionSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.db2._typing import (
+from vertebra.extensions.sqlspec.adapters.db2.config import (
     DB2AsyncSessionContext,
     DB2SyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.duckdb._typing import (
+from vertebra.extensions.sqlspec.adapters.duckdb.config import (
     DuckDBAsyncConnectionContext,
     DuckDBAsyncSessionContext,
     DuckDBSyncConnectionContext,
@@ -96,7 +96,7 @@ from vertebra.extensions.sqlspec.adapters.postgres import (
     PostgresSyncConnectionContext,
     PostgresSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.spanner._typing import (
+from vertebra.extensions.sqlspec.adapters.spanner.config import (
     SpannerAsyncConnectionContext,
     SpannerSyncConnectionContext,
 )
@@ -108,7 +108,7 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConnectionContext,
     SQLiteSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.adapters.sybase._typing import (
+from vertebra.extensions.sqlspec.adapters.sybase.config import (
     SybaseAsyncSessionContext,
     SybaseSyncSessionContext,
 )

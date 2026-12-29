@@ -98,7 +98,7 @@ sources:
     resource: repo:src/rs/vertebra-http/pyproject.toml
     title: "Server wheel manifest declaring click, CLI ownership, and mirrored companion extras"
   - id: src-cli-ai-export-py
-    resource: repo:src/py/vertebra/cli/ai/export.py::export
+    resource: repo:src/py/vertebra/cli/ai/__init__.py::export
     title: "vtb ai export command supporting aistudio and skills archive targets"
   - id: src-cli-inspect-schema-py
     resource: repo:src/py/vertebra/cli/inspect_cmd.py::schema
@@ -132,7 +132,7 @@ sources:
 | `vtb shell` | [`cli/inspect_cmd.py`](../../../../../src/py/vertebra/cli/inspect_cmd.py) | Starts an interactive Python shell with the resolved application loaded, automatically entering `app.app_context()` and loading `make_shell_context()` for Flask apps. |
 | `vtb convert <PATH>` | [`cli/convert.py`](../../../../../src/py/vertebra/cli/convert.py) | Source-span-preserving AST codemod (`--from litestar` default, `--dry-run`, `--diff`, `--in-place`, `--output`, `--exclude`, `--json`, `--strict`). |
 | `vtb js <subcmd>` | [`cli/js.py`](../../../../../src/py/vertebra/cli/js.py)[^src-cli-js-py] | Frontend toolchain subcommands: `add`, `remove`, `list`, `install`, `generate-types` (`--output`, repeatable `--target`/`-t`), `typecheck`, `test`, and `exec`. |
-| `vtb ai <subcmd>` | [`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py)[^src-cli-ai-py] | Flattened verb-oriented agent commands: `inspect` (`--app`\|`--url`, `--only mcp\|a2a\|acp\|bots`, `--protocol auto\|mcp\|a2a`), `call <TOOL_NAME>` (`--app`\|`--url`, `--args`), `send <MESSAGE>` (`--app`\|`--url`\|`--command` dispatching A2A HTTP/local or ACP WebSocket/subprocess), `bridge <URL>` (unified MCP/ACP stdio relay with `OidcTokenSource`), `install` (Claude/Cursor/Gemini/VS Code JSON config), `export [APP]` ([`cli/ai/export.py`](../../../../../src/py/vertebra/cli/ai/export.py)[^src-cli-ai-export-py]: `--target aistudio\|skills`, repeatable `--exclude-skill` for `--target skills` requiring a directory `--out`, `--runtime python\|web`, `--out`, `--mocks / --no-mocks`, `--force`, `--json`), and `models list\|pull\|stage\|warm`. |
+| `vtb ai <subcmd>` | [`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py)[^src-cli-ai-py] | Flattened verb-oriented agent commands: `inspect` (`--app`\|`--url`, `--only mcp\|a2a\|acp\|bots`, `--protocol auto\|mcp\|a2a`), `call <TOOL_NAME>` (`--app`\|`--url`, `--args`), `send <MESSAGE>` (`--app`\|`--url`\|`--command` dispatching A2A HTTP/local or ACP WebSocket/subprocess), `bridge <URL>` (unified MCP/ACP stdio relay with `OidcTokenSource`), `install` (Claude/Cursor/Gemini/VS Code JSON config), `export [APP]` ([`cli/ai/__init__.py`](../../../../../src/py/vertebra/cli/ai/__init__.py)[^src-cli-ai-export-py]: `--target aistudio\|skills`, repeatable `--exclude-skill` for `--target skills` requiring a directory `--out`, `--runtime python\|web`, `--out`, `--mocks / --no-mocks`, `--force`, `--json`), and `models list\|pull\|stage\|warm`. |
 | `vtb queues <subcmd>` | [`cli/queues.py`](../../../../../src/py/vertebra/cli/queues.py) | Background queue operations: `status`, `list` (with `--dlq` for dead-letter entries), `inspect`, `cancel`, `retry` (with `--dlq` to replay dead-letter entries), and `purge`. |
 | Worker execution (`cli/workers.py`) | [`cli/workers.py`](../../../../../src/py/vertebra/cli/workers.py)[^src-cli-workers-py] | Internal `execute_worker_cli` helper invoked by `vtb run APP --worker-only` and `vtb run APP --oneshot-job NAME --payload JSON` to run [`WorkerRunner`](../server/worker-lanes.md) lanes (`--queues`, `--concurrency`, `--lane-concurrency`, `--drain-timeout`, `--health-host`/`--health-port`) with `ZPagesRegistry` loop registration and optional `EventLoopRecorder` lag sampling (`VERTEBRA_LOOP_TELEMETRY`). |
 
@@ -162,7 +162,7 @@ Keep the `vtb` surface compact and predictable when adding new capabilities:
 [^src-cli-init-py-2]: `src/py/vertebra/cli/init.py` — Python implementation module (src/py/vertebra/cli/init.py).
 [^src-cli-inspect-cmd-py]: `src/py/vertebra/cli/inspect_cmd.py` — Python implementation module (src/py/vertebra/cli/inspect_cmd.py).
 [^src-cli-js-py]: `src/py/vertebra/cli/js.py` — Python implementation module (src/py/vertebra/cli/js.py).
-[^src-cli-ai-py]: `src/py/vertebra/cli/ai/__init__.py` — Python implementation package (`src/py/vertebra/cli/ai/{__init__,inspect,call,send,bridge,install,export,models}.py`).
+[^src-cli-ai-py]: `src/py/vertebra/cli/ai/__init__.py` — Python implementation package (`src/py/vertebra/cli/ai/{__init__,_helpers,inspect,send,models}.py`).
 [^src-cli-workers-py]: `src/py/vertebra/cli/workers.py` — Python implementation module (src/py/vertebra/cli/workers.py).
 [^src-cli-plugin-registry-py]: `src/py/vertebra/cli/plugin_registry.py` — Python implementation module (src/py/vertebra/cli/plugin_registry.py).
 [^src-cli-theme-py]: `src/py/vertebra/cli/theme.py` — Zero-dependency ANSI console and table theme utilities.
@@ -171,5 +171,5 @@ Keep the `vtb` surface compact and predictable when adding new capabilities:
 [^src-cli-errors-py]: `src/py/vertebra/cli/errors.py` — Python implementation module (src/py/vertebra/cli/errors.py).
 [^src-pyproject-toml]: `pyproject.toml` — Root `vertebra-core` manifest declaring `[project.scripts] vtb = "vertebra:main_cli"`.
 [^src-server-pyproject-toml]: `src/rs/vertebra-http/pyproject.toml` — `vertebra-server` manifest declaring `click>=8.1`, `vertebra/cli/**`, and 16 mirrored companion extras.
-[^src-cli-ai-export-py]: `src/py/vertebra/cli/ai/export.py::export` — `vtb ai export` command supporting `aistudio` and `skills` archive targets.
+[^src-cli-ai-export-py]: `src/py/vertebra/cli/ai/__init__.py::export` — `vtb ai export` command supporting `aistudio` and `skills` archive targets.
 [^src-cli-inspect-schema-py]: `src/py/vertebra/cli/inspect_cmd.py::schema` — `vtb schema` command supporting `--type mcp` and `--max-spec-bytes`.

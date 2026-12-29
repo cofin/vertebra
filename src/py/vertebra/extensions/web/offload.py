@@ -17,13 +17,19 @@ from vertebra.server.offload import (
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
+    "FASTAPI_INTERNAL_MIDDLEWARE_NAMES",
+    "STARLETTE_INTERNAL_MIDDLEWARE_NAMES",
     "OffloadToggles",
     "build_openapi_offload_spec",
     "extract_asgi_openapi_spec",
     "extract_asgi_static_mounts",
     "has_non_offloadable_asgi_middleware",
+    "has_non_offloadable_fastapi_middleware",
+    "has_non_offloadable_starlette_middleware",
     "mount_has_wrapped_middleware",
     "offload_asgi_middlewares",
+    "offload_fastapi_middlewares",
+    "offload_starlette_middlewares",
     "target_has_isolated_middleware",
 )
 
@@ -31,6 +37,8 @@ _logger = logging.getLogger(__name__)
 _STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
     {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
 )
+STARLETTE_INTERNAL_MIDDLEWARE_NAMES: frozenset[str] = frozenset({"StarletteOffloadMiddleware"})
+FASTAPI_INTERNAL_MIDDLEWARE_NAMES: frozenset[str] = frozenset({"FastAPIOffloadMiddleware"})
 
 
 class OffloadToggles(Protocol):
@@ -254,6 +262,56 @@ def has_non_offloadable_asgi_middleware(
         if not (rust_active and cls_name in offloadable):
             return True
     return False
+
+
+def offload_starlette_middlewares(
+    app: Any,
+    *,
+    config: OffloadToggles | None = None,
+    strip_python_middleware: bool = False,
+) -> OffloadPlan:
+    """Extract GZip, CORS, StaticFiles mounts, and OpenAPI schema from a Starlette app."""
+    return offload_asgi_middlewares(
+        app,
+        config=config,
+        strip_python_middleware=strip_python_middleware,
+        internal_middleware_names=STARLETTE_INTERNAL_MIDDLEWARE_NAMES,
+        check_state_openapi=True,
+    )
+
+
+def has_non_offloadable_starlette_middleware(app: Any, *, config: OffloadToggles | None = None) -> bool:
+    """Return True if a Starlette app registers custom Python middleware beyond offloaded GZip/CORS."""
+    return has_non_offloadable_asgi_middleware(
+        app,
+        internal_middleware_names=STARLETTE_INTERNAL_MIDDLEWARE_NAMES,
+        config=config,
+    )
+
+
+def offload_fastapi_middlewares(
+    app: Any,
+    *,
+    config: OffloadToggles | None = None,
+    strip_python_middleware: bool = False,
+) -> OffloadPlan:
+    """Extract GZip, CORS, StaticFiles mounts, and OpenAPI schema from a FastAPI app."""
+    return offload_asgi_middlewares(
+        app,
+        config=config,
+        strip_python_middleware=strip_python_middleware,
+        internal_middleware_names=FASTAPI_INTERNAL_MIDDLEWARE_NAMES,
+        check_state_openapi=False,
+    )
+
+
+def has_non_offloadable_fastapi_middleware(app: Any, *, config: OffloadToggles | None = None) -> bool:
+    """Return True if a FastAPI app registers custom Python middleware beyond offloaded GZip/CORS."""
+    return has_non_offloadable_asgi_middleware(
+        app,
+        internal_middleware_names=FASTAPI_INTERNAL_MIDDLEWARE_NAMES,
+        config=config,
+    )
 
 
 def _has_static_blocking_middleware(middlewares: Any) -> bool:

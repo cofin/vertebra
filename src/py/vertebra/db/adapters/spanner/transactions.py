@@ -339,10 +339,6 @@ class _SpannerTransactionBase[
             param_encoder=self._driver._encode_parameters,
         )
 
-    def buffer_mutation(self, mutation: Mutation) -> None:
-        """Buffer a `Mutation` to be applied when the transaction commits."""
-        self._mutations.append(mutation)
-
     def buffer_mutations(self, mutations: Sequence[Mutation]) -> None:
         """Buffer multiple `Mutation` items to be applied when the transaction commits."""
         self._mutations.extend(mutations)

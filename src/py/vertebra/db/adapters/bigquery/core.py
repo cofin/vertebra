@@ -23,9 +23,9 @@ from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.utils.schema import time_iso_convert
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import split_qualified_identifier, validate_identifier
-from vertebra.utils.type_converters import time_iso_convert
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery._native import (

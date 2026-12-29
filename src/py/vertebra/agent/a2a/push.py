@@ -3,12 +3,9 @@
 import asyncio
 import contextlib
 import hashlib
-import ipaddress
 import logging
 import secrets
-import socket
 import time
-import urllib.parse
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from threading import Lock, RLock
@@ -20,9 +17,13 @@ from vertebra.agent.a2a.models import A2ATaskUpdate, PushNotificationConfig
 from vertebra.agent.a2a.tasks import TASK_NOT_FOUND, task_not_found
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import (
+    METADATA_HOSTNAMES,
+    parse_http_authority,
     require_non_negative_finite,
     require_positive_finite,
     require_positive_int,
+    resolve_os_host_ips,
+    validate_resolved_ips,
 )
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
@@ -124,66 +125,29 @@ class PushNotificationDispatcher:
         effective_allow_insecure = (
             self.allow_insecure_webhooks if allow_insecure_webhooks is None else allow_insecure_webhooks
         )
-        parsed = urllib.parse.urlparse(url)
-        scheme = parsed.scheme.lower()
-        if scheme not in ("http", "https"):
-            msg = f"Unsupported webhook scheme: {parsed.scheme}"
-            raise ValueError(msg)
-        if not effective_allow_insecure and scheme != "https":
-            msg = "Insecure HTTP webhooks are disallowed; use HTTPS"
-            raise ValueError(msg)
-
-        hostname = (parsed.hostname or "").lower()
-        if not hostname:
-            msg = "Missing hostname in webhook URL"
-            raise ValueError(msg)
-
-        if hostname in ("169.254.169.254", "metadata.google.internal", "instance-data"):
+        scheme, hostname, port, path, _ = parse_http_authority(
+            url,
+            require_https=not effective_allow_insecure,
+            allow_userinfo=True,
+            label="webhook URL",
+        )
+        if hostname in METADATA_HOSTNAMES:
             msg = f"Webhook URL targets cloud metadata: {hostname}"
             raise ValueError(msg)
-
         if not effective_allow_insecure and (hostname == "localhost" or hostname.endswith((".local", ".internal"))):
             msg = f"Webhook URL targets internal hostname: {hostname}"
             raise ValueError(msg)
-
         try:
-            port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-        except ValueError as exc:
-            msg = f"Invalid port in webhook URL: {exc}"
-            raise ValueError(msg) from exc
-
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-
-        try:
-            addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+            resolved_ips = resolve_os_host_ips(hostname, port)
         except OSError as exc:
             msg = f"Failed to resolve webhook hostname {hostname!r}: {exc}"
             raise ValueError(msg) from exc
-
-        if not addr_infos:
-            msg = f"Webhook hostname {hostname!r} resolved to no addresses"
-            raise ValueError(msg)
-
-        validated_ips: list[str] = []
-        for info in addr_infos:
-            sockaddr = info[4]
-            raw_ip = str(sockaddr[0]).split("%", 1)[0]
-            try:
-                ip = ipaddress.ip_address(raw_ip)
-            except ValueError as exc:
-                msg = f"Invalid resolved IP address {raw_ip!r} for webhook hostname {hostname!r}"
-                raise ValueError(msg) from exc
-            if self._is_disallowed_ip(ip, allow_insecure=effective_allow_insecure):
-                msg = f"Webhook URL targets disallowed IP address: {ip}"
-                raise ValueError(msg)
-            validated_ips.append(str(ip))
-
-        if not validated_ips:
-            msg = f"Webhook hostname {hostname!r} resolved to no usable addresses"
-            raise ValueError(msg)
-
+        validated_ips = validate_resolved_ips(
+            resolved_ips,
+            host=hostname,
+            allow_private_non_link_local=effective_allow_insecure,
+            label="Webhook URL",
+        )
         return scheme, hostname, port, path, validated_ips[0]
 
     def close(self) -> None:
@@ -366,19 +330,6 @@ class PushNotificationDispatcher:
         for config in named:
             with contextlib.suppress(ValueError):
                 await self._deliver(config, event, v1=True)
-
-    @staticmethod
-    def _is_disallowed_ip(
-        ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-        *,
-        allow_insecure: bool,
-    ) -> bool:
-        candidate: ipaddress.IPv4Address | ipaddress.IPv6Address = ip
-        if isinstance(candidate, ipaddress.IPv6Address) and candidate.ipv4_mapped is not None:
-            candidate = candidate.ipv4_mapped
-        if candidate.is_link_local or candidate.is_multicast or candidate.is_unspecified:
-            return True
-        return bool(not allow_insecure and (candidate.is_private or candidate.is_loopback or candidate.is_reserved))
 
     def _config_key(self, task_id: str) -> str:
         return f"{self._relative_prefix}item:{task_id}"

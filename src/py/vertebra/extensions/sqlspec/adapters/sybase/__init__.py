@@ -5,16 +5,17 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.sybase._typing import (
+    from vertebra.extensions.sqlspec.adapters.sybase.config import (
+        SybaseAsyncConfig,
         SybaseAsyncConnectionContext,
         SybaseAsyncSessionContext,
         SybaseConnectionParams,
         SybaseDriverFeatures,
         SybasePoolParams,
+        SybaseSyncConfig,
         SybaseSyncConnectionContext,
         SybaseSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.sybase.config import SybaseAsyncConfig, SybaseSyncConfig
     from vertebra.extensions.sqlspec.adapters.sybase.core import (
         build_connection_config,
         build_statement_config,
@@ -65,16 +66,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "SybaseAsyncConfig",
             "SybaseAsyncConnectionContext",
             "SybaseAsyncSessionContext",
             "SybaseConnectionParams",
             "SybaseDriverFeatures",
             "SybasePoolParams",
+            "SybaseSyncConfig",
             "SybaseSyncConnectionContext",
             "SybaseSyncSessionContext",
         ),
-        ".config": ("SybaseAsyncConfig", "SybaseSyncConfig"),
         ".core": (
             "build_connection_config",
             "build_statement_config",

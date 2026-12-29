@@ -2,7 +2,7 @@
 
 import inspect
 from collections.abc import Callable, Sequence
-from typing import Any, Final, Literal, get_origin
+from typing import Any, ClassVar, Final, Literal, get_origin
 
 import msgspec
 
@@ -19,25 +19,41 @@ from vertebra.di import (
 from vertebra.di.core import unwrap_optional_type
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.params import ParamDeclaration, extract_param_declaration
-from vertebra.framework.routing.router import Route
+from vertebra.framework.routing.router import Controller, Route
 from vertebra.framework.security import (
     Guard,
     Principal,
     SecurityContext,
     collect_guard_security_keys,
 )
+from vertebra.framework.security.policy import AuthenticationPolicy, public, required
 from vertebra.framework.security.principal import (
     AuthorizationPredicate,
     AuthorizationSnapshot,
 )
 
 __all__ = (
+    "PublicController",
+    "SecureController",
     "_GuardArg",
     "_GuardPlan",
     "_compile_callable_guard_plan",
     "_compile_guard_plans",
     "_compile_security_guard_plan",
 )
+
+
+class SecureController(Controller):
+    """Controller subclass defaulting all owned routes to ``required()`` authentication."""
+
+    auth: ClassVar[AuthenticationPolicy | None] = required()
+
+
+class PublicController(SecureController):
+    """Controller subclass defaulting all owned routes to ``public()`` unauthenticated access."""
+
+    auth: ClassVar[AuthenticationPolicy | None] = public()
+
 
 _GUARD_DI_SCOPES: Final[frozenset[str]] = frozenset({"app", "request"})
 

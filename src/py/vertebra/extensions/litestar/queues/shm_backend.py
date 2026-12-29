@@ -32,7 +32,7 @@ from vertebra.extensions.litestar.queues._records import (
     _utc_now,
 )
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.framework.queues.backends.shm import (
+from vertebra.framework.queues.backends.core import (
     cas_delete_fenced_record,
     cas_record_update,
     drain_ring_wakeups,

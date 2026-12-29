@@ -1,7 +1,6 @@
 """Valkey RESP3 wire codecs, CRC16-XMODEM hash slot calculator, and cluster redirect parser."""
 
 from typing import Any
-from urllib.parse import urlparse
 
 from vertebra.db.driver.resp import (
     HASH_SLOT_COUNT,
@@ -246,45 +245,6 @@ class ValkeyCore:
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Valkey Cluster MOVED or ASK redirection error."""
         return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.valkey._native")
-
-    @staticmethod
-    def decode_part(part: str | bytes | int) -> str:
-        """Decode a command or frame part to string."""
-        if isinstance(part, bytes):
-            return part.decode("utf-8")
-        return str(part)
-
-    @staticmethod
-    def encode_part_bytes(part: str | bytes | int) -> bytes:
-        """Encode a command part to raw bytes."""
-        if isinstance(part, int):
-            return str(part).encode("ascii")
-        if isinstance(part, str):
-            return part.encode("utf-8")
-        return bytes(part)
-
-    @staticmethod
-    def ensure_bytes(value: Any) -> bytes:
-        """Convert a frame payload to bytes."""
-        if isinstance(value, bytes):
-            return value
-        if isinstance(value, bytearray):
-            return bytes(value)
-        return str(value).encode("utf-8")
-
-    @staticmethod
-    def normalize_node(node: tuple[str, int] | str, *, default_port: int = 6379) -> tuple[str, int]:
-        """Normalize a node endpoint from either (host, port) or 'host:port' string."""
-        if isinstance(node, tuple):
-            return (str(node[0]), int(node[1]))
-        raw = str(node).strip()
-        if "://" in raw:
-            parsed = urlparse(raw)
-            return (parsed.hostname or "127.0.0.1", parsed.port or default_port)
-        if ":" in raw:
-            host, port_s = raw.rsplit(":", 1)
-            return (host.strip("[]"), int(port_s))
-        return (raw, default_port)
 
 
 crc16_xmodem = ValkeyCore.crc16_xmodem

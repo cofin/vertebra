@@ -15,7 +15,6 @@ if TYPE_CHECKING:
         TokenCookieConfig,
         TokenRouteConfig,
     )
-    from vertebra.framework.security.controllers import PublicController, SecureController
     from vertebra.framework.security.crypto import (
         AESGCMSecretProtector,
         KeyRing,
@@ -32,6 +31,7 @@ if TYPE_CHECKING:
         SecurityEventSink,
         emit_security_event,
     )
+    from vertebra.framework.security.guards import PublicController, SecureController
     from vertebra.framework.security.headers import (
         ContentSecurityPolicy,
         CSPMode,
@@ -449,8 +449,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "requires_tenant_role": ("vertebra.framework.security.principal", "requires_tenant_role"),
     "resolve_authorization": ("vertebra.framework.security.principal", "resolve_authorization"),
     "MCPSurfaceMiddleware": ("vertebra.framework.security.surface", "MCPSurfaceMiddleware"),
-    "PublicController": ("vertebra.framework.security.controllers", "PublicController"),
-    "SecureController": ("vertebra.framework.security.controllers", "SecureController"),
+    "PublicController": ("vertebra.framework.security.guards", "PublicController"),
+    "SecureController": ("vertebra.framework.security.guards", "SecureController"),
     "CsrfMiddleware": ("vertebra.framework.security.csrf", "CsrfMiddleware"),
     "MemorySecurityEventSink": ("vertebra.framework.security.events", "MemorySecurityEventSink"),
     "NoOpSecurityEventSink": ("vertebra.framework.security.events", "NoOpSecurityEventSink"),

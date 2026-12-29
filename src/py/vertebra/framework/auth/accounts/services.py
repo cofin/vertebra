@@ -3,12 +3,10 @@
 import hmac
 import inspect
 import logging
-import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from vertebra.framework.auth._common import MAX_SECURITY_EPOCH, aware_utc, is_strict_text, utc_now, valid_security_epoch
 from vertebra.framework.auth.accounts.models import (
     DEFAULT_REAUTHENTICATION_TTL,
     DEFAULT_TOKEN_ATTEMPTS,
@@ -57,9 +55,27 @@ from vertebra.framework.security.operations import (
     VERIFICATION_RESEND,
     OperationRateLimitGuard,
     RateLimited,
-    RateLimitUnavailable,
+    _check_rate_limit,
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.revocation import (
+    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
+from vertebra.framework.security.revocation import (
+    _new_event_id,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
+)
+from vertebra.framework.security.revocation import (
+    _valid_security_epoch as valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 
@@ -772,10 +788,6 @@ class PasswordChangeService:
 _logger = logging.getLogger(__name__)
 
 
-def _new_event_id() -> str:
-    return uuid.uuid4().hex
-
-
 async def _hash_password(hasher: PasswordHasher, password: str) -> str:
     ahash = getattr(hasher, "ahash", None)
     if callable(ahash):
@@ -787,21 +799,6 @@ async def _hash_password(hasher: PasswordHasher, password: str) -> str:
     if inspect.isawaitable(sync_result):
         return cast("str", await sync_result)
     return cast("str", sync_result)
-
-
-async def _check_rate_limit(
-    guard: OperationRateLimitGuard | None,
-    operation: str,
-    *,
-    client_key: str | None,
-    identifier: str | None,
-) -> RateLimited | VerificationUnavailable | None:
-    if guard is None:
-        return None
-    decision = await guard.check(operation, client_key=client_key, identifier=identifier)
-    if isinstance(decision, RateLimitUnavailable):
-        return VerificationUnavailable(retry_after=decision.retry_after)
-    return decision
 
 
 async def _dispatch_notification(

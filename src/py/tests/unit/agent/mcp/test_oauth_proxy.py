@@ -17,6 +17,7 @@ from litestar.testing import AsyncTestClient
 
 from tests._support.http import stateless_mcp_request
 from vertebra._vertebra import AsyncHttpClient, HttpResponse, SyncHttpClient
+from vertebra.agent.core import validation as agent_validation_mod
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.guards import PermissionDeniedError, RequireScopes
 from vertebra.agent.core.schema import tool
@@ -2394,11 +2395,11 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
 
     os_dns_calls: list[str] = []
 
-    def _spy_os_dns(host: str) -> tuple[str, ...]:
+    def _spy_os_dns(host: str, _port: int | None = None) -> tuple[str, ...]:
         os_dns_calls.append(host)
         return ("93.184.216.34",)
 
-    monkeypatch.setattr(oauth_proxy_mod, "resolve_os_host_ips", _spy_os_dns)
+    monkeypatch.setattr(agent_validation_mod, "resolve_os_host_ips", _spy_os_dns)
 
     owned_proxy = OAuthProxy(_proxy_config(), clock=clock)
     try:

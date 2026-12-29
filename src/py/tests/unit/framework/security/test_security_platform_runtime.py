@@ -1204,17 +1204,17 @@ def test_precompiled_csp_template_rejects_invalid_nonce(bad_nonce: str | None) -
 
 
 def test_csp_template_cache_reentrant_eviction_and_id_reuse_guard() -> None:
-    """_CSP_TEMPLATE_CACHE evicts re-entrantly under _CSP_TEMPLATE_LOCK and guards against id() reuse."""
+    """_CSP_TEMPLATE_CACHE evicts re-entrantly under its lock and guards against id() reuse."""
     errors: list[BaseException] = []
 
     def _evict_under_lock() -> None:
         try:
             policy = ContentSecurityPolicy(directives={"default-src": ("'self'",)})
             obj_id = id(policy)
-            with security_headers_mod._CSP_TEMPLATE_LOCK:
+            with security_headers_mod._CSP_TEMPLATE_CACHE._lock:
                 del policy
                 gc.collect()
-                assert obj_id not in security_headers_mod._CSP_TEMPLATE_CACHE
+                assert (obj_id, "csp") not in security_headers_mod._CSP_TEMPLATE_CACHE
         except (AssertionError, LookupError, RuntimeError, TypeError, ValueError) as exc:
             errors.append(exc)
 
@@ -1226,18 +1226,21 @@ def test_csp_template_cache_reentrant_eviction_and_id_reuse_guard() -> None:
 
     live = ContentSecurityPolicy(directives={"default-src": ("'self'",)})
     other = ContentSecurityPolicy(directives={"default-src": ("'none'",)})
-    live_id = id(live)
-    live_entry = security_headers_mod._CSP_TEMPLATE_CACHE[live_id]
+    live_key = (id(live), "csp")
+    other_key = (id(other), "csp")
+    live_entry = security_headers_mod._CSP_TEMPLATE_CACHE._entries[live_key]
     try:
-        with security_headers_mod._CSP_TEMPLATE_LOCK:
-            security_headers_mod._CSP_TEMPLATE_CACHE[live_id] = (weakref.ref(other), "default-src 'none'")
+        with security_headers_mod._CSP_TEMPLATE_CACHE._lock:
+            security_headers_mod._CSP_TEMPLATE_CACHE._entries[live_key] = (weakref.ref(other), "default-src 'none'")
         assert live.serialize() == "default-src 'self'"
     finally:
-        with security_headers_mod._CSP_TEMPLATE_LOCK:
-            security_headers_mod._CSP_TEMPLATE_CACHE[live_id] = live_entry
+        with security_headers_mod._CSP_TEMPLATE_CACHE._lock:
+            security_headers_mod._CSP_TEMPLATE_CACHE._entries[live_key] = live_entry
 
-    stale_ref = security_headers_mod._make_csp_template_ref(other, live_id)
+    with security_headers_mod._CSP_TEMPLATE_CACHE._lock:
+        security_headers_mod._CSP_TEMPLATE_CACHE._entries[other_key] = live_entry
     del other
     gc.collect()
-    assert stale_ref() is None
-    assert security_headers_mod._CSP_TEMPLATE_CACHE.get(live_id) is live_entry
+    assert security_headers_mod._CSP_TEMPLATE_CACHE._entries.get(other_key) is live_entry
+    with security_headers_mod._CSP_TEMPLATE_CACHE._lock:
+        security_headers_mod._CSP_TEMPLATE_CACHE._entries.pop(other_key, None)

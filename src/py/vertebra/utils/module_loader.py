@@ -2,12 +2,8 @@
 
 import functools
 import importlib
-import importlib.util
 import sys
-from typing import TYPE_CHECKING, Any, cast
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from typing import Any
 
 from vertebra.typing import (
     MissingDependencyError,
@@ -20,8 +16,6 @@ __all__ = (
     "MissingDependencyError",
     "dependency_flag",
     "ensure_module",
-    "ensure_numpy",
-    "ensure_pandas",
     "ensure_pyarrow",
     "import_app",
     "import_module",
@@ -31,7 +25,6 @@ __all__ = (
     "is_app_factory",
     "lazy_exports",
     "module_available",
-    "module_to_os_path",
     "parse_factory_expression",
     "reset_dependency_cache",
     "resolve_app",
@@ -178,21 +171,6 @@ def import_optional_attr(module_name: str, attr_name: str, default: Any = None) 
     return getattr(mod, attr_name, default)
 
 
-def module_to_os_path(dotted_path: str = "vertebra") -> "Path":
-    """Resolve the filesystem directory or file path for an importable module path."""
-    spec = importlib.util.find_spec(dotted_path)
-    if spec is None:
-        msg = f"Cannot locate module specification for {dotted_path!r}"
-        raise ModuleNotFoundError(msg)
-    path_cls = cast("type[Path]", import_module("pathlib").Path)
-    if spec.submodule_search_locations:
-        return path_cls(next(iter(spec.submodule_search_locations))).resolve()
-    if spec.origin and spec.origin not in {"built-in", "frozen"}:
-        return path_cls(spec.origin).resolve().parent
-    msg = f"Module {dotted_path!r} does not have a filesystem path"
-    raise TypeError(msg)
-
-
 def ensure_module(
     module_name: str,
     *,
@@ -244,16 +222,6 @@ def ensure_module(
 def ensure_pyarrow() -> Any:
     """Ensure ``pyarrow`` is installed and return the imported module."""
     return ensure_module("pyarrow", package="pyarrow", install_package="pyarrow")
-
-
-def ensure_numpy() -> Any:
-    """Ensure ``numpy`` is installed and return the imported module."""
-    return ensure_module("numpy", package="numpy")
-
-
-def ensure_pandas() -> Any:
-    """Ensure ``pandas`` is installed and return the imported module."""
-    return ensure_module("pandas", package="pandas")
 
 
 def import_string(dotted_path: str) -> Any:

@@ -66,8 +66,8 @@ from vertebra.agent.mcp.server_card import MCPServerCard
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
-from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
-from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
+from vertebra.extensions.fastapi import mount_mcp_routes as mount_fastapi_mcp
+from vertebra.extensions.starlette import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra
 from vertebra.framework.security import AuthenticatedPrincipal, RequestPathAudience
 from vertebra.server.dispatch.handlers import compile_handler_spec

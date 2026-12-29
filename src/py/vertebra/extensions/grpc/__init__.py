@@ -12,7 +12,6 @@ if TYPE_CHECKING:
         register_health_service,
         register_reflection_service,
     )
-    from vertebra.extensions.grpc.embeddings import create_embedding_grpc_service
     from vertebra.extensions.grpc.framing import (
         DEFAULT_MAX_MESSAGE_BYTES,
         LpmDecoder,
@@ -23,9 +22,13 @@ if TYPE_CHECKING:
         percent_encode_grpc_message,
         web_trailers,
     )
-    from vertebra.extensions.grpc.plugin import GrpcPlugin
     from vertebra.extensions.grpc.proto import ProtobufSchemaGenerator
-    from vertebra.extensions.grpc.registry import GrpcServiceRegistry, grpc_method
+    from vertebra.extensions.grpc.registry import (
+        GrpcPlugin,
+        GrpcServiceRegistry,
+        create_embedding_grpc_service,
+        grpc_method,
+    )
     from vertebra.extensions.grpc.status import (
         GrpcContext,
         GrpcError,
@@ -64,9 +67,7 @@ __all__ = (
 
 __lazy_modules__ = [
     "vertebra.extensions.grpc.discovery",
-    "vertebra.extensions.grpc.embeddings",
     "vertebra.extensions.grpc.framing",
-    "vertebra.extensions.grpc.plugin",
     "vertebra.extensions.grpc.proto",
     "vertebra.extensions.grpc.registry",
     "vertebra.extensions.grpc.status",
@@ -80,7 +81,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "GrpcInterceptor": ("vertebra.extensions.grpc.status", "GrpcInterceptor"),
     "GrpcMethodKind": ("vertebra.extensions.grpc.status", "GrpcMethodKind"),
     "GrpcMethodSpec": ("vertebra.extensions.grpc.status", "GrpcMethodSpec"),
-    "GrpcPlugin": ("vertebra.extensions.grpc.plugin", "GrpcPlugin"),
+    "GrpcPlugin": ("vertebra.extensions.grpc.registry", "GrpcPlugin"),
     "GrpcReflectionService": ("vertebra.extensions.grpc.discovery", "GrpcReflectionService"),
     "GrpcServiceRegistry": ("vertebra.extensions.grpc.registry", "GrpcServiceRegistry"),
     "GrpcStatus": ("vertebra.extensions.grpc.status", "GrpcStatus"),
@@ -88,7 +89,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "ProtobufSchemaGenerator": ("vertebra.extensions.grpc.proto", "ProtobufSchemaGenerator"),
     "WebTextDecoder": ("vertebra.extensions.grpc.framing", "WebTextDecoder"),
     "build_registry_file_descriptors": ("vertebra.extensions.grpc.discovery", "build_registry_file_descriptors"),
-    "create_embedding_grpc_service": ("vertebra.extensions.grpc.embeddings", "create_embedding_grpc_service"),
+    "create_embedding_grpc_service": ("vertebra.extensions.grpc.registry", "create_embedding_grpc_service"),
     "decode_lpm_frames": ("vertebra.extensions.grpc.framing", "decode_lpm_frames"),
     "encode_lpm_frame": ("vertebra.extensions.grpc.framing", "encode_lpm_frame"),
     "grpc_method": ("vertebra.extensions.grpc.registry", "grpc_method"),

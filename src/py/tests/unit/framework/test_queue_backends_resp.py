@@ -19,10 +19,10 @@ from tests._support.broker import (
 )
 from vertebra._vertebra import ConnectionFailure, DatabaseError, OperationalError, ProgrammingError, SharedQueue
 from vertebra.db.adapters.redis import AsyncRedisQueueStore, SyncRedisQueueStore
-from vertebra.db.adapters.redis.queue import (
+from vertebra.db.adapters.redis.driver import (
     AsyncRedisQueueStore as DirectAsyncRedisQueueStore,
 )
-from vertebra.db.adapters.redis.queue import (
+from vertebra.db.adapters.redis.driver import (
     SyncRedisQueueStore as DirectSyncRedisQueueStore,
 )
 from vertebra.db.driver import AsyncQueueStore, QueueEntry, QueueReservation, SyncQueueStore

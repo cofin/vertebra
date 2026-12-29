@@ -636,12 +636,6 @@ def extract_annotated_param_descriptor(
     return True, base_type, found_field_info
 
 
-def inspect_annotated_metadata(annotation: Any, param_name: str, *, is_body: bool = False) -> tuple[bool, Any]:
-    """Validate ``Annotated[T, ...]`` metadata descriptors and return ``(is_supported, base_type)``."""
-    supported, base_type, _ = extract_annotated_param_descriptor(annotation, param_name, is_body=is_body)
-    return supported, base_type
-
-
 def plan_needs_exit_stack(
     plan: CompiledDependantPlan,
     dependency_overrides: dict[Callable[..., Any], Callable[..., Any]] | None = None,

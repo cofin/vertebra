@@ -34,6 +34,7 @@ from vertebra.framework.security.principal import (
 from vertebra.framework.security.revocation import (
     _AMORTIZED_PRUNE_LIMIT,
     _aware_utc,
+    _encode_b64url,
     _ExpiryHeap,
     _is_strict_text,
     _resolve_sqlspec_store,
@@ -163,8 +164,8 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         entropy: Callable[[int], bytes] = secrets.token_bytes,
     ) -> tuple[str, str, bytes]:
         """Generate a fresh ``(binding_id, raw_cookie_token, hmac_digest)`` triple."""
-        binding_id = _BINDING_PREFIX + _urlsafe_segment(entropy(_BINDING_ID_BYTES))
-        secret_part = _urlsafe_segment(entropy(_BINDING_SECRET_BYTES))
+        binding_id = _BINDING_PREFIX + _encode_b64url(entropy(_BINDING_ID_BYTES))
+        secret_part = _encode_b64url(entropy(_BINDING_SECRET_BYTES))
         token = f"{binding_id}.{secret_part}"
         digest = self.compute_digest(binding_id, secret_part)
         return binding_id, token, digest
@@ -1204,7 +1205,7 @@ class SessionAuthMechanism:
         )
         prior_auth = SessionAuthentication.from_payload(session.get(SESSION_AUTH_KEY))
 
-        new_session_id = _urlsafe_segment(self._entropy(_SESSION_ID_BYTES))
+        new_session_id = _encode_b64url(self._entropy(_SESSION_ID_BYTES))
         binding_id: str | None = None
         binding_digest: bytes | None = None
         binding_header: str | None = None
@@ -1408,10 +1409,6 @@ def _supports_atomic_claim(store: "KeyValueStoreProtocol") -> bool:
     while hasattr(current, "store") and hasattr(current, "namespace"):
         current = current.store
     return callable(getattr(current, "set_if_absent", None))
-
-
-def _urlsafe_segment(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _freeze_display_metadata(raw: Mapping[str, str]) -> FrozenDict[str, str]:

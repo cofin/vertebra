@@ -5,7 +5,6 @@ import collections
 import contextlib
 import logging
 import threading
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, cast
 from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
@@ -20,7 +19,7 @@ from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, Missin
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from vertebra.db.cloud import DatabaseTokenProvider
 
@@ -281,12 +280,6 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         )
 
     @property
-    def effective_token_provider(self) -> Callable[[], Any] | None:
-        """Return the configured IAM token provider callable."""
-        provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
-        return provider if callable(provider) else None
-
-    @property
     def effective_database_token_provider(self) -> "DatabaseTokenProvider | None":
         """Return the configured `DatabaseTokenProvider` instance when present."""
         provider = self.token_provider if self.token_provider is not None else self.iam_token_provider
@@ -308,11 +301,6 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     def effective_cluster_enabled(self) -> bool:
         """Return True when Cluster topology routing is active."""
         return bool(self.cluster_enabled or self.topology == "cluster" or self.cluster_nodes)
-
-    @property
-    def effective_sentinel_enabled(self) -> bool:
-        """Return True when Sentinel master discovery is active."""
-        return bool(self.topology == "sentinel" or (self.sentinel_nodes and self.effective_sentinel_master_name))
 
     def build_handshake_commands(self, *, iam_token: str | None = None) -> list[bytes]:
         """Build the initial RESP3 HELLO 3 and optional CLIENT TRACKING wire commands."""

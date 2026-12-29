@@ -10,7 +10,7 @@ import grpc
 
 from vertebra._vertebra import HttpResponse
 from vertebra.agent.a2a.config import A2AConfig
-from vertebra.agent.a2a.grpc import register_a2a_grpc
+from vertebra.agent.a2a.grpc_routes import register_a2a_grpc
 from vertebra.agent.a2a.models import (
     AgentCard,
     Artifact,

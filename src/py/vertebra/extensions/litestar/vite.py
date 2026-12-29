@@ -1,28 +1,29 @@
-"""Integration for litestar-vite with wheel-native @vertebra/client asset resolution and static hooks."""
+"""Vertebra Vite extension with wheel-native @vertebra/client asset resolution and static hooks."""
 
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.framework.frontend.vite import (
-    PROTECTED_METADATA_FILENAMES,
-    AssetManifest,
-    EarlyHintsSpec,
-    ManifestEntry,
-    ResolvedAssetTags,
-    ViteBridge,
-    ViteConfig,
-    escape_html_json,
-    get_vertebra_client_path,
-    get_vertebra_client_vite_aliases,
-    is_fingerprinted_asset,
-    is_protected_build_metadata_path,
-)
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from litestar_vite import ViteConfig as LitestarViteConfig
     from litestar_vite import VitePlugin
+
+    from vertebra.framework.frontend.vite import (
+        PROTECTED_METADATA_FILENAMES,
+        AssetManifest,
+        EarlyHintsSpec,
+        ManifestEntry,
+        ResolvedAssetTags,
+        ViteBridge,
+        ViteConfig,
+        escape_html_json,
+        get_vertebra_client_path,
+        get_vertebra_client_vite_aliases,
+        is_fingerprinted_asset,
+        is_protected_build_metadata_path,
+    )
 
     class BundlerVitePlugin(VitePlugin):
         """Slotted VitePlugin subclass exposing resolved @vertebra/client aliases."""
@@ -58,6 +59,25 @@ __all__ = (
     "is_protected_build_metadata_path",
 )
 
+_FRAMEWORK_EXPORTS = frozenset(
+    {
+        "PROTECTED_METADATA_FILENAMES",
+        "AssetManifest",
+        "EarlyHintsSpec",
+        "ManifestEntry",
+        "ResolvedAssetTags",
+        "ViteBridge",
+        "ViteConfig",
+        "escape_html_json",
+        "get_vertebra_client_path",
+        "get_vertebra_client_vite_aliases",
+        "is_fingerprinted_asset",
+        "is_protected_build_metadata_path",
+    }
+)
+_HOST_BINDER_LOCK = threading.Lock()
+_HOST_BINDER: "tuple[Any, Any] | None" = None
+
 
 def create_vite_plugin(
     config: "LitestarViteConfig | None" = None,
@@ -69,7 +89,8 @@ def create_vite_plugin(
 ) -> "BundlerVitePlugin":
     """Create a slotted BundlerVitePlugin configured with @vertebra/client asset paths."""
     plugin_cls = cast("type[BundlerVitePlugin]", __getattr__("BundlerVitePlugin"))
-    aliases = get_vertebra_client_vite_aliases() if include_client_alias else {}
+    aliases_fn = __getattr__("get_vertebra_client_vite_aliases")
+    aliases = aliases_fn() if include_client_alias else {}
     if config is not None:
         return plugin_cls(config, client_aliases=aliases)
 
@@ -123,7 +144,8 @@ class _StaticBeforeRequestHook:
             if self.asset_url and (path == self.asset_url or path.startswith(f"{self.asset_url}/"))
             else path.lstrip("/")
         )
-        if is_protected_build_metadata_path(rel_path) or is_protected_build_metadata_path(path):
+        is_protected = __getattr__("is_protected_build_metadata_path")
+        if is_protected(rel_path) or is_protected(path):
             response_mod = ensure_module("litestar.response", package="litestar")
             return response_mod.Response(content=b"", status_code=404, media_type="text/plain")
         return None
@@ -142,21 +164,54 @@ class _StaticAfterRequestHook:
         if headers is None:
             return response
         file_path = str(getattr(response, "file_path", "") or "")
-        if file_path and is_fingerprinted_asset(file_path):
+        if file_path and __getattr__("is_fingerprinted_asset")(file_path):
             headers["Cache-Control"] = f"public, max-age={self.max_age}, immutable"
         return response
 
 
-__getattr__, __dir__ = make_host_binder(
-    __name__,
-    {
-        "BundlerVitePlugin": HostBindingSpec(
-            impl_cls=_BundlerVitePluginImpl,
-            host_module="litestar_vite",
-            host_attr="VitePlugin",
-            package="litestar-vite",
-            slots=("client_aliases",),
-        ),
-    },
-    exports=__all__,
-)
+def _get_host_binder() -> tuple[Any, Any]:
+    global _HOST_BINDER
+    binder = _HOST_BINDER
+    if binder is not None:
+        return binder
+    with _HOST_BINDER_LOCK:
+        binder = _HOST_BINDER
+        if binder is None:
+            host_bind = ensure_module("vertebra.extensions.web.host_bind")
+            binder = host_bind.make_host_binder(
+                __name__,
+                {
+                    "BundlerVitePlugin": host_bind.HostBindingSpec(
+                        impl_cls=_BundlerVitePluginImpl,
+                        host_module="litestar_vite",
+                        host_attr="VitePlugin",
+                        package="litestar-vite",
+                        slots=("client_aliases",),
+                    ),
+                },
+                exports=__all__,
+            )
+            _HOST_BINDER = binder
+        return binder
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve framework Vite helpers and host-bound ``BundlerVitePlugin``."""
+    if name in _FRAMEWORK_EXPORTS:
+        cached = globals().get(name)
+        if cached is not None:
+            return cached
+        vite_fw = ensure_module("vertebra.framework.frontend.vite")
+        value = getattr(vite_fw, name)
+        globals()[name] = value
+        return value
+    if name == "BundlerVitePlugin":
+        binder_getattr, _ = _get_host_binder()
+        return binder_getattr(name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    """Include lazy exports in module directory listings."""
+    return sorted(set(globals()) | set(__all__))

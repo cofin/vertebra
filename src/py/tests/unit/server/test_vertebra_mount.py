@@ -17,7 +17,7 @@ from vertebra.server.discovery import DiscoveryDocument
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, dispatch_batch, partition_batch
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts.middleware import wrap_mount_runners
-from vertebra.server.mounts.nested import MountedAppRunner
+from vertebra.server.mounts.runners import MountedAppRunner
 from vertebra.server.mounts.spec import _instantiate_mount_runners
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.detect import detect_interface

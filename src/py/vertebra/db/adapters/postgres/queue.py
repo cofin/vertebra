@@ -1,21 +1,19 @@
 """PostgreSQL-backed synchronous and asynchronous queue stores using SKIP LOCKED."""
 
-import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult, QueueReservation
+from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult
 from vertebra.db.driver.sql_queue import (
-    BaseAsyncSqlQueueStore,
-    BaseSyncSqlQueueStore,
+    AsyncClaimableSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
+    SyncClaimableSqlQueueStore,
     _BaseSqlQueueStore,
     normalize_job_ids,
     parse_table_identifier,
     serialize_headers,
     serialize_metadata,
-    validate_positive_limit,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +41,32 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
         supports_returning=True,
         boolean_cancel_flag=True,
     )
+    _claim_mode = "single"
+    _identity_max_retries = 1
+
+    def _ddl_statements(self) -> tuple[str, ...]:
+        return (
+            _build_schema_ddl(
+                self._table_name,
+                lease_table_name=self._lease_table_name,
+                unique_keys_table_name=self._unique_keys_table_name,
+            ),
+        )
+
+    def _enqueue_sql(self, entry: QueueEntry, job_id: str, now_ms: int) -> tuple[str, tuple[Any, ...]]:
+        return _build_enqueue_sql_and_params(self._table_name, entry, job_id, now_ms)
+
+    def _reserve_identity_sql(
+        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None
+    ) -> tuple[str, tuple[Any, ...]]:
+        return _build_reserve_identity_sql_and_params(
+            key,
+            job_id,
+            task_name,
+            ttl_seconds,
+            self._now_ms(),
+            unique_keys_table_name=self._unique_keys_table_name,
+        )
 
     def _expire_overdue_sql(self, now_ms: int, limit: int | None) -> SqlStatement:
         if limit is None:
@@ -269,7 +293,7 @@ class _BasePostgresQueueStore(_BaseSqlQueueStore):
         return sql, (lease_key, owner_id, now_ms + int(ttl_seconds * 1000), now_ms)
 
 
-class SyncPostgresQueueStore(_BasePostgresQueueStore, BaseSyncSqlQueueStore):
+class SyncPostgresQueueStore(_BasePostgresQueueStore, SyncClaimableSqlQueueStore):
     """Synchronous PostgreSQL queue store backed by SKIP LOCKED and atomic CTE updates."""
 
     __slots__ = ()
@@ -292,47 +316,6 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, BaseSyncSqlQueueStore):
             unique_keys_table_name=unique_keys_table_name,
         )
 
-    def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        self._driver.execute(
-            _build_schema_ddl(
-                self._table_name,
-                lease_table_name=self._lease_table_name,
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-
-    def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit a compact notification wakeup."""
-        jid = entry.job_id or uuid.uuid4().hex
-        self._driver.execute(*_build_enqueue_sql_and_params(self._table_name, entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
-        return jid
-
-    def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via CTE."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        rows = self._driver.select(
-            *self._claim_sql(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
-        )
-        return [self._decode_entry(r) for r in rows]
-
-    def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        rows = self._driver.select(
-            *self._claim_job_sql(
-                job_id, worker_id=worker_id, lease_seconds=lease_seconds, expected_attempt=expected_attempt
-            )
-        )
-        return self._decode_entry(rows[0]) if rows else None
-
     def renew_claims(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> QueueHeartbeatResult:
         """Renew leases in sorted job_id order, classifying skipped locked rows separately from missed claims."""
         ids = sorted(normalize_job_ids(job_ids))
@@ -346,37 +329,8 @@ class SyncPostgresQueueStore(_BasePostgresQueueStore, BaseSyncSqlQueueStore):
         locked_rows = self._driver.select(*self._locked_claims_select_sql(omitted, worker_id=worker_id))
         return self._classify_locked_rows(base, locked_rows)
 
-    def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        rows = self._driver.select(*self._pop_dead_letter_sql(job_id))
-        return self._decode_entry(rows[0]) if rows else None
 
-    def reserve_identity(
-        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        rows = self._driver.select(
-            *_build_reserve_identity_sql_and_params(
-                key,
-                job_id,
-                task_name,
-                ttl_seconds,
-                self._now_ms(),
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-        return None if rows else self.get_reservation(key)
-
-    def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
-
-
-class AsyncPostgresQueueStore(_BasePostgresQueueStore, BaseAsyncSqlQueueStore):
+class AsyncPostgresQueueStore(_BasePostgresQueueStore, AsyncClaimableSqlQueueStore):
     """Asynchronous PostgreSQL queue store backed by SKIP LOCKED and atomic CTE updates."""
 
     __slots__ = ()
@@ -399,47 +353,6 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, BaseAsyncSqlQueueStore):
             unique_keys_table_name=unique_keys_table_name,
         )
 
-    async def ensure_schema(self) -> None:
-        """Idempotently create queue, lease, and uniqueness tables and indexes."""
-        await self._driver.execute(
-            _build_schema_ddl(
-                self._table_name,
-                lease_table_name=self._lease_table_name,
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-
-    async def enqueue(self, entry: QueueEntry) -> str:
-        """Enqueue a single queue entry and emit a compact notification wakeup."""
-        jid = entry.job_id or uuid.uuid4().hex
-        await self._driver.execute(*_build_enqueue_sql_and_params(self._table_name, entry, jid, self._now_ms()))
-        if self._notification_source is not None:
-            await self._notification_source.publish(f"vtb:queue:{entry.queue}", f"wakeup:{jid}")
-        return jid
-
-    async def claim(
-        self, queues: Sequence[str], *, limit: int = 1, worker_id: str, lease_seconds: float = 30.0
-    ) -> list[QueueEntry]:
-        """Atomically claim up to limit ready jobs under a visibility lease via CTE."""
-        validate_positive_limit(limit)
-        if not queues:
-            return []
-        rows = await self._driver.select(
-            *self._claim_sql(queues, limit=limit, worker_id=worker_id, lease_seconds=lease_seconds)
-        )
-        return [self._decode_entry(r) for r in rows]
-
-    async def claim_job(
-        self, job_id: str, *, worker_id: str, lease_seconds: float = 30.0, expected_attempt: int | None = None
-    ) -> QueueEntry | None:
-        """Atomically claim a specific ready job by job_id under a visibility lease."""
-        rows = await self._driver.select(
-            *self._claim_job_sql(
-                job_id, worker_id=worker_id, lease_seconds=lease_seconds, expected_attempt=expected_attempt
-            )
-        )
-        return self._decode_entry(rows[0]) if rows else None
-
     async def renew_claims(
         self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float
     ) -> QueueHeartbeatResult:
@@ -454,35 +367,6 @@ class AsyncPostgresQueueStore(_BasePostgresQueueStore, BaseAsyncSqlQueueStore):
             return base
         locked_rows = await self._driver.select(*self._locked_claims_select_sql(omitted, worker_id=worker_id))
         return self._classify_locked_rows(base, locked_rows)
-
-    async def pop_dead_letter(self, job_id: str) -> QueueEntry | None:
-        """Atomically remove and return a dead-lettered queue entry by job_id."""
-        rows = await self._driver.select(*self._pop_dead_letter_sql(job_id))
-        return self._decode_entry(rows[0]) if rows else None
-
-    async def reserve_identity(
-        self, key: str, *, job_id: str, task_name: str, ttl_seconds: float | None = None
-    ) -> QueueReservation | None:
-        """Acquire a single-winner reservation, returning None when acquired or the existing owner."""
-        rows = await self._driver.select(
-            *_build_reserve_identity_sql_and_params(
-                key,
-                job_id,
-                task_name,
-                ttl_seconds,
-                self._now_ms(),
-                unique_keys_table_name=self._unique_keys_table_name,
-            )
-        )
-        return None if rows else await self.get_reservation(key)
-
-    async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
-        """Reserve an idempotency key for ttl_seconds."""
-        return len(await self._driver.select(*self._reserve_unique_key_sql(key, ttl_seconds))) > 0
-
-    async def acquire_lease(self, lease_key: str, *, owner_id: str, ttl_seconds: float) -> bool:
-        """Attempt to acquire a distributed leader lease for a cron or coordination slot."""
-        return len(await self._driver.select(*self._acquire_lease_sql(lease_key, owner_id, ttl_seconds))) > 0
 
 
 _QUALIFIED_ENTRY_SELECT_COLUMNS = (

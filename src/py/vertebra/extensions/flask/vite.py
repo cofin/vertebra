@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
+from vertebra.extensions.web.vite import BaseViteExtension
 from vertebra.framework.frontend.vite import (
     AssetManifest,
     EarlyHintsSpec,
@@ -37,56 +38,10 @@ __all__ = (
 )
 
 
-class ViteAssetBridge:
+class ViteAssetBridge(BaseViteExtension):
     """Resolves Vite manifest assets and HMR tags for Flask Jinja2 templates."""
 
-    __slots__ = ("_bridge",)
-
-    def __init__(
-        self,
-        config: ViteConfig | None = None,
-        *,
-        manifest: AssetManifest | None = None,
-    ) -> None:
-        self._bridge = ViteBridge(config or ViteConfig(), manifest=manifest)
-
-    @property
-    def bridge(self) -> ViteBridge:
-        """Underlying neutral ``ViteBridge``."""
-        return self._bridge
-
-    @property
-    def config(self) -> ViteConfig:
-        """Active ``ViteConfig``."""
-        return self._bridge.config
-
-    @property
-    def manifest(self) -> AssetManifest | None:
-        """Loaded ``AssetManifest`` when available."""
-        return self._bridge.manifest
-
-    @property
-    def early_hints(self) -> EarlyHintsSpec:
-        """Active ``EarlyHintsSpec``."""
-        return self._bridge.early_hints
-
-    def hmr_client_tag(self, *, csp_nonce: str | None = None) -> str:
-        """Return the ``@vite/client`` script tag in dev mode or empty string in production."""
-        return self._bridge.hmr_client_tag(csp_nonce=csp_nonce)
-
-    def asset_tags(
-        self,
-        entry: str,
-        *,
-        csp_nonce: str | None = None,
-        preload_dynamic: bool | None = None,
-    ) -> str:
-        """Return ``<script>`` and ``<link>`` tags for ``entry``."""
-        return self._bridge.asset_tags(
-            entry,
-            csp_nonce=csp_nonce,
-            preload_dynamic=preload_dynamic,
-        )
+    __slots__ = ()
 
 
 def attach_vite(

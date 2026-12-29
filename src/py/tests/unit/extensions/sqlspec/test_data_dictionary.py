@@ -67,11 +67,14 @@ from vertebra.typing import (
     ImproperConfigurationError,
 )
 
+_MERGED_DD_ADAPTERS = frozenset({"db2", "duckdb", "mssql", "mysql", "postgres", "sqlite"})
+
 
 @pytest.mark.parametrize("adapter", ["oracle", "postgres"])
 async def test_catalog_index_columns_decode_text_and_buffers(adapter: str) -> None:
     """Drivers may supply JSON-encoded columns, native arrays, or an unparsed catalog value."""
-    module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.data_dictionary")
+    submod = "driver" if adapter in _MERGED_DD_ADAPTERS else "data_dictionary"
+    module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter}.{submod}")
     sync = getattr(module, f"{adapter.title()}SyncDataDictionary")()
     asynchronous = getattr(module, f"{adapter.title()}AsyncDataDictionary")()
     key = "COLUMNS" if adapter == "oracle" else "columns"
@@ -108,7 +111,8 @@ def test_core_adapter_data_dictionaries_bases_and_dialect_config(
     async_name: str,
 ) -> None:
     """Data dictionaries inherit expected upstream bases and expose dialect config and features."""
-    dd_module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.data_dictionary")
+    submod = "driver" if adapter_name in _MERGED_DD_ADAPTERS else "data_dictionary"
+    dd_module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.{submod}")
     sync_cls = getattr(dd_module, sync_name)
     async_cls = getattr(dd_module, async_name)
 
@@ -224,7 +228,7 @@ async def test_postgres_and_oracle_data_dictionary_version_cache_and_bindings() 
         OracleAsyncDataDictionary,
         OracleSyncDataDictionary,
     )
-    from vertebra.extensions.sqlspec.adapters.postgres.data_dictionary import (
+    from vertebra.extensions.sqlspec.adapters.postgres.driver import (
         PostgresAsyncDataDictionary,
         PostgresSyncDataDictionary,
     )
@@ -433,7 +437,8 @@ async def test_extended_data_dictionary_capabilities_and_optimal_types(
     expected_domain: str,
 ) -> None:
     """MSSQL, DuckDB, BigQuery, and Spanner sync/async data dictionaries align capabilities and optimal types."""
-    dd_module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.data_dictionary")
+    submod = "driver" if adapter_name in _MERGED_DD_ADAPTERS else "data_dictionary"
+    dd_module = importlib.import_module(f"vertebra.extensions.sqlspec.adapters.{adapter_name}.{submod}")
     sync_dd = getattr(dd_module, sync_name)()
     async_dd = getattr(dd_module, async_name)()
 

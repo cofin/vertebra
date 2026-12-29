@@ -246,15 +246,15 @@ def test_rate_limit_guard_on_litestar_route() -> None:
 
 
 @pytest.mark.parametrize(
-    "module_name",
+    ("module_name", "check_target"),
     [
-        "vertebra.extensions.litestar.security.ingress",
-        "vertebra.extensions.litestar.security.jwt",
-        "vertebra.extensions.litestar.security.ratelimit",
+        ("vertebra.extensions.litestar.security", "ingress"),
+        ("vertebra.extensions.litestar.security", "jwt"),
+        ("vertebra.extensions.litestar.security", "ratelimit"),
     ],
 )
-def test_security_submodules_import_with_host_packages_blocked(module_name: str) -> None:
-    """Security submodules import cleanly when litestar and litestar_security are blocked in sys.modules."""
+def test_security_submodules_import_with_host_packages_blocked(module_name: str, check_target: str) -> None:
+    """Security module imports cleanly when litestar and litestar_security are blocked in sys.modules."""
     script = (
         "import importlib, sys\n"
         "for mod in ('litestar', 'litestar.exceptions', 'litestar.openapi', 'litestar.openapi.spec', "
@@ -262,21 +262,21 @@ def test_security_submodules_import_with_host_packages_blocked(module_name: str)
         "    sys.modules[mod] = None\n"
         f"imported = importlib.import_module({module_name!r})\n"
         "from vertebra.typing import MissingDependencyError\n"
-        f"if {module_name!r}.endswith('ratelimit'):\n"
+        f"if {check_target!r} == 'ratelimit':\n"
         "    try:\n"
         "        imported.RateLimitGuard()\n"
         "    except MissingDependencyError:\n"
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for RateLimitGuard')\n"
-        f"elif {module_name!r}.endswith('jwt'):\n"
+        f"elif {check_target!r} == 'jwt':\n"
         "    try:\n"
         "        imported.JWTAuthenticator('test-token-placeholder')\n"
         "    except MissingDependencyError:\n"
         "        pass\n"
         "    else:\n"
         "        raise AssertionError('Expected MissingDependencyError for JWTAuthenticator')\n"
-        f"elif {module_name!r}.endswith('ingress'):\n"
+        f"elif {check_target!r} == 'ingress':\n"
         "    try:\n"
         "        imported.create_ingress_identity_mechanism()\n"
         "    except MissingDependencyError:\n"

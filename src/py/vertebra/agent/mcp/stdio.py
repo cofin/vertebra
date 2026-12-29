@@ -10,13 +10,20 @@ import contextlib
 import sys
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.mcp.sse_text import sse_events
+from vertebra.agent.mcp.client.models import sse_events
+from vertebra.agent.stdio import (
+    RequestIdKey,
+    _default_stdout_writer,
+    _extract_request_key,
+    _oversized_frame_error_bytes,
+    _read_bounded_binary_line,
+)
 from vertebra.utils.concurrency import CancelScope, TaskGroup, checkpoint, run_sync
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.service import MCPCore
@@ -39,7 +46,7 @@ async def run_stdio_server(
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
     write_fn = stdout if stdout is not None else _default_stdout_writer
     write_lock = asyncio.Lock()
-    active_scopes: dict[tuple[type[str | int], str | int], CancelScope] = {}
+    active_scopes: dict[RequestIdKey, CancelScope] = {}
     relay_started = False
     relay_scope: CancelScope | None = None
     created_session_id: str | None = None
@@ -97,17 +104,7 @@ async def run_stdio_server(
             if not line:
                 return
             if len(line) > max_message_bytes:
-                err_resp = encode_json_bytes(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {
-                            "code": -32600,
-                            "message": f"Message exceeded max size of {max_message_bytes} bytes",
-                        },
-                    }
-                )
-                await _write_locked(err_resp)
+                await _write_locked(_oversized_frame_error_bytes(max_message_bytes))
                 return
 
             decoded: Any = None
@@ -162,15 +159,7 @@ async def run_stdio_server(
     return 0
 
 
-def _extract_request_key(decoded: Any) -> tuple[type[str] | type[int], str | int] | None:
-    if isinstance(decoded, Mapping):
-        req_id = decoded.get("id")
-        if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
-            return (type(req_id), req_id)
-    return None
-
-
-def _extract_cancelled_key(decoded: Any) -> tuple[type[str] | type[int], str | int] | None:
+def _extract_cancelled_key(decoded: Any) -> RequestIdKey | None:
     if not isinstance(decoded, Mapping) or decoded.get("method") != "notifications/cancelled":
         return None
     params = decoded.get("params")
@@ -180,33 +169,3 @@ def _extract_cancelled_key(decoded: Any) -> tuple[type[str] | type[int], str | i
     if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
         return (type(req_id), req_id)
     return None
-
-
-class _BinaryLineReader(Protocol):
-    """Minimal readable binary stream supporting bounded ``readline``."""
-
-    def readline(self, size: int = -1, /) -> bytes: ...
-
-
-def _read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tuple[bytes, bool]:
-    """Read one binary line capped at ``max_bytes + 2``, discarding any remainder to newline."""
-    limit = max_bytes + 2
-    chunk: bytes = stream.readline(limit)
-    if not chunk:
-        return b"", False
-    if chunk.endswith(b"\n") or len(chunk) < limit:
-        return chunk, len(chunk.strip()) > max_bytes
-    while True:
-        discard: bytes = stream.readline(65_536)
-        if not discard or discard.endswith(b"\n"):
-            break
-    return chunk, True
-
-
-async def _default_stdout_writer(data: bytes) -> None:
-    def _write() -> None:
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.write(b"\n")
-        sys.stdout.buffer.flush()
-
-    await run_sync(_write)

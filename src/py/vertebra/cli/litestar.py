@@ -12,9 +12,11 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.launch import (
     TLS_PROFILE_CHOICES,
     ServerLaunchEnv,
+    export_reload_env,
+    export_tls_files,
     export_tls_profile,
-    load_workers_pyproject_config,
-    parse_lane_concurrency_map,
+    resolve_server_command,
+    resolve_worker_lanes,
 )
 from vertebra.extensions.litestar.plugin import register_litestar_cli_builder
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
@@ -208,14 +210,12 @@ def build_litestar_run_command(
             os.environ["LITESTAR_APP"] = str(app_path)
             os.environ["VERTEBRA_APP"] = str(app_path)
 
-            cfg_enabled, cfg_queues, cfg_lanes = load_workers_pyproject_config(Path.cwd())
-            effective_with_workers = cfg_enabled if with_workers is None else with_workers
-            effective_queues = (
-                tuple(q.strip() for q in worker_queues.split(",") if q.strip()) if worker_queues else cfg_queues
+            effective_with_workers, effective_queues, effective_lanes = resolve_worker_lanes(
+                with_workers=with_workers,
+                worker_queues=worker_queues,
+                lane_concurrency=lane_concurrency,
+                project_dir=Path.cwd(),
             )
-            effective_lanes = dict(cfg_lanes)
-            if lane_concurrency:
-                effective_lanes.update(parse_lane_concurrency_map(lane_concurrency))
 
             is_dev = bool(reload or debug or getattr(raw_env, "debug", False))
             launch_env = ServerLaunchEnv(
@@ -235,51 +235,30 @@ def build_litestar_run_command(
                 worker_lane_concurrency=effective_lanes,
             )
             env = launch_env.to_environ()
-            if reload:
-                env["VERTEBRA_RELOAD"] = "1"
-            if reload_dir:
-                env["VERTEBRA_RELOAD_DIRS"] = os.pathsep.join(reload_dir)
-            if reload_include:
-                env["VERTEBRA_RELOAD_INCLUDES"] = ",".join(reload_include)
-            if reload_exclude:
-                env["VERTEBRA_RELOAD_EXCLUDES"] = ",".join(reload_exclude)
+            export_reload_env(
+                env,
+                reload=reload,
+                reload_dir=reload_dir,
+                reload_include=reload_include,
+                reload_exclude=reload_exclude,
+            )
             if fd is not None:
                 env["VERTEBRA_FD"] = str(fd)
             if uds is not None:
                 env["VERTEBRA_UDS"] = str(uds)
-            if ssl_certfile and ssl_keyfile:
-                cert_path = Path(ssl_certfile).resolve()
-                key_path = Path(ssl_keyfile).resolve()
-                if not create_self_signed_cert:
-                    if not cert_path.is_file():
-                        raise CLIError(
-                            f"SSL certificate file does not exist: {cert_path}",
-                            exit_code=EXIT_CONFIG_ERROR,
-                        )
-                    if not key_path.is_file():
-                        raise CLIError(
-                            f"SSL key file does not exist: {key_path}",
-                            exit_code=EXIT_CONFIG_ERROR,
-                        )
-                env["VERTEBRA_TLS_CERT"] = str(cert_path)
-                env["VERTEBRA_TLS_KEY"] = str(key_path)
-            elif ssl_certfile or ssl_keyfile:
-                raise CLIError(
-                    "Both --ssl-certfile and --ssl-keyfile must be provided together",
-                    exit_code=EXIT_CONFIG_ERROR,
-                )
+            export_tls_files(
+                env,
+                ssl_certfile,
+                ssl_keyfile,
+                cert_option="--ssl-certfile",
+                key_option="--ssl-keyfile",
+                require_existing=not create_self_signed_cert,
+            )
             export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
             if create_self_signed_cert:
                 env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
 
-            try:
-                server_cmd = build_server_command()
-            except SystemExit as exc:
-                raise CLIError(
-                    str(exc),
-                    hint="Ensure vertebra-server binary is available/built.",
-                    exit_code=EXIT_CONFIG_ERROR,
-                ) from exc
+            server_cmd = resolve_server_command(build_server_command)
 
             if not no_banner:
                 render_banner(

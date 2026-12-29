@@ -20,7 +20,7 @@ from tests.unit.agent._sse import python_stream
 from vertebra._vertebra import Request as NativeRequest
 from vertebra.agent.a2a.models import PushNotificationConfig, Task, TaskStatus
 from vertebra.agent.a2a.push import PushNotificationDispatcher
-from vertebra.agent.a2a.task_cache import CacheA2ATaskStore
+from vertebra.agent.a2a.tasks import CacheA2ATaskStore
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.jsonrpc import (
     INVALID_PARAMS,
@@ -78,18 +78,17 @@ from vertebra.agent.mcp.skills import (
     parse_skill_frontmatter,
 )
 from vertebra.agent.mcp.skills_binding import SkillsBinding
-from vertebra.agent.mcp.task_binding import MCP_TASKS_EXTENSION, TasksBinding
-from vertebra.agent.mcp.tasks import CacheMCPTaskStore
+from vertebra.agent.mcp.tasks import MCP_TASKS_EXTENSION, CacheMCPTaskStore, TasksBinding
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.extensions.django.cache import CacheBackend as DjangoCacheBackend
 from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mcp
 from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_django_mcp
-from vertebra.extensions.fastapi.mcp import mount_mcp_routes as mount_fastapi_mcp
 from vertebra.extensions.flask.cache import FlaskCachingBackend
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
-from vertebra.extensions.starlette.mcp import mount_mcp_routes as mount_starlette_mcp
+from vertebra.extensions.web.asgi_mcp import mount_asgi_mcp_routes as mount_starlette_mcp
+from vertebra.extensions.web.asgi_mcp import mount_fastapi_mcp_routes as mount_fastapi_mcp
 from vertebra.framework.app import Vertebra
 from vertebra.framework.queues.base import QueueBackendSettings
 from vertebra.framework.queues.service import QueueService

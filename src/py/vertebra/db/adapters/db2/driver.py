@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast, 
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
-from vertebra.db.adapters.db2.pipeline import AsyncDB2Pipeline, SyncDB2Pipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -35,8 +35,10 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncDB2Driver",
+    "AsyncDB2Pipeline",
     "AsyncDB2Pool",
     "SyncDB2Driver",
+    "SyncDB2Pipeline",
     "SyncDB2Pool",
 )
 
@@ -370,7 +372,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         """Return a native PEP 249 ``SyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client().cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self) -> SyncDB2Pipeline:
+    def pipeline(self) -> "SyncDB2Pipeline":
         """Create a synchronous transactional query pipeline bound to this driver."""
         return SyncDB2Pipeline(self)
 
@@ -755,7 +757,7 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
         """Return a native PEP 249 ``AsyncDB2Cursor`` bound to this driver's client."""
         return self._ensure_client_sync().cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self) -> AsyncDB2Pipeline:
+    def pipeline(self) -> "AsyncDB2Pipeline":
         """Create an asynchronous transactional query pipeline bound to this driver."""
         return AsyncDB2Pipeline(self)
 
@@ -1014,3 +1016,27 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
             msg = f"{type(self).__name__} is closed"
             raise InterfaceError(msg)
         return client
+
+
+class SyncDB2Pipeline(_SyncSQLPipelineBase[SyncDB2Driver]):
+    """Synchronous IBM Db2 query pipeline with delayed commit and savepoint nesting."""
+
+    __slots__ = ()
+
+    _driver: SyncDB2Driver
+
+    def __init__(self, driver: SyncDB2Driver) -> None:
+        """Initialize a pipeline bound to the given IBM Db2 driver without performing I/O."""
+        super().__init__(driver)
+
+
+class AsyncDB2Pipeline(_AsyncSQLPipelineBase[AsyncDB2Driver]):
+    """Asynchronous IBM Db2 query pipeline with delayed commit and savepoint nesting."""
+
+    __slots__ = ()
+
+    _driver: AsyncDB2Driver
+
+    def __init__(self, driver: AsyncDB2Driver) -> None:
+        """Initialize a pipeline bound to the given IBM Db2 driver without performing I/O."""
+        super().__init__(driver)

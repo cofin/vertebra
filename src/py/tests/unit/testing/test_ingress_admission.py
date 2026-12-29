@@ -7,8 +7,13 @@ from typing import Any
 import msgspec
 import pytest
 
-from vertebra.testing._ingress_admission import Admission, IngressMountConfig, admit_upgrade, match_ingress_mount
-from vertebra.testing._ingress_ops import IngressGrantTable
+from vertebra.testing._ingress import (
+    Admission,
+    IngressGrantTable,
+    IngressMountConfig,
+    admit_upgrade,
+    match_ingress_mount,
+)
 from vertebra.utils.serializers import decode_json
 
 VECTORS = Path(__file__).parents[5] / "src/rs/vertebra-http/tests/fixtures/realtime_admission.json"

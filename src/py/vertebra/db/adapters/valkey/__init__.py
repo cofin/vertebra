@@ -20,16 +20,14 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.valkey.driver import (
         AsyncValkeyDriver,
+        AsyncValkeyQueueStore,
         SyncValkeyDriver,
+        SyncValkeyQueueStore,
     )
     from vertebra.db.adapters.valkey.notify import (
         AsyncValkeyNotificationSource,
         SyncValkeyNotificationSource,
         ValkeyNotifyConfig,
-    )
-    from vertebra.db.adapters.valkey.queue import (
-        AsyncValkeyQueueStore,
-        SyncValkeyQueueStore,
     )
 
 __all__ = (
@@ -58,20 +56,19 @@ __lazy_modules__ = [
     "vertebra.db.adapters.valkey.core",
     "vertebra.db.adapters.valkey.driver",
     "vertebra.db.adapters.valkey.notify",
-    "vertebra.db.adapters.valkey.queue",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncValkeyDriver": ("vertebra.db.adapters.valkey.driver", "AsyncValkeyDriver"),
     "AsyncValkeyNotificationSource": ("vertebra.db.adapters.valkey.notify", "AsyncValkeyNotificationSource"),
-    "AsyncValkeyQueueStore": ("vertebra.db.adapters.valkey.queue", "AsyncValkeyQueueStore"),
+    "AsyncValkeyQueueStore": ("vertebra.db.adapters.valkey.driver", "AsyncValkeyQueueStore"),
     "ClusterRedirect": ("vertebra.db.adapters.valkey.core", "ClusterRedirect"),
     "PubSubMessage": ("vertebra.db.adapters.valkey.core", "PubSubMessage"),
     "RESP3Error": ("vertebra.db.adapters.valkey.core", "RESP3Error"),
     "RESP3Parser": ("vertebra.db.adapters.valkey.core", "RESP3Parser"),
     "SyncValkeyDriver": ("vertebra.db.adapters.valkey.driver", "SyncValkeyDriver"),
     "SyncValkeyNotificationSource": ("vertebra.db.adapters.valkey.notify", "SyncValkeyNotificationSource"),
-    "SyncValkeyQueueStore": ("vertebra.db.adapters.valkey.queue", "SyncValkeyQueueStore"),
+    "SyncValkeyQueueStore": ("vertebra.db.adapters.valkey.driver", "SyncValkeyQueueStore"),
     "ValkeyConfig": ("vertebra.db.adapters.valkey.config", "ValkeyConfig"),
     "ValkeyCore": ("vertebra.db.adapters.valkey.core", "ValkeyCore"),
     "ValkeyNotifyConfig": ("vertebra.db.adapters.valkey.notify", "ValkeyNotifyConfig"),

@@ -6,7 +6,7 @@ import msgspec
 
 from vertebra.db.adapters.valkey.core import ClusterRedirect, PubSubMessage
 from vertebra.db.driver._common import VALKEY_DIALECT_TAG
-from vertebra.db.driver.resp import BaseRESPConfig, is_resp_auth_rejection
+from vertebra.db.driver.resp import BaseRESPConfig
 
 __all__ = (
     "ClusterRedirect",
@@ -65,8 +65,3 @@ class ValkeyConfig(BaseRESPConfig, frozen=True, kw_only=True):
             iam_auth_enabled=False,
             enable_gcp_iam_auth=False,
         )
-
-
-def is_valkey_auth_rejection(exc: BaseException) -> bool:
-    """Return True when ``exc`` represents a Valkey authentication rejection."""
-    return is_resp_auth_rejection(exc)

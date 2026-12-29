@@ -29,11 +29,8 @@ from vertebra.extensions.fastapi.dependencies import (
     resolve_request_param_values,
     resolve_type_hints,
 )
-from vertebra.extensions.fastapi.offload import has_non_offloadable_middleware
-from vertebra.extensions.fastapi.router import (
-    RouterTable,
-    extract_routes,
-)
+from vertebra.extensions.web.asgi_plugin import AsgiRouterTable as RouterTable
+from vertebra.extensions.web.asgi_plugin import extract_fastapi_routes as extract_routes
 from vertebra.extensions.web.fastpath_base import (
     AsgiDirectRouteBase,
     get_buffered_response_types,
@@ -44,6 +41,7 @@ from vertebra.extensions.web.fastpath_base import (
 from vertebra.extensions.web.fastpath_base import (
     preseed_request_body as _preseed_request_body,
 )
+from vertebra.extensions.web.offload import has_non_offloadable_fastapi_middleware as has_non_offloadable_middleware
 from vertebra.extensions.web.threadpool import run_asgi_sync
 from vertebra.server.routing.compiled import (
     UNSET_DEFAULT,

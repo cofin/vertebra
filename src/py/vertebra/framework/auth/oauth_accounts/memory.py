@@ -6,7 +6,6 @@ from datetime import datetime
 
 import msgspec
 
-from vertebra.framework.auth._common import aware_utc, is_strict_text
 from vertebra.framework.auth.oauth import OAuthIdentity
 from vertebra.framework.auth.oauth_accounts.models import (
     AccountLinkError,
@@ -20,6 +19,12 @@ from vertebra.framework.auth.oauth_accounts.models import (
 )
 from vertebra.framework.auth.oauth_accounts.tokens import ProviderTokenReference, StoredProviderTokens
 from vertebra.framework.security.crypto import ProtectedSecret
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MemoryOAuthAccountStore",)

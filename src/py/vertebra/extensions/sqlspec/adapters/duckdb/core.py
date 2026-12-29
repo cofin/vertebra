@@ -51,7 +51,6 @@ __all__ = (
     "driver_profile",
     "duckdb_copy_filename_follows_query",
     "format_duckdb_identifier",
-    "is_duckdb_table_missing",
     "map_duckdb_exception",
     "order_duckdb_copy_parameters",
     "split_schema_and_table",
@@ -337,12 +336,6 @@ def map_duckdb_exception(exc: BaseException) -> Exception | None:
         return mapped
 
     return None
-
-
-def is_duckdb_table_missing(exc: BaseException) -> bool:
-    """Return True when `exc` indicates a missing DuckDB table or catalog object."""
-    msg = str(exc).lower()
-    return DUCKDB_TABLE_NOT_FOUND_ERROR in msg or "catalog error" in msg
 
 
 def format_duckdb_identifier(identifier: str) -> str:

@@ -579,8 +579,12 @@ adapters = (
     "sqlite",
     "sybase",
 )
+merged_dd = {"db2", "duckdb", "mssql", "mysql", "postgres", "sqlite"}
 for adapter in adapters:
-    for suffix in ("", ".config", ".driver", ".core", ".data_dictionary", ".events", ".reconcile", "._typing"):
+    suffixes = ("", ".config", ".driver", ".core", ".events", ".reconcile")
+    if adapter not in merged_dd:
+        suffixes = (*suffixes, ".data_dictionary")
+    for suffix in suffixes:
         modules.append(f"vertebra.extensions.sqlspec.adapters.{adapter}{suffix}")
 
 for mod_name in modules:

@@ -16,16 +16,14 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.redis.driver import (
         AsyncRedisDriver,
+        AsyncRedisQueueStore,
         SyncRedisDriver,
+        SyncRedisQueueStore,
     )
     from vertebra.db.adapters.redis.notify import (
         AsyncRedisNotificationSource,
         RedisNotifyConfig,
         SyncRedisNotificationSource,
-    )
-    from vertebra.db.adapters.redis.queue import (
-        AsyncRedisQueueStore,
-        SyncRedisQueueStore,
     )
 
 __all__ = (
@@ -50,13 +48,12 @@ __lazy_modules__ = [
     "vertebra.db.adapters.redis.core",
     "vertebra.db.adapters.redis.driver",
     "vertebra.db.adapters.redis.notify",
-    "vertebra.db.adapters.redis.queue",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncRedisDriver": ("vertebra.db.adapters.redis.driver", "AsyncRedisDriver"),
     "AsyncRedisNotificationSource": ("vertebra.db.adapters.redis.notify", "AsyncRedisNotificationSource"),
-    "AsyncRedisQueueStore": ("vertebra.db.adapters.redis.queue", "AsyncRedisQueueStore"),
+    "AsyncRedisQueueStore": ("vertebra.db.adapters.redis.driver", "AsyncRedisQueueStore"),
     "ClusterRedirect": ("vertebra.db.adapters.redis.core", "ClusterRedirect"),
     "PubSubMessage": ("vertebra.db.adapters.redis.core", "PubSubMessage"),
     "RedisConfig": ("vertebra.db.adapters.redis.config", "RedisConfig"),
@@ -64,7 +61,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "RedisNotifyConfig": ("vertebra.db.adapters.redis.notify", "RedisNotifyConfig"),
     "SyncRedisDriver": ("vertebra.db.adapters.redis.driver", "SyncRedisDriver"),
     "SyncRedisNotificationSource": ("vertebra.db.adapters.redis.notify", "SyncRedisNotificationSource"),
-    "SyncRedisQueueStore": ("vertebra.db.adapters.redis.queue", "SyncRedisQueueStore"),
+    "SyncRedisQueueStore": ("vertebra.db.adapters.redis.driver", "SyncRedisQueueStore"),
     "crc16_xmodem": ("vertebra.db.adapters.redis.core", "crc16_xmodem"),
     "hash_slot": ("vertebra.db.adapters.redis.core", "hash_slot"),
     "parse_cluster_redirect": ("vertebra.db.adapters.redis.core", "parse_cluster_redirect"),

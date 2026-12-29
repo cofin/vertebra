@@ -43,7 +43,7 @@ from vertebra.utils.serializers import decode_json
 if TYPE_CHECKING:
     from sqlspec.storage import StorageDestination, StorageFormat, StorageTelemetry
 
-    from vertebra.extensions.sqlspec.adapters.spanner._typing import SpannerDriverFeatures
+    from vertebra.extensions.sqlspec.adapters.spanner.config import SpannerDriverFeatures
 
 __all__ = (
     "SpannerAsyncDriver",

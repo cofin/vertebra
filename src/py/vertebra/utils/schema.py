@@ -1,4 +1,4 @@
-"""Schema hydration, recursive dictionary key transformation, and scalar value coercion."""
+"""Schema hydration and scalar value coercion."""
 
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -48,9 +48,9 @@ from vertebra.utils.type_guards import (
 
 __all__ = (
     "can_vectorcall_hydrate_schema",
+    "time_iso_convert",
     "to_schema",
     "to_value_type",
-    "transform_dict_keys",
 )
 
 _SCHEMA_CACHE_MAX_SIZE = 1024
@@ -58,7 +58,6 @@ _NULLABLE_UNION_ARG_COUNT = 2
 _MAPPING_TYPE_ARG_COUNT = 2
 _MISSING: Final[object] = object()
 _SEQUENCE_ORIGINS: frozenset[Any] = frozenset({list, tuple, set, frozenset, Sequence, Collection, Iterable})
-_SCALAR_PASSTHROUGH_TYPES: frozenset[type[Any]] = frozenset({str, int, float, bool, bytes, type(None)})
 
 type _MsgspecFieldPlan = tuple[
     tuple[tuple[str, str, Any], ...],
@@ -79,11 +78,9 @@ _VECTORCALL_ELIGIBLE_LOCK: Final[threading.Lock] = threading.Lock()
 _VECTORCALL_ELIGIBLE_CACHE: dict[type[Any], bool] = {}
 
 
-def transform_dict_keys(data: Any, converter: Callable[[str], str]) -> Any:
-    """Recursively transform dictionary keys across nested mappings, lists, and tuples."""
-    if type(data) in _SCALAR_PASSTHROUGH_TYPES:
-        return data
-    return _transform_dict_keys_cached(data, converter, {})
+def time_iso_convert(value: datetime | date | time) -> str:
+    """Format a ``datetime``, ``date``, or ``time`` instance as an ISO 8601 string."""
+    return value.isoformat()
 
 
 @overload
@@ -235,44 +232,6 @@ def to_value_type(value: Any, value_type: Any) -> Any:
         return time.fromisoformat(value)
 
     return msgspec.convert(value, type=value_type, strict=False)
-
-
-def _transform_dict_keys_cached(
-    data: Any,
-    converter: Callable[[str], str],
-    key_cache: dict[str, str],
-) -> Any:
-    """Transform dictionary keys recursively while skipping scalar recursion and caching converted keys."""
-    data_type = type(data)
-    if data_type in _SCALAR_PASSTHROUGH_TYPES:
-        return data
-    if data_type is dict or isinstance(data, Mapping):
-        out: dict[Any, Any] = {}
-        for k, v in data.items():
-            if type(k) is str:
-                new_key: Any = key_cache.get(k)
-                if new_key is None:
-                    new_key = converter(k)
-                    key_cache[k] = new_key
-            elif isinstance(k, str):
-                new_key = converter(k)
-            else:
-                new_key = k
-            out[new_key] = (
-                v if type(v) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(v, converter, key_cache)
-            )
-        return out
-    if data_type is list:
-        return [
-            item if type(item) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(item, converter, key_cache)
-            for item in data
-        ]
-    if data_type is tuple:
-        return tuple(
-            item if type(item) in _SCALAR_PASSTHROUGH_TYPES else _transform_dict_keys_cached(item, converter, key_cache)
-            for item in data
-        )
-    return data
 
 
 def _is_sequence_input(value: Any) -> bool:

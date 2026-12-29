@@ -33,7 +33,6 @@ __all__ = (
     "coerce_postgres_json_casts",
     "compile_postgres_numeric_transport",
     "is_pg_table_missing",
-    "is_pg_unique_violation",
     "map_native_database_exception",
     "map_postgres_exception",
     "native_statement_config",
@@ -185,14 +184,6 @@ def is_pg_table_missing(exc: BaseException) -> bool:
         return True
     lowered = str(exc).lower()
     return "does not exist" in lowered and ("relation" in lowered or "table" in lowered)
-
-
-def is_pg_unique_violation(exc: BaseException) -> bool:
-    """Return True when an exception represents a PostgreSQL unique constraint violation (`23505`)."""
-    if isinstance(exc, UniqueViolationError):
-        return True
-    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
-    return sqlstate == "23505"
 
 
 def pg_row_value(row: Any, key: str, index: int = 0) -> Any:

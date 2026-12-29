@@ -106,6 +106,10 @@ class _AdapterSyncConnectionContext[ConnectionT]:
 
     _engine_label: ClassVar[str] = "Adapter"
     _run_on_connection_create: ClassVar[bool] = True
+    _rollback_sql: ClassVar[str | None] = None
+    _reset_sql: ClassVar[str | None] = None
+    _connect_on_acquire: ClassVar[bool] = False
+    _check_closed_on_cleanup: ClassVar[bool] = False
     _can_fuse_hot_path: ClassVar[bool] = True
     _has_custom_first_acquire: ClassVar[bool] = False
     _has_custom_cleanup: ClassVar[bool] = False
@@ -122,9 +126,13 @@ class _AdapterSyncConnectionContext[ConnectionT]:
             and cls._needs_cleanup is _AdapterSyncConnectionContext._needs_cleanup
             and cls._cleanup_enter_failure is _AdapterSyncConnectionContext._cleanup_enter_failure
         )
-        cls._has_custom_first_acquire = cls._on_first_acquire is not _AdapterSyncConnectionContext._on_first_acquire
+        cls._has_custom_first_acquire = (
+            cls._connect_on_acquire or cls._on_first_acquire is not _AdapterSyncConnectionContext._on_first_acquire
+        )
         cls._has_custom_cleanup = (
-            cls._rollback_conn is not _AdapterSyncConnectionContext._rollback_conn
+            cls._rollback_sql is not None
+            or cls._reset_sql is not None
+            or cls._rollback_conn is not _AdapterSyncConnectionContext._rollback_conn
             or cls._should_reset is not _AdapterSyncConnectionContext._should_reset
             or cls._reset_conn is not _AdapterSyncConnectionContext._reset_conn
         )
@@ -209,6 +217,15 @@ class _AdapterSyncConnectionContext[ConnectionT]:
 
     def _on_first_acquire(self, conn: Any) -> None:
         """Run one-time per-connection setup before `on_connection_create`."""
+        if (
+            self._connect_on_acquire
+            and hasattr(conn, "_client")
+            and conn._client is None
+            and not getattr(conn, "_closed", False)
+        ):
+            connect_fn = getattr(conn, "connect", None)
+            if callable(connect_fn):
+                connect_fn()
 
     def _on_acquire(self, conn: Any) -> Any:
         """Run per-acquisition and one-time connection initialization hooks."""
@@ -236,11 +253,11 @@ class _AdapterSyncConnectionContext[ConnectionT]:
 
     def _rollback_conn(self, conn: Any) -> None:
         """Roll back any open transaction on `conn`."""
-        _rollback_connection_sync(conn, rollback_sql=None)
+        _rollback_connection_sync(conn, rollback_sql=self._rollback_sql, check_closed=self._check_closed_on_cleanup)
 
     def _reset_conn(self, conn: Any) -> None:
         """Reset session state on `conn` prior to returning it to the pool."""
-        _reset_connection_sync(conn, None)
+        _reset_connection_sync(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
 
     def _cleanup_enter_failure(self, exc: BaseException) -> None:
         """Release any partially acquired connection when `__enter__` fails."""
@@ -594,6 +611,10 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
 
     _engine_label: ClassVar[str] = "Adapter"
     _run_on_connection_create: ClassVar[bool] = True
+    _rollback_sql: ClassVar[str | None] = None
+    _reset_sql: ClassVar[str | None] = None
+    _connect_on_acquire: ClassVar[bool] = False
+    _check_closed_on_cleanup: ClassVar[bool] = False
     _can_fuse_hot_path: ClassVar[bool] = True
     _has_custom_first_acquire: ClassVar[bool] = False
     _has_custom_cleanup: ClassVar[bool] = False
@@ -610,9 +631,13 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
             and cls._needs_cleanup is _AdapterAsyncConnectionContext._needs_cleanup
             and cls._cleanup_aenter_failure is _AdapterAsyncConnectionContext._cleanup_aenter_failure
         )
-        cls._has_custom_first_acquire = cls._on_first_acquire is not _AdapterAsyncConnectionContext._on_first_acquire
+        cls._has_custom_first_acquire = (
+            cls._connect_on_acquire or cls._on_first_acquire is not _AdapterAsyncConnectionContext._on_first_acquire
+        )
         cls._has_custom_cleanup = (
-            cls._rollback_conn is not _AdapterAsyncConnectionContext._rollback_conn
+            cls._rollback_sql is not None
+            or cls._reset_sql is not None
+            or cls._rollback_conn is not _AdapterAsyncConnectionContext._rollback_conn
             or cls._should_reset is not _AdapterAsyncConnectionContext._should_reset
             or cls._reset_conn is not _AdapterAsyncConnectionContext._reset_conn
         )
@@ -701,6 +726,17 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
 
     async def _on_first_acquire(self, conn: Any) -> None:
         """Run one-time per-connection setup before `on_connection_create`."""
+        if (
+            self._connect_on_acquire
+            and hasattr(conn, "_client")
+            and conn._client is None
+            and not getattr(conn, "_closed", False)
+        ):
+            connect_fn = getattr(conn, "connect", None)
+            if callable(connect_fn):
+                res = connect_fn()
+                if inspect.isawaitable(res):
+                    await res
 
     async def _on_acquire(self, conn: Any) -> Any:
         """Run per-acquisition and one-time connection initialization hooks."""
@@ -730,11 +766,13 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
 
     async def _rollback_conn(self, conn: Any) -> None:
         """Roll back any open transaction on `conn` under cancellation shielding."""
-        await _rollback_connection_async(conn, rollback_sql=None)
+        await _rollback_connection_async(
+            conn, rollback_sql=self._rollback_sql, check_closed=self._check_closed_on_cleanup
+        )
 
     async def _reset_conn(self, conn: Any) -> None:
         """Reset session state on `conn` under cancellation shielding."""
-        await _reset_connection_async(conn, None)
+        await _reset_connection_async(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
 
     async def _cleanup_aenter_failure(self, exc: BaseException) -> None:
         """Release any partially acquired connection when `__aenter__` fails."""

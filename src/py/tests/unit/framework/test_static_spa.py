@@ -11,7 +11,7 @@ import pytest
 
 from vertebra import NotFoundException, Vertebra, get, post
 from vertebra._vertebra import Request, Response, _set_stream_sink, init_transport
-from vertebra.build.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
+from vertebra.framework.frontend.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
 from vertebra.framework.frontend.static import (
     SPAConfig,
     SPAPlugin,

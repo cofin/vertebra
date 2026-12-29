@@ -27,7 +27,7 @@ from vertebra.framework.security import (
     requires_scope,
     requires_tenant,
 )
-from vertebra.framework.security.controllers import PublicController, SecureController
+from vertebra.framework.security.guards import PublicController, SecureController
 from vertebra.framework.security.policy import (
     AUTH_OPT_KEY,
     RUNTIME_PLAN_OPT_KEY,

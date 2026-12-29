@@ -1,11 +1,10 @@
 """Type guard functions and structural protocols for runtime type checking in Vertebra."""
 
 import inspect
-from collections.abc import Mapping, Sequence
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from dataclasses import is_dataclass as dataclasses_is_dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeAliasType, TypeGuard, cast, is_typeddict, runtime_checkable
+from typing import TYPE_CHECKING, Any, TypeAliasType, TypeGuard, cast, is_typeddict
 
 import msgspec
 from msgspec.inspect import is_struct, is_struct_type
@@ -23,15 +22,9 @@ if TYPE_CHECKING:
     from vertebra.typing import BaseModel
 
 __all__ = (
-    "AsyncReadable",
-    "SupportsClose",
-    "SyncReadable",
     "dataclass_to_dict",
     "extract_dataclass_fields",
-    "extract_dataclass_items",
-    "get_msgspec_rename_config",
     "is_async_generator_callable",
-    "is_async_readable",
     "is_attrs_instance",
     "is_attrs_schema",
     "is_coroutine_callable",
@@ -43,38 +36,11 @@ __all__ = (
     "is_msgspec_struct_type",
     "is_pydantic_model",
     "is_pydantic_model_type",
-    "is_readable",
     "is_schema",
     "is_schema_or_dict",
-    "is_schema_or_dict_sequence",
     "is_typed_dict",
-    "supports_close",
     "unwrap_type_alias",
 )
-
-
-@runtime_checkable
-class SyncReadable(Protocol):
-    """Protocol for synchronous readable file-like streams."""
-
-    def read(self, size: int = -1, /) -> Any:
-        """Read up to ``size`` bytes or characters from the stream."""
-
-
-@runtime_checkable
-class AsyncReadable(Protocol):
-    """Protocol for asynchronous readable file-like streams."""
-
-    async def read(self, size: int = -1, /) -> Any:
-        """Asynchronously read up to ``size`` bytes or characters from the stream."""
-
-
-@runtime_checkable
-class SupportsClose(Protocol):
-    """Protocol for resources exposing a synchronous ``close()`` method."""
-
-    def close(self) -> Any:
-        """Close the underlying resource."""
 
 
 def unwrap_type_alias(annotation: Any) -> Any:
@@ -198,24 +164,6 @@ def is_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
-def is_readable(obj: Any) -> TypeGuard[SyncReadable]:
-    """Check if ``obj`` has a synchronous callable ``read`` method."""
-    read_attr = getattr(obj, "read", None)
-    return callable(read_attr) and not inspect.iscoroutinefunction(read_attr)
-
-
-def is_async_readable(obj: Any) -> TypeGuard[AsyncReadable]:
-    """Check if ``obj`` has an asynchronous coroutine ``read`` method."""
-    read_attr = getattr(obj, "read", None)
-    return callable(read_attr) and inspect.iscoroutinefunction(read_attr)
-
-
-def supports_close(obj: Any) -> TypeGuard[SupportsClose]:
-    """Check if ``obj`` exposes a callable ``close`` method."""
-    close_attr = getattr(obj, "close", None)
-    return callable(close_attr)
-
-
 def is_schema(obj: Any) -> bool:
     """Check if ``obj`` is a msgspec Struct, dataclass, Pydantic model, or attrs class/instance."""
     return is_msgspec_struct(obj) or is_dataclass(obj) or is_pydantic_model(obj) or is_attrs_schema(obj)
@@ -226,47 +174,6 @@ def is_schema_or_dict(obj: Any) -> bool:
     if isinstance(obj, type):
         return False
     return is_dict(obj) or is_schema(obj)
-
-
-def is_schema_or_dict_sequence(obj: Any) -> TypeGuard[Sequence[Any]]:
-    """Check if ``obj`` is a non-empty sequence of schema instances or dictionaries."""
-    if isinstance(obj, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(obj, Sequence):
-        return False
-    if not obj:
-        return False
-    return is_schema_or_dict(obj[0])
-
-
-def get_msgspec_rename_config(schema_type: Any) -> str | None:
-    """Inspect a ``msgspec.Struct`` type and return its field rename configuration (``'camel'``, ``'kebab'``, ``'pascal'``, or ``None``)."""
-    target = schema_type if isinstance(schema_type, type) else type(schema_type)
-    if not is_struct_type(target):
-        return None
-    struct_config = getattr(target, "__struct_config__", None)
-    if struct_config is not None:
-        fields = getattr(target, "__struct_fields__", ())
-        encode_fields = getattr(target, "__struct_encode_fields__", ())
-        if fields and encode_fields and fields != encode_fields:
-            for orig, encoded in zip(fields, encode_fields, strict=False):
-                if orig != encoded:
-                    if "-" in encoded:
-                        return "kebab"
-                    if encoded[:1].isupper():
-                        return "pascal"
-                    return "camel"
-    try:
-        type_info = msgspec.inspect.type_info(target)
-    except (TypeError, ValueError, AttributeError):
-        return None
-    if isinstance(type_info, msgspec.inspect.StructType):
-        for f in type_info.fields:
-            if f.name != f.encode_name:
-                if "-" in f.encode_name:
-                    return "kebab"
-                if f.encode_name[:1].isupper():
-                    return "pascal"
-                return "camel"
-    return None
 
 
 def extract_dataclass_fields(
@@ -294,25 +201,6 @@ def extract_dataclass_fields(
             continue
         selected.append(field)
     return tuple(selected)
-
-
-def extract_dataclass_items(
-    obj: DataclassProtocol,
-    *,
-    exclude_none: bool = False,
-    exclude_empty: bool = False,
-    include: set[str] | frozenset[str] | None = None,
-    exclude: set[str] | frozenset[str] | None = None,
-) -> tuple[tuple[str, Any], ...]:
-    """Extract ``(field_name, value)`` pairs from a dataclass instance with filtering."""
-    filtered_fields = extract_dataclass_fields(
-        obj,
-        exclude_none=exclude_none,
-        exclude_empty=exclude_empty,
-        include=include,
-        exclude=exclude,
-    )
-    return tuple((field.name, getattr(obj, field.name)) for field in filtered_fields)
 
 
 def dataclass_to_dict(

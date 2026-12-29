@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, cast, 
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
 from vertebra.db.adapters.duckdb.core import DUCKDB_DIALECT_TAG, DuckDBCore
-from vertebra.db.adapters.duckdb.pipeline import AsyncDuckDBPipeline, SyncDuckDBPipeline
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
@@ -20,6 +19,7 @@ from vertebra.db.arrow import (
 )
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin, can_fetch_structs_schema
+from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
@@ -36,7 +36,9 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncDuckDBDriver",
+    "AsyncDuckDBPipeline",
     "SyncDuckDBDriver",
+    "SyncDuckDBPipeline",
 )
 
 _TX_SAVEPOINT_COUNTER = itertools.count(1)
@@ -355,7 +357,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
         """Create a native synchronous DBAPI-style cursor on the driver's client."""
         return self._open_cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self, *, transaction: bool = True) -> SyncDuckDBPipeline:
+    def pipeline(self, *, transaction: bool = True) -> "SyncDuckDBPipeline":
         """Create a synchronous delayed-commit query pipeline bound to this driver."""
         return SyncDuckDBPipeline(self, transaction=transaction)
 
@@ -646,18 +648,6 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             return to_value_type(val, value_type)
         return val
 
-    def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute a `SELECT` query and return `(rows, total_count)`."""
-        rows = self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows, len(rows)
-
     def select_to_arrow(
         self,
         sql: str,
@@ -936,7 +926,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         """Create a native asynchronous DBAPI-style cursor on the driver's client."""
         return self._require_client().cursor(lazy_begin=lazy_begin)
 
-    def pipeline(self, *, transaction: bool = True) -> AsyncDuckDBPipeline:
+    def pipeline(self, *, transaction: bool = True) -> "AsyncDuckDBPipeline":
         """Create an asynchronous delayed-commit query pipeline bound to this driver."""
         return AsyncDuckDBPipeline(self, transaction=transaction)
 
@@ -1227,18 +1217,6 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
             return to_value_type(val, value_type)
         return val
 
-    async def select_with_total(
-        self,
-        sql: str,
-        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
-        *,
-        schema_type: type[Any] | None = None,
-        **kwargs: Any,
-    ) -> tuple[list[Any], int]:
-        """Execute an analytical `SELECT` query asynchronously and return `(rows, total_count)`."""
-        rows = await self.select(sql, parameters, schema_type=schema_type, **kwargs)
-        return rows, len(rows)
-
     async def select_to_arrow(
         self,
         sql: str,
@@ -1440,3 +1418,35 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
                 await self._cleanup_failed_startup_client()
             raise
         self._initial_secrets_applied = True
+
+
+class SyncDuckDBPipeline(_SyncSQLPipelineBase[SyncDuckDBDriver]):
+    """Synchronous delayed-commit query pipeline batching operations on `SyncDuckDBDriver`."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _rollback_on_results_error = False
+    _pass_schema_type = True
+
+    _driver: SyncDuckDBDriver
+
+    def __init__(self, driver: SyncDuckDBDriver, *, transaction: bool = True) -> None:
+        """Initialize a pipeline bound to the given DuckDB driver."""
+        super().__init__(driver, transaction=transaction)
+
+
+class AsyncDuckDBPipeline(_AsyncSQLPipelineBase[AsyncDuckDBDriver]):
+    """Asynchronous delayed-commit query pipeline batching operations on `AsyncDuckDBDriver`."""
+
+    __slots__ = ()
+
+    _lazy_scope = False
+    _rollback_on_results_error = False
+    _pass_schema_type = True
+
+    _driver: AsyncDuckDBDriver
+
+    def __init__(self, driver: AsyncDuckDBDriver, *, transaction: bool = True) -> None:
+        """Initialize a pipeline bound to the given DuckDB driver."""
+        super().__init__(driver, transaction=transaction)

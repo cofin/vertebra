@@ -33,11 +33,12 @@ from vertebra.build.codegen._json_schema import (
     json_schema_to_type_node,
     resolve_parameter_node,
 )
-from vertebra.build.codegen.markers import (
+from vertebra.build.codegen.typescript import TypeScriptGenerator
+from vertebra.di import Dependency, NamedDependency, TypeDependency
+from vertebra.framework.params import (
     Body,
     BodyKwarg,
     CookieParameter,
-    Dependency,
     FromCookie,
     FromHeader,
     FromPath,
@@ -48,7 +49,6 @@ from vertebra.build.codegen.markers import (
     LayerParameters,
     MsgPackBody,
     MultipartBody,
-    NamedDependency,
     ParameterKwarg,
     ParameterLocation,
     PathParameter,
@@ -56,10 +56,8 @@ from vertebra.build.codegen.markers import (
     RawBody,
     RequestBody,
     SkipValidation,
-    TypeDependency,
     URLEncodedBody,
 )
-from vertebra.build.codegen.typescript import TypeScriptGenerator
 from vertebra.utils.serializers import encode_json, encode_json_sorted
 
 __all__ = (

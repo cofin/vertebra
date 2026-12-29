@@ -28,7 +28,7 @@ state_revision: 2
 claimed_by: null
 claimed_at: null
 completed_at: "2026-12-28T20:58:00Z"
-commit: null
+commit: "210343e74"
 sources:
   - id: py-async
     resource: repo:src/rs/vertebra-core/src/py_async.rs::TaskAwaitable

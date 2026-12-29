@@ -5,16 +5,17 @@ from typing import TYPE_CHECKING
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlspec.adapters.datafusion._typing import (
+    from vertebra.extensions.sqlspec.adapters.datafusion.config import (
+        DataFusionAsyncConfig,
         DataFusionAsyncConnectionContext,
         DataFusionAsyncSessionContext,
         DataFusionConnectionParams,
         DataFusionDriverFeatures,
         DataFusionPoolParams,
+        DataFusionSyncConfig,
         DataFusionSyncConnectionContext,
         DataFusionSyncSessionContext,
     )
-    from vertebra.extensions.sqlspec.adapters.datafusion.config import DataFusionAsyncConfig, DataFusionSyncConfig
     from vertebra.extensions.sqlspec.adapters.datafusion.core import (
         build_connection_config,
         build_statement_config,
@@ -59,16 +60,17 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        "._typing": (
+        ".config": (
+            "DataFusionAsyncConfig",
             "DataFusionAsyncConnectionContext",
             "DataFusionAsyncSessionContext",
             "DataFusionConnectionParams",
             "DataFusionDriverFeatures",
             "DataFusionPoolParams",
+            "DataFusionSyncConfig",
             "DataFusionSyncConnectionContext",
             "DataFusionSyncSessionContext",
         ),
-        ".config": ("DataFusionAsyncConfig", "DataFusionSyncConfig"),
         ".core": (
             "build_connection_config",
             "build_statement_config",

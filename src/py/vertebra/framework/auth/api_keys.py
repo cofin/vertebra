@@ -14,17 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.auth._common import (
-    ASCII_CONTROL_LIMIT,
-    ASCII_DELETE,
-    aware_utc,
-    decode_b64url,
-    emit_auth_event,
-    encode_b64url,
-    is_strict_text,
-    new_event_id,
-    utc_now,
-)
+from vertebra.framework.auth._common import emit_auth_event
 from vertebra.framework.security.events import NoOpSecurityEventSink, SecurityEventSink
 from vertebra.framework.security.policy import (
     Authenticated,
@@ -37,6 +27,33 @@ from vertebra.framework.security.principal import (
     CredentialRestrictions,
     NoCredentials,
     Principal,
+)
+from vertebra.framework.security.revocation import (
+    _ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT,
+)
+from vertebra.framework.security.revocation import (
+    _ASCII_DELETE as ASCII_DELETE,
+)
+from vertebra.framework.security.revocation import (
+    _aware_utc as aware_utc,
+)
+from vertebra.framework.security.revocation import (
+    _decode_b64url as decode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _encode_b64url as encode_b64url,
+)
+from vertebra.framework.security.revocation import (
+    _is_strict_text as is_strict_text,
+)
+from vertebra.framework.security.revocation import (
+    _new_event_id as new_event_id,
+)
+from vertebra.framework.security.revocation import (
+    _read_entropy,
+)
+from vertebra.framework.security.revocation import (
+    _utc_now as utc_now,
 )
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
@@ -244,14 +261,14 @@ class APIKeyCodec:
         return f"APIKeyCodec(prefix={self._prefix!r}, pepper=<redacted>)"
 
     def _read_entropy(self, length: int) -> bytes:
-        try:
-            raw = self._entropy(length)
-        except Exception:
-            _logger.exception("API-key entropy source failed")
-            raise APIKeyGenerationError from None
-        if type(raw) is not bytes or len(raw) != length:
-            raise APIKeyGenerationError
-        return raw
+        return _read_entropy(
+            self._entropy,
+            length,
+            error_cls=APIKeyGenerationError,
+            require_exact_bytes=True,
+            logger=_logger,
+            log_message="API-key entropy source failed",
+        )
 
     def _digest(self, key_id: str, secret: str) -> bytes:
         payload = _API_KEY_DOMAIN + key_id.encode("ascii") + b"\x00" + secret.encode("ascii")

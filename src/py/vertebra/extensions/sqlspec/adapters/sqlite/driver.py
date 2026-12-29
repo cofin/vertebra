@@ -1,21 +1,44 @@
-"""SQLite synchronous and asynchronous SQLSpec driver adapters."""
+"""SQLite synchronous and asynchronous SQLSpec drivers and data dictionaries."""
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sqlspec.core import ParameterStyle, StatementConfig
+from sqlspec.data_dictionary.dialects.sqlite.dictionary import (
+    SqliteAsyncDataDictionary as _UpstreamSqliteAsyncDataDictionary,
+)
+from sqlspec.data_dictionary.dialects.sqlite.dictionary import (
+    SqliteSyncDataDictionary as _UpstreamSqliteSyncDataDictionary,
+)
 
 from vertebra.extensions.sqlspec.adapters.sqlite.core import (
     default_statement_config,
     map_sqlite_exception,
 )
-from vertebra.extensions.sqlspec.adapters.sqlite.data_dictionary import (
-    SQLiteAsyncDataDictionary,
-    SQLiteSyncDataDictionary,
-)
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
 
-__all__ = ("SQLiteAsyncDriver", "SQLiteSyncDriver")
+__all__ = (
+    "SQLiteAsyncDataDictionary",
+    "SQLiteAsyncDriver",
+    "SQLiteSyncDataDictionary",
+    "SQLiteSyncDriver",
+)
+
+
+class SQLiteSyncDataDictionary(_UpstreamSqliteSyncDataDictionary):
+    """SQLite-specific synchronous data dictionary backed by Vertebra `SQLiteSyncDriver`."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "sqlite"
+
+
+class SQLiteAsyncDataDictionary(_UpstreamSqliteAsyncDataDictionary):
+    """SQLite-specific asynchronous data dictionary backed by Vertebra `SQLiteAsyncDriver`."""
+
+    __slots__ = ()
+
+    dialect: ClassVar[str] = "sqlite"
 
 
 class _SQLiteDriverMixin:

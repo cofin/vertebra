@@ -27,6 +27,44 @@ All notable changes to Vertebra are documented on this page.
 - Reduced driver row-decoding allocations across PostgreSQL (`TypeCatalog` domain fast path, cached statement oneshot-clean flags, and hoisted Python type lookups), Oracle (single-pass `ReplyShape` decoding and cached Python types), MySQL, DuckDB, SQL Server, Sybase, and IBM Db2.
 - Reduced HTTP and worker hot-path allocations in `vertebra-http` (direct stream header forwarding, borrowed request log parts, and stack-formatted peer IPs), `vertebra-py` (single-lock ASGI streaming `send`, inline small SHM stream frames, and shared `EmptyAwaitable`/`ValueAwaitable` in RSGI), and `Worker` (`gc.freeze()` after startup and `_BatchDispatchConfig`).
 - Updated `tools/benchmarks/apps/data_native.py` and native PostgreSQL and SQLite benchmark drivers to use `select(..., schema_type=...)` and `fetch_json_bytes` (`/async-db-json`).
+- Consolidated 125 internal Python modules without import shims while preserving every documented public export, package `__all__`, `vtb` CLI command, and wheel boundary. Shared code was lifted into `_AdapterLifecycleMixin` (`vertebra.extensions.sqlspec.driver.config`), `BaseSyncSqlQueueStore` and `BaseAsyncSqlQueueStore` (`vertebra.db.driver.sql_queue`), `SyncDatabaseDriver` and `AsyncDatabaseDriver` (`vertebra.db.driver._sync` / `_async`), `_SQLVectorPushdown` (`vertebra.embeddings._pushdown`), `vertebra.extensions.web`, `vertebra.framework.security`, `vertebra.agent.core` / `vertebra.agent.stdio`, and `vertebra.build.codegen._emitter`. Removed unused internal helpers, dead queue DDL constants, and the unused `tools/benchmarks/a2a_grpc.py` and `tools/benchmarks/realtime_fanout.py` scripts.
+
+| Removed internal module | New canonical location |
+| --- | --- |
+| `vertebra.extensions.starlette.{channels,config,mcp,offload,openapi,plugin,queues,router,security,storage,store,vite}` | `vertebra.extensions.starlette` (`vertebra.extensions.web` / owning subsystem) |
+| `vertebra.extensions.fastapi.{channels,config,mcp,offload,openapi,queues,responses,router,security,storage,store,vite}` | `vertebra.extensions.fastapi` (`vertebra.extensions.web` / `plugin`) |
+| `vertebra.extensions.flask.{config,security}` | `vertebra.extensions.flask` (`plugin` / `vertebra.framework.security`) |
+| `vertebra.extensions.django.{config,templates,vite}` | `vertebra.extensions.django.plugin` |
+| `vertebra.extensions.django.db.{models,queryset}` | `vertebra.extensions.django.db` |
+| `vertebra.extensions.django.db.backends.{bigquery,duckdb,mssql,spanner}.{introspection,operations,schema}` | `vertebra.extensions.django.db.backends.<engine>.base` |
+| `vertebra.extensions.litestar._direct_plan` | `vertebra.extensions.litestar.fastpath` |
+| `vertebra.extensions.litestar.{asyncapi,htmx,vite}.plugin`, `autowire.integration`, `email.backend` | `vertebra.extensions.litestar.{asyncapi,htmx,vite,autowire,email}` |
+| `vertebra.extensions.litestar.security.{exclusions,ingress,jwt,ratelimit}` | `vertebra.extensions.litestar.security` |
+| `vertebra.extensions.litestar.mcp.{a2a,accelerator,card,plugin,skills,tasks}` | `vertebra.extensions.litestar.mcp` |
+| `vertebra.extensions.grpc.{embeddings,plugin,web_wire}` | `vertebra.extensions.grpc.{registry,framing}` |
+| `vertebra.extensions.sqlspec.adapters.<engine>._typing` (all 12 engines) | `vertebra.extensions.sqlspec.adapters.<engine>.config` (Oracle sessionless contexts in `driver`) |
+| `vertebra.extensions.sqlspec.adapters.{db2,duckdb,mssql,mysql,postgres,sqlite}.data_dictionary` | `vertebra.extensions.sqlspec.adapters.<engine>.driver` |
+| `vertebra.extensions.sqlalchemy.dialects.{databricks,db2,spanner,sybase}.reflection` | `vertebra.extensions.sqlalchemy.dialects.<engine>.dialect` |
+| `vertebra.db.adapters.{bigquery,databricks,db2,duckdb,mssql,mysql,sqlite,sybase}.pipeline` | `vertebra.db.adapters.<engine>.driver` |
+| `vertebra.db.adapters.{redis,valkey}.queue` | `vertebra.db.adapters.{redis,valkey}.driver` |
+| `vertebra.utils.{correlation,dispatch,type_converters,uuids}` | `vertebra.utils.schema` (`time_iso_convert`), stdlib `uuid`, rest removed |
+| `vertebra.framework.queues.backends.shm` | `vertebra.framework.queues.backends.core` |
+| `vertebra.framework.queues.service.{enqueue,queries}` | `vertebra.framework.queues.service.core` |
+| `vertebra.framework.security.controllers` | `vertebra.framework.security.guards` |
+| `vertebra.framework.security.plugin.cli` | `vertebra.framework.security.plugin.mechanisms` |
+| `vertebra.server.mounts.nested` | `vertebra.server.mounts.runners` |
+| `vertebra.agent.mcp.registry.{discovery,helpers}` | `vertebra.agent.mcp.registry.{core,catalog}` |
+| `vertebra.agent.mcp._core.{skills,tasks}` | `vertebra.agent.mcp._core.{resources,streams}` |
+| `vertebra.agent.mcp.{task_binding,sse_text}` | `vertebra.agent.mcp.tasks`, `vertebra.agent.mcp.client.models` |
+| `vertebra.agent.mcp.client.facade` | `vertebra.agent.mcp.client` |
+| `vertebra.agent.acp.stdio` | `vertebra.agent.acp.stdio_bridge` |
+| `vertebra.agent.a2a.{grpc,task_cache}` | `vertebra.agent.a2a.{grpc_routes,tasks}` |
+| `vertebra.agent.a2a.service.shared` | `vertebra.agent.a2a.service.core` |
+| `vertebra.build.{assets,_vite}` | `vertebra.framework.frontend.assets`, `vertebra.build._orchestrator` |
+| `vertebra.build.codegen.markers` | `vertebra.di`, `vertebra.framework.params` |
+| `vertebra.cli.ai.{bridge,call,export,install}` | `vertebra.cli.ai` |
+| `vertebra.cli.banner.logos` | `vertebra.cli.banner.renderer` |
+| `vertebra.testing.{_ingress_admission,_ingress_ops}` | `vertebra.testing._ingress` |
 
 ### Fixed
 
