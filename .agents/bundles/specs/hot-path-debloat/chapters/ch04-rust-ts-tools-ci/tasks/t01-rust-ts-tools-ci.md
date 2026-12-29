@@ -6,7 +6,7 @@ title: "Consolidate Rust, TypeScript, tooling, docs, and CI"
 description: "Deduplicate Rust driver PyO3 blocks, vertebra-db helpers, runtime crate duplicates, TS client helpers, benchmark/release tools, Makefile, and CI workflows."
 status: stable
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -22,7 +22,7 @@ plan_commit: 6c2bf6a
 state_revision: 1
 claimed_by: null
 claimed_at: null
-commit: null
+commit: aec9e51be
 sources:
   - id: wire-encode
     resource: repo:src/rs/vertebra-db/src/wire_encode.rs
@@ -30,6 +30,8 @@ sources:
 tags:
   - rust
   - ci
+completed_at: 2026-12-29T00:22:37Z
+blocked_reason: null
 ---
 
 # Consolidate Rust, TypeScript, tooling, docs, and CI
