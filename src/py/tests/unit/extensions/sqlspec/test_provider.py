@@ -59,7 +59,7 @@ from vertebra.extensions.sqlspec.provider import (
     _common as _base,
 )
 from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
-from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
+from vertebra.extensions.sqlspec.provider.arrow import ProviderStream
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
     ProxyAsyncSessionContext,
@@ -1050,7 +1050,7 @@ def test_positional_rpc_preserves_column_order_and_decodes_mapping_rows() -> Non
     result = SQLResult(data=[{"b": 2, "a": 1}, {"a": 3}], column_names=["a", "b"])
     assert provider._extract_sql_result(result) == ([[1, 2], [3, None]], ["a", "b"], 2)
     assert provider._extract_sql_result(SQLResult(rows_affected=4)) == ([], [], 4)
-    stream = _ProviderStream(
+    stream = ProviderStream(
         stream_id="stream",
         lease_key=(0, 1),
         chunk_rows=1,
@@ -1288,7 +1288,7 @@ def test_write_vtbarrow_cursor_closes_buffer_view(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _FakeNativeArrowCursor)
     cursor = _TrackedCursor(b"ipc-bytes", columns=("id",), used_shm=False, row_count=1)
-    result = provider_arrow._write_vtbarrow_cursor(cursor)
+    result = provider_arrow.write_vtbarrow_cursor(cursor)
     assert events == ["enter", "exit"]
     assert result.used_shm is False
     assert result.row_count == 1

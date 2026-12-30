@@ -10,10 +10,10 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     AsyncClaimableSqlQueueStore,
+    BaseSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     SyncClaimableSqlQueueStore,
-    _BaseSqlQueueStore,
     parse_table_identifier,
     serialize_headers,
     serialize_metadata,
@@ -49,13 +49,13 @@ _ENTRY_COLUMNS = (
 )
 
 _ENTRY_SELECT_COLUMNS = ", ".join(_ENTRY_COLUMNS)
-_INSERTED_ENTRY_COLUMNS = ", ".join(f"INSERTED.{col}" for col in _ENTRY_COLUMNS)
+INSERTED_ENTRY_COLUMNS = ", ".join(f"INSERTED.{col}" for col in _ENTRY_COLUMNS)
 _DELETED_ENTRY_COLUMNS = ", ".join(f"DELETED.{col}" for col in _ENTRY_COLUMNS)
 _JOINED_ENTRY_SELECT_COLUMNS = ", ".join(f"j.{col}" for col in _ENTRY_COLUMNS)
 _IDENTITY_MAX_RETRIES = 16
 
 
-class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
+class BaseMSSQLQueueStore(BaseSqlQueueStore):
     """Shared T-SQL and parameter builders for synchronous and asynchronous SQL Server queue stores."""
 
     __slots__ = ()
@@ -234,7 +234,7 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
             attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
             cancel_requested = 0,
             updated_at_ms = @now_ms
-        OUTPUT {_INSERTED_ENTRY_COLUMNS}
+        OUTPUT {INSERTED_ENTRY_COLUMNS}
         FROM {self._table_name} u
         INNER JOIN next_jobs ON u.job_id = next_jobs.job_id
         """
@@ -262,7 +262,7 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
             attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
             cancel_requested = 0,
             updated_at_ms = @now_ms
-        OUTPUT {_INSERTED_ENTRY_COLUMNS}
+        OUTPUT {INSERTED_ENTRY_COLUMNS}
         FROM {self._table_name} u WITH (UPDLOCK, READPAST, ROWLOCK)
         WHERE u.job_id = @job_id
           AND (
@@ -437,7 +437,7 @@ class _BaseMSSQLQueueStore(_BaseSqlQueueStore):
         }
 
 
-class SyncMSSQLQueueStore(_BaseMSSQLQueueStore, SyncClaimableSqlQueueStore):
+class SyncMSSQLQueueStore(BaseMSSQLQueueStore, SyncClaimableSqlQueueStore):
     """Synchronous SQL Server queue store backed by UPDLOCK/READPAST/ROWLOCK and MERGE leases."""
 
     __slots__ = ()
@@ -461,7 +461,7 @@ class SyncMSSQLQueueStore(_BaseMSSQLQueueStore, SyncClaimableSqlQueueStore):
         )
 
 
-class AsyncMSSQLQueueStore(_BaseMSSQLQueueStore, AsyncClaimableSqlQueueStore):
+class AsyncMSSQLQueueStore(BaseMSSQLQueueStore, AsyncClaimableSqlQueueStore):
     """Asynchronous SQL Server queue store backed by UPDLOCK/READPAST/ROWLOCK and MERGE leases."""
 
     __slots__ = ()

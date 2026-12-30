@@ -21,7 +21,7 @@ from vertebra.build.codegen._ir import (
 )
 from vertebra.di import Dependency
 from vertebra.framework.params import BodyKwarg, ParameterKwarg, ParameterLocation
-from vertebra.framework.params.markers import _Location, _SkipValidation
+from vertebra.framework.params.markers import Location, SkipValidationMarker
 from vertebra.typing import UNSET, Empty
 
 __all__ = (
@@ -403,11 +403,11 @@ def resolve_parameter_node(
             include_in_schema = False
             continue
 
-        if isinstance(meta, _SkipValidation) or getattr(meta, "skip_validation", False) is True:
+        if isinstance(meta, SkipValidationMarker) or getattr(meta, "skip_validation", False) is True:
             skip_validation = True
             continue
 
-        if isinstance(meta, _Location):
+        if isinstance(meta, Location):
             location = meta.location
             if meta.media_type is not None:
                 media_type = meta.media_type
@@ -494,7 +494,7 @@ def resolve_parameter_node(
         and location == "query"
         and not (path_param_names and param_name in path_param_names)
         and not any(
-            isinstance(m, (_Location, ParameterKwarg))
+            isinstance(m, (Location, ParameterKwarg))
             or type(m).__name__
             in {
                 "ParameterKwarg",

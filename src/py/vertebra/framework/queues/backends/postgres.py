@@ -10,16 +10,13 @@ from vertebra.db.adapters.postgres.queue import (
     AsyncPostgresQueueStore,
     SyncPostgresQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 
 __all__ = ("PostgreSQLQueueBackend",)
 
 
-class PostgreSQLQueueBackend(_SqlQueueBackendBase[AsyncPostgresQueueStore, SyncPostgresQueueStore]):
+class PostgreSQLQueueBackend(SqlQueueBackendBase[AsyncPostgresQueueStore, SyncPostgresQueueStore]):
     """PostgreSQL queue backend using FOR UPDATE SKIP LOCKED and LISTEN/NOTIFY over native stores."""
 
     __slots__ = ("_direct_dsn", "_postgres_config")

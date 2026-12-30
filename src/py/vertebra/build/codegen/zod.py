@@ -3,7 +3,7 @@
 import re
 from collections.abc import Sequence
 
-from vertebra.build.codegen._emitter import _BaseValidatorEmitter
+from vertebra.build.codegen._emitter import BaseValidatorEmitter
 from vertebra.build.codegen._ir import LiteralType, PrimitiveType, UnionType
 from vertebra.utils.serializers import encode_json
 
@@ -33,7 +33,7 @@ _ZOD_FORMATS: dict[tuple[str, str], str] = {
 """Zod 4 validators for formatted scalars; aware and naive msgspec datetimes both validate."""
 
 
-class ZodGenerator(_BaseValidatorEmitter):
+class ZodGenerator(BaseValidatorEmitter):
     """Generate Zod 4 schemas from RouteMetadata, TypeNode IR, or JSON Schema dictionaries."""
 
     __slots__ = ()

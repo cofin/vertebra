@@ -11,8 +11,8 @@ import msgspec
 from vertebra._vertebra import Request, Response
 from vertebra.di import NamedDependency
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.validation import FrozenDict
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 if TYPE_CHECKING:
     from vertebra.framework.routing.router import Route
@@ -163,7 +163,7 @@ class SecurityHeadersConfig(msgspec.Struct, frozen=True, kw_only=True):
         )
 
 
-def _get_or_create_csp_nonce(request: Request | None = None) -> str:
+def get_or_create_csp_nonce(request: Request | None = None) -> str:
     """Return the request-scoped CSP nonce cached in ``request.state['csp_nonce']``, generating one if absent."""
     if request is None:
         return secrets.token_urlsafe(16)
@@ -244,7 +244,7 @@ def _apply_headers_config(
         response.set_header_if_absent(name, value)
     if csp is not None:
         if csp.nonce_directives:
-            response.set_header(csp.header_name, csp.serialize(nonce=_get_or_create_csp_nonce(request)))
+            response.set_header(csp.header_name, csp.serialize(nonce=get_or_create_csp_nonce(request)))
         elif static_csp is not None:
             response.set_header_if_absent(static_csp[0], static_csp[1])
         else:

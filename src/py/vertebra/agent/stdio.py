@@ -19,14 +19,7 @@ type RequestIdKey = tuple[type[str | int], str | int]
 
 _TRUNCATED: Final[object] = object()
 
-__all__ = (
-    "RequestIdKey",
-    "_extract_request_key",
-    "_read_bounded_text_line",
-    "is_acp_initialize_frame",
-    "is_litestar_mcp_app",
-    "run_agent_stdio",
-)
+__all__ = ("RequestIdKey", "is_acp_initialize_frame", "is_litestar_mcp_app", "run_agent_stdio")
 
 
 def is_acp_initialize_frame(frame: bytes) -> bool:
@@ -85,7 +78,7 @@ async def run_agent_stdio(
     if first_line is None:
         return 0
 
-    write_fn = stdout if stdout is not None else _default_stdout_writer
+    write_fn = stdout if stdout is not None else default_stdout_writer
     if first_line is _TRUNCATED or not isinstance(first_line, bytes) or len(first_line) > validated_max_bytes:
         await _write_oversized_frame_error(write_fn, validated_max_bytes)
         return 1
@@ -147,7 +140,7 @@ async def _iter_input_lines(
         return
     while True:
         raw_line, truncated = await run_sync(
-            _read_bounded_binary_line,
+            read_bounded_binary_line,
             sys.stdin.buffer,
             max_message_bytes,
         )
@@ -173,7 +166,7 @@ class _BinaryLineReader(Protocol):
     def readline(self, size: int = -1, /) -> bytes: ...
 
 
-def _read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tuple[bytes, bool]:
+def read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tuple[bytes, bool]:
     """Read one binary line capped at ``max_bytes + 2``, discarding any remainder to newline."""
     limit = max_bytes + 2
     chunk: bytes = stream.readline(limit)
@@ -188,7 +181,7 @@ def _read_bounded_binary_line(stream: _BinaryLineReader, max_bytes: int) -> tupl
     return chunk, True
 
 
-def _read_bounded_text_line(stream: TextIO, max_bytes: int) -> tuple[str, bool]:
+def read_bounded_text_line(stream: TextIO, max_bytes: int) -> tuple[str, bool]:
     """Read one text line capped at ``max_bytes + 2``, discarding any remainder to newline."""
     limit = max_bytes + 2
     chunk = stream.readline(limit)
@@ -203,19 +196,19 @@ def _read_bounded_text_line(stream: TextIO, max_bytes: int) -> tuple[str, bool]:
     return chunk, True
 
 
-def _normalize_request_id(raw_id: Any) -> RequestIdKey | None:
+def normalize_request_id(raw_id: Any) -> RequestIdKey | None:
     if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool):
         return (type(raw_id), raw_id)
     return None
 
 
-def _extract_request_key(decoded: Any) -> RequestIdKey | None:
+def extract_request_key(decoded: Any) -> RequestIdKey | None:
     if isinstance(decoded, Mapping):
-        return _normalize_request_id(decoded.get("id"))
+        return normalize_request_id(decoded.get("id"))
     return None
 
 
-def _oversized_frame_error_bytes(max_message_bytes: int) -> bytes:
+def oversized_frame_error_bytes(max_message_bytes: int) -> bytes:
     return encode_json_bytes(
         {
             "jsonrpc": "2.0",
@@ -248,7 +241,7 @@ async def _write_oversized_frame_error(
     write_fn: Callable[[bytes], Awaitable[None]],
     max_message_bytes: int,
 ) -> None:
-    await write_fn(_oversized_frame_error_bytes(max_message_bytes))
+    await write_fn(oversized_frame_error_bytes(max_message_bytes))
 
 
 async def _write_unsupported_protocol_error(
@@ -330,7 +323,7 @@ class _PrefixedBinaryStream(io.RawIOBase):
         return count
 
 
-async def _default_stdout_writer(data: bytes) -> None:
+async def default_stdout_writer(data: bytes) -> None:
     def _write() -> None:
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.write(b"\n")

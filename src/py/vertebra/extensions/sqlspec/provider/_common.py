@@ -19,7 +19,7 @@ from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver import NotFoundError
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.sqlspec.leases import validate_broker_lease_source
-from vertebra.extensions.sqlspec.provider.arrow import _ProviderStream
+from vertebra.extensions.sqlspec.provider.arrow import ProviderStream
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import (
@@ -30,13 +30,13 @@ from vertebra.utils.serializers import (
 )
 from vertebra.utils.type_guards import is_msgspec_struct
 
-__all__ = ("_BaseSQLSpecProvider",)
+__all__ = ()
 
 type SyncSQLSpecUpstream = SyncDatabaseConfig[Any, Any, Any] | NoPoolSyncConfig[Any, Any] | SyncDriverAdapterBase
 type AsyncSQLSpecUpstream = AsyncDatabaseConfig[Any, Any, Any] | NoPoolAsyncConfig[Any, Any] | AsyncDriverAdapterBase
 
 
-class _BaseSQLSpecProvider[UpstreamT]:
+class BaseSQLSpecProvider[UpstreamT]:
     """No-I/O host provider base managing lease bookkeeping, SQLResult normalization, and request routing."""
 
     __slots__ = (
@@ -109,7 +109,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
         self._tx_states: dict[tuple[int, int], bool] = {}
         self._active_arrow_buffers: dict[str, ArrowCursor] = {}
         self._lease_arrow_buffers: dict[tuple[int, int], set[str]] = {}
-        self._active_streams: dict[str, _ProviderStream] = {}
+        self._active_streams: dict[str, ProviderStream] = {}
         self._lease_streams: dict[tuple[int, int], set[str]] = {}
         self._next_generation: int = 1
         self._next_stream_seq: int = 1
@@ -249,7 +249,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     def _drain_state_for_close(
         self,
-    ) -> tuple[list[tuple[int, int]], list[tuple[str, ArrowCursor]], list[_ProviderStream]]:
+    ) -> tuple[list[tuple[int, int]], list[tuple[str, ArrowCursor]], list[ProviderStream]]:
         """Snapshot and clear active leases, Arrow buffers, and streams for provider shutdown."""
         with self._lock:
             keys = list(self._leased_sessions.keys())
@@ -425,13 +425,13 @@ class _BaseSQLSpecProvider[UpstreamT]:
             self._next_stream_seq += 1
             return f"stream-{seq}"
 
-    def _register_stream(self, stream: _ProviderStream) -> None:
+    def _register_stream(self, stream: ProviderStream) -> None:
         """Register an active stream under self._lock scoped to its lease key."""
         with self._lock:
             self._active_streams[stream.stream_id] = stream
             self._lease_streams.setdefault(stream.lease_key, set()).add(stream.stream_id)
 
-    def _get_stream(self, lease_key: tuple[int, int], stream_id: str) -> _ProviderStream:
+    def _get_stream(self, lease_key: tuple[int, int], stream_id: str) -> ProviderStream:
         """Return an active stream for (lease_key, stream_id) or raise NotFoundError."""
         if not stream_id:
             msg = "Stream identifier is required"
@@ -443,7 +443,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
                 raise NotFoundError(msg)
             return stream
 
-    def _remove_stream(self, lease_key: tuple[int, int], stream_id: str) -> _ProviderStream | None:
+    def _remove_stream(self, lease_key: tuple[int, int], stream_id: str) -> ProviderStream | None:
         """Detach and return an active stream for (lease_key, stream_id) if registered."""
         if not stream_id:
             return None
@@ -459,13 +459,13 @@ class _BaseSQLSpecProvider[UpstreamT]:
                     self._lease_streams.pop(lease_key, None)
             return stream
 
-    def _pop_lease_streams(self, lease_key: tuple[int, int]) -> list[_ProviderStream]:
+    def _pop_lease_streams(self, lease_key: tuple[int, int]) -> list[ProviderStream]:
         """Detach and return all active streams registered for lease_key."""
         with self._lock:
             stream_ids = self._lease_streams.pop(lease_key, None)
             if not stream_ids:
                 return []
-            streams: list[_ProviderStream] = []
+            streams: list[ProviderStream] = []
             for sid in stream_ids:
                 stream = self._active_streams.pop(sid, None)
                 if stream is not None:
@@ -474,7 +474,7 @@ class _BaseSQLSpecProvider[UpstreamT]:
 
     @staticmethod
     def _finalize_stream_rows(
-        stream: _ProviderStream,
+        stream: ProviderStream,
         raw_rows: list[Any],
         *,
         exhausted: bool,

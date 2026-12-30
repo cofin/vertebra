@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from vertebra import NotFoundException, Vertebra, get, post
-from vertebra._vertebra import Request, Response, _set_stream_sink, init_transport
+from vertebra._vertebra import Request, Response, init_transport, set_stream_sink
 from vertebra.framework.frontend.assets import AssetManifest, EarlyHintsSpec, ManifestEntry
 from vertebra.framework.frontend.static import (
     SPAConfig,
@@ -29,12 +29,12 @@ from vertebra.framework.routing.negotiation import (
     rank_accepted_encodings,
 )
 from vertebra.server.dispatch.batch import (
-    _compile_worker_middleware_pipeline,
-    _run_worker_middleware_request,
+    compile_worker_middleware_pipeline,
     register_middleware_stream_response,
+    run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
-from vertebra.server.worker import _resolve_app_middlewares
+from vertebra.server.worker import resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 
 
@@ -1387,7 +1387,7 @@ def test_root_static_and_spa_fallbacks_leave_offloaded_pipeline(
     )
     app = Vertebra(plugins=[plugin])
     monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", env_flag)
-    assert len(_resolve_app_middlewares(app)) == expected_len
+    assert len(resolve_app_middlewares(app)) == expected_len
 
 
 @pytest.mark.parametrize(
@@ -1516,7 +1516,7 @@ async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
     monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
 
     app = Vertebra(plugins=[StaticFilesPlugin(StaticFilesConfig(path="/static", directories=(tmp_path,)))])
-    mws = _resolve_app_middlewares(app, rust_offload_active=False)
+    mws = resolve_app_middlewares(app, rust_offload_active=False)
 
     async def outer_tag(request: Request, call_next: NextHandler) -> Response:
         response = await call_next(request)
@@ -1530,9 +1530,9 @@ async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
         captured_frames.append((status, flags, headers, body))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
-        pipeline = _compile_worker_middleware_pipeline(
+        pipeline = compile_worker_middleware_pipeline(
             [outer_tag, *mws],
             {},
             ExceptionDispatchContext(),
@@ -1547,9 +1547,9 @@ async def test_static_fallback_streams_bounded_chunks_without_read_bytes(
             app=app,
         )
         submitted: list[Response] = []
-        await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+        await run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
     assert submitted == []
     assert captured_frames[0][0] == 206
@@ -1646,7 +1646,7 @@ async def test_register_middleware_stream_response_closes_iterator_outside_worke
 
     req = Request.from_parts("GET", "/abandoned", request_id=14, handler_id=0)
     submitted: list[Response] = []
-    await _run_worker_middleware_request(
+    await run_worker_middleware_request(
         lambda r: _short_circuit_mw(r, _abandoned_endpoint),
         req,
         ExceptionDispatchContext(),

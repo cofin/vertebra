@@ -86,9 +86,9 @@ from vertebra.extensions.django.mcp import attach_mcp_routes as attach_django_mc
 from vertebra.extensions.flask.mcp import attach_mcp_routes as attach_flask_mcp
 from vertebra.extensions.starlette import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra, get
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.testing import AsyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -681,7 +681,7 @@ def test_agent_plugin_declarative_tools_and_type_dependency_keys() -> None:
     assert registered_tool is not None
     assert asyncio.run(registered_tool.invoke({"a": 1, "b": 2})) == 3
     assert isinstance(plugin.skill_catalog, SkillCatalog)
-    types_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/agent-types")])
+    types_spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/agent-types")])
     assert types_spec.invoker(NativeRequest.from_parts("GET", "/agent-types", b"")) == ["sum_pair"]
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync(ToolRegistry) is plugin.mcp_registry

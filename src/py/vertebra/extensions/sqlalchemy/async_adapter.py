@@ -46,7 +46,7 @@ from vertebra.db.dbapi import (
     TimestampFromTicks,
     apply_dialect_metadata,
 )
-from vertebra.db.dbapi import Warning as _DBAPIWarning
+from vertebra.db.dbapi import Warning as DBAPIWarning
 
 __all__ = (
     "AsyncSQLAlchemyDBAPI",
@@ -314,7 +314,7 @@ class AsyncSQLAlchemyDBAPI(AsyncAdapt_dbapi_module):
         InterfaceError = InterfaceError
         OperationalError = OperationalError
         IntegrityError = IntegrityError
-    Warning = _DBAPIWarning
+    Warning = DBAPIWarning
     DatabaseError = DatabaseError
     DataError = DataError
     InternalError = InternalError

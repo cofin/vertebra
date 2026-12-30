@@ -21,7 +21,6 @@ from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import HttpResponse, Request
 from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import OAuthPlugin, oauth
 from vertebra.framework.auth import oauth as oauth_mod
 from vertebra.framework.auth.oauth import (
@@ -43,6 +42,7 @@ from vertebra.framework.auth.oauth import (
 )
 from vertebra.framework.security import jwt as jwt_mod
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 
@@ -767,7 +767,7 @@ async def test_oauth_plugin_wires_state_di_and_leaves_caller_http_client_open() 
     assert app.dependency_context.solve_sync("oauth") is plugin.client
     assert plugin.client.providers["test"].issuer == _ISSUER
     assert isinstance(plugin.client.store, MemoryOAuthTransactionStore)
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/oauth/providers")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/oauth/providers")])
     assert spec.invoker(Request.from_parts("GET", "/oauth/providers", b"")) == ["test"]
 
     start = await plugin.client.begin("test", _CONTEXT, redirect_uri=_REDIRECT)

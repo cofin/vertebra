@@ -4,9 +4,9 @@ import contextlib
 from typing import Any
 from urllib.parse import quote
 
-from vertebra._vertebra import sanitize_sql as _native_sanitize_sql
+from vertebra._vertebra import sanitize_sql
 from vertebra.telemetry.otel import TraceContext
-from vertebra.utils.text import truncate_utf8_bytes as _truncate_utf8_bytes
+from vertebra.utils.text import truncate_utf8_bytes
 
 __all__ = ("SqlTracePropagator",)
 
@@ -22,7 +22,7 @@ class SqlTracePropagator:
     @staticmethod
     def truncate_utf8_bytes(value: str, max_bytes: int) -> str:
         """Truncate a string to at most ``max_bytes`` of UTF-8 without splitting multi-byte codepoints."""
-        return _truncate_utf8_bytes(value, max_bytes)
+        return truncate_utf8_bytes(value, max_bytes)
 
     @staticmethod
     def apply_oracle_trace(
@@ -90,4 +90,4 @@ class SqlTracePropagator:
     @staticmethod
     def sanitize_sql(sql: str) -> str:
         """Collapse high-cardinality IN (...) and multi-row VALUES (...) lists for db.query.text."""
-        return _native_sanitize_sql(sql)
+        return sanitize_sql(sql)

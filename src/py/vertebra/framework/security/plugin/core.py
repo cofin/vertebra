@@ -30,16 +30,12 @@ from vertebra.framework.security.headers import (
     CSP_NONCE_MANAGED_STATE_KEY,
     SECURITY_HEADERS_OPT_KEY,
     SecurityHeadersConfig,
-    _get_or_create_csp_nonce,
     build_security_headers_hook,
+    get_or_create_csp_nonce,
 )
 from vertebra.framework.security.jwt import JWKSVerifier, JWTAuthGuard
 from vertebra.framework.security.plugin.mechanisms import (
-    _PRESENTED_MECHANISMS_STATE_KEY,
-    _is_async_callable,
-    _ordered_participant_names,
-    _provider_takes_request,
-    _resolver_takes_request,
+    PRESENTED_MECHANISMS_STATE_KEY,
     apply_authorization_resolver_async,
     apply_authorization_resolver_sync,
     apply_identity_resolver_async,
@@ -50,10 +46,14 @@ from vertebra.framework.security.plugin.mechanisms import (
     evaluate_mechanisms_async,
     evaluate_mechanisms_sync,
     extract_client_ip,
+    is_async_callable,
     materialize_headers,
+    ordered_participant_names,
+    provider_takes_request,
     read_request_context,
     resolve_principal_async,
     resolve_principal_sync,
+    resolver_takes_request,
     synthetic_evidence,
 )
 from vertebra.framework.security.policy import (
@@ -83,13 +83,8 @@ from vertebra.framework.security.principal import (
 from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStore, resolve_rate_limit_store
 from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
-from vertebra.framework.security.surface import (
-    _forwarded_hop,
-    _matches_excluded_path,
-    _normalize_exclude_patterns,
-)
-from vertebra.server.routing.paths import make_handler_id as _make_handler_id
-from vertebra.server.routing.paths import normalize_path
+from vertebra.framework.security.surface import forwarded_hop, matches_excluded_path, normalize_exclude_patterns
+from vertebra.server.routing.paths import make_handler_id, normalize_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 
@@ -98,11 +93,11 @@ if TYPE_CHECKING:
     from vertebra.framework.config import AppConfig
     from vertebra.framework.routing.router import Route
     from vertebra.framework.security.refresh_tokens import TokenPairService
-    from vertebra.framework.security.surface import _NormalizedExcludePatterns
+    from vertebra.framework.security.surface import NormalizedExcludePatterns
 
 __all__ = ("SecurityPlugin",)
 
-_SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
+SECURITY_CONTEXT_STATE_KEY: Final[str] = "_vertebra_security_context"
 _ROUTE_PLAN_STATE_KEY: Final[str] = "_vertebra_security_route_plan"
 _SAFE_CSRF_COOKIE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 _logger = logging.getLogger(__name__)
@@ -237,14 +232,14 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         )
         self._client_hops = rate_limit.trusted_proxy_hops if rate_limit is not None else 1
         self._csrf_middleware = CsrfMiddleware(self._config.csrf) if self._config.csrf is not None else None
-        self._exclude_patterns = _normalize_exclude_patterns(self._config.exclude_paths)
+        self._exclude_patterns = normalize_exclude_patterns(self._config.exclude_paths)
         self._rate_limit_exclude_patterns = (
-            _normalize_exclude_patterns((*self._config.exclude_paths, *rate_limit.exclude_paths))
+            normalize_exclude_patterns((*self._config.exclude_paths, *rate_limit.exclude_paths))
             if rate_limit is not None and rate_limit.exclude_paths
             else self._exclude_patterns
         )
         self._csrf_exclude_patterns = (
-            _normalize_exclude_patterns((*self._config.exclude_paths, *self._config.csrf.exclude_paths))
+            normalize_exclude_patterns((*self._config.exclude_paths, *self._config.csrf.exclude_paths))
             if self._config.csrf is not None and self._config.csrf.exclude_paths
             else self._exclude_patterns
         )
@@ -391,19 +386,19 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         self._iap_refcount = 0
         self._rate_limit_refcount = 0
 
-        self._identity_resolver_takes_request: bool = _resolver_takes_request(self._config.identity_resolver)
-        self._authorization_resolver_takes_request: bool = _resolver_takes_request(self._config.authorization_resolver)
-        self._security_context_provider_takes_request: bool = _provider_takes_request(self._security_context_provider)
+        self._identity_resolver_takes_request: bool = resolver_takes_request(self._config.identity_resolver)
+        self._authorization_resolver_takes_request: bool = resolver_takes_request(self._config.authorization_resolver)
+        self._security_context_provider_takes_request: bool = provider_takes_request(self._security_context_provider)
 
         self._has_async_auth: bool = (
             self._jwks_verifier is not None
             or self._config.revocation_store is not None
             or self._config.epoch_store is not None
             or (self._jwt_auth is not None and self._jwt_auth.revocation is not None)
-            or any(_is_async_callable(mech.authenticate) for mech in self._config.mechanisms)
-            or _is_async_callable(self._config.identity_resolver)
-            or _is_async_callable(self._config.authorization_resolver)
-            or _is_async_callable(self._security_context_provider)
+            or any(is_async_callable(mech.authenticate) for mech in self._config.mechanisms)
+            or is_async_callable(self._config.identity_resolver)
+            or is_async_callable(self._config.authorization_resolver)
+            or is_async_callable(self._security_context_provider)
         )
 
         if token_pairs is not None:
@@ -563,7 +558,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             app_config.guards.append(guard)
 
         if self._security_context_provider is not None:
-            ctx_is_async = _is_async_callable(self._security_context_provider)
+            ctx_is_async = is_async_callable(self._security_context_provider)
             ctx_fn = (
                 self._make_async_custom_context_provider()
                 if ctx_is_async
@@ -603,7 +598,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 raise ImproperConfigurationError(msg)
             if self._csp_nonce_provider is None:
                 self._csp_nonce_provider = Provider(
-                    _get_or_create_csp_nonce, key="csp_nonce", scope="request", sync_to_thread=False
+                    get_or_create_csp_nonce, key="csp_nonce", scope="request", sync_to_thread=False
                 )
             app_config.dependencies["csp_nonce"] = self._csp_nonce_provider
             app_config.state["csp_nonce_managed"] = True
@@ -647,7 +642,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 "change TokenRouteConfig or the route path"
             )
             raise ImproperConfigurationError(msg)
-        handler_id = _make_handler_id(route.method, route.path)
+        handler_id = make_handler_id(route.method, route.path)
         self._routes_by_handler_id[handler_id] = route
 
         if SECURITY_HEADERS_OPT_KEY in route.opt:
@@ -660,7 +655,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 raise ImproperConfigurationError(msg)
 
         exclude_opt = bool(route.opt.get(self._config.exclude_opt_key))
-        path_excluded = _matches_excluded_path(route.path, self._exclude_patterns)
+        path_excluded = matches_excluded_path(route.path, self._exclude_patterns)
         raw_auth = route.opt.get(AUTH_OPT_KEY, route.auth)
         if raw_auth is not None and not isinstance(raw_auth, AuthenticationPolicy):
             msg = (
@@ -727,7 +722,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             csrf_exempt_header_credentials=csrf_header_exempt,
             csrf_exempt_cookieless=cookieless_opt is True and csrf_required,
             alternatives=alternatives,
-            participant_names=_ordered_participant_names(alternatives, self._mechanisms) if alternatives else (),
+            participant_names=ordered_participant_names(alternatives, self._mechanisms) if alternatives else (),
             policy_fingerprint=_fingerprint_policy(policy, alternatives),
             is_public=isinstance(policy, PublicPolicy),
             is_excluded=isinstance(policy, ExcludePolicy),
@@ -787,7 +782,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         """Index app routes for multi-app isolation and resolve the active session cookie name."""
         app_id = id(app)
         self._routes_by_app[app_id] = {
-            _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
+            make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
         }
         if self._config.session_cookie is not None:
             combined = self._combine_security_cookies(self._config.session_cookie)
@@ -962,7 +957,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         if route.opt.get("exclude_from_csrf"):
             return False, False
 
-        if _matches_excluded_path(route.path, self._csrf_exclude_patterns) and csrf_override is not True:
+        if matches_excluded_path(route.path, self._csrf_exclude_patterns) and csrf_override is not True:
             return False, False
 
         if isinstance(policy, ExcludePolicy):
@@ -1052,7 +1047,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         self,
         limiter: RateLimitGuard,
         config: RateLimitConfig,
-        exclude_patterns: "_NormalizedExcludePatterns",
+        exclude_patterns: "NormalizedExcludePatterns",
     ) -> Callable[..., bool]:
         """Build a compiled synchronous request guard enforcing token-bucket rate limits."""
         key_extractor = config.key_extractor
@@ -1060,7 +1055,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         trusted_hops = config.trusted_proxy_hops
         retry_after = str(max(1, math.ceil(config.window_seconds / config.effective_limit)))
         allow = limiter.allow
-        matches_excluded = _matches_excluded_path
+        matches_excluded = matches_excluded_path
 
         def enforce_rate_limit(request: Request | None = None) -> bool:
             if request is None or matches_excluded(request.path, exclude_patterns):
@@ -1080,7 +1075,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         self,
         store: RateLimitStore,
         config: RateLimitConfig,
-        exclude_patterns: "_NormalizedExcludePatterns",
+        exclude_patterns: "NormalizedExcludePatterns",
     ) -> Callable[..., Any]:
         """Build an async request guard enforcing shared ``RateLimitStore`` budgets with fail-closed semantics."""
         key_extractor = config.key_extractor
@@ -1089,7 +1084,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         limit = config.effective_limit
         window_seconds = config.window_seconds
         fail_closed = config.fail_closed
-        matches_excluded = _matches_excluded_path
+        matches_excluded = matches_excluded_path
 
         async def enforce_rate_limit_async(request: Request | None = None) -> bool:
             if request is None or matches_excluded(request.path, exclude_patterns):
@@ -1129,7 +1124,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
                 override.csp is None or not override.csp.nonce_directives
             ):
                 return True
-            _get_or_create_csp_nonce(request)
+            get_or_create_csp_nonce(request)
             request.state[CSP_NONCE_MANAGED_STATE_KEY] = True
             return True
 
@@ -1179,7 +1174,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
     def _make_csrf_guard(
         self,
         middleware: CsrfMiddleware,
-        exclude_patterns: "_NormalizedExcludePatterns",
+        exclude_patterns: "NormalizedExcludePatterns",
     ) -> Callable[..., bool]:
         """Build a compiled request guard enforcing policy-driven signed double-submit CSRF tokens."""
         config = middleware.config
@@ -1187,7 +1182,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         header_name = config.header_name.lower()
         cookie_name = config.cookie_name
         verify_tokens = middleware.verify_tokens
-        matches_excluded = _matches_excluded_path
+        matches_excluded = matches_excluded_path
         resolve_cookie = find_cookie
         plan_lookup = self._plan_for_request
         can_exempt = self._can_exempt_header_csrf
@@ -1230,7 +1225,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def _can_exempt_header_csrf(self, request: Request, *, cookie_lines: list[str] | None = None) -> bool:
         """Enforce all 5 runtime invariants for ``csrf_exempt_header_credentials``."""
-        ctx = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        ctx = request.state.get(SECURITY_CONTEXT_STATE_KEY)
         if not isinstance(ctx, SecurityContext) or not ctx.is_authenticated or not ctx.evidence:
             return False
 
@@ -1245,7 +1240,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         if self._request_has_any_security_cookie(present_cookies, getattr(request, "app", None)):
             return False
 
-        presented = request.state.get(_PRESENTED_MECHANISMS_STATE_KEY)
+        presented = request.state.get(PRESENTED_MECHANISMS_STATE_KEY)
         if not isinstance(presented, frozenset) or not presented:
             return False
         for mech_name in presented:
@@ -1366,13 +1361,13 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         return raw if isinstance(raw, SecurityContext) else SecurityContext(principal=None)
 
     def _resolve_custom_context_sync(self, request: Request) -> SecurityContext:
-        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        cached = request.state.get(SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
         return self._cache_context(request, self._invoke_custom_context_provider_sync(request))
 
     async def _resolve_custom_context_async(self, request: Request) -> SecurityContext:
-        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        cached = request.state.get(SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
         return self._cache_context(request, await self._invoke_custom_context_provider_async(request))
@@ -1394,7 +1389,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         return resolve_security_context_async
 
     def _resolve_context_sync(self, request: Request) -> SecurityContext:
-        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        cached = request.state.get(SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
         plan = self._plan_for_request(request)
@@ -1442,7 +1437,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         )
 
     async def _resolve_context_async(self, request: Request) -> SecurityContext:
-        cached = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+        cached = request.state.get(SECURITY_CONTEXT_STATE_KEY)
         if isinstance(cached, SecurityContext):
             return cached
         plan = self._plan_for_request(request)
@@ -1498,7 +1493,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
     @staticmethod
     def _cache_context(request: Request, ctx: SecurityContext) -> SecurityContext:
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = ctx
+        request.state[SECURITY_CONTEXT_STATE_KEY] = ctx
         return ctx
 
     @staticmethod
@@ -1548,7 +1543,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         resolved authorization; unauthenticated contexts cached by policy guards are not reused.
         """
         if request is not None:
-            cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+            cached: SecurityContext | None = request.state.get(SECURITY_CONTEXT_STATE_KEY)
             if cached is not None and cached.is_authenticated:
                 return cached
         return SecurityContext(principal=typed_principal if typed_principal is not None else named_principal)
@@ -1589,7 +1584,7 @@ def _extract_rate_limit_key(
     if key_extractor is not None:
         client_key = key_extractor(request)
     elif key_header is not None:
-        client_key = _forwarded_hop(request.headers.get_all(key_header), trusted_hops)
+        client_key = forwarded_hop(request.headers.get_all(key_header), trusted_hops)
         if client_key is None and request.client is not None and request.client[0]:
             client_key = request.client[0]
     elif request.client is not None and request.client[0]:

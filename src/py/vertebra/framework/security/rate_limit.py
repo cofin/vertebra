@@ -16,9 +16,9 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from vertebra import _vertebra
 from vertebra.cache import AsyncCacheStore
-from vertebra.framework.security.operations import RateLimitDecision, _KeyedAsyncLocks
-from vertebra.framework.security.revocation import _AMORTIZED_PRUNE_LIMIT, _ExpiryHeap
-from vertebra.framework.security.surface import _forwarded_hop
+from vertebra.framework.security.operations import KeyedAsyncLocks, RateLimitDecision
+from vertebra.framework.security.revocation import AMORTIZED_PRUNE_LIMIT, ExpiryHeap
+from vertebra.framework.security.surface import forwarded_hop
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
@@ -163,7 +163,7 @@ def forwarded_client_key(
                 return peer
             lines = request.headers.get_all(normalized_header)
             if trusted_proxy_hops is not None:
-                hop = _forwarded_hop(lines, trusted_proxy_hops)
+                hop = forwarded_hop(lines, trusted_proxy_hops)
                 return _normalize_ip_or_host(hop) if hop is not None else peer
             hops = [part.strip() for line in lines for part in line.split(",") if part.strip()]
             for hop in reversed(hops):
@@ -257,7 +257,7 @@ class _RateLimitShard:
 
     def __init__(self) -> None:
         self.buckets: dict[str, tuple[float, int, int]] = {}
-        self.expiry_heap: _ExpiryHeap[str, float] = _ExpiryHeap()
+        self.expiry_heap: ExpiryHeap[str, float] = ExpiryHeap()
         self.lock = threading.Lock()
 
     def prune_locked(self, now: float, *, limit: int | None = None) -> int:
@@ -337,7 +337,7 @@ class MemoryRateLimitStore:
                 count = existing[2] + cost
                 shard.buckets[key] = (expires_at, slot, count)
             else:
-                pruned = shard.prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+                pruned = shard.prune_locked(now, limit=AMORTIZED_PRUNE_LIMIT)
                 if pruned:
                     with self._count_lock:
                         self._size -= pruned
@@ -453,7 +453,7 @@ class KVRateLimitStore:
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._clock: Callable[[], float] = clock or time.time
-        self._locks = _KeyedAsyncLocks()
+        self._locks = KeyedAsyncLocks()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":

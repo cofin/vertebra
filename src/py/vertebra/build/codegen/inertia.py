@@ -25,11 +25,11 @@ from vertebra.build.codegen._ir import (
 from vertebra.build.codegen.metadata import (
     RouteCollector,
     RouteMetadata,
-    _extract_opt_component,
-    _extract_opt_route_name,
-    _is_type_gen_disabled,
-    _is_type_gen_opted_in,
-    _matches_route_patterns,
+    extract_opt_component,
+    extract_opt_route_name,
+    is_type_gen_disabled,
+    is_type_gen_opted_in,
+    matches_route_patterns,
 )
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse
 from vertebra.utils.serializers import encode_json
@@ -84,15 +84,15 @@ def extract_inertia_pages(
 
     for method, path, opt, explicit_name, handler, include_in_schema in candidates:
         is_schema_hidden = (not include_in_schema) or _is_schema_excluded(opt)
-        if _is_type_gen_disabled(opt) or (is_schema_hidden and not _is_type_gen_opted_in(opt)):
+        if is_type_gen_disabled(opt) or (is_schema_hidden and not is_type_gen_opted_in(opt)):
             continue
-        component = _extract_opt_component(opt)
+        component = extract_opt_component(opt)
         if component is None:
             continue
-        op_id = _extract_opt_route_name(opt) or explicit_name or RouteCollector._operation_id(method, path)
-        if only_routes and not _matches_route_patterns((op_id, path, component), only_routes):
+        op_id = extract_opt_route_name(opt) or explicit_name or RouteCollector._operation_id(method, path)
+        if only_routes and not matches_route_patterns((op_id, path, component), only_routes):
             continue
-        if exclude_routes and _matches_route_patterns((op_id, path, component), exclude_routes):
+        if exclude_routes and matches_route_patterns((op_id, path, component), exclude_routes):
             continue
 
         props_type, wrap_with_content, named_types = _extract_handler_props_type(
@@ -131,8 +131,8 @@ def generate_inertia_pages_json(
         exclude_routes=exclude_routes,
         fallback_type=fallback_type,
     )
-    shared_props = _extract_shared_props_from_app(app, fallback_type=fallback_type)
-    return _build_inertia_pages_payload(pages, shared_props)
+    shared_props = extract_shared_props_from_app(app, fallback_type=fallback_type)
+    return build_inertia_pages_payload(pages, shared_props)
 
 
 def render_page_props_ts(
@@ -293,11 +293,9 @@ def _extract_pages_from_routes(
             or (not route.include_in_schema and not route.codegen_opt_in)
         ):
             continue
-        if only_routes and not _matches_route_patterns((route.operation_id, route.path, route.component), only_routes):
+        if only_routes and not matches_route_patterns((route.operation_id, route.path, route.component), only_routes):
             continue
-        if exclude_routes and _matches_route_patterns(
-            (route.operation_id, route.path, route.component), exclude_routes
-        ):
+        if exclude_routes and matches_route_patterns((route.operation_id, route.path, route.component), exclude_routes):
             continue
         props_type, wrap_with_content, named_types = _type_node_to_props_type(
             route.return_type,
@@ -423,7 +421,7 @@ def _render_inline_ts(
     )
 
 
-def _resolve_inertia_config(app: Any) -> InertiaConfig | None:
+def resolve_inertia_config(app: Any) -> InertiaConfig | None:
     """Locate an active ``InertiaConfig`` attached to ``app`` state or plugins."""
     if app is None:
         return None
@@ -457,13 +455,13 @@ def _resolve_inertia_config(app: Any) -> InertiaConfig | None:
     return None
 
 
-def _extract_shared_props_from_app(
+def extract_shared_props_from_app(
     app: Any,
     *,
     fallback_type: Literal["unknown", "any"] = "unknown",
 ) -> dict[str, tuple[str, bool]]:
     """Resolve Inertia shared prop types from ``InertiaConfig`` on ``app``."""
-    config = _resolve_inertia_config(app)
+    config = resolve_inertia_config(app)
     if config is None:
         return {}
     extractor = TypeExtractor()
@@ -486,7 +484,7 @@ def _extract_shared_props_from_app(
     return resolved
 
 
-def _build_inertia_pages_payload(
+def build_inertia_pages_payload(
     pages: Sequence[InertiaPageMetadata],
     shared_props: Mapping[str, tuple[str, bool]],
 ) -> dict[str, Any]:

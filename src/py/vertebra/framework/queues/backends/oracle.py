@@ -10,16 +10,13 @@ from vertebra.db.adapters.oracle.queue import (
     AsyncOracleQueueStore,
     SyncOracleQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 
 __all__ = ("OracleQueueBackend",)
 
 
-class OracleQueueBackend(_SqlQueueBackendBase[AsyncOracleQueueStore, SyncOracleQueueStore]):
+class OracleQueueBackend(SqlQueueBackendBase[AsyncOracleQueueStore, SyncOracleQueueStore]):
     """Oracle Database queue backend using FOR UPDATE SKIP LOCKED over native stores."""
 
     __slots__ = ("_oracle_config",)

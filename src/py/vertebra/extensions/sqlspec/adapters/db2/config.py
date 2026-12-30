@@ -14,26 +14,28 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _reset_connection_async,
-    _reset_connection_sync,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+    reset_connection_async,
+    reset_connection_sync,
 )
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDB2Driver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDB2Driver]
-    _SyncSessionBase = _AdapterSyncSessionContext[Any]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncDB2Driver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncDB2Driver]
+    _SyncSessionBase = AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = AdapterAsyncSessionContext[Any]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "DB2AsyncConfig",
@@ -167,7 +169,7 @@ class DB2SyncConnectionContext(_SyncConnectionBase):
     _check_closed_on_cleanup: ClassVar[bool] = True
 
     def _reset_conn(self, conn: Any) -> None:
-        _reset_connection_sync(conn, _reset_schema_sql(self._config), check_closed=True)
+        reset_connection_sync(conn, _reset_schema_sql(self._config), check_closed=True)
 
 
 class DB2AsyncConnectionContext(_AsyncConnectionBase):
@@ -179,14 +181,14 @@ class DB2AsyncConnectionContext(_AsyncConnectionBase):
     _check_closed_on_cleanup: ClassVar[bool] = True
 
     async def _reset_conn(self, conn: Any) -> None:
-        await _reset_connection_async(conn, _reset_schema_sql(self._config), check_closed=True)
+        await reset_connection_async(conn, _reset_schema_sql(self._config), check_closed=True)
 
 
 class DB2SyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh ``DB2SyncDriver`` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DB2SyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = DB2SyncConnectionContext
     _engine_label: ClassVar[str] = "DB2"
 
 
@@ -194,11 +196,11 @@ class DB2AsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh ``DB2AsyncDriver`` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DB2AsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = DB2AsyncConnectionContext
     _engine_label: ClassVar[str] = "DB2"
 
 
-class _DB2ConfigMixin(_AdapterLifecycleMixin):
+class _DB2ConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O IBM Db2 configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

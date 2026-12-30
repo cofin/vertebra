@@ -14,10 +14,10 @@ from vertebra.extensions.broker import (
 from vertebra.extensions.sqlspec.leases import validate_broker_lease_source
 from vertebra.extensions.sqlspec.provider import (
     AsyncBrokerLeaseSource,
+    BaseSQLSpecProvider,
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
-    _BaseSQLSpecProvider,
 )
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncSessionContext,
@@ -305,7 +305,7 @@ class _BaseProxyConfig:
         extra_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
         self.config = config
-        if isinstance(broker, _BaseSQLSpecProvider):
+        if isinstance(broker, BaseSQLSpecProvider):
             self.provider = provider or broker
             resolved_broker = broker.broker
         else:

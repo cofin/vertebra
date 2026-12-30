@@ -8,47 +8,41 @@ import msgspec
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import HandlerSpec
-from vertebra.server.responses import _apply_content_type, _to_str_header_pairs
+from vertebra.server.responses.media import apply_content_type, to_str_header_pairs
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeApp
 
-__all__ = (
-    "_CapturedDirectResult",
-    "_CoroRunner",
-    "_ResponseCapture",
-    "_apply_route_content_type",
-    "_max_unread_frames",
-)
+__all__ = ()
 
 
-def _apply_route_content_type(
+def apply_route_content_type(
     raw: Any,
     request: Request,
     spec: HandlerSpec,
     ctx: ExceptionDispatchContext,
 ) -> Any:
     """Return a plain handler result as a ``Response`` carrying the route ``content-type``."""
-    return _apply_content_type(raw, request.request_id, spec.status_code, spec.content_type, ctx.type_encoders)
+    return apply_content_type(raw, request.request_id, spec.status_code, spec.content_type, ctx.type_encoders)
 
 
-def _max_unread_frames(target: object) -> int | None:
+def max_unread_frames(target: object) -> int | None:
     """Bound unread frames for ingress LiveState sockets the way the ingress send queue does."""
     return SOCKET_QUEUE_DEPTH if isinstance(target, IngressRealtimeApp) else None
 
 
-class _CoroRunner(Protocol):
+class CoroRunner(Protocol):
     """Callable executing a coroutine and returning its typed result."""
 
     def __call__[T](self, coro: Coroutine[Any, Any, T], /) -> T: ...
 
 
-class _CapturedDirectResult(msgspec.Struct, frozen=True):
+class CapturedDirectResult(msgspec.Struct, frozen=True):
     """Synchronous direct-submit capture paired with an optional ``on_direct_submit`` status code."""
 
-    capture: "_ResponseCapture"
+    capture: "ResponseCapture"
     direct_status: int | None
 
 
-class _ResponseCapture:
+class ResponseCapture:
     """In-memory sink capturing direct-submitted native responses and progressive stream frames."""
 
     __slots__ = ("chunks", "errored", "headers", "response", "status")
@@ -76,7 +70,7 @@ class _ResponseCapture:
         del request_id
         self.status = status
         if flags & STREAM_FLAG_HEADERS_SENT and headers:
-            self.headers.extend(_to_str_header_pairs(headers))
+            self.headers.extend(to_str_header_pairs(headers))
         if flags & STREAM_FLAG_ERROR:
             self.errored = True
         if payload:

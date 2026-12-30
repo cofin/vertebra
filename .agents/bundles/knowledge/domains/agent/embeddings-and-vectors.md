@@ -47,7 +47,7 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/bigquery/embeddings.py
     title: "SQL embedding capability and facade"
   - id: src-embeddings-pushdown-py
-    resource: repo:src/py/vertebra/embeddings/_pushdown.py
+    resource: repo:src/py/vertebra/embeddings/pushdown.py
     title: "SQL embedding capability and facade"
   - id: src-vertebra-core-src-vector-rs
     resource: repo:src/rs/vertebra-core/src/vector.rs
@@ -180,7 +180,7 @@ Provenance sources: [^src-embeddings-pushdown-py], [^src-adapters-bigquery-embed
 [^src-tests-unit-embeddings-test-vector-views-py]: `src/py/tests/unit/embeddings/test_vector_views.py` — Vector slab and codec tests.
 [^src-tests-unit-embeddings-test-google-embedders-py]: `src/py/tests/unit/embeddings/test_google_embedders.py` — Cloud embedder wire tests.
 [^src-tests-unit-embeddings-test-embedding-broker-py]: `src/py/tests/unit/embeddings/test_embedding_broker.py` — Broker batching tests.
-[^src-embeddings-pushdown-py]: `src/py/vertebra/embeddings/_pushdown.py` — SQL embedding capability and facade.
+[^src-embeddings-pushdown-py]: `src/py/vertebra/embeddings/pushdown.py` — SQL embedding capability and facade.
 [^src-adapters-bigquery-embeddings-py]: `src/py/vertebra/db/adapters/bigquery/embeddings.py` — BigQuery SQL embedding adapter.
 [^src-adapters-spanner-embeddings-py]: `src/py/vertebra/db/adapters/spanner/embeddings.py` — Spanner SQL embedding adapter.
 [^src-adapters-postgres-embeddings-py]: `src/py/vertebra/db/adapters/postgres/embeddings.py` — PostgreSQL SQL embedding adapter.

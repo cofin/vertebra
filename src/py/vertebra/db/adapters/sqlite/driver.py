@@ -20,7 +20,7 @@ from vertebra.db.driver import (
     SyncDatabaseDriver,
 )
 from vertebra.db.driver._common import can_fetch_structs_schema, prepare_tabular_insert
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _QueuedOp, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, QueuedOp, SyncSQLPipelineBase
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -900,7 +900,7 @@ class AsyncSQLiteDriver(_SQLiteDriverBase["AsyncSQLiteClient"], AsyncDatabaseDri
         return cast("AsyncSQLiteClient", native_mod.AsyncSQLiteClient(**self._client_kwargs()))
 
 
-class SyncSQLitePipeline(_SyncSQLPipelineBase[SyncSQLiteDriver]):
+class SyncSQLitePipeline(SyncSQLPipelineBase[SyncSQLiteDriver]):
     """Synchronous delayed-commit query pipeline batching operations on `SyncSQLiteDriver`."""
 
     __slots__ = ()
@@ -917,11 +917,11 @@ class SyncSQLitePipeline(_SyncSQLPipelineBase[SyncSQLiteDriver]):
         """Initialize a pipeline bound to the given SQLite driver."""
         super().__init__(driver)
 
-    def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+    def _execute_batch(self, queued: list[QueuedOp]) -> list[Any]:
         return self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])
 
 
-class AsyncSQLitePipeline(_AsyncSQLPipelineBase[AsyncSQLiteDriver]):
+class AsyncSQLitePipeline(AsyncSQLPipelineBase[AsyncSQLiteDriver]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncSQLiteDriver`."""
 
     __slots__ = ()
@@ -938,5 +938,5 @@ class AsyncSQLitePipeline(_AsyncSQLPipelineBase[AsyncSQLiteDriver]):
         """Initialize a pipeline bound to the given SQLite driver."""
         super().__init__(driver)
 
-    async def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+    async def _execute_batch(self, queued: list[QueuedOp]) -> list[Any]:
         return await self._driver.execute_pipeline([(kind, sql, params) for kind, sql, params, _ in queued])

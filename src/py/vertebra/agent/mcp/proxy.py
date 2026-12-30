@@ -38,7 +38,7 @@ from vertebra.agent.mcp.models import (
     ToolCallOutput,
 )
 from vertebra.agent.mcp.registry import ComponentKind
-from vertebra.agent.mcp.server import MCPServer, _ComposableMCPCore
+from vertebra.agent.mcp.server import ComposableMCPCore, MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.transforms import NamespaceTransform, coerce_tags, matches_tag_filter
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -521,7 +521,7 @@ class ProxyDispatcher:
 
     async def list_tools(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -540,7 +540,7 @@ class ProxyDispatcher:
 
     async def call_tool(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: Any,
         context: Any,
         *,
@@ -591,7 +591,7 @@ class ProxyDispatcher:
 
     async def list_resources(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -611,7 +611,7 @@ class ProxyDispatcher:
 
     async def list_resource_templates(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -631,7 +631,7 @@ class ProxyDispatcher:
 
     async def read_resource(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -667,7 +667,7 @@ class ProxyDispatcher:
 
     async def list_prompts(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -686,7 +686,7 @@ class ProxyDispatcher:
 
     async def get_prompt(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -722,7 +722,7 @@ class ProxyDispatcher:
 
     async def complete(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
     ) -> dict[str, Any]:
@@ -770,7 +770,7 @@ class ProxyDispatcher:
 
     async def _merge_catalog(
         self,
-        core: _ComposableMCPCore,
+        core: ComposableMCPCore,
         params: dict[str, Any] | None,
         context: AgentContext,
         *,

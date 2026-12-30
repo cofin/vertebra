@@ -6,11 +6,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 import msgspec
 
-from vertebra.db.adapters.mssql.core import (
-    _DEFAULT_MSSQL_DSN,
-    MSSQL_DIALECT_TAG,
-    MSSQLCore,
-)
+from vertebra.db.adapters.mssql.core import DEFAULT_MSSQL_DSN, MSSQL_DIALECT_TAG, MSSQLCore
 from vertebra.db.cloud import AZURE_MSSQL_SCOPE, AzureEntraTokenProvider
 from vertebra.db.cloud._common import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
@@ -127,7 +123,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     sync_driver_name: ClassVar[str] = "SyncMSSQLDriver"
     async_driver_name: ClassVar[str] = "AsyncMSSQLDriver"
 
-    dsn: str = _DEFAULT_MSSQL_DSN
+    dsn: str = DEFAULT_MSSQL_DSN
     """SQL Server connection URI (`mssql://host:port/database`)."""
     host: str = "127.0.0.1"
     """SQL Server TDS endpoint hostname or IP address."""

@@ -15,7 +15,7 @@ from vertebra.extensions.apex.session import (
     ApexSessionContext,
     OraclePoolLike,
     OracleSessionManager,
-    _validate_apex_ident,
+    validate_apex_ident,
 )
 from vertebra.framework.realtime.live import HybridLogicalClock, LiveState
 from vertebra.utils.serializers import encode_json
@@ -48,7 +48,7 @@ class ApexIslandSpec(msgspec.Struct, frozen=True, kw_only=True):
         if not _SAFE_IDENT_RE.match(self.region_static_id):
             raise ValueError(f"Invalid APEX region_static_id: {self.region_static_id!r}")
         for item_name in self.bound_page_items:
-            _validate_apex_ident(item_name, "bound APEX page item identifier")
+            validate_apex_ident(item_name, "bound APEX page item identifier")
 
 
 class ApexIslandRegistry:
@@ -127,7 +127,7 @@ class ApexIslandRegistry:
         snap = state.snapshot()
         merged_items = dict(context.page_items)
         for field_name, item_name in field_to_item_map.items():
-            _validate_apex_ident(item_name, "APEX page item identifier")
+            validate_apex_ident(item_name, "APEX page item identifier")
             if field_name in snap and snap[field_name] is not None:
                 merged_items[item_name] = str(snap[field_name])
         return msgspec.structs.replace(context, page_items=merged_items)
@@ -148,7 +148,7 @@ class ApexOfflineMutation(msgspec.Struct, frozen=True, kw_only=True):
         if self.operation == "set_item":
             if not self.item_name:
                 raise ValueError(f"Invalid APEX page item identifier for set_item: {self.item_name!r}")
-            _validate_apex_ident(self.item_name, "APEX page item identifier for set_item")
+            validate_apex_ident(self.item_name, "APEX page item identifier for set_item")
 
 
 class ApexOfflineSyncResult(msgspec.Struct, frozen=True, kw_only=True):
@@ -326,7 +326,7 @@ class ApexFederatedSource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     format: Literal["parquet", "vortex", "arrow", "postgres", "oracle"] = "parquet"
 
     def __post_init__(self) -> None:
-        _validate_apex_ident(self.alias, "federated table alias")
+        validate_apex_ident(self.alias, "federated table alias")
 
 
 class ApexFederatedQuery:

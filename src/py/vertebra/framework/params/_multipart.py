@@ -20,13 +20,13 @@ import msgspec
 from vertebra._vertebra import parse_multipart_body
 from vertebra.framework.exceptions import PayloadTooLargeException
 from vertebra.framework.params.markers import (
-    _SEQUENCE_ORIGINS,
+    SEQUENCE_ORIGINS,
     ParamValidationError,
-    _allows_none,
-    _build_body_validation_error,
-    _is_sequence_type,
-    _pydantic_dec_hook,
-    _strip_wrappers,
+    allows_none,
+    build_body_validation_error,
+    is_sequence_type,
+    pydantic_dec_hook,
+    strip_wrappers,
 )
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import get_pydantic_type_adapter
@@ -107,7 +107,7 @@ class UploadFile:
 
 def is_multipart_upload_annotation(annotation: Any, seen: set[int] | None = None) -> bool:
     """Return True when ``annotation`` represents ``UploadFile`` or a container/model containing ``UploadFile``."""
-    unwrapped = _strip_wrappers(annotation)
+    unwrapped = strip_wrappers(annotation)
     if unwrapped is UploadFile:
         return True
     if seen is None:
@@ -120,7 +120,7 @@ def is_multipart_upload_annotation(annotation: Any, seen: set[int] | None = None
     origin = get_origin(unwrapped)
     if origin in (Union, types.UnionType):
         return any(is_multipart_upload_annotation(arg, seen) for arg in get_args(unwrapped) if arg is not type(None))
-    if origin in _SEQUENCE_ORIGINS:
+    if origin in SEQUENCE_ORIGINS:
         args = [arg for arg in get_args(unwrapped) if arg is not Ellipsis and arg is not type(None)]
         return bool(args) and any(is_multipart_upload_annotation(arg, seen) for arg in args)
     if isinstance(unwrapped, type) and (
@@ -218,9 +218,9 @@ class _MultipartPlan(msgspec.Struct, frozen=True):
                 return self.pyd_validator.validate_python(payload, strict=False)
             if self.is_pydantic_schema:
                 return get_pydantic_type_adapter(self.target_type).validate_python(payload, strict=False)
-            return msgspec.convert(payload, type=self.target_type, strict=False, dec_hook=_pydantic_dec_hook)
+            return msgspec.convert(payload, type=self.target_type, strict=False, dec_hook=pydantic_dec_hook)
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError) as exc:
-            raise _build_body_validation_error(exc) from exc
+            raise build_body_validation_error(exc) from exc
 
 
 def compile_multipart_plan(
@@ -231,8 +231,8 @@ def compile_multipart_plan(
 ) -> _MultipartPlan:
     """Precompile a ``_MultipartPlan`` resolving model field hints and validators once."""
     effective_limit = part_limit if part_limit is not None else 128
-    unwrapped = _strip_wrappers(target_type)
-    is_optional = optional or _allows_none(unwrapped)
+    unwrapped = strip_wrappers(target_type)
+    is_optional = optional or allows_none(unwrapped)
     non_none = _strip_none_from_union(unwrapped)
     kind = _classify_target_kind(non_none)
 
@@ -253,7 +253,7 @@ def compile_multipart_plan(
     elif kind == "model":
         field_hints = _resolve_model_field_hints(non_none)
         model_field_flags = {
-            name: (_is_sequence_type(hint), _expects_raw_bytes(hint)) for name, hint in field_hints.items()
+            name: (is_sequence_type(hint), _expects_raw_bytes(hint)) for name, hint in field_hints.items()
         }
         pyd_validator = get_pydantic_validator(non_none)
         is_pydantic_schema = pyd_validator is None and is_pydantic_schema_type(target_type)
@@ -288,10 +288,10 @@ def decode_multipart_body(
 
 def _strip_none_from_union(annotation: Any) -> Any:
     """Return the single non-None arm when ``annotation`` is ``T | None``, otherwise ``annotation``."""
-    stripped = _strip_wrappers(annotation)
+    stripped = strip_wrappers(annotation)
     origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        non_none = [_strip_wrappers(arg) for arg in get_args(stripped) if _strip_wrappers(arg) is not type(None)]
+        non_none = [strip_wrappers(arg) for arg in get_args(stripped) if strip_wrappers(arg) is not type(None)]
         if len(non_none) == 1:
             return non_none[0]
     return stripped
@@ -302,9 +302,9 @@ def _classify_target_kind(non_none: Any) -> _MultipartTargetKind:
     if non_none is UploadFile:
         return "single_file"
     origin = get_origin(non_none)
-    if origin in _SEQUENCE_ORIGINS:
+    if origin in SEQUENCE_ORIGINS:
         args = [arg for arg in get_args(non_none) if arg is not Ellipsis]
-        if len(args) == 1 and _strip_wrappers(args[0]) is UploadFile:
+        if len(args) == 1 and strip_wrappers(args[0]) is UploadFile:
             return "file_tuple" if origin is tuple else "file_list"
     if non_none is dict or non_none is Any or origin in _MAPPING_ORIGINS:
         return "mapping"
@@ -313,12 +313,12 @@ def _classify_target_kind(non_none: Any) -> _MultipartTargetKind:
 
 def _expects_raw_bytes(annotation: Any) -> bool:
     """Return True when ``annotation`` (or its non-None union arm) expects ``bytes`` or ``bytearray``."""
-    stripped = _strip_wrappers(annotation)
+    stripped = strip_wrappers(annotation)
     if stripped in _RAW_BYTES_TYPES:
         return True
     origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        non_none = [_strip_wrappers(arg) for arg in get_args(stripped) if _strip_wrappers(arg) is not type(None)]
+        non_none = [strip_wrappers(arg) for arg in get_args(stripped) if strip_wrappers(arg) is not type(None)]
         return bool(non_none) and all(arg in _RAW_BYTES_TYPES for arg in non_none)
     return False
 

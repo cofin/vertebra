@@ -15,12 +15,8 @@ from vertebra.extensions.sqlspec.leases import (
     quarantine_lease_async,
     release_lease_async,
 )
-from vertebra.extensions.sqlspec.provider._common import AsyncSQLSpecUpstream, _BaseSQLSpecProvider
-from vertebra.extensions.sqlspec.provider.arrow import (
-    _ProviderStream,
-    _unlink_arrow_shm,
-    _write_vtbarrow_cursor,
-)
+from vertebra.extensions.sqlspec.provider._common import AsyncSQLSpecUpstream, BaseSQLSpecProvider
+from vertebra.extensions.sqlspec.provider.arrow import ProviderStream, unlink_arrow_shm, write_vtbarrow_cursor
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
 from vertebra.utils.concurrency import SyncPool
@@ -31,7 +27,7 @@ __all__ = ("SQLSpecAsyncProvider",)
 _logger = logging.getLogger(__name__)
 
 
-class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
+class SQLSpecAsyncProvider(BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
     """Asynchronous host provider executing SQLSpec driver operations over pinned broker leases and Arrow SHM.
 
     Args:
@@ -107,7 +103,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         for key in keys:
             await self._release_session(key, in_tx=self._tx_state_for(key, False))
         for name, cursor in arrow_items:
-            await SyncPool.default().submit_async(_unlink_arrow_shm, name, cursor)
+            await SyncPool.default().submit_async(unlink_arrow_shm, name, cursor)
 
     async def _op_arrow_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release and unlink an active VTBARROW SHM segment referenced by request."""
@@ -259,7 +255,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         session = await self._ensure_session(key, request.pool_name)
         arrow_res = await session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
         arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
-        cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, arrow_data, columns=arrow_columns)
+        cursor = await SyncPool.default().submit_async(write_vtbarrow_cursor, arrow_data, columns=arrow_columns)
         in_tx = self._tx_state_for(key, request.in_tx)
         if not cursor.used_shm:
             return await SyncPool.default().submit_async(
@@ -314,13 +310,13 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         cursor = self._detach_arrow_buffer(shm_name, key=key)
         if cursor is None:
             return
-        await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name, cursor)
+        await SyncPool.default().submit_async(unlink_arrow_shm, shm_name, cursor)
 
     async def _release_lease_arrow_buffers(self, key: tuple[int, int]) -> None:
         """Asynchronously release and unlink every VTBARROW SHM segment tied to a lease."""
         items = self._pop_lease_arrow_items(key)
         for shm_name, cursor in items:
-            await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name, cursor)
+            await SyncPool.default().submit_async(unlink_arrow_shm, shm_name, cursor)
 
     async def _release_session(self, key: tuple[int, int], in_tx: bool) -> None:
         """Release a pinned session asynchronously, quarantining on rollback or context-exit error."""
@@ -377,7 +373,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows) if rowcount is None else rowcount
         if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
-            cursor = await SyncPool.default().submit_async(_write_vtbarrow_cursor, rows, columns=columns)
+            cursor = await SyncPool.default().submit_async(write_vtbarrow_cursor, rows, columns=columns)
             return self._build_spilled_select_response(
                 request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions, rows=rows
             )
@@ -386,7 +382,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         )
 
     @staticmethod
-    async def _close_stream_handle(stream: _ProviderStream) -> None:
+    async def _close_stream_handle(stream: ProviderStream) -> None:
         """Close the underlying asynchronous stream handle without raising."""
         stream.closed = True
         if stream.stream_obj is not None:
@@ -400,7 +396,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
 
     async def _read_stream_chunk(
         self,
-        stream: _ProviderStream,
+        stream: ProviderStream,
         batch_size: int,
     ) -> tuple[list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the next batch_size chunk from an open asynchronous stream."""
@@ -416,7 +412,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
 
     async def _prime_stream(
         self,
-        stream: _ProviderStream,
+        stream: ProviderStream,
         chunk_rows: int,
     ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the initial chunk from a newly opened asynchronous stream and register or close it."""
@@ -442,7 +438,7 @@ class SQLSpecAsyncProvider(_BaseSQLSpecProvider[AsyncSQLSpecUpstream]):
         """Open a paged asynchronous SQLSpec row stream and return the first chunk."""
         stream_id = self._allocate_stream_id()
         stream_obj = session.select_stream(*self._prepare_sql_args(sql, params), chunk_size=chunk_rows)
-        stream = _ProviderStream(
+        stream = ProviderStream(
             stream_id=stream_id,
             lease_key=key,
             chunk_rows=chunk_rows,

@@ -26,7 +26,7 @@ from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.framework.routing.router import Route
 from vertebra.server.dispatch.exceptions import mark_observation_before_send
-from vertebra.utils.lifecycle import LameDuckController, _thread_shard_index
+from vertebra.utils.lifecycle import LameDuckController, thread_shard_index
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -319,7 +319,7 @@ class ZPagesRegistry:
 
     def record_rpc(self, method: str, *, ok: bool = True) -> None:
         """Record an RPC or route invocation for /rpcz using thread-striped shard locks."""
-        shard_lock, shard_stats = self._rpc_shards[_thread_shard_index(_RPC_SHARD_MASK)]
+        shard_lock, shard_stats = self._rpc_shards[thread_shard_index(_RPC_SHARD_MASK)]
         with shard_lock:
             counts = shard_stats.get(method)
             if counts is None:
@@ -386,7 +386,7 @@ class ZPagesRegistry:
         loops_mod = ensure_module("vertebra.server.loops")
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
-        probe_name: str = loops_mod._TASKZ_PROBE_TASK_NAME
+        probe_name: str = loops_mod.TASKZ_PROBE_TASK_NAME
         caller_loop = self._running_loop_or_none()
         entries = self._collect_loop_targets(caller_loop)
 
@@ -434,7 +434,7 @@ class ZPagesRegistry:
         loops_mod = ensure_module("vertebra.server.loops")
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
-        probe_name: str = loops_mod._TASKZ_PROBE_TASK_NAME
+        probe_name: str = loops_mod.TASKZ_PROBE_TASK_NAME
         caller_loop = self._running_loop_or_none()
         entries = self._collect_loop_targets(caller_loop)
 

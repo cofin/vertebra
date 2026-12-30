@@ -7,6 +7,7 @@ import pytest
 from vertebra._vertebra import Request, Response
 from vertebra.framework.config import AppConfig
 from vertebra.framework.exceptions import (
+    AsyncErrorStub,
     BadRequestException,
     HTTPException,
     NotFoundException,
@@ -21,7 +22,6 @@ from vertebra.framework.problem_details import (
     create_problem_details_response,
 )
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.server.responses import _AsyncErrorStub
 from vertebra.utils.serializers import decode_json
 
 
@@ -383,5 +383,5 @@ def test_problem_details_type_encoders_and_header_precedence() -> None:
     assert _header_list_for(custom_ct_resp, "content-type") == ["application/vnd.billing.problem+json"]
     assert _header_map(custom_ct_resp)["x-service"] == "billing"
 
-    stub_resp = create_problem_details_response(_AsyncErrorStub(request_id=77), custom_ct_exc)
+    stub_resp = create_problem_details_response(AsyncErrorStub(request_id=77), custom_ct_exc)
     assert stub_resp.request_id == 77

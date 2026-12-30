@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.db.driver import InterfaceError, NotificationEvent, ProgrammingError
 from vertebra.db.driver.resp_notify import (
-    _AsyncRESPNotificationSource,
-    _RESPNotifyConfig,
-    _SubOpName,
-    _SyncRESPNotificationSource,
+    AsyncRESPNotificationSource,
+    RESPNotifyConfig,
+    SubOpName,
+    SyncRESPNotificationSource,
 )
 from vertebra.utils.module_loader import ensure_module
 
@@ -34,12 +34,12 @@ __all__ = (
 )
 
 
-class RedisNotifyConfig(_RESPNotifyConfig, frozen=True, gc=False, kw_only=True):
+class RedisNotifyConfig(RESPNotifyConfig, frozen=True, gc=False, kw_only=True):
     """Redis Pub/Sub notification configuration."""
 
 
 class SyncRedisNotificationSource(
-    _SyncRESPNotificationSource[
+    SyncRESPNotificationSource[
         "SyncRedisDriver",
         RedisNotifyConfig,
         "SyncRedisClient",
@@ -75,7 +75,7 @@ class SyncRedisNotificationSource(
 
 
 class AsyncRedisNotificationSource(
-    _AsyncRESPNotificationSource[
+    AsyncRESPNotificationSource[
         "AsyncRedisDriver",
         RedisNotifyConfig,
         "AsyncRedisClient",
@@ -192,7 +192,7 @@ class AsyncRedisNotificationSource(
     async def _dispatch_listener_op(
         self,
         listener: "AsyncRedisListener",
-        op_name: _SubOpName,
+        op_name: SubOpName,
         items: list[str],
     ) -> None:
         """Submit a Redis pub/sub mutation through notifier_fd completions or thread fallback."""

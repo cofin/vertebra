@@ -2,20 +2,12 @@
 
 from typing import TYPE_CHECKING, Any
 
+from vertebra.db.driver import resp as resp_driver
 from vertebra.db.driver.resp import (
     HASH_SLOT_COUNT,
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
-)
-from vertebra.db.driver.resp import (
-    crc16_xmodem as _shared_crc16_xmodem,
-)
-from vertebra.db.driver.resp import (
-    hash_slot as _shared_hash_slot,
-)
-from vertebra.db.driver.resp import (
-    parse_cluster_redirect as _shared_parse_cluster_redirect,
 )
 from vertebra.typing import ImproperConfigurationError
 
@@ -30,7 +22,6 @@ __all__ = (
     "ClusterRedirect",
     "PubSubMessage",
     "RedisCore",
-    "_reject_memory_url",
     "build_redis_client_kwargs",
     "crc16_xmodem",
     "hash_slot",
@@ -44,17 +35,17 @@ class RedisCore:
     @staticmethod
     def crc16_xmodem(data: bytes | bytearray | memoryview | str) -> int:
         """Compute CRC16-XMODEM (polynomial 0x1021, initial value 0x0000) for Redis Cluster."""
-        return _shared_crc16_xmodem(data, native_module="vertebra.db.adapters.redis._native")
+        return resp_driver.crc16_xmodem(data, native_module="vertebra.db.adapters.redis._native")
 
     @staticmethod
     def hash_slot(key: str | bytes) -> int:
         """Compute the Redis Cluster hash slot (0..16383) for a given key string or bytes."""
-        return _shared_hash_slot(key, native_module="vertebra.db.adapters.redis._native")
+        return resp_driver.hash_slot(key, native_module="vertebra.db.adapters.redis._native")
 
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Redis Cluster MOVED or ASK redirection error."""
-        return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.redis._native")
+        return resp_driver.parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.redis._native")
 
 
 def build_redis_client_kwargs(
@@ -105,7 +96,7 @@ def _normalize_nodes(nodes: "Sequence[tuple[str, int] | str]") -> list[tuple[str
     ]
 
 
-def _reject_memory_url(url: str) -> None:
+def reject_memory_url(url: str) -> None:
     """Validate that the given URL is a supported Redis scheme."""
     if url.startswith("memory://"):
         msg = "Redis driver does not support memory:// URLs"

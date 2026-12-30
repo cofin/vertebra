@@ -18,8 +18,8 @@ from vertebra._vertebra import (
     Response,
     TopicSubscription,
 )
-from vertebra.framework.exceptions import _UnrenderableMediaTypeError
-from vertebra.server.routing.compiled import _is_loaded_instance
+from vertebra.framework.exceptions import UnrenderableMediaTypeError
+from vertebra.server.routing.compiled import is_loaded_instance
 from vertebra.utils.serializers import (
     JSONSerializer,
     encode_json_bytes_with_encoders,
@@ -30,36 +30,14 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.background import BackgroundResponse
     from vertebra.storage.streaming import StreamingStorageResponse
 
-__all__ = (
-    "_DEFAULT_CONTENT_TYPE",
-    "_DEFAULT_JSON_ENCODE",
-    "_DIRECT_SUBMIT_TYPES",
-    "_JSON_CONTENT_TYPE_COMPACT",
-    "_JSON_MEDIA_TYPE",
-    "_PLAIN_RETURN_TYPES",
-    "_RAW_BUFFER_TYPES",
-    "_TEXT_MEDIA_TYPE",
-    "ResponseContentType",
-    "TypeEncoders",
-    "_apply_content_type",
-    "_build_response_content_type",
-    "_encode_content_type_header",
-    "_is_arrow_cursor",
-    "_is_background_response",
-    "_is_potential_special_return",
-    "_is_streaming_storage_response",
-    "_is_valid_response_headers",
-    "_media_type_content_type",
-    "_normalize_header_pairs",
-    "_to_str_header_pairs",
-)
-_JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
+__all__ = ("ResponseContentType", "TypeEncoders")
+JSON_CONTENT_TYPE_COMPACT = b"\x0ccontent-type\x10\x00application/json"
 
-_RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
+RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 
-_PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
+PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, memoryview, str, Response)
 
-_DIRECT_SUBMIT_TYPES: Final = (
+DIRECT_SUBMIT_TYPES: Final = (
     RawJsonResponse,
     RawMsgPackResponse,
     RustArrowCursor,
@@ -67,9 +45,9 @@ _DIRECT_SUBMIT_TYPES: Final = (
     GrpcResponseStream,
 )
 
-_DEFAULT_JSON_ENCODE: Final = JSONSerializer.default().encode_bytes
+DEFAULT_JSON_ENCODE: Final = JSONSerializer.default().encode_bytes
 
-_JSON_MEDIA_TYPE: Final = "application/json"
+JSON_MEDIA_TYPE: Final = "application/json"
 
 _JSON_MEDIA_TYPE_PATTERN: Final = re.compile(r"^application/(?:.+\+)?json")
 
@@ -77,7 +55,7 @@ _MSGPACK_MEDIA_TYPE: Final = "application/x-msgpack"
 
 _MSGPACK_MEDIA_TYPES: Final[frozenset[str]] = frozenset({_MSGPACK_MEDIA_TYPE, "application/vnd.msgpack"})
 
-_TEXT_MEDIA_TYPE: Final = "text/plain"
+TEXT_MEDIA_TYPE: Final = "text/plain"
 
 type TypeEncoders = Mapping[Any, Callable[[Any], Any]] | None
 
@@ -93,7 +71,7 @@ class ResponseContentType(msgspec.Struct, frozen=True):
     """Compact-encoded ``raw`` header for the batched raw submit path."""
     encode: BodyEncoder | None = None
     """Body encoder for results other than ``str`` and bytes; ``None`` encodes them as JSON."""
-    encoded_header: bytes = _JSON_CONTENT_TYPE_COMPACT
+    encoded_header: bytes = JSON_CONTENT_TYPE_COMPACT
     """Compact-encoded header for results other than ``str`` and bytes."""
 
     def encode_body(self, raw: Any, type_encoders: TypeEncoders) -> bytes:
@@ -102,10 +80,10 @@ class ResponseContentType(msgspec.Struct, frozen=True):
             return self.encode(raw, type_encoders)
         if type_encoders:
             return encode_json_bytes_with_encoders(raw, type_encoders)
-        return _DEFAULT_JSON_ENCODE(raw)
+        return DEFAULT_JSON_ENCODE(raw)
 
 
-_DEFAULT_CONTENT_TYPE: Final = ResponseContentType()
+DEFAULT_CONTENT_TYPE: Final = ResponseContentType()
 
 
 def _encode_content_type_header(value: str) -> bytes:
@@ -114,7 +92,7 @@ def _encode_content_type_header(value: str) -> bytes:
     return b"\x0ccontent-type" + len(encoded).to_bytes(2, "little") + encoded
 
 
-def _build_response_content_type(raw: str, encode: BodyEncoder | None = None) -> ResponseContentType:
+def build_response_content_type(raw: str, encode: BodyEncoder | None = None) -> ResponseContentType:
     """Build route content types sending ``raw`` for every result.
 
     Args:
@@ -129,11 +107,11 @@ def _build_response_content_type(raw: str, encode: BodyEncoder | None = None) ->
         raw=raw,
         raw_header=header,
         encode=encode,
-        encoded_header=_JSON_CONTENT_TYPE_COMPACT if encode is None else header,
+        encoded_header=JSON_CONTENT_TYPE_COMPACT if encode is None else header,
     )
 
 
-def _media_type_content_type(media_type: str) -> ResponseContentType:
+def media_type_content_type(media_type: str) -> ResponseContentType:
     """Build route content types for a ``media_type``, choosing the body encoder Litestar 2.x uses.
 
     ``str`` results are sent UTF-8 encoded and byte results unchanged under every media type. Other
@@ -156,10 +134,10 @@ def _media_type_content_type(media_type: str) -> ResponseContentType:
     elif media_type.startswith("text/"):
         resolved_content_type = f"{media_type}; charset=utf-8"
         encode = functools.partial(_encode_text_body, resolved_content_type)
-        return _build_response_content_type(resolved_content_type, encode)
+        return build_response_content_type(resolved_content_type, encode)
     else:
         encode = functools.partial(_reject_body, media_type)
-    return _build_response_content_type(media_type, encode)
+    return build_response_content_type(media_type, encode)
 
 
 def _encode_msgpack_body(raw: Any, type_encoders: TypeEncoders) -> bytes:
@@ -186,10 +164,10 @@ def _reject_body(resolved_content_type: str, raw: Any, type_encoders: TypeEncode
     """
     del type_encoders
     msg = f"unsupported media_type {resolved_content_type} for content {raw!r}"
-    raise _UnrenderableMediaTypeError(msg, response_content_type=resolved_content_type)
+    raise UnrenderableMediaTypeError(msg, response_content_type=resolved_content_type)
 
 
-def _apply_content_type(
+def apply_content_type(
     raw: Any,
     request_id: int,
     status_code: int,
@@ -227,7 +205,7 @@ def _apply_content_type(
         encode is not None
         and not isinstance(raw, Response)
         and not inspect.isgenerator(raw)
-        and not _is_potential_special_return(raw)
+        and not is_potential_special_return(raw)
     ):
         return Response(
             status=status_code,
@@ -238,7 +216,7 @@ def _apply_content_type(
     return raw
 
 
-def _is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
+def is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
     """Return True when ``raw`` is a ``BackgroundResponse`` without eagerly importing queues."""
     if not isinstance(raw, msgspec.Struct):
         return False
@@ -249,37 +227,37 @@ def _is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
     return isinstance(bg_cls, type) and isinstance(raw, bg_cls)
 
 
-def _is_streaming_storage_response(raw: Any) -> TypeGuard["StreamingStorageResponse"]:
+def is_streaming_storage_response(raw: Any) -> TypeGuard["StreamingStorageResponse"]:
     """Return True when ``raw`` is a ``StreamingStorageResponse`` without eagerly importing storage."""
     if not isinstance(raw, msgspec.Struct):
         return False
-    return _is_loaded_instance(raw, "vertebra.storage.streaming", "StreamingStorageResponse")
+    return is_loaded_instance(raw, "vertebra.storage.streaming", "StreamingStorageResponse")
 
 
-def _is_arrow_cursor(raw: Any) -> bool:
+def is_arrow_cursor(raw: Any) -> bool:
     """Return True when ``raw`` is a Python ``ArrowCursor`` without eagerly importing ``vertebra.db``."""
-    return _is_loaded_instance(raw, "vertebra.db.arrow", "ArrowCursor")
+    return is_loaded_instance(raw, "vertebra.db.arrow", "ArrowCursor")
 
 
-def _is_potential_special_return(raw: Any) -> bool:
+def is_potential_special_return(raw: Any) -> bool:
     """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, background, or tuple response."""
-    if raw is None or isinstance(raw, _PLAIN_RETURN_TYPES):
+    if raw is None or isinstance(raw, PLAIN_RETURN_TYPES):
         return False
-    if isinstance(raw, _DIRECT_SUBMIT_TYPES):
+    if isinstance(raw, DIRECT_SUBMIT_TYPES):
         return True
     if isinstance(raw, msgspec.Struct):
-        return _is_background_response(raw) or getattr(type(raw), "to_fastpath_tuple", None) is not None
+        return is_background_response(raw) or getattr(type(raw), "to_fastpath_tuple", None) is not None
     if dataclasses.is_dataclass(raw):
         return False
     return (
-        _is_arrow_cursor(raw)
+        is_arrow_cursor(raw)
         or isinstance(raw, tuple | AsyncIterable)
         or hasattr(raw, "status_code")
         or hasattr(raw, "status")
     )
 
 
-def _is_valid_response_headers(headers: Any) -> bool:
+def is_valid_response_headers(headers: Any) -> bool:
     """Return True if headers is None, a Mapping, or a 2-tuple header sequence."""
     if headers is None or isinstance(headers, Mapping):
         return True
@@ -294,7 +272,7 @@ def _is_valid_response_headers(headers: Any) -> bool:
     return False
 
 
-def _normalize_header_pairs(headers: Any) -> list[tuple[bytes, bytes]]:
+def normalize_header_pairs(headers: Any) -> list[tuple[bytes, bytes]]:
     """Normalize a mapping or header tuple sequence into raw latin-1 byte pairs."""
     if headers is None:
         return []
@@ -307,6 +285,6 @@ def _normalize_header_pairs(headers: Any) -> list[tuple[bytes, bytes]]:
     return pairs
 
 
-def _to_str_header_pairs(byte_pairs: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
+def to_str_header_pairs(byte_pairs: list[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
     """Convert raw byte header pairs into latin-1 string pairs for native Response."""
     return [(k.decode("latin-1"), v.decode("latin-1")) for k, v in byte_pairs]

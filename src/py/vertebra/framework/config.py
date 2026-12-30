@@ -25,13 +25,7 @@ if TYPE_CHECKING:
     from vertebra.server.offload import JwksOffloadSpec, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
-__all__ = (
-    "AppConfig",
-    "CrossOriginIsolationMode",
-    "CrossOriginIsolationPolicy",
-    "_isolation_path",
-    "_path_in_scope",
-)
+__all__ = ("AppConfig", "CrossOriginIsolationMode", "CrossOriginIsolationPolicy")
 
 type CrossOriginIsolationMode = Literal["off", "require-corp", "credentialless"]
 

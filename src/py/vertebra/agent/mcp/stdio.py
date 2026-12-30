@@ -17,10 +17,10 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.mcp.client.models import sse_events
 from vertebra.agent.stdio import (
     RequestIdKey,
-    _default_stdout_writer,
-    _extract_request_key,
-    _oversized_frame_error_bytes,
-    _read_bounded_binary_line,
+    default_stdout_writer,
+    extract_request_key,
+    oversized_frame_error_bytes,
+    read_bounded_binary_line,
 )
 from vertebra.utils.concurrency import CancelScope, TaskGroup, checkpoint, run_sync
 from vertebra.utils.serializers import decode_json
@@ -44,7 +44,7 @@ async def run_stdio_server(
     """Read newline-delimited JSON-RPC frames incrementally and dispatch concurrently."""
     service.require_python_streams()
     session_context = context if context is not None else AgentContext(session_id=f"stdio-{uuid.uuid4().hex}")
-    write_fn = stdout if stdout is not None else _default_stdout_writer
+    write_fn = stdout if stdout is not None else default_stdout_writer
     write_lock = asyncio.Lock()
     active_scopes: dict[RequestIdKey, CancelScope] = {}
     relay_started = False
@@ -75,7 +75,7 @@ async def run_stdio_server(
 
         async def _dispatch_frame(line: bytes, decoded: Any) -> None:
             nonlocal relay_started, created_session_id, created_owner_id
-            req_key = _extract_request_key(decoded)
+            req_key = extract_request_key(decoded)
             resp: bytes | None = None
             async with CancelScope() as scope:
                 if req_key is not None:
@@ -104,7 +104,7 @@ async def run_stdio_server(
             if not line:
                 return
             if len(line) > max_message_bytes:
-                await _write_locked(_oversized_frame_error_bytes(max_message_bytes))
+                await _write_locked(oversized_frame_error_bytes(max_message_bytes))
                 return
 
             decoded: Any = None
@@ -135,7 +135,7 @@ async def run_stdio_server(
             else:
                 while True:
                     raw_line, truncated = await run_sync(
-                        _read_bounded_binary_line,
+                        read_bounded_binary_line,
                         sys.stdin.buffer,
                         max_message_bytes,
                     )

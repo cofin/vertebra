@@ -14,10 +14,10 @@ import pytest
 import vertebra._vertebra as _native
 from vertebra._vertebra import (
     LeaseBroker,
-    _reset_transport_mode,
     discovery_publish,
     discovery_withdraw,
     init_transport,
+    reset_transport_mode,
     sse_drain_detached,
 )
 from vertebra.server.channels import pubsub_publish
@@ -25,9 +25,9 @@ from vertebra.server.channels import pubsub_publish
 
 @pytest.fixture(autouse=True)
 def _reset_transport_mode_fixture() -> Any:
-    _reset_transport_mode()
+    reset_transport_mode()
     yield
-    _reset_transport_mode()
+    reset_transport_mode()
 
 
 _SHM_PUBSUB_CHANNEL: Final[str] = "__vtb_pubsub__"

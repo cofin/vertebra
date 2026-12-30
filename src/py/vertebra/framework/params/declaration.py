@@ -15,18 +15,16 @@ from msgspec.inspect import is_struct_type
 
 from vertebra.di.core import Dependency
 from vertebra.framework.params.markers import (
-    _DEFAULT_BODY_MEDIA_TYPE,
-    _SEQUENCE_ORIGINS,
+    DEFAULT_BODY_MEDIA_TYPE,
+    SEQUENCE_ORIGINS,
     BodyKwarg,
+    Location,
     ParamConflictError,
     ParameterKwarg,
     ParameterLocation,
     RawBody,
-    _allows_none,
-    _ascii_lower,
-    _is_sequence_type,
-    _Location,
-    _SkipValidation,
+    SkipValidationMarker,
+    ascii_lower,
 )
 from vertebra.typing import Empty, EmptyType
 from vertebra.utils.module_loader import import_optional
@@ -36,13 +34,7 @@ if TYPE_CHECKING:
 
     from vertebra.framework.params.markers import ParamKey
 
-__all__ = (
-    "ParamDeclaration",
-    "_allows_none",
-    "_attach_merged_meta",
-    "_is_sequence_type",
-    "extract_param_declaration",
-)
+__all__ = ("ParamDeclaration", "extract_param_declaration")
 
 
 class ParamDeclaration(msgspec.Struct, frozen=True):
@@ -81,7 +73,7 @@ class ParamDeclaration(msgspec.Struct, frozen=True):
     def __post_init__(self) -> None:
         """Normalize wire_name casing for headers and canonical body key."""
         if self.location == "header":
-            normalized = _ascii_lower(self.wire_name)
+            normalized = ascii_lower(self.wire_name)
             if normalized != self.wire_name:
                 msgspec.structs.force_setattr(self, "wire_name", normalized)
         elif self.location == "body" and self.wire_name != "body":
@@ -119,7 +111,7 @@ def extract_param_declaration(
         raise ParamConflictError(msg)
 
     if extra_meta is not None:
-        base_type = _attach_merged_meta(base_type, extra_meta)
+        base_type = attach_merged_meta(base_type, extra_meta)
 
     is_raw_body = base_type is RawBody
     has_explicit_marker = loc_marker is not None or param_marker is not None or body_marker is not None or is_raw_body
@@ -162,7 +154,7 @@ def extract_param_declaration(
         multipart_form_part_limit = body_marker.multipart_form_part_limit if body_marker is not None else None
     elif explicit_loc == "header":
         location = "header"
-        wire_name = _ascii_lower(explicit_name if explicit_name is not None else name.replace("_", "-"))
+        wire_name = ascii_lower(explicit_name if explicit_name is not None else name.replace("_", "-"))
         constraints = param_marker
     elif explicit_loc is not None:
         location = explicit_loc
@@ -183,7 +175,7 @@ def extract_param_declaration(
     elif _is_structured_body_type(base_type):
         location = "body"
         wire_name = "body"
-        media_type = _DEFAULT_BODY_MEDIA_TYPE
+        media_type = DEFAULT_BODY_MEDIA_TYPE
     elif _is_implicit_query_type(base_type):
         location = "query"
         wire_name = name
@@ -317,7 +309,7 @@ def _merge_msgspec_meta(first: msgspec.Meta | None, second: msgspec.Meta | None)
     return msgspec.Meta(**merged_kwargs)
 
 
-def _attach_merged_meta(annotation: Any, extra_meta: msgspec.Meta | None) -> Any:
+def attach_merged_meta(annotation: Any, extra_meta: msgspec.Meta | None) -> Any:
     """Fold existing ``Meta``/``annotated_types`` metadata with ``extra_meta`` into one ``Annotated`` layer."""
     cursor = annotation
     merged_meta: msgspec.Meta | None = None
@@ -343,7 +335,7 @@ def _attach_merged_meta(annotation: Any, extra_meta: msgspec.Meta | None) -> Any
         args = get_args(cursor)
         non_none = [arg for arg in args if arg is not type(None)]
         if len(non_none) == 1 and len(non_none) < len(args):
-            wrapped_arm = _attach_merged_meta(non_none[0], merged_meta)
+            wrapped_arm = attach_merged_meta(non_none[0], merged_meta)
             rebuilt = wrapped_arm | None
             if other_non_meta:
                 return Annotated[(rebuilt, *other_non_meta)]
@@ -421,7 +413,7 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
                     else:
                         arm_other.append(item)
             arm_target = Annotated[(arm_base, *arm_other)] if arm_other else arm_base
-            normalized_arms.append(_attach_merged_meta(arm_target, arm_meta))
+            normalized_arms.append(attach_merged_meta(arm_target, arm_meta))
         rebuilt: Any = normalized_arms[0]
         for arm in normalized_arms[1:]:
             rebuilt = rebuilt | arm
@@ -436,21 +428,21 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
 def _extract_annotation_markers(
     name: str,
     metadata: tuple[Any, ...],
-) -> tuple[_Location | None, ParameterKwarg | None, BodyKwarg | None, bool, msgspec.Meta | None] | None:
+) -> tuple[Location | None, ParameterKwarg | None, BodyKwarg | None, bool, msgspec.Meta | None] | None:
     if any(isinstance(item, Dependency) for item in metadata):
         return None
 
-    loc_marker: _Location | None = None
+    loc_marker: Location | None = None
     param_marker: ParameterKwarg | None = None
     body_marker: BodyKwarg | None = None
     skip_validation = False
     extra_meta: msgspec.Meta | None = None
 
     for item in metadata:
-        if isinstance(item, _SkipValidation):
+        if isinstance(item, SkipValidationMarker):
             skip_validation = True
             continue
-        if isinstance(item, _Location):
+        if isinstance(item, Location):
             if loc_marker is not None:
                 if loc_marker.location != item.location:
                     msg = f"Parameter {name!r} declares conflicting locations {loc_marker.location!r} and {item.location!r}"
@@ -462,7 +454,7 @@ def _extract_annotation_markers(
                 ):
                     msg = f"Parameter {name!r} declares conflicting media types {loc_marker.media_type!r} and {item.media_type!r}"
                     raise ParamConflictError(msg)
-                loc_marker = _Location(loc_marker.location, loc_marker.media_type or item.media_type)
+                loc_marker = Location(loc_marker.location, loc_marker.media_type or item.media_type)
             else:
                 loc_marker = item
             continue
@@ -491,7 +483,7 @@ def _extract_annotation_markers(
 def _validate_marker_combinations(
     name: str,
     *,
-    loc_marker: _Location | None,
+    loc_marker: Location | None,
     param_marker: ParameterKwarg | None,
     body_marker: BodyKwarg | None,
     is_raw_body: bool,
@@ -626,7 +618,7 @@ def _is_implicit_query_type(annotation: Any) -> bool:
     if origin in (Union, types.UnionType):
         non_none = [arg for arg in get_args(stripped) if _strip_annotated(arg) is not type(None)]
         return bool(non_none) and all(_is_implicit_query_type(arg) for arg in non_none)
-    if origin in _SEQUENCE_ORIGINS:
+    if origin in SEQUENCE_ORIGINS:
         args = get_args(stripped)
         return bool(args) and all(_is_implicit_query_type(arg) for arg in args if arg is not Ellipsis)
     return False

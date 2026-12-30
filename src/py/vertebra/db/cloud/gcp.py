@@ -11,14 +11,14 @@ from enum import IntEnum
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import parse_qs, urlparse
 
-from vertebra._vertebra import encode_alloydb_metadata_exchange as _native_encode_alloydb_metadata_exchange
+from vertebra._vertebra import encode_alloydb_metadata_exchange
 from vertebra.db.cloud._common import (
     DEFAULT_CONNECTOR_RETRY_COUNT,
     DEFAULT_CONNECTOR_RETRY_DELAY,
     DEFAULT_CONNECTOR_RETRY_MAX_DELAY,
     VALID_GCP_IP_TYPES,
+    BaseGCPDialer,
     EphemeralCertBundle,
-    _BaseGCPDialer,
     generate_ephemeral_keypair,
     parse_connector_retry_query_overrides,
     validate_connector_retry_config,
@@ -137,7 +137,7 @@ class AlloyDBConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
         return ("alloydb", self.instance_uri)
 
 
-class _BaseAlloyDBDialer(_BaseGCPDialer):
+class _BaseAlloyDBDialer(BaseGCPDialer):
     """Base zero-sidecar AlloyDB mTLS dialer foundation."""
 
     _connector_name: ClassVar[str] = "alloydb"
@@ -167,7 +167,7 @@ class _BaseAlloyDBDialer(_BaseGCPDialer):
     ) -> bytes:
         """Encode a 4-byte big-endian length-prefixed AlloyDB MetadataExchangeRequest protobuf frame."""
         mode = AlloyDBAuthType(auth_type)
-        return _native_encode_alloydb_metadata_exchange(user_agent, oauth2_token, mode == AlloyDBAuthType.IAM)
+        return encode_alloydb_metadata_exchange(user_agent, oauth2_token, mode == AlloyDBAuthType.IAM)
 
     @staticmethod
     def decode_metadata_exchange(frame: bytes) -> dict[str, Any]:
@@ -576,7 +576,7 @@ class CloudSQLConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
         return ("cloudsql", self.instance_connection_name)
 
 
-class _BaseCloudSQLDialer(_BaseGCPDialer):
+class _BaseCloudSQLDialer(BaseGCPDialer):
     """Base zero-sidecar Cloud SQL TLS 1.3 dialer foundation."""
 
     _connector_name: ClassVar[str] = "cloud_sql"

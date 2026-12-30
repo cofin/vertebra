@@ -6,7 +6,7 @@ from typing import Any
 
 import msgspec
 
-from vertebra.agent import confirmation as _confirmation
+from vertebra.agent import confirmation as confirmation_module
 from vertebra.agent.agents import Agent, AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
@@ -82,11 +82,11 @@ def seal_dangling_tool_calls(
 
 
 async def pending_ticket(
-    gate: _confirmation.AsyncConfirmationGate,
+    gate: confirmation_module.AsyncConfirmationGate,
     pending: AgentMessage | None,
     owner_id: str | None,
     session_id: str,
-) -> _confirmation.ConfirmationTicket | None:
+) -> confirmation_module.ConfirmationTicket | None:
     """Look up the confirmation ticket bound to a pending assistant message if owner and session match."""
     if pending is None or pending.pending_confirmation is None:
         return None
@@ -101,20 +101,20 @@ async def pending_ticket(
 
 
 async def confirm_step_calls(
-    gate: _confirmation.AsyncConfirmationGate,
+    gate: confirmation_module.AsyncConfirmationGate,
     active_agent: Agent,
     step_tool_calls: Sequence[ToolCall],
     *,
     tools_by_name: Mapping[str, Tool] | None = None,
     confirmation_token: str | None,
     retained_approvals: tuple[str, ...],
-    pending_ticket_obj: _confirmation.ConfirmationTicket | None,
+    pending_ticket_obj: confirmation_module.ConfirmationTicket | None,
     owner_id: str | None,
     session_id: str,
     context: AgentContext | None = None,
     forced_confirm_ids: Collection[str] = (),
     confirm_reasons: Mapping[str, str] | None = None,
-) -> tuple[_confirmation.ConfirmationTicket | None, tuple[str, ...]]:
+) -> tuple[confirmation_module.ConfirmationTicket | None, tuple[str, ...]]:
     """Consume approvals for every gated tool call in a step or issue the next pending ticket."""
     candidates = dict.fromkeys(retained_approvals)
     if confirmation_token is not None:
@@ -174,7 +174,7 @@ async def confirm_step_calls(
 
 
 async def authorize_step_calls(
-    gate: _confirmation.AsyncConfirmationGate,
+    gate: confirmation_module.AsyncConfirmationGate,
     state: TurnState,
     tools: Sequence[Tool],
     step_calls: list[ToolCall],

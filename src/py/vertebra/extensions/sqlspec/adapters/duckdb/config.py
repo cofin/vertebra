@@ -19,28 +19,30 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _is_unopened_native_driver,
-    _record_exit_exception,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+    is_unopened_native_driver,
+    record_exit_exception,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.text import quote_identifier, validate_identifier
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDuckDBDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDuckDBDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[DuckDBSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[DuckDBAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncDuckDBDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncDuckDBDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[DuckDBSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[DuckDBAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "DuckDBAsyncConfig",
@@ -247,7 +249,7 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
             reset_fn()
             return
         execute_fn = getattr(conn, "execute", None)
-        if not callable(execute_fn) or _is_unopened_native_driver(conn, check_closed=True):
+        if not callable(execute_fn) or is_unopened_native_driver(conn, check_closed=True):
             return
         primary_exc: BaseException | None = None
         if callable(getattr(conn, "select", None)):
@@ -256,14 +258,14 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                     execute_fn(stmt)
             except BaseException as exc:
                 _logger.debug("DuckDB temp macro cleanup failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB temp macro cleanup failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "DuckDB temp macro cleanup failed")
             for query, key, keyword in _DUCKDB_TEMP_OBJECT_QUERIES:
                 try:
                     for stmt in _collect_temp_object_drops(conn.select(query), key, keyword):
                         execute_fn(stmt)
                 except BaseException as exc:
                     _logger.debug("DuckDB temp %s cleanup failed", keyword.lower(), exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, exc, f"DuckDB temp {keyword.lower()} cleanup failed"
                     )
             baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
@@ -275,19 +277,19 @@ class DuckDBSyncConnectionContext(_SyncConnectionBase):
                         execute_fn(f"USE {quote_identifier(default_db)}")
                     except BaseException as exc:
                         _logger.debug("DuckDB default database restore failed", exc_info=True)
-                        primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB default database restore failed")
+                        primary_exc = record_exit_exception(primary_exc, exc, "DuckDB default database restore failed")
                 try:
                     for stmt in _collect_detach_statements(conn.select(_DUCKDB_DATABASES_SQL), names):
                         execute_fn(stmt)
                 except BaseException as exc:
                     _logger.debug("DuckDB database detach failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB database detach failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "DuckDB database detach failed")
         for stmt in _baseline_reset_statements(config):
             try:
                 execute_fn(stmt)
             except BaseException as exc:
                 _logger.debug("DuckDB reset statement failed (%s)", stmt, exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB reset statement failed ({stmt})")
+                primary_exc = record_exit_exception(primary_exc, exc, f"DuckDB reset statement failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
 
@@ -389,7 +391,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                 await shield_cleanup(res)
             return
         execute_fn = getattr(conn, "execute", None)
-        if not callable(execute_fn) or _is_unopened_native_driver(conn, check_closed=True):
+        if not callable(execute_fn) or is_unopened_native_driver(conn, check_closed=True):
             return
         primary_exc: BaseException | None = None
         if callable(getattr(conn, "select", None)):
@@ -403,7 +405,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                         await shield_cleanup(drop_res)
             except BaseException as exc:
                 _logger.debug("DuckDB async temp macro cleanup failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async temp macro cleanup failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "DuckDB async temp macro cleanup failed")
             for query, key, keyword in _DUCKDB_TEMP_OBJECT_QUERIES:
                 try:
                     rows = conn.select(query)
@@ -415,7 +417,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                             await shield_cleanup(drop_res)
                 except BaseException as exc:
                     _logger.debug("DuckDB async temp %s cleanup failed", keyword.lower(), exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, exc, f"DuckDB async temp {keyword.lower()} cleanup failed"
                     )
             baselines: dict[int, tuple[frozenset[str], str]] | None = getattr(config, "_baseline_databases", None)
@@ -429,7 +431,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                             await shield_cleanup(use_res)
                     except BaseException as exc:
                         _logger.debug("DuckDB async default database restore failed", exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, exc, "DuckDB async default database restore failed"
                         )
                 try:
@@ -442,7 +444,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                             await shield_cleanup(detach_res)
                 except BaseException as exc:
                     _logger.debug("DuckDB async database detach failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "DuckDB async database detach failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "DuckDB async database detach failed")
         for stmt in _baseline_reset_statements(config):
             try:
                 res = execute_fn(stmt)
@@ -450,7 +452,7 @@ class DuckDBAsyncConnectionContext(_AsyncConnectionBase):
                     await shield_cleanup(res)
             except BaseException as exc:
                 _logger.debug("DuckDB async reset statement failed (%s)", stmt, exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, f"DuckDB async reset statement failed ({stmt})")
+                primary_exc = record_exit_exception(primary_exc, exc, f"DuckDB async reset statement failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
 
@@ -459,7 +461,7 @@ class DuckDBSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `DuckDBSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DuckDBSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = DuckDBSyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
 
 
@@ -467,11 +469,11 @@ class DuckDBAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `DuckDBAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DuckDBAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = DuckDBAsyncConnectionContext
     _engine_label: ClassVar[str] = "DuckDB"
 
 
-class _DuckDBConfigMixin(_AdapterLifecycleMixin):
+class _DuckDBConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O DuckDB configuration, replica validation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:
@@ -822,7 +824,7 @@ def _baseline_registry_if_needed(conn: Any, config: Any) -> dict[int, tuple[froz
         baselines is None
         or id(conn) in baselines
         or not callable(getattr(conn, "select", None))
-        or _is_unopened_native_driver(conn, check_closed=True)
+        or is_unopened_native_driver(conn, check_closed=True)
     ):
         return None
     return baselines

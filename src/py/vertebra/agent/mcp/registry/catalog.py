@@ -24,7 +24,7 @@ from vertebra.agent.mcp.models import (
     ResourceEntry,
     ResourceTemplateEntry,
 )
-from vertebra.agent.mcp.transforms import ComponentCatalog, _compile_uri_template, coerce_tags, matches_tag_filter
+from vertebra.agent.mcp.transforms import ComponentCatalog, coerce_tags, compile_uri_template, matches_tag_filter
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 type ComponentKind = Literal["tool", "resource", "resource_template", "prompt"]
 type RegistryChangeKind = Literal["tools", "resources", "prompts"]
 type MCPAppAudience = Literal["host", "model", "app"]
-type _CompiledTemplate = tuple[re.Pattern[str], tuple[str, ...], ResourceTemplateEntry]
+type CompiledTemplate = tuple[re.Pattern[str], tuple[str, ...], ResourceTemplateEntry]
 
 _TEMPLATE_VARIABLE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 _MCP_APPS_REVISION = "2026-01-26"
@@ -53,19 +53,9 @@ _ANNOTATION_KEY_MAP: dict[str, str] = {
 }
 
 __all__ = (
-    "_TEMPLATE_VARIABLE",
     "ComponentKind",
     "MCPAppAudience",
     "RegistryChangeKind",
-    "_CompiledTemplate",
-    "_extract_component_tags",
-    "_merge_annotations",
-    "_normalize_component_kind",
-    "_normalize_mime_type",
-    "_prompt_digest_bytes",
-    "_resource_digest_bytes",
-    "_template_digest_bytes",
-    "_tool_digest_bytes",
     "a2ui_binding_for",
     "apps_binding_for",
     "catalog_fingerprint",
@@ -96,7 +86,7 @@ def apps_binding_for(
             *[res.mimeType for res in catalog.resources.values() if res.uri.startswith("ui://")],
             *[entry.mimeType for entry in catalog.resource_templates.values() if entry.uriTemplate.startswith("ui://")],
         )
-    if UI_MIME_TYPE not in {_normalize_mime_type(mime) for mime in configured_mime_types}:
+    if UI_MIME_TYPE not in {normalize_mime_type(mime) for mime in configured_mime_types}:
         return None
     return ExtensionBinding(
         identifier=UI_EXTENSION,
@@ -152,7 +142,7 @@ def a2ui_binding_for(
         return None
     if enabled is None:
         has_configured_mime = configured_mime_types is not None and (
-            A2UI_MIME_TYPE in {_normalize_mime_type(mime) for mime in configured_mime_types}
+            A2UI_MIME_TYPE in {normalize_mime_type(mime) for mime in configured_mime_types}
         )
         if not has_configured_mime and not registry.has_a2ui_surface():
             return None
@@ -241,25 +231,25 @@ def project_mcp_tool_for(
 
 def validate_ui_links_for(registry: "ToolRegistry", *, allowed_mime_types: Sequence[str] = (UI_MIME_TYPE,)) -> None:
     """Verify all ``ui://`` and ``a2ui://`` resources and tool UI links resolve with allowed MIME types."""
-    allowed = {_normalize_mime_type(mime) for mime in allowed_mime_types if mime.strip()}
+    allowed = {normalize_mime_type(mime) for mime in allowed_mime_types if mime.strip()}
     catalog = resolve_effective_view(registry)
 
     for res in catalog.resources.values():
-        if res.uri.startswith("ui://") and _normalize_mime_type(res.mimeType) not in allowed:
+        if res.uri.startswith("ui://") and normalize_mime_type(res.mimeType) not in allowed:
             raise ImproperConfigurationError(
                 f"UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
             )
-        if res.uri.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(res.mimeType) != A2UI_MIME_TYPE:
+        if res.uri.startswith(A2UI_URI_PREFIX) and normalize_mime_type(res.mimeType) != A2UI_MIME_TYPE:
             raise ImproperConfigurationError(
                 f"A2UI resource {res.uri!r} has disallowed mimeType {res.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
             )
 
     for tmpl in catalog.resource_templates.values():
-        if tmpl.uriTemplate.startswith("ui://") and _normalize_mime_type(tmpl.mimeType) not in allowed:
+        if tmpl.uriTemplate.startswith("ui://") and normalize_mime_type(tmpl.mimeType) not in allowed:
             raise ImproperConfigurationError(
                 f"UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
             )
-        if tmpl.uriTemplate.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(tmpl.mimeType) != A2UI_MIME_TYPE:
+        if tmpl.uriTemplate.startswith(A2UI_URI_PREFIX) and normalize_mime_type(tmpl.mimeType) != A2UI_MIME_TYPE:
             raise ImproperConfigurationError(
                 f"A2UI resource template {tmpl.uriTemplate!r} has disallowed mimeType {tmpl.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
             )
@@ -280,7 +270,7 @@ def validate_ui_links_for(registry: "ToolRegistry", *, allowed_mime_types: Seque
                 target = matched[0] if matched is not None else None
             if target is None:
                 raise ImproperConfigurationError(f"Tool {spec.name!r} references missing UI resource {raw_uri!r}")
-            if _normalize_mime_type(target.mimeType) not in allowed:
+            if normalize_mime_type(target.mimeType) not in allowed:
                 raise ImproperConfigurationError(
                     f"UI resource {raw_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {target.mimeType!r}; expected one of {tuple(allowed_mime_types)}"
                 )
@@ -306,7 +296,7 @@ def validate_ui_links_for(registry: "ToolRegistry", *, allowed_mime_types: Seque
                 raise ImproperConfigurationError(
                     f"Tool {spec.name!r} references missing A2UI resource {raw_a2ui_uri!r}"
                 )
-            if _normalize_mime_type(a2ui_target.mimeType) != A2UI_MIME_TYPE:
+            if normalize_mime_type(a2ui_target.mimeType) != A2UI_MIME_TYPE:
                 raise ImproperConfigurationError(
                     f"A2UI resource {raw_a2ui_uri!r} referenced by tool {spec.name!r} has disallowed mimeType {a2ui_target.mimeType!r}; expected {A2UI_MIME_TYPE!r}"
                 )
@@ -380,7 +370,7 @@ def set_enabled_state(
         if kind is None:
             msg = "'kind' is required when enabling or disabling a single component by name"
             raise ValueError(msg)
-        normalized = _normalize_component_kind(kind)
+        normalized = normalize_component_kind(kind)
         if toggle_single(registry, normalized, name, enabled=enabled):
             changed_kinds.append(_change_kind_for(normalized))
     else:
@@ -388,7 +378,7 @@ def set_enabled_state(
         if not target_tags:
             return False
         kinds_to_scan: tuple[ComponentKind, ...] = (
-            (_normalize_component_kind(kind),) if kind is not None else ("tool", "resource", "prompt")
+            (normalize_component_kind(kind),) if kind is not None else ("tool", "resource", "prompt")
         )
         effective = resolve_effective_view(registry)
         for scan_kind in kinds_to_scan:
@@ -579,16 +569,16 @@ def resolve_effective_view(registry: "ToolRegistry") -> ComponentCatalog:
     return catalog
 
 
-def effective_compiled_templates(registry: "ToolRegistry") -> tuple[_CompiledTemplate, ...]:
+def effective_compiled_templates(registry: "ToolRegistry") -> tuple[CompiledTemplate, ...]:
     compiled = registry._compiled_templates
     if compiled is not None:
         return compiled
     catalog = resolve_effective_view(registry)
-    entries: list[_CompiledTemplate] = []
+    entries: list[CompiledTemplate] = []
     for uri_t, entry in catalog.resource_templates.items():
         cached_pattern = registry._template_patterns.get(uri_t)
         if cached_pattern is None:
-            pattern, param_names = _compile_uri_template(uri_t)
+            pattern, param_names = compile_uri_template(uri_t)
         else:
             pattern, param_names = cached_pattern
         entries.append((pattern, param_names, entry))
@@ -600,20 +590,20 @@ def effective_compiled_templates(registry: "ToolRegistry") -> tuple[_CompiledTem
 def catalog_fingerprint(registry: "ToolRegistry") -> tuple[dict[str, bytes], dict[str, bytes], dict[str, bytes]]:
     catalog = resolve_effective_view(registry)
     tools_fp = {
-        name: _tool_digest_bytes(spec) + encode_json_bytes(sorted(catalog.tool_tags.get(name, frozenset())))
+        name: tool_digest_bytes(spec) + encode_json_bytes(sorted(catalog.tool_tags.get(name, frozenset())))
         for name, (spec, _) in catalog.tools.items()
     }
     resources_fp: dict[str, bytes] = {
-        f"r:{uri}": _resource_digest_bytes(entry)
+        f"r:{uri}": resource_digest_bytes(entry)
         + encode_json_bytes(sorted(catalog.resource_tags.get(uri, frozenset())))
         for uri, entry in catalog.resources.items()
     }
     for uri_t, tmpl in catalog.resource_templates.items():
-        resources_fp[f"t:{uri_t}"] = _template_digest_bytes(tmpl) + encode_json_bytes(
+        resources_fp[f"t:{uri_t}"] = template_digest_bytes(tmpl) + encode_json_bytes(
             sorted(catalog.template_tags.get(uri_t, frozenset()))
         )
     prompts_fp = {
-        name: _prompt_digest_bytes(entry) + encode_json_bytes(sorted(catalog.prompt_tags.get(name, frozenset())))
+        name: prompt_digest_bytes(entry) + encode_json_bytes(sorted(catalog.prompt_tags.get(name, frozenset())))
         for name, entry in catalog.prompts.items()
     }
     return tools_fp, resources_fp, prompts_fp
@@ -624,26 +614,26 @@ def rebuild_schema_cache(registry: "ToolRegistry") -> None:
     if not registry._custom_schema_cache:
         cache = SchemaDigestCache()
         for name, (spec, _) in catalog.tools.items():
-            cache.put(f"tool:{name}", _tool_digest_bytes(spec))
+            cache.put(f"tool:{name}", tool_digest_bytes(spec))
         for uri, resource in catalog.resources.items():
-            cache.put(f"resource:{uri}", _resource_digest_bytes(resource))
+            cache.put(f"resource:{uri}", resource_digest_bytes(resource))
         for uri_t, template in catalog.resource_templates.items():
-            cache.put(f"template:{uri_t}", _template_digest_bytes(template))
+            cache.put(f"template:{uri_t}", template_digest_bytes(template))
         for name, prompt in catalog.prompts.items():
-            cache.put(f"prompt:{name}", _prompt_digest_bytes(prompt))
+            cache.put(f"prompt:{name}", prompt_digest_bytes(prompt))
         for idx, token in enumerate(registry._external_digest_tokens):
             cache.put(f"external:{idx}", token.encode("utf-8"))
         registry.schema_cache = cache
         return
 
     for name, (spec, _) in catalog.tools.items():
-        registry.schema_cache.put(f"tool:{name}", _tool_digest_bytes(spec))
+        registry.schema_cache.put(f"tool:{name}", tool_digest_bytes(spec))
     for uri, resource in catalog.resources.items():
-        registry.schema_cache.put(f"resource:{uri}", _resource_digest_bytes(resource))
+        registry.schema_cache.put(f"resource:{uri}", resource_digest_bytes(resource))
     for uri_t, template in catalog.resource_templates.items():
-        registry.schema_cache.put(f"template:{uri_t}", _template_digest_bytes(template))
+        registry.schema_cache.put(f"template:{uri_t}", template_digest_bytes(template))
     for name, prompt in catalog.prompts.items():
-        registry.schema_cache.put(f"prompt:{name}", _prompt_digest_bytes(prompt))
+        registry.schema_cache.put(f"prompt:{name}", prompt_digest_bytes(prompt))
     state_marker = {
         "tools": sorted(catalog.tools),
         "resources": sorted(catalog.resources),
@@ -676,7 +666,7 @@ def infer_http_method_annotations(handler: Any) -> dict[str, bool]:
     return {}
 
 
-def _merge_annotations(target: dict[str, Any], source: Any) -> None:
+def merge_annotations(target: dict[str, Any], source: Any) -> None:
     if not isinstance(source, Mapping):
         return
     for key, value in source.items():
@@ -714,14 +704,14 @@ def _project_tool(spec: ToolSpec, *, apps_enabled: bool, a2ui_enabled: bool = Fa
     return item
 
 
-def _normalize_mime_type(mime_type: str) -> str:
+def normalize_mime_type(mime_type: str) -> str:
     return ";".join(parameter.strip().lower() for parameter in mime_type.split(";"))
 
 
 def _supports_apps_mime_type(settings: Mapping[str, Any]) -> bool:
     mime_types = settings.get("mimeTypes")
     return isinstance(mime_types, list | tuple) and any(
-        isinstance(mime, str) and _normalize_mime_type(mime) == UI_MIME_TYPE for mime in mime_types
+        isinstance(mime, str) and normalize_mime_type(mime) == UI_MIME_TYPE for mime in mime_types
     )
 
 
@@ -745,7 +735,7 @@ def _explicit_a2ui_visibility(spec: ToolSpec) -> frozenset[str] | None:
     return None
 
 
-def _normalize_component_kind(kind: str) -> ComponentKind:
+def normalize_component_kind(kind: str) -> ComponentKind:
     lowered = kind.strip().lower()
     if lowered in ("tool", "tools"):
         return "tool"
@@ -767,7 +757,7 @@ def _change_kind_for(kind: ComponentKind) -> RegistryChangeKind:
     return "prompts"
 
 
-def _extract_component_tags(
+def extract_component_tags(
     explicit: Collection[str] | None,
     obj: Any,
     meta: Mapping[str, Any] | None,
@@ -784,7 +774,7 @@ def _extract_component_tags(
     return frozenset()
 
 
-def _tool_digest_bytes(spec: ToolSpec) -> bytes:
+def tool_digest_bytes(spec: ToolSpec) -> bytes:
     spec_payload = {
         "name": spec.name,
         "title": spec.title,
@@ -800,7 +790,7 @@ def _tool_digest_bytes(spec: ToolSpec) -> bytes:
     return encode_json_bytes(spec_payload)
 
 
-def _resource_digest_bytes(resource: ResourceEntry) -> bytes:
+def resource_digest_bytes(resource: ResourceEntry) -> bytes:
     res_dict = {
         "uri": resource.uri,
         "name": resource.name,
@@ -813,7 +803,7 @@ def _resource_digest_bytes(resource: ResourceEntry) -> bytes:
     return encode_json_bytes(res_dict)
 
 
-def _template_digest_bytes(template: ResourceTemplateEntry) -> bytes:
+def template_digest_bytes(template: ResourceTemplateEntry) -> bytes:
     tmpl_dict = {
         "uriTemplate": template.uriTemplate,
         "name": template.name,
@@ -826,7 +816,7 @@ def _template_digest_bytes(template: ResourceTemplateEntry) -> bytes:
     return encode_json_bytes(tmpl_dict)
 
 
-def _prompt_digest_bytes(prompt: PromptEntry) -> bytes:
+def prompt_digest_bytes(prompt: PromptEntry) -> bytes:
     prompt_dict = {
         "name": prompt.name,
         "title": prompt.title,

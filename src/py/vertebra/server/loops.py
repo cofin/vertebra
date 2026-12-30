@@ -53,7 +53,7 @@ __all__ = (
 logger = logging.getLogger(__name__)
 _SHARD_START_TIMEOUT_SECONDS: float = 5.0
 _STOP_TIMEOUT_SECONDS: float = 5.0
-_TASKZ_PROBE_TASK_NAME: str = "vertebra.zpages.taskz_probe"
+TASKZ_PROBE_TASK_NAME: str = "vertebra.zpages.taskz_probe"
 _SYS_MODULES: dict[str, Any] = sys.modules
 _LOOP_TASK_SETS_LOCK: threading.Lock = threading.Lock()
 _LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = (
@@ -668,7 +668,7 @@ class EventLoopPool:
             code = getattr(coro, "cr_code", None) if (need_name or need_anyio_check) else None
             if name is None:
                 if code is _CAPTURE_SNAPSHOTS_CODE:
-                    resolved = _TASKZ_PROBE_TASK_NAME
+                    resolved = TASKZ_PROBE_TASK_NAME
                 elif code is drain_code:
                     resolved = drain_name
                 else:
@@ -744,7 +744,7 @@ class EventLoopPool:
                 else:
                     code = getattr(coro, "cr_code", None)
                     if code is _CAPTURE_SNAPSHOTS_CODE:
-                        resolved = _TASKZ_PROBE_TASK_NAME
+                        resolved = TASKZ_PROBE_TASK_NAME
                     elif code is drain_code:
                         resolved = drain_name
                     else:
@@ -1059,11 +1059,11 @@ async def _capture_loop_task_snapshots_remote(
     """Capture ``LoopTaskSnapshot`` entries on ``loop`` while excluding this diagnostic probe task."""
     probe = asyncio.current_task()
     if probe is not None:
-        probe.set_name(_TASKZ_PROBE_TASK_NAME)
+        probe.set_name(TASKZ_PROBE_TASK_NAME)
     snapshots = capture_loop_task_snapshots(loop, shard_id=shard_id)
     if probe is None:
         return snapshots
-    return [snap for snap in snapshots if snap.task_name != _TASKZ_PROBE_TASK_NAME]
+    return [snap for snap in snapshots if snap.task_name != TASKZ_PROBE_TASK_NAME]
 
 
 _CAPTURE_SNAPSHOTS_CODE = _capture_loop_task_snapshots_remote.__code__

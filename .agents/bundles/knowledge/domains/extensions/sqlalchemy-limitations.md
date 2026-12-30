@@ -29,7 +29,7 @@ sources:
     resource: repo:src/py/vertebra/extensions/sqlalchemy/async_adapter.py
     title: SQLAlchemy asyncio DBAPI adapter with greenlet and termination support
   - id: src-extensions-sqlalchemy-dialects-base
-    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/_base.py
+    resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/base.py
     title: Shared SQLAlchemy 2.1 dialect mixins and disconnect detection
   - id: src-extensions-sqlalchemy-pool
     resource: repo:src/py/vertebra/extensions/sqlalchemy/pool.py
@@ -112,7 +112,7 @@ sources:
 - **Delegated Base Dialect, Custom Alembic Impls & Pool Behavior**: [`postgresql.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py)[^src-extensions-sqlalchemy-postgresql] relies on SQLAlchemy `PGDialect` for `insert_executemany_returning` and `DELETE ... USING`, while PostgreSQL, MySQL, SQLite, Oracle, and MSSQL rely on Alembic's built-in `DefaultImpl` subclasses. [`alembic/impl.py`](../../../../../src/py/vertebra/extensions/sqlalchemy/alembic/impl.py)[^src-extensions-sqlalchemy-alembic-impl] registers 7 custom `DefaultImpl` subclasses: `DuckDBAlembicImpl`, `BigQueryAlembicImpl`, `SpannerAlembicImpl`, `SpangresAlembicImpl`, `DB2AlembicImpl`, `SybaseAlembicImpl`, and `DatabricksAlembicImpl` (`transactional_ddl = False` on BigQuery, Spanner, Spangres, and Databricks). [`SyncBrokerPool`](../../../../../src/py/vertebra/extensions/sqlalchemy/pool.py)[^src-extensions-sqlalchemy-pool] and `AsyncBrokerPool` leave `reset_on_return` handling to `sqlalchemy.pool.Pool` and guard async broker operations with `in_greenlet()`.
 
 [^src-extensions-sqlalchemy-async-adapter]: `src/py/vertebra/extensions/sqlalchemy/async_adapter.py` — SQLAlchemy asyncio DBAPI adapter with greenlet and termination support.
-[^src-extensions-sqlalchemy-dialects-base]: `src/py/vertebra/extensions/sqlalchemy/dialects/_base.py` — Shared SQLAlchemy 2.1 dialect mixins and disconnect detection.
+[^src-extensions-sqlalchemy-dialects-base]: `src/py/vertebra/extensions/sqlalchemy/dialects/base.py` — Shared SQLAlchemy 2.1 dialect mixins and disconnect detection.
 [^src-extensions-sqlalchemy-dialects-init]: `src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py::register_sqlalchemy_dialects` — 48-scheme SQLAlchemy 2.1 dialect registry across 12 engines.
 [^src-extensions-sqlalchemy-pool]: `src/py/vertebra/extensions/sqlalchemy/pool.py` — `SyncBrokerPool` and `AsyncBrokerPool` SQLAlchemy `Pool` implementations.
 [^src-extensions-sqlalchemy-duckdb]: `src/py/vertebra/extensions/sqlalchemy/dialects/duckdb/__init__.py` — Self-contained DuckDB SQLAlchemy 2.1 dialect over `PGDialect`.

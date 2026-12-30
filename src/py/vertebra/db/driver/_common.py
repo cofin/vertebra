@@ -12,11 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, TypeGuar
 import msgspec
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotFoundError, PoolExhaustedError, hydrate_rows_vectorcall
-from vertebra.db.arrow import (
-    _hydrate_rows_with_schema,
-    _table_to_rows_and_cols,
-    write_arrow_shm,
-)
+from vertebra.db.arrow import hydrate_rows_with_schema, table_to_rows_and_cols, write_arrow_shm
 from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, ToolPolicyError
 from vertebra.utils.concurrency import run_sync
@@ -193,7 +189,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         schema_type: type[Any] | None = None,
     ) -> list[Any]:
         """Hydrate tabular rows into dictionaries or typed `schema_type` instances."""
-        return _hydrate_rows_with_schema(rows, columns, schema_type)
+        return hydrate_rows_with_schema(rows, columns, schema_type)
 
     def _no_row_error(self) -> NotFoundError:
         """Return the exception raised when a single-row read matches 0 rows."""
@@ -359,7 +355,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
                 cast("LeaseBroker", broker).release(lease.slot_index, lease.generation)
             return
         with contextlib.suppress(RuntimeError, OSError, InterfaceError):
-            _release_lease(broker, lease)
+            release_lease(broker, lease)
 
     @staticmethod
     def _annotate_sql(sql: str, *, propagate_trace: bool = True) -> str:
@@ -471,7 +467,7 @@ def prepare_tabular_insert(
     if columns is not None:
         for col in columns:
             validate_identifier(str(col), "column", allow_dots=False)
-    rows, cols = _table_to_rows_and_cols(data, columns)
+    rows, cols = table_to_rows_and_cols(data, columns)
     for col in cols:
         validate_identifier(str(col), "column", allow_dots=False)
     if not rows or not cols:
@@ -593,7 +589,7 @@ class _BrokerLeaseSourceShape(Protocol):
         """Quarantine a broken lease."""
 
 
-def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
+def release_lease(broker: DriverBroker | None, lease: Any) -> None:
     """Return a lease to its broker using the typed broker or lease contract."""
     if broker is None or lease is None:
         return
@@ -614,4 +610,4 @@ def _release_lease(broker: DriverBroker | None, lease: Any) -> None:
 
 def _lease_releaser(broker: DriverBroker | None, lease: Any) -> "Callable[[], None]":
     """Return a zero-argument callable that releases the lease and holds no driver reference."""
-    return functools.partial(_release_lease, broker, lease)
+    return functools.partial(release_lease, broker, lease)

@@ -8,13 +8,8 @@ from typing import Any
 
 from vertebra import __version__
 from vertebra.build.config import JsConfig
-from vertebra.framework.frontend.assets import (
-    _FALLBACK_CLIENT_SUBPATHS as _FALLBACK_CLIENT_SUBPATHS,
-)
-from vertebra.framework.frontend.assets import (
-    _client_package_json_candidates,
-    load_client_subpaths,
-)
+from vertebra.framework.frontend.assets import FALLBACK_CLIENT_SUBPATHS as FALLBACK_CLIENT_SUBPATHS
+from vertebra.framework.frontend.assets import client_package_json_candidates, load_client_subpaths
 from vertebra.utils.serializers import decode_json, format_json
 
 __all__ = ("ImportMapGenerator", "load_client_subpaths")
@@ -128,7 +123,7 @@ class ImportMapGenerator:
 
 def _resolve_client_version(package_json_path: Path | None = None) -> str:
     """Resolve the ``@vertebra/client`` version from ``package.json`` or package metadata."""
-    candidates = (package_json_path,) if package_json_path is not None else _client_package_json_candidates()
+    candidates = (package_json_path,) if package_json_path is not None else client_package_json_candidates()
     for pkg_file in candidates:
         if not pkg_file.is_file():
             continue

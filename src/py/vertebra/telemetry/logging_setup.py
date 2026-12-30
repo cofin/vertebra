@@ -12,15 +12,15 @@ from typing import Any
 
 from vertebra.telemetry.logger import (
     VALID_LOG_FORMATS,
-    _append_record_diagnostics,
-    _extract_extra_fields,
-    _format_extra_pairs,
-    _format_plain_record,
-    _has_user_handlers,
-    _json_safe_mapping,
-    _parse_strict_bool,
-    _resolve_log_level,
+    append_record_diagnostics,
+    format_extra_pairs,
+    format_plain_record,
+    has_user_handlers,
+    json_safe_mapping,
+    parse_strict_bool,
+    resolve_log_level,
 )
+from vertebra.telemetry.logger import extract_extra_fields as extract_logger_extra_fields
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
@@ -108,11 +108,11 @@ class DevFormatter(logging.Formatter):
             logger_part = record.name
 
         line = f"{ts_part} {level_part} {logger_part} {record.getMessage()}"
-        extra_suffix = _format_extra_pairs(extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS))
+        extra_suffix = format_extra_pairs(extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS))
         if extra_suffix:
             suffix_part = f"{_ANSI_DIM}| {extra_suffix}{_ANSI_RESET}" if use_color else f"| {extra_suffix}"
             line = f"{line} {suffix_part}"
-        return _append_record_diagnostics(line, record, formatter=self, cache_exc_text=True)
+        return append_record_diagnostics(line, record, formatter=self, cache_exc_text=True)
 
 
 class StructuredFormatter(logging.Formatter):
@@ -129,7 +129,7 @@ class StructuredFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         """Format a log record into structured plain text."""
-        return _format_plain_record(
+        return format_plain_record(
             record,
             extras=extract_extra_fields(record, reserved=_TEXT_RESERVED_FIELDS),
             formatter=self,
@@ -158,7 +158,7 @@ class JsonFormatter(logging.Formatter):
         try:
             return encode_json(entry)
         except (TypeError, RecursionError):
-            return encode_json(_json_safe_mapping(entry))
+            return encode_json(json_safe_mapping(entry))
 
 
 def extract_extra_fields(record: logging.LogRecord, *, reserved: frozenset[str]) -> dict[str, Any]:
@@ -171,7 +171,7 @@ def extract_extra_fields(record: logging.LogRecord, *, reserved: frozenset[str])
     Returns:
         A mapping of user-supplied extra attribute names to non-``None`` values.
     """
-    return _extract_extra_fields(record, reserved=reserved, include_context_fields=True)
+    return extract_logger_extra_fields(record, reserved=reserved, include_context_fields=True)
 
 
 def configure_logging(
@@ -201,10 +201,10 @@ def configure_logging(
     if effective_format not in VALID_LOG_FORMATS:
         msg = f"Unsupported log format {log_format!r}; expected one of {sorted(VALID_LOG_FORMATS)}"
         raise ValueError(msg)
-    log_level = _resolve_log_level(level)
+    log_level = resolve_log_level(level)
 
     root = logging.getLogger()
-    if preserve_user_handlers and _has_user_handlers(root):
+    if preserve_user_handlers and has_user_handlers(root):
         return
     for existing in tuple(root.handlers):
         root.removeHandler(existing)
@@ -239,7 +239,7 @@ def configure_logging_from_env(*, preserve_user_handlers: bool = True) -> None:
             already carries a handler other than ``logging.NullHandler``.
     """
     dev = os.environ.get("VERTEBRA_DEV", "").strip().lower() in _DEV_ENV_VALUES
-    tracebacks_show_locals = _parse_strict_bool(
+    tracebacks_show_locals = parse_strict_bool(
         _env_or_default("VERTEBRA_TRACEBACKS_SHOW_LOCALS", "false"),
         field="VERTEBRA_TRACEBACKS_SHOW_LOCALS",
     )

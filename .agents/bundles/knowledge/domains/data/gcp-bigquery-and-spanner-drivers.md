@@ -95,10 +95,10 @@ sources:
     resource: repo:src/py/vertebra/db/arrow.py::ArrowStreamView
     title: ArrowStreamView and ArrowArrayView capsule proxies
   - id: src-db-bigquery-embeddings-py
-    resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
+    resource: repo:src/py/vertebra/db/driver/vector_pushdown.py::extract_vector
     title: BigQuery VERTEX_TASK_TYPES and extract_vector embedding helpers
   - id: src-db-spanner-embeddings-py
-    resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
+    resource: repo:src/py/vertebra/db/driver/vector_pushdown.py::extract_vector
     title: Spanner VERTEX_TASK_TYPES and extract_vector embedding helpers
   - id: src-db-bigquery-base-py
     resource: repo:src/py/vertebra/db/adapters/bigquery/driver.py::_BigQueryDriverBase

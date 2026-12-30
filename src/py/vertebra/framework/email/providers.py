@@ -342,7 +342,7 @@ class WebhookVerifier:
         return payload if isinstance(payload, bytes) else payload.encode("utf-8")
 
 
-class _RetryableRestTransport:
+class RetryableRestTransport:
     """Shared base class providing pooled HTTP, retry/backoff, and bounded concurrent batches."""
 
     __slots__ = ("_client", "_config", "_owns_client", "_provider_name")
@@ -482,7 +482,7 @@ class _RetryableRestTransport:
         return float(self._config.initial_backoff_seconds * (2**attempt))
 
 
-class _JsonRestEmailTransport(_RetryableRestTransport):
+class _JsonRestEmailTransport(RetryableRestTransport):
     """Shared base class for JSON-over-REST transactional email providers."""
 
     __slots__ = ("_api_key", "_base_headers", "_base_url")
@@ -678,7 +678,7 @@ class SendGridEmailTransport(_JsonRestEmailTransport):
         return payload
 
 
-class MailgunEmailTransport(_RetryableRestTransport):
+class MailgunEmailTransport(RetryableRestTransport):
     """Transactional email transport for Mailgun v3 messages API."""
 
     __slots__ = ("_auth_header", "_base_url", "_domain")

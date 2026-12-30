@@ -7,13 +7,7 @@ from typing import Any, Self, cast
 
 import pytest
 
-from vertebra._vertebra import (
-    TopicSubscription,
-    _sse_capture,
-    _sse_captured,
-    init_transport,
-    sse_drain_detached,
-)
+from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured, sse_drain_detached
 
 __all__ = ("FakeSharedStore", "HubCapture", "generator_stream", "python_stream", "reset_shared_relay")
 
@@ -92,7 +86,7 @@ class HubCapture:
 
     def __enter__(self) -> Self:
         init_transport()
-        _sse_capture()
+        sse_capture()
         sse_drain_detached()
         if self._ready_module is not None:
             assert self._monkeypatch is not None
@@ -100,11 +94,11 @@ class HubCapture:
         return self
 
     def __exit__(self, *_: object) -> None:
-        _sse_capture(False)
+        sse_capture(False)
 
     def frames(self) -> list[dict[str, Any]]:
         """Return and clear the control frames captured since the previous call."""
-        return _sse_captured()
+        return sse_captured()
 
 
 class FakeSharedStore:

@@ -32,7 +32,7 @@ from vertebra.di.registry import (
     coerce_dependencies,
 )
 from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
-from vertebra.server.dispatch.arguments import _can_solve_subgraph_sync_fast
+from vertebra.server.dispatch.arguments import can_solve_subgraph_sync_fast
 
 
 class FakeRequest:
@@ -867,7 +867,7 @@ def test_transitive_context_aware_flag_and_sync_fast_check() -> None:
     for key in ("leaf", "parent"):
         assert registry.get_plan(key).is_subgraph_context_aware
         assert not registry.is_pure_sync_no_gen([key])
-        assert not _can_solve_subgraph_sync_fast(
+        assert not can_solve_subgraph_sync_fast(
             registry, key, req_scope_index=1, handler_scope_index=2, app_scope_index=0
         )
         with pytest.raises(DIScopeError, match="DIContext-aware"):

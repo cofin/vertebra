@@ -63,7 +63,7 @@ _DBRPC_ERROR_CLASSES: Final[dict[str, type[DatabaseError]]] = {
 }
 
 
-def _validate_sqlstate(sqlstate: str | None) -> None:
+def validate_sqlstate(sqlstate: str | None) -> None:
     if sqlstate is None:
         return
     if len(sqlstate) != _SQLSTATE_LENGTH or not all(("A" <= ch <= "Z") or ("0" <= ch <= "9") for ch in sqlstate):
@@ -210,7 +210,7 @@ def encode_dbrpc_response(response: DBRPCResponse) -> bytes:
     """Serialize a :class:`DBRPCResponse` payload."""
     if response.version != DBRPC_VERSION:
         raise ValueError(f"unsupported dbrpc response version: {response.version}")
-    _validate_sqlstate(response.sqlstate)
+    validate_sqlstate(response.sqlstate)
     return encode_msgpack_bytes(response)
 
 
@@ -228,11 +228,11 @@ def decode_dbrpc_response(
         raise ValueError(f"unsupported dbrpc response version: {resp.version}")
     if expected_request_id is not None and resp.request_id != expected_request_id:
         raise ValueError(f"dbrpc response request_id mismatch: expected {expected_request_id}, got {resp.request_id}")
-    _validate_sqlstate(resp.sqlstate)
+    validate_sqlstate(resp.sqlstate)
     return resp
 
 
-def _raise_dbrpc_response_error(resp: DBRPCResponse) -> NoReturn:
+def raise_dbrpc_response_error(resp: DBRPCResponse) -> NoReturn:
     err_cls = _DBRPC_ERROR_CLASSES.get(resp.error_class or "", DatabaseError)
     fallback = resp.error_class or f"DBRPC failed with status {resp.status}"
     exc = err_cls(_sanitize_error_message(resp.error_message, fallback))
@@ -247,5 +247,5 @@ def checked_response(frame: bytes | bytearray | memoryview, request_id: int) -> 
     except (msgspec.MsgspecError, ValueError, TypeError) as exc:
         raise DataError(f"Malformed DBRPC response frame: {exc}") from exc
     if resp.status != 0:
-        _raise_dbrpc_response_error(resp)
+        raise_dbrpc_response_error(resp)
     return resp

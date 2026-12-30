@@ -9,55 +9,7 @@ from typing import Any, Final, Literal
 from vertebra.db.driver.capabilities import QueueEntry
 from vertebra.db.driver.sql_queue import parse_headers, parse_metadata
 
-__all__ = (
-    "_build_ack_dml",
-    "_build_assign_worker_dml",
-    "_build_cancel_claimed_dml",
-    "_build_cancel_dml",
-    "_build_cancel_pending_dml",
-    "_build_claim_select",
-    "_build_claim_update",
-    "_build_cleanup_expired_unique_keys",
-    "_build_cleanup_terminal_dml",
-    "_build_cleanup_terminal_select",
-    "_build_clear_scheduled_dml",
-    "_build_delete_by_pk_dml",
-    "_build_due_scheduled_select",
-    "_build_expire_by_pk_dml",
-    "_build_expire_overdue_dml",
-    "_build_get_entry_by_key",
-    "_build_get_job",
-    "_build_get_reservation",
-    "_build_heartbeat_dml",
-    "_build_idempotency_lookup",
-    "_build_insert_dlq",
-    "_build_insert_job",
-    "_build_insert_reservation",
-    "_build_interrupt_task_dml",
-    "_build_job_for_update",
-    "_build_list_jobs",
-    "_build_mark_dead_letter",
-    "_build_next_due_query",
-    "_build_null_heartbeat_dml",
-    "_build_overdue_select",
-    "_build_reap_stale_dml",
-    "_build_release_dml",
-    "_build_renew_claims_dml",
-    "_build_replace_payload_dml",
-    "_build_request_cancel_dml",
-    "_build_reschedule_job",
-    "_build_reservation_for_update",
-    "_build_reset_identity",
-    "_build_statistics_query",
-    "_build_touch_heartbeat_dml",
-    "_build_update_reservation",
-    "_compile_spanner_pg_template",
-    "_decode_payload",
-    "_encode_payload",
-    "_normalize_status_filter",
-    "_render_spanner_sql",
-    "_row_to_entry",
-)
+__all__ = ()
 
 _BINARY_PAYLOAD_PREFIX: Final[str] = "vtb-b64:"
 _PARAM_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)")
@@ -91,7 +43,7 @@ def _compile_spanner_pg_template(template: str, pg_order: tuple[str, ...] | None
     return rendered, tuple(keys)
 
 
-def _render_spanner_sql(
+def render_spanner_sql(
     template: str,
     params: dict[str, Any],
     *,
@@ -105,7 +57,7 @@ def _render_spanner_sql(
     return pg_sql, tuple(params[k] for k in key_order)
 
 
-def _encode_payload(payload: bytes) -> str:
+def encode_payload(payload: bytes) -> str:
     try:
         decoded = payload.decode("utf-8")
     except UnicodeDecodeError:
@@ -124,14 +76,14 @@ def _decode_payload(raw: Any) -> bytes:
     return text.encode("utf-8")
 
 
-def _normalize_status_filter(status: str | None) -> str | None:
+def normalize_status_filter(status: str | None) -> str | None:
     if status is None:
         return None
     normalized = status.strip().lower()
     return {"ready": "pending", "claimed": "running", "completed": "acked"}.get(normalized, normalized)
 
 
-def _row_to_entry(row: Mapping[str, Any]) -> QueueEntry:
+def row_to_entry(row: Mapping[str, Any]) -> QueueEntry:
     raw_status = str(row.get("status", "running"))
     raw_attempt = int(row.get("attempt", 1))
     effective_attempt = max(1, raw_attempt + 1) if raw_status == "pending" else max(1, raw_attempt)
@@ -170,8 +122,8 @@ def _row_to_entry(row: Mapping[str, Any]) -> QueueEntry:
     )
 
 
-def _build_idempotency_lookup(table_name: str, idem_key: str, *, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_idempotency_lookup(table_name: str, idem_key: str, *, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT task_id FROM {table_name} "
         "WHERE idempotency_key = @idempotency_key AND status IN ('pending', 'running') LIMIT 1 FOR UPDATE",
         {"idempotency_key": idem_key},
@@ -179,7 +131,7 @@ def _build_idempotency_lookup(table_name: str, idem_key: str, *, is_pg: bool) ->
     )
 
 
-def _build_insert_job(
+def build_insert_job(
     table_name: str,
     *,
     shard_id: int,
@@ -216,7 +168,7 @@ def _build_insert_job(
         "@consumer_name, @receipt_handle, @idempotency_key, @traceparent, @headers, "
         "@priority, @expires_at_ms, @completed_at_ms, @worker_id, @heartbeat_at_ms, @result, @error, @metadata"
     )
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"INSERT INTO {table_name} ({cols}) VALUES ({vals})",
         {
             "shard_id": shard_id,
@@ -248,7 +200,7 @@ def _build_insert_job(
     )
 
 
-def _build_claim_select(
+def build_claim_select(
     table_name: str, *, lanes: list[str], now_ts: float, batch_size: int, is_pg: bool
 ) -> tuple[str, Any]:
     table_expr = (
@@ -268,10 +220,10 @@ def _build_claim_select(
     LIMIT @batch_size
     FOR UPDATE
     """
-    return _render_spanner_sql(template, {"lanes": lanes, "now_ts": now_ts, "batch_size": batch_size}, is_pg=is_pg)
+    return render_spanner_sql(template, {"lanes": lanes, "now_ts": now_ts, "batch_size": batch_size}, is_pg=is_pg)
 
 
-def _build_claim_update(
+def build_claim_update(
     table_name: str,
     *,
     shard_id: int,
@@ -293,7 +245,7 @@ def _build_claim_update(
     WHERE shard_id = @shard_id AND task_id = @task_id
     THEN RETURN *
     """
-    return _render_spanner_sql(
+    return render_spanner_sql(
         template,
         {
             "locked_until": locked_until,
@@ -306,7 +258,7 @@ def _build_claim_update(
     )
 
 
-def _build_ack_dml(
+def build_ack_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -324,7 +276,7 @@ def _build_ack_dml(
         if worker_id is not None:
             params["worker_id"] = worker_id
             pg_order = ("shard_id", "task_id", "attempt", "worker_id")
-        return _render_spanner_sql(
+        return render_spanner_sql(
             f"DELETE FROM {table_name} "
             f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
             params,
@@ -336,7 +288,7 @@ def _build_ack_dml(
     if worker_id is not None:
         params["worker_id"] = worker_id
         pg_order = ("shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'acked', locked_until = NULL, "
         "worker_id = NULL, consumer_name = NULL, cancel_requested = FALSE, completed_at_ms = @completed_at_ms "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'{worker_clause}",
@@ -346,15 +298,15 @@ def _build_ack_dml(
     )
 
 
-def _build_job_for_update(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_job_for_update(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT * FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id FOR UPDATE",
         {"shard_id": shard_id, "task_id": task_id},
         is_pg=is_pg,
     )
 
 
-def _build_insert_dlq(
+def build_insert_dlq(
     *,
     dlq_id: str,
     shard_id: int,
@@ -367,7 +319,7 @@ def _build_insert_dlq(
     failed_at: float,
     is_pg: bool,
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         "INSERT INTO vertebra_queue_dlq ("
         "dlq_id, shard_id, task_id, task_name, lane, payload, error_type, error_message, failed_at"
         ") VALUES (@dlq_id, @shard_id, @task_id, @task_name, @lane, @payload, @error_type, @error_message, @failed_at)",
@@ -386,7 +338,7 @@ def _build_insert_dlq(
     )
 
 
-def _build_mark_dead_letter(
+def build_mark_dead_letter(
     table_name: str,
     *,
     shard_id: int,
@@ -409,7 +361,7 @@ def _build_mark_dead_letter(
     if worker_id is not None:
         params["worker_id"] = worker_id
         pg_order = ("last_error", "shard_id", "task_id", "attempt", "completed_at_ms", "worker_id")
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'dead_letter', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
         "last_error = @last_error, error = @last_error, "
@@ -421,7 +373,7 @@ def _build_mark_dead_letter(
     )
 
 
-def _build_reschedule_job(
+def build_reschedule_job(
     table_name: str,
     *,
     shard_id: int,
@@ -442,7 +394,7 @@ def _build_reschedule_job(
     }
     if worker_id is not None:
         params["worker_id"] = worker_id
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', scheduled_at = @scheduled_at, "
         "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
         "cancel_requested = FALSE, last_error = @last_error, error = @last_error "
@@ -452,7 +404,7 @@ def _build_reschedule_job(
     )
 
 
-def _build_release_dml(
+def build_release_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -473,7 +425,7 @@ def _build_release_dml(
     }
     if worker_id is not None:
         params["worker_id"] = worker_id
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'pending', attempt = @released_attempt, scheduled_at = @scheduled_at, "
         "locked_until = NULL, consumer_name = NULL, worker_id = NULL, receipt_handle = NULL, "
         "cancel_requested = FALSE "
@@ -483,7 +435,7 @@ def _build_release_dml(
     )
 
 
-def _build_heartbeat_dml(
+def build_heartbeat_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -493,7 +445,7 @@ def _build_heartbeat_dml(
     heartbeat_at_ms: int,
     is_pg: bool,
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET locked_until = @locked_until, heartbeat_at_ms = @heartbeat_at_ms "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND consumer_name = @worker_id AND status = 'running'",
         {
@@ -508,8 +460,8 @@ def _build_heartbeat_dml(
     )
 
 
-def _build_request_cancel_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_request_cancel_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"UPDATE {table_name} SET cancel_requested = TRUE "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'running'",
         {"shard_id": shard_id, "task_id": task_id},
@@ -517,7 +469,7 @@ def _build_request_cancel_dml(table_name: str, *, shard_id: int, task_id: str, i
     )
 
 
-def _build_renew_claims_dml(
+def build_renew_claims_dml(
     table_name: str,
     *,
     task_ids: list[str],
@@ -526,7 +478,7 @@ def _build_renew_claims_dml(
     heartbeat_at_ms: int,
     is_pg: bool,
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET locked_until = @locked_until, heartbeat_at_ms = @heartbeat_at_ms "
         "WHERE task_id IN UNNEST(@task_ids) AND consumer_name = @worker_id AND status = 'running' "
         "THEN RETURN task_id, cancel_requested",
@@ -541,9 +493,9 @@ def _build_renew_claims_dml(
     )
 
 
-def _build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tuple[str, Any]:
+def build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tuple[str, Any]:
     resolved_now_ms = int(now_ts * 1000)
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} "
         "SET status = CASE WHEN attempt >= max_retries THEN 'dead_letter' ELSE 'pending' END, "
         "last_error = CASE WHEN attempt >= max_retries THEN COALESCE(last_error, 'Visibility lease expired') ELSE last_error END, "
@@ -557,7 +509,7 @@ def _build_reap_stale_dml(table_name: str, *, now_ts: float, is_pg: bool) -> tup
     )
 
 
-def _build_replace_payload_dml(
+def build_replace_payload_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -588,7 +540,7 @@ def _build_replace_payload_dml(
         params["pending_attempt"] = pending_attempt
         params["claimed_attempt"] = int(attempt)
         pg_order = ("payload", "shard_id", "task_id", "expected", "pending_attempt", "claimed_attempt")
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET payload = @payload "
         f"WHERE shard_id = @shard_id AND task_id = @task_id AND payload = @expected AND {predicate}",
         params,
@@ -597,7 +549,7 @@ def _build_replace_payload_dml(
     )
 
 
-def _build_statistics_query(table_name: str, *, lane: str | None, now_ts: float, is_pg: bool) -> tuple[str, Any]:
+def build_statistics_query(table_name: str, *, lane: str | None, now_ts: float, is_pg: bool) -> tuple[str, Any]:
     params: dict[str, Any] = {"now_ts": now_ts}
     where_clause = ""
     pg_order: tuple[str, ...] = ("now_ts",)
@@ -605,7 +557,7 @@ def _build_statistics_query(table_name: str, *, lane: str | None, now_ts: float,
         where_clause = " WHERE lane = @lane"
         params["lane"] = lane
         pg_order = ("now_ts", "lane")
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"SELECT status, COUNT(*) AS cnt, "
         "SUM(CASE WHEN status = 'pending' AND scheduled_at IS NOT NULL AND scheduled_at > @now_ts THEN 1 ELSE 0 END) AS scheduled_cnt "
         f"FROM {table_name}{where_clause} GROUP BY status",
@@ -615,8 +567,8 @@ def _build_statistics_query(table_name: str, *, lane: str | None, now_ts: float,
     )
 
 
-def _build_due_scheduled_select(table_name: str, *, now_ts: float, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_due_scheduled_select(table_name: str, *, now_ts: float, limit: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT shard_id, task_id FROM {table_name} "
         "WHERE status = 'pending' AND scheduled_at IS NOT NULL AND scheduled_at <= @now_ts "
         "ORDER BY scheduled_at ASC LIMIT @limit FOR UPDATE",
@@ -625,18 +577,18 @@ def _build_due_scheduled_select(table_name: str, *, now_ts: float, limit: int, i
     )
 
 
-def _build_clear_scheduled_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_clear_scheduled_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"UPDATE {table_name} SET scheduled_at = NULL WHERE shard_id = @shard_id AND task_id = @task_id",
         {"shard_id": shard_id, "task_id": task_id},
         is_pg=is_pg,
     )
 
 
-def _build_cancel_dml(
+def build_cancel_dml(
     table_name: str, *, shard_id: int, task_id: str, completed_at_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, completed_at_ms = @completed_at_ms "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
@@ -646,10 +598,10 @@ def _build_cancel_dml(
     )
 
 
-def _build_cancel_pending_dml(
+def build_cancel_pending_dml(
     table_name: str, *, shard_id: int, task_id: str, completed_at_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
         "completed_at_ms = @completed_at_ms "
@@ -660,7 +612,7 @@ def _build_cancel_pending_dml(
     )
 
 
-def _build_cancel_claimed_dml(
+def build_cancel_claimed_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -687,7 +639,7 @@ def _build_cancel_claimed_dml(
     if worker_id is not None:
         params["worker_id"] = worker_id
         pg_order_list.append("worker_id")
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, receipt_handle = NULL, cancel_requested = FALSE, "
         f"completed_at_ms = @completed_at_ms{error_set} "
@@ -698,15 +650,15 @@ def _build_cancel_claimed_dml(
     )
 
 
-def _build_get_job(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_get_job(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT * FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id",
         {"shard_id": shard_id, "task_id": task_id},
         is_pg=is_pg,
     )
 
 
-def _build_list_jobs(
+def build_list_jobs(
     table_name: str, *, lane: str | None, status: str | None, limit: int, is_pg: bool
 ) -> tuple[str, Any]:
     conditions: list[str] = []
@@ -718,15 +670,15 @@ def _build_list_jobs(
         conditions.append("status = @status")
         params["status"] = status
     where_clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"SELECT * FROM {table_name}{where_clause} ORDER BY enqueued_at ASC LIMIT @limit",
         params,
         is_pg=is_pg,
     )
 
 
-def _build_cleanup_terminal_select(table_name: str, *, before_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_cleanup_terminal_select(table_name: str, *, before_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT shard_id, task_id FROM {table_name} "
         "WHERE status IN ('acked', 'completed', 'cancelled', 'dead_letter', 'expired') "
         "AND COALESCE(completed_at_ms, CAST(ROUND(enqueued_at * 1000) AS INT64)) < @before_ms "
@@ -737,16 +689,16 @@ def _build_cleanup_terminal_select(table_name: str, *, before_ms: int, limit: in
     )
 
 
-def _build_delete_by_pk_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_delete_by_pk_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"DELETE FROM {table_name} WHERE shard_id = @shard_id AND task_id = @task_id",
         {"shard_id": shard_id, "task_id": task_id},
         is_pg=is_pg,
     )
 
 
-def _build_cleanup_terminal_dml(table_name: str, *, before_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_cleanup_terminal_dml(table_name: str, *, before_ms: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"DELETE FROM {table_name} "
         "WHERE status IN ('acked', 'completed', 'cancelled', 'dead_letter', 'expired') "
         "AND COALESCE(completed_at_ms, CAST(ROUND(enqueued_at * 1000) AS INT64)) < @before_ms",
@@ -755,21 +707,21 @@ def _build_cleanup_terminal_dml(table_name: str, *, before_ms: int, is_pg: bool)
     )
 
 
-def _build_cleanup_expired_unique_keys(*, before_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_cleanup_expired_unique_keys(*, before_ms: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         "DELETE FROM vertebra_queue_unique_keys WHERE expires_at IS NOT NULL AND expires_at <= @before_s",
         {"before_s": before_ms / 1000.0},
         is_pg=is_pg,
     )
 
 
-def _build_get_entry_by_key(table_name: str, *, key: str, lane: str | None, is_pg: bool) -> tuple[str, Any]:
+def build_get_entry_by_key(table_name: str, *, key: str, lane: str | None, is_pg: bool) -> tuple[str, Any]:
     params: dict[str, Any] = {"key": key}
     lane_filter = ""
     if lane is not None:
         lane_filter = " AND j.lane = @lane"
         params["lane"] = lane
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"SELECT j.* FROM {table_name} j "
         "LEFT JOIN vertebra_queue_unique_keys u ON u.job_id = j.task_id "
         f"WHERE (u.unique_key = @key OR j.idempotency_key = @key){lane_filter} "
@@ -779,8 +731,8 @@ def _build_get_entry_by_key(table_name: str, *, key: str, lane: str | None, is_p
     )
 
 
-def _build_reservation_for_update(*, key: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_reservation_for_update(*, key: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         "SELECT unique_key, expires_at, job_id, task_name, created_at_ms "
         "FROM vertebra_queue_unique_keys WHERE unique_key = @key FOR UPDATE",
         {"key": key},
@@ -788,10 +740,10 @@ def _build_reservation_for_update(*, key: str, is_pg: bool) -> tuple[str, Any]:
     )
 
 
-def _build_insert_reservation(
+def build_insert_reservation(
     *, key: str, expires_at: float | None, job_id: str, task_name: str, created_at_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         "INSERT INTO vertebra_queue_unique_keys (unique_key, expires_at, job_id, task_name, created_at_ms) "
         "VALUES (@key, @expires_at, @job_id, @task_name, @created_at_ms)",
         {
@@ -805,10 +757,10 @@ def _build_insert_reservation(
     )
 
 
-def _build_update_reservation(
+def build_update_reservation(
     *, key: str, expires_at: float | None, job_id: str, task_name: str, created_at_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         "UPDATE vertebra_queue_unique_keys "
         "SET expires_at = @expires_at, job_id = @job_id, task_name = @task_name, created_at_ms = @created_at_ms "
         "WHERE unique_key = @key",
@@ -824,8 +776,8 @@ def _build_update_reservation(
     )
 
 
-def _build_get_reservation(*, key: str, now_ts: float, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_get_reservation(*, key: str, now_ts: float, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         "SELECT unique_key, job_id, task_name, created_at_ms "
         "FROM vertebra_queue_unique_keys "
         "WHERE unique_key = @key AND (expires_at IS NULL OR expires_at > @now_ts)",
@@ -834,24 +786,24 @@ def _build_get_reservation(*, key: str, now_ts: float, is_pg: bool) -> tuple[str
     )
 
 
-def _build_reset_identity(*, key: str, expected_job_id: str | None, is_pg: bool) -> tuple[str, Any]:
+def build_reset_identity(*, key: str, expected_job_id: str | None, is_pg: bool) -> tuple[str, Any]:
     if expected_job_id is not None:
-        return _render_spanner_sql(
+        return render_spanner_sql(
             "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = @key AND job_id = @expected_job_id",
             {"key": key, "expected_job_id": expected_job_id},
             is_pg=is_pg,
         )
-    return _render_spanner_sql(
+    return render_spanner_sql(
         "DELETE FROM vertebra_queue_unique_keys WHERE unique_key = @key",
         {"key": key},
         is_pg=is_pg,
     )
 
 
-def _build_assign_worker_dml(
+def build_assign_worker_dml(
     table_name: str, *, shard_id: int, task_id: str, worker_id: str, attempt: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET worker_id = @worker_id, consumer_name = @worker_id "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND attempt = @attempt AND status = 'running'",
         {"worker_id": worker_id, "shard_id": shard_id, "task_id": task_id, "attempt": attempt},
@@ -859,10 +811,10 @@ def _build_assign_worker_dml(
     )
 
 
-def _build_touch_heartbeat_dml(
+def build_touch_heartbeat_dml(
     table_name: str, *, shard_id: int, task_id: str, heartbeat_at_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET heartbeat_at_ms = @heartbeat_at_ms "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND status = 'running'",
         {"heartbeat_at_ms": heartbeat_at_ms, "shard_id": shard_id, "task_id": task_id},
@@ -870,15 +822,15 @@ def _build_touch_heartbeat_dml(
     )
 
 
-def _build_null_heartbeat_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_null_heartbeat_dml(table_name: str, *, shard_id: int, task_id: str, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"UPDATE {table_name} SET heartbeat_at_ms = NULL WHERE shard_id = @shard_id AND task_id = @task_id",
         {"shard_id": shard_id, "task_id": task_id},
         is_pg=is_pg,
     )
 
 
-def _build_interrupt_task_dml(
+def build_interrupt_task_dml(
     table_name: str,
     *,
     shard_id: int,
@@ -890,7 +842,7 @@ def _build_interrupt_task_dml(
     params: dict[str, Any] = {"shard_id": shard_id, "task_id": task_id, "completed_at_ms": completed_at_ms}
     if error is not None:
         params["error"] = error
-        return _render_spanner_sql(
+        return render_spanner_sql(
             f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
             "consumer_name = NULL, completed_at_ms = @completed_at_ms, error = @error, last_error = @error "
             "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
@@ -898,7 +850,7 @@ def _build_interrupt_task_dml(
             is_pg=is_pg,
             pg_order=("shard_id", "task_id", "completed_at_ms", "error"),
         )
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'cancelled', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, completed_at_ms = @completed_at_ms "
         "WHERE shard_id = @shard_id AND task_id = @task_id AND status IN ('pending', 'running')",
@@ -908,8 +860,8 @@ def _build_interrupt_task_dml(
     )
 
 
-def _build_overdue_select(table_name: str, *, now_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_overdue_select(table_name: str, *, now_ms: int, limit: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT shard_id, task_id FROM {table_name} "
         "WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms "
         "ORDER BY expires_at_ms ASC LIMIT @limit FOR UPDATE",
@@ -918,10 +870,10 @@ def _build_overdue_select(table_name: str, *, now_ms: int, limit: int, is_pg: bo
     )
 
 
-def _build_expire_by_pk_dml(
+def build_expire_by_pk_dml(
     table_name: str, *, shard_id: int, task_id: str, now_ms: int, is_pg: bool
 ) -> tuple[str, Any]:
-    return _render_spanner_sql(
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'expired', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, completed_at_ms = @now_ms WHERE shard_id = @shard_id AND task_id = @task_id",
         {"shard_id": shard_id, "task_id": task_id, "now_ms": now_ms},
@@ -930,8 +882,8 @@ def _build_expire_by_pk_dml(
     )
 
 
-def _build_expire_overdue_dml(table_name: str, *, now_ms: int, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_expire_overdue_dml(table_name: str, *, now_ms: int, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"UPDATE {table_name} SET status = 'expired', locked_until = NULL, worker_id = NULL, "
         "consumer_name = NULL, completed_at_ms = @now_ms "
         "WHERE status = 'pending' AND expires_at_ms IS NOT NULL AND expires_at_ms <= @now_ms",
@@ -940,8 +892,8 @@ def _build_expire_overdue_dml(table_name: str, *, now_ms: int, is_pg: bool) -> t
     )
 
 
-def _build_next_due_query(table_name: str, *, lanes: list[str], now_ts: float, is_pg: bool) -> tuple[str, Any]:
-    return _render_spanner_sql(
+def build_next_due_query(table_name: str, *, lanes: list[str], now_ts: float, is_pg: bool) -> tuple[str, Any]:
+    return render_spanner_sql(
         f"SELECT MIN(scheduled_at) AS min_sched FROM {table_name} "
         "WHERE lane IN UNNEST(@lanes) AND status = 'pending' AND scheduled_at > @now_ts",
         {"lanes": lanes, "now_ts": now_ts},

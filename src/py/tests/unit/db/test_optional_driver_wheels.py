@@ -49,7 +49,7 @@ from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
-from vertebra.storage.signing import _ensure_native_module as storage_ensure_native
+from vertebra.storage.signing import ensure_native_module as storage_ensure_native
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 

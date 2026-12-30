@@ -13,12 +13,7 @@ from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.runner import AsgiLifespan
 from vertebra.utils.concurrency import run_async
 
-__all__ = (
-    "_enter_shared_lifespan",
-    "iter_server_lifespan_hooks",
-    "register_server_lifespan_hook",
-    "unregister_server_lifespan_hook",
-)
+__all__ = ("iter_server_lifespan_hooks", "register_server_lifespan_hook", "unregister_server_lifespan_hook")
 
 type ServerLifespanHook = Callable[[Any], AbstractContextManager[Any]]
 
@@ -165,7 +160,7 @@ def _run_on_loop(coro: Coroutine[Any, Any, None], loop: asyncio.AbstractEventLoo
 
 
 @contextmanager
-def _enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop | None) -> Generator[dict[str, Any]]:
+def enter_shared_lifespan(app_obj: Any, *, loop: asyncio.AbstractEventLoop | None) -> Generator[dict[str, Any]]:
     """Enter an app's lifespan once per shared ``app_obj`` identity.
 
     ``Vertebra`` apps run ``startup()`` and ``shutdown()``; other apps enter their Litestar,

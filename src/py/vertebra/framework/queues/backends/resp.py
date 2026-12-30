@@ -48,8 +48,6 @@ __all__ = (
     "RESPStreamQueueBackend",
     "SyncRESPQueueStore",
     "SyncRESPStreamClient",
-    "_BaseAsyncRESPStreamAdapter",
-    "_BaseSyncRESPStreamAdapter",
 )
 
 logger = logging.getLogger(__name__)
@@ -920,7 +918,7 @@ class RESPStreamQueueBackend:
         current_time = now if now is not None else time.time()
         scheduled_key = f"{self._prefix}:scheduled"
         result = await self._eval_lua(
-            _PROMOTE_SCHEDULED_LUA,
+            PROMOTE_SCHEDULED_LUA,
             1,
             scheduled_key,
             current_time,
@@ -1001,7 +999,7 @@ class RESPStreamQueueBackend:
         ttl_ms = max(1, int(ttl_seconds * 1000))
         full_key = f"{self._prefix}:lease:{lease_key}"
         result = await self._eval_lua(
-            _RENEW_LEASE_LUA,
+            RENEW_LEASE_LUA,
             1,
             full_key,
             owner_id,
@@ -1583,7 +1581,7 @@ class RESPStreamQueueBackend:
             raise ImproperConfigurationError(msg)
 
 
-_PROMOTE_SCHEDULED_LUA = """
+PROMOTE_SCHEDULED_LUA = """
 local scheduled_key = KEYS[1]
 local now_ts = tonumber(ARGV[1])
 local prefix = ARGV[2]
@@ -1610,7 +1608,7 @@ end
 return promoted
 """
 
-_RENEW_LEASE_LUA = """
+RENEW_LEASE_LUA = """
 local lease_key = KEYS[1]
 local owner_id = ARGV[1]
 local ttl_ms = tonumber(ARGV[2])
@@ -1734,7 +1732,7 @@ def _decode_stream_entries(raw: Any) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
-class _BaseAsyncRESPStreamAdapter:
+class BaseAsyncRESPStreamAdapter:
     """Shared async adapter bridging a native Redis/Valkey client to `AsyncRESPStreamClient`."""
 
     __slots__ = ("_client",)
@@ -1920,7 +1918,7 @@ class _BaseAsyncRESPStreamAdapter:
             self._client.close()
 
 
-class _BaseSyncRESPStreamAdapter:
+class BaseSyncRESPStreamAdapter:
     """Shared sync adapter bridging a native Redis/Valkey client to `SyncRESPStreamClient`."""
 
     __slots__ = ("_client",)

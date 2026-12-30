@@ -42,12 +42,7 @@ from vertebra.db.adapters.postgres.options import build_native_client_options, i
 from vertebra.db.adapters.postgres.pipeline import AsyncPostgresPipeline, SyncPostgresPipeline
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor
 from vertebra.db.driver._async import AsyncDatabaseDriver
-from vertebra.db.driver._common import (
-    POSTGRES_DIALECT_TAG,
-    CommonDriverMixin,
-    _release_lease,
-    can_fetch_structs_schema,
-)
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, CommonDriverMixin, can_fetch_structs_schema, release_lease
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.db.rls import TenantScopeConfig
 from vertebra.typing import ImproperConfigurationError
@@ -3114,4 +3109,4 @@ async def _maybe_await(value: Any) -> Any:
 def _release_cursor_lease(broker: "DriverBroker | None", lease: Any) -> None:
     """Release a cursor checkout lease without raising during teardown or garbage collection."""
     with contextlib.suppress(RuntimeError, OSError, InterfaceError):
-        _release_lease(broker, lease)
+        release_lease(broker, lease)

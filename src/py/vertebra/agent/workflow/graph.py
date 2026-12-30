@@ -316,7 +316,7 @@ def _parse_frame_key(key: str) -> ParsedFrameKey | None:
 _MISSING_FRAME: Final[object] = object()
 
 
-class _FrameStore(dict[str, dict[str, Any]]):
+class FrameStore(dict[str, dict[str, Any]]):
     """Indexed frame mapping keeping O(1) latest-by-node and path lookups synchronized."""
 
     def __init__(self, frames: Mapping[str, Mapping[str, Any]] | None = None) -> None:
@@ -325,7 +325,7 @@ class _FrameStore(dict[str, dict[str, Any]]):
         self.parsed_keys: dict[str, ParsedFrameKey] = {}
         self.keys_by_path: dict[tuple[str, ...], dict[str, None]] = {}
         if frames:
-            if isinstance(frames, _FrameStore):
+            if isinstance(frames, FrameStore):
                 for key, frame_val in frames.items():
                     copied = dict(frame_val)
                     parsed = frames.parsed_keys.get(key)
@@ -452,7 +452,7 @@ class _FrameStore(dict[str, dict[str, Any]]):
             raise TypeError(msg)
         if args:
             other = args[0]
-            if isinstance(other, _FrameStore):
+            if isinstance(other, FrameStore):
                 for key, value in other.items():
                     parsed = other.parsed_keys.get(key)
                     if parsed is not None:
@@ -564,19 +564,19 @@ class WorkflowContext:
         self.input: Any = input
         self.last_output: Any = last_output
         self.ready: tuple[str, ...] = tuple(ready)
-        self._frames: _FrameStore = _FrameStore(frames)
+        self._frames: FrameStore = FrameStore(frames)
         self._node_runner: Callable[..., Awaitable[Any]] | None = None
         self._workflow_runner: Callable[..., Awaitable[Any]] | None = None
         self._last_exception: Exception | None = None
 
     @property
-    def frames(self) -> _FrameStore:
+    def frames(self) -> FrameStore:
         """Return the indexed execution frame mapping for this context."""
         return self._frames
 
     @frames.setter
     def frames(self, value: Mapping[str, Mapping[str, Any]]) -> None:
-        self._frames = value if isinstance(value, _FrameStore) else _FrameStore(value)
+        self._frames = value if isinstance(value, FrameStore) else FrameStore(value)
 
     @property
     def latest_by_node(self) -> dict[tuple[tuple[str, ...], str], tuple[int, str, dict[str, Any]]]:

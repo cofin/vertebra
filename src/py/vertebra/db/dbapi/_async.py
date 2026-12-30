@@ -7,12 +7,12 @@ from functools import partial
 from typing import Any, Protocol, Self, cast
 
 from vertebra.db.dbapi._sync import (
+    BaseDBAPIConnection,
+    BaseDBAPIModule,
     InterfaceError,
     ProgrammingError,
-    _BaseDBAPIConnection,
-    _BaseDBAPIModule,
-    _build_dbapi_driver,
-    _require_connect_url,
+    build_dbapi_driver,
+    require_connect_url,
 )
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.db.registry import AnyDatabaseConfig
@@ -242,7 +242,7 @@ class _DeferredBeginAsyncCursor:
         return self._cursor
 
 
-class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
+class AsyncDBAPIConnection(BaseDBAPIConnection[AsyncSQLDriverProtocol]):
     """Standalone asynchronous PEP 249 connection backed by Vertebra async drivers."""
 
     __slots__ = ("cursor",)
@@ -395,7 +395,7 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         lease_managed: bool,
     ) -> tuple[Any, bool]:
         """Construct or acquire an asynchronous driver for config inside PEP 249 error translation."""
-        return _build_dbapi_driver(
+        return build_dbapi_driver(
             config,
             broker=broker,
             share_pool=share_pool,
@@ -404,7 +404,7 @@ class AsyncDBAPIConnection(_BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         )
 
 
-class AsyncDBAPIModule(_BaseDBAPIModule):
+class AsyncDBAPIModule(BaseDBAPIModule):
     """Standalone asynchronous DBAPI module adapter returning AsyncDBAPIConnection instances."""
 
     def connect(self, *args: Any, **kwargs: Any) -> AsyncDBAPIConnection:
@@ -414,5 +414,5 @@ class AsyncDBAPIModule(_BaseDBAPIModule):
 
 async def async_connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> AsyncDBAPIConnection:
     """Open a standalone asynchronous PEP 249 DB-API connection."""
-    _require_connect_url(url, kwargs)
+    require_connect_url(url, kwargs)
     return AsyncDBAPIConnection(url, **kwargs)

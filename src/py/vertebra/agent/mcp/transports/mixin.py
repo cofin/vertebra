@@ -7,18 +7,13 @@ from typing import Any, Final
 
 from vertebra.agent.mcp.client.models import (
     MAX_OUTPUT_SCHEMA_CHARS,
-    _dispatch_client_notification,
-    _Observer,
+    Observer,
+    dispatch_client_notification,
     sanitize_tools_list_result,
 )
 from vertebra.agent.mcp.models import MCP_LOG_LEVELS
 
-__all__ = (
-    "MAX_SERVER_REQUEST_TASKS",
-    "_MCPTransportMethodsMixin",
-    "_NotificationQueue",
-    "validate_mcp_log_level",
-)
+__all__ = ("MAX_SERVER_REQUEST_TASKS", "validate_mcp_log_level")
 
 MAX_SERVER_REQUEST_TASKS: Final = 64
 
@@ -30,7 +25,7 @@ def validate_mcp_log_level(level: str) -> None:
         raise ValueError(msg)
 
 
-class _NotificationQueue:
+class NotificationQueue:
     """Bounded FIFO queue and lazy background worker for MCP client notification callbacks."""
 
     __slots__ = (
@@ -50,9 +45,9 @@ class _NotificationQueue:
         maxsize: int,
         label: str,
         logger: logging.Logger,
-        log_handler: _Observer | None,
-        progress_handler: _Observer | None,
-        on_notification: _Observer | None,
+        log_handler: Observer | None,
+        progress_handler: Observer | None,
+        on_notification: Observer | None,
     ) -> None:
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
         self._label = label
@@ -90,7 +85,7 @@ class _NotificationQueue:
         while not self._closed:
             frame = await self._queue.get()
             try:
-                await _dispatch_client_notification(
+                await dispatch_client_notification(
                     frame,
                     log_handler=self._log_handler,
                     progress_handler=self._progress_handler,
@@ -102,7 +97,7 @@ class _NotificationQueue:
                 self._logger.warning("%s notification callback failed", self._label, exc_info=True)
 
 
-class _MCPTransportMethodsMixin:
+class MCPTransportMethodsMixin:
     """Shared typed MCP RPC methods implemented over a transport's ``_transport_rpc`` hook."""
 
     __slots__ = ()

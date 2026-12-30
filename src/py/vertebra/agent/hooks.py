@@ -806,7 +806,7 @@ class ClassifierToolGateHook(BaseRuntimeHook):
 
 
 @contextmanager
-def _bind_turn_consultation_scope() -> Generator[None]:
+def bind_turn_consultation_scope() -> Generator[None]:
     """Bind a fresh per-turn consultation counter map for ``ModelConsultTool`` instances."""
     token = _TURN_CONSULTATION_COUNTS.set({})
     try:

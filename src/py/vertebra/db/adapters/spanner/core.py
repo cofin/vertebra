@@ -17,12 +17,7 @@ from vertebra.utils.schema import time_iso_convert
 from vertebra.utils.serializers import encode_json
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.spanner._native import (
-        AsyncSpannerClient as _RustAsyncSpannerClient,
-    )
-    from vertebra.db.adapters.spanner._native import (
-        SyncSpannerClient as _RustSyncSpannerClient,
-    )
+    from vertebra.db.adapters.spanner._native import AsyncSpannerClient, SyncSpannerClient
 
 __all__ = ("SpannerCore",)
 
@@ -31,12 +26,12 @@ class SpannerCore:
     """Stateless protocol encoding, mutation chunking, and Arrow/ObjectStore helpers for Cloud Spanner."""
 
     @staticmethod
-    def create_sync_rust_client(config: SpannerConfig) -> "_RustSyncSpannerClient":
+    def create_sync_rust_client(config: SpannerConfig) -> "SyncSpannerClient":
         """Instantiate the native Rust `SyncSpannerClient` from `config`."""
         spanner_mod = ensure_module(
             "vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner"
         )
-        client: _RustSyncSpannerClient = spanner_mod.SyncSpannerClient(
+        client: SyncSpannerClient = spanner_mod.SyncSpannerClient(
             database=config.database_uri,
             database_role=config.database_role,
             endpoint=config.endpoint,
@@ -53,12 +48,12 @@ class SpannerCore:
         return client
 
     @staticmethod
-    def create_async_rust_client(config: SpannerConfig) -> "_RustAsyncSpannerClient":
+    def create_async_rust_client(config: SpannerConfig) -> "AsyncSpannerClient":
         """Instantiate the native Rust `AsyncSpannerClient` from `config`."""
         spanner_mod = ensure_module(
             "vertebra.db.adapters.spanner._native", package="vertebra-core[spanner]", extra="spanner"
         )
-        client: _RustAsyncSpannerClient = spanner_mod.AsyncSpannerClient(
+        client: AsyncSpannerClient = spanner_mod.AsyncSpannerClient(
             database=config.database_uri,
             database_role=config.database_role,
             endpoint=config.endpoint,

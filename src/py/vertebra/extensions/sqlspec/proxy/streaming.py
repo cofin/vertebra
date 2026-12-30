@@ -5,13 +5,13 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlspec.core import SQL
 
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
-from vertebra.extensions.sqlspec.proxy._common import _BaseProxyDriverMixin, _raise_for_error
+from vertebra.extensions.sqlspec.proxy._common import BaseProxyDriverMixin, raise_for_error
 
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.proxy._async import ProxyAsyncDriver
     from vertebra.extensions.sqlspec.proxy._sync import ProxySyncDriver
 
-__all__ = ("_BrokerChunkAsyncRowSource", "_BrokerChunkSyncRowSource")
+__all__ = ()
 
 
 class _BaseBrokerChunkRowSource[DriverT]:
@@ -49,10 +49,10 @@ class _BaseBrokerChunkRowSource[DriverT]:
         )
 
     def _consume_open_response(self, resp: BrokerRPCResponse) -> None:
-        _raise_for_error(resp)
+        raise_for_error(resp)
         self._has_more = bool(resp.has_more)
         self._stream_id = resp.stream_id if self._has_more else ""
-        self._initial_chunk = _BaseProxyDriverMixin._rows_to_dicts(resp.rows, resp.columns)
+        self._initial_chunk = BaseProxyDriverMixin._rows_to_dicts(resp.rows, resp.columns)
 
     def _next_fetch_request(self) -> tuple[list[dict[str, Any]] | None, BrokerRPCRequest | None]:
         if self._closed:
@@ -67,11 +67,11 @@ class _BaseBrokerChunkRowSource[DriverT]:
         return None, driver._build_rpc_request("stream_fetch", stream_id=self._stream_id, chunk_rows=self._chunk_size)
 
     def _consume_fetch_response(self, resp: BrokerRPCResponse) -> list[dict[str, Any]]:
-        _raise_for_error(resp)
+        raise_for_error(resp)
         self._has_more = bool(resp.has_more)
         if not self._has_more:
             self._stream_id = ""
-        return _BaseProxyDriverMixin._rows_to_dicts(resp.rows, resp.columns)
+        return BaseProxyDriverMixin._rows_to_dicts(resp.rows, resp.columns)
 
     def _prepare_close(self) -> str | None:
         if self._closed:
@@ -91,7 +91,7 @@ class _BaseBrokerChunkRowSource[DriverT]:
         return False
 
 
-class _BrokerChunkSyncRowSource(_BaseBrokerChunkRowSource[Any]):
+class BrokerChunkSyncRowSource(_BaseBrokerChunkRowSource[Any]):
     """Chunked sync row source streaming pages via stream_open, stream_fetch, and stream_close RPC ops."""
 
     __slots__ = ()
@@ -128,13 +128,13 @@ class _BrokerChunkSyncRowSource(_BaseBrokerChunkRowSource[Any]):
                     self._driver._build_rpc_request("stream_close", stream_id=stream_id),
                     record_last=False,
                 )
-                _raise_for_error(resp)
+                raise_for_error(resp)
         finally:
             if self._should_release_auto_lease():
                 self._driver.release_lease()
 
 
-class _BrokerChunkAsyncRowSource(_BaseBrokerChunkRowSource[Any]):
+class BrokerChunkAsyncRowSource(_BaseBrokerChunkRowSource[Any]):
     """Chunked async row source streaming pages via stream_open, stream_fetch, and stream_close RPC ops."""
 
     __slots__ = ()
@@ -171,7 +171,7 @@ class _BrokerChunkAsyncRowSource(_BaseBrokerChunkRowSource[Any]):
                     self._driver._build_rpc_request("stream_close", stream_id=stream_id),
                     record_last=False,
                 )
-                _raise_for_error(resp)
+                raise_for_error(resp)
         finally:
             if self._should_release_auto_lease():
                 await self._driver.release_lease()

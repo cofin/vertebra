@@ -48,7 +48,7 @@ __all__ = (
 )
 
 
-class _BaseSessionBroker:
+class BaseSessionBroker:
     """Shared state and lease tracking for SQLAlchemy session brokers."""
 
     _DEFAULT_TRANSPORT_CLS: ClassVar[type[SyncBrokerTransport] | type[AsyncBrokerTransport]] = SyncBrokerTransport
@@ -261,7 +261,7 @@ class _BaseSessionBroker:
         return False
 
 
-class SyncSessionBroker(_BaseSessionBroker):
+class SyncSessionBroker(BaseSessionBroker):
     """SQLAlchemy synchronous connection pool and session broker backed by shared-memory lease table."""
 
     _DEFAULT_TRANSPORT_CLS = SyncBrokerTransport
@@ -350,7 +350,7 @@ class SyncSessionBroker(_BaseSessionBroker):
                 self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
 
-class AsyncSessionBroker(_BaseSessionBroker):
+class AsyncSessionBroker(BaseSessionBroker):
     """SQLAlchemy asynchronous connection pool and session broker backed by shared-memory lease table."""
 
     _DEFAULT_TRANSPORT_CLS = AsyncBrokerTransport

@@ -11,7 +11,7 @@ import msgspec
 from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils._weak_cache import WeakIdentityCache
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 try:
     from sqlspec import SQLSpec

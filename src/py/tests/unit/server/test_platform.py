@@ -27,7 +27,7 @@ import vertebra.server.platform as platform_module
 from vertebra._vertebra import Request
 from vertebra.cli.run import run
 from vertebra.framework import Vertebra
-from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, _ZPAGES_HANDLER_ID
+from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, ZPAGES_HANDLER_ID
 from vertebra.server.lanes import LaneConfig, LaneMetrics, WorkerRunner
 from vertebra.server.loops import EventLoopPool, LoopBackend
 from vertebra.server.platform import (
@@ -979,8 +979,8 @@ def test_platform_adapter_discovery_scans_entry_points_once_across_plugin_inits(
 
 def test_zpages_handler_id_distinct_from_mount_mask() -> None:
     """Verify _ZPAGES_HANDLER_ID matches Rust ZPAGES_HANDLER_ID and never collides with mount masks."""
-    assert _ZPAGES_HANDLER_ID == 0xFFFE_0000_0000_0001
-    assert (_ZPAGES_HANDLER_ID & _MOUNT_HANDLER_MASK) != _MOUNT_HANDLER_MASK
+    assert ZPAGES_HANDLER_ID == 0xFFFE_0000_0000_0001
+    assert (ZPAGES_HANDLER_ID & _MOUNT_HANDLER_MASK) != _MOUNT_HANDLER_MASK
 
 
 _DRAINING_SERVER = """\

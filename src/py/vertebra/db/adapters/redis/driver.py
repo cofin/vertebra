@@ -3,19 +3,14 @@
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from vertebra.db.adapters.redis.config import RedisConfig
-from vertebra.db.adapters.redis.core import (
-    PubSubMessage,
-    _reject_memory_url,
-    build_redis_client_kwargs,
-    hash_slot,
-)
+from vertebra.db.adapters.redis.core import PubSubMessage, build_redis_client_kwargs, hash_slot, reject_memory_url
 from vertebra.db.adapters.redis.notify import (
     AsyncRedisNotificationSource,
     RedisNotifyConfig,
     SyncRedisNotificationSource,
 )
 from vertebra.db.driver import REDIS_DIALECT_TAG
-from vertebra.db.driver.resp import _AsyncRESPDriverBase, _SyncRESPDriverBase
+from vertebra.db.driver.resp import AsyncRESPDriverBase, SyncRESPDriverBase
 from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.utils.module_loader import ensure_module
 
@@ -39,7 +34,7 @@ __all__ = (
 )
 
 
-class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
+class SyncRedisDriver(SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     """Synchronous native Redis driver powered by vertebra.db.adapters.redis._native."""
 
     __slots__ = ()
@@ -196,7 +191,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a supported Redis scheme."""
-        _reject_memory_url(url)
+        reject_memory_url(url)
 
     @classmethod
     def _create_client(
@@ -219,7 +214,7 @@ class SyncRedisDriver(_SyncRESPDriverBase[RedisConfig, "SyncRedisClient"]):
         return client.execute_command(["SENTINEL", "get-master-addr-by-name", name])
 
 
-class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
+class AsyncRedisDriver(AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     """Asynchronous native Redis driver powered by vertebra.db.adapters.redis._native."""
 
     __slots__ = ()
@@ -366,7 +361,7 @@ class AsyncRedisDriver(_AsyncRESPDriverBase[RedisConfig, "AsyncRedisClient"]):
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a supported Redis scheme."""
-        _reject_memory_url(url)
+        reject_memory_url(url)
 
     @classmethod
     def _create_client(

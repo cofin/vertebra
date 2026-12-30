@@ -34,7 +34,7 @@ from vertebra.agent.mcp.transports import (
     StdioServerConfig,
     parse_mcp_servers_config,
 )
-from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
+from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, TaskGroup, create_memory_channel
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

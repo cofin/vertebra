@@ -31,9 +31,9 @@ from vertebra.storage import (
 )
 from vertebra.storage.arrow import normalize_arrow_format, write_batches_async, write_batches_sync
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 from vertebra.utils.concurrency import run_sync, shield_cleanup
 from vertebra.utils.type_guards import is_coroutine_callable
+from vertebra.utils.weak_cache import WeakIdentityCache, callable_cache_target
 
 try:
     from advanced_alchemy.types.file_object import StorageBackend as AAStorageBackend

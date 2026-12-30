@@ -18,21 +18,21 @@ from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.db.arrow import ArrowCursor
 from vertebra.di import Dependency, TypeDependency
 from vertebra.framework import HTTPException, Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
-    _compile_worker_middleware_pipeline,
-    _run_worker_middleware_request,
+    compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
+    run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_sync
 from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.platform import LameDuckController, ZPagesConfig, ZPagesPlugin, ZPagesRegistry
-from vertebra.server.responses import _await_async_item, _materialize_response, _run_before_send_sync
 from vertebra.server.responses import streaming as streaming_mod
+from vertebra.server.responses.coercion import _run_before_send_sync, await_async_item, materialize_response
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.server.worker import Worker
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
@@ -98,7 +98,7 @@ async def test_zpages_plugin_and_telemetry_plugin_end_to_end_wiring() -> None:
     orders_raw = orders_spec.invoker(orders_req)
     assert orders_spec.exception_context is not None
     orders_resp = _run_before_send_sync(
-        _materialize_response(orders_raw, 1, orders_spec.status_code),
+        materialize_response(orders_raw, 1, orders_spec.status_code),
         orders_req,
         orders_spec.exception_context,
     )
@@ -183,7 +183,7 @@ def _route_request(
         path,
         body,
         request_id=request_id,
-        handler_id=_make_handler_id(method, template or path),
+        handler_id=make_handler_id(method, template or path),
         headers=headers,
         path_params=path_params,
     )
@@ -202,7 +202,7 @@ def _unrouted_request(
 def _materialize(app: Vertebra, request: NativeRequest) -> NativeResponse:
     """Run guards and the handler ``request`` matched and return its response before any before_send hook."""
     spec = compile_handler_spec(app._handlers[request.handler_id])
-    response: NativeResponse = _materialize_response(spec.invoker(request), request.request_id, spec.status_code)
+    response: NativeResponse = materialize_response(spec.invoker(request), request.request_id, spec.status_code)
     return response
 
 
@@ -1120,7 +1120,7 @@ async def test_telemetry_plugin_streaming_direct_submit_closes_span_and_active_r
     spec_async = compiled[req_async.handler_id]
     coro = spec_async.invoker(req_async)
 
-    await _await_async_item(
+    await await_async_item(
         coro,
         req_async.request_id,
         req_async,
@@ -1230,7 +1230,7 @@ async def test_telemetry_plugin_closes_span_with_500_when_stream_errors_after_he
     spec = compiled[req.handler_id]
     frames: list[Any] = []
     submitted: list[Any] = []
-    await _await_async_item(
+    await await_async_item(
         spec.invoker(req),
         req.request_id,
         req,
@@ -1348,11 +1348,11 @@ async def test_telemetry_plugin_streaming_through_middleware_lifecycle(
 
     telemetry_hook = plugin._make_before_send_hook()
     base_ctx = ExceptionDispatchContext(before_send=(header_hook, telemetry_hook))
-    pipeline = _compile_worker_middleware_pipeline([mw_outer], compiled, base_ctx, None)
+    pipeline = compile_worker_middleware_pipeline([mw_outer], compiled, base_ctx, None)
     req = _route_request("GET", "/stream", request_id=951)
     plugin._open_request_span(req)
 
-    await _run_worker_middleware_request(pipeline, req, base_ctx, submitted.append)
+    await run_worker_middleware_request(pipeline, req, base_ctx, submitted.append)
 
     assert stream_closed is True
     assert hook_calls == 1

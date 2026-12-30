@@ -45,7 +45,7 @@ from vertebra.telemetry.genai import (
 )
 from vertebra.telemetry.logger import LogSink
 from vertebra.telemetry.otel import (
-    _ACTIVE_TRACE_CTX,
+    ACTIVE_TRACE_CTX,
     GenAiMetricSample,
     GenAiRecorder,
     SpanData,
@@ -69,8 +69,8 @@ type _AuditRecord = tuple[str, str, str, str | None, int, str, float, dict[str, 
 
 _STATUS_CODES: dict[str, int] = {"ok": 200, "error": 500, "cancelled": 499}
 _AUDIT_BACKLOG = 8192
-_current_trace = _ACTIVE_TRACE_CTX.get
-_bind_trace = _ACTIVE_TRACE_CTX.set
+_current_trace = ACTIVE_TRACE_CTX.get
+_bind_trace = ACTIVE_TRACE_CTX.set
 _UNKNOWN_PROVIDER: Final = object()
 _RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "acp": {}, "mcp": {}}
 

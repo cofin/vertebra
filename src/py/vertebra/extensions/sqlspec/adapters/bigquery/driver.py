@@ -23,12 +23,8 @@ from vertebra.extensions.sqlspec.adapters.bigquery.data_dictionary import (
     BigQueryAsyncDataDictionary,
     BigQuerySyncDataDictionary,
 )
-from vertebra.extensions.sqlspec.driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    _arrow_cursor_to_pyarrow,
-    callable_accepts_param,
-)
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver, callable_accepts_param
+from vertebra.extensions.sqlspec.driver.base import arrow_cursor_to_pyarrow
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_pyarrow
 
@@ -374,7 +370,7 @@ class BigQuerySyncDriver(_BigQueryDriverMixin, BaseSyncDriver):
                         with self.with_cursor(self.connection):
                             pass
                     arrow_cursor = native_arrow_fn(sql, params, **native_kwargs)
-                    arrow_data, num_rows = _arrow_cursor_to_pyarrow(arrow_cursor, return_format)
+                    arrow_data, num_rows = arrow_cursor_to_pyarrow(arrow_cursor, return_format)
                     return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)
                 self._check_pending_exception(exc_handler)
             finally:
@@ -696,7 +692,7 @@ class BigQueryAsyncDriver(_BigQueryDriverMixin, BaseAsyncDriver):
                         async with self.with_cursor(self.connection):
                             pass
                     arrow_cursor = await cast("Any", native_arrow_fn)(sql, params, **native_kwargs)
-                    arrow_data, num_rows = _arrow_cursor_to_pyarrow(arrow_cursor, return_format)
+                    arrow_data, num_rows = arrow_cursor_to_pyarrow(arrow_cursor, return_format)
                     return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)
                 self._check_pending_exception(exc_handler)
             finally:

@@ -42,13 +42,13 @@ from vertebra.cli.plugin_registry import (
 from vertebra.cli.theme import Console
 from vertebra.cli.workers import execute_worker_cli
 from vertebra.extensions.litestar.plugin import VertebraPlugin
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.plugins import CLIPlugin as FrameworkCLIPlugin
 from vertebra.framework.plugins import CLIPluginProtocol as FrameworkCLIPluginProtocol
 from vertebra.framework.queues import QueueConfig, QueuePlugin
 from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.lanes import WorkerRunner
 from vertebra.server.mounts.spec import resolve_mount_target
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.supervisor import _supervisor as supervisor_mod
 from vertebra.supervisor import _worker as supervisor_worker
@@ -94,7 +94,7 @@ def _check_generated_health_route(path: Path) -> None:
     assert "Vertebra(route_handlers=[health])" in source
     app = runpy.run_path(str(path))["app"]
     assert isinstance(app, Vertebra)
-    handler = compile_handler_table(app._handlers)[_make_handler_id("GET", "/health")]
+    handler = compile_handler_table(app._handlers)[make_handler_id("GET", "/health")]
     assert handler.invoker(None) == {"status": "ok"}
 
 
@@ -331,7 +331,7 @@ def test_resolve_worker_targets_registers_dev_welcome_route_when_vertebra_dev_en
         return {"status": "ok"}
 
     handlers, mounts = supervisor_worker.resolve_worker_targets(app, native=True)
-    root_id = _make_handler_id("GET", "/")
+    root_id = make_handler_id("GET", "/")
     assert root_id in handlers
     assert mounts == []
     resp = handlers[root_id]()
@@ -353,7 +353,7 @@ def test_resolve_worker_targets_omits_dev_welcome_route_in_production(
         return {"status": "ok"}
 
     handlers, _ = supervisor_worker.resolve_worker_targets(app, native=True)
-    assert _make_handler_id("GET", "/") not in handlers
+    assert make_handler_id("GET", "/") not in handlers
 
 
 async def test_resolve_worker_targets_asgi_fallback_serves_dev_welcome_route(
@@ -394,7 +394,7 @@ def test_worker_init_finalizes_dev_welcome_route_on_app_instance(
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
     app = Vertebra(debug=True)
     worker = Worker(app)
-    assert _make_handler_id("GET", "/") in worker._handlers
+    assert make_handler_id("GET", "/") in worker._handlers
 
 
 def test_vertebra_extension_group_plugin_cli_and_auto_integration(

@@ -105,7 +105,7 @@ from vertebra.framework.queues.backends.core import (
 )
 from vertebra.framework.queues.backends.duckdb import DUCKDB_QUEUE_DDL, _resolve_duckdb_config
 from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
+    SqlQueueBackendBase,
     decode_entry_envelope,
     decode_queue_result,
     envelope_to_queue_entry,
@@ -482,7 +482,7 @@ def _make_sql_store_pair(
     )
 
 
-class _DummySqlBackend(_SqlQueueBackendBase[Any, Any]):
+class _DummySqlBackend(SqlQueueBackendBase[Any, Any]):
     """Concrete _SqlQueueBackendBase subclass for exercising fallback store seams."""
 
     def __init__(self, *, store: Any = None, sync_store: Any = None, config: QueueConfig | None = None) -> None:
@@ -2538,8 +2538,8 @@ def test_valkey_queue_backend_isolation(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.parametrize(
     ("backend_cls", "backend_url", "lua_src"),
     [
-        (RedisQueueBackend, "redis://127.0.0.1:6379/0", redis_queue_mod._PROMOTE_SCHEDULED_LUA),
-        (ValkeyQueueBackend, "valkey://127.0.0.1:6379/0", valkey_queue_mod._PROMOTE_SCHEDULED_LUA),
+        (RedisQueueBackend, "redis://127.0.0.1:6379/0", redis_queue_mod.PROMOTE_SCHEDULED_LUA),
+        (ValkeyQueueBackend, "valkey://127.0.0.1:6379/0", valkey_queue_mod.PROMOTE_SCHEDULED_LUA),
     ],
     ids=["redis", "valkey"],
 )
@@ -3238,7 +3238,7 @@ async def test_resp_dequeue_caches_groups_throttles_maintenance_and_recovers_fro
                 self.fail_next_evalsha_noscript = False
                 msg = "NOSCRIPT No matching script. Please use EVAL."
                 raise OperationalError(msg)
-            return await self._wrapped.eval(resp_queue_mod._PROMOTE_SCHEDULED_LUA, numkeys, *keys_and_args)
+            return await self._wrapped.eval(resp_queue_mod.PROMOTE_SCHEDULED_LUA, numkeys, *keys_and_args)
 
         async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
             self.eval_calls += 1
@@ -4513,8 +4513,8 @@ async def test_resp_append_before_ack_rollback_ttl_clamp_quarantine_and_chunked_
     assert "zadd:vtb:queue:scheduled" not in client.ops
     assert client._zsets["vtb:queue:scheduled"] == {}
 
-    assert ":scheduled:quarantine" in resp_queue_mod._PROMOTE_SCHEDULED_LUA
-    assert "type(lane) ~= 'string' or lane == ''" in resp_queue_mod._PROMOTE_SCHEDULED_LUA
+    assert ":scheduled:quarantine" in resp_queue_mod.PROMOTE_SCHEDULED_LUA
+    assert "type(lane) ~= 'string' or lane == ''" in resp_queue_mod.PROMOTE_SCHEDULED_LUA
 
     for idx in range(520):
         await client.xadd(

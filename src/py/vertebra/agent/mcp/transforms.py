@@ -760,7 +760,7 @@ def _make_transformed_tool_callable(
     return _wrapper
 
 
-def _compile_uri_template(uri_template: str) -> tuple[re.Pattern[str], tuple[str, ...]]:
+def compile_uri_template(uri_template: str) -> tuple[re.Pattern[str], tuple[str, ...]]:
     """Compile a URI template into a regex pattern and parameter names with escaped literals."""
     parts: list[str] = ["^"]
     param_names: list[str] = []
@@ -778,7 +778,7 @@ def _compile_uri_template(uri_template: str) -> tuple[re.Pattern[str], tuple[str
 def _compile_templates(templates: Mapping[str, ResourceTemplateEntry]) -> tuple[_CompiledTemplate, ...]:
     compiled: list[_CompiledTemplate] = []
     for uri_t, entry in templates.items():
-        pattern, param_names = _compile_uri_template(uri_t)
+        pattern, param_names = compile_uri_template(uri_t)
         compiled.append((pattern, param_names, entry))
     return tuple(compiled)
 

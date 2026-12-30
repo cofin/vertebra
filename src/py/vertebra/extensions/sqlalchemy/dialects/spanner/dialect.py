@@ -25,12 +25,13 @@ from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.type_api import TypeEngine
 
 from vertebra.db.dbapi import NotSupportedError as DbapiNotSupportedError
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _DISCONNECT_SQLSTATES,
-    _GCP_DISCONNECT_PHRASES,
-    _BaseReflectionMixin,
-    _register_dialect_kw_args,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    DISCONNECT_SQLSTATES,
+    GCP_DISCONNECT_PHRASES,
+    AsyncDialectMixin,
+    BaseReflectionMixin,
+    SyncDialectMixin,
+    register_dialect_kw_args,
 )
 from vertebra.extensions.sqlalchemy.dialects.spanner.compiler import (
     SpannerDDLCompiler,
@@ -217,15 +218,15 @@ class SpannerExecutionContext(DefaultExecutionContext):
 class SpannerCommonDisconnectMixin:
     """Declarative disconnect and pool-class defaults shared by Spanner and Spangres dialects."""
 
-    _disconnect_sqlstates = _DISCONNECT_SQLSTATES
-    _extra_disconnect_phrases = _GCP_DISCONNECT_PHRASES
+    _disconnect_sqlstates = DISCONNECT_SQLSTATES
+    _extra_disconnect_phrases = GCP_DISCONNECT_PHRASES
     _check_connection_closed = True
     _check_grpc_unavailable = True
     _guard_parent_dbapi = True
     _use_null_pool_when_unbrokered = True
 
 
-class SpannerReflectionMixin(_BaseReflectionMixin):
+class SpannerReflectionMixin(BaseReflectionMixin):
     """INFORMATION_SCHEMA reflection methods shared by sync and async Cloud Spanner GoogleSQL dialects."""
 
     ischema_names: dict[str, Any]
@@ -943,7 +944,7 @@ class SpangresDialectMixin(SpannerCommonDisconnectMixin):
         raise exc.NotSupportedError(None, None, DbapiNotSupportedError(msg))
 
 
-class SyncSpannerDialect(SpannerDialectMixin, _SyncDialectMixin, DefaultDialect):
+class SyncSpannerDialect(SpannerDialectMixin, SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for Cloud Spanner GoogleSQL (+vtb / +vertebra)."""
 
     name = "spanner"
@@ -951,7 +952,7 @@ class SyncSpannerDialect(SpannerDialectMixin, _SyncDialectMixin, DefaultDialect)
     supports_statement_cache = True
 
 
-class AsyncSpannerDialect(SpannerDialectMixin, _AsyncDialectMixin, DefaultDialect):
+class AsyncSpannerDialect(SpannerDialectMixin, AsyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Cloud Spanner GoogleSQL (+vtb_async / +vertebra_async)."""
 
     name = "spanner"
@@ -960,7 +961,7 @@ class AsyncSpannerDialect(SpannerDialectMixin, _AsyncDialectMixin, DefaultDialec
     supports_statement_cache = True
 
 
-class SyncSpangresDialect(SpangresDialectMixin, _SyncDialectMixin, PGDialect):
+class SyncSpangresDialect(SpangresDialectMixin, SyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 synchronous dialect for Spanner Spangres (+vtb / +vertebra)."""
 
     name = "spangres"
@@ -972,7 +973,7 @@ class SyncSpangresDialect(SpangresDialectMixin, _SyncDialectMixin, PGDialect):
     supports_native_jsonb = True
 
 
-class AsyncSpangresDialect(SpangresDialectMixin, _AsyncDialectMixin, PGDialect):
+class AsyncSpangresDialect(SpangresDialectMixin, AsyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Spanner Spangres (+vtb_async / +vertebra_async)."""
 
     name = "spangres"
@@ -985,4 +986,4 @@ class AsyncSpangresDialect(SpangresDialectMixin, _AsyncDialectMixin, PGDialect):
     supports_native_jsonb = True
 
 
-_register_dialect_kw_args("spanner", SpannerDialectMixin.construct_arguments)
+register_dialect_kw_args("spanner", SpannerDialectMixin.construct_arguments)

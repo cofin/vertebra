@@ -15,13 +15,9 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
-    from vertebra.storage._common import _BaseObjectStore
+    from vertebra.storage._common import BaseObjectStore
 
-__all__ = (
-    "SigningConfig",
-    "_ObjectStoreSigner",
-    "_derive_signing_from_config",
-)
+__all__ = ("SigningConfig",)
 
 
 class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -85,7 +81,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     ) -> dict[str, str]:
         """Compute OCI draft-cavage-http-signatures-08 RSA-SHA256 signed headers."""
         return dict(
-            _ensure_native_module().sign_oci_cavage_headers(
+            ensure_native_module().sign_oci_cavage_headers(
                 tenancy_ocid, user_ocid, fingerprint, private_key_pem, method, url, body, content_type, timestamp
             )
         )
@@ -105,7 +101,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Compute an Azure Blob Service SAS URL (HMAC-SHA256)."""
         resolved_ts = int(time.time()) if now_ts is None else now_ts
         return str(
-            _ensure_native_module().sign_azure_sas_url(
+            ensure_native_module().sign_azure_sas_url(
                 account, container, access_key, method, blob_name, expires_in_secs, resolved_ts, endpoint
             )
         )
@@ -114,7 +110,7 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 _OCI_PAR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(https?://[^/]+)/p/([^/]+)/n/([^/]+)/b/([^/]+)/o/?$")
 
 
-def _ensure_native_module() -> Any:
+def ensure_native_module() -> Any:
     """Import and return the native `vertebra.storage._native` extension or raise MissingDependencyError."""
     native_mod = import_optional("vertebra.storage._native")
     if native_mod is None:
@@ -124,7 +120,7 @@ def _ensure_native_module() -> Any:
     return native_mod
 
 
-def _derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:
+def derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:
     """Derive a default SigningConfig from provider credentials when available."""
     if isinstance(config, S3Config) and config.access_key_id and config.secret_access_key:
         return SigningConfig(
@@ -181,12 +177,12 @@ def _derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:
     return None
 
 
-class _ObjectStoreSigner:
+class ObjectStoreSigner:
     """Signer holding a non-optional SigningConfig bound to an object store instance."""
 
     __slots__ = ("_async_gcs_token_cache", "_config", "_store", "_sync_gcs_token_cache", "_token_cache_lock")
 
-    def __init__(self, store: "_BaseObjectStore[Any]", config: SigningConfig) -> None:
+    def __init__(self, store: "BaseObjectStore[Any]", config: SigningConfig) -> None:
         self._store = store
         self._config = config
         self._token_cache_lock = threading.Lock()

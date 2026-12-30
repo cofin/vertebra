@@ -251,7 +251,7 @@ def export_static_spa(
         stage = scratch / "output"
         stage.mkdir()
         client = sdk_client if sdk_client is not None else ImportMapGenerator.sync_wheel_client(scratch)
-        aliases = _sdk_aliases(client)
+        aliases = sdk_aliases(client)
         manifest, compiled_workers, sw_outputs, rewritten_workers, hashed_worker_sources = _bundle_batch(
             bun,
             bundle_cwd,
@@ -439,7 +439,7 @@ def _bun_env(frontend_root: Path) -> dict[str, str] | None:
     return build_node_path_env(frontend_root)
 
 
-def _sdk_aliases(client: Path | None) -> dict[str, str]:
+def sdk_aliases(client: Path | None) -> dict[str, str]:
     if client is None:
         return {}
     return {

@@ -5,12 +5,12 @@ import threading
 from typing import TYPE_CHECKING
 
 from vertebra.cache._types import CacheStats
-from vertebra.cache.keys import _parse_int_bytes
+from vertebra.cache.keys import parse_int_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-__all__ = ("_BaseMemoryBackend", "_MemoryState", "_SyncMemoryBackend")
+__all__ = ()
 
 
 class _CappedLog:
@@ -38,7 +38,7 @@ class _MemoryEntry:
         return self.expires_at is not None and now >= self.expires_at
 
 
-class _MemoryState:
+class MemoryState:
     """Thread-safe bounded LRU state shared between sync and async memory stores."""
 
     __slots__ = (
@@ -157,7 +157,7 @@ class _MemoryState:
         with self.lock:
             entry, now = self._live_entry_locked(key)
             if entry is not None:
-                new_val = _parse_int_bytes(entry.value, key) + delta
+                new_val = parse_int_bytes(entry.value, key) + delta
                 entry.value = str(new_val).encode("utf-8")
                 self.entries.move_to_end(key)
                 return new_val, entry.expires_at
@@ -246,7 +246,7 @@ class _MemoryState:
         entry, now = self._live_entry_locked(key)
         if entry is None:
             return None
-        new_val = _parse_int_bytes(entry.value, key) + delta
+        new_val = parse_int_bytes(entry.value, key) + delta
         if delta != 0:
             entry.value = str(new_val).encode("utf-8")
         self.entries.move_to_end(key)
@@ -284,12 +284,12 @@ class _MemoryState:
             self.evictions += 1
 
 
-class _BaseMemoryBackend:
+class BaseMemoryBackend:
     """Shared in-memory LRU state, TTL math, and metrics helpers for sync and async backends."""
 
     __slots__ = ("_clock", "_default_ttl", "_state")
 
-    def __init__(self, state: _MemoryState, *, default_ttl: float | None, clock: "Callable[[], float]") -> None:
+    def __init__(self, state: MemoryState, *, default_ttl: float | None, clock: "Callable[[], float]") -> None:
         self._state = state
         self._default_ttl = default_ttl
         self._clock = clock
@@ -346,17 +346,17 @@ class _BaseMemoryBackend:
         return self._state.append_capped(key, value, maxlen, effective_ttl)
 
 
-class _SyncMemoryBackend(_BaseMemoryBackend):
+class SyncMemoryBackend(BaseMemoryBackend):
     """Synchronous in-memory LRU cache backend backed by a non-optional ``_MemoryState``."""
 
     __slots__ = ()
 
-    get = _BaseMemoryBackend._get_sync
-    get_with_ttl = _BaseMemoryBackend._get_with_ttl_sync
-    incr = _BaseMemoryBackend._incr_sync
-    incr_existing = _BaseMemoryBackend._incr_existing_sync
-    get_many = _BaseMemoryBackend._get_many_sync
-    delete_many = _BaseMemoryBackend._delete_many_sync
+    get = BaseMemoryBackend._get_sync
+    get_with_ttl = BaseMemoryBackend._get_with_ttl_sync
+    incr = BaseMemoryBackend._incr_sync
+    incr_existing = BaseMemoryBackend._incr_existing_sync
+    get_many = BaseMemoryBackend._get_many_sync
+    delete_many = BaseMemoryBackend._delete_many_sync
 
     def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
         self._state.set(key, value, effective_ttl)

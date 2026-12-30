@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, overlo
 from vertebra._vertebra import OperationalError
 from vertebra.db.adapters.sybase.config import SYBASE_DIALECT_TAG, SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.schema import to_value_type
@@ -158,7 +158,7 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
         """Yield ``(insert_sql, batch_rows)`` chunks from PyArrow ``RecordBatch`` objects."""
         sql: str | None = None
         for batch in batches:
-            rows, cols = _table_to_rows_and_cols(batch, columns)
+            rows, cols = table_to_rows_and_cols(batch, columns)
             if not rows or not cols:
                 continue
             if sql is None:
@@ -220,7 +220,7 @@ class _SybaseDriverBase[ClientT: _SybaseClientShape](CommonDriverMixin[SybaseCon
                 return
             data = ArrowCursor(bytes(data))
 
-        rows, cols = _table_to_rows_and_cols(data, columns)
+        rows, cols = table_to_rows_and_cols(data, columns)
         if not rows or not cols:
             return
         sql = cls._build_insert_sql(table_name, cols)
@@ -889,7 +889,7 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         return client
 
 
-class SyncSybasePipeline(_SyncSQLPipelineBase[SyncSybaseDriver]):
+class SyncSybasePipeline(SyncSQLPipelineBase[SyncSybaseDriver]):
     """Synchronous Sybase ASE query pipeline with delayed commit and ``SAVE TRANSACTION`` nesting."""
 
     __slots__ = ()
@@ -903,7 +903,7 @@ class SyncSybasePipeline(_SyncSQLPipelineBase[SyncSybaseDriver]):
         super().__init__(driver)
 
 
-class AsyncSybasePipeline(_AsyncSQLPipelineBase[AsyncSybaseDriver]):
+class AsyncSybasePipeline(AsyncSQLPipelineBase[AsyncSybaseDriver]):
     """Asynchronous Sybase ASE query pipeline with delayed commit and ``SAVE TRANSACTION`` nesting."""
 
     __slots__ = ()

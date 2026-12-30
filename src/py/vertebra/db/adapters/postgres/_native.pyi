@@ -4,8 +4,7 @@ from collections.abc import Awaitable, Buffer, Callable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self, final, overload
 
-from vertebra._vertebra import ArrowCursor as _NativeArrowCursor
-from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
+from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.postgres.types import (
     PgParameter,
     PostgresArrowResult,
@@ -1339,7 +1338,7 @@ class SyncPostgresArrowStream:
     def __iter__(self) -> SyncPostgresArrowStream:
         """Return self as a synchronous ArrowCursor batch iterator."""
 
-    def __next__(self) -> _NativeArrowCursor:
+    def __next__(self) -> ArrowCursor:
         """Advance the server portal and return the next native SHM ArrowCursor batch."""
 
     def close(self) -> None:
@@ -1363,7 +1362,7 @@ class AsyncPostgresArrowStream:
     def __aiter__(self) -> AsyncPostgresArrowStream:
         """Return self as an asynchronous ArrowCursor batch iterator."""
 
-    def __anext__(self) -> Awaitable[_NativeArrowCursor]:
+    def __anext__(self) -> Awaitable[ArrowCursor]:
         """Advance the server portal off the event loop and resolve to the next SHM ArrowCursor batch."""
 
     def aclose(self) -> Awaitable[None]:

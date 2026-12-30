@@ -25,19 +25,19 @@ import msgspec
 from vertebra.framework.app import Vertebra
 from vertebra.framework.realtime.auth import LiveStateTicketMount
 from vertebra.server.realtime.sessions import (
-    _OP_CLOSE,
-    _OP_FRAME,
-    _OP_OPEN,
-    _OP_RECHECK,
+    OP_CLOSE,
+    OP_FRAME,
+    OP_OPEN,
+    OP_RECHECK,
     RealtimeConnections,
     RealtimeRequest,
     collect_realtime_mounts,
     ingress_eligible_mounts,
 )
-from vertebra.server.realtime.sessions import _REPLY_EXPIRY as REPLY_EXPIRY
-from vertebra.server.realtime.sessions import _REPLY_PUBLISH as REPLY_PUBLISH
-from vertebra.server.realtime.sessions import _REPLY_SEND as REPLY_SEND
-from vertebra.server.realtime.sessions import _REPLY_TOPIC as REPLY_TOPIC
+from vertebra.server.realtime.sessions import REPLY_EXPIRY as REPLY_EXPIRY
+from vertebra.server.realtime.sessions import REPLY_PUBLISH as REPLY_PUBLISH
+from vertebra.server.realtime.sessions import REPLY_SEND as REPLY_SEND
+from vertebra.server.realtime.sessions import REPLY_TOPIC as REPLY_TOPIC
 
 __all__ = (
     "REPLY_EXPIRY",
@@ -668,7 +668,7 @@ def encode_open_op(conn_id: int, client_ip: str, origin: str | None, session: by
     session_bytes = bytes(session[:_MAX_U16])
     return b"".join(
         (
-            _OP_OPEN.to_bytes(1, "little"),
+            OP_OPEN.to_bytes(1, "little"),
             conn_id.to_bytes(8, "little"),
             len(ip).to_bytes(1, "little"),
             ip,
@@ -682,17 +682,17 @@ def encode_open_op(conn_id: int, client_ip: str, origin: str | None, session: by
 
 def encode_frame_op(conn_id: int, payload: bytes) -> bytes:
     """Encode a ``frame`` operation carrying one binary client frame."""
-    return _OP_FRAME.to_bytes(1, "little") + conn_id.to_bytes(8, "little") + bytes(payload)
+    return OP_FRAME.to_bytes(1, "little") + conn_id.to_bytes(8, "little") + bytes(payload)
 
 
 def encode_recheck_op(conn_id: int) -> bytes:
     """Encode a ``recheck`` operation."""
-    return _OP_RECHECK.to_bytes(1, "little") + conn_id.to_bytes(8, "little")
+    return OP_RECHECK.to_bytes(1, "little") + conn_id.to_bytes(8, "little")
 
 
 def encode_close_op(conn_id: int, code: int) -> bytes:
     """Encode a ``close`` operation with the connection's close code."""
-    return _OP_CLOSE.to_bytes(1, "little") + conn_id.to_bytes(8, "little") + code.to_bytes(2, "little")
+    return OP_CLOSE.to_bytes(1, "little") + conn_id.to_bytes(8, "little") + code.to_bytes(2, "little")
 
 
 def decode_reply(body: bytes) -> list[tuple[int, bytes]]:

@@ -33,8 +33,8 @@ from vertebra.extensions.sqlspec.driver.projection import (
     single_row,
     wire_response,
 )
-from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse, _coerce_pyarrow_table
-from vertebra.extensions.sqlspec.provider.arrow import _is_arrow_segment_name
+from vertebra.extensions.sqlspec.provider import BrokerRPCRequest, BrokerRPCResponse, coerce_pyarrow_table
+from vertebra.extensions.sqlspec.provider.arrow import is_arrow_segment_name
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, decode_msgpack
@@ -43,17 +43,7 @@ if TYPE_CHECKING:
     from sqlspec.driver import ExecutionResult
     from sqlspec.typing import ArrowReturnFormat
 
-__all__ = (
-    "_RAW_ROWS",
-    "_TUPLE_ROWS",
-    "_BaseProxyDriverMixin",
-    "_BaseProxySessionContext",
-    "_Projection",
-    "_detect_transport_mode",
-    "_raise_for_error",
-    "_unwrap_typed_value",
-    "_validate_rpc_response",
-)
+__all__ = ()
 
 
 _RAW_BUFFER_TYPES: tuple[type[Any], ...] = (bytes, bytearray, memoryview, Buffer)
@@ -98,7 +88,7 @@ def _is_raw_buffer_annotation(ann: Any) -> bool:
     return ann in _RAW_BUFFER_TYPES
 
 
-def _detect_transport_mode(transport: Callable[[Any], Any]) -> Literal["rpc", "raw"]:
+def detect_transport_mode(transport: Callable[[Any], Any]) -> Literal["rpc", "raw"]:
     """Infer whether a callable transport expects raw msgpack bytes or a `BrokerRPCRequest`."""
     is_builtin = isinstance(transport, (types.BuiltinFunctionType, types.BuiltinMethodType))
     try:
@@ -113,7 +103,7 @@ def _detect_transport_mode(transport: Callable[[Any], Any]) -> Literal["rpc", "r
     return "raw" if _is_raw_buffer_annotation(ann) else "rpc"
 
 
-class _Projection(msgspec.Struct, frozen=True, kw_only=True):
+class Projection(msgspec.Struct, frozen=True, kw_only=True):
     """Materialize one RPC response while its lease still owns the Arrow segment."""
 
     schema_type: type[Any] | None = None
@@ -143,7 +133,7 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
 
     def arrow(self, resp: BrokerRPCResponse) -> Any:
         """Read an Arrow result on the worker before releasing the provider's reference."""
-        with _BaseProxyDriverMixin._read_arrow_shm_cursor(
+        with BaseProxyDriverMixin._read_arrow_shm_cursor(
             resp.arrow_shm_name, resp.arrow_byte_len, resp.rowcount, resp.columns
         ) as cursor:
             if self.format == "json_bytes" and not resp.json_positions:
@@ -192,9 +182,9 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
                 )
                 last = position
         if self.format is not None:
-            return wire_response(_BaseProxyDriverMixin._rows_to_dicts(rows, columns), self.format, self.status)
+            return wire_response(BaseProxyDriverMixin._rows_to_dicts(rows, columns), self.format, self.status)
         if self.row_format == "dict":
-            dict_rows = _BaseProxyDriverMixin._rows_to_dicts(rows, columns)
+            dict_rows = BaseProxyDriverMixin._rows_to_dicts(rows, columns)
             if self.raw and positions is None and dict_rows:
                 result = SQLResult(data=dict_rows, column_names=columns, row_format="dict")
                 return raw_result(result).raw_data
@@ -209,11 +199,11 @@ class _Projection(msgspec.Struct, frozen=True, kw_only=True):
         return tuples, columns
 
 
-_TUPLE_ROWS = _Projection()
-_RAW_ROWS = _Projection(raw=True)
+TUPLE_ROWS = Projection()
+RAW_ROWS = Projection(raw=True)
 
 
-class _BaseProxyDriverMixin:
+class BaseProxyDriverMixin:
     """Shared broker RPC framing, cache lookup, and response helpers for sync and async proxy drivers."""
 
     __slots__ = ()
@@ -276,8 +266,8 @@ class _BaseProxyDriverMixin:
             prepared.statement_config,
             prepared_statement=prepared,
         )
-        unwrapped_params = _unwrap_typed_value(prepared_params)
-        rpc_params = _BaseProxyDriverMixin._coerce_rpc_params(unwrapped_params)
+        unwrapped_params = unwrap_typed_value(prepared_params)
+        rpc_params = BaseProxyDriverMixin._coerce_rpc_params(unwrapped_params)
         return compiled_sql, rpc_params, prepared
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
@@ -333,7 +323,7 @@ class _BaseProxyDriverMixin:
         elif callable(provider):
             driver.provider = None
             driver._transport_fn = provider
-            driver._transport_mode = transport_mode if transport_mode is not None else _detect_transport_mode(provider)
+            driver._transport_mode = transport_mode if transport_mode is not None else detect_transport_mode(provider)
             resolved_broker = broker
             upstream_cfg = None
         else:
@@ -502,7 +492,7 @@ class _BaseProxyDriverMixin:
             is_many=True,
             prepared_statement=statement,
         )
-        unwrapped_sets = _unwrap_typed_value(bound_sets)
+        unwrapped_sets = unwrap_typed_value(bound_sets)
         normalized_many: list[list[Any] | dict[str, Any]] = [
             dict(item)
             if isinstance(item, Mapping)
@@ -533,7 +523,7 @@ class _BaseProxyDriverMixin:
             sql, seq_params, cached = hit
             return (
                 sql,
-                self._coerce_rpc_params(_unwrap_typed_value(seq_params)),
+                self._coerce_rpc_params(unwrap_typed_value(seq_params)),
                 driver._build_cached_statement(
                     statement, seq_params, cached, seq_params, params_are_simple=True, compiled_sql=sql
                 )
@@ -559,7 +549,7 @@ class _BaseProxyDriverMixin:
         parameters: tuple[Any, ...],
         config: StatementConfig | None,
         kwargs: dict[str, Any],
-        projection: _Projection,
+        projection: Projection,
     ) -> BrokerRPCRequest:
         """Resolve a projection statement via guarded _stmt_cache or compile and cache it."""
         sql, params, _, returns_rows = self._resolve_cached_or_compiled(
@@ -703,7 +693,7 @@ class _BaseProxyDriverMixin:
     @staticmethod
     def _raise_for_error(response: BrokerRPCResponse) -> None:
         """Raise typed exception when response.ok is False."""
-        _raise_for_error(response)
+        raise_for_error(response)
 
     @staticmethod
     def _coerce_rpc_params(compiled_params: Any) -> list[Any] | dict[str, Any]:
@@ -767,7 +757,7 @@ class _BaseProxyDriverMixin:
                 if columns:
                     return pa.table([pa.array([]) for _ in columns], names=list(columns))
                 return pa.table({})
-            table = _coerce_pyarrow_table(pa, dict_rows, columns=columns)
+            table = coerce_pyarrow_table(pa, dict_rows, columns=columns)
             if (
                 columns
                 and list(table.schema.names) != list(columns)
@@ -843,7 +833,7 @@ class _BaseProxyDriverMixin:
         ]
 
 
-class _BaseProxySessionContext[DriverT]:
+class BaseProxySessionContext[DriverT]:
     """Shared session context wrapper forwarding attributes to an underlying proxy driver."""
 
     __slots__ = ("_driver",)
@@ -889,7 +879,7 @@ def _build_mapped_error(error_type: str, message: str) -> Exception:
 def _validate_rpc_response(response: BrokerRPCResponse) -> None:
     """Check metadata supplied by external transports before attaching a segment or projecting rows."""
     if response.is_arrow_shm:
-        if not _is_arrow_segment_name(response.arrow_shm_name) or response.arrow_byte_len < 0 or response.rowcount < 0:
+        if not is_arrow_segment_name(response.arrow_shm_name) or response.arrow_byte_len < 0 or response.rowcount < 0:
             msg = "Malformed broker Arrow segment metadata"
             raise DataError(msg)
     elif response.arrow_ipc is not None:
@@ -904,7 +894,7 @@ def _validate_rpc_response(response: BrokerRPCResponse) -> None:
             raise DataError(msg)
 
 
-def _raise_for_error(response: BrokerRPCResponse) -> None:
+def raise_for_error(response: BrokerRPCResponse) -> None:
     """Raise a broker quarantine, StackExecutionError, or typed SQLSpec exception when response.ok is False."""
     if response.ok:
         return
@@ -932,14 +922,14 @@ def _raise_for_error(response: BrokerRPCResponse) -> None:
     raise SQLSpecError(msg)
 
 
-def _unwrap_typed_value(bound: Any) -> Any:
+def unwrap_typed_value(bound: Any) -> Any:
     """Recursively unwrap `TypedParameter` wrappers for proxy RPC serialization."""
     if isinstance(bound, dict):
-        return {key: _unwrap_typed_value(value) for key, value in bound.items()}
+        return {key: unwrap_typed_value(value) for key, value in bound.items()}
     if isinstance(bound, tuple):
-        return tuple(_unwrap_typed_value(value) for value in bound)
+        return tuple(unwrap_typed_value(value) for value in bound)
     if isinstance(bound, list):
-        return [_unwrap_typed_value(value) for value in bound]
+        return [unwrap_typed_value(value) for value in bound]
     if isinstance(bound, TypedParameter):
         return bound.value
     return bound

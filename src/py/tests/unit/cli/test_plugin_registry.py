@@ -22,7 +22,6 @@ from vertebra.cli import _build_cli
 from vertebra.cli.plugin_registry import (
     VertebraExtensionGroup,
     VertebraGroup,
-    _extract_offload_config_json,
     discover_entry_point_commands,
     ensure_vertebra_integration,
     enter_app_server_lifespan,
@@ -36,6 +35,7 @@ from vertebra.framework.realtime.auth import (
 )
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.supervisor.integration import extract_offload_config_json
 from vertebra.utils.serializers import decode_json, encode_json
 
 REALTIME_MOUNT_FIELDS = {
@@ -203,7 +203,7 @@ def test_django_handler_integration_exports_offload_config(
             assert parsed["compression"]["backend"] == "gzip"
             assert parsed["cors"]["allow_origins"] == ["https://django.example.test"]
             assert parsed["static_mounts"][0]["path_prefix"] == "/static"
-            assert _extract_offload_config_json(handler) == offload
+            assert extract_offload_config_json(handler) == offload
 
 
 def test_duplicate_prefix_raises(monkeypatch: pytest.MonkeyPatch) -> None:

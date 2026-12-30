@@ -9,14 +9,14 @@ import msgspec
 
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.models import (
+    DnsResolver,
     OIDCDiscoveryDocument,
     OIDCProxyConfig,
     RegisteredOAuthClient,
-    _assert_safe_remote_url,
-    _DnsResolver,
-    _get_loop_lock,
-    _optional_discovered_url,
-    _require_discovered_url,
+    assert_safe_remote_url,
+    get_loop_lock,
+    optional_discovered_url,
+    require_discovered_url,
 )
 from vertebra.agent.mcp.oauth_proxy.proxy import OAuthProxy
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -42,7 +42,7 @@ class OIDCProxy(OAuthProxy):
         config: OIDCProxyConfig,
         *,
         client: "AsyncHttpRequester | None" = None,
-        dns_resolver: _DnsResolver | None = None,
+        dns_resolver: DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
         preregistered_clients: Sequence[RegisteredOAuthClient] = (),
         cache_store: SyncCacheStore | AsyncCacheStore | None = None,
@@ -94,7 +94,7 @@ class OIDCProxy(OAuthProxy):
         config: OIDCProxyConfig,
         *,
         client: "AsyncHttpRequester | None" = None,
-        dns_resolver: _DnsResolver | None = None,
+        dns_resolver: DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
         preregistered_clients: Sequence[RegisteredOAuthClient] = (),
         cache_store: SyncCacheStore | AsyncCacheStore | None = None,
@@ -124,11 +124,11 @@ class OIDCProxy(OAuthProxy):
         """
         if self._discovered is not None and not force:
             return self._discovered
-        async with _get_loop_lock(self._discovery_locks):
+        async with get_loop_lock(self._discovery_locks):
             if self._discovered is not None and not force:
                 return self._discovered
             discovery_url = self._oidc_config.resolved_discovery_url()
-            await _assert_safe_remote_url(
+            await assert_safe_remote_url(
                 discovery_url,
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
                 dns_resolver=self._dns_resolver,
@@ -152,17 +152,17 @@ class OIDCProxy(OAuthProxy):
             if raw_doc.get("issuer") != self._oidc_config.oidc_issuer:
                 raise MCPAuthError("OIDC discovery issuer does not match configured oidc_issuer")
 
-            auth_ep = _require_discovered_url(
+            auth_ep = require_discovered_url(
                 raw_doc,
                 "authorization_endpoint",
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
             )
-            token_ep = _require_discovered_url(
+            token_ep = require_discovered_url(
                 raw_doc,
                 "token_endpoint",
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
             )
-            jwks_uri = _require_discovered_url(
+            jwks_uri = require_discovered_url(
                 raw_doc,
                 "jwks_uri",
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
@@ -172,7 +172,7 @@ class OIDCProxy(OAuthProxy):
                 ("token_endpoint", token_ep),
                 ("jwks_uri", jwks_uri),
             ):
-                await _assert_safe_remote_url(
+                await assert_safe_remote_url(
                     endpoint_url,
                     allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
                     dns_resolver=self._dns_resolver,
@@ -181,12 +181,12 @@ class OIDCProxy(OAuthProxy):
                     label=f"OIDC {label}",
                 )
 
-            userinfo_ep = _optional_discovered_url(
+            userinfo_ep = optional_discovered_url(
                 raw_doc,
                 "userinfo_endpoint",
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,
             )
-            end_session_ep = _optional_discovered_url(
+            end_session_ep = optional_discovered_url(
                 raw_doc,
                 "end_session_endpoint",
                 allow_insecure_localhost=self._oidc_config.allow_insecure_localhost,

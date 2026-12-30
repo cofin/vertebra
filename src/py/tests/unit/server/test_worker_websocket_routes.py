@@ -14,7 +14,7 @@ from vertebra.framework.routing.router import Route
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server import worker
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.mounts.spec import instantiate_mount_runners
 from vertebra.server.protocols.asgi.ws_bridge import OP_OPEN, OUT_TEXT, AsgiWebSocketRequest
 from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.worker import Worker, WorkerStartupError
@@ -44,7 +44,7 @@ def _open_text(
     pool = EventLoopPool(size=1)
     try:
         registry = Worker(app, max_batches=1)._build_asgi_websocket_registry(
-            _instantiate_mount_runners(mounts, pool), {}
+            instantiate_mount_runners(mounts, pool), {}
         )
         raw_path = path.encode("latin-1")
         host = b"127.0.0.1"

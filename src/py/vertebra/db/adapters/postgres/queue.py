@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Any
 from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult
 from vertebra.db.driver.sql_queue import (
     AsyncClaimableSqlQueueStore,
+    BaseSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     SyncClaimableSqlQueueStore,
-    _BaseSqlQueueStore,
     normalize_job_ids,
     parse_table_identifier,
     serialize_headers,
@@ -29,7 +29,7 @@ __all__ = (
 )
 
 
-class _BasePostgresQueueStore(_BaseSqlQueueStore):
+class _BasePostgresQueueStore(BaseSqlQueueStore):
     """Shared SQL and parameter builders for synchronous and asynchronous PostgreSQL queue stores."""
 
     __slots__ = ()

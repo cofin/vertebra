@@ -63,10 +63,10 @@ def build_app_registry(
         registry.register_seed(SecurityContext, scope="request")
         registry.register_seed(Principal, scope="request")
         registry.register_seed(AuthorizationSnapshot, scope="request")
-        registry.register(Provider(routing._websocket_from_state, key=WebSocket, scope="request", sync_to_thread=False))
+        registry.register(Provider(routing.websocket_from_state, key=WebSocket, scope="request", sync_to_thread=False))
         registry.register(
             Provider(
-                routing._connect_authorization_from_state,
+                routing.connect_authorization_from_state,
                 key=WebSocketConnectAuthorization,
                 scope="request",
                 sync_to_thread=False,

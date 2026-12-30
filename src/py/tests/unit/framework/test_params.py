@@ -16,7 +16,6 @@ from vertebra.build.codegen._ir import AnnotatedType, PrimitiveType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.di import Dependency, NamedDependency, TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.exceptions import NoRouteMatchFoundException, NotFoundException, ValidationException
 from vertebra.framework.params import (
     Body,
@@ -48,12 +47,12 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.params import _multipart as multipart_mod
 from vertebra.framework.params._multipart import decode_multipart_body
-from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.framework.params.declaration import attach_merged_meta
 from vertebra.framework.routing.router import (
     PathParamConverter,
     Route,
     Router,
-    _compile_path_extractor,
+    compile_path_extractor,
     extract_path_params,
     get,
     register_path_converter,
@@ -61,7 +60,7 @@ from vertebra.framework.routing.router import (
 )
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.routing.compiled import coerce_path_param
-from vertebra.server.routing.paths import normalize_path_for_matchit
+from vertebra.server.routing.paths import make_handler_id, normalize_path_for_matchit
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import Empty, EmptyType, VertebraError
 from vertebra.utils.serializers import encode_json_bytes
@@ -670,7 +669,7 @@ def test_handler_with_two_header_parameters_reads_native_request_headers() -> No
     def ceremony(session_id: FromHeader[str], challenge_id: FromHeader[str]) -> dict[str, str]:
         return {"session": session_id, "challenge": challenge_id}
 
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ceremony")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/ceremony")])
     request = Request.from_parts("GET", "/ceremony", b"", headers=[("Session-Id", "s1"), ("Challenge-Id", "c1")])
     assert spec.invoker(request) == {"session": "s1", "challenge": "c1"}
 
@@ -1361,7 +1360,7 @@ def test_attach_merged_meta_folds_nested_and_optional_annotations() -> None:
     )
     assert nested is not None
     assert get_origin(nested.annotation) is Annotated
-    merged_nested = _attach_merged_meta(
+    merged_nested = attach_merged_meta(
         nested.annotation, nested.constraints._msgspec_meta() if nested.constraints else None
     )
     assert get_args(merged_nested) == (int, msgspec.Meta(gt=0, le=100))
@@ -1372,7 +1371,7 @@ def test_attach_merged_meta_folds_nested_and_optional_annotations() -> None:
         Annotated[PosInt | None, QueryParameter(le=100)],
     )
     assert optional_alias is not None
-    merged_opt = _attach_merged_meta(
+    merged_opt = attach_merged_meta(
         optional_alias.annotation,
         optional_alias.constraints._msgspec_meta() if optional_alias.constraints else None,
     )
@@ -1380,7 +1379,7 @@ def test_attach_merged_meta_folds_nested_and_optional_annotations() -> None:
     assert get_args(opt_arm) == (int, msgspec.Meta(gt=0, le=100))
     msgspec.inspect.type_info(merged_opt)
 
-    tightened = _attach_merged_meta(
+    tightened = attach_merged_meta(
         Annotated[int, msgspec.Meta(gt=1, le=50, title="base")],
         msgspec.Meta(gt=5, le=20, title="override"),
     )
@@ -2273,7 +2272,7 @@ def test_custom_path_param_converter_error_policy(
         assert client.get("/hex/not-hex").status_code == expected_status
         assert client.get("/hex/0b").status_code == expected_status
 
-    extractor = _compile_path_extractor(app.routes[0].segments)
+    extractor = compile_path_extractor(app.routes[0].segments)
     expected_exc: type[Exception] = NotFoundException if on_error == "not_found" else ValidationException
     with pytest.raises(expected_exc) as exc_info:
         extractor(_make_request(method="GET", path="/hex/0b"))
@@ -2349,7 +2348,7 @@ def test_unknown_and_malformed_path_converter_errors(
         app.register(deferred_handler)
 
     with pytest.raises(ValueError, match="unsupported param type: unknown"):
-        _compile_path_extractor(deferred_route.segments)
+        compile_path_extractor(deferred_route.segments)
 
 
 def test_custom_path_converter_rejects_invalid_regex_eagerly() -> None:

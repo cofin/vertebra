@@ -9,69 +9,61 @@ from vertebra.db.adapters.spanner._queue_schema import (
     SPANNER_QUEUE_STORE_DDL_GOOGLESQL,
     SPANNER_QUEUE_STORE_DDL_SPANGRES,
 )
+from vertebra.db.adapters.spanner._queue_sql import build_ack_dml as build_ack_dml
 from vertebra.db.adapters.spanner._queue_sql import (
-    _build_ack_dml as _build_ack_dml,
+    build_assign_worker_dml,
+    build_cancel_claimed_dml,
+    build_cancel_dml,
+    build_cancel_pending_dml,
+    build_claim_select,
+    build_claim_update,
+    build_cleanup_expired_unique_keys,
+    build_cleanup_terminal_dml,
+    build_cleanup_terminal_select,
+    build_clear_scheduled_dml,
+    build_delete_by_pk_dml,
+    build_due_scheduled_select,
+    build_expire_by_pk_dml,
+    build_expire_overdue_dml,
+    build_get_entry_by_key,
+    build_get_job,
+    build_get_reservation,
+    build_heartbeat_dml,
+    build_idempotency_lookup,
+    build_insert_dlq,
+    build_insert_job,
+    build_insert_reservation,
+    build_interrupt_task_dml,
+    build_job_for_update,
+    build_list_jobs,
+    build_next_due_query,
+    build_null_heartbeat_dml,
+    build_overdue_select,
+    build_reap_stale_dml,
+    build_renew_claims_dml,
+    build_replace_payload_dml,
+    build_request_cancel_dml,
+    build_reservation_for_update,
+    build_reset_identity,
+    build_statistics_query,
+    build_touch_heartbeat_dml,
+    build_update_reservation,
+    encode_payload,
+    normalize_status_filter,
+    render_spanner_sql,
+    row_to_entry,
 )
-from vertebra.db.adapters.spanner._queue_sql import (
-    _build_assign_worker_dml,
-    _build_cancel_claimed_dml,
-    _build_cancel_dml,
-    _build_cancel_pending_dml,
-    _build_claim_select,
-    _build_claim_update,
-    _build_cleanup_expired_unique_keys,
-    _build_cleanup_terminal_dml,
-    _build_cleanup_terminal_select,
-    _build_clear_scheduled_dml,
-    _build_delete_by_pk_dml,
-    _build_due_scheduled_select,
-    _build_expire_by_pk_dml,
-    _build_expire_overdue_dml,
-    _build_get_entry_by_key,
-    _build_get_job,
-    _build_get_reservation,
-    _build_heartbeat_dml,
-    _build_idempotency_lookup,
-    _build_insert_dlq,
-    _build_insert_job,
-    _build_insert_reservation,
-    _build_interrupt_task_dml,
-    _build_job_for_update,
-    _build_list_jobs,
-    _build_next_due_query,
-    _build_null_heartbeat_dml,
-    _build_overdue_select,
-    _build_reap_stale_dml,
-    _build_renew_claims_dml,
-    _build_replace_payload_dml,
-    _build_request_cancel_dml,
-    _build_reservation_for_update,
-    _build_reset_identity,
-    _build_statistics_query,
-    _build_touch_heartbeat_dml,
-    _build_update_reservation,
-    _encode_payload,
-    _normalize_status_filter,
-    _render_spanner_sql,
-    _row_to_entry,
-)
-from vertebra.db.adapters.spanner._queue_sql import (
-    _build_mark_dead_letter as _build_mark_dead_letter,
-)
-from vertebra.db.adapters.spanner._queue_sql import (
-    _build_release_dml as _build_release_dml,
-)
-from vertebra.db.adapters.spanner._queue_sql import (
-    _build_reschedule_job as _build_reschedule_job,
-)
+from vertebra.db.adapters.spanner._queue_sql import build_mark_dead_letter as build_mark_dead_letter
+from vertebra.db.adapters.spanner._queue_sql import build_release_dml as build_release_dml
+from vertebra.db.adapters.spanner._queue_sql import build_reschedule_job as build_reschedule_job
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64
 from vertebra.db.driver.capabilities import QueueEntry, QueueHeartbeatResult, QueueReservation
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
+    BaseSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
-    _BaseSqlQueueStore,
     build_renewal_result,
     compute_next_due_delay,
     normalize_job_ids,
@@ -134,7 +126,7 @@ def parse_spanner_receipt_handle(
     return parsed_shard, task_part, max(1, parsed_attempt)
 
 
-class _BaseSpannerQueueStore(_BaseSqlQueueStore):
+class _BaseSpannerQueueStore(BaseSqlQueueStore):
     """Shared non-I/O query planning and row parsing for synchronous and asynchronous Spanner queue stores."""
 
     __slots__ = ("_cleanup_on_ack", "_dialect", "_shard_count")
@@ -181,10 +173,10 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         self._cleanup_on_ack = cleanup_on_ack
 
     def _decode_entry(self, row: Mapping[str, Any]) -> QueueEntry:
-        return _row_to_entry(row)
+        return row_to_entry(row)
 
     def _ack_sql(self, job_id: str, *, attempt: int, worker_id: str | None) -> SqlStatement:
-        return _build_ack_dml(
+        return build_ack_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -199,7 +191,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         self, job_id: str, *, attempt: int, worker_id: str | None, delay_seconds: float | None
     ) -> SqlStatement:
         scheduled_at = time.time() + delay_seconds if delay_seconds is not None and delay_seconds > 0 else None
-        return _build_release_dml(
+        return build_release_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -211,7 +203,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         )
 
     def _cancel_sql(self, job_id: str) -> SqlStatement:
-        return _build_cancel_dml(
+        return build_cancel_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -222,7 +214,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _cancel_task_sql(self, job_id: str, *, include_running: bool = False) -> SqlStatement:
         if include_running:
             return self._interrupt_task_sql(job_id, error=None)
-        return _build_cancel_pending_dml(
+        return build_cancel_pending_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -238,7 +230,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         worker_id: str | None = None,
         error: str | None = None,
     ) -> SqlStatement:
-        return _build_cancel_claimed_dml(
+        return build_cancel_claimed_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -250,18 +242,18 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         )
 
     def _get_entry_sql(self, job_id: str) -> SqlStatement:
-        return _build_get_job(self._table_name, shard_id=self._shard_for(job_id), task_id=job_id, is_pg=self._is_pg)
+        return build_get_job(self._table_name, shard_id=self._shard_for(job_id), task_id=job_id, is_pg=self._is_pg)
 
     def _get_entry_status_sql(self, job_id: str) -> SqlStatement:
         return self._get_entry_sql(job_id)
 
     def _list_entries_sql(self, queue: str | None, status: str | None, limit: int) -> SqlStatement:
-        return _build_list_jobs(
-            self._table_name, lane=queue, status=_normalize_status_filter(status), limit=limit, is_pg=self._is_pg
+        return build_list_jobs(
+            self._table_name, lane=queue, status=normalize_status_filter(status), limit=limit, is_pg=self._is_pg
         )
 
     def _get_statistics_sql(self, queue: str | None) -> SqlStatement:
-        return _build_statistics_query(self._table_name, lane=queue, now_ts=time.time(), is_pg=self._is_pg)
+        return build_statistics_query(self._table_name, lane=queue, now_ts=time.time(), is_pg=self._is_pg)
 
     def _replace_payload_sql(
         self,
@@ -272,28 +264,28 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         payload: bytes,
         status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
     ) -> SqlStatement:
-        return _build_replace_payload_dml(
+        return build_replace_payload_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
             attempt=attempt,
-            expected=_encode_payload(expected),
-            payload=_encode_payload(payload),
+            expected=encode_payload(expected),
+            payload=encode_payload(payload),
             is_pg=self._is_pg,
             status_scope=status_scope,
         )
 
     def _get_entry_by_key_sql(self, key: str, queue: str | None) -> SqlStatement:
-        return _build_get_entry_by_key(self._table_name, key=key, lane=queue, is_pg=self._is_pg)
+        return build_get_entry_by_key(self._table_name, key=key, lane=queue, is_pg=self._is_pg)
 
     def _get_reservation_sql(self, key: str) -> SqlStatement:
-        return _build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg)
+        return build_get_reservation(key=key, now_ts=time.time(), is_pg=self._is_pg)
 
     def _reset_identity_sql(self, key: str, expected_job_id: str | None) -> SqlStatement:
-        return _build_reset_identity(key=key, expected_job_id=expected_job_id, is_pg=self._is_pg)
+        return build_reset_identity(key=key, expected_job_id=expected_job_id, is_pg=self._is_pg)
 
     def _assign_worker_sql(self, job_id: str, *, worker_id: str, attempt: int) -> SqlStatement:
-        return _build_assign_worker_dml(
+        return build_assign_worker_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -303,7 +295,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         )
 
     def _interrupt_task_sql(self, job_id: str, *, error: str | None) -> SqlStatement:
-        return _build_interrupt_task_dml(
+        return build_interrupt_task_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -331,13 +323,13 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _prepare_insert_entry(self, entry: QueueEntry, now: float) -> tuple[str, str | None, tuple[str, Any]]:
         jid = entry.job_id or uuid4().hex
         idem_key = entry.headers.get("idempotency_key") or entry.headers.get("key")
-        stmt = _build_insert_job(
+        stmt = build_insert_job(
             self._table_name,
             shard_id=self._shard_for(jid),
             task_id=jid,
             task_name=entry.task_name,
             lane=entry.queue,
-            payload=_encode_payload(entry.payload),
+            payload=encode_payload(entry.payload),
             attempt=max(0, int(entry.attempt) - 1),
             max_retries=max(1, int(entry.max_attempts)),
             scheduled_at=entry.scheduled_at_ms / 1000.0 if entry.scheduled_at_ms is not None else None,
@@ -350,7 +342,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             completed_at_ms=entry.completed_at_ms,
             worker_id=entry.worker_id,
             heartbeat_at_ms=entry.heartbeat_at_ms,
-            result=_encode_payload(entry.result) if entry.result is not None else None,
+            result=encode_payload(entry.result) if entry.result is not None else None,
             error=entry.error,
             metadata=serialize_metadata(entry.metadata),
             is_pg=self._is_pg,
@@ -385,7 +377,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         next_attempt = int(row.get("attempt", 0)) + 1
         if expected_attempt is not None and next_attempt != expected_attempt:
             return None
-        return _build_claim_update(
+        return build_claim_update(
             self._table_name,
             shard_id=shard_id,
             task_id=job_id,
@@ -422,7 +414,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             lane = str(row["lane"])
             payload = str(row["payload"])
             stmts = [
-                _build_insert_dlq(
+                build_insert_dlq(
                     dlq_id=dlq_id,
                     shard_id=shard_id,
                     task_id=job_id,
@@ -434,7 +426,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
                     failed_at=now,
                     is_pg=is_pg,
                 ),
-                _build_mark_dead_letter(
+                build_mark_dead_letter(
                     self._table_name,
                     shard_id=shard_id,
                     task_id=job_id,
@@ -457,7 +449,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
                 "failed_at": now,
             }
         return [
-            _build_reschedule_job(
+            build_reschedule_job(
                 self._table_name,
                 shard_id=shard_id,
                 task_id=job_id,
@@ -477,7 +469,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         heartbeat_at_ms = int(now_s * 1000)
         is_pg = self._is_pg
         return [
-            _build_heartbeat_dml(
+            build_heartbeat_dml(
                 self._table_name,
                 shard_id=self._shard_for(jid),
                 task_id=jid,
@@ -492,7 +484,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _plan_touch_heartbeat_batch(self, job_ids: Sequence[str], *, heartbeat_at_ms: int) -> list[tuple[str, Any]]:
         is_pg = self._is_pg
         return [
-            _build_touch_heartbeat_dml(
+            build_touch_heartbeat_dml(
                 self._table_name,
                 shard_id=self._shard_for(jid),
                 task_id=jid,
@@ -505,7 +497,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _plan_null_heartbeat_batch(self, job_ids: Sequence[str]) -> list[tuple[str, Any]]:
         is_pg = self._is_pg
         return [
-            _build_null_heartbeat_dml(
+            build_null_heartbeat_dml(
                 self._table_name,
                 shard_id=self._shard_for(jid),
                 task_id=jid,
@@ -515,7 +507,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         ]
 
     def _request_cancel_sql(self, job_id: str) -> SqlStatement:
-        return _build_request_cancel_dml(
+        return build_request_cancel_dml(
             self._table_name,
             shard_id=self._shard_for(job_id),
             task_id=job_id,
@@ -524,7 +516,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
 
     def _renew_claims_sql(self, job_ids: Sequence[str], *, worker_id: str, lease_seconds: float) -> SqlStatement:
         now_s = time.time()
-        return _build_renew_claims_dml(
+        return build_renew_claims_dml(
             self._table_name,
             task_ids=sorted(normalize_job_ids(job_ids)),
             worker_id=worker_id,
@@ -545,7 +537,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
         c_shard = int(cand["shard_id"])
         c_task_id = str(cand["task_id"])
         next_attempt = int(cand.get("attempt", 0)) + 1
-        return _build_claim_update(
+        return build_claim_update(
             self._table_name,
             shard_id=c_shard,
             task_id=c_task_id,
@@ -557,7 +549,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
 
     def _plan_clear_scheduled_batch(self, due: Sequence[Mapping[str, Any]]) -> list[SqlStatement]:
         return [
-            _build_clear_scheduled_dml(
+            build_clear_scheduled_dml(
                 self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
             )
             for r in due
@@ -565,7 +557,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
 
     def _plan_cleanup_delete_batch(self, rows: Sequence[Mapping[str, Any]]) -> list[SqlStatement]:
         return [
-            _build_delete_by_pk_dml(
+            build_delete_by_pk_dml(
                 self._table_name, shard_id=int(r["shard_id"]), task_id=str(r["task_id"]), is_pg=self._is_pg
             )
             for r in rows
@@ -573,7 +565,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
 
     def _plan_expire_by_pk_batch(self, rows: Sequence[Mapping[str, Any]], *, now_ms: int) -> list[SqlStatement]:
         return [
-            _build_expire_by_pk_dml(
+            build_expire_by_pk_dml(
                 self._table_name,
                 shard_id=int(r["shard_id"]),
                 task_id=str(r["task_id"]),
@@ -598,9 +590,9 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
             exp = existing.get("expires_at")
             if exp is None or float(exp) > now_tx:
                 return row_to_reservation(existing), None
-            builder = _build_update_reservation
+            builder = build_update_reservation
         else:
-            builder = _build_insert_reservation
+            builder = build_insert_reservation
         stmt = builder(
             key=key,
             expires_at=expires_tx,
@@ -663,7 +655,7 @@ class _BaseSpannerQueueStore(_BaseSqlQueueStore):
     def _render(
         self, template: str, params: dict[str, Any], *, pg_order: tuple[str, ...] | None = None
     ) -> tuple[str, Any]:
-        return _render_spanner_sql(template, params, is_pg=self._is_pg, pg_order=pg_order)
+        return render_spanner_sql(template, params, is_pg=self._is_pg, pg_order=pg_order)
 
     @staticmethod
     def _reserve_unique_pg(key: str, ttl_seconds: float) -> tuple[str, tuple[Any, ...]]:
@@ -730,7 +722,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
         def _tx_enqueue(tx: "SyncSpannerTransaction") -> str:
             if idem_key:
                 existing = tx.select_one_or_none(
-                    *_build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
+                    *build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
                 )
                 if existing is not None:
                     return str(existing["task_id"])
@@ -752,7 +744,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
                 jid, idem_key, stmt = self._prepare_insert_entry(entry, now)
                 if idem_key:
                     existing = tx.select_one_or_none(
-                        *_build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
+                        *build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
                     )
                     if existing is not None:
                         assigned.append(str(existing["task_id"]))
@@ -784,7 +776,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             now = time.time()
             locked_until = now + float(lease_seconds)
             candidates = tx.select(
-                *_build_claim_select(
+                *build_claim_select(
                     self._table_name, lanes=lane_list, now_ts=now, batch_size=batch_limit, is_pg=self._is_pg
                 )
             )
@@ -794,7 +786,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
                     *self._plan_claim_update_for_candidate(cand, locked_until=locked_until, worker_id=worker_id)
                 )
                 if updated_rows:
-                    claimed.append(_row_to_entry(updated_rows[0]))
+                    claimed.append(row_to_entry(updated_rows[0]))
             return claimed
 
         return self._driver.run_in_transaction(_tx_claim)
@@ -812,7 +804,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
         def _tx_claim_job(tx: "SyncSpannerTransaction") -> QueueEntry | None:
             row = tx.select_one_or_none(
-                *_build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
+                *build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
             )
             upd = self._plan_claim_job_update(
                 row,
@@ -825,7 +817,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             if upd is None:
                 return None
             updated_rows = tx.select(*upd)
-            return _row_to_entry(updated_rows[0]) if updated_rows else None
+            return row_to_entry(updated_rows[0]) if updated_rows else None
 
         return self._driver.run_in_transaction(_tx_claim_job)
 
@@ -865,7 +857,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
         def _tx_nack(tx: "SyncSpannerTransaction") -> tuple[bool, dict[str, Any] | None]:
             row = tx.select_one_or_none(
-                *_build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
+                *build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
             )
             plan = self._plan_nack(
                 row,
@@ -919,9 +911,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
         """Reap expired ``running`` claims back into ``pending`` status."""
         _ = lease_seconds
-        return int(
-            self._driver.execute(*_build_reap_stale_dml(self._table_name, now_ts=time.time(), is_pg=self._is_pg))
-        )
+        return int(self._driver.execute(*build_reap_stale_dml(self._table_name, now_ts=time.time(), is_pg=self._is_pg)))
 
     def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
         """Clear ``scheduled_at`` on up to ``limit`` due ``pending`` jobs."""
@@ -929,7 +919,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
         def _tx_promote(tx: "SyncSpannerTransaction") -> int:
             due = tx.select(
-                *_build_due_scheduled_select(
+                *build_due_scheduled_select(
                     self._table_name,
                     now_ts=time.time() if now_ms is None else now_ms / 1000,
                     limit=limit,
@@ -950,16 +940,16 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
         def _tx_cleanup(tx: "SyncSpannerTransaction") -> int:
             if limit is not None:
                 rows = tx.select(
-                    *_build_cleanup_terminal_select(
+                    *build_cleanup_terminal_select(
                         self._table_name, before_ms=before_ms, limit=limit, is_pg=self._is_pg
                     )
                 )
                 deleted = sum(tx.execute_batch_dml(self._plan_cleanup_delete_batch(rows))) if rows else 0
             else:
                 deleted = tx.execute(
-                    *_build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
+                    *build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
                 )
-            tx.execute(*_build_cleanup_expired_unique_keys(before_ms=before_ms, is_pg=self._is_pg))
+            tx.execute(*build_cleanup_expired_unique_keys(before_ms=before_ms, is_pg=self._is_pg))
             return deleted
 
         return int(self._driver.run_in_transaction(_tx_cleanup))
@@ -975,7 +965,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
         """Acquire a single-winner reservation, returning ``None`` when acquired or the existing owner."""
 
         def _tx_reserve_identity(tx: "SyncSpannerTransaction") -> QueueReservation | None:
-            existing = tx.select_one_or_none(*_build_reservation_for_update(key=key, is_pg=self._is_pg))
+            existing = tx.select_one_or_none(*build_reservation_for_update(key=key, is_pg=self._is_pg))
             owner, stmt = self._plan_reserve_identity_step(
                 existing, key=key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds, now_tx=time.time()
             )
@@ -1014,11 +1004,9 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
 
         def _tx_expire(tx: "SyncSpannerTransaction") -> int:
             if limit is not None:
-                rows = tx.select(
-                    *_build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg)
-                )
+                rows = tx.select(*build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg))
                 return sum(tx.execute_batch_dml(self._plan_expire_by_pk_batch(rows, now_ms=now_ms))) if rows else 0
-            return tx.execute(*_build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
+            return tx.execute(*build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
 
         return int(self._driver.run_in_transaction(_tx_expire))
 
@@ -1028,7 +1016,7 @@ class SyncSpannerQueueStore(_BaseSpannerQueueStore, BaseSyncSqlQueueStore):
             return None
         now = time.time()
         row = self._driver.select_one_or_none(
-            *_build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
+            *build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
         )
         return compute_next_due_delay(row.get("min_sched") if row is not None else None, now, divisor=1.0)
 
@@ -1147,7 +1135,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         async def _tx_enqueue(tx: "AsyncSpannerTransaction") -> str:
             if idem_key:
                 existing = await tx.select_one_or_none(
-                    *_build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
+                    *build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
                 )
                 if existing is not None:
                     return str(existing["task_id"])
@@ -1169,7 +1157,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
                 jid, idem_key, stmt = self._prepare_insert_entry(entry, now)
                 if idem_key:
                     existing = await tx.select_one_or_none(
-                        *_build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
+                        *build_idempotency_lookup(self._table_name, idem_key, is_pg=self._is_pg)
                     )
                     if existing is not None:
                         assigned.append(str(existing["task_id"]))
@@ -1201,7 +1189,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             now = time.time()
             locked_until = now + float(lease_seconds)
             candidates = await tx.select(
-                *_build_claim_select(
+                *build_claim_select(
                     self._table_name, lanes=lane_list, now_ts=now, batch_size=batch_limit, is_pg=self._is_pg
                 )
             )
@@ -1211,7 +1199,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
                     *self._plan_claim_update_for_candidate(cand, locked_until=locked_until, worker_id=worker_id)
                 )
                 if updated_rows:
-                    claimed.append(_row_to_entry(updated_rows[0]))
+                    claimed.append(row_to_entry(updated_rows[0]))
             return claimed
 
         return await self._driver.run_in_transaction(_tx_claim)
@@ -1229,7 +1217,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
 
         async def _tx_claim_job(tx: "AsyncSpannerTransaction") -> QueueEntry | None:
             row = await tx.select_one_or_none(
-                *_build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
+                *build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
             )
             upd = self._plan_claim_job_update(
                 row,
@@ -1242,7 +1230,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             if upd is None:
                 return None
             updated_rows = await tx.select(*upd)
-            return _row_to_entry(updated_rows[0]) if updated_rows else None
+            return row_to_entry(updated_rows[0]) if updated_rows else None
 
         return await self._driver.run_in_transaction(_tx_claim_job)
 
@@ -1283,7 +1271,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
 
         async def _tx_nack(tx: "AsyncSpannerTransaction") -> tuple[bool, dict[str, Any] | None]:
             row = await tx.select_one_or_none(
-                *_build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
+                *build_job_for_update(self._table_name, shard_id=shard_id, task_id=job_id, is_pg=self._is_pg)
             )
             plan = self._plan_nack(
                 row,
@@ -1337,7 +1325,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         """Reap expired ``running`` claims back into ``pending`` status asynchronously."""
         _ = lease_seconds
         return int(
-            await self._driver.execute(*_build_reap_stale_dml(self._table_name, now_ts=time.time(), is_pg=self._is_pg))
+            await self._driver.execute(*build_reap_stale_dml(self._table_name, now_ts=time.time(), is_pg=self._is_pg))
         )
 
     async def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
@@ -1346,7 +1334,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
 
         async def _tx_promote(tx: "AsyncSpannerTransaction") -> int:
             due = await tx.select(
-                *_build_due_scheduled_select(
+                *build_due_scheduled_select(
                     self._table_name,
                     now_ts=time.time() if now_ms is None else now_ms / 1000,
                     limit=limit,
@@ -1367,16 +1355,16 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         async def _tx_cleanup(tx: "AsyncSpannerTransaction") -> int:
             if limit is not None:
                 rows = await tx.select(
-                    *_build_cleanup_terminal_select(
+                    *build_cleanup_terminal_select(
                         self._table_name, before_ms=before_ms, limit=limit, is_pg=self._is_pg
                     )
                 )
                 deleted = sum(await tx.execute_batch_dml(self._plan_cleanup_delete_batch(rows))) if rows else 0
             else:
                 deleted = await tx.execute(
-                    *_build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
+                    *build_cleanup_terminal_dml(self._table_name, before_ms=before_ms, is_pg=self._is_pg)
                 )
-            await tx.execute(*_build_cleanup_expired_unique_keys(before_ms=before_ms, is_pg=self._is_pg))
+            await tx.execute(*build_cleanup_expired_unique_keys(before_ms=before_ms, is_pg=self._is_pg))
             return deleted
 
         return int(await self._driver.run_in_transaction(_tx_cleanup))
@@ -1392,7 +1380,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         """Acquire a single-winner reservation asynchronously, returning ``None`` or the existing owner."""
 
         async def _tx_reserve_identity(tx: "AsyncSpannerTransaction") -> QueueReservation | None:
-            existing = await tx.select_one_or_none(*_build_reservation_for_update(key=key, is_pg=self._is_pg))
+            existing = await tx.select_one_or_none(*build_reservation_for_update(key=key, is_pg=self._is_pg))
             owner, stmt = self._plan_reserve_identity_step(
                 existing, key=key, job_id=job_id, task_name=task_name, ttl_seconds=ttl_seconds, now_tx=time.time()
             )
@@ -1432,12 +1420,12 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
         async def _tx_expire(tx: "AsyncSpannerTransaction") -> int:
             if limit is not None:
                 rows = await tx.select(
-                    *_build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg)
+                    *build_overdue_select(self._table_name, now_ms=now_ms, limit=limit, is_pg=self._is_pg)
                 )
                 return (
                     sum(await tx.execute_batch_dml(self._plan_expire_by_pk_batch(rows, now_ms=now_ms))) if rows else 0
                 )
-            return await tx.execute(*_build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
+            return await tx.execute(*build_expire_overdue_dml(self._table_name, now_ms=now_ms, is_pg=self._is_pg))
 
         return int(await self._driver.run_in_transaction(_tx_expire))
 
@@ -1447,7 +1435,7 @@ class AsyncSpannerQueueStore(_BaseSpannerQueueStore, BaseAsyncSqlQueueStore):
             return None
         now = time.time()
         row = await self._driver.select_one_or_none(
-            *_build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
+            *build_next_due_query(self._table_name, lanes=[str(q) for q in queues], now_ts=now, is_pg=self._is_pg)
         )
         return compute_next_due_delay(row.get("min_sched") if row is not None else None, now, divisor=1.0)
 

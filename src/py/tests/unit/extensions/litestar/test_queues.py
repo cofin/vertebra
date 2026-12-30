@@ -1584,7 +1584,7 @@ def _install_monotonic_shm_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         tick += 1
         return base + timedelta(milliseconds=tick)
 
-    monkeypatch.setattr("vertebra.extensions.litestar.queues.shm_backend._utc_now", _next_utc)
+    monkeypatch.setattr("vertebra.extensions.litestar.queues.shm_backend.utc_now", _next_utc)
 
 
 async def test_di_task_dependency_provider_rejects_positional_only_dependency() -> None:

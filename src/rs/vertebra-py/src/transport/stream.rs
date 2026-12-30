@@ -676,14 +676,14 @@ pub(crate) mod closed_streams {
 
 /// Return `True` when this worker initialized the SHM transport backend.
 #[pyfunction]
-#[pyo3(name = "_is_shm_transport")]
+#[pyo3(name = "is_shm_transport")]
 pub fn is_shm_transport() -> bool {
     shm_transport_initialized()
 }
 
 /// Register an async streaming task for SHM flow-control credits and disconnect cancellation.
 #[pyfunction]
-#[pyo3(name = "_stream_register_async", signature = (request_id, loop_obj, task_obj=None))]
+#[pyo3(name = "stream_register_async", signature = (request_id, loop_obj, task_obj=None))]
 pub fn stream_register_async(
     py: Python<'_>,
     request_id: u64,
@@ -695,7 +695,7 @@ pub fn stream_register_async(
 
 /// Return `None` if stream credit is ready, or an `asyncio.Future` that resolves on credit grant.
 #[pyfunction]
-#[pyo3(name = "_stream_wait_credit")]
+#[pyo3(name = "stream_wait_credit")]
 pub fn stream_wait_credit(
     py: Python<'_>,
     request_id: u64,
@@ -706,14 +706,14 @@ pub fn stream_wait_credit(
 
 /// Unregister a completed or cancelled stream entry from SHM flow-control state.
 #[pyfunction]
-#[pyo3(name = "_stream_unregister")]
+#[pyo3(name = "stream_unregister")]
 pub fn stream_unregister(py: Python<'_>, request_id: u64) {
     closed_streams::forget_stream_with_py(py, request_id);
 }
 
 /// Return `True` if the supervisor has reported client disconnect for `request_id`.
 #[pyfunction]
-#[pyo3(name = "_stream_is_closed")]
+#[pyo3(name = "stream_is_closed")]
 pub fn stream_is_closed(request_id: u64) -> bool {
     closed_streams::stream_closed(request_id)
 }
@@ -822,7 +822,7 @@ pub fn submit_stream_frame(
 
 /// Register or clear an in-process Python stream sink callback for unit testing.
 #[pyfunction]
-#[pyo3(name = "_set_stream_sink", signature = (sink=None))]
+#[pyo3(name = "set_stream_sink", signature = (sink=None))]
 pub fn set_stream_sink_py(_py: Python<'_>, sink: Option<Py<PyAny>>) -> PyResult<()> {
     let bridge = BatchBridge::get().ok_or_else(|| {
         PyRuntimeError::new_err("transport not initialized; call init_transport() first")

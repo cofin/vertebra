@@ -20,11 +20,11 @@ from vertebra.framework.security.refresh_tokens import (
     RefreshTokenService,
     RefreshTokenStore,
     TokenDelivery,
+    TokenErrorCode,
     TokenErrorResponse,
     TokenPair,
     TokenPairService,
-    _clears_token_cookies,
-    _TokenErrorCode,
+    clears_token_cookies,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -46,7 +46,7 @@ _TOKEN_REFRESH_ROUTE_NAME: Final[str] = "security.token_refresh"
 _TOKEN_LOGOUT_ROUTE_NAME: Final[str] = "security.token_logout"
 TOKEN_ENDPOINT_ROUTE_NAMES: Final[frozenset[str]] = frozenset({_TOKEN_REFRESH_ROUTE_NAME, _TOKEN_LOGOUT_ROUTE_NAME})
 
-_OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, _TokenErrorCode]]] = {
+_OUTCOME_RESPONSES: Final[dict[RefreshRotationOutcome, tuple[int, TokenErrorCode]]] = {
     RefreshRotationOutcome.INVALID: (401, "invalid_grant"),
     RefreshRotationOutcome.EXPIRED: (401, "invalid_grant"),
     RefreshRotationOutcome.REPLAY_DETECTED: (401, "invalid_grant"),
@@ -229,7 +229,7 @@ def _make_refresh_handler(
         outcome: RefreshRotationOutcome | None = None
         retry_after: int | None = None
         status: int
-        error: _TokenErrorCode
+        error: TokenErrorCode
         if isinstance(result, RefreshRotationResult):
             status, error = _OUTCOME_RESPONSES[result.outcome]
             outcome = result.outcome
@@ -238,7 +238,7 @@ def _make_refresh_handler(
             status, error = 401, "invalid_grant"
         else:
             status, error = 503, "temporarily_unavailable"
-        if token_from_cookie and _clears_token_cookies(result):
+        if token_from_cookie and clears_token_cookies(result):
             service.clear_cookies(request=request)
         return _error_response(status, error, outcome=outcome, retry_after=retry_after)
 
@@ -290,7 +290,7 @@ def _decode_body(request: Request) -> RefreshTokenRequest | None:
 
 def _error_response(
     status: int,
-    error: _TokenErrorCode,
+    error: TokenErrorCode,
     *,
     outcome: RefreshRotationOutcome | None = None,
     retry_after: int | None = None,

@@ -21,7 +21,7 @@ from vertebra.framework.security.events import (
     emit_security_event,
 )
 from vertebra.framework.security.policy import VerificationUnavailable
-from vertebra.framework.security.revocation import _aware_utc, _is_strict_text, _new_event_id, _utc_now
+from vertebra.framework.security.revocation import aware_utc, is_strict_text, new_event_id, utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict
@@ -60,7 +60,6 @@ __all__ = (
     "RateLimitUnavailable",
     "RateLimited",
     "UnlimitedRateLimiter",
-    "_check_rate_limit",
 )
 
 LOGIN = "local.login"
@@ -161,11 +160,11 @@ class RateLimitAttempt(msgspec.Struct, frozen=True, gc=False):
 
     def __post_init__(self) -> None:
         """Validate operation name, bounded non-empty bucket keys, and positive cost."""
-        if not _is_strict_text(self.operation):
+        if not is_strict_text(self.operation):
             msg = "RateLimitAttempt.operation must be non-empty text without control characters"
             raise ValueError(msg)
         for key_value in (self.client_key, self.subject_digest):
-            if key_value is not None and (not _is_strict_text(key_value) or len(key_value) > _MAXIMUM_KEY_TEXT):
+            if key_value is not None and (not is_strict_text(key_value) or len(key_value) > _MAXIMUM_KEY_TEXT):
                 msg = (
                     f"RateLimitAttempt bucket keys must be non-empty strings of at most "
                     f"{_MAXIMUM_KEY_TEXT} chars without control characters"
@@ -250,12 +249,12 @@ class FixedWindowOperationRateLimiter:
         Raises:
             ImproperConfigurationError: When configuration arguments fail validation.
         """
-        if not _is_strict_text(key_prefix):
+        if not is_strict_text(key_prefix):
             msg = "FixedWindowOperationRateLimiter.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         validated_policies: dict[str, RateLimitPolicy] = {}
         for name, policy in policies.items():
-            if not _is_strict_text(name):
+            if not is_strict_text(name):
                 msg = "Rate limit policy operation names must be non-empty without control characters"
                 raise ImproperConfigurationError(msg)
             validated_policies[name] = policy
@@ -264,8 +263,8 @@ class FixedWindowOperationRateLimiter:
         )
         self._policies: FrozenDict[str, RateLimitPolicy] = FrozenDict(validated_policies)
         self._key_prefix = key_prefix.strip(":")
-        self._clock: Callable[[], datetime] = clock or _utc_now
-        self._locks = _KeyedAsyncLocks()
+        self._clock: Callable[[], datetime] = clock or utc_now
+        self._locks = KeyedAsyncLocks()
 
     @property
     def policies(self) -> Mapping[str, RateLimitPolicy]:
@@ -294,7 +293,7 @@ class FixedWindowOperationRateLimiter:
             return RateLimitDecision(allowed=True)
         lock_keys = [f"{request.operation}\x00{kind}\x00{val}" for kind, val in buckets]
         async with self._locks.lock_many(lock_keys):
-            now = _aware_utc(self._clock())
+            now = aware_utc(self._clock())
             retry_after = 0
             for kind, bucket_value in buckets:
                 exhausted = await self._consume_bucket(request, policy, kind=kind, value=bucket_value, now=now)
@@ -365,8 +364,8 @@ class OperationRateLimitGuard:
         self._limiter = limiter
         self._pepper = pepper
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
-        self._clock: Callable[[], datetime] = clock or _utc_now
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._clock: Callable[[], datetime] = clock or utc_now
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     @property
     def limiter(self) -> OperationRateLimiter:
@@ -385,7 +384,7 @@ class OperationRateLimitGuard:
         Raises:
             ValueError: When ``identifier`` is blank.
         """
-        if not _is_strict_text(identifier):
+        if not is_strict_text(identifier):
             msg = "Rate limit identifier must be non-empty text without control characters"
             raise ValueError(msg)
         payload = _SUBJECT_DIGEST_LABEL + identifier.encode("utf-8")
@@ -435,7 +434,7 @@ class OperationRateLimitGuard:
         try:
             event = SecurityEvent(
                 event_id=self._event_ids(),
-                occurred_at=_aware_utc(self._clock()),
+                occurred_at=aware_utc(self._clock()),
                 operation=operation,
                 outcome=_OUTCOME_RATE_LIMITED,
             )
@@ -463,7 +462,7 @@ class _AsyncLockEntry:
         self.waiters = 0
 
 
-async def _check_rate_limit(
+async def check_rate_limit(
     guard: OperationRateLimitGuard | None,
     operation: str,
     *,
@@ -479,7 +478,7 @@ async def _check_rate_limit(
     return decision
 
 
-class _KeyedAsyncLocks:
+class KeyedAsyncLocks:
     """Loop-safe reference-counted per-key async lock pool with canonical multi-key ordering."""
 
     __slots__ = ("_guard", "_loops")

@@ -1217,7 +1217,7 @@ def test_sync_notify_pump_orphan_after_join_timeout_does_not_corrupt_restarted_p
 ) -> None:
     """An orphaned pump thread surviving shutdown join timeout cannot enqueue or overwrite restarted state."""
 
-    class _PumpHost(events_module._SyncNotifyPumpMixin):
+    class _PumpHost(events_module.SyncNotifyPumpMixin):
         def __init__(self) -> None:
             self._init_sync_pump()
 
@@ -1279,12 +1279,12 @@ def test_sync_notify_pump_orphan_after_join_timeout_does_not_corrupt_restarted_p
 async def test_notify_pump_mixins_do_not_restart_when_closed() -> None:
     """Sync and async notify pump mixins refuse to spawn a new pump after _closed is set."""
 
-    class _SyncHost(events_module._SyncNotifyPumpMixin):
+    class _SyncHost(events_module.SyncNotifyPumpMixin):
         def __init__(self) -> None:
             self._init_sync_pump()
             self._closed = True
 
-    class _AsyncHost(events_module._AsyncNotifyPumpMixin):
+    class _AsyncHost(events_module.AsyncNotifyPumpMixin):
         def __init__(self) -> None:
             self._init_async_pump()
             self._closed = True

@@ -11,16 +11,16 @@ from contextlib import ExitStack, suppress
 from typing import TYPE_CHECKING, Any
 
 from vertebra._vertebra import (
-    _close_webtransport_sessions,
-    _has_webtransport_handler,
+    close_webtransport_sessions,
     get_request_notify_fd,
+    has_webtransport_handler,
     init_transport,
     shutdown_wsgi_executor,
 )
 from vertebra.framework.app import Vertebra
 from vertebra.server.dispatch.batch import (
-    _compile_worker_middleware_pipeline,
     compile_flattened_mount_spec,
+    compile_worker_middleware_pipeline,
     shutdown_worker_executor,
 )
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
@@ -33,17 +33,14 @@ from vertebra.server.loops import (
 )
 from vertebra.server.mounts.middleware import wrap_mount_runners
 from vertebra.server.mounts.runners import (
-    _build_exception_context,
-    _collect_mount_tree,
-    _resolve_app_middlewares,
+    build_exception_context,
     build_mount_runners,
+    collect_mount_tree,
     enter_mount_lifespans,
     lifespan_loop,
+    resolve_app_middlewares,
 )
-from vertebra.server.mounts.spec import (
-    WorkerStartupError,
-    _resolve_configured_interface,
-)
+from vertebra.server.mounts.spec import WorkerStartupError, resolve_configured_interface
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
@@ -56,7 +53,7 @@ from vertebra.server.realtime.webtransport import (
     activate_pending_webtransport_handler,
     has_pending_webtransport_handler,
 )
-from vertebra.server.worker.lifespan import _enter_shared_lifespan
+from vertebra.server.worker.lifespan import enter_shared_lifespan
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.utils.module_loader import ensure_module, import_app, import_optional
 
@@ -66,9 +63,6 @@ if TYPE_CHECKING:
     from vertebra.server.worker.runner import Worker
 
 __all__ = (
-    "_WorkerRuntime",
-    "_log_ws_future_error",
-    "_loop_telemetry_interval",
     "loop_telemetry_enabled",
     "resolve_colocated_queue_service",
     "setup_worker_runtime",
@@ -80,7 +74,7 @@ _DEFAULT_LOOP_TELEMETRY_INTERVAL_SECONDS = 1.0
 _DEFAULT_COLOCATED_DRAIN_TIMEOUT_SECONDS = 5.0
 
 
-class _WorkerRuntime:
+class WorkerRuntime:
     """Mutable per-run resources and dispatch configuration for ``Worker.run``."""
 
     __slots__ = (
@@ -179,7 +173,7 @@ def _resolve_colocated_drain_timeout_s() -> float:
     return parsed_ms / 1000.0
 
 
-def _log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:
+def log_ws_future_error(future: concurrent.futures.Future[Any]) -> None:
     """Log unexpected exceptions from cross-thread ASGI WebSocket operations."""
     if future.cancelled():
         return
@@ -249,7 +243,7 @@ def resolve_colocated_queue_service(
     return None
 
 
-def _loop_telemetry_interval() -> float:
+def loop_telemetry_interval() -> float:
     """Return `VERTEBRA_LOOP_TELEMETRY_INTERVAL` in seconds, or `1.0` when unset or not a positive finite number."""
     raw = os.environ.get("VERTEBRA_LOOP_TELEMETRY_INTERVAL", "").strip()
     if not raw:
@@ -294,7 +288,7 @@ def attach_loop_telemetry(worker: "Worker", loop_pool: EventLoopPool, *, loop_ru
     worker._zpages.register_loop_recorder(worker._loop_pool_name, recorder)
 
 
-def shutdown_worker_runtime(worker: "Worker", runtime: _WorkerRuntime) -> None:
+def shutdown_worker_runtime(worker: "Worker", runtime: WorkerRuntime) -> None:
     """Stop co-located workers and WebSocket bridges, join executors, then shut down lifespans and the loop pool."""
     loop_pool = runtime.loop_pool
     worker._zpages.set_worker_state(worker._loop_pool_name, "stopped")
@@ -326,7 +320,7 @@ def shutdown_worker_runtime(worker: "Worker", runtime: _WorkerRuntime) -> None:
                     loop_pool.primary_loop,
                 ).result(timeout=3.0)
         worker._ws_bridge = None
-    _close_webtransport_sessions()
+    close_webtransport_sessions()
     if runtime.executor is not None:
         runtime.executor.shutdown(wait=True)
     shutdown_worker_executor(wait=True)
@@ -341,7 +335,7 @@ def shutdown_worker_runtime(worker: "Worker", runtime: _WorkerRuntime) -> None:
     loop_pool.stop()
 
 
-def start_runtime_mounts(worker: "Worker", runtime: _WorkerRuntime) -> None:
+def start_runtime_mounts(worker: "Worker", runtime: WorkerRuntime) -> None:
     """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready.
 
     Each ``Vertebra`` app's discovery documents are activated at its joined prefixes before its
@@ -355,7 +349,7 @@ def start_runtime_mounts(worker: "Worker", runtime: _WorkerRuntime) -> None:
         worker._app_obj._activate_discovery("")
         root_ancestors = (worker._app_obj,)
         try:
-            runtime.lifespan_stack.enter_context(_enter_shared_lifespan(worker._app_obj, loop=loop))
+            runtime.lifespan_stack.enter_context(enter_shared_lifespan(worker._app_obj, loop=loop))
         except Exception as exc:
             raise WorkerStartupError("/", "lifespan") from exc
     enter_mount_lifespans(
@@ -455,7 +449,7 @@ def start_runtime_mounts(worker: "Worker", runtime: _WorkerRuntime) -> None:
         runtime.use_inline_event_loop = True
 
 
-def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
+def setup_worker_runtime(worker: "Worker") -> WorkerRuntime:
     """Validate environment, initialize transport, compile handlers, resolve mounts, and create loop pool and executor."""
     worker._shm_policy.validate_environment()
     worker._gil_report = GilAuditReport.audit(before_extensions=worker._before_extensions)
@@ -475,16 +469,16 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
         for flat_id, entry in flattened.items():
             compiled_handlers[flat_id] = compile_flattened_mount_spec(
                 entry,
-                resolve_middlewares=lambda app: _resolve_app_middlewares(app, rust_offload_active=False),
-                build_exception_context=lambda app: _build_exception_context(app, getattr(app, "error_handler", None)),
+                resolve_middlewares=lambda app: resolve_app_middlewares(app, rust_offload_active=False),
+                build_exception_context=lambda app: build_exception_context(app, getattr(app, "error_handler", None)),
                 executor=None,
             )
-    configured_iface = _resolve_configured_interface()
+    configured_iface = resolve_configured_interface()
     raw_native = os.environ.get("VERTEBRA_NATIVE", "1").strip().lower()
     native_mode = raw_native not in {"0", "false", "no", "off"}
     mount_tree: dict[int, list[tuple[str, Any, str]]] = {}
     lazy_targets: dict[tuple[int, str, str], Any] = {}
-    resolved_mounts = _collect_mount_tree(
+    resolved_mounts = collect_mount_tree(
         id(worker._app_obj),
         "",
         worker._mounts,
@@ -500,14 +494,14 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
     has_async_handlers = any(spec.is_async for spec in compiled_handlers.values())
     has_sync_thread = any(spec.sync_to_thread for spec in compiled_handlers.values())
     has_async_mounts = any(proto in {"asgi", "rsgi", "vertebra"} for proto in resolved_mount_protocols)
-    app_middlewares = _resolve_app_middlewares(worker._app_obj)
+    app_middlewares = resolve_app_middlewares(worker._app_obj)
     has_colocated_workers = os.environ.get("VERTEBRA_WITH_WORKERS", "0").strip().lower() in {
         "1",
         "true",
         "yes",
     }
     has_websocket_routes = isinstance(worker._app_obj, Vertebra) and bool(worker._app_obj.websocket_routes)
-    has_webtransport = has_pending_webtransport_handler() or _has_webtransport_handler()
+    has_webtransport = has_pending_webtransport_handler() or has_webtransport_handler()
     needs_event_loop = (
         has_async_handlers
         or has_async_mounts
@@ -545,7 +539,7 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
         loop_pool.stop()
         raise
     app_middleware_pipeline: NextHandler | None = (
-        _compile_worker_middleware_pipeline(
+        compile_worker_middleware_pipeline(
             app_middlewares,
             compiled_handlers,
             worker._exception_context,
@@ -554,7 +548,7 @@ def setup_worker_runtime(worker: "Worker") -> _WorkerRuntime:
         if app_middlewares
         else None
     )
-    return _WorkerRuntime(
+    return WorkerRuntime(
         worker_idx=worker_idx,
         compiled_handlers=compiled_handlers,
         resolved_mounts=resolved_mounts,

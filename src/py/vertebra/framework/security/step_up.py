@@ -16,12 +16,12 @@ import msgspec
 
 from vertebra.framework.security.crypto import KeyRing
 from vertebra.framework.security.revocation import (
-    _AMORTIZED_PRUNE_LIMIT,
-    _aware_utc,
-    _ExpiryHeap,
-    _is_strict_text,
-    _utc_now,
-    _valid_security_epoch,
+    AMORTIZED_PRUNE_LIMIT,
+    ExpiryHeap,
+    aware_utc,
+    is_strict_text,
+    utc_now,
+    valid_security_epoch,
 )
 from vertebra.typing import ImproperConfigurationError
 
@@ -48,13 +48,13 @@ class StepUpCredential(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate non-empty token, strict purpose text, and timezone-aware UTC expiry."""
-        if not _is_strict_text(self.token, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(self.token, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpCredential.token must be non-empty strict text"
             raise ValueError(msg)
-        if not _is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpCredential.purpose must be non-empty strict text"
             raise ValueError(msg)
-        utc_expiry = _aware_utc(self.expires_at)
+        utc_expiry = aware_utc(self.expires_at)
         if utc_expiry is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
 
@@ -78,19 +78,19 @@ class StepUpGrantState(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate HMAC-SHA256 digest widths, identity/epoch/purpose bindings, and <= 15m TTL."""
-        auth_utc = _aware_utc(self.authenticated_at)
-        exp_utc = _aware_utc(self.expires_at)
+        auth_utc = aware_utc(self.authenticated_at)
+        exp_utc = aware_utc(self.expires_at)
         if auth_utc is not self.authenticated_at:
             msgspec.structs.force_setattr(self, "authenticated_at", auth_utc)
         if exp_utc is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", exp_utc)
-        if not _is_strict_text(self.principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(self.principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpGrantState.principal_id must be non-empty strict text"
             raise ValueError(msg)
-        if not _is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(self.purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "StepUpGrantState.purpose must be non-empty strict text"
             raise ValueError(msg)
-        if not _valid_security_epoch(self.security_epoch):
+        if not valid_security_epoch(self.security_epoch):
             msg = "StepUpGrantState.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
         if len(self.grant_digest) != _SHA256_DIGEST_BYTES:
@@ -162,19 +162,19 @@ class MemoryStepUpStore:
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryStepUpStore.max_entries must be a positive integer"
             raise ImproperConfigurationError(msg)
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._max_entries = max_entries
         self._records: dict[bytes, StepUpGrantState] = {}
-        self._expiry_heap: _ExpiryHeap[bytes, datetime] = _ExpiryHeap()
+        self._expiry_heap: ExpiryHeap[bytes, datetime] = ExpiryHeap()
         self._lock = threading.Lock()
 
     async def put(self, record: StepUpGrantState) -> None:
         """Store an unconsumed ``StepUpGrantState`` with bounded amortized expiration pruning."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         if record.expires_at <= now:
             return
         with self._lock:
-            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            self._prune_locked(now, limit=AMORTIZED_PRUNE_LIMIT)
             if (
                 record.grant_digest not in self._records
                 and self._max_entries is not None
@@ -202,7 +202,7 @@ class MemoryStepUpStore:
         now: datetime,
     ) -> StepUpGrantState | None:
         """Atomically remove and return the grant only if every binding matches and ``now < expires_at``."""
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             record = self._records.get(grant_digest)
             if record is None:
@@ -223,7 +223,7 @@ class MemoryStepUpStore:
 
     async def purge_expired(self, *, now: datetime | None = None) -> int:
         """Remove expired step-up grants and return the number pruned."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         with self._lock:
             return self._prune_locked(current)
 
@@ -281,7 +281,7 @@ class StepUpService:
         self._store = store
         self._keys = key_ring
         self._ttl = ttl
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._entropy = entropy
 
     @property
@@ -319,25 +319,25 @@ class StepUpService:
         Raises:
             ValueError: When bindings, freshness, TTL, or entropy are invalid.
         """
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         effective_ttl = self._ttl if ttl is None else ttl
         if effective_ttl <= timedelta(0) or effective_ttl > MAX_STEP_UP_TTL:
             msg = "Step-up grant ttl must be positive and at most 15 minutes"
             raise ValueError(msg)
-        if not _is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "Step-up principal_id must be non-empty strict text"
             raise ValueError(msg)
-        if not _valid_security_epoch(security_epoch):
+        if not valid_security_epoch(security_epoch):
             msg = "Step-up security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
-        if not _is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
+        if not is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES):
             msg = "Step-up purpose must be non-empty strict text"
             raise ValueError(msg)
         if not transport_binding:
             msg = "Step-up transport_binding must be non-empty bytes"
             raise ValueError(msg)
         if authenticated_at is not None:
-            auth_utc = _aware_utc(authenticated_at)
+            auth_utc = aware_utc(authenticated_at)
             if auth_utc > now or now - auth_utc >= effective_ttl:
                 msg = "Step-up factor evidence is stale or timestamped in the future"
                 raise ValueError(msg)
@@ -386,15 +386,15 @@ class StepUpService:
             expiry, replay, or backend failure.
         """
         if (
-            not _is_strict_text(token, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
-            or not _is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
-            or not _valid_security_epoch(security_epoch)
-            or not _is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
+            not is_strict_text(token, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
+            or not is_strict_text(principal_id, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
+            or not valid_security_epoch(security_epoch)
+            or not is_strict_text(purpose, max_bytes=_MAX_CONTEXT_TEXT_BYTES)
             or not transport_binding
         ):
             return None
         try:
-            now = _aware_utc(self._clock())
+            now = aware_utc(self._clock())
             for key in self._keys.all_keys:
                 consumed = await self._store.consume(
                     _grant_digest(key, token),

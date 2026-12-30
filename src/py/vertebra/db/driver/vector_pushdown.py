@@ -1,14 +1,14 @@
-"""Embedding facade and shared SQL vector pushdown helpers."""
+"""Shared SQL vector pushdown base class and response vector decoding helpers."""
 
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Final, Literal
 
-from vertebra.db.driver import DataError, EmbeddingPushdown
-from vertebra.db.driver._async import AsyncDatabaseDriver, _SyncSelectPort, select_rows
-from vertebra.embeddings._base import Embedder, EmbeddingError, VectorBatchView, VectorCache, VectorView
+from vertebra._vertebra import VectorBatchView, VectorView
+from vertebra.db.driver import DataError
+from vertebra.db.driver._async import AsyncDatabaseDriver, SyncSelectPort, select_rows
 from vertebra.utils.serializers import decode_json
 
-__all__ = ("VERTEX_TASK_TYPES", "DatabaseEmbedder", "_SQLVectorPushdown", "extract_vector")
+__all__ = ("VERTEX_TASK_TYPES", "SQLVectorPushdown", "extract_vector")
 
 _METRIC_TO_DISTANCE_TYPE: Final[dict[str, Literal["COSINE", "EUCLIDEAN", "DOT_PRODUCT"]]] = {
     "cosine": "COSINE",
@@ -70,7 +70,7 @@ def extract_vector(row: Any, dimensions: int, *, engine: str) -> list[float]:
     return result
 
 
-class _SQLVectorPushdown[DriverT: "AsyncDatabaseDriver[Any] | _SyncSelectPort"]:
+class SQLVectorPushdown[DriverT: "AsyncDatabaseDriver[Any] | SyncSelectPort"]:
     """Shared execution flow for dialect SQL embedding and vector search pushdowns."""
 
     _ENGINE_NAME: ClassVar[str]
@@ -172,74 +172,3 @@ class _SQLVectorPushdown[DriverT: "AsyncDatabaseDriver[Any] | _SyncSelectPort"]:
     def _build_embedding_params(self, texts: Sequence[str], task_type: str, dims: int) -> dict[str, Any]:
         """Build bound parameters for the embedding generation query."""
         return {"texts": list(texts), "task_type": task_type, "output_dimensionality": dims}
-
-
-class DatabaseEmbedder(Embedder):
-    """Adapt database embedding inference to the shared Embedder interface."""
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> "DatabaseEmbedder":
-        """Allocate without invoking the default Vertex provider factory."""
-        return object.__new__(cls)
-
-    def __init__(
-        self,
-        pushdown: EmbeddingPushdown,
-        model: str = "gemini-embedding-001",
-        *,
-        dimensions: int = 768,
-        normalize: bool = True,
-        cache: VectorCache | None = None,
-    ) -> None:
-        super().__init__(model, dimensions=dimensions, cache=cache)
-        self._pushdown = pushdown
-        self._normalize = normalize
-
-    @property
-    def pushdown(self) -> EmbeddingPushdown:
-        """Return the engine embedding capability."""
-        return self._pushdown
-
-    @property
-    def normalize(self) -> bool:
-        """Return whether generated vectors are normalized."""
-        return self._normalize
-
-    async def vector_search(
-        self,
-        query: str | VectorView,
-        *,
-        table: str,
-        embedding_column: str = "embedding",
-        top_k: int = 10,
-        metric: str = "cosine",
-    ) -> list[dict[str, Any]]:
-        """Execute vector similarity search in the database engine."""
-        vector = await self.embed_query(query) if isinstance(query, str) else query
-        return await self._pushdown.similarity_search(
-            vector, table=table, embedding_column=embedding_column, top_k=top_k, metric=metric
-        )
-
-    async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
-        if task != "query" or title is not None:
-            return await super()._embed_single_impl(text, task=task, title=title)
-        try:
-            vector = await self._pushdown.embed_query(text, dimensions=self._dimensions, normalize=self._normalize)
-        except DataError as exc:
-            raise EmbeddingError(str(exc)) from exc
-        self._record_usage((text,))
-        return vector
-
-    async def _embed_batch_impl(
-        self, texts: list[str], *, task: str = "document", titles: list[str | None] | None = None
-    ) -> VectorBatchView:
-        effective_texts = (
-            [f"{title}: {text}" if title else text for text, title in zip(texts, titles, strict=False)]
-            if titles and any(titles)
-            else texts
-        )
-        try:
-            return await self._pushdown.embed_documents(
-                effective_texts, task=task, dimensions=self._dimensions, normalize=self._normalize
-            )
-        except DataError as exc:
-            raise EmbeddingError(str(exc)) from exc

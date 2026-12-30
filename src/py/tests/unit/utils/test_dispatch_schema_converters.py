@@ -19,7 +19,7 @@ from pydantic_core import core_schema
 
 from vertebra.db.adapters.bigquery.core import BigQueryCore
 from vertebra.db.adapters.spanner.core import SpannerCore
-from vertebra.db.arrow import _hydrate_rows_with_schema
+from vertebra.db.arrow import hydrate_rows_with_schema
 from vertebra.framework.openapi import (
     AsyncAPIDocsConfig,
     ElementsDocsConfig,
@@ -461,10 +461,10 @@ def test_row_hydrators_convert_nested_msgspec_structs(hydrator: str) -> None:
     cols = ("child",)
 
     if hydrator == "arrow":
-        res_encoded = _hydrate_rows_with_schema(encoded_rows, cols, _OptionalCollectionEnvelope, normalize_nested=False)
-        res_default = _hydrate_rows_with_schema(python_rows, cols, _OptionalCollectionEnvelope)
+        res_encoded = hydrate_rows_with_schema(encoded_rows, cols, _OptionalCollectionEnvelope, normalize_nested=False)
+        res_default = hydrate_rows_with_schema(python_rows, cols, _OptionalCollectionEnvelope)
         with pytest.raises(msgspec.ValidationError, match="itemName"):
-            _hydrate_rows_with_schema(python_rows, cols, _OptionalCollectionEnvelope, normalize_nested=False)
+            hydrate_rows_with_schema(python_rows, cols, _OptionalCollectionEnvelope, normalize_nested=False)
     elif hydrator == "bigquery":
         res_encoded = BigQueryCore.hydrate_query_rows(
             cols,

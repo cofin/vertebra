@@ -11,7 +11,6 @@ from vertebra.extensions.sqlalchemy.dialects.bigquery.dialect import (
     BigQueryExecutionContext,
     SyncBigQueryDialect,
 )
-from vertebra.extensions.sqlalchemy.dialects.bigquery.reflection import clean_bq_scope_part as _clean_bq_scope_part
 
 __all__ = (
     "AsyncBigQueryDialect",
@@ -21,5 +20,4 @@ __all__ = (
     "BigQueryIdentifierPreparer",
     "BigQueryTypeCompiler",
     "SyncBigQueryDialect",
-    "_clean_bq_scope_part",
 )

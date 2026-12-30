@@ -32,15 +32,7 @@ from vertebra.framework.security.principal import (
     AuthorizationSnapshot,
 )
 
-__all__ = (
-    "PublicController",
-    "SecureController",
-    "_GuardArg",
-    "_GuardPlan",
-    "_compile_callable_guard_plan",
-    "_compile_guard_plans",
-    "_compile_security_guard_plan",
-)
+__all__ = ("PublicController", "SecureController")
 
 
 class SecureController(Controller):
@@ -71,7 +63,7 @@ type _GuardArgKind = Literal[
 ]
 
 
-class _GuardArg(msgspec.Struct, frozen=True):
+class GuardArg(msgspec.Struct, frozen=True):
     """Pre-compiled argument binding descriptor for a single callable guard parameter."""
 
     kind: _GuardArgKind
@@ -83,7 +75,7 @@ class _GuardArg(msgspec.Struct, frozen=True):
     scope_index: int = -1
 
 
-class _GuardPlan(msgspec.Struct, frozen=True):
+class GuardPlan(msgspec.Struct, frozen=True):
     """Pre-compiled execution plan for a single route guard."""
 
     guard: Callable[..., Any]
@@ -91,7 +83,7 @@ class _GuardPlan(msgspec.Struct, frozen=True):
     is_authorization_predicate: bool = False
     bound_route: Route | None = None
     is_async: bool = False
-    args: tuple[_GuardArg, ...] = ()
+    args: tuple[GuardArg, ...] = ()
     keyword_names: tuple[str, ...] = ()
     security_ctx_scope_index: int = -1
     principal_scope_index: int = -1
@@ -109,23 +101,23 @@ def _unwrap_optional_type(annotation: Any) -> tuple[Any, bool]:
     return inner, inner is not annotation or annotation is type(None)
 
 
-def _compile_guard_plans(
+def compile_guard_plans(
     guards: Sequence[Callable[..., Any]],
     *,
     bound_route: Route | None,
     route_registry: DIRegistry | None,
     path_param_names: frozenset[str],
-) -> tuple[tuple[_GuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]:
+) -> tuple[tuple[GuardPlan, ...], list[ParamDeclaration], list[DependencyKey]]:
     """Compile guard argument bindings once, returning plans, request parameter declarations, and DI keys."""
-    plans: list[_GuardPlan] = []
+    plans: list[GuardPlan] = []
     param_decls: list[ParamDeclaration] = []
     di_keys: list[DependencyKey] = []
-    security_plan: _GuardPlan | None = None
+    security_plan: GuardPlan | None = None
 
     for guard in guards:
         if isinstance(guard, Guard):
             if security_plan is None:
-                security_plan = _compile_security_guard_plan(guard, route_registry, di_keys)
+                security_plan = compile_security_guard_plan(guard, route_registry, di_keys)
                 plans.append(security_plan)
             else:
                 plans.append(
@@ -140,7 +132,7 @@ def _compile_guard_plans(
             continue
         if isinstance(guard, AuthorizationPredicate):
             if security_plan is None:
-                security_plan = _compile_security_guard_plan(guard, route_registry, di_keys)
+                security_plan = compile_security_guard_plan(guard, route_registry, di_keys)
             plans.append(
                 msgspec.structs.replace(
                     security_plan,
@@ -152,7 +144,7 @@ def _compile_guard_plans(
             )
             continue
         plans.append(
-            _compile_callable_guard_plan(
+            compile_callable_guard_plan(
                 guard,
                 bound_route=bound_route,
                 route_registry=route_registry,
@@ -164,11 +156,11 @@ def _compile_guard_plans(
     return tuple(plans), param_decls, di_keys
 
 
-def _compile_security_guard_plan(
+def compile_security_guard_plan(
     guard: Callable[..., Any],
     route_registry: DIRegistry | None,
     di_keys: list[DependencyKey],
-) -> _GuardPlan:
+) -> GuardPlan:
     """Pre-resolve which SecurityContext, Principal, or AuthorizationSnapshot provider a guard evaluates against."""
     security_keys = collect_guard_security_keys(route_registry.providers) if route_registry is not None else []
     security_ctx_scope_index = -1
@@ -190,7 +182,7 @@ def _compile_security_guard_plan(
             is_async = is_async or snap_plan.is_subgraph_async or snap_plan.requires_thread
             if AuthorizationSnapshot not in di_keys:
                 di_keys.append(AuthorizationSnapshot)
-    return _GuardPlan(
+    return GuardPlan(
         guard=guard,
         is_security_guard=True,
         is_async=is_async,
@@ -199,7 +191,7 @@ def _compile_security_guard_plan(
     )
 
 
-def _compile_callable_guard_plan(
+def compile_callable_guard_plan(
     guard: Callable[..., Any],
     *,
     bound_route: Route | None,
@@ -207,7 +199,7 @@ def _compile_callable_guard_plan(
     path_param_names: frozenset[str],
     param_decls: list[ParamDeclaration],
     di_keys: list[DependencyKey],
-) -> _GuardPlan:
+) -> GuardPlan:
     """Compile argument bindings for a callable guard, validating DI scopes and parameter markers."""
     guard_name = getattr(guard, "__qualname__", None) or getattr(guard, "__name__", repr(guard))
     bindings = (
@@ -215,7 +207,7 @@ def _compile_callable_guard_plan(
         if route_registry is not None
         else inspect_callable_bindings(guard)
     )
-    args: list[_GuardArg] = []
+    args: list[GuardArg] = []
     is_async = inspect.iscoroutinefunction(guard) or inspect.iscoroutinefunction(type(guard).__call__)
 
     for position, binding in enumerate(bindings):
@@ -239,7 +231,7 @@ def _compile_callable_guard_plan(
                 if dep_key not in di_keys:
                     di_keys.append(dep_key)
                 args.append(
-                    _GuardArg(
+                    GuardArg(
                         kind="di",
                         key=dep_key,
                         has_default=binding.has_default,
@@ -251,7 +243,7 @@ def _compile_callable_guard_plan(
                 )
                 continue
             if binding.has_default:
-                args.append(_GuardArg(kind="di", has_default=True, default=binding.default))
+                args.append(GuardArg(kind="di", has_default=True, default=binding.default))
                 continue
             if dep_key is None:
                 msg = (
@@ -290,7 +282,7 @@ def _compile_callable_guard_plan(
                 bound_route if seed_kind == "route" else (origin_inner if isinstance(origin_inner, type) else inner)
             )
             args.append(
-                _GuardArg(
+                GuardArg(
                     kind=seed_kind,
                     key=resolved_key,
                     has_default=binding.has_default,
@@ -311,7 +303,7 @@ def _compile_callable_guard_plan(
         if param_decl is not None:
             param_decls.append(param_decl)
             args.append(
-                _GuardArg(
+                GuardArg(
                     kind="param",
                     key=param_decl.param_key,
                     has_default=param_decl.has_default,
@@ -322,10 +314,10 @@ def _compile_callable_guard_plan(
 
         if not binding.is_keyword_only and (inner is Any or inner is object):
             if position == 0:
-                args.append(_GuardArg(kind="request"))
+                args.append(GuardArg(kind="request"))
                 continue
             if position == 1:
-                args.append(_GuardArg(kind="route", key=bound_route))
+                args.append(GuardArg(kind="route", key=bound_route))
                 continue
 
         msg = (
@@ -335,7 +327,7 @@ def _compile_callable_guard_plan(
         )
         raise DIRegistrationError(msg)
 
-    return _GuardPlan(
+    return GuardPlan(
         guard=guard,
         is_async=is_async,
         args=tuple(args),

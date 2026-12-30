@@ -26,10 +26,11 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 
-from vertebra.framework.app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra
 from vertebra.server.gil_audit import GilAuditReport
 from vertebra.server.protocols.detect import InterfaceMode, detect_interface
-from vertebra.server.responses import _coerce_response
+from vertebra.server.responses.coercion import coerce_response
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.server.worker import WorkerStartupError, run_worker
 from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE, ensure_vertebra_integration
 from vertebra.telemetry.logging_setup import configure_logging_from_env
@@ -159,7 +160,7 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
         (route.method.upper(), route.path): (route.handler, "body" in inspect.signature(route.handler).parameters)
         for route in app.routes
     }
-    welcome_id = _make_handler_id("GET", "/")
+    welcome_id = make_handler_id("GET", "/")
     if ("GET", "/") not in route_map and welcome_id in app._handlers:
         welcome_handler = app._handlers[welcome_id]
         route_map[("GET", "/")] = (welcome_handler, "body" in inspect.signature(welcome_handler).parameters)
@@ -195,7 +196,7 @@ def _build_app_asgi_adapter(app: Vertebra) -> Callable[..., Any]:
         result = handler(body_bytes) if accepts_body else handler()
         if inspect.isawaitable(result):
             result = await result
-        coerced = _coerce_response(result, 0)
+        coerced = coerce_response(result, 0)
         await send(
             {
                 "type": "http.response.start",

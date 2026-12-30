@@ -19,38 +19,38 @@ from vertebra.agent.mcp.models import (
     coerce_mcp_icons,
 )
 from vertebra.agent.mcp.registry.catalog import (
+    CompiledTemplate,
     ComponentKind,
     MCPAppAudience,
     RegistryChangeKind,
-    _CompiledTemplate,
-    _extract_component_tags,
-    _merge_annotations,
-    _normalize_component_kind,
-    _normalize_mime_type,
-    _prompt_digest_bytes,
-    _resource_digest_bytes,
-    _template_digest_bytes,
-    _tool_digest_bytes,
     a2ui_binding_for,
     apps_binding_for,
     catalog_fingerprint,
     effective_compiled_templates,
+    extract_component_tags,
     has_a2ui_surface_for,
     has_dynamic_pipeline,
     infer_http_method_annotations,
     mcp_tool_visible_for,
+    merge_annotations,
+    normalize_component_kind,
+    normalize_mime_type,
     project_mcp_tool_for,
+    prompt_digest_bytes,
     rebuild_schema_cache,
     resolve_effective_catalog,
     resolve_effective_view,
+    resource_digest_bytes,
     set_enabled_state,
+    template_digest_bytes,
+    tool_digest_bytes,
     validate_ui_links_for,
 )
 from vertebra.agent.mcp.transforms import (
     ComponentCatalog,
     ComponentTransform,
-    _compile_uri_template,
     coerce_tags,
+    compile_uri_template,
     matches_tag_filter,
 )
 from vertebra.agent.tools import build_tools
@@ -152,7 +152,7 @@ class ToolRegistry:
         self._sorted_templates: tuple[ResourceTemplateEntry, ...] | None = None
         self._sorted_prompts: tuple[PromptEntry, ...] | None = None
         self._template_patterns: dict[str, tuple[re.Pattern[str], tuple[str, ...]]] = {}
-        self._compiled_templates: tuple[_CompiledTemplate, ...] | None = None
+        self._compiled_templates: tuple[CompiledTemplate, ...] | None = None
         self._projections: dict[tuple[str, bool, bool], tuple[ToolSpec, dict[str, Any]]] = {}
         self._custom_schema_cache = schema_cache is not None
         self.schema_cache = schema_cache if schema_cache is not None else SchemaDigestCache()
@@ -215,7 +215,7 @@ class ToolRegistry:
         """Register a Tool descriptor (or callable), attach optional tags, and cache its ToolSpec digest."""
         tool_obj = tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
         spec = tool_obj.spec
-        resolved_tags = _extract_component_tags(tags, tool_obj, spec.meta)
+        resolved_tags = extract_component_tags(tags, tool_obj, spec.meta)
         self._entries[spec.name] = (spec, tool_obj)
         self._tool_tags[spec.name] = resolved_tags
         if enabled:
@@ -226,7 +226,7 @@ class ToolRegistry:
         if has_dynamic_pipeline(self):
             rebuild_schema_cache(self)
         else:
-            self.schema_cache.put(f"tool:{spec.name}", _tool_digest_bytes(spec))
+            self.schema_cache.put(f"tool:{spec.name}", tool_digest_bytes(spec))
         self._notify("tools")
         return tool_obj
 
@@ -377,11 +377,11 @@ class ToolRegistry:
         enabled: bool = True,
     ) -> None:
         """Register a static resource descriptor with optional tags and enabled state."""
-        if resource.uri.startswith("ui://") and _normalize_mime_type(resource.mimeType) == UI_MIME_TYPE:
+        if resource.uri.startswith("ui://") and normalize_mime_type(resource.mimeType) == UI_MIME_TYPE:
             resource = msgspec.structs.replace(resource, mimeType=UI_MIME_TYPE)
-        elif resource.uri.startswith(A2UI_URI_PREFIX) and _normalize_mime_type(resource.mimeType) == A2UI_MIME_TYPE:
+        elif resource.uri.startswith(A2UI_URI_PREFIX) and normalize_mime_type(resource.mimeType) == A2UI_MIME_TYPE:
             resource = msgspec.structs.replace(resource, mimeType=A2UI_MIME_TYPE)
-        resolved_tags = _extract_component_tags(tags, resource, resource.meta)
+        resolved_tags = extract_component_tags(tags, resource, resource.meta)
         self._resources[resource.uri] = resource
         self._resource_tags[resource.uri] = resolved_tags
         if enabled:
@@ -392,7 +392,7 @@ class ToolRegistry:
         if has_dynamic_pipeline(self):
             rebuild_schema_cache(self)
         else:
-            self.schema_cache.put(f"resource:{resource.uri}", _resource_digest_bytes(resource))
+            self.schema_cache.put(f"resource:{resource.uri}", resource_digest_bytes(resource))
         self._notify("resources")
 
     def unregister_resource(self, uri: str) -> bool:
@@ -450,17 +450,17 @@ class ToolRegistry:
         enabled: bool = True,
     ) -> None:
         """Register a dynamic URI template resource descriptor with optional tags and enabled state."""
-        if template.uriTemplate.startswith("ui://") and _normalize_mime_type(template.mimeType) == UI_MIME_TYPE:
+        if template.uriTemplate.startswith("ui://") and normalize_mime_type(template.mimeType) == UI_MIME_TYPE:
             template = msgspec.structs.replace(template, mimeType=UI_MIME_TYPE)
         elif (
             template.uriTemplate.startswith(A2UI_URI_PREFIX)
-            and _normalize_mime_type(template.mimeType) == A2UI_MIME_TYPE
+            and normalize_mime_type(template.mimeType) == A2UI_MIME_TYPE
         ):
             template = msgspec.structs.replace(template, mimeType=A2UI_MIME_TYPE)
-        resolved_tags = _extract_component_tags(tags, template, template.meta)
+        resolved_tags = extract_component_tags(tags, template, template.meta)
         self._templates[template.uriTemplate] = template
         self._template_tags[template.uriTemplate] = resolved_tags
-        self._template_patterns[template.uriTemplate] = _compile_uri_template(template.uriTemplate)
+        self._template_patterns[template.uriTemplate] = compile_uri_template(template.uriTemplate)
         if enabled:
             self._disabled_templates.discard(template.uriTemplate)
         else:
@@ -469,7 +469,7 @@ class ToolRegistry:
         if has_dynamic_pipeline(self):
             rebuild_schema_cache(self)
         else:
-            self.schema_cache.put(f"template:{template.uriTemplate}", _template_digest_bytes(template))
+            self.schema_cache.put(f"template:{template.uriTemplate}", template_digest_bytes(template))
         self._notify("resources")
 
     def unregister_resource_template(self, uri_template: str) -> bool:
@@ -529,7 +529,7 @@ class ToolRegistry:
         enabled: bool = True,
     ) -> None:
         """Register a prompt template descriptor with optional tags and enabled state."""
-        resolved_tags = _extract_component_tags(tags, prompt, prompt.meta)
+        resolved_tags = extract_component_tags(tags, prompt, prompt.meta)
         self._prompts[prompt.name] = prompt
         self._prompt_tags[prompt.name] = resolved_tags
         if enabled:
@@ -540,7 +540,7 @@ class ToolRegistry:
         if has_dynamic_pipeline(self):
             rebuild_schema_cache(self)
         else:
-            self.schema_cache.put(f"prompt:{prompt.name}", _prompt_digest_bytes(prompt))
+            self.schema_cache.put(f"prompt:{prompt.name}", prompt_digest_bytes(prompt))
         self._notify("prompts")
 
     def unregister_prompt(self, name: str) -> bool:
@@ -648,7 +648,7 @@ class ToolRegistry:
 
     def is_enabled(self, kind: ComponentKind, name: str) -> bool:
         """Return True when the named component is registered and currently enabled."""
-        normalized = _normalize_component_kind(kind)
+        normalized = normalize_component_kind(kind)
         if normalized == "tool":
             return (name in self._entries or name in resolve_effective_view(self).tools) and (
                 name not in self._disabled_tools
@@ -672,7 +672,7 @@ class ToolRegistry:
 
     def get_tags(self, kind: ComponentKind, name: str) -> frozenset[str]:
         """Return the normalized ``frozenset[str]`` tags attached to a component."""
-        normalized = _normalize_component_kind(kind)
+        normalized = normalize_component_kind(kind)
         effective = resolve_effective_view(self)
         if normalized == "tool":
             if name in effective.tool_tags:
@@ -696,7 +696,7 @@ class ToolRegistry:
 
     def set_tags(self, kind: ComponentKind, name: str, tags: Collection[str]) -> frozenset[str]:
         """Replace tags on a registered component and refresh effective visibility, ETag, and listeners."""
-        normalized = _normalize_component_kind(kind)
+        normalized = normalize_component_kind(kind)
         coerced = coerce_tags(tags)
         before = catalog_fingerprint(self)
         if normalized == "tool":
@@ -868,19 +868,19 @@ def register_controller_into(registry: ToolRegistry, controller: Any) -> None:
     get_tools = getattr(inst, "get_tools", None)
     if callable(get_tools):
         for t in cast("Iterable[Tool]", get_tools()):
-            registry.register_tool(t, tags=ctrl_tags | _extract_component_tags(None, t, t.spec.meta))
+            registry.register_tool(t, tags=ctrl_tags | extract_component_tags(None, t, t.spec.meta))
     get_resources = getattr(inst, "get_resources", None)
     if callable(get_resources):
         for r in cast("Iterable[ResourceEntry]", get_resources()):
-            registry.register_resource(r, tags=ctrl_tags | _extract_component_tags(None, r, r.meta))
+            registry.register_resource(r, tags=ctrl_tags | extract_component_tags(None, r, r.meta))
     get_resource_templates = getattr(inst, "get_resource_templates", None)
     if callable(get_resource_templates):
         for rt in cast("Iterable[ResourceTemplateEntry]", get_resource_templates()):
-            registry.register_resource_template(rt, tags=ctrl_tags | _extract_component_tags(None, rt, rt.meta))
+            registry.register_resource_template(rt, tags=ctrl_tags | extract_component_tags(None, rt, rt.meta))
     get_prompts = getattr(inst, "get_prompts", None)
     if callable(get_prompts):
         for p in cast("Iterable[PromptEntry]", get_prompts()):
-            registry.register_prompt(p, tags=ctrl_tags | _extract_component_tags(None, p, p.meta))
+            registry.register_prompt(p, tags=ctrl_tags | extract_component_tags(None, p, p.meta))
     if hasattr(inst, "to_agent_skill") and callable(inst.to_agent_skill):
         ctrl_id = getattr(inst, "skill_id", None) or getattr(inst, "prefix", None) or inst.__class__.__name__
         registry._skill_controllers[ctrl_id] = inst
@@ -938,10 +938,10 @@ def register_route_handler_into(registry: ToolRegistry, handler: Any, *, opt: di
         )
         merged_annotations: dict[str, Any] = {}
         if registry.infer_http_method_annotations and not options.get("_mcp_synthesized_tool"):
-            _merge_annotations(merged_annotations, infer_http_method_annotations(handler))
-        _merge_annotations(merged_annotations, meta_dict.get("annotations"))
-        _merge_annotations(merged_annotations, opt_tool_dict.get("annotations"))
-        _merge_annotations(merged_annotations, options.get("mcp_annotations"))
+            merge_annotations(merged_annotations, infer_http_method_annotations(handler))
+        merge_annotations(merged_annotations, meta_dict.get("annotations"))
+        merge_annotations(merged_annotations, opt_tool_dict.get("annotations"))
+        merge_annotations(merged_annotations, options.get("mcp_annotations"))
         if "mcp_read_only" in options and options["mcp_read_only"] is not None:
             merged_annotations["readOnlyHint"] = bool(options["mcp_read_only"])
         resolved_title = options.get("mcp_title") or opt_tool_dict.get("title") or meta_dict.get("title") or ""

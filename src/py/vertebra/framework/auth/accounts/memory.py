@@ -30,19 +30,13 @@ from vertebra.framework.auth.accounts.tokens import (
     PendingTokenIssue,
     PurposeTokenDelivery,
     PurposeTokenProof,
+    StoredPurposeToken,
     TokenIssue,
-    _StoredPurposeToken,
 )
 from vertebra.framework.security.events import SecurityEvent
-from vertebra.framework.security.revocation import (
-    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
-)
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _utc_now as utc_now,
-)
+from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import utc_now as utc_now
 
 __all__ = ("MemoryAccountStore", "MemoryPurposeTokenStore")
 
@@ -55,7 +49,7 @@ class MemoryPurposeTokenStore:
     def __init__(self, *, accounts: "MemoryAccountStore | None" = None) -> None:
         """Initialize an empty purpose-token store optionally linked to a ``MemoryAccountStore``."""
         self._lock: threading.RLock = accounts._lock if accounts is not None else threading.RLock()
-        self._tokens: dict[str, _StoredPurposeToken] = {}
+        self._tokens: dict[str, StoredPurposeToken] = {}
         self._outbox: list[NotificationCommand] = []
         self._events: list[SecurityEvent] = []
         self._accounts = accounts
@@ -210,7 +204,7 @@ class MemoryPurposeTokenStore:
         notification: NotificationCommand | None = None,
         event: SecurityEvent | None = None,
     ) -> None:
-        self._tokens[issue.token_id] = _StoredPurposeToken(
+        self._tokens[issue.token_id] = StoredPurposeToken(
             token_id=issue.token_id,
             digest=issue.digest,
             purpose=issue.purpose,
@@ -248,7 +242,7 @@ class MemoryPurposeTokenStore:
 
     def _validate_account_token_locked(
         self, proof: PurposeTokenProof, purpose: TokenPurpose, current: datetime
-    ) -> tuple[_StoredPurposeToken | None, str | None, str]:
+    ) -> tuple[StoredPurposeToken | None, str | None, str]:
         record = self._tokens.get(proof.token_id)
         if record is None or record.purpose is not purpose or record.account_id is None:
             return None, None, "invalid"

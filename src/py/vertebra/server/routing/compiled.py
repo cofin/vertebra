@@ -116,7 +116,7 @@ def serialize_fastpath_special_result(
         return None
     if isinstance(result, (RawJsonResponse, RawMsgPackResponse)):
         return result.to_fastpath_tuple(status=default_status if result.status == 200 else result.status)
-    if isinstance(result, RustArrowCursor) or _is_loaded_instance(result, "vertebra.db.arrow", "ArrowCursor"):
+    if isinstance(result, RustArrowCursor) or is_loaded_instance(result, "vertebra.db.arrow", "ArrowCursor"):
         raw_arrow: memoryview = result.buffer_view()
         return (
             default_status,
@@ -408,7 +408,7 @@ def serialize_litestar_http_exception(exc: Exception) -> tuple[int, list[tuple[b
 
 def serialize_starlette_http_exception(exc: Exception) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
     """Serialize a Starlette or FastAPI ``HTTPException`` into ``(status, headers, body)``."""
-    is_http_exc = _is_loaded_instance(exc, "starlette.exceptions", "HTTPException") or _is_loaded_instance(
+    is_http_exc = is_loaded_instance(exc, "starlette.exceptions", "HTTPException") or is_loaded_instance(
         exc, "fastapi.exceptions", "HTTPException"
     )
     if not is_http_exc:
@@ -511,7 +511,7 @@ def _make_enum_query_converter(enum_cls: type[enum.Enum]) -> Callable[[str], enu
     return _convert_enum
 
 
-def _is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:
+def is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:
     """Check ``isinstance(app, cls)`` only when ``module_name`` is already imported in ``sys.modules``."""
     mod = sys.modules.get(module_name)
     if mod is None:
@@ -554,7 +554,7 @@ _PROVIDERS: list[RouteDispatchProvider] = [
         "litestar",
         "vertebra.extensions.litestar.fastpath",
         lambda app: (
-            _is_loaded_instance(app, "litestar", "Litestar")
+            is_loaded_instance(app, "litestar", "Litestar")
             or (
                 hasattr(app, "routes") and (hasattr(app, "compression_config") or hasattr(app, "response_cache_config"))
             )
@@ -564,7 +564,7 @@ _PROVIDERS: list[RouteDispatchProvider] = [
         "fastapi",
         "vertebra.extensions.fastapi.fastpath",
         lambda app: (
-            _is_loaded_instance(app, "fastapi", "FastAPI")
+            is_loaded_instance(app, "fastapi", "FastAPI")
             or (hasattr(app, "routes") and hasattr(app, "dependency_overrides"))
         ),
     ),
@@ -574,7 +574,7 @@ _PROVIDERS: list[RouteDispatchProvider] = [
         lambda app: (
             not hasattr(app, "dependency_overrides")
             and (
-                _is_loaded_instance(app, "starlette.applications", "Starlette")
+                is_loaded_instance(app, "starlette.applications", "Starlette")
                 or (hasattr(app, "routes") and hasattr(app, "user_middleware"))
             )
         ),
@@ -583,10 +583,10 @@ _PROVIDERS: list[RouteDispatchProvider] = [
         "flask",
         "vertebra.extensions.flask.fastpath",
         lambda app: (
-            not _is_loaded_instance(app, "quart", "Quart")
+            not is_loaded_instance(app, "quart", "Quart")
             and not str(getattr(type(app), "__module__", "") or "").startswith("quart")
             and (
-                _is_loaded_instance(app, "flask", "Flask")
+                is_loaded_instance(app, "flask", "Flask")
                 or (hasattr(app, "url_map") and hasattr(app, "view_functions"))
             )
         ),
@@ -595,7 +595,7 @@ _PROVIDERS: list[RouteDispatchProvider] = [
         "django",
         "vertebra.extensions.django.fastpath",
         lambda app: (
-            _is_loaded_instance(app, "django.core.handlers.base", "BaseHandler")
+            is_loaded_instance(app, "django.core.handlers.base", "BaseHandler")
             or hasattr(app, "urlpatterns")
             or hasattr(app, "urlconf")
         ),

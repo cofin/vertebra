@@ -13,26 +13,26 @@ import msgspec
 
 from vertebra._vertebra import AzureEntraDialer
 from vertebra.db.cloud._common import (
+    AsyncTokenDialerMixin,
+    BaseTokenDialerMixin,
     DatabaseTokenProvider,
+    SyncTokenDialerMixin,
+    TokenCacheSlot,
     TokenSnapshot,
-    _AsyncTokenDialerMixin,
-    _BaseTokenDialerMixin,
-    _decode_json_mapping,
-    _fetch_credential_http_bytes,
-    _parse_iso8601_timestamp,
-    _read_secret_token_file,
-    _reject_awaitable,
-    _require_https_unless_loopback,
-    _resolve_snapshot_async,
-    _resolve_snapshot_sync,
-    _should_bypass_proxy,
-    _SyncTokenDialerMixin,
-    _TokenCacheSlot,
-    _validate_http_url,
-    _validate_token_dialer_inputs,
     build_verify_full_tls_context,
+    decode_json_mapping,
+    fetch_credential_http_bytes,
     format_dialer_url_host,
+    parse_iso8601_timestamp,
+    read_secret_token_file,
+    reject_awaitable,
+    require_https_unless_loopback,
+    resolve_snapshot_async,
+    resolve_snapshot_sync,
+    should_bypass_proxy,
     validate_dialer_non_empty,
+    validate_http_url,
+    validate_token_dialer_inputs,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
@@ -65,8 +65,8 @@ _ENGINE_DEFAULT_USERS: Final[dict[str, str]] = {
 
 def _validate_azure_authority_host(raw: str, *, field_name: str) -> str:
     """Validate an Azure authority base URL, requiring HTTPS for non-loopback hosts."""
-    normalized = _validate_http_url(raw, field_name=field_name).rstrip("/")
-    return _require_https_unless_loopback(normalized, field_name=field_name)
+    normalized = validate_http_url(raw, field_name=field_name).rstrip("/")
+    return require_https_unless_loopback(normalized, field_name=field_name)
 
 
 def _validate_tenant_id(tenant_id: str) -> str:
@@ -137,14 +137,14 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
                 msgspec.structs.force_setattr(self, "authority_host", normalized_ah)
 
         if self.token_endpoint is not None:
-            normalized_token_ep = _require_https_unless_loopback(
-                _validate_http_url(self.token_endpoint, field_name="token_endpoint"),
+            normalized_token_ep = require_https_unless_loopback(
+                validate_http_url(self.token_endpoint, field_name="token_endpoint"),
                 field_name="token_endpoint",
             )
             if normalized_token_ep != self.token_endpoint:
                 msgspec.structs.force_setattr(self, "token_endpoint", normalized_token_ep)
 
-        normalized_imds = _validate_http_url(self.imds_endpoint, field_name="imds_endpoint")
+        normalized_imds = validate_http_url(self.imds_endpoint, field_name="imds_endpoint")
         if normalized_imds != self.imds_endpoint:
             msgspec.structs.force_setattr(self, "imds_endpoint", normalized_imds)
 
@@ -167,7 +167,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
                     raise ImproperConfigurationError(msg)
                 _validate_tenant_id(effective_tenant_id)
 
-        msgspec.structs.force_setattr(self, "_cache_slot", _TokenCacheSlot())
+        msgspec.structs.force_setattr(self, "_cache_slot", TokenCacheSlot())
         msgspec.structs.force_setattr(
             self,
             "_fetcher_mode",
@@ -199,8 +199,8 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
     def resolve_sync(self, *, force_refresh: bool = False) -> str:
         """Synchronously return a cached or freshly acquired Azure Entra ID token."""
         self._require_scope()
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
-        return _resolve_snapshot_sync(
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
+        return resolve_snapshot_sync(
             slot,
             self.clock,
             self.refresh_margin_seconds,
@@ -211,8 +211,8 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
     async def resolve_async(self, *, force_refresh: bool = False) -> str:
         """Asynchronously return a cached or freshly acquired Azure Entra ID token without blocking the loop."""
         self._require_scope()
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
-        return await _resolve_snapshot_async(
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
+        return await resolve_snapshot_async(
             slot,
             self.clock,
             self.refresh_margin_seconds,
@@ -222,7 +222,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
 
     def invalidate(self) -> None:
         """Invalidate the cached Azure Entra ID token snapshot."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
         slot.clear()
 
     def _require_scope(self) -> str:
@@ -280,7 +280,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         return _execute_entra_token_request(
             req,
             now_ts=now_ts,
-            bypass_proxy=_should_bypass_proxy(host),
+            bypass_proxy=should_bypass_proxy(host),
         )
 
     def _fetch_client_credentials_snapshot(
@@ -321,7 +321,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         if not client_id:
             msg = "Azure Entra Workload Identity authentication requires client_id or AZURE_CLIENT_ID"
             raise ImproperConfigurationError(msg)
-        assertion = _read_secret_token_file(token_file, label="Azure federated token file")
+        assertion = read_secret_token_file(token_file, label="Azure federated token file")
         return self._post_oauth_form(
             now_ts,
             tenant_id=tenant_id,
@@ -367,7 +367,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         identity_header: str,
         client_id: str | None,
     ) -> TokenSnapshot:
-        validated_ep = _validate_http_url(identity_endpoint, field_name="IDENTITY_ENDPOINT")
+        validated_ep = validate_http_url(identity_endpoint, field_name="IDENTITY_ENDPOINT")
         if "\r" in identity_header or "\n" in identity_header:
             msg = "IDENTITY_HEADER must not contain CR or LF characters"
             raise ImproperConfigurationError(msg)
@@ -459,7 +459,7 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
         scope = self._require_scope()
         if self.fetcher is not None:
             raw = self._invoke_fetcher(scope)
-            _reject_awaitable(raw, "Async token fetcher cannot be used with resolve_sync(); use resolve_async()")
+            reject_awaitable(raw, "Async token fetcher cannot be used with resolve_sync(); use resolve_async()")
             return _normalize_entra_snapshot(raw, now_ts=now_ts)
         return self._acquire_ambient_sync(now_ts, scope)
 
@@ -509,7 +509,7 @@ def _parse_entra_expires_on(raw: Any) -> float:
         try:
             numeric_val = float(stripped)
         except ValueError:
-            return _parse_iso8601_timestamp(stripped, field_name="expires_on")
+            return parse_iso8601_timestamp(stripped, field_name="expires_on")
         if not math.isfinite(numeric_val) or numeric_val <= 0:
             msg = "Azure Entra token response field 'expires_on' must be finite and positive"
             raise ImproperConfigurationError(msg)
@@ -539,7 +539,7 @@ def _parse_entra_token_mapping(payload: Mapping[str, Any], *, now_ts: float) -> 
 
 def _parse_entra_token_bytes(raw_bytes: bytes, *, now_ts: float) -> TokenSnapshot:
     """Decode an Azure Entra JSON token payload without leaking secrets on failure."""
-    decoded = _decode_json_mapping(raw_bytes, source_label="Azure Entra token")
+    decoded = decode_json_mapping(raw_bytes, source_label="Azure Entra token")
     return _parse_entra_token_mapping(decoded, now_ts=now_ts)
 
 
@@ -595,7 +595,7 @@ def _execute_entra_token_request(
     bypass_proxy: bool = False,
 ) -> TokenSnapshot:
     """Execute an Entra OAuth2, Managed Identity, or IMDS HTTP request and decode the token snapshot."""
-    raw_bytes = _fetch_credential_http_bytes(
+    raw_bytes = fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_ENTRA_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=bypass_proxy,
@@ -605,7 +605,7 @@ def _execute_entra_token_request(
     return _parse_entra_token_bytes(raw_bytes, now_ts=now_ts)
 
 
-class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
+class _BaseAzureEntraDialer(BaseTokenDialerMixin):
     """Shared Azure database endpoint metadata, `verify-full` TLS context, and Entra token provider wrapper."""
 
     __slots__ = (
@@ -644,7 +644,7 @@ class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
         clock: Callable[[], float] | None = None,
         fetcher: Callable[..., Any] | None = None,
     ) -> None:
-        _validate_token_dialer_inputs(port, token_provider)
+        validate_token_dialer_inputs(port, token_provider)
 
         if isinstance(endpoint_host, AzureEntraDialer):
             if port is None and engine is None:
@@ -798,13 +798,13 @@ class _BaseAzureEntraDialer(_BaseTokenDialerMixin):
         return kwargs
 
 
-class SyncAzureEntraDialer(_SyncTokenDialerMixin, _BaseAzureEntraDialer):
+class SyncAzureEntraDialer(SyncTokenDialerMixin, _BaseAzureEntraDialer):
     """Synchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
 
     __slots__ = ()
 
 
-class AsyncAzureEntraDialer(_AsyncTokenDialerMixin, _BaseAzureEntraDialer):
+class AsyncAzureEntraDialer(AsyncTokenDialerMixin, _BaseAzureEntraDialer):
     """Asynchronous Microsoft Azure Entra ID `verify-full` TLS and OAuth2 database dialer."""
 
     __slots__ = ()

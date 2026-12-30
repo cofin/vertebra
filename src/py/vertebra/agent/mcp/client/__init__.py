@@ -8,10 +8,12 @@ from vertebra.agent.mcp.client.http import MCPStreamableHttpClient
 from vertebra.agent.mcp.client.models import (
     MAX_OUTPUT_SCHEMA_CHARS,
     CallToolResult,
+    InputHandler,
     MCPClientError,
     MCPInputPending,
     MCPTask,
     MCPTransport,
+    Observer,
     decode_mcp_header_value,
     encode_mcp_header_value,
     mcp_request_headers,
@@ -22,14 +24,6 @@ from vertebra.agent.mcp.client.models import (
 from vertebra.agent.mcp.client.models import MCP_NAME_FIELDS as MCP_NAME_FIELDS
 from vertebra.agent.mcp.client.models import MCPMode as MCPMode
 from vertebra.agent.mcp.client.models import RootsSpec as RootsSpec
-from vertebra.agent.mcp.client.models import _build_handlers_and_capabilities as _build_handlers_and_capabilities
-from vertebra.agent.mcp.client.models import _build_listen_notifications as _build_listen_notifications
-from vertebra.agent.mcp.client.models import _dispatch_client_notification as _dispatch_client_notification
-from vertebra.agent.mcp.client.models import _events as _events
-from vertebra.agent.mcp.client.models import _InputHandler as _InputHandler
-from vertebra.agent.mcp.client.models import _invoke_server_request_handler as _invoke_server_request_handler
-from vertebra.agent.mcp.client.models import _Observer as _Observer
-from vertebra.agent.mcp.client.models import _response_envelope as _response_envelope
 from vertebra.utils.http_client import AsyncHttpClient
 from vertebra.utils.module_loader import import_module
 
@@ -69,12 +63,12 @@ class MCPClient:
         self,
         target: Any,
         *,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
+        sampling_handler: InputHandler | None = None,
+        elicitation_handler: InputHandler | None = None,
         roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        event_handler: _Observer | None = None,
+        log_handler: Observer | None = None,
+        progress_handler: Observer | None = None,
+        event_handler: Observer | None = None,
         headers: Mapping[str, str] | None = None,
         token_provider: Callable[[], str | Awaitable[str | None] | None] | None = None,
         allowed_hosts: Sequence[str] | None = None,
@@ -85,7 +79,7 @@ class MCPClient:
         mode: MCPMode | None = None,
         http_client: AsyncHttpClient | None = None,
         http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None = None,
-        on_notification: _Observer | None = None,
+        on_notification: Observer | None = None,
         include_output_schema: bool = False,
         max_output_schema_chars: int = MAX_OUTPUT_SCHEMA_CHARS,
     ) -> None:
@@ -305,12 +299,12 @@ class MCPClient:
     def _resolve_transport(
         target: Any,
         *,
-        sampling_handler: _InputHandler | None,
-        elicitation_handler: _InputHandler | None,
+        sampling_handler: InputHandler | None,
+        elicitation_handler: InputHandler | None,
         roots: RootsSpec | None,
-        log_handler: _Observer | None,
-        progress_handler: _Observer | None,
-        event_handler: _Observer | None,
+        log_handler: Observer | None,
+        progress_handler: Observer | None,
+        event_handler: Observer | None,
         headers: Mapping[str, str] | None,
         token_provider: Callable[[], str | Awaitable[str | None] | None] | None,
         allowed_hosts: Sequence[str] | None,
@@ -321,7 +315,7 @@ class MCPClient:
         mode: MCPMode | None,
         http_client: AsyncHttpClient | None,
         http_transport: Callable[..., Any] | Mapping[str, Callable[..., Any]] | None,
-        on_notification: _Observer | None,
+        on_notification: Observer | None,
         include_output_schema: bool,
         max_output_schema_chars: int,
     ) -> MCPTransport:

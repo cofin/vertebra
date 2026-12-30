@@ -61,10 +61,10 @@ _PROTO_MAP_FIELD_RE = re.compile(
 )
 _PROTO_FIELD_RE = re.compile(r"^(?:(optional|repeated)\s+)?([A-Za-z0-9_.]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)")
 
-_PROTO_MAX_TAG = (1 << 29) - 1
-_PROTO_RESERVED_TAG_START = 19000
-_PROTO_RESERVED_TAG_END = 19999
-_VALID_PROTO_MAP_KEYS: frozenset[str] = frozenset(
+PROTO_MAX_TAG = (1 << 29) - 1
+PROTO_RESERVED_TAG_START = 19000
+PROTO_RESERVED_TAG_END = 19999
+VALID_PROTO_MAP_KEYS: frozenset[str] = frozenset(
     {
         "int32",
         "int64",
@@ -1118,8 +1118,8 @@ class ProtobufGenerator(SchemaEmitter):
 
         def _alloc_tag() -> int:
             nonlocal next_tag
-            if _PROTO_RESERVED_TAG_START <= next_tag <= _PROTO_RESERVED_TAG_END:
-                next_tag = _PROTO_RESERVED_TAG_END + 1
+            if PROTO_RESERVED_TAG_START <= next_tag <= PROTO_RESERVED_TAG_END:
+                next_tag = PROTO_RESERVED_TAG_END + 1
             tag = next_tag
             next_tag += 1
             return tag
@@ -1210,7 +1210,7 @@ class ProtobufGenerator(SchemaEmitter):
 
     def _map_proto_types(self, node: GenericType) -> tuple[str, str]:
         key_proto = self._scalar_or_ref_proto_type(node.params[0])
-        if key_proto not in _VALID_PROTO_MAP_KEYS:
+        if key_proto not in VALID_PROTO_MAP_KEYS:
             msg = f"Illegal proto3 map key type: {key_proto!r}"
             raise ValueError(msg)
         val_proto = self._scalar_or_ref_proto_type(node.params[1])
@@ -1454,10 +1454,10 @@ def _resolve_proto_imports(
 
 def _validate_proto_tag(tag: int, context: str) -> None:
     """Validate that a proto3 field number is positive, within max range, and not in 19000..19999."""
-    if tag < 1 or tag > _PROTO_MAX_TAG:
-        msg = f"Invalid proto3 field tag {tag} in {context}: must be between 1 and {_PROTO_MAX_TAG}"
+    if tag < 1 or tag > PROTO_MAX_TAG:
+        msg = f"Invalid proto3 field tag {tag} in {context}: must be between 1 and {PROTO_MAX_TAG}"
         raise ValueError(msg)
-    if _PROTO_RESERVED_TAG_START <= tag <= _PROTO_RESERVED_TAG_END:
+    if PROTO_RESERVED_TAG_START <= tag <= PROTO_RESERVED_TAG_END:
         msg = f"Illegal proto3 reserved field tag {tag} in {context} (19000..19999 is reserved)"
         raise ValueError(msg)
 
@@ -1479,7 +1479,7 @@ def _parse_reserved_statement(stmt: str, reserved_ranges: list[tuple[int, int]],
             start_s, end_s = token.split(" to ", 1)
             start_v = int(start_s.strip())
             end_s_clean = end_s.strip()
-            end_v = _PROTO_MAX_TAG if end_s_clean == "max" else int(end_s_clean)
+            end_v = PROTO_MAX_TAG if end_s_clean == "max" else int(end_s_clean)
             if end_v < start_v:
                 msg = f"Invalid reserved range {token!r}"
                 raise ValueError(msg)
@@ -1707,7 +1707,7 @@ def _parse_field_statement(
             msg = f"Map field is not allowed inside oneof {oneof_name!r} in {context}"
             raise ValueError(msg)
         key_t, val_t, fname, fnum = map_m.groups()
-        if key_t not in _VALID_PROTO_MAP_KEYS:
+        if key_t not in VALID_PROTO_MAP_KEYS:
             msg = f"Illegal proto3 map key type {key_t!r} for field {fname!r} in {context}"
             raise ValueError(msg)
         tag = int(fnum)

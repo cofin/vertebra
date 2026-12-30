@@ -27,9 +27,9 @@ from vertebra.db.adapters.oracle.pipeline import AsyncOraclePipeline, SyncOracle
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
-    _hydrate_rows_with_schema,
-    _table_to_rows_and_cols,
+    hydrate_rows_with_schema,
     is_arrow_bulk_input,
+    table_to_rows_and_cols,
 )
 from vertebra.db.driver import (
     AsyncDatabaseDriver,
@@ -673,7 +673,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         columns: Sequence[str] | None,
         use_direct_path: bool,
     ) -> tuple[str, list[tuple[Any, ...]]] | None:
-        rows, cols = _table_to_rows_and_cols(data, columns)
+        rows, cols = table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column_name", allow_dots=False)
         if not rows or not cols:
@@ -1326,13 +1326,13 @@ class SyncOracleDriver(
             rows, names = self._execute_query_with_out_binds(sql, parameters, out_binds)
             if schema_type is None:
                 return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
-            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+            return hydrate_rows_with_schema(rows, names, schema_type) if rows else []
         self._last_out_binds = None
         if schema_type is None:
             dicts: list[Any] = self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
         rows, names = self._single_call(_FETCH_ROWS, sql, parameters, None)
-        return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        return hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     def select_value(
         self,
@@ -2421,13 +2421,13 @@ class AsyncOracleDriver(
             rows, names = await self._execute_query_with_out_binds(sql, parameters, out_binds)
             if schema_type is None:
                 return [dict(zip(names, row, strict=False)) for row in rows] if rows and names else []
-            return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+            return hydrate_rows_with_schema(rows, names, schema_type) if rows else []
         self._last_out_binds = None
         if schema_type is None:
             dicts: list[Any] = await self._single_call(_FETCH_DICTS, sql, parameters, None)
             return dicts
         rows, names = await self._single_call(_FETCH_ROWS, sql, parameters, None)
-        return _hydrate_rows_with_schema(rows, names, schema_type) if rows else []
+        return hydrate_rows_with_schema(rows, names, schema_type) if rows else []
 
     async def select_value(
         self,

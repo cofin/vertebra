@@ -9,10 +9,10 @@ from vertebra.db.adapters.valkey.config import ValkeyConfig
 from vertebra.db.adapters.valkey.core import (
     PubSubMessage,
     ValkeyCore,
-    _build_valkey_client_config,
-    _decode_pubsub_item,
-    _reject_valkey_url,
+    build_valkey_client_config,
+    decode_pubsub_item,
     hash_slot,
+    reject_valkey_url,
 )
 from vertebra.db.adapters.valkey.notify import (
     AsyncValkeyNotificationSource,
@@ -20,7 +20,7 @@ from vertebra.db.adapters.valkey.notify import (
     ValkeyNotifyConfig,
 )
 from vertebra.db.driver import VALKEY_DIALECT_TAG
-from vertebra.db.driver.resp import _AsyncRESPDriverBase, _SyncRESPDriverBase
+from vertebra.db.driver.resp import AsyncRESPDriverBase, SyncRESPDriverBase
 from vertebra.db.driver.resp_queue import AsyncRESPQueueStore, SyncRESPQueueStore
 from vertebra.utils.module_loader import ensure_module
 
@@ -44,7 +44,7 @@ __all__ = (
 )
 
 
-class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
+class SyncValkeyDriver(SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     """Synchronous native Valkey driver powered by vertebra.db.adapters.valkey._native."""
 
     __slots__ = ()
@@ -245,7 +245,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
                 item = self._active_listener.next_message(timeout_ms=50 if not messages else 0)
                 if item is None:
                     break
-                msg = _decode_pubsub_item(item)
+                msg = decode_pubsub_item(item)
                 messages.append(msg)
                 if self._broker is not None:
                     self._broker.publish(msg.channel, msg.payload)
@@ -307,7 +307,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a supported Valkey scheme."""
-        _reject_valkey_url(url)
+        reject_valkey_url(url)
 
     @classmethod
     def _create_client(
@@ -324,7 +324,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
             effective_config = config.with_resolved_token(token)
         elif resolved_password is not None:
             effective_config = msgspec.structs.replace(config, password=resolved_password)
-        client_config = _build_valkey_client_config(mod, effective_config)
+        client_config = build_valkey_client_config(mod, effective_config)
         return cast("SyncValkeyClient", mod.SyncValkeyClient(client_config))
 
     @classmethod
@@ -333,7 +333,7 @@ class SyncValkeyDriver(_SyncRESPDriverBase[ValkeyConfig, "SyncValkeyClient"]):
         return client.execute_command("SENTINEL", "get-master-addr-by-name", name)
 
 
-class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"]):
+class AsyncValkeyDriver(AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"]):
     """Asynchronous native Valkey driver powered by vertebra.db.adapters.valkey._native."""
 
     __slots__ = ()
@@ -560,7 +560,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
         if self._active_listener is not None:
             raw_items = self._active_listener.drain_messages()
             for item in raw_items:
-                msg = _decode_pubsub_item(item)
+                msg = decode_pubsub_item(item)
                 messages.append(msg)
                 if self._broker is not None:
                     self._broker.publish(msg.channel, msg.payload)
@@ -629,7 +629,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
     @staticmethod
     def _validate_url(url: str) -> None:
         """Validate that the configured URL uses a supported Valkey scheme."""
-        _reject_valkey_url(url)
+        reject_valkey_url(url)
 
     @classmethod
     def _create_client(
@@ -645,7 +645,7 @@ class AsyncValkeyDriver(_AsyncRESPDriverBase[ValkeyConfig, "AsyncValkeyClient"])
             effective_config = config.with_resolved_token(resolved_password)
         elif resolved_password is not None:
             effective_config = msgspec.structs.replace(config, password=resolved_password)
-        client_config = _build_valkey_client_config(mod, effective_config)
+        client_config = build_valkey_client_config(mod, effective_config)
         return cast("AsyncValkeyClient", mod.AsyncValkeyClient(client_config))
 
     @classmethod

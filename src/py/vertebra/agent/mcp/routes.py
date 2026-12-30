@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.a2a.routes import ResolvedIdentitySource, _scope_raw_path
+from vertebra.agent.a2a.routes import ResolvedIdentitySource, scope_raw_path
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.identity import resolve_caller_identity
@@ -264,7 +264,7 @@ class MCPHttpHandler:
         """
         client = scope.get("client")
         peer = client[0] if client else None
-        raw_path = _scope_raw_path(scope)
+        raw_path = scope_raw_path(scope)
         current = AgentContext.current()
         resolved = None
         if current is None and self.bindings.authorization is None and identity_source is not None:
@@ -679,7 +679,7 @@ class AsgiMCPApp:
         else:
             body = await self._read_scope_body(scope, receive)
             peer = self._scope_client_host(scope)
-            raw_path = _scope_raw_path(scope)
+            raw_path = scope_raw_path(scope)
             identity_source = None if self.bindings.authorization is not None else self.config.identity_source
             resolved = (
                 ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path))
@@ -697,7 +697,7 @@ class AsgiMCPApp:
             resp = await self.handler.dispatch(method, path, headers, body, context, adopt_context=False)
         raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers.items()]
         if resp.stream is not None:
-            await self._send_streaming_response(resp.status, raw_headers, _python_stream(resp), receive, send)
+            await self._send_streaming_response(resp.status, raw_headers, python_stream(resp), receive, send)
             return
         raw_sender = getattr(send, "send_raw_response", None)
         if callable(raw_sender):
@@ -748,7 +748,7 @@ class AsgiMCPApp:
             if isinstance(scope, Mapping):
                 client = scope.get("client")
                 peer = str(client[0]) if client else None
-                raw_path = _scope_raw_path(scope) or url_path
+                raw_path = scope_raw_path(scope) or url_path
                 user = scope.get("user")
                 auth = scope.get("auth")
             else:
@@ -773,7 +773,7 @@ class AsgiMCPApp:
         responses_mod = import_optional("starlette.responses")
         if responses_mod is not None:
             if resp.stream is not None and hasattr(responses_mod, "StreamingResponse"):
-                stream = _python_stream(resp)
+                stream = python_stream(resp)
 
                 async def _starlette_stream() -> AsyncIterator[bytes]:
                     try:
@@ -796,7 +796,7 @@ class AsgiMCPApp:
                     headers=resp.headers,
                     media_type=resp.headers.get("Content-Type") or resp.headers.get("content-type", "application/json"),
                 )
-        return _python_stream(resp) if resp.stream is not None else resp.body
+        return python_stream(resp) if resp.stream is not None else resp.body
 
     async def _send_streaming_response(
         self,
@@ -927,7 +927,7 @@ class WsgiMCPApp:
             context = AgentContext.from_headers(headers, identity_source=identity_source, raw_path=raw_path)
             resp = self.handle_http(method, path, headers, bytes(request.body or b""), context=context)
             if resp.stream is not None:
-                return self.iter_stream(_python_stream(resp)), resp.status, resp.headers
+                return self.iter_stream(python_stream(resp)), resp.status, resp.headers
             return resp.body, resp.status, resp.headers
 
         flask_mod = import_optional("flask")
@@ -949,7 +949,7 @@ class WsgiMCPApp:
             raise MissingDependencyError("flask", install_package="flask")
         resp = self.handle_http(method, path, headers, raw, context=context)
         if resp.stream is not None:
-            stream_iter = self.iter_stream(_python_stream(resp))
+            stream_iter = self.iter_stream(python_stream(resp))
             if hasattr(flask_mod, "Response"):
                 return flask_mod.Response(stream_iter, status=resp.status, headers=resp.headers)
             return stream_iter, resp.status, resp.headers
@@ -967,7 +967,7 @@ class WsgiMCPApp:
             status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
             start_response(status_line, hdrs)
             if resp.stream is not None:
-                return self.iter_stream(_python_stream(resp))
+                return self.iter_stream(python_stream(resp))
             return [resp.body]
 
         method = str(environ.get("REQUEST_METHOD", "POST") or "POST").upper()
@@ -987,7 +987,7 @@ class WsgiMCPApp:
         status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
         start_response(status_line, list(resp.headers.items()))
         if resp.stream is not None:
-            return self.iter_stream(_python_stream(resp))
+            return self.iter_stream(python_stream(resp))
         return [resp.body]
 
     async def _dispatch_bound(
@@ -1116,7 +1116,7 @@ def _copy_context(
     )
 
 
-def _python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
+def python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
     """Return a response's SSE byte iterator for a Python host.
 
     Raises:

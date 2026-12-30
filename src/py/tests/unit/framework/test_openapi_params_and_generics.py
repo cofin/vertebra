@@ -14,7 +14,6 @@ from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse,
 from vertebra._vertebra import Request, Response
 from vertebra.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.params import (
     Body,
@@ -32,6 +31,7 @@ from vertebra.framework.params import (
 )
 from vertebra.framework.plugins import FieldDefinition
 from vertebra.framework.routing.router import Controller, Route, Router, get, post
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.serializers import schema_components
 
 
@@ -409,7 +409,7 @@ def test_openapi_emits_transitive_nested_di_provider_parameters_including_alchem
 
     plugin_spec = app.plugins.get(OpenAPIPlugin).builder.build()
     from_app_spec = OpenAPISpecBuilder.from_app(app).build()
-    served_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+    served_spec = app._handlers[make_handler_id("GET", "/openapi.json")]()
 
     for spec in (plugin_spec, from_app_spec, served_spec):
         op = spec["paths"]["/authors"]["get"]

@@ -15,27 +15,29 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
     from vertebra.db.cloud import DatabaseTokenProvider
 
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMySQLDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMySQLDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[MySQLSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[MySQLAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncMySQLDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncMySQLDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[MySQLSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[MySQLAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "MySQLAsyncConfig",
@@ -175,7 +177,7 @@ class MySQLSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `MySQLSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MySQLSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = MySQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
 
 
@@ -183,11 +185,11 @@ class MySQLAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `MySQLAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MySQLAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = MySQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MySQL"
 
 
-class _MySQLConfigMixin(_AdapterLifecycleMixin):
+class _MySQLConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O MySQL configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

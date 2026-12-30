@@ -18,7 +18,7 @@ from vertebra.db.adapters.spanner.queue import (
     parse_spanner_receipt_handle,
 )
 from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
+    SqlQueueBackendBase,
     decode_entry_envelope,
     decode_envelope_bytes,
     error_type_and_message,
@@ -105,7 +105,7 @@ RETURNING *
 """
 
 
-class SpannerQueueBackend(_SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpannerQueueStore]):
+class SpannerQueueBackend(SqlQueueBackendBase[AsyncSpannerQueueStore, SyncSpannerQueueStore]):
     """Google Cloud Spanner queue backend over ``SyncSpannerQueueStore`` and ``AsyncSpannerQueueStore``."""
 
     __slots__ = ("_cleanup_on_ack", "_dialect", "_shard_count")

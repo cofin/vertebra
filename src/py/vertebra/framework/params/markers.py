@@ -12,7 +12,6 @@ from vertebra.typing import Empty, VertebraError
 from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter, get_pydantic_validator
 
 __all__ = (
-    "_SEQUENCE_ORIGINS",
     "Body",
     "BodyKwarg",
     "CookieParameter",
@@ -36,15 +35,6 @@ __all__ = (
     "RequestBody",
     "SkipValidation",
     "URLEncodedBody",
-    "_allows_none",
-    "_build_body_validation_error",
-    "_constraint_signature",
-    "_extract_pydantic_validation_entries",
-    "_format_pydantic_loc",
-    "_is_sequence_type",
-    "_parse_msgspec_error",
-    "_pydantic_dec_hook",
-    "_strip_wrappers",
 )
 
 type ParameterLocation = Literal["path", "query", "header", "cookie", "body"]
@@ -142,7 +132,7 @@ class KwargDefinition(msgspec.Struct, frozen=True, kw_only=True):
     ) -> msgspec.Meta | None:
         """Build and cache a ``msgspec.Meta`` instance for a normalized constraint tuple."""
         meta_kwargs: dict[str, Any] = {
-            field: val for field, val in zip(_CONSTRAINT_FIELDS, values, strict=True) if val is not None
+            field: val for field, val in zip(CONSTRAINT_FIELDS, values, strict=True) if val is not None
         }
         if not meta_kwargs:
             return None
@@ -179,7 +169,7 @@ class ParameterKwarg(KwargDefinition, frozen=True, kw_only=True):
         if self.name is None:
             return None
         if self.param_type == "header":
-            return _ascii_lower(self.name)
+            return ascii_lower(self.name)
         return self.name
 
     @property
@@ -187,7 +177,7 @@ class ParameterKwarg(KwargDefinition, frozen=True, kw_only=True):
         """Canonical ``(param_type, canonical_name)`` key when both are declared, or None."""
         if self.param_type is None or self.name is None:
             return None
-        return (self.param_type, _ascii_lower(self.name) if self.param_type == "header" else self.name)
+        return (self.param_type, ascii_lower(self.name) if self.param_type == "header" else self.name)
 
 
 class QueryParameter(ParameterKwarg, frozen=True):
@@ -294,7 +284,7 @@ def Body(
 _T = TypeVar("_T")
 
 
-class _Location(msgspec.Struct, frozen=True, gc=False):
+class Location(msgspec.Struct, frozen=True, gc=False):
     """Internal parameter location metadata attached via ``typing.Annotated``."""
 
     location: ParameterLocation
@@ -303,25 +293,25 @@ class _Location(msgspec.Struct, frozen=True, gc=False):
     """Optional explicit body media type for ``location == 'body'``."""
 
 
-class _SkipValidation(msgspec.Struct, frozen=True, gc=False):
+class SkipValidationMarker(msgspec.Struct, frozen=True, gc=False):
     """Internal metadata carried by ``SkipValidation[T]`` to bypass runtime validation."""
 
 
-FromPath = Annotated[_T, _Location("path")]
-FromQuery = Annotated[_T, _Location("query")]
-FromHeader = Annotated[_T, _Location("header")]
-FromCookie = Annotated[_T, _Location("cookie")]
-RequestBody = Annotated[_T, _Location("body")]
-JSONBody = Annotated[_T, _Location("body", "application/json")]
-MsgPackBody = Annotated[_T, _Location("body", "application/x-msgpack")]
-MultipartBody = Annotated[_T, _Location("body", "multipart/form-data")]
-URLEncodedBody = Annotated[_T, _Location("body", "application/x-www-form-urlencoded")]
-SkipValidation = Annotated[_T, _SkipValidation()]
+FromPath = Annotated[_T, Location("path")]
+FromQuery = Annotated[_T, Location("query")]
+FromHeader = Annotated[_T, Location("header")]
+FromCookie = Annotated[_T, Location("cookie")]
+RequestBody = Annotated[_T, Location("body")]
+JSONBody = Annotated[_T, Location("body", "application/json")]
+MsgPackBody = Annotated[_T, Location("body", "application/x-msgpack")]
+MultipartBody = Annotated[_T, Location("body", "multipart/form-data")]
+URLEncodedBody = Annotated[_T, Location("body", "application/x-www-form-urlencoded")]
+SkipValidation = Annotated[_T, SkipValidationMarker()]
 
-_DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
+DEFAULT_BODY_MEDIA_TYPE: Final[str] = "application/json"
 _PARAM_LOCATIONS: Final[frozenset[str]] = frozenset({"path", "query", "header", "cookie"})
-_SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
-_CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
+SEQUENCE_ORIGINS: Final[frozenset[Any]] = frozenset({list, tuple, set, frozenset, Sequence})
+CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
     "ge",
     "gt",
     "le",
@@ -331,7 +321,7 @@ _CONSTRAINT_FIELDS: Final[tuple[str, ...]] = (
     "max_length",
     "pattern",
 )
-_DOC_FIELDS: Final[tuple[str, ...]] = (
+DOC_FIELDS: Final[tuple[str, ...]] = (
     "title",
     "description",
     "examples",
@@ -343,21 +333,21 @@ _AT_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"\s*-\s+at\s+`\$([^`]*)`\s*$
 _MISSING_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"Object missing required field `([^`]+)`")
 
 
-def _ascii_lower(value: str) -> str:
+def ascii_lower(value: str) -> str:
     """Lowercase ASCII uppercase letters in ``value`` without locale-dependent case folding."""
     if value.isascii():
         return value.lower()
     return value.encode("utf-8").lower().decode("utf-8")
 
 
-def _constraint_signature(marker: ParameterKwarg | None) -> tuple[Any, ...]:
+def constraint_signature(marker: ParameterKwarg | None) -> tuple[Any, ...]:
     """Extract the normalized tuple of validation constraint values from a ``ParameterKwarg``."""
     if marker is None:
-        return (None,) * len(_CONSTRAINT_FIELDS)
-    return tuple(getattr(marker, field) for field in _CONSTRAINT_FIELDS)
+        return (None,) * len(CONSTRAINT_FIELDS)
+    return tuple(getattr(marker, field) for field in CONSTRAINT_FIELDS)
 
 
-def _parse_msgspec_error(raw_message: str) -> tuple[str, str | None]:
+def parse_msgspec_error(raw_message: str) -> tuple[str, str | None]:
     """Strip trailing msgspec path context and return ``(clean_message, key)``."""
     at_match = _AT_SUFFIX_RE.search(raw_message)
     if at_match is not None:
@@ -391,7 +381,7 @@ def _format_pydantic_loc(loc: Sequence[Any], *, prefix: str | None = None) -> st
     return ".".join(parts) if parts else None
 
 
-def _extract_pydantic_validation_entries(
+def extract_pydantic_validation_entries(
     exc: BaseException,
     *,
     source: str,
@@ -419,7 +409,7 @@ def _extract_pydantic_validation_entries(
     return tuple(entries) if entries else None
 
 
-def _pydantic_dec_hook(target_type: type[Any], obj: Any) -> Any:
+def pydantic_dec_hook(target_type: type[Any], obj: Any) -> Any:
     """Decode Pydantic models, dataclasses, or custom core-schema types inside ``msgspec.convert``."""
     validator = get_pydantic_validator(target_type)
     if validator is not None:
@@ -430,7 +420,7 @@ def _pydantic_dec_hook(target_type: type[Any], obj: Any) -> Any:
     raise NotImplementedError(msg)
 
 
-def _strip_wrappers(annotation: Any) -> Any:
+def strip_wrappers(annotation: Any) -> Any:
     """Unwrap outer ``Annotated``, ``NewType``, and ``TypeAliasType`` layers."""
     cursor = annotation
     seen: set[int] = set()
@@ -454,29 +444,29 @@ def _strip_wrappers(annotation: Any) -> Any:
         return cursor
 
 
-def _allows_none(annotation: Any) -> bool:
+def allows_none(annotation: Any) -> bool:
     """Return True when annotation is NoneType, Any, or a union including NoneType."""
-    stripped = _strip_wrappers(annotation)
+    stripped = strip_wrappers(annotation)
     if stripped is Any or stripped is type(None):
         return True
     origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        return any(_allows_none(arg) for arg in get_args(stripped))
+        return any(allows_none(arg) for arg in get_args(stripped))
     return False
 
 
-def _is_sequence_type(annotation: Any) -> bool:
+def is_sequence_type(annotation: Any) -> bool:
     """Return True when annotation (or its non-None union arm) is a sequence collection type."""
-    stripped = _strip_wrappers(annotation)
+    stripped = strip_wrappers(annotation)
     origin = get_origin(stripped)
     if origin in (Union, types.UnionType):
-        return any(_is_sequence_type(arg) for arg in get_args(stripped) if _strip_wrappers(arg) is not type(None))
-    return origin in _SEQUENCE_ORIGINS
+        return any(is_sequence_type(arg) for arg in get_args(stripped) if strip_wrappers(arg) is not type(None))
+    return origin in SEQUENCE_ORIGINS
 
 
-def _build_body_validation_error(exc: BaseException) -> ParamValidationError:
+def build_body_validation_error(exc: BaseException) -> ParamValidationError:
     """Convert a msgspec, Pydantic, or decoding exception into a body ``ParamValidationError``."""
-    pydantic_entries = _extract_pydantic_validation_entries(exc, source="body")
+    pydantic_entries = extract_pydantic_validation_entries(exc, source="body")
     if pydantic_entries:
         return ParamValidationError(
             pydantic_entries[0]["message"],
@@ -485,7 +475,7 @@ def _build_body_validation_error(exc: BaseException) -> ParamValidationError:
         )
     raw_message = str(exc)
     if isinstance(exc, msgspec.ValidationError):
-        clean_message, key = _parse_msgspec_error(raw_message)
+        clean_message, key = parse_msgspec_error(raw_message)
     else:
         clean_message, key = raw_message, None
     entry: dict[str, Any] = {"message": clean_message, "source": "body"}

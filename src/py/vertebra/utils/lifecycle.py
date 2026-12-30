@@ -9,7 +9,7 @@ from collections.abc import Coroutine, Generator, Sequence
 from concurrent.futures import Future
 from typing import Any, Final
 
-from vertebra._vertebra import _active_request_tasks
+from vertebra._vertebra import active_request_tasks
 
 __all__ = ("LameDuckController",)
 
@@ -67,7 +67,7 @@ class LameDuckController:
                         total += counter.value
                 if len(alive) != len(self._local_counters):
                     self._local_counters = alive
-            total += _active_request_tasks()
+            total += active_request_tasks()
             return total
 
     @property
@@ -85,7 +85,7 @@ class LameDuckController:
         """Decrement the count of active in-flight requests, clamping at zero."""
         if count <= 0:
             return
-        self._release_shard(self._shards[_thread_shard_index(_IN_FLIGHT_SHARD_MASK)], count)
+        self._release_shard(self._shards[thread_shard_index(_IN_FLIGHT_SHARD_MASK)], count)
 
     def track_task(self, task: asyncio.Future[Any] | Future[Any]) -> None:
         """Acquire an in-flight slot for ``task`` and release it on completion or cancellation."""
@@ -99,7 +99,7 @@ class LameDuckController:
     def track_coro[T](self, coro: Coroutine[Any, Any, T]) -> Coroutine[Any, Any, T]:
         """Acquire an in-flight slot and release it when ``coro`` finishes, cancels, closes, or is dropped."""
         shard = self._acquire_shard(1)
-        return _TrackedCoroutine(coro, self, shard)
+        return TrackedCoroutine(coro, self, shard)
 
     def track_coros[T](self, coros: Sequence[Coroutine[Any, Any, T]]) -> list[Coroutine[Any, Any, T]]:
         """Acquire in-flight slots for ``coros`` in one shard lock operation and return tracked wrappers."""
@@ -107,7 +107,7 @@ class LameDuckController:
         if count == 0:
             return []
         shard = self._acquire_shard(count)
-        return [_TrackedCoroutine(coro, self, shard) for coro in coros]
+        return [TrackedCoroutine(coro, self, shard) for coro in coros]
 
     def enter_lame_duck(self) -> None:
         """Transition the server into lame-duck mode so readiness checks return 503."""
@@ -130,7 +130,7 @@ class LameDuckController:
         return counter
 
     def _acquire_shard(self, count: int) -> "_InFlightShard":
-        shard = self._shards[_thread_shard_index(_IN_FLIGHT_SHARD_MASK)]
+        shard = self._shards[thread_shard_index(_IN_FLIGHT_SHARD_MASK)]
         with shard.lock:
             shard.value += count
         return shard
@@ -191,7 +191,7 @@ class _LocalInFlightCounter:
             self.value -= 1
 
 
-class _TrackedCoroutine[T](Coroutine[Any, Any, T], Generator[Any, Any, T]):
+class TrackedCoroutine[T](Coroutine[Any, Any, T], Generator[Any, Any, T]):
     """Coroutine wrapper that releases its in-flight slot and closes the inner coroutine on close or drop."""
 
     __slots__ = ("_controller", "_coro", "_shard", "_started")
@@ -210,7 +210,7 @@ class _TrackedCoroutine[T](Coroutine[Any, Any, T], Generator[Any, Any, T]):
     def __await__(self) -> Generator[Any, None, T]:
         return self
 
-    def __iter__(self) -> "_TrackedCoroutine[T]":
+    def __iter__(self) -> "TrackedCoroutine[T]":
         return self
 
     def __next__(self) -> Any:
@@ -273,7 +273,7 @@ class _TrackedCoroutine[T](Coroutine[Any, Any, T], Generator[Any, Any, T]):
             self._controller._release_shard(shard, 1)
 
 
-def _thread_shard_index(mask: int) -> int:
+def thread_shard_index(mask: int) -> int:
     """Mix ``threading.get_ident()`` with splitmix64 so page-aligned thread IDs do not alias one shard."""
     ident = threading.get_ident()
     mixed = ((ident ^ (ident >> 30)) * 0xBF58_476D_1CE4_E5B9) & _U64_MASK

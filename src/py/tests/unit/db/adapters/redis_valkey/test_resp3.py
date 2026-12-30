@@ -1538,8 +1538,8 @@ def test_resp_shared_pubsub_socket_config_validation_and_pool_key(
         assert redis_core_mod.build_redis_client_kwargs(default_cfg)["shared_pubsub_socket"] is False
         assert redis_core_mod.build_redis_client_kwargs(shared_cfg)["shared_pubsub_socket"] is True
     else:
-        assert valkey_core_mod._build_valkey_client_config(native_valkey, default_cfg).shared_pubsub_socket is False
-        assert valkey_core_mod._build_valkey_client_config(native_valkey, shared_cfg).shared_pubsub_socket is True
+        assert valkey_core_mod.build_valkey_client_config(native_valkey, default_cfg).shared_pubsub_socket is False
+        assert valkey_core_mod.build_valkey_client_config(native_valkey, shared_cfg).shared_pubsub_socket is True
         with pytest.raises(ImproperConfigurationError, match="RESP3"):
             native_valkey.ValkeyClientConfig(
                 url="valkey://127.0.0.1:6379/0",

@@ -15,7 +15,7 @@ from vertebra.server import (
     WebTransportStream,
     register_webtransport_handler,
 )
-from vertebra.server.dispatch.batch import _WEBTRANSPORT_HANDLER_ID
+from vertebra.server.dispatch.batch import WEBTRANSPORT_HANDLER_ID
 from vertebra.server.realtime.webtransport import (
     activate_pending_webtransport_handler,
     has_pending_webtransport_handler,
@@ -67,7 +67,7 @@ def _make_synthetic_pair(
 ) -> tuple[Any, _SyntheticSessionPeer]:
     fn = cast(
         "Callable[[int, str, list[tuple[bytes, bytes]] | None, bool], tuple[Any, _SyntheticSessionPeer]]",
-        vars(_native)["_synthetic_webtransport_pair"],
+        vars(_native)["synthetic_webtransport_pair"],
     )
     return fn(session_id, path, headers, submit_to_bridge)
 
@@ -340,7 +340,7 @@ def test_webtransport_unidirectional_streams_roundtrip_and_controls(
 def test_register_webtransport_handler_deferred_activation() -> None:
     """Verify module-level WebTransport registration binds lazily onto worker loops."""
     _init_inprocess_transport()
-    has_native_handler = cast("Callable[[], bool]", vars(_native)["_has_webtransport_handler"])
+    has_native_handler = cast("Callable[[], bool]", vars(_native)["has_webtransport_handler"])
     loop = asyncio.new_event_loop()
     observed: list[tuple[int, str]] = []
     done = asyncio.Event()
@@ -385,12 +385,12 @@ def test_register_webtransport_handler_deferred_activation() -> None:
 
 def test_worker_reserved_request_routes_webtransport(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify Worker reserved dispatch routes WEBTRANSPORT_HANDLER_ID to the SHM bridge."""
-    assert _WEBTRANSPORT_HANDLER_ID in worker_runner._RESERVED_HANDLER_IDS
+    assert WEBTRANSPORT_HANDLER_ID in worker_runner._RESERVED_HANDLER_IDS
     routed: list[Any] = []
-    monkeypatch.setattr(worker_runner, "_handle_webtransport_request", routed.append)
+    monkeypatch.setattr(worker_runner, "handle_webtransport_request", routed.append)
 
     worker = worker_runner.Worker.__new__(worker_runner.Worker)
-    fake_req = type("_FakeReq", (), {"handler_id": _WEBTRANSPORT_HANDLER_ID})()
+    fake_req = type("_FakeReq", (), {"handler_id": WEBTRANSPORT_HANDLER_ID})()
     fake_pool = cast("Any", object())
     worker._handle_reserved_request(fake_req, fake_pool)
     assert routed == [fake_req]

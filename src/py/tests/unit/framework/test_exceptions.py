@@ -11,6 +11,7 @@ import vertebra
 import vertebra.framework as framework_pkg
 from vertebra._vertebra import Request, Response
 from vertebra.framework.exceptions import (
+    AsyncErrorStub,
     BadGatewayException,
     BadRequestException,
     ClientException,
@@ -45,7 +46,6 @@ from vertebra.framework.exceptions import (
     log_traceback_opt_in,
 )
 from vertebra.framework.security import PermissionDeniedError, SecurityContext
-from vertebra.server.responses import _AsyncErrorStub
 from vertebra.typing import ImproperConfigurationError, VertebraError
 from vertebra.utils.serializers import decode_json, encode_json_bytes_with_encoders
 
@@ -387,7 +387,7 @@ def test_create_debug_response_none_and_async_error_stub() -> None:
     assert none_response.request_id == 0
     assert decode_json(none_response.body)["request"] == {"method": "-", "path": "-", "request_id": 0}
 
-    stub_response = create_debug_response(_AsyncErrorStub(request_id=12, method="DELETE", path="/items/1"), exc)
+    stub_response = create_debug_response(AsyncErrorStub(request_id=12, method="DELETE", path="/items/1"), exc)
     assert stub_response.status == 500
     assert stub_response.request_id == 12
     assert decode_json(stub_response.body)["request"] == {"method": "DELETE", "path": "/items/1", "request_id": 12}

@@ -17,6 +17,7 @@ from vertebra._vertebra import (
     submit_batch_raw,
 )
 from vertebra.framework.exceptions import (
+    AsyncErrorStub,
     BeforeSendHookHandler,
     HTTPException,
     NotFoundException,
@@ -34,90 +35,59 @@ from vertebra.server.dispatch.exceptions import (
     prepare_response_coercer,
 )
 from vertebra.server.responses.background import (
-    _apply_background_overrides,
-    _AsyncErrorStub,
-    _await_stream_then_background,
-    _await_with_completion,
-    _invoke_on_complete,
-    _is_queued_background_task,
-    _notify_direct_submit_async,
-    _notify_direct_submit_from_box,
-    _run_after_special_dispatch,
-    _run_background_tasks_async,
-    _run_background_tasks_sync,
-    _run_or_schedule_coro,
-    _schedule_coros,
-    _set_status_box,
+    apply_background_overrides,
+    await_stream_then_background,
+    await_with_completion,
+    invoke_on_complete,
+    is_queued_background_task,
+    notify_direct_submit_async,
+    notify_direct_submit_from_box,
+    run_after_special_dispatch,
+    run_background_tasks_async,
+    run_background_tasks_sync,
+    run_or_schedule_coro,
+    schedule_coros,
+    set_status_box,
 )
 from vertebra.server.responses.media import (
-    _DEFAULT_JSON_ENCODE,
-    _DIRECT_SUBMIT_TYPES,
-    _JSON_CONTENT_TYPE_COMPACT,
-    _PLAIN_RETURN_TYPES,
-    _RAW_BUFFER_TYPES,
+    DEFAULT_JSON_ENCODE,
+    DIRECT_SUBMIT_TYPES,
+    JSON_CONTENT_TYPE_COMPACT,
+    PLAIN_RETURN_TYPES,
+    RAW_BUFFER_TYPES,
     ResponseContentType,
     TypeEncoders,
-    _apply_content_type,
-    _is_background_response,
-    _is_potential_special_return,
-    _is_streaming_storage_response,
-    _normalize_header_pairs,
-    _to_str_header_pairs,
+    apply_content_type,
+    is_background_response,
+    is_potential_special_return,
+    is_streaming_storage_response,
+    normalize_header_pairs,
+    to_str_header_pairs,
 )
 from vertebra.server.responses.streaming import (
-    _collect_async_stream_bytes,
-    _collect_sync_stream_bytes,
-    _dispatch_stream,
-    _extract_streaming_response,
-    _extract_unary_tuple_response,
-    _is_async_storage_response,
-    _is_response_tuple,
-    _is_stream_body,
-    _make_special_middleware_sentinel,
-    _merge_special_response_headers,
+    collect_async_stream_bytes,
+    collect_sync_stream_bytes,
+    dispatch_stream,
+    extract_streaming_response,
+    extract_unary_tuple_response,
+    is_async_storage_response,
+    is_response_tuple,
+    is_stream_body,
+    make_special_middleware_sentinel,
+    merge_special_response_headers,
 )
 from vertebra.server.routing.compiled import is_loaded_subclass
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.background import BackgroundResponse
     from vertebra.framework.routing.router import Route
     from vertebra.server.loops import EventLoopPool
 
-__all__ = (
-    "_DEFAULT_EXCEPTION_CONTEXT",
-    "_RETURN_KIND_BYTES",
-    "_RETURN_KIND_CACHE",
-    "_RETURN_KIND_CACHE_MAX",
-    "_RETURN_KIND_DIRECT_SUBMIT",
-    "_RETURN_KIND_OTHER",
-    "_RETURN_KIND_PLAIN_JSON",
-    "_RETURN_KIND_RESPONSE",
-    "_RETURN_KIND_STR",
-    "_await_async_item",
-    "_build_route_exception_context",
-    "_classify_return_type",
-    "_coerce_middleware_response",
-    "_coerce_response",
-    "_combine_raw_headers",
-    "_direct_submit_status",
-    "_dispatch_special_return",
-    "_dispatch_sync_native_result",
-    "_format_default_native_error",
-    "_has_custom_not_found",
-    "_materialize_response",
-    "_observe_native_coro",
-    "_run_before_send_sync",
-    "_runs_before_send",
-    "_submit_coerced",
-    "_submit_exception",
-    "_submit_with_before_send",
-    "submit_response",
-    "submit_response_raw",
-)
+__all__ = ("submit_response", "submit_response_raw")
 _RETURN_KIND_RESPONSE = 1
 
 _RETURN_KIND_BYTES = 2
@@ -154,14 +124,14 @@ _RETURN_KIND_CACHE: Final[CopyOnWriteBoundedCache[type[Any], int]] = CopyOnWrite
 
 def _compute_return_kind(raw_type: type[Any]) -> int:
     """Classify nominal types only. Dynamic response attributes need an instance check."""
-    if issubclass(raw_type, _RAW_BUFFER_TYPES):
+    if issubclass(raw_type, RAW_BUFFER_TYPES):
         return _RETURN_KIND_BYTES
     if issubclass(raw_type, str):
         return _RETURN_KIND_STR
     if issubclass(raw_type, Response):
         return _RETURN_KIND_RESPONSE
     if (
-        issubclass(raw_type, _DIRECT_SUBMIT_TYPES)
+        issubclass(raw_type, DIRECT_SUBMIT_TYPES)
         or is_loaded_subclass(raw_type, "vertebra.db.arrow", "ArrowCursor")
         or is_loaded_subclass(raw_type, "vertebra.storage.streaming", "StreamingStorageResponse")
     ):
@@ -193,7 +163,7 @@ def _combine_raw_headers(base: bytes | None, extra: bytes | None) -> bytes | Non
     return base + extra
 
 
-async def _observe_native_coro(
+async def observe_native_coro(
     coro: Coroutine[Any, Any, Any],
     request: Request,
     default_status: int,
@@ -219,15 +189,15 @@ async def _observe_native_coro(
         raise
     if isinstance(raw, Response):
         status = raw.status
-    elif raw is None or type(raw) in _PLAIN_RETURN_TYPES:
+    elif raw is None or type(raw) in PLAIN_RETURN_TYPES:
         status = default_status
     else:
-        status = _direct_submit_status(raw, default_status)
+        status = direct_submit_status(raw, default_status)
     apply_observation_before_send_sync(request, status, hooks)
     return raw
 
 
-def _dispatch_sync_native_result(
+def dispatch_sync_native_result(
     raw: Any,
     request: Request,
     req_id: int,
@@ -243,11 +213,11 @@ def _dispatch_sync_native_result(
 ) -> None:
     """Submit a synchronous native handler result, keeping observation-only hooks on ``raw_batch``."""
     kind = _classify_return_type(type(raw))
-    if (
-        effective_ctx.has_mutating_before_send or effective_ctx.has_async_observation_before_send
-    ) and _runs_before_send(raw):
-        _submit_with_before_send(
-            _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+    if (effective_ctx.has_mutating_before_send or effective_ctx.has_async_observation_before_send) and runs_before_send(
+        raw
+    ):
+        submit_with_before_send(
+            apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
             request,
             req_id,
             status,
@@ -274,10 +244,10 @@ def _dispatch_sync_native_result(
         else:
             submit(raw)
         return
-    if kind == _RETURN_KIND_DIRECT_SUBMIT or (kind == _RETURN_KIND_OTHER and _is_potential_special_return(raw)):
-        if obs_hooks and _runs_before_send(raw):
-            _submit_with_before_send(
-                _apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
+    if kind == _RETURN_KIND_DIRECT_SUBMIT or (kind == _RETURN_KIND_OTHER and is_potential_special_return(raw)):
+        if obs_hooks and runs_before_send(raw):
+            submit_with_before_send(
+                apply_content_type(raw, req_id, status, content_type, effective_ctx.type_encoders),
                 request,
                 req_id,
                 status,
@@ -290,11 +260,11 @@ def _dispatch_sync_native_result(
             submit_batch(raw_batch)
             raw_batch.clear()
         if effective_ctx.before_send:
-            status_box = [_direct_submit_status(raw, status)]
+            status_box = [direct_submit_status(raw, status)]
             direct_complete: Callable[[], None] | None = functools.partial(
-                _notify_direct_submit_from_box, effective_ctx, request, status_box
+                notify_direct_submit_from_box, effective_ctx, request, status_box
             )
-            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
             before_send_ctx: ExceptionDispatchContext | None = effective_ctx
             hook_request: Request | None = request
         else:
@@ -302,7 +272,7 @@ def _dispatch_sync_native_result(
             on_status = None
             before_send_ctx = None
             hook_request = None
-        _submit_coerced(
+        submit_coerced(
             raw,
             req_id,
             submit,
@@ -325,7 +295,7 @@ def _dispatch_sync_native_result(
     raw_batch.append((req_id, status, body, encoded_header))
 
 
-_DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
+DEFAULT_EXCEPTION_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()
 
 _SYNTHETIC_NOT_FOUND: Final[NotFoundException] = NotFoundException()
 
@@ -348,7 +318,7 @@ def submit_response_raw(
     submit_batch_raw(((request_id, status, body),))
 
 
-def _build_route_exception_context(
+def build_route_exception_context(
     bound_route: "Route | None",
     app_hooks: tuple[Any, Any, Any, Any] | None,
 ) -> ExceptionDispatchContext | None:
@@ -376,7 +346,7 @@ def _build_route_exception_context(
     )
 
 
-def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
+def has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     """Return True when unmatched requests need the exception policy instead of the raw 404 fast path."""
     return (
         ctx.has_mutating_before_send
@@ -386,16 +356,16 @@ def _has_custom_not_found(ctx: ExceptionDispatchContext) -> bool:
     )
 
 
-def _materialize_response(
+def materialize_response(
     raw: Any,
     request_id: int,
     status_code: int,
     type_encoders: TypeEncoders = None,
 ) -> Response:
     """Turn a handler return value into a Response carrying the headers the raw fast path would send."""
-    if isinstance(raw, (*_RAW_BUFFER_TYPES, str, Response)) or _is_potential_special_return(raw):
-        return _coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders)
-    body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw)
+    if isinstance(raw, (*RAW_BUFFER_TYPES, str, Response)) or is_potential_special_return(raw):
+        return coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders)
+    body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else DEFAULT_JSON_ENCODE(raw)
     return Response(
         status=status_code,
         body=body,
@@ -404,7 +374,7 @@ def _materialize_response(
     )
 
 
-def _run_before_send_sync(response: Any, request: Request | _AsyncErrorStub, ctx: ExceptionDispatchContext) -> Any:
+def _run_before_send_sync(response: Any, request: Request | AsyncErrorStub, ctx: ExceptionDispatchContext) -> Any:
     """Run before_send hooks on a successful response, routing hook failures through the exception policy."""
     try:
         return apply_before_send_sync(response, request, ctx.before_send)
@@ -413,14 +383,14 @@ def _run_before_send_sync(response: Any, request: Request | _AsyncErrorStub, ctx
             exc,
             request,
             ctx,
-            coerce_response=_coerce_response,
+            coerce_response=coerce_response,
             run_before_send=False,
         )
 
 
 async def _run_before_send_async(
     response: Any,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     ctx: ExceptionDispatchContext,
 ) -> Any:
     """Await before_send hooks on a successful response, routing hook failures through the exception policy."""
@@ -431,14 +401,14 @@ async def _run_before_send_async(
             exc,
             request,
             ctx,
-            coerce_response=_coerce_response,
+            coerce_response=coerce_response,
             run_before_send=False,
         )
 
 
 async def _submit_before_send_async(
     response: Any,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
     background_tasks: tuple[Any, ...] = (),
@@ -446,12 +416,12 @@ async def _submit_before_send_async(
     """Await before_send hooks, submit the resulting response, and execute any deferred background tasks."""
     submit(await _run_before_send_async(response, request, ctx))
     if background_tasks:
-        await _run_background_tasks_async(background_tasks)
+        await run_background_tasks_async(background_tasks)
 
 
-def _submit_with_before_send(
+def submit_with_before_send(
     raw: Any,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     request_id: int,
     status_code: int,
     ctx: ExceptionDispatchContext,
@@ -459,60 +429,60 @@ def _submit_with_before_send(
     scheduler: "EventLoopPool | None",
 ) -> None:
     """Materialize a successful response, run before_send inline or on the scheduler, and submit it."""
-    if _is_background_response(raw):
+    if is_background_response(raw):
         bg_tasks = raw.iter_tasks()
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
     else:
         bg_tasks = ()
-        response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+        response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
     if ctx.has_async_before_send and scheduler is not None:
-        _schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit, bg_tasks)])
+        schedule_coros(scheduler, [_submit_before_send_async(response, request, ctx, submit, bg_tasks)])
         return
     submit(_run_before_send_sync(response, request, ctx))
     if bg_tasks:
-        _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
+        run_background_tasks_sync(bg_tasks, scheduler=scheduler)
 
 
 async def _submit_exception_async(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
 ) -> None:
     """Resolve an exception through the async exception policy and submit the resulting response."""
-    submit(await handle_exception_async(exc, request, ctx, coerce_response=_coerce_response))
+    submit(await handle_exception_async(exc, request, ctx, coerce_response=coerce_response))
 
 
-def _submit_exception(
+def submit_exception(
     exc: Exception,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     ctx: ExceptionDispatchContext,
     submit: Callable[[Any], None],
     scheduler: "EventLoopPool | None",
 ) -> None:
     """Submit the policy response for an exception, scheduling async handlers and hooks when configured."""
     if ctx.has_async_exception_hooks and scheduler is not None:
-        _schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, submit)])
+        schedule_coros(scheduler, [_submit_exception_async(exc, request, ctx, submit)])
         return
-    submit(handle_exception_sync(exc, request, ctx, coerce_response=_coerce_response))
+    submit(handle_exception_sync(exc, request, ctx, coerce_response=coerce_response))
 
 
-def _format_default_native_error(
+def format_default_native_error(
     exc: Exception,
     request_id: int,
     method: str = "-",
     path: str = "-",
 ) -> Response:
     """Format a default-policy error response lazily for an unhandled native coroutine exception."""
-    stub = _AsyncErrorStub(request_id, method, path)
-    response = handle_exception_sync(exc, stub, _DEFAULT_EXCEPTION_CONTEXT, coerce_response=_coerce_response)
+    stub = AsyncErrorStub(request_id, method, path)
+    response = handle_exception_sync(exc, stub, DEFAULT_EXCEPTION_CONTEXT, coerce_response=coerce_response)
     if isinstance(response, Response):
         return response
-    return _coerce_response(response, request_id, status_code=500)
+    return coerce_response(response, request_id, status_code=500)
 
 
 @prepare_response_coercer
-def _coerce_response(
+def coerce_response(
     raw: Any,
     request_id: int,
     *,
@@ -524,7 +494,7 @@ def _coerce_response(
         if raw.request_id == 0:
             raw.request_id = request_id
         return raw
-    if _is_background_response(raw):
+    if is_background_response(raw):
         return _materialize_background_response(raw, request_id, status_code, type_encoders)
     if isinstance(raw, bytes):
         body = raw
@@ -533,7 +503,7 @@ def _coerce_response(
     elif isinstance(raw, str):
         body = raw.encode("utf-8")
     else:
-        unary_tuple = _extract_unary_tuple_response(raw)
+        unary_tuple = extract_unary_tuple_response(raw)
         if unary_tuple is not None:
             tup_status, tup_headers, tup_body = unary_tuple
             return Response(
@@ -542,14 +512,14 @@ def _coerce_response(
                 headers=tup_headers or None,
                 request_id=request_id,
             )
-        stream_match = _extract_streaming_response(raw, default_status=status_code)
+        stream_match = extract_streaming_response(raw, default_status=status_code)
         if stream_match is not None:
             st_status, st_byte_headers, st_body = stream_match
-            str_headers = _to_str_header_pairs(st_byte_headers)
+            str_headers = to_str_header_pairs(st_byte_headers)
             if isinstance(st_body, AsyncIterable):
-                collected = run_async(_collect_async_stream_bytes(st_body))
+                collected = run_async(collect_async_stream_bytes(st_body))
             else:
-                collected = _collect_sync_stream_bytes(st_body)
+                collected = collect_sync_stream_bytes(st_body)
             return Response(
                 status=st_status,
                 body=collected,
@@ -559,16 +529,16 @@ def _coerce_response(
         special = serialize_fastpath_special_result(raw, default_status=status_code)
         if special is not None:
             sp_status, sp_headers, sp_body = special
-            sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+            sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
             if isinstance(sp_body, memoryview):
                 return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
             return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-        body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw)
+        body = encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else DEFAULT_JSON_ENCODE(raw)
     return Response(status=status_code, body=body, request_id=request_id)
 
 
 @prepare_response_coercer
-def _coerce_middleware_response(
+def coerce_middleware_response(
     raw: Any,
     request_id: int,
     *,
@@ -578,11 +548,11 @@ def _coerce_middleware_response(
     text_content_type: str | None = None,
 ) -> Response:
     """Convert a middleware, exception, or before_send result into a Response while collecting background tasks."""
-    if _is_background_response(raw):
+    if is_background_response(raw):
         if background_tasks is not None:
             background_tasks.extend(raw.iter_tasks())
         effective_status = raw.status_code if raw.status_code is not None else status_code
-        inner = _coerce_middleware_response(
+        inner = coerce_middleware_response(
             raw.content,
             request_id,
             status_code=effective_status,
@@ -590,7 +560,7 @@ def _coerce_middleware_response(
             background_tasks=background_tasks,
             text_content_type=text_content_type,
         )
-        return _apply_background_overrides(
+        return apply_background_overrides(
             inner,
             status_code=raw.status_code,
             headers=raw.headers,
@@ -602,21 +572,21 @@ def _coerce_middleware_response(
         return raw
     if isinstance(raw, bytes):
         return Response(status=status_code, body=raw, request_id=request_id)
-    if isinstance(raw, _RAW_BUFFER_TYPES):
+    if isinstance(raw, RAW_BUFFER_TYPES):
         return Response.from_buffer(status_code, raw, None, request_id)
     if isinstance(raw, str):
         headers = [("content-type", text_content_type)] if text_content_type is not None else None
         return Response(status=status_code, body=raw.encode("utf-8"), headers=headers, request_id=request_id)
     if raw is None and status_code in {204, 304}:
         return Response(status=status_code, body=b"", request_id=request_id)
-    unary_tuple = _extract_unary_tuple_response(raw)
+    unary_tuple = extract_unary_tuple_response(raw)
     if unary_tuple is not None:
         tup_status, tup_headers, tup_body = unary_tuple
         return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
     special = serialize_fastpath_special_result(raw, default_status=status_code)
     if special is not None:
         sp_status, sp_headers, sp_body = special
-        sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+        sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
         if isinstance(sp_body, memoryview):
             return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
         return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
@@ -629,23 +599,23 @@ def _coerce_middleware_response(
     )
 
 
-def _direct_submit_status(raw: Any, default_status: int) -> int:
+def direct_submit_status(raw: Any, default_status: int) -> int:
     """Resolve the HTTP status code for a streaming, Arrow, storage, background, or tuple direct-submit response."""
-    if _is_background_response(raw):
+    if is_background_response(raw):
         if raw.status_code is not None:
             return raw.status_code
-        return _direct_submit_status(raw.content, default_status)
+        return direct_submit_status(raw.content, default_status)
     if isinstance(raw, Response):
         return raw.status
     if isinstance(raw, (RawJsonResponse, RawMsgPackResponse)):
         return default_status if raw.status == 200 else raw.status
     if isinstance(raw, tuple):
-        if _is_response_tuple(raw):
+        if is_response_tuple(raw):
             body = raw[2]
-            if isinstance(body, bytes | bytearray | memoryview | str | TopicSubscription) or _is_stream_body(body):
+            if isinstance(body, bytes | bytearray | memoryview | str | TopicSubscription) or is_stream_body(body):
                 return raw[0]
         return default_status
-    if _is_streaming_storage_response(raw):
+    if is_streaming_storage_response(raw):
         return raw.effective_status
     if isinstance(raw, msgspec.Struct):
         if getattr(type(raw), "to_fastpath_tuple", None) is not None:
@@ -655,9 +625,9 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
             if isinstance(status, int):
                 return status
         return default_status
-    if isinstance(raw, _PLAIN_RETURN_TYPES) or raw is None:
+    if isinstance(raw, PLAIN_RETURN_TYPES) or raw is None:
         return default_status
-    stream = _extract_streaming_response(raw, default_status=default_status)
+    stream = extract_streaming_response(raw, default_status=default_status)
     return stream[0] if stream is not None else default_status
 
 
@@ -669,8 +639,8 @@ def _materialize_background_response(
 ) -> Response:
     """Materialize a ``BackgroundResponse`` inner payload with its status code and header overrides."""
     effective_status = raw.status_code if raw.status_code is not None else status_code
-    response = _materialize_response(raw.content, request_id, effective_status, type_encoders)
-    return _apply_background_overrides(
+    response = materialize_response(raw.content, request_id, effective_status, type_encoders)
+    return apply_background_overrides(
         response,
         status_code=raw.status_code,
         headers=raw.headers,
@@ -689,14 +659,14 @@ def _submit_background_response_sync(
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], Any] | None = None,
     before_send_ctx: ExceptionDispatchContext | None = None,
-    request: Request | _AsyncErrorStub | None = None,
+    request: Request | AsyncErrorStub | None = None,
     on_status: Callable[[int], None] | None = None,
 ) -> None:
     """Submit a ``BackgroundResponse`` inner payload first, then execute its deferred background tasks."""
     bg_tasks = raw.iter_tasks()
     effective_status = raw.status_code if raw.status_code is not None else status_code
-    if raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
-        special_outcome = _dispatch_special_return(
+    if raw.headers is None and not isinstance(raw.content, Response) and is_potential_special_return(raw.content):
+        special_outcome = dispatch_special_return(
             raw.content,
             request_id,
             submit,
@@ -708,27 +678,27 @@ def _submit_background_response_sync(
             type_encoders=type_encoders,
         )
         if special_outcome is True:
-            _invoke_on_complete(on_complete, scheduler=scheduler)
-            _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
+            invoke_on_complete(on_complete, scheduler=scheduler)
+            run_background_tasks_sync(bg_tasks, scheduler=scheduler)
             return
         if inspect.iscoroutine(special_outcome):
-            target_coro = _await_stream_then_background(special_outcome, on_complete, bg_tasks)
+            target_coro = await_stream_then_background(special_outcome, on_complete, bg_tasks)
             if scheduler is not None:
-                _schedule_coros(scheduler, [target_coro])
+                schedule_coros(scheduler, [target_coro])
                 return
-            _run_or_schedule_coro(target_coro)
+            run_or_schedule_coro(target_coro)
             return
     response = _materialize_background_response(raw, request_id, status_code, type_encoders)
     submit(response)
-    _invoke_on_complete(on_complete, scheduler=scheduler)
-    _run_background_tasks_sync(bg_tasks, scheduler=scheduler)
+    invoke_on_complete(on_complete, scheduler=scheduler)
+    run_background_tasks_sync(bg_tasks, scheduler=scheduler)
 
 
 async def _submit_background_response_async(
     raw: "BackgroundResponse",
     *,
     request_id: int,
-    err_target: Request | _AsyncErrorStub | None,
+    err_target: Request | AsyncErrorStub | None,
     ctx: ExceptionDispatchContext,
     active_submit: Callable[[Any], None],
     status_code: int = 200,
@@ -739,23 +709,23 @@ async def _submit_background_response_async(
     """Submit a ``BackgroundResponse`` inner response asynchronously, then await its deferred background tasks."""
     bg_tasks = raw.iter_tasks()
     effective_status = raw.status_code if raw.status_code is not None else status_code
-    if ctx.before_send and _runs_before_send(raw.content):
-        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+    if ctx.before_send and runs_before_send(raw.content):
+        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(await _run_before_send_async(response, resolved_target, ctx))
-    elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
-        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+    elif raw.headers is None and not isinstance(raw.content, Response) and is_potential_special_return(raw.content):
+        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
         if ctx.before_send:
-            status_box = [_direct_submit_status(raw.content, effective_status)]
-            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            status_box = [direct_submit_status(raw.content, effective_status)]
+            on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
             before_send_ctx: ExceptionDispatchContext | None = ctx
-            hook_target: Request | _AsyncErrorStub | None = resolved_target
+            hook_target: Request | AsyncErrorStub | None = resolved_target
         else:
             status_box = None
             on_status = None
             before_send_ctx = None
             hook_target = None
-        special_outcome = _dispatch_special_return(
+        special_outcome = dispatch_special_return(
             raw.content,
             request_id,
             active_submit,
@@ -768,7 +738,7 @@ async def _submit_background_response_async(
         )
         if special_outcome is True:
             if status_box is not None:
-                await _notify_direct_submit_async(
+                await notify_direct_submit_async(
                     ctx,
                     resolved_target,
                     status_box[0],
@@ -778,7 +748,7 @@ async def _submit_background_response_async(
                 await special_outcome
             finally:
                 if status_box is not None:
-                    await _notify_direct_submit_async(
+                    await notify_direct_submit_async(
                         ctx,
                         resolved_target,
                         status_box[0],
@@ -787,20 +757,18 @@ async def _submit_background_response_async(
             response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(response)
             if ctx.before_send:
-                await _notify_direct_submit_async(ctx, resolved_target, response.status)
+                await notify_direct_submit_async(ctx, resolved_target, response.status)
     else:
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(response)
         if ctx.before_send:
-            resolved_target = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-            )
-            await _notify_direct_submit_async(ctx, resolved_target, response.status)
+            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            await notify_direct_submit_async(ctx, resolved_target, response.status)
     if bg_tasks:
-        await _run_background_tasks_async(bg_tasks)
+        await run_background_tasks_async(bg_tasks)
 
 
-def _submit_coerced(
+def submit_coerced(
     raw: Any,
     request_id: int,
     submit: Callable[[Any], None],
@@ -812,39 +780,39 @@ def _submit_coerced(
     stream_submitter: Callable[..., None] | None = None,
     on_complete: Callable[[], None] | None = None,
     before_send_ctx: ExceptionDispatchContext | None = None,
-    request: Request | _AsyncErrorStub | None = None,
+    request: Request | AsyncErrorStub | None = None,
     on_status: Callable[[int], None] | None = None,
 ) -> None:
     """Submit a handler response using raw fastpath, progressive stream frames, or Py<Response> fallback."""
     raw_type = type(raw)
     if raw_type is dict or raw_type is list:
         if submit_raw is None:
-            submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
+            submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
         else:
             submit_raw(
                 request_id,
                 status_code,
-                encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw),
-                _JSON_CONTENT_TYPE_COMPACT,
+                encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else DEFAULT_JSON_ENCODE(raw),
+                JSON_CONTENT_TYPE_COMPACT,
             )
-        _invoke_on_complete(on_complete, scheduler=scheduler)
+        invoke_on_complete(on_complete, scheduler=scheduler)
         return
     if submit_raw is not None:
-        if isinstance(raw, _RAW_BUFFER_TYPES):
+        if isinstance(raw, RAW_BUFFER_TYPES):
             submit_raw(request_id, status_code, raw)
-            _invoke_on_complete(on_complete, scheduler=scheduler)
+            invoke_on_complete(on_complete, scheduler=scheduler)
             return
         if isinstance(raw, str):
             submit_raw(request_id, status_code, raw.encode("utf-8"))
-            _invoke_on_complete(on_complete, scheduler=scheduler)
+            invoke_on_complete(on_complete, scheduler=scheduler)
             return
     if isinstance(raw, Response):
         if raw.request_id == 0:
             raw.request_id = request_id
         submit(raw)
-        _invoke_on_complete(on_complete, scheduler=scheduler)
+        invoke_on_complete(on_complete, scheduler=scheduler)
         return
-    if _is_background_response(raw):
+    if is_background_response(raw):
         _submit_background_response_sync(
             raw,
             request_id=request_id,
@@ -860,7 +828,7 @@ def _submit_coerced(
         )
         return
 
-    special_outcome = _dispatch_special_return(
+    special_outcome = dispatch_special_return(
         raw,
         request_id,
         submit,
@@ -872,36 +840,36 @@ def _submit_coerced(
         type_encoders=type_encoders,
     )
     if special_outcome is True:
-        _invoke_on_complete(on_complete, scheduler=scheduler)
+        invoke_on_complete(on_complete, scheduler=scheduler)
         return
     if inspect.iscoroutine(special_outcome):
         target_coro = (
-            _await_with_completion(special_outcome, on_complete) if on_complete is not None else special_outcome
+            await_with_completion(special_outcome, on_complete) if on_complete is not None else special_outcome
         )
         if scheduler is not None:
-            _schedule_coros(scheduler, [target_coro])
+            schedule_coros(scheduler, [target_coro])
             return
-        _run_or_schedule_coro(target_coro)
+        run_or_schedule_coro(target_coro)
         return
 
     if submit_raw is not None:
         submit_raw(
             request_id,
             status_code,
-            encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw),
-            _JSON_CONTENT_TYPE_COMPACT,
+            encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else DEFAULT_JSON_ENCODE(raw),
+            JSON_CONTENT_TYPE_COMPACT,
         )
-        _invoke_on_complete(on_complete, scheduler=scheduler)
+        invoke_on_complete(on_complete, scheduler=scheduler)
         return
 
-    submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
-    _invoke_on_complete(on_complete, scheduler=scheduler)
+    submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=type_encoders))
+    invoke_on_complete(on_complete, scheduler=scheduler)
 
 
-async def _await_async_item(
+async def await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
-    err_target: Request | _AsyncErrorStub | None,
+    err_target: Request | AsyncErrorStub | None,
     active_submit: Callable[[Any], None],
     active_submit_raw: Callable[..., None] | None,
     status_code: int = 200,
@@ -913,7 +881,7 @@ async def _await_async_item(
     content_type: ResponseContentType | None = None,
 ) -> None:
     """Await a pre-invoked handler coroutine and submit its response or policy error response."""
-    ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
+    ctx = exception_context if exception_context is not None else DEFAULT_EXCEPTION_CONTEXT
     obs_hooks = ctx.observation_before_send
     has_mutating = ctx.has_mutating_before_send
     try:
@@ -928,12 +896,12 @@ async def _await_async_item(
                 encoded = (
                     encode_json_bytes_with_encoders(raw, ctx.type_encoders)
                     if ctx.type_encoders
-                    else _DEFAULT_JSON_ENCODE(raw)
+                    else DEFAULT_JSON_ENCODE(raw)
                 )
-                header_bytes = _JSON_CONTENT_TYPE_COMPACT
+                header_bytes = JSON_CONTENT_TYPE_COMPACT
                 if obs_hooks:
                     resolved_target = (
-                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                     )
                     obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                     if obs_headers is not None:
@@ -942,14 +910,14 @@ async def _await_async_item(
                 return
             if obs_hooks:
                 resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                 )
-                response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+                response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
                 active_submit(await _run_before_send_async(response, resolved_target, ctx))
                 return
-            active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
+            active_submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
             return
-        if _is_background_response(raw):
+        if is_background_response(raw):
             await _submit_background_response_async(
                 raw,
                 request_id=request_id,
@@ -963,12 +931,10 @@ async def _await_async_item(
             )
             return
         if (has_mutating or active_submit_raw is None) and content_type is not None and content_type.raw is not None:
-            raw = _apply_content_type(raw, request_id, status_code, content_type, ctx.type_encoders)
-        if has_mutating and _runs_before_send(raw):
-            resolved_target = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-            )
-            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+            raw = apply_content_type(raw, request_id, status_code, content_type, ctx.type_encoders)
+        if has_mutating and runs_before_send(raw):
+            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         if isinstance(raw, Response):
@@ -976,18 +942,18 @@ async def _await_async_item(
                 raw.request_id = request_id
             if obs_hooks:
                 resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                 )
                 active_submit(await _run_before_send_async(raw, resolved_target, ctx))
                 return
             active_submit(raw)
             return
         if active_submit_raw is not None:
-            if isinstance(raw, _RAW_BUFFER_TYPES):
+            if isinstance(raw, RAW_BUFFER_TYPES):
                 obs_headers = None
                 if obs_hooks:
                     resolved_target = (
-                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                     )
                     obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                 combined_hdr = _combine_raw_headers(
@@ -1003,7 +969,7 @@ async def _await_async_item(
                 obs_headers = None
                 if obs_hooks:
                     resolved_target = (
-                        err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                     )
                     obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                 combined_hdr = _combine_raw_headers(
@@ -1016,26 +982,24 @@ async def _await_async_item(
                 else:
                     active_submit_raw(request_id, status_code, encoded_str)
                 return
-        if obs_hooks and _is_potential_special_return(raw) and _runs_before_send(raw):
-            resolved_target = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-            )
-            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+        if obs_hooks and is_potential_special_return(raw) and runs_before_send(raw):
+            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
         if ctx.before_send:
-            resolved_special_target: Request | _AsyncErrorStub | None = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            resolved_special_target: Request | AsyncErrorStub | None = (
+                err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
             )
-            status_box = [_direct_submit_status(raw, status_code)]
-            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            status_box = [direct_submit_status(raw, status_code)]
+            on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
             before_send_ctx: ExceptionDispatchContext | None = ctx
         else:
             resolved_special_target = None
             status_box = None
             on_status = None
             before_send_ctx = None
-        special_outcome = _dispatch_special_return(
+        special_outcome = dispatch_special_return(
             raw,
             request_id,
             active_submit,
@@ -1048,14 +1012,14 @@ async def _await_async_item(
         )
         if special_outcome is True:
             if status_box is not None and resolved_special_target is not None:
-                await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
+                await notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
                 if status_box is not None and resolved_special_target is not None:
-                    await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
+                    await notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if active_submit_raw is not None:
             encoded = (
@@ -1064,13 +1028,13 @@ async def _await_async_item(
                 else (
                     encode_json_bytes_with_encoders(raw, ctx.type_encoders)
                     if ctx.type_encoders
-                    else _DEFAULT_JSON_ENCODE(raw)
+                    else DEFAULT_JSON_ENCODE(raw)
                 )
             )
-            base_hdr = content_type.encoded_header if content_type is not None else _JSON_CONTENT_TYPE_COMPACT
+            base_hdr = content_type.encoded_header if content_type is not None else JSON_CONTENT_TYPE_COMPACT
             if obs_hooks:
                 resolved_target = (
-                    err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
                 )
                 obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                 if obs_headers is not None:
@@ -1078,38 +1042,34 @@ async def _await_async_item(
             active_submit_raw(request_id, status_code, encoded, base_hdr)
             return
         if obs_hooks:
-            resolved_target = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-            )
-            response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
+            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
-        active_submit(_coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
+        active_submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
         if ctx.before_send:
-            resolved_target = (
-                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-            )
-            await _notify_direct_submit_async(ctx, resolved_target, _direct_submit_status(raw, status_code))
+            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            await notify_direct_submit_async(ctx, resolved_target, direct_submit_status(raw, status_code))
     except Exception as exc:
-        resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-        active_submit(await handle_exception_async(exc, resolved_target, ctx, coerce_response=_coerce_response))
+        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+        active_submit(await handle_exception_async(exc, resolved_target, ctx, coerce_response=coerce_response))
 
 
-def _runs_before_send(raw: Any) -> bool:
+def runs_before_send(raw: Any) -> bool:
     """Return True when before_send hooks apply to a successful handler result.
 
     Hooks run on every fully buffered result: a native response, a JSON or byte payload, a buffered
     response struct such as an HTMX fragment or Inertia page, and a ``BackgroundResponse`` wrapping a
     buffered payload. Streaming, Arrow, storage, and tuple results keep their direct submission path.
     """
-    if _is_background_response(raw):
-        return _runs_before_send(raw.content)
-    if isinstance(raw, (Response, RawJsonResponse, RawMsgPackResponse)) or not _is_potential_special_return(raw):
+    if is_background_response(raw):
+        return runs_before_send(raw.content)
+    if isinstance(raw, (Response, RawJsonResponse, RawMsgPackResponse)) or not is_potential_special_return(raw):
         return True
-    return isinstance(raw, msgspec.Struct) and not _is_streaming_storage_response(raw)
+    return isinstance(raw, msgspec.Struct) and not is_streaming_storage_response(raw)
 
 
-def _dispatch_special_return(
+def dispatch_special_return(
     raw: Any,
     request_id: int,
     submit: Callable[[Any], None],
@@ -1117,23 +1077,23 @@ def _dispatch_special_return(
     status_code: int = 200,
     stream_submitter: Callable[..., None] | None = None,
     before_send_ctx: ExceptionDispatchContext | None = None,
-    request: Request | _AsyncErrorStub | None = None,
+    request: Request | AsyncErrorStub | None = None,
     on_status: Callable[[int], None] | None = None,
     apply_headers: bool = True,
     type_encoders: TypeEncoders = None,
 ) -> bool | Coroutine[Any, Any, None]:
     """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
-    if _is_background_response(raw):
+    if is_background_response(raw):
         bg_tasks = raw.iter_tasks()
         inner = raw.content
         eff_status = raw.status_code if raw.status_code is not None else status_code
-        inner_sentinel = _make_special_middleware_sentinel(inner, request_id, status_code=eff_status)
-        if inner_sentinel is not None or _is_async_storage_response(inner):
+        inner_sentinel = make_special_middleware_sentinel(inner, request_id, status_code=eff_status)
+        if inner_sentinel is not None or is_async_storage_response(inner):
             if inner_sentinel is not None and raw.headers:
                 base_hdrs = list(inner_sentinel.headers)
-                base_hdrs.extend(_normalize_header_pairs(raw.headers))
-                inner = _merge_special_response_headers(inner, status_code=eff_status, extra_headers=base_hdrs)
-            dispatched = _dispatch_special_return(
+                base_hdrs.extend(normalize_header_pairs(raw.headers))
+                inner = merge_special_response_headers(inner, status_code=eff_status, extra_headers=base_hdrs)
+            dispatched = dispatch_special_return(
                 inner,
                 request_id,
                 submit,
@@ -1146,22 +1106,22 @@ def _dispatch_special_return(
                 type_encoders=type_encoders,
             )
             if inspect.iscoroutine(dispatched):
-                return _run_after_special_dispatch(dispatched, bg_tasks)
+                return run_after_special_dispatch(dispatched, bg_tasks)
         else:
             response = _materialize_background_response(raw, request_id, status_code, type_encoders)
             submit(response)
         if not bg_tasks:
             return True
         if any(
-            _is_queued_background_task(task)
+            is_queued_background_task(task)
             or inspect.iscoroutinefunction(task)
             or (not inspect.isclass(task) and inspect.iscoroutinefunction(type(task).__call__))
             for task in bg_tasks
         ):
-            return _run_background_tasks_async(bg_tasks)
-        _run_background_tasks_sync(bg_tasks)
+            return run_background_tasks_async(bg_tasks)
+        run_background_tasks_sync(bg_tasks)
         return True
-    return _dispatch_stream(
+    return dispatch_stream(
         raw,
         request_id,
         submit,

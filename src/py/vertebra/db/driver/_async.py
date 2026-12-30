@@ -17,12 +17,7 @@ from vertebra.db.driver._common import (
 from vertebra.db.driver._sync import SyncDatabaseDriver
 from vertebra.utils.concurrency import shield_cleanup
 
-__all__ = (
-    "AsyncDatabaseDriver",
-    "DelegatedAsyncDatabaseDriver",
-    "_SyncSelectPort",
-    "select_rows",
-)
+__all__ = ("AsyncDatabaseDriver", "DelegatedAsyncDatabaseDriver", "select_rows")
 
 
 class AsyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]):
@@ -584,7 +579,7 @@ class DelegatedAsyncDatabaseDriver[
 
 
 async def select_rows(
-    driver: "AsyncDatabaseDriver[Any] | _SyncSelectPort",
+    driver: "AsyncDatabaseDriver[Any] | SyncSelectPort",
     sql: str,
     params: Mapping[str, Any] | Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -594,7 +589,7 @@ async def select_rows(
     return list(await asyncio.to_thread(driver.select, sql, params))
 
 
-class _SyncSelectPort(Protocol):
+class SyncSelectPort(Protocol):
     """Structural synchronous SQL selection port accepted by `select_rows`."""
 
     def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:

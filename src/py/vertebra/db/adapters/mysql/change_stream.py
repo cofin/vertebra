@@ -12,13 +12,13 @@ from vertebra.db.driver import (
     SerializationFailure,
 )
 from vertebra.db.driver.change_stream import (
-    _AsyncPollingChangeStreamSource,
-    _BasePollingChangeStreamSource,
-    _lookup_field,
-    _SyncMemoryCASCheckpointStore,
-    _SyncPollingChangeStreamSource,
-    _validate_int_min,
-    _validate_non_negative_float,
+    AsyncPollingChangeStreamSource,
+    BasePollingChangeStreamSource,
+    SyncMemoryCASCheckpointStore,
+    SyncPollingChangeStreamSource,
+    lookup_field,
+    validate_int_min,
+    validate_non_negative_float,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 
@@ -95,9 +95,9 @@ class MySQLChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
         """Validate binary-log filename, starting offset, and polling bounds."""
         if self.log_file is not None:
             _validate_log_file(self.log_file, "log_file")
-        _validate_int_min(self.start_position, "start_position", _MIN_BINLOG_POSITION)
-        _validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
-        _validate_int_min(self.batch_limit, "batch_limit", 1)
+        validate_int_min(self.start_position, "start_position", _MIN_BINLOG_POSITION)
+        validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
+        validate_int_min(self.batch_limit, "batch_limit", 1)
         if not self.stream_key.strip():
             msg = "stream_key must not be empty"
             raise ImproperConfigurationError(msg)
@@ -127,9 +127,9 @@ class MySQLCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
             msg = "stream_key must not be empty"
             raise ValueError(msg)
         _validate_log_file(self.log_file, "log_file")
-        _validate_int_min(self.position, "position", _MIN_BINLOG_POSITION, error_cls=ValueError)
-        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
-        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
+        validate_int_min(self.position, "position", _MIN_BINLOG_POSITION, error_cls=ValueError)
+        validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, log_file: str, position: int, next_event_id: int) -> "MySQLCheckpoint":
         """Return the next monotonic checkpoint with ``version + 1``."""
@@ -167,7 +167,7 @@ class MySQLCheckpointStore(Protocol):
         ...
 
 
-class MemoryMySQLCheckpointStore(_SyncMemoryCASCheckpointStore[str, MySQLCheckpoint]):
+class MemoryMySQLCheckpointStore(SyncMemoryCASCheckpointStore[str, MySQLCheckpoint]):
     """Thread-safe in-memory optimistic CAS checkpoint store for MySQL binary-log streams."""
 
     __slots__ = ()
@@ -222,7 +222,7 @@ class _AsyncMySQLSelectDriver(Protocol):
 
 
 class _BaseMySQLChangeStreamSource[DriverT](
-    _BasePollingChangeStreamSource[DriverT, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore]
+    BasePollingChangeStreamSource[DriverT, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore]
 ):
     """Shared MySQL binary-log query builders, ChangeFeed wiring, and checkpoint state."""
 
@@ -262,9 +262,9 @@ class _BaseMySQLChangeStreamSource[DriverT](
     def build_binlog_events_query(self, log_file: str, position: int, limit: int | None = None) -> str:
         """Build a validated ``SHOW BINLOG EVENTS IN '<file>' FROM <pos> LIMIT <limit>`` query."""
         validated_file = _validate_log_file(log_file, "log_file")
-        _validate_int_min(position, "position", _MIN_BINLOG_POSITION)
+        validate_int_min(position, "position", _MIN_BINLOG_POSITION)
         resolved_limit = self._config.batch_limit if limit is None else limit
-        _validate_int_min(resolved_limit, "limit", 1)
+        validate_int_min(resolved_limit, "limit", 1)
         return f"SHOW BINLOG EVENTS IN '{validated_file}' FROM {int(position)} LIMIT {int(resolved_limit)}"
 
     def _ensure_initialized(self) -> None:
@@ -289,8 +289,8 @@ class _BaseMySQLChangeStreamSource[DriverT](
         raw_file: Any = None
         raw_pos: Any = None
         if isinstance(row, Mapping):
-            raw_file = _lookup_field(row, "File")
-            raw_pos = _lookup_field(row, "Position")
+            raw_file = lookup_field(row, "File")
+            raw_pos = lookup_field(row, "Position")
         elif isinstance(row, (tuple, list)):
             if len(row) >= 1:
                 raw_file = row[0]
@@ -405,7 +405,7 @@ class _BaseMySQLChangeStreamSource[DriverT](
         if resolved_pos is None:
             msg = "No MySQL binlog position available to acknowledge"
             raise OperationalError(msg)
-        _validate_int_min(resolved_pos, "position", _MIN_BINLOG_POSITION)
+        validate_int_min(resolved_pos, "position", _MIN_BINLOG_POSITION)
 
         if resolved_next_id is None:
             resolved_next_id = self._read_feed_next_id()
@@ -417,12 +417,12 @@ class _BaseMySQLChangeStreamSource[DriverT](
     ) -> tuple[str, int | None, str, int | None, int | None, Any, dict[str, Any]]:
         if isinstance(raw_row, Mapping):
             row_dict = dict(raw_row)
-            raw_log_name = _lookup_field(raw_row, "Log_name")
-            raw_pos = _lookup_field(raw_row, "Pos")
-            raw_event_type = _lookup_field(raw_row, "Event_type")
-            raw_server_id = _lookup_field(raw_row, "Server_id")
-            raw_end_pos = _lookup_field(raw_row, "End_log_pos")
-            raw_info = _lookup_field(raw_row, "Info")
+            raw_log_name = lookup_field(raw_row, "Log_name")
+            raw_pos = lookup_field(raw_row, "Pos")
+            raw_event_type = lookup_field(raw_row, "Event_type")
+            raw_server_id = lookup_field(raw_row, "Server_id")
+            raw_end_pos = lookup_field(raw_row, "End_log_pos")
+            raw_info = lookup_field(raw_row, "Info")
         elif isinstance(raw_row, (tuple, list)):
             row_dict = {
                 "Log_name": raw_row[0] if len(raw_row) > 0 else default_log_file,
@@ -498,7 +498,7 @@ class _BaseMySQLChangeStreamSource[DriverT](
 
 class SyncMySQLChangeStreamSource(
     _BaseMySQLChangeStreamSource[_SyncMySQLSelectDriver],
-    _SyncPollingChangeStreamSource[
+    SyncPollingChangeStreamSource[
         _SyncMySQLSelectDriver, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore, tuple[str, int, int]
     ],
 ):
@@ -550,7 +550,7 @@ class SyncMySQLChangeStreamSource(
 
 class AsyncMySQLChangeStreamSource(
     _BaseMySQLChangeStreamSource[_AsyncMySQLSelectDriver],
-    _AsyncPollingChangeStreamSource[
+    AsyncPollingChangeStreamSource[
         _AsyncMySQLSelectDriver, MySQLChangeConfig, MySQLCheckpoint, MySQLCheckpointStore, tuple[str, int, int]
     ],
 ):

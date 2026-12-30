@@ -15,7 +15,7 @@ from vertebra.db.adapters.duckdb.config import DuckDBConfig
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _QmarkFormatCursorWrapper,
+    QmarkFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import (
@@ -549,7 +549,7 @@ class DuckDBSchemaEditor(BaseDatabaseSchemaEditor):
         return f"{raw[:prefix_len]}{suffix}"
 
 
-class DuckDBCursorWrapper(_QmarkFormatCursorWrapper):
+class DuckDBCursorWrapper(QmarkFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside quotes and comments."""
 
     __slots__ = ()

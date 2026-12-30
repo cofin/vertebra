@@ -35,7 +35,7 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.extensions.sqlspec.driver._helpers import ensure_utc
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json

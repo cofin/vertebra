@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 import msgspec
 
 from vertebra.di.core import inspect_callable_bindings, unwrap_optional_type
-from vertebra.framework.queues.backends.sql import _SqlQueueBackendBase
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase
 from vertebra.framework.queues.base import (
     QueueReserveIdentityCapable,
     QueueResetIdentityCapable,
@@ -23,8 +23,6 @@ if TYPE_CHECKING:
     from vertebra.framework.queues.service.core import QueueService
 
 __all__ = (
-    "_ClaimIdCapable",
-    "_TaskInspectionMeta",
     "build_payload_signature",
     "check_local_identity_sync",
     "get_task_inspection_meta",
@@ -76,7 +74,7 @@ def reserve_identity_sync(
         return None, False
     reserve_sync_fn: Callable[..., Any] | None = getattr(service._backend, "reserve_identity_sync", None)
     if callable(reserve_sync_fn):
-        if isinstance(service._backend, _SqlQueueBackendBase):
+        if isinstance(service._backend, SqlQueueBackendBase):
             acquired = bool(reserve_sync_fn(key, envelope.task_id, task_name=envelope.task_name))
         else:
             acquired = bool(reserve_sync_fn(key, envelope.task_id, ttl_seconds=None))
@@ -119,7 +117,7 @@ async def reserve_identity_async(
         return None, False
     backend = service._backend
     try:
-        if isinstance(backend, _SqlQueueBackendBase):
+        if isinstance(backend, SqlQueueBackendBase):
             acquired = await backend.reserve_identity(key, envelope.task_id, task_name=envelope.task_name)
         elif isinstance(backend, QueueReserveIdentityCapable):
             acquired = await backend.reserve_identity(key, envelope.task_id, ttl_seconds=None)
@@ -328,7 +326,7 @@ def build_payload_signature(fn: Callable[..., Any], di_params: frozenset[str]) -
 
 
 @runtime_checkable
-class _ClaimIdCapable(Protocol):
+class ClaimIdCapable(Protocol):
     """Backend exposing a worker claim identifier."""
 
     @property

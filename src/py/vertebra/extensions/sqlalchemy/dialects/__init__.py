@@ -9,12 +9,7 @@ from sqlalchemy.pool import NullPool
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    from vertebra.extensions.sqlalchemy.dialects._base import (
-        AsyncExecutionContext,
-        SyncExecutionContext,
-        _AsyncDialectMixin,
-        _SyncDialectMixin,
-    )
+    from vertebra.extensions.sqlalchemy.dialects.base import AsyncExecutionContext, SyncExecutionContext
     from vertebra.extensions.sqlalchemy.dialects.bigquery import (
         AsyncBigQueryDialect,
         SyncBigQueryDialect,
@@ -93,8 +88,6 @@ __all__ = (
     "SyncSpangresDialect",
     "SyncSpannerDialect",
     "SyncSybaseDialect",
-    "_AsyncDialectMixin",
-    "_SyncDialectMixin",
     "register_sqlalchemy_dialects",
 )
 
@@ -158,7 +151,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AsyncDB2Dialect": ("vertebra.extensions.sqlalchemy.dialects.db2", "AsyncDB2Dialect"),
     "AsyncDatabricksDialect": ("vertebra.extensions.sqlalchemy.dialects.databricks", "AsyncDatabricksDialect"),
     "AsyncDuckDBDialect": ("vertebra.extensions.sqlalchemy.dialects.duckdb", "AsyncDuckDBDialect"),
-    "AsyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects._base", "AsyncExecutionContext"),
+    "AsyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects.base", "AsyncExecutionContext"),
     "AsyncMSSQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mssql", "AsyncMSSQLDialect"),
     "AsyncMySQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mysql", "AsyncMySQLDialect"),
     "AsyncOracleDialect": ("vertebra.extensions.sqlalchemy.dialects.oracle", "AsyncOracleDialect"),
@@ -171,7 +164,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SyncDB2Dialect": ("vertebra.extensions.sqlalchemy.dialects.db2", "SyncDB2Dialect"),
     "SyncDatabricksDialect": ("vertebra.extensions.sqlalchemy.dialects.databricks", "SyncDatabricksDialect"),
     "SyncDuckDBDialect": ("vertebra.extensions.sqlalchemy.dialects.duckdb", "SyncDuckDBDialect"),
-    "SyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects._base", "SyncExecutionContext"),
+    "SyncExecutionContext": ("vertebra.extensions.sqlalchemy.dialects.base", "SyncExecutionContext"),
     "SyncMSSQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mssql", "SyncMSSQLDialect"),
     "SyncMySQLDialect": ("vertebra.extensions.sqlalchemy.dialects.mysql", "SyncMySQLDialect"),
     "SyncOracleDialect": ("vertebra.extensions.sqlalchemy.dialects.oracle", "SyncOracleDialect"),
@@ -180,8 +173,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SyncSpangresDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "SyncSpangresDialect"),
     "SyncSpannerDialect": ("vertebra.extensions.sqlalchemy.dialects.spanner", "SyncSpannerDialect"),
     "SyncSybaseDialect": ("vertebra.extensions.sqlalchemy.dialects.sybase", "SyncSybaseDialect"),
-    "_AsyncDialectMixin": ("vertebra.extensions.sqlalchemy.dialects._base", "_AsyncDialectMixin"),
-    "_SyncDialectMixin": ("vertebra.extensions.sqlalchemy.dialects._base", "_SyncDialectMixin"),
 }
 
 _DIALECT_REGISTRATIONS: tuple[tuple[str, str, str], ...] = (

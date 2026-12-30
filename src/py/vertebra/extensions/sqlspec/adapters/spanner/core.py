@@ -34,15 +34,8 @@ from vertebra.db.adapters.spanner import (
 )
 from vertebra.db.adapters.spanner.core import SpannerCore
 from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64 as farmhash_fingerprint64
-from vertebra.extensions.sqlspec.driver._helpers import (
-    map_native_database_exception,
-)
-from vertebra.extensions.sqlspec.driver._helpers import (
-    parse_utc_timestamp as _parse_utc_timestamp,
-)
-from vertebra.extensions.sqlspec.driver._helpers import (
-    positive_int_or_none as _positive_int_or_none,
-)
+from vertebra.extensions.sqlspec.driver import helpers as driver_helpers
+from vertebra.extensions.sqlspec.driver.helpers import map_native_database_exception
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
@@ -291,13 +284,13 @@ def farm_fingerprint_shard(value: str, shard_count: int = 16) -> int:
 
 def parse_utc_timestamp(value: Any) -> datetime:
     """Normalize a timestamp string or ``datetime`` instance into a timezone-aware UTC ``datetime``."""
-    return _parse_utc_timestamp(value if isinstance(value, (datetime, int, float, str)) else str(value))
+    return driver_helpers.parse_utc_timestamp(value if isinstance(value, (datetime, int, float, str)) else str(value))
 
 
 def positive_int_or_none(value: Any, name: str) -> int | None:
     """Validate optional positive integer settings without silently converting booleans."""
     try:
-        return _positive_int_or_none(value, name)
+        return driver_helpers.positive_int_or_none(value, name)
     except ValueError as exc:
         msg = f"{name} must be a positive integer when provided"
         raise ImproperConfigurationError(msg) from exc

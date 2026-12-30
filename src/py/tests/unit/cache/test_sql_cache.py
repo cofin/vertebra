@@ -10,7 +10,7 @@ import pytest
 
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache._sql import get_sql_dialect
-from vertebra.cache.keys import _escape_sql_like, _parse_sql_url, _validate_sql_table
+from vertebra.cache.keys import _validate_sql_table, escape_sql_like, parse_sql_url
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 
 if TYPE_CHECKING:
@@ -24,13 +24,13 @@ def _sqlite_url(mode: str, tmp_path: "Path", *, table: str | None = None) -> str
 
 def test_sql_url_parsing_and_table_validation() -> None:
     """SQL URL parsing extracts optional ``table`` parameter and strips it from driver URL."""
-    assert _parse_sql_url("sqlite:///:memory:") == ("sqlite:///:memory:", "vtb_cache_entries")
-    assert _parse_sql_url("sqlite:///:memory:?table=custom_cache") == ("sqlite:///:memory:", "custom_cache")
-    assert _parse_sql_url("postgres://user:pass@localhost:5432/db?sslmode=require&table=app_cache") == (
+    assert parse_sql_url("sqlite:///:memory:") == ("sqlite:///:memory:", "vtb_cache_entries")
+    assert parse_sql_url("sqlite:///:memory:?table=custom_cache") == ("sqlite:///:memory:", "custom_cache")
+    assert parse_sql_url("postgres://user:pass@localhost:5432/db?sslmode=require&table=app_cache") == (
         "postgres://user:pass@localhost:5432/db?sslmode=require",
         "app_cache",
     )
-    assert _parse_sql_url("sqlite:///tmp/cache.db?mode=rwc") == ("sqlite:///tmp/cache.db?mode=rwc", "vtb_cache_entries")
+    assert parse_sql_url("sqlite:///tmp/cache.db?mode=rwc") == ("sqlite:///tmp/cache.db?mode=rwc", "vtb_cache_entries")
     assert _validate_sql_table("_cache_01") == "_cache_01"
 
 
@@ -388,7 +388,7 @@ def test_sql_incr_is_atomic_across_concurrent_threads(tmp_path: "Path") -> None:
 
 async def test_sql_like_escaping_prefix_deletion_and_namespace_isolation(tmp_path: "Path") -> None:
     r"""``delete_prefix`` escapes ``%``, ``_``, and ``\\`` and ``clear`` isolates ``key_prefix`` namespaces."""
-    assert _escape_sql_like(r"a\b%c_d") == r"a\\b\%c\_d"
+    assert escape_sql_like(r"a\b%c_d") == r"a\\b\%c\_d"
 
     url = f"sqlite:///{tmp_path / 'ns.db'}"
     store_a = SyncCacheStore(url, key_prefix="ns_a:")

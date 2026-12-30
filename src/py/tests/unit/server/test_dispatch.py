@@ -44,12 +44,12 @@ from vertebra._vertebra import (
     SharedCache,
     TopicSubscription,
     VectorBatchView,
-    _sse_capture,
-    _sse_captured,
     drive_asgi_batch,
     drive_native_batch,
     drive_rsgi_batch,
     init_transport,
+    sse_capture,
+    sse_captured,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.di import (
@@ -102,7 +102,7 @@ from vertebra.framework.routing.router import (
     ParamSpec,
     Route,
     Router,
-    _compile_path_extractor,
+    compile_path_extractor,
     get,
     handler_id,
     post,
@@ -127,11 +127,11 @@ from vertebra.server.dispatch import handlers as _handler_spec
 from vertebra.server.dispatch.batch import (
     _MOUNT_HANDLER_MASK,
     BatchDispatchPlan,
-    _compile_worker_middleware_pipeline,
-    _run_worker_middleware_request,
     compile_flattened_mount_spec,
+    compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
+    run_worker_middleware_request,
     shutdown_worker_executor,
     strip_mount_prefix,
 )
@@ -144,18 +144,20 @@ from vertebra.server.protocols.asgi.queues import AsgiSend
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
-from vertebra.server.responses import PendingStream, _is_background_response, _submit_coerced
+from vertebra.server.responses import PendingStream
 from vertebra.server.responses import streaming as streaming_mod
 from vertebra.server.responses.background import (
-    _run_background_tasks_async,
-    _run_background_tasks_sync,
-    _run_or_schedule_coro,
-    _schedule_coros,
+    run_background_tasks_async,
+    run_background_tasks_sync,
+    run_or_schedule_coro,
+    schedule_coros,
 )
+from vertebra.server.responses.coercion import submit_coerced
+from vertebra.server.responses.media import is_background_response
 from vertebra.server.routing.compiled import CompiledHandlerPlan, serialize_fastpath_special_result
 from vertebra.server.routing.direct import PayloadTooLargeError, extract_scope_body_fast, wrap_asgi_fastpath
 from vertebra.server.worker import Worker
-from vertebra.server.worker.lifespan import _enter_shared_lifespan
+from vertebra.server.worker.lifespan import enter_shared_lifespan
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.concurrency import CapacityLimiter, PortalProvider, SyncLoopShardedResource, SyncPool, async_, run_
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
@@ -1022,7 +1024,7 @@ def test_dispatch_batch_middleware_pipeline_handles_mixed_native_and_mounts(use_
     try:
         with NativeSink() as collector:
             if use_precompiled:
-                pipeline = _compile_worker_middleware_pipeline(
+                pipeline = compile_worker_middleware_pipeline(
                     [tag_middleware],
                     handlers,
                     dispatch_ctx,
@@ -1098,7 +1100,7 @@ def test_worker_process_batch_mixed_mount_reuses_precompiled_middleware_pipeline
     mounts: list[tuple[str, Any, str]] = [("/mounted", mock_wsgi_mount, "wsgi")]
     mount_lookup: dict[str, tuple[Any, str]] = {"/mounted": (mock_wsgi_mount, "wsgi")}
     worker = Worker(handlers_map, mounts=mounts)
-    precompiled_pipeline = _compile_worker_middleware_pipeline(
+    precompiled_pipeline = compile_worker_middleware_pipeline(
         [precompiled_mw],
         compiled,
         worker._exception_context,
@@ -1159,7 +1161,7 @@ def test_dispatch_batch_raises_without_scheduler_when_middleware_configured(mode
 
     handlers = compile_handler_table({1: sync_handler})
     plan = partition_batch([make_request(handler_id=1, request_id=31, path="/ok")], handlers, [])
-    pipeline = _compile_worker_middleware_pipeline(
+    pipeline = compile_worker_middleware_pipeline(
         [noop_mw],
         handlers,
         ExceptionDispatchContext(),
@@ -1305,15 +1307,15 @@ async def test_compile_flattened_mount_spec_ancestor_middleware_and_sync_to_thre
 
     order_spec = compile_flattened_mount_spec(
         order_entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
     pure_spec = compile_flattened_mount_spec(
         pure_entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
@@ -1373,8 +1375,8 @@ async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeli
 
     spec = compile_flattened_mount_spec(
         entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
@@ -1382,7 +1384,7 @@ async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeli
 
     if with_root_pipeline:
         captured_frames: list[tuple[int, int, list[tuple[bytes, bytes]], bytes]] = []
-        from vertebra._vertebra import _set_stream_sink
+        from vertebra._vertebra import set_stream_sink
 
         init_transport()
 
@@ -1390,18 +1392,18 @@ async def test_compile_flattened_mount_spec_streams_with_and_without_root_pipeli
             captured_frames.append((status, flags, headers, body))
             return True
 
-        _set_stream_sink(sink)
+        set_stream_sink(sink)
         try:
-            pipeline = _compile_worker_middleware_pipeline(
+            pipeline = compile_worker_middleware_pipeline(
                 [root_tag],
                 {flat_id: spec},
                 ExceptionDispatchContext(),
                 None,
             )
             submitted: list[Response] = []
-            await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+            await run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
         finally:
-            _set_stream_sink(None)
+            set_stream_sink(None)
 
         assert submitted == []
         header_map = {k.decode().lower(): v.decode() for k, v in captured_frames[0][2]}
@@ -1456,8 +1458,8 @@ async def test_compile_flattened_mount_spec_ancestor_exception_clears_pending_st
 
     spec = compile_flattened_mount_spec(
         entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
@@ -1492,7 +1494,7 @@ def test_raw_response_dispatch_preserves_wire_bytes() -> None:
 
 @pytest.mark.parametrize("data", [(404, "message"), (400, {}, object()), (700, [], b"invalid"), (True, {}, "flag")])
 def test_data_tuple_does_not_override_route_status(data: tuple[Any, ...]) -> None:
-    assert responses._direct_submit_status(data, 201) == 201
+    assert responses.coercion.direct_submit_status(data, 201) == 201
 
 
 async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1504,7 +1506,7 @@ async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(m
 
     plain_values: tuple[object, ...] = ({}, [], "text", b"bytes", Response(200), None)
     for value in plain_values:
-        assert not _handler_spec._is_middleware_awaitable(value)
+        assert not _handler_spec.is_middleware_awaitable(value)
 
     def handler() -> Any:
         return Deferred()
@@ -1512,8 +1514,8 @@ async def test_middleware_awaits_mapping_subclasses_and_skips_plain_containers(m
     async def unexpected_storage(*args: Any, **kwargs: Any) -> None:
         pytest.fail("plain response entered asynchronous storage resolution")
 
-    monkeypatch.setattr(_dispatch, "_resolve_async_storage_for_middleware", unexpected_storage)
-    pipeline = _compile_worker_middleware_pipeline(
+    monkeypatch.setattr(_dispatch, "resolve_async_storage_for_middleware", unexpected_storage)
+    pipeline = compile_worker_middleware_pipeline(
         (), compile_handler_table({1: handler}), ExceptionDispatchContext(), None
     )
     assert bytes((await pipeline(make_request())).body) == b"awaited"
@@ -1566,13 +1568,13 @@ async def test_pending_stream_app_middleware_lifecycle(mode: str, monkeypatch: p
         "submit_stream_frame",
         lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
     )
-    pipeline = _compile_worker_middleware_pipeline(
+    pipeline = compile_worker_middleware_pipeline(
         (_make_stream_middleware(mode, "x-app-mw", "1"),),
         compile_handler_table({1: handler}),
         ExceptionDispatchContext(),
         None,
     )
-    await _run_worker_middleware_request(
+    await run_worker_middleware_request(
         pipeline,
         make_request(handler_id=1, request_id=701),
         ExceptionDispatchContext(),
@@ -1639,13 +1641,13 @@ async def test_pending_stream_route_middleware_lifecycle(
             "submit_stream_frame",
             lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
         )
-        pipeline = _compile_worker_middleware_pipeline(
+        pipeline = compile_worker_middleware_pipeline(
             (_make_stream_middleware("rebuilt", "x-app-mw", "1"),),
             {1: spec},
             ExceptionDispatchContext(),
             None,
         )
-        await _run_worker_middleware_request(
+        await run_worker_middleware_request(
             pipeline,
             make_request(handler_id=1, request_id=702),
             ExceptionDispatchContext(),
@@ -1732,8 +1734,8 @@ async def test_pending_stream_flattened_mount_lifecycle(
     flat_id, entry = next(iter(flattened.items()))
     spec = compile_flattened_mount_spec(
         entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
@@ -1744,14 +1746,14 @@ async def test_pending_stream_flattened_mount_lifecycle(
             "submit_stream_frame",
             lambda _req_id, status, flags, hdrs, chunk: frames.append((status, flags, hdrs, bytes(chunk))),
         )
-        pipeline = _compile_worker_middleware_pipeline(
+        pipeline = compile_worker_middleware_pipeline(
             (_make_stream_middleware("rebuilt", "x-root-mw", "1"),),
             {flat_id: spec},
             ExceptionDispatchContext(),
             None,
         )
         req = Request.from_parts("GET", "/sub/stream", request_id=703, handler_id=flat_id, app=root)
-        await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), responses_out.append)
+        await run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), responses_out.append)
         assert len(created_gens) == 1
         assert created_gens[0].ag_frame is None
         if mode == "rebuilt":
@@ -1844,9 +1846,9 @@ async def test_middleware_wrapping_stream_in_background_response_preserves_strea
         lambda _req_id, st, flags, hdrs, chunk: frames.append((st, flags, hdrs, bytes(chunk))),
     )
     plain_spec = compile_handler_spec(plain_stream_handler)
-    pipeline = _compile_worker_middleware_pipeline((_wrap_bg,), {0: plain_spec}, ExceptionDispatchContext(), None)
+    pipeline = compile_worker_middleware_pipeline((_wrap_bg,), {0: plain_spec}, ExceptionDispatchContext(), None)
     req2 = Request.from_parts("GET", "/bg-stream", request_id=711, handler_id=0, app=app)
-    await _run_worker_middleware_request(pipeline, req2, ExceptionDispatchContext(), responses_out.append)
+    await run_worker_middleware_request(pipeline, req2, ExceptionDispatchContext(), responses_out.append)
     assert responses_out == []
     assert frames and frames[0][0] == 201
     frame_hdrs = {k.lower(): v for k, v in (frames[0][2] or [])}
@@ -1882,8 +1884,8 @@ async def test_nested_mount_middleware_replacing_stream_with_background_response
     flat_id, entry = next(iter(flattened.items()))
     spec = compile_flattened_mount_spec(
         entry,
-        resolve_middlewares=lambda app: worker_mod._resolve_app_middlewares(app, rust_offload_active=False),
-        build_exception_context=lambda app: worker_mod._build_exception_context(
+        resolve_middlewares=lambda app: worker_mod.resolve_app_middlewares(app, rust_offload_active=False),
+        build_exception_context=lambda app: worker_mod.build_exception_context(
             app, getattr(app, "error_handler", None)
         ),
     )
@@ -2177,7 +2179,7 @@ def test_static_async_route_skips_eager_error_stub_on_await_async_item(
         msg = "_AsyncErrorStub must not be allocated eagerly for static routes"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(_dispatch, "_AsyncErrorStub", fail_stub)
+    monkeypatch.setattr(_dispatch, "AsyncErrorStub", fail_stub)
     plan = BatchDispatchPlan(async_native=[(0, make_request(request_id=71, path="/static-ok"), static_spec)])
     results = _collect_with_executor(plan)
     assert len(results) == 1
@@ -3228,9 +3230,9 @@ def test_background_schedulers_capture_and_isolate_contextvars(dispatch_mode: st
     token = _BG_CONTEXT_VAR.set("captured-value")
     try:
         if dispatch_mode == "sync-helper":
-            _run_background_tasks_sync([sync_task, sync_task])
+            run_background_tasks_sync([sync_task, sync_task])
         elif dispatch_mode == "async-helper":
-            asyncio.run(_run_background_tasks_async([async_task, sync_task]))
+            asyncio.run(run_background_tasks_async([async_task, sync_task]))
         elif dispatch_mode == "pool-schedule":
             done = threading.Event()
 
@@ -3240,12 +3242,12 @@ def test_background_schedulers_capture_and_isolate_contextvars(dispatch_mode: st
 
             pool = EventLoopPool(size=1)
             try:
-                _schedule_coros(pool, [_signal_task()])
+                schedule_coros(pool, [_signal_task()])
                 assert done.wait(timeout=2.0)
             finally:
                 pool.stop()
         else:
-            _run_or_schedule_coro(async_task())
+            run_or_schedule_coro(async_task())
         assert _BG_CONTEXT_VAR.get() == "captured-value"
     finally:
         _BG_CONTEXT_VAR.reset(token)
@@ -4051,7 +4053,7 @@ def test_compile_path_extractor_untyped_reuses_path_params_and_falls_back(
     expected_from_path: dict[str, str],
 ) -> None:
     """Untyped path templates return request.path_params directly when complete and fall back to request.path."""
-    extractor = _compile_path_extractor(segments)
+    extractor = compile_path_extractor(segments)
 
     stub = _PathParamsStubRequest(path="/unrelated", path_params=dict(populated_params))
     reused = extractor(cast("Request", stub))
@@ -5541,16 +5543,16 @@ def test_dispatch_submits_topic_subscription_marker(
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/events", b"", request_id=42, handler_id=1)
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         dispatch_batch(partition_batch([req], compiled, []), [])
-        frames = _sse_captured()
+        frames = sse_captured()
         assert [frame["op"] for frame in frames] == ["attach"]
         assert (frames[0]["request_id"], frames[0]["status"]) == (42, expected_status)
         assert frames[0]["headers"] == expected_headers
         assert frames[0]["topic"] == "mcp:s"
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 def test_marker_does_not_enter_stream_iteration() -> None:
@@ -5562,14 +5564,14 @@ def test_marker_does_not_enter_stream_iteration() -> None:
     compiled = compile_handler_table({1: handler})
     req = Request.from_parts("GET", "/events", b"", request_id=3, handler_id=1)
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         dispatch_batch(partition_batch([req], compiled, []), [])
-        frames = _sse_captured()
+        frames = sse_captured()
         assert frames
         assert all(frame["op"] == "attach" for frame in frames)
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 class _OrderStatus(msgspec.Struct, frozen=True, gc=False):
@@ -5713,9 +5715,9 @@ async def test_drive_native_batch_struct_fastpath_and_direct_encoder(
 
     def spy_is_bg(raw: Any) -> bool:
         probed.append(raw)
-        return _is_background_response(raw)
+        return is_background_response(raw)
 
-    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+    monkeypatch.setattr(_dispatch, "is_background_response", spy_is_bg)
 
     async def handler() -> msgspec.Struct:
         return payload
@@ -5773,9 +5775,9 @@ async def test_drive_native_batch_routes_inertia_struct_special_return(
 
     def spy_is_bg(raw: Any) -> bool:
         probed.append(raw)
-        return _is_background_response(raw)
+        return is_background_response(raw)
 
-    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+    monkeypatch.setattr(_dispatch, "is_background_response", spy_is_bg)
     monkeypatch.setattr(_dispatch, "submit_response", submitted.append)
 
     page = InertiaHttpResponse(
@@ -5823,13 +5825,13 @@ async def test_drive_native_batch_routes_background_response_and_subclass(
 
     def spy_is_bg(raw: Any) -> bool:
         probed.append(raw)
-        return _is_background_response(raw)
+        return is_background_response(raw)
 
     def capture_submit(response: Response) -> None:
         events.append(f"submit:{response.request_id}")
         submitted.append(response)
 
-    monkeypatch.setattr(_dispatch, "_is_background_response", spy_is_bg)
+    monkeypatch.setattr(_dispatch, "is_background_response", spy_is_bg)
     monkeypatch.setattr(_dispatch, "submit_response", capture_submit)
 
     def sync_bg() -> None:
@@ -6001,7 +6003,7 @@ async def test_asgi_runner_uses_dispatch_async_and_starlette_state_and_shared_li
     try:
 
         def _worker() -> None:
-            with _enter_shared_lifespan(lifespan_app, loop=loop):
+            with enter_shared_lifespan(lifespan_app, loop=loop):
                 barrier.wait(timeout=5)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -6080,7 +6082,7 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
                 frames.append((req_id, bytes(chunk)))
 
         def _spawn_on_shard(shard_idx: int) -> None:
-            _submit_coerced(
+            submit_coerced(
                 _stream(shard_idx),
                 100 + shard_idx,
                 lambda _resp: None,
@@ -6121,7 +6123,7 @@ def test_per_loop_stream_task_tracking_across_sharded_pool_and_external_loop() -
             yield b"ext-ok"
 
         async def _drive_external() -> None:
-            _submit_coerced(
+            submit_coerced(
                 _ext_stream(),
                 200,
                 lambda _resp: None,

@@ -44,7 +44,6 @@ __all__ = (
     "ValidationException",
     "WebSocketDisconnect",
     "WebSocketException",
-    "_AsyncErrorStub",
     "create_debug_response",
     "create_exception_response",
     "get_exception_handler",
@@ -57,7 +56,7 @@ type AfterExceptionHookHandler = Callable[[Exception, Any], Any]
 type BeforeSendHookHandler = Callable[[Any, Any], Any]
 
 
-class _AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
+class AsyncErrorStub(msgspec.Struct, frozen=True, gc=False):
     """Lightweight request metadata carrier avoiding BatchSnapshot retention across await."""
 
     request_id: int
@@ -270,7 +269,7 @@ class RouteNameCollisionError(ImproperConfigurationError):
     """Raised when two routes are registered with the same explicit route name."""
 
 
-class _UnrenderableMediaTypeError(ImproperConfigurationError):
+class UnrenderableMediaTypeError(ImproperConfigurationError):
     """Raised when a handler result cannot be encoded under the route's declared media type."""
 
     response_content_type: str
@@ -306,7 +305,7 @@ def get_exception_handler(
 
 
 def create_exception_response(
-    request: "Request | _AsyncErrorStub | None",
+    request: "Request | AsyncErrorStub | None",
     exc: Exception,
     *,
     debug: bool = False,
@@ -334,7 +333,7 @@ def create_exception_response(
     if debug:
         return create_debug_response(request, exc)
     content_type = "application/json"
-    if isinstance(exc, _UnrenderableMediaTypeError):
+    if isinstance(exc, UnrenderableMediaTypeError):
         base_media_type = exc.response_content_type.split(";", 1)[0].strip().lower()
         if base_media_type in {"text/plain", "application/json"} or base_media_type.endswith("+json"):
             content_type = exc.response_content_type
@@ -348,7 +347,7 @@ def create_exception_response(
 
 
 def create_debug_response(
-    request: "Request | _AsyncErrorStub | None",
+    request: "Request | AsyncErrorStub | None",
     exc: Exception,
 ) -> Response:
     """Build a plain-traceback debug response formatted as text/plain or application/json."""
@@ -403,7 +402,7 @@ def _default_status_phrase(status_code: int) -> str:
         return ""
 
 
-def _extract_request_id(request: "Request | _AsyncErrorStub | None") -> int:
+def _extract_request_id(request: "Request | AsyncErrorStub | None") -> int:
     """Extract an integer request identifier from request, defaulting to 0 when absent."""
     return request.request_id if request is not None else 0
 

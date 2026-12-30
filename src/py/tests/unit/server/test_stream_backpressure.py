@@ -21,11 +21,11 @@ from vertebra._vertebra import (
 from vertebra.cli.launch import ServerLaunchEnv, server_options
 from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware.pipeline import NextHandler
-from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, _run_worker_middleware_request
+from vertebra.server.dispatch.batch import compile_worker_middleware_pipeline, run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import compile_handler_table
-from vertebra.server.responses import _stream_async_iterable
 from vertebra.server.responses import streaming as streaming_mod
+from vertebra.server.responses.streaming import _stream_async_iterable
 
 
 @pytest.mark.parametrize(
@@ -101,11 +101,11 @@ async def test_stream_async_iterable_waits_for_shm_credit_before_pulling_next_it
     def fake_unregister(request_id: int) -> None:
         assert request_id == 42
 
-    monkeypatch.setattr(streaming_mod, "_is_shm_transport", lambda: True)
-    monkeypatch.setattr(streaming_mod, "_stream_register_async", fake_register)
-    monkeypatch.setattr(streaming_mod, "_stream_wait_credit", fake_wait_credit)
-    monkeypatch.setattr(streaming_mod, "_stream_unregister", fake_unregister)
-    monkeypatch.setattr(streaming_mod, "_stream_is_closed", lambda _rid: False)
+    monkeypatch.setattr(streaming_mod, "is_shm_transport", lambda: True)
+    monkeypatch.setattr(streaming_mod, "stream_register_async", fake_register)
+    monkeypatch.setattr(streaming_mod, "stream_wait_credit", fake_wait_credit)
+    monkeypatch.setattr(streaming_mod, "stream_unregister", fake_unregister)
+    monkeypatch.setattr(streaming_mod, "stream_is_closed", lambda _rid: False)
     monkeypatch.setattr(streaming_mod, "submit_stream_frame", fake_submit)
 
     async def _gen() -> AsyncIterator[bytes]:
@@ -165,11 +165,11 @@ async def test_stream_async_iterable_cancel_closes_generator_and_respects_peer_c
     ) -> None:
         frames.append(flags)
 
-    monkeypatch.setattr(streaming_mod, "_is_shm_transport", lambda: True)
-    monkeypatch.setattr(streaming_mod, "_stream_register_async", lambda _r, _l, _t: None)
-    monkeypatch.setattr(streaming_mod, "_stream_wait_credit", lambda _r, _l: None)
-    monkeypatch.setattr(streaming_mod, "_stream_unregister", lambda _r: None)
-    monkeypatch.setattr(streaming_mod, "_stream_is_closed", lambda _r: peer_closed)
+    monkeypatch.setattr(streaming_mod, "is_shm_transport", lambda: True)
+    monkeypatch.setattr(streaming_mod, "stream_register_async", lambda _r, _l, _t: None)
+    monkeypatch.setattr(streaming_mod, "stream_wait_credit", lambda _r, _l: None)
+    monkeypatch.setattr(streaming_mod, "stream_unregister", lambda _r: None)
+    monkeypatch.setattr(streaming_mod, "stream_is_closed", lambda _r: peer_closed)
     monkeypatch.setattr(streaming_mod, "submit_stream_frame", fake_submit)
 
     async def _gen() -> AsyncIterator[bytes]:
@@ -223,11 +223,9 @@ async def test_cancelled_middleware_wrapped_stream_closes_async_generator() -> N
         await asyncio.sleep(10.0)
         return resp
 
-    pipeline = _compile_worker_middleware_pipeline([holding_mw], compiled, ExceptionDispatchContext(), None)
+    pipeline = compile_worker_middleware_pipeline([holding_mw], compiled, ExceptionDispatchContext(), None)
     req = Request.from_parts("GET", "/slow-stream", handler_id=hid, request_id=913)
-    task = asyncio.create_task(
-        _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), lambda _: None)
-    )
+    task = asyncio.create_task(run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), lambda _: None))
     await asyncio.wait_for(entered_mw.wait(), timeout=2.0)
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):

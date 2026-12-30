@@ -16,7 +16,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.guards import GuardChain, GuardProtocol
 from vertebra.agent.core.schema import (
-    _TASK_SUPPORT_VALUES,
+    TASK_SUPPORT_VALUES,
     ConfirmationPredicate,
     IconDescriptor,
     SchemaBuilder,
@@ -87,8 +87,8 @@ def mcp_tool(
     validated_timeout = (
         require_positive_finite(timeout_seconds, "timeout_seconds") if timeout_seconds is not None else None
     )
-    if task_support is not None and task_support not in _TASK_SUPPORT_VALUES:
-        msg = f"Invalid task_support value {task_support!r}; expected one of {sorted(_TASK_SUPPORT_VALUES)}"
+    if task_support is not None and task_support not in TASK_SUPPORT_VALUES:
+        msg = f"Invalid task_support value {task_support!r}; expected one of {sorted(TASK_SUPPORT_VALUES)}"
         raise ValueError(msg)
     resolved_name = name.strip() if isinstance(name, str) and name.strip() else None
     normalized_icons = coerce_icons(icons)

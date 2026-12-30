@@ -12,7 +12,7 @@ from vertebra.server.dispatch.batch import (
 )
 from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.mounts.spec import instantiate_mount_runners
 from vertebra.server.protocols.asgi.queues import AsgiResponse
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.detect import detect_interface
@@ -161,7 +161,7 @@ def test_instantiate_mount_runners_auto_detection_wsgi() -> None:
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         return []
 
-    result = _instantiate_mount_runners([("/wsgi", wsgi_app, "auto")])
+    result = instantiate_mount_runners([("/wsgi", wsgi_app, "auto")])
     assert result[0][2] == "wsgi"
 
 
@@ -169,12 +169,12 @@ def test_instantiate_mount_runners_auto_detection_asgi() -> None:
     async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         pass
 
-    result = _instantiate_mount_runners([("/asgi", asgi_app, "auto")])
+    result = instantiate_mount_runners([("/asgi", asgi_app, "auto")])
     assert result[0][2] == "asgi"
 
 
 def test_instantiate_mount_runners_explicit_protocol_preserved() -> None:
-    result = _instantiate_mount_runners([("/x", lambda: None, "wsgi")])
+    result = instantiate_mount_runners([("/x", lambda: None, "wsgi")])
     assert result[0][2] == "wsgi"
 
 

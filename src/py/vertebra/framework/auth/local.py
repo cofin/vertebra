@@ -48,40 +48,24 @@ from vertebra.framework.security.operations import (
     REGISTRATION,
     OperationRateLimitGuard,
     RateLimited,
-    _check_rate_limit,
+    check_rate_limit,
 )
 from vertebra.framework.security.policy import Authenticated, InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
-from vertebra.framework.security.refresh_tokens import _resolve_amr, _resolve_auth_time
-from vertebra.framework.security.revocation import (
-    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
-)
+from vertebra.framework.security.refresh_tokens import resolve_amr, resolve_auth_time
+from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
     SecurityEpochStore,
 )
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _decode_b64url as decode_b64url,
-)
-from vertebra.framework.security.revocation import (
-    _encode_b64url as encode_b64url,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_claim_text as is_strict_claim_text,
-)
-from vertebra.framework.security.revocation import (
-    _new_event_id as new_event_id,
-)
-from vertebra.framework.security.revocation import (
-    _utc_now as utc_now,
-)
-from vertebra.framework.security.revocation import (
-    _valid_security_epoch as valid_security_epoch,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import decode_b64url as decode_b64url
+from vertebra.framework.security.revocation import encode_b64url as encode_b64url
+from vertebra.framework.security.revocation import is_strict_claim_text as is_strict_claim_text
+from vertebra.framework.security.revocation import new_event_id as new_event_id
+from vertebra.framework.security.revocation import utc_now as utc_now
+from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import CapacityLimiter, run_sync
@@ -550,7 +534,7 @@ class LocalAccessTokenIssuer:
             return InvalidCredentials()
         effective_epoch = account.security_epoch if security_epoch is None else security_epoch
         _validate_security_epoch(effective_epoch)
-        amr_values = _resolve_amr(evidence)
+        amr_values = resolve_amr(evidence)
         trait_values = sorted(trait.value for trait in evidence.traits) if evidence is not None else []
         return self._sign_claims_payload(
             subject=account.account_id,
@@ -668,7 +652,7 @@ class LocalAccessTokenIssuer:
         if not is_strict_claim_text(jti):
             return VerificationUnavailable()
         expires_at = issued_at + self._lifetime
-        auth_time = _resolve_auth_time(evidence, fallback=issued_at)
+        auth_time = resolve_auth_time(evidence, fallback=issued_at)
         payload: dict[str, Any] = {
             "iss": self._issuer,
             "aud": self._audience,
@@ -914,12 +898,12 @@ class LocalAuthService:
         except (TypeError, UnicodeError, ValueError):
             normalized = ""
         if not normalized:
-            limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
+            limited = await check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=None)
             if limited is not None:
                 return limited
             await _verify_password(self._hasher, password, None)
             return InvalidCredentials()
-        limited = await _check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=normalized)
+        limited = await check_rate_limit(self._rate_limits, LOGIN, client_key=client_key, identifier=normalized)
         if limited is not None:
             return limited
         try:
@@ -1022,7 +1006,7 @@ class LocalAuthService:
     ) -> PasswordReauthenticationProof | InvalidCredentials | RateLimited | VerificationUnavailable:
         """Verify the current password for ``account_id`` and issue a short-lived reauthentication proof."""
         occurred_at = aware_utc(self._clock() if now is None else now)
-        limited = await _check_rate_limit(
+        limited = await check_rate_limit(
             self._rate_limits, PASSWORD_VERIFY, client_key=client_key, identifier=account_id
         )
         if limited is not None:
@@ -1273,7 +1257,7 @@ def _normalize_amr(amr: Sequence[str], evidence: AuthenticationEvidence | None) 
             msg = "amr entries must be non-empty whitespace-free text"
             raise ValueError(msg)
         return items
-    return _resolve_amr(evidence)
+    return resolve_amr(evidence)
 
 
 def _merge_traits(traits: AbstractSet[AssuranceTrait], evidence: AuthenticationEvidence | None) -> list[str]:

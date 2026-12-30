@@ -16,19 +16,19 @@ from vertebra._vertebra import (
 from vertebra.db.arrow import ArrowCursor
 from vertebra.db.driver.capabilities import AsyncPipelineCapable, SyncPipelineCapable
 from vertebra.db.rls import TenantPredicate
-from vertebra.extensions.sqlspec.driver._helpers import (
+from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.contexts import DriverAsyncCursorContext, DriverSyncCursorContext
+from vertebra.extensions.sqlspec.driver.helpers import (
     callable_accepts_param,
     is_google_api_exception,
     map_native_database_exception,
 )
-from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
-from vertebra.extensions.sqlspec.driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import MissingDependencyError
-from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
 from vertebra.utils.serializers import TypeCodecRegistry, decode_json
 from vertebra.utils.type_guards import is_typed_dict
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 try:
     from sqlspec import SQLResult, StackResult, StatementStack
@@ -82,11 +82,7 @@ from vertebra.extensions.sqlspec.driver.projection import (
     wire_response,
 )
 
-__all__ = (
-    "BaseAsyncDriver",
-    "BaseSyncDriver",
-    "_arrow_cursor_to_pyarrow",
-)
+__all__ = ("BaseAsyncDriver", "BaseSyncDriver")
 
 type ExceptionMapper = Callable[[BaseException], Exception | None]
 
@@ -414,7 +410,7 @@ class BaseSyncDriver(SyncProjection):
 
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Return a native cursor context opening one cursor on `connection`."""
-        return _DriverSyncCursorContext(connection)
+        return DriverSyncCursorContext(connection)
 
     def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement against the Vertebra native cursor."""
@@ -1401,7 +1397,7 @@ class BaseAsyncDriver(AsyncProjection):
 
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Return a native async cursor context opening one cursor on `connection`."""
-        return _DriverAsyncCursorContext(connection)
+        return DriverAsyncCursorContext(connection)
 
     async def dispatch_execute(self, cursor: Any, statement: SQL) -> ExecutionResult:
         """Execute a single compiled statement asynchronously against the Vertebra native cursor."""
@@ -2246,7 +2242,7 @@ class _DriverAsyncRowSource:
         self._iterator = None
 
 
-def _arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
+def arrow_cursor_to_pyarrow(arrow_cursor: Any, return_format: str) -> tuple[Any, int]:
     """Convert a native ``ArrowCursor`` or PyArrow table into the requested SQLSpec Arrow payload."""
     return BaseSyncDriver._coerce_arrow_payload(
         arrow_cursor,

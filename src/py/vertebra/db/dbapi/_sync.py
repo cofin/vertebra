@@ -260,7 +260,7 @@ NCLOB: Final[_DBAPITypeObject] = _DBAPITypeObject("NCLOB", str, "NCLOB")
 FIXED_CHAR: Final[_DBAPITypeObject] = _DBAPITypeObject("FIXED_CHAR", str, "CHAR", "NCHAR", "FIXED_CHAR")
 
 
-class _BaseDBAPIConnection[TDriver]:
+class BaseDBAPIConnection[TDriver]:
     """Shared PEP 249 connection state, property accessors, and lazy cursor binding."""
 
     __slots__ = (
@@ -421,7 +421,7 @@ class _BaseDBAPIConnection[TDriver]:
             raise InterfaceError("Cannot operate on a closed connection.")
 
 
-class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
+class SyncDBAPIConnection(BaseDBAPIConnection[SyncSQLDriverProtocol]):
     """Standalone synchronous PEP 249 connection backed by Vertebra native drivers."""
 
     __slots__ = ("_aggregates", "_collations", "_functions", "cursor")
@@ -612,7 +612,7 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         lease_managed: bool,
     ) -> tuple[Any, bool]:
         """Construct or acquire a synchronous driver for config inside PEP 249 error translation."""
-        return _build_dbapi_driver(
+        return build_dbapi_driver(
             config,
             broker=broker,
             share_pool=share_pool,
@@ -621,7 +621,7 @@ class SyncDBAPIConnection(_BaseDBAPIConnection[SyncSQLDriverProtocol]):
         )
 
 
-class _BaseDBAPIModule:
+class BaseDBAPIModule:
     """Shared PEP 249 DBAPI 2.0 module descriptor attributes and URL extraction."""
 
     apilevel: str = "2.0"
@@ -673,11 +673,11 @@ class _BaseDBAPIModule:
             url_arg = args[0]
         elif "url" in kwargs:
             url_arg = kwargs.pop("url")
-        _require_connect_url(url_arg, kwargs)
+        require_connect_url(url_arg, kwargs)
         return url_arg
 
 
-class SyncDBAPIModule(_BaseDBAPIModule):
+class SyncDBAPIModule(BaseDBAPIModule):
     """Standalone synchronous PEP 249 DBAPI 2.0 module descriptor."""
 
     def connect(self, *args: Any, **kwargs: Any) -> SyncDBAPIConnection:
@@ -685,7 +685,7 @@ class SyncDBAPIModule(_BaseDBAPIModule):
         return SyncDBAPIConnection(self._extract_connect_url(args, kwargs), **kwargs)
 
 
-def _require_connect_url(url: str | BaseDatabaseConfig | None, kwargs: Mapping[str, Any]) -> None:
+def require_connect_url(url: str | BaseDatabaseConfig | None, kwargs: Mapping[str, Any]) -> None:
     """Validate that either a non-empty URL/config or a pre-built driver was provided."""
     if not isinstance(url, BaseDatabaseConfig) and (not url or not str(url).strip()) and "driver" not in kwargs:
         raise InterfaceError("A non-empty database connection URL is required.")
@@ -706,7 +706,7 @@ def _build_driver_for_config(
     return build_fn(registry)
 
 
-def _build_dbapi_driver(
+def build_dbapi_driver(
     config: AnyDatabaseConfig | BaseDatabaseConfig,
     *,
     broker: Any,
@@ -735,7 +735,7 @@ def _build_dbapi_driver(
 
 def connect(url: str | BaseDatabaseConfig | None = None, **kwargs: Any) -> SyncDBAPIConnection:
     """Open a standalone synchronous PEP 249 DB-API connection."""
-    _require_connect_url(url, kwargs)
+    require_connect_url(url, kwargs)
     return SyncDBAPIConnection(url, **kwargs)
 
 

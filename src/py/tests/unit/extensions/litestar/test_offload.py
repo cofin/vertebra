@@ -14,12 +14,12 @@ from vertebra.extensions.litestar.offload import (
     CorsOffloadSpec,
     OffloadPlan,
     OpenApiOffloadSpec,
-    _get_handler_guards,
-    _get_handler_middleware,
-    _get_handler_opt,
     evaluate_cors_preflight,
     evaluate_cors_response_headers,
     evaluate_openapi_cache_request,
+    get_handler_guards,
+    get_handler_middleware,
+    get_handler_opt,
     offload_middlewares,
 )
 from vertebra.utils.module_loader import import_optional
@@ -431,9 +431,9 @@ def test_v3_flattened_handler_skips_deprecated_resolve_methods_and_filters_compr
     v3_handler = _FlattenedV3Handler()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert _get_handler_guards(v3_handler) == ("g1",)
-        assert _get_handler_middleware(v3_handler) == ("m1",)
-        assert _get_handler_opt(v3_handler) == {"fast": True}
+        assert get_handler_guards(v3_handler) == ("g1",)
+        assert get_handler_middleware(v3_handler) == ("m1",)
+        assert get_handler_opt(v3_handler) == {"fast": True}
     assert caught == []
 
     @get("/custom-codec", sync_to_thread=False)
@@ -474,7 +474,7 @@ def test_v2_inplace_resolve_opts_and_v3_zstd_compress_level_extraction() -> None
             self.opt = merged
 
     v2_handler = _V2InPlaceOptsHandler()
-    assert _get_handler_opt(v2_handler) == {"exclude_from_compression": True}
+    assert get_handler_opt(v2_handler) == {"exclude_from_compression": True}
 
     v2_app = SimpleNamespace(
         compression_config=SimpleNamespace(
@@ -518,22 +518,22 @@ def test_is_default_local_filesystem_rejects_non_local_adapters() -> None:
     """FileSystemAdapter wrapping non-local filesystems must never be treated as a default local filesystem."""
     from litestar.file_system import BaseLocalFileSystem, FileSystemAdapter
 
-    from vertebra.extensions.litestar.offload import _is_default_local_filesystem
+    from vertebra.extensions.litestar.offload import is_default_local_filesystem
     from vertebra.extensions.litestar.store import ObjectStoreFileSystemAdapter
 
-    assert _is_default_local_filesystem(None) is True
-    assert _is_default_local_filesystem(BaseLocalFileSystem()) is True
-    assert _is_default_local_filesystem(FileSystemAdapter(BaseLocalFileSystem())) is True
+    assert is_default_local_filesystem(None) is True
+    assert is_default_local_filesystem(BaseLocalFileSystem()) is True
+    assert is_default_local_filesystem(FileSystemAdapter(BaseLocalFileSystem())) is True
 
     obj_fs = ObjectStoreFileSystemAdapter("memory://")
-    assert _is_default_local_filesystem(obj_fs) is False
-    assert _is_default_local_filesystem(FileSystemAdapter(cast("Any", obj_fs))) is False
+    assert is_default_local_filesystem(obj_fs) is False
+    assert is_default_local_filesystem(FileSystemAdapter(cast("Any", obj_fs))) is False
 
     class _CustomSubFS(BaseLocalFileSystem):
         pass
 
-    assert _is_default_local_filesystem(_CustomSubFS()) is False
-    assert _is_default_local_filesystem(FileSystemAdapter(_CustomSubFS())) is False
+    assert is_default_local_filesystem(_CustomSubFS()) is False
+    assert is_default_local_filesystem(FileSystemAdapter(_CustomSubFS())) is False
 
 
 def test_static_and_openapi_offload_skip_hooks_disabled_endpoints_and_guards(
@@ -602,7 +602,7 @@ def test_static_and_openapi_offload_skip_hooks_disabled_endpoints_and_guards(
 )
 def test_is_default_local_filesystem_v3_wrappers_and_keys(fs_kind: str, expected: bool) -> None:
     """String registry keys fail closed and Litestar 3 Fsspec wrappers unwrap cleanly with cycle protection."""
-    from vertebra.extensions.litestar.offload import _is_default_local_filesystem
+    from vertebra.extensions.litestar.offload import is_default_local_filesystem
 
     class FsspecSyncWrapper:
         __module__ = "litestar.file_system"
@@ -642,7 +642,7 @@ def test_is_default_local_filesystem_v3_wrappers_and_keys(fs_kind: str, expected
         first.wrapped_fs = second
         fs = first
 
-    assert _is_default_local_filesystem(fs) is expected
+    assert is_default_local_filesystem(fs) is expected
 
 
 @pytest.mark.parametrize(

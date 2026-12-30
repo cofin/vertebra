@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
-from vertebra.db.driver.change_stream import _BaseChangeStreamSource
+from vertebra.db.driver.change_stream import BaseChangeStreamSource
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import decode_json
 from vertebra.utils.text import validate_identifier
@@ -76,7 +76,7 @@ class SpannerChangeStreamRecord(FrozenBaseStruct, frozen=True, kw_only=True):
     """Child partitions emitted during split or merge topology changes."""
 
 
-class _BaseSpannerChangeStreamSource[DriverT](_BaseChangeStreamSource[DriverT]):
+class _BaseSpannerChangeStreamSource[DriverT](BaseChangeStreamSource[DriverT]):
     """Cloud Spanner Change Stream reader base with dynamic child-partition scheduling and ``ObjectStore`` spill."""
 
     __slots__ = (

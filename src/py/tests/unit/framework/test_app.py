@@ -38,7 +38,7 @@ from vertebra.di import (
     TypeDependency,
 )
 from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
-from vertebra.framework.app import HandlerInfo, State, _make_handler_id
+from vertebra.framework.app import HandlerInfo, State
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
@@ -71,6 +71,7 @@ from vertebra.framework.stores import MemoryStore
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
 from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.testing import SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into, encode_json_bytes
@@ -85,7 +86,7 @@ from vertebra.utils.serializers import decode_grpc_frame, encode_grpc_frame_into
     ids=["same-method-and-path", "method-normalized-to-upper"],
 )
 def test_handler_id_stability_equal(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
-    assert _make_handler_id(*lhs) == _make_handler_id(*rhs)
+    assert make_handler_id(*lhs) == make_handler_id(*rhs)
 
 
 @pytest.mark.parametrize(
@@ -98,11 +99,11 @@ def test_handler_id_stability_equal(lhs: tuple[str, str], rhs: tuple[str, str]) 
     ids=["different-method", "different-path", "case-sensitive-path"],
 )
 def test_handler_id_stability_distinct(lhs: tuple[str, str], rhs: tuple[str, str]) -> None:
-    assert _make_handler_id(*lhs) != _make_handler_id(*rhs)
+    assert make_handler_id(*lhs) != make_handler_id(*rhs)
 
 
 def test_handler_id_stability_path_normalized_via_app_route() -> None:
-    """Path normalization happens in Vertebra._route, not _make_handler_id."""
+    """Path normalization happens in Vertebra._route, not make_handler_id."""
     app = Vertebra()
 
     @app.get("ping")
@@ -110,18 +111,18 @@ def test_handler_id_stability_path_normalized_via_app_route() -> None:
         return "ok"
 
     assert app.routes[0].path == "/ping"
-    expected_id = _make_handler_id("GET", "/ping")
+    expected_id = make_handler_id("GET", "/ping")
     assert expected_id in app.handler_index
 
 
 def test_handler_id_stability_result_fits_uint64() -> None:
-    value = _make_handler_id("GET", "/x")
+    value = make_handler_id("GET", "/x")
     assert 0 <= value < 2**64
 
 
 def test_handler_id_stability_routing_module_handler_id_matches() -> None:
     """handler_id() from routing module must produce identical values."""
-    assert handler_id("GET", "/ping") == _make_handler_id("GET", "/ping")
+    assert handler_id("GET", "/ping") == make_handler_id("GET", "/ping")
 
 
 def test_vertebra_app_route_registration_get_decorator_registers_route() -> None:
@@ -159,7 +160,7 @@ def test_vertebra_app_route_registration_handler_index_populated() -> None:
     def hello() -> str:
         return "world"
 
-    expected_id = _make_handler_id("GET", "/hello")
+    expected_id = make_handler_id("GET", "/hello")
     assert expected_id in app.handler_index
     info = app.handler_index[expected_id]
     assert isinstance(info, HandlerInfo)
@@ -241,7 +242,7 @@ def test_duplicate_route_rejected_on_overlapping_method_of_multi_method_handler(
             return "both"
 
     assert [(r.method, r.path) for r in app.routes] == [("POST", "/items")]
-    assert _make_handler_id("GET", "/items") not in app._handlers
+    assert make_handler_id("GET", "/items") not in app._handlers
 
 
 def test_duplicate_route_rejected_immediately_after_construction() -> None:
@@ -350,7 +351,7 @@ def test_vertebra_app_route_registration_handlers_dict_populated() -> None:
     def test_handler() -> str:
         return "ok"
 
-    expected_id = _make_handler_id("GET", "/test")
+    expected_id = make_handler_id("GET", "/test")
     assert expected_id in app._handlers
     assert app._handlers[expected_id]() == test_handler() == "ok"
     assert app.routes[0].handler is test_handler
@@ -613,7 +614,7 @@ def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch:
     prod_app = Vertebra()
     assert prod_app.debug is False
     assert prod_app.ensure_dev_welcome_route() is False
-    assert _make_handler_id("GET", "/") not in prod_app.handler_index
+    assert make_handler_id("GET", "/") not in prod_app.handler_index
 
     dev_app = Vertebra(debug=True)
 
@@ -627,7 +628,7 @@ def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch:
     assert len(dev_app.routes) == 1
     assert dev_app.routes[0].path == "/health"
 
-    root_id = _make_handler_id("GET", "/")
+    root_id = make_handler_id("GET", "/")
     assert root_id in dev_app.handler_index
     assert dev_app.handler_index[root_id].path == "/"
     assert root_id in dev_app._handlers
@@ -654,7 +655,7 @@ def test_app_debug_flag_and_ensure_dev_welcome_route_unclaimed_root(monkeypatch:
 def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify user '/' routes and root mounts preempt or evict the synthetic dev welcome route."""
     monkeypatch.delenv("VERTEBRA_DEV", raising=False)
-    root_id = _make_handler_id("GET", "/")
+    root_id = make_handler_id("GET", "/")
 
     app_with_root = Vertebra(debug=True)
 
@@ -694,8 +695,8 @@ def test_app_ensure_dev_welcome_route_respects_user_root_route_and_mount(monkeyp
 
     assert root_id in app_late_post._handlers
     assert app_late_post.ensure_dev_welcome_route() is True
-    assert _make_handler_id("POST", "/") in app_late_post._handlers
-    assert _make_handler_id("GET", "/health") in app_late_post._handlers
+    assert make_handler_id("POST", "/") in app_late_post._handlers
+    assert make_handler_id("GET", "/health") in app_late_post._handlers
 
     app_late_any = Vertebra(debug=True)
     assert app_late_any.ensure_dev_welcome_route() is True
@@ -726,7 +727,7 @@ def test_app_enable_docs_serves_html_for_docs_routes(docs_path: str) -> None:
     """Verify Vertebra.enable_docs() registers HTML doc routes for /docs and /swagger."""
     app = Vertebra(debug=True)
     app.enable_docs()
-    docs_id = _make_handler_id("GET", docs_path)
+    docs_id = make_handler_id("GET", docs_path)
     docs_resp = app._handlers[docs_id]()
     assert isinstance(docs_resp, Response)
     assert docs_resp.status == 200
@@ -1073,7 +1074,7 @@ def test_imperative_plugin_register_expands_children_and_replays_receive_route()
 def _guarded_route_status(app: Vertebra) -> int:
     """Dispatch GET /guarded through the compiled handler table and return the response status."""
     compiled = compile_handler_table(app._handlers)
-    request = Request.from_parts("GET", "/guarded", b"", handler_id=_make_handler_id("GET", "/guarded"), request_id=1)
+    request = Request.from_parts("GET", "/guarded", b"", handler_id=make_handler_id("GET", "/guarded"), request_id=1)
     with NativeSink() as sink:
         dispatch_batch(partition_batch([request], compiled, []), [])
         submitted = sink.responses
@@ -1162,10 +1163,10 @@ def test_vertebra_openapi_config_enables_docs_and_uses_vertebra_qualnames() -> N
     app = Vertebra(openapi_config=cfg)
 
     assert app.openapi_config is cfg
-    schema_id = _make_handler_id("GET", cfg.schema_path)
+    schema_id = make_handler_id("GET", cfg.schema_path)
     assert schema_id in app.handler_index
     assert app.handler_index[schema_id].handler_name == "Vertebra.openapi_schema"
-    docs_id = _make_handler_id("GET", cfg.scalar.path)
+    docs_id = make_handler_id("GET", cfg.scalar.path)
     assert app.handler_index[docs_id].handler_name.startswith("Vertebra.docs_")
 
     @query()
@@ -1173,7 +1174,7 @@ def test_vertebra_openapi_config_enables_docs_and_uses_vertebra_qualnames() -> N
         return "pong"
 
     app.register(ping_rpc)
-    rpc_id = _make_handler_id("POST", "/_rpc/ping_rpc")
+    rpc_id = make_handler_id("POST", "/_rpc/ping_rpc")
     assert app.handler_index[rpc_id].handler_name == "Vertebra.rpc_ping_rpc"
 
 
@@ -1194,7 +1195,7 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
 
     app.register(echo_rpc)
 
-    json_handler = app._handlers[_make_handler_id("POST", "/_rpc/echo_rpc")]
+    json_handler = app._handlers[make_handler_id("POST", "/_rpc/echo_rpc")]
     json_req = Request.from_parts(
         "POST",
         "/_rpc/echo_rpc",
@@ -1204,7 +1205,7 @@ async def test_mounted_rpc_http_handler_supports_json_and_grpc_native_requests()
     )
     assert await json_handler(json_req) == EchoOutput(reply="echo:hi")
 
-    grpc_handler = app._handlers[_make_handler_id("POST", "/vertebra.rpc.ProcedureService/echo_rpc")]
+    grpc_handler = app._handlers[make_handler_id("POST", "/vertebra.rpc.ProcedureService/echo_rpc")]
     grpc_frame = bytes(encode_grpc_frame_into(EchoInput(message="hello"), format="application/grpc+json"))
     grpc_req = Request.from_parts(
         "POST",
@@ -1485,7 +1486,7 @@ def test_app_query_registers_route_populates_handler_index_and_rejects_duplicate
     assert app.routes[0].method == "QUERY"
     assert app.routes[0].path == "/search"
 
-    expected_id = _make_handler_id("QUERY", "/search")
+    expected_id = make_handler_id("QUERY", "/search")
     assert expected_id in app.handler_index
     info = app.handler_index[expected_id]
     assert isinstance(info, HandlerInfo)
@@ -1562,8 +1563,8 @@ def test_app_debug_setter_refreshes_bound_hooks_and_live_test_client() -> None:
         await socket.accept()
         await socket.close()
 
-    http_id = _make_handler_id("GET", "/boom")
-    ws_id = _make_handler_id("WEBSOCKET", "/ws")
+    http_id = make_handler_id("GET", "/boom")
+    ws_id = make_handler_id("WEBSOCKET", "/ws")
     initial_http_route = app.routes[0]
 
     assert app.debug is False
@@ -1608,7 +1609,7 @@ def test_response_cache_config_store_provisioning_and_uncached_isolation() -> No
 
     assert uncached_app.response_cache_config is None
     assert "response_cache" not in uncached_app.stores
-    plain_hid = _make_handler_id("GET", "/plain")
+    plain_hid = make_handler_id("GET", "/plain")
     assert not hasattr(uncached_app._handlers[plain_hid], "__vertebra_response_cache__")
 
     cfg = ResponseCacheConfig(store="custom_cache", default_expiration=120)
@@ -1641,8 +1642,8 @@ def test_route_cache_auto_provisions_default_store_and_compiled_metadata() -> No
         return "uncached"
 
     assert isinstance(app.stores["response_cache"], MemoryStore)
-    cached_hid = _make_handler_id("GET", "/cached")
-    uncached_hid = _make_handler_id("GET", "/uncached")
+    cached_hid = make_handler_id("GET", "/cached")
+    uncached_hid = make_handler_id("GET", "/uncached")
     cache_meta = getattr(app._handlers[cached_hid], "__vertebra_response_cache__", None)
     assert isinstance(cache_meta, CompiledRouteCache)
     assert cache_meta.store is app.stores["response_cache"]
@@ -1687,7 +1688,7 @@ def test_standalone_decorators_propagate_cache_settings_through_router(
     assert registered.path == "/api/items"
     assert registered.cache == CACHE_FOREVER
     assert registered.cache_key_builder is custom_key
-    hid = _make_handler_id(expected_method, "/api/items")
+    hid = make_handler_id(expected_method, "/api/items")
     meta = getattr(app._handlers[hid], "__vertebra_response_cache__", None)
     assert isinstance(meta, CompiledRouteCache)
     assert meta.key_builder is custom_key

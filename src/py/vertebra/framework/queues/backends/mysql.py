@@ -3,15 +3,12 @@
 from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
 from vertebra.db.adapters.mysql.config import MySQLConfig
 from vertebra.db.adapters.mysql.queue import (
-    _ENTRY_SELECT_COLUMNS,
+    ENTRY_SELECT_COLUMNS,
     AsyncMySQLQueueStore,
+    BaseMySQLQueueStore,
     SyncMySQLQueueStore,
-    _BaseMySQLQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 
 __all__ = (
@@ -22,12 +19,12 @@ __all__ = (
 
 MYSQL_QUEUE_DDL = "\n".join(
     stmt.strip() + ";"
-    for stmt in _BaseMySQLQueueStore._schema_statements("vertebra_queue_jobs")
+    for stmt in BaseMySQLQueueStore._schema_statements("vertebra_queue_jobs")
     if not stmt.lstrip().startswith("ALTER ")
 )
 
 CLAIM_MYSQL_JOBS_SQL = f"""
-SELECT {_ENTRY_SELECT_COLUMNS}
+SELECT {ENTRY_SELECT_COLUMNS}
 FROM vertebra_queue_jobs
 WHERE queue IN (?)
   AND (
@@ -40,7 +37,7 @@ FOR UPDATE SKIP LOCKED
 """
 
 
-class MySQLQueueBackend(_SqlQueueBackendBase[AsyncMySQLQueueStore, SyncMySQLQueueStore]):
+class MySQLQueueBackend(SqlQueueBackendBase[AsyncMySQLQueueStore, SyncMySQLQueueStore]):
     """MySQL and MariaDB queue backend using FOR UPDATE SKIP LOCKED over native stores."""
 
     __slots__ = ("_mysql_config",)

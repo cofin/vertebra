@@ -68,7 +68,7 @@ type ToolExposure = Literal["mcp", "webmcp", "a2a"]
 type ToolTaskSupport = Literal["forbidden", "optional", "required"]
 type ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
-_TASK_SUPPORT_VALUES: frozenset[str] = frozenset({"forbidden", "optional", "required"})
+TASK_SUPPORT_VALUES: frozenset[str] = frozenset({"forbidden", "optional", "required"})
 DEFAULT_TOOL_EXPOSURE: frozenset[ToolExposure] = frozenset({"mcp", "a2a"})
 STRIP_TYPE_NAMES: frozenset[str] = frozenset(
     {
@@ -257,8 +257,8 @@ class ToolSpec(FrozenBaseStruct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None:
             require_positive_finite(self.timeout_seconds, "ToolSpec.timeout_seconds")
-        if self.task_support is not None and self.task_support not in _TASK_SUPPORT_VALUES:
-            msg = f"Invalid ToolSpec.task_support {self.task_support!r}; expected one of {sorted(_TASK_SUPPORT_VALUES)}"
+        if self.task_support is not None and self.task_support not in TASK_SUPPORT_VALUES:
+            msg = f"Invalid ToolSpec.task_support {self.task_support!r}; expected one of {sorted(TASK_SUPPORT_VALUES)}"
             raise ValueError(msg)
 
 

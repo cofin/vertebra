@@ -29,11 +29,6 @@ __all__ = (
     "RevocationUnavailableError",
     "SQLSpecAccessTokenRevocationStore",
     "SecurityEpochStore",
-    "_decode_b64url",
-    "_is_strict_claim_text",
-    "_new_event_id",
-    "_new_id",
-    "_read_entropy",
 )
 
 
@@ -80,7 +75,7 @@ class _RevocationShard:
 
     def __init__(self) -> None:
         self.entries: dict[tuple[str, str], datetime | None] = {}
-        self.expiry_heap: _ExpiryHeap[tuple[str, str], datetime] = _ExpiryHeap()
+        self.expiry_heap: ExpiryHeap[tuple[str, str], datetime] = ExpiryHeap()
         self.lock = threading.Lock()
 
     def prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
@@ -115,7 +110,7 @@ class MemoryAccessTokenRevocationStore:
         if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
             msg = "MemoryAccessTokenRevocationStore.max_entries must be a positive integer"
             raise ImproperConfigurationError(msg)
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._max_entries = max_entries
         shard_count = 1 if max_entries is not None else _REVOCATION_SHARD_COUNT
         self._shard_mask = shard_count - 1
@@ -139,17 +134,17 @@ class MemoryAccessTokenRevocationStore:
             ValueError: When ``jti`` or ``subject`` is blank or ``expires_at`` is naive.
             RuntimeError: When ``max_entries`` is configured and full after pruning expired entries.
         """
-        if not _is_strict_text(jti) or not _is_strict_text(subject):
+        if not is_strict_text(jti) or not is_strict_text(subject):
             msg = "Both jti and subject must be non-empty strings without control characters"
             raise ValueError(msg)
-        expiry_utc = _aware_utc(expires_at) if expires_at is not None else None
-        now = _aware_utc(self._clock())
+        expiry_utc = aware_utc(expires_at) if expires_at is not None else None
+        now = aware_utc(self._clock())
         if expiry_utc is not None and expiry_utc <= now:
             return
         key = (subject, jti)
         shard = self._shards[hash(key) & self._shard_mask] if self._shard_mask else self._shards[0]
         with shard.lock:
-            shard.prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            shard.prune_locked(now, limit=AMORTIZED_PRUNE_LIMIT)
             if key not in shard.entries and self._max_entries is not None and len(shard.entries) >= self._max_entries:
                 shard.prune_locked(now)
                 if len(shard.entries) >= self._max_entries:
@@ -165,9 +160,9 @@ class MemoryAccessTokenRevocationStore:
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool:
         """Return True when ``(subject, jti)`` has an active unexpired revocation record."""
-        if not _is_strict_text(jti) or not _is_strict_text(subject):
+        if not is_strict_text(jti) or not is_strict_text(subject):
             return False
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         key = (subject, jti)
         shard = self._shards[hash(key) & self._shard_mask] if self._shard_mask else self._shards[0]
         with shard.lock:
@@ -181,7 +176,7 @@ class MemoryAccessTokenRevocationStore:
 
     async def purge_expired(self) -> int:
         """Remove expired revocation records and return the number of pruned entries."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         removed = 0
         for shard in self._shards:
             with shard.lock:
@@ -221,7 +216,7 @@ class KVAccessTokenRevocationStore:
         Raises:
             ImproperConfigurationError: When ``store``, ``key_prefix``, ``default_ttl``, or ``clock`` is invalid.
         """
-        if not _is_strict_text(key_prefix):
+        if not is_strict_text(key_prefix):
             msg = "KVAccessTokenRevocationStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         if default_ttl is not None and default_ttl <= timedelta(0):
@@ -230,7 +225,7 @@ class KVAccessTokenRevocationStore:
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._default_ttl = default_ttl
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -251,12 +246,12 @@ class KVAccessTokenRevocationStore:
             subject: Subject identifier bound to the token.
             expires_at: Optional token expiration timestamp used to bound stored TTL.
         """
-        if not _is_strict_text(jti) or not _is_strict_text(subject):
+        if not is_strict_text(jti) or not is_strict_text(subject):
             msg = "Both jti and subject must be non-empty strings without control characters"
             raise ValueError(msg)
         expires_in: timedelta | None
         if expires_at is not None:
-            remaining = _aware_utc(expires_at) - _aware_utc(self._clock())
+            remaining = aware_utc(expires_at) - aware_utc(self._clock())
             if remaining <= timedelta(0):
                 return
             expires_in = remaining
@@ -266,7 +261,7 @@ class KVAccessTokenRevocationStore:
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool | RevocationUnavailable:
         """Check whether ``(subject, jti)`` is revoked, failing closed with ``RevocationUnavailable`` on error."""
-        if not _is_strict_text(jti) or not _is_strict_text(subject):
+        if not is_strict_text(jti) or not is_strict_text(subject):
             return False
         try:
             return bool(await self._store.exists(self._storage_key(subject, jti)))
@@ -304,7 +299,7 @@ class SQLSpecAccessTokenRevocationStore(KVAccessTokenRevocationStore):
             default_ttl: Fallback TTL applied when ``revoke`` omits ``expires_at``.
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
-        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
+        backing_store: TableBackedStoreProtocol = resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,
@@ -338,11 +333,11 @@ class MemorySecurityEpochStore:
         epochs: dict[str, int] = {}
         if initial_epochs is not None:
             for subject, epoch in initial_epochs.items():
-                if not _is_strict_text(subject):
+                if not is_strict_text(subject):
                     msg = "SecurityEpochStore subject must be a non-empty string without control characters"
                     raise ImproperConfigurationError(msg)
-                if not _valid_security_epoch(epoch):
-                    msg = f"SecurityEpochStore epoch must be an integer between 0 and {_MAX_SECURITY_EPOCH}"
+                if not valid_security_epoch(epoch):
+                    msg = f"SecurityEpochStore epoch must be an integer between 0 and {MAX_SECURITY_EPOCH}"
                     raise ImproperConfigurationError(msg)
                 epochs[subject] = epoch
         self._epochs = epochs
@@ -359,12 +354,12 @@ class MemorySecurityEpochStore:
         Raises:
             ValueError: When ``subject`` is blank or the epoch has reached the 64-bit signed maximum.
         """
-        if not _is_strict_text(subject):
+        if not is_strict_text(subject):
             msg = "SecurityEpochStore subject must be a non-empty string without control characters"
             raise ValueError(msg)
         with self._lock:
             current = self._epochs.get(subject, 0)
-            if current >= _MAX_SECURITY_EPOCH:
+            if current >= MAX_SECURITY_EPOCH:
                 msg = f"Security epoch exhausted for subject {subject!r}"
                 raise ValueError(msg)
             next_epoch = current + 1
@@ -372,15 +367,15 @@ class MemorySecurityEpochStore:
             return next_epoch
 
 
-_ASCII_CONTROL_LIMIT: Final = 0x20
-_ASCII_DELETE: Final = 0x7F
-_MAX_SECURITY_EPOCH: Final = 9_223_372_036_854_775_807
+ASCII_CONTROL_LIMIT: Final = 0x20
+ASCII_DELETE: Final = 0x7F
+MAX_SECURITY_EPOCH: Final = 9_223_372_036_854_775_807
 _BASE64URL_CHARS: Final = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-_AMORTIZED_PRUNE_LIMIT = 16
+AMORTIZED_PRUNE_LIMIT = 16
 _logger = logging.getLogger(__name__)
 
 
-class _ExpiryHeap[K, T: (datetime, float)]:
+class ExpiryHeap[K, T: (datetime, float)]:
     """Min-heap tracking ``(expires_at, key)`` deadlines with lazy stale-entry skipping."""
 
     __slots__ = ("_heap",)
@@ -467,7 +462,7 @@ class _ExpiryHeap[K, T: (datetime, float)]:
         self.compact_if_needed(live_count(), live_items)
 
 
-def _resolve_sqlspec_store(config: Any, *, table_name: str) -> Any:
+def resolve_sqlspec_store(config: Any, *, table_name: str) -> Any:
     """Resolve and instantiate a SQLSpec-backed table store for ``config`` and ``table_name``."""
     resolve_factory = import_string("vertebra.framework.stores.resolve_store_factory")
     try:
@@ -477,7 +472,7 @@ def _resolve_sqlspec_store(config: Any, *, table_name: str) -> Any:
     return store_factory(config, table_name=table_name)
 
 
-def _is_strict_text(
+def is_strict_text(
     value: object,
     *,
     max_bytes: int | None = None,
@@ -488,47 +483,47 @@ def _is_strict_text(
         return False
     if max_bytes is not None and len(value.encode("utf-8")) > max_bytes:
         return False
-    return all(ord(ch) >= _ASCII_CONTROL_LIMIT and (allow_del or ord(ch) != _ASCII_DELETE) for ch in value)
+    return all(ord(ch) >= ASCII_CONTROL_LIMIT and (allow_del or ord(ch) != ASCII_DELETE) for ch in value)
 
 
-def _is_strict_claim_text(value: object) -> TypeGuard[str]:
+def is_strict_claim_text(value: object) -> TypeGuard[str]:
     """Require nonempty control-free text without any whitespace characters."""
-    return _is_strict_text(value) and not any(ch.isspace() for ch in value)
+    return is_strict_text(value) and not any(ch.isspace() for ch in value)
 
 
-def _valid_security_epoch(value: object) -> TypeGuard[int]:
+def valid_security_epoch(value: object) -> TypeGuard[int]:
     """Return True when ``value`` is a non-negative 64-bit signed integer (excluding bool)."""
-    return type(value) is int and 0 <= value <= _MAX_SECURITY_EPOCH
+    return type(value) is int and 0 <= value <= MAX_SECURITY_EPOCH
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     """Return the current timezone-aware UTC timestamp."""
     return datetime.now(UTC)
 
 
-def _aware_utc(value: datetime, *, message: str = "Timestamp must be timezone-aware") -> datetime:
+def aware_utc(value: datetime, *, message: str = "Timestamp must be timezone-aware") -> datetime:
     """Validate that ``value`` is timezone-aware and convert it to UTC."""
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(message)
     return value.astimezone(UTC)
 
 
-def _new_event_id() -> str:
+def new_event_id() -> str:
     """Return a fresh hexadecimal identifier for security events or tokens."""
     return uuid.uuid4().hex
 
 
-def _new_id(prefix: str) -> str:
+def new_id(prefix: str) -> str:
     """Return a fresh prefixed hexadecimal identifier."""
     return f"{prefix}{uuid.uuid4().hex}"
 
 
-def _encode_b64url(data: bytes) -> str:
+def encode_b64url(data: bytes) -> str:
     """Encode unpadded URL-safe base64."""
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _decode_b64url(
+def decode_b64url(
     value: object,
     *,
     expected_bytes: int | None = None,
@@ -550,10 +545,10 @@ def _decode_b64url(
         return None
     if expected_bytes is not None and len(decoded) != expected_bytes:
         return None
-    return decoded if _encode_b64url(decoded) == value else None
+    return decoded if encode_b64url(decoded) == value else None
 
 
-def _read_entropy(
+def read_entropy(
     entropy: Callable[[int], bytes],
     length: int,
     *,

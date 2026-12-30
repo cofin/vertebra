@@ -26,18 +26,18 @@ from vertebra.framework.frontend.inertia._redirects import (
     InertiaExternalRedirect,
     InertiaRedirect,
     InertiaRedirectMiddleware,
-    _get_header,
+    get_header,
 )
 from vertebra.framework.frontend.inertia._state import (
     MAX_SESSION_FLASH_MESSAGES,
     InertiaTransientState,
     RedirectStatePersistence,
-    _pop_clear_flash_cookie,
     clear_history,
     consume_inertia_state,
     error,
     flash,
     persist_transient_state_for_redirect,
+    pop_clear_flash_cookie,
     share,
 )
 from vertebra.framework.frontend.ssr import (
@@ -51,8 +51,8 @@ from vertebra.framework.frontend.ssr import (
     render_page_shell,
 )
 from vertebra.framework.plugins import InitPlugin
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers import encode_json
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
@@ -591,12 +591,12 @@ class _BaseInertiaMiddleware:
 
     def is_inertia_request(self, request: Any) -> bool:
         """Return True when the request carries X-Inertia: true."""
-        value = _get_header(request, "X-Inertia") or ""
+        value = get_header(request, "X-Inertia") or ""
         return value.lower() == "true"
 
     def check_version(self, request: Any) -> str | None:
         """Compare client version against current version, returning current version on mismatch."""
-        client_version = _get_header(request, "X-Inertia-Version") or ""
+        client_version = get_header(request, "X-Inertia-Version") or ""
         current = self.get_version()
         if client_version and client_version != current:
             return current
@@ -694,9 +694,9 @@ class _BaseInertiaMiddleware:
         partial_component, include_fields, exclude_fields = self._parse_partial(request)
         is_partial = partial_component is not None and partial_component == component
 
-        reset_str = _get_header(request, "X-Inertia-Reset") or ""
+        reset_str = get_header(request, "X-Inertia-Reset") or ""
         reset_set = set(self._parse_csv_header(reset_str)) if reset_str else set()
-        except_once_str = _get_header(request, "X-Inertia-Except-Once-Props") or ""
+        except_once_str = get_header(request, "X-Inertia-Except-Once-Props") or ""
         except_once = set(self._parse_csv_header(except_once_str)) if except_once_str else set()
 
         to_resolve: list[tuple[str, Any, bool]] = []
@@ -786,7 +786,7 @@ class _BaseInertiaMiddleware:
         consumed_clear_history: bool = False,
     ) -> dict[str, Any]:
         """Assemble the final Inertia v3 page payload dictionary with errors, csrf_token, flash, and history flags."""
-        error_bag = (_get_header(request, "X-Inertia-Error-Bag") or "").strip()
+        error_bag = (get_header(request, "X-Inertia-Error-Bag") or "").strip()
         if consumed_errors:
             existing_errors = resolved_props.get("errors")
             merged_errors: dict[str, Any] = dict(existing_errors) if isinstance(existing_errors, Mapping) else {}
@@ -876,7 +876,7 @@ class _BaseInertiaMiddleware:
         elif nonce_managed:
             csp_nonce = None
         else:
-            csp_nonce = _get_header(request, self._config.csp_nonce_header) or None
+            csp_nonce = get_header(request, self._config.csp_nonce_header) or None
 
         asset_tags: ResolvedAssetTags | None = None
         early_hints_spec: EarlyHintsSpec | None = None
@@ -941,9 +941,9 @@ class _BaseInertiaMiddleware:
 
     def _parse_partial(self, request: Any) -> tuple[str | None, list[str], list[str]]:
         """Extract (component, include_fields, exclude_fields) for partial reloads."""
-        component = _get_header(request, "X-Inertia-Partial-Component")
-        include_str = _get_header(request, "X-Inertia-Partial-Data") or ""
-        exclude_str = _get_header(request, "X-Inertia-Partial-Except") or ""
+        component = get_header(request, "X-Inertia-Partial-Component")
+        include_str = get_header(request, "X-Inertia-Partial-Data") or ""
+        exclude_str = get_header(request, "X-Inertia-Partial-Except") or ""
         return (
             component,
             self._parse_csv_header(include_str) if include_str else [],
@@ -1023,7 +1023,7 @@ class SyncInertiaMiddleware(_BaseInertiaMiddleware):
             return conflict
 
         page = self.build_page_object(request, response)
-        clear_cookie = _pop_clear_flash_cookie(request)
+        clear_cookie = pop_clear_flash_cookie(request)
         if is_inertia:
             return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 
@@ -1076,7 +1076,7 @@ class AsyncInertiaMiddleware(_BaseInertiaMiddleware):
             return conflict
 
         page = await self.abuild_page_object(request, response)
-        clear_cookie = _pop_clear_flash_cookie(request)
+        clear_cookie = pop_clear_flash_cookie(request)
         if is_inertia:
             return self._build_json_response(page, clear_flash_cookie=clear_cookie)
 

@@ -14,11 +14,11 @@ from sqlalchemy.types import Boolean
 if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import _DBAPICursorDescription
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _AsyncDialectMixin,
-    _inspect_driver_server_version,
-    _parse_version_tuple,
-    _SyncDialectMixin,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    AsyncDialectMixin,
+    SyncDialectMixin,
+    inspect_driver_server_version,
+    parse_version_tuple,
 )
 from vertebra.extensions.sqlalchemy.types import OracleVector, StructuredJSON
 
@@ -42,7 +42,7 @@ _ORACLE_DISCONNECT_PHRASES: tuple[str, ...] = (
 
 def _parse_oracle_version(raw: Any) -> tuple[int, ...] | None:
     """Parse an Oracle version tuple or version string into integer components."""
-    return _parse_version_tuple(raw)
+    return parse_version_tuple(raw)
 
 
 def _extract_out_var_values(var: Any, *, rowcount: int) -> list[Any]:
@@ -195,7 +195,7 @@ class _OracleDialectMixin:
 
     def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
         """Resolve Oracle server_version_info from connection metadata or product_component_version."""
-        driver_ver = _inspect_driver_server_version(connection, _parse_oracle_version, dialect=self)
+        driver_ver = inspect_driver_server_version(connection, _parse_oracle_version, dialect=self)
         if driver_ver is not None:
             return driver_ver
 
@@ -217,7 +217,7 @@ class _OracleDialectMixin:
     _disconnect_regex: ClassVar[re.Pattern[str] | None] = _ORACLE_DISCONNECT_RE
 
 
-class SyncOracleDialect(_OracleDialectMixin, _SyncDialectMixin, BaseOracleDialect):
+class SyncOracleDialect(_OracleDialectMixin, SyncDialectMixin, BaseOracleDialect):
     """SQLAlchemy 2.1 synchronous dialect for Oracle (+vtb / +vertebra)."""
 
     driver = "vtb"
@@ -225,7 +225,7 @@ class SyncOracleDialect(_OracleDialectMixin, _SyncDialectMixin, BaseOracleDialec
     execution_ctx_cls = OracleExecutionContext
 
 
-class AsyncOracleDialect(_OracleDialectMixin, _AsyncDialectMixin, BaseOracleDialect):
+class AsyncOracleDialect(_OracleDialectMixin, AsyncDialectMixin, BaseOracleDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Oracle (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"

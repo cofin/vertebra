@@ -369,7 +369,7 @@ class WebSocket:
             return
         self._connection_state = "closed"
         self._close_code = code
-        await self._send({"type": "websocket.close", "code": code, "reason": _truncate_close_reason(reason)})
+        await self._send({"type": "websocket.close", "code": code, "reason": truncate_close_reason(reason)})
 
     def _ensure_open(self, action: str) -> None:
         if self._connection_state == "connecting":
@@ -379,6 +379,6 @@ class WebSocket:
             raise WebSocketDisconnect(self._close_code)
 
 
-def _truncate_close_reason(reason: str) -> str:
+def truncate_close_reason(reason: str) -> str:
     """Cut a close reason to the 123 UTF-8 bytes a close frame carries, on a character boundary."""
     return reason.encode("utf-8")[:_MAX_REASON_BYTES].decode("utf-8", errors="ignore")

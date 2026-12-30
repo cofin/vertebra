@@ -14,7 +14,6 @@ __all__ = (
     "CacheExpiration",
     "CompiledRouteCache",
     "ResponseCacheConfig",
-    "_CachedResponseEnvelope",
     "decode_cached_response",
     "default_cache_key_builder",
     "default_cache_response_filter",
@@ -151,7 +150,7 @@ class ResponseCacheConfig(FrozenBaseStruct, frozen=True, kw_only=True):
             raise ImproperConfigurationError(msg)
 
 
-class _CachedResponseEnvelope(msgspec.Struct, frozen=True, array_like=True, gc=False):
+class CachedResponseEnvelope(msgspec.Struct, frozen=True, array_like=True, gc=False):
     """Compact array-like MessagePack envelope for cached HTTP responses."""
 
     status: int
@@ -174,7 +173,7 @@ def encode_cached_response(
     body: bytes,
 ) -> bytes:
     """Encode response status, headers, and body into compact MessagePack bytes."""
-    envelope = _CachedResponseEnvelope(
+    envelope = CachedResponseEnvelope(
         status=status,
         headers=tuple((str(name), str(value)) for name, value in headers),
         body=bytes(body),
@@ -182,6 +181,6 @@ def encode_cached_response(
     return encode_msgpack_bytes(envelope)
 
 
-def decode_cached_response(raw: bytes | bytearray | memoryview) -> _CachedResponseEnvelope:
+def decode_cached_response(raw: bytes | bytearray | memoryview) -> CachedResponseEnvelope:
     """Decode MessagePack bytes into a ``_CachedResponseEnvelope``."""
-    return decode_msgpack(raw, type=_CachedResponseEnvelope)
+    return decode_msgpack(raw, type=CachedResponseEnvelope)

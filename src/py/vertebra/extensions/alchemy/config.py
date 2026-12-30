@@ -136,9 +136,9 @@ class _AlchemyConfigMixin:
                 conn_str = normalize_alchemy_url(conn_str, is_async=is_async)
                 cfg.connection_string = conn_str
             if routing_cfg is not None:
-                routing_cfg = _normalize_routing_config(routing_cfg, is_async=is_async)
+                routing_cfg = normalize_routing_config(routing_cfg, is_async=is_async)
                 cfg.routing_config = routing_cfg
-        _guard_and_attach_broker(
+        guard_and_attach_broker(
             connection_string=conn_str,
             routing_config=routing_cfg,
             engine_instance=cfg.engine_instance,
@@ -150,7 +150,7 @@ class _AlchemyConfigMixin:
     def _attach_storage_if_needed(self) -> None:
         """Register configured storage backend once during startup."""
         if self.storage_backend is not None and not self._storage_registered:
-            self._owned_storage_backend = _register_config_storage(self.storage_backend, self.storage_key)
+            self._owned_storage_backend = register_config_storage(self.storage_backend, self.storage_key)
             self._storage_registered = True
 
     def _detach_shutdown_state(self, state: MutableMapping[str, Any]) -> tuple[Any, Any, ObjectStoreBackend | None]:
@@ -284,7 +284,7 @@ def _normalize_routing_entries(
     return out, changed
 
 
-def _normalize_routing_config(routing_config: RoutingConfig, *, is_async: bool) -> RoutingConfig:
+def normalize_routing_config(routing_config: RoutingConfig, *, is_async: bool) -> RoutingConfig:
     """Return routing_config unchanged when no URLs need rewriting, or a shallow copy with normalized URLs."""
     new_primary = routing_config.primary_connection_string
     changed = False
@@ -338,7 +338,7 @@ def _has_multi_url_routing(routing_config: RoutingConfig | None) -> bool:
     )
 
 
-def _guard_and_attach_broker(
+def guard_and_attach_broker(
     *,
     connection_string: str | None,
     routing_config: RoutingConfig | None,
@@ -379,7 +379,7 @@ def _guard_and_attach_broker(
         engine_config.connect_args = connect_args
 
 
-def _register_config_storage(
+def register_config_storage(
     storage_backend: "ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str",
     storage_key: str,
 ) -> ObjectStoreBackend | None:

@@ -545,7 +545,7 @@ def confirm_tool_call(message: str, *, confirmation_id: str) -> MCPInputRequired
         )
     return MCPInputRequired(
         input_requests={
-            _CONFIRMATION_INPUT_KEY: MCPInputRequest(
+            CONFIRMATION_INPUT_KEY: MCPInputRequest(
                 method="elicitation/create",
                 params={
                     "mode": "form",
@@ -564,7 +564,7 @@ def confirm_tool_call(message: str, *, confirmation_id: str) -> MCPInputRequired
                 },
             )
         },
-        state={_CONFIRMATION_STATE_KEY: {"confirmation_id": confirmation_id}},
+        state={CONFIRMATION_STATE_KEY: {"confirmation_id": confirmation_id}},
     )
 
 
@@ -889,8 +889,8 @@ class MRTRManager:
         return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
 
 
-_CONFIRMATION_INPUT_KEY: Final = "confirm"
-_CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
+CONFIRMATION_INPUT_KEY: Final = "confirm"
+CONFIRMATION_STATE_KEY: Final = "__vertebra_confirmation__"
 _METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 _CAPABILITIES = {"elicitation/create": "elicitation", "roots/list": "roots", "sampling/createMessage": "sampling"}
 _TRANSPORT_FIELDS = frozenset({"_meta", "requestState", "inputResponses"})

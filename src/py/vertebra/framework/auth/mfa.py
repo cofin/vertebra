@@ -35,24 +35,12 @@ from vertebra.framework.security.operations import (
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence
-from vertebra.framework.security.revocation import (
-    _ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT,
-)
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _encode_b64url as encode_b64url,
-)
-from vertebra.framework.security.revocation import (
-    _ExpiryHeap,
-)
-from vertebra.framework.security.revocation import (
-    _new_event_id as new_event_id,
-)
-from vertebra.framework.security.revocation import (
-    _utc_now as utc_now,
-)
+from vertebra.framework.security.revocation import ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT
+from vertebra.framework.security.revocation import ExpiryHeap
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import encode_b64url as encode_b64url
+from vertebra.framework.security.revocation import new_event_id as new_event_id
+from vertebra.framework.security.revocation import utc_now as utc_now
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
 
@@ -430,7 +418,7 @@ class MemoryMFAStore:
         self._lock = threading.Lock()
         self._max_enrollments = max_enrollments
         self._enrollments: dict[str, PendingTOTPEnrollment] = {}
-        self._enrollment_expiry: _ExpiryHeap[str, datetime] = _ExpiryHeap()
+        self._enrollment_expiry: ExpiryHeap[str, datetime] = ExpiryHeap()
         self._methods: dict[str, TOTPMethod] = {}
         self._methods_by_account: dict[str, set[str]] = {}
         self._recovery_codes: dict[str, list[RecoveryCodeDigest]] = {}
@@ -1054,7 +1042,7 @@ class MemoryMFALoginChallengeStore:
         self._lock = threading.Lock()
         self._max_challenges = max_challenges
         self._challenges: dict[bytes, MFALoginChallenge] = {}
-        self._expiry_heap: _ExpiryHeap[bytes, datetime] = _ExpiryHeap()
+        self._expiry_heap: ExpiryHeap[bytes, datetime] = ExpiryHeap()
 
     async def put(self, challenge: MFALoginChallenge) -> None:
         """Persist ``challenge`` keyed by its HMAC digest, pruning expired rows and evicting the earliest-expiring entry at capacity."""

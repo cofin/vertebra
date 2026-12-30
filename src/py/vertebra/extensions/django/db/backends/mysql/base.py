@@ -10,7 +10,7 @@ from vertebra.db.adapters.mysql import MySQLConfig
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _QmarkFormatCursorWrapper,
+    QmarkFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import (
@@ -55,7 +55,7 @@ _MYSQL_OPTION_CONVERTERS: Final[dict[str, "Callable[[Any], Any] | None"]] = {
 }
 
 
-class MySQLCursorWrapper(_QmarkFormatCursorWrapper):
+class MySQLCursorWrapper(QmarkFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to ``?`` outside string literals and comments."""
 
     __slots__ = ()

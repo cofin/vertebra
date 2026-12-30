@@ -11,10 +11,10 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
+    BaseSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
-    _BaseSqlQueueStore,
     parse_table_identifier,
     serialize_headers,
     serialize_metadata,
@@ -38,7 +38,7 @@ _CLAIM_MAX_RETRIES = 16
 _IDENTITY_MAX_RETRIES = 16
 
 
-class _BaseDuckDBQueueStore(_BaseSqlQueueStore):
+class _BaseDuckDBQueueStore(BaseSqlQueueStore):
     """Shared SQL and parameter builders for synchronous and asynchronous DuckDB queue stores."""
 
     __slots__ = ()

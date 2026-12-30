@@ -16,17 +16,10 @@ from urllib.parse import parse_qs, quote_plus, unquote_plus, urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
+from vertebra.agent.core import stream_host as core_stream_host
+from vertebra.agent.core import validation as core_validation
 from vertebra.agent.core.awaitables import maybe_await
-from vertebra.agent.core.stream_host import (
-    decode_asgi_headers,
-    handle_asgi_lifespan,
-    read_asgi_body,
-)
-from vertebra.agent.core.validation import (
-    assert_safe_remote_url,
-    check_remote_host,
-    validate_resolved_ips,
-)
+from vertebra.agent.core.validation import check_remote_host
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.cache.keys import parse_url_scheme
@@ -45,40 +38,6 @@ __all__ = (
     "OIDCProxyConfig",
     "PKCEAuthorizationRequest",
     "RegisteredOAuthClient",
-    "_AccessTokenRecord",
-    "_AuthTransaction",
-    "_AuthorizeHandler",
-    "_ProxyAuthCode",
-    "_RefreshTokenRecord",
-    "_append_query_params",
-    "_assert_safe_remote_url",
-    "_build_requester",
-    "_decode_asgi_headers",
-    "_extract_upstream_subject",
-    "_format_basic_auth",
-    "_get_loop_lock",
-    "_handle_asgi_lifespan",
-    "_json_error",
-    "_load_pyjwt",
-    "_looks_like_cimd_id",
-    "_matches_audiences",
-    "_method_not_allowed",
-    "_normalize_scopes",
-    "_optional_discovered_url",
-    "_parse_basic_auth",
-    "_parse_expires_at",
-    "_parse_scope_field",
-    "_parse_single_value_params",
-    "_read_asgi_body",
-    "_require_discovered_url",
-    "_resolve_secret",
-    "_send_asgi_response",
-    "_sha256_digest",
-    "_validate_client_redirect_uri",
-    "_validate_endpoint_url",
-    "_validate_redirect_uri",
-    "_validate_remote_url_host",
-    "_validate_resolved_ips",
     "derive_pkce_challenge",
     "generate_pkce_verifier",
     "verify_pkce_s256",
@@ -86,29 +45,29 @@ __all__ = (
 
 _logger = logging.getLogger(__name__)
 PKCE_METHOD_S256: Final = "S256"
-_METADATA_SERVER_PATH: Final[str] = "/.well-known/oauth-authorization-server"
+METADATA_SERVER_PATH: Final[str] = "/.well-known/oauth-authorization-server"
 _METADATA_OIDC_PATH: Final[str] = "/.well-known/openid-configuration"
 _PKCE_VERIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
-_PKCE_CHALLENGE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{43}$")
+PKCE_CHALLENGE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _SCOPE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
-_BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
-_ERROR_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_]+$")
+BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+ERROR_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_]+$")
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "::1", "localhost"})
 _FORBIDDEN_HOST_SUFFIXES: Final[tuple[str, ...]] = (".localhost", ".local", ".internal")
 _FORBIDDEN_REDIRECT_SCHEMES: Final[frozenset[str]] = frozenset({"javascript", "data", "vbscript", "file", "blob"})
-_DCR_AUTH_METHODS: Final[frozenset[str]] = frozenset({"none", "client_secret_basic", "client_secret_post"})
-_SUPPORTED_GRANT_TYPES: Final[frozenset[str]] = frozenset({"authorization_code", "refresh_token", "client_credentials"})
-_SUPPORTED_RESPONSE_TYPES: Final[frozenset[str]] = frozenset({"code"})
+DCR_AUTH_METHODS: Final[frozenset[str]] = frozenset({"none", "client_secret_basic", "client_secret_post"})
+SUPPORTED_GRANT_TYPES: Final[frozenset[str]] = frozenset({"authorization_code", "refresh_token", "client_credentials"})
+SUPPORTED_RESPONSE_TYPES: Final[frozenset[str]] = frozenset({"code"})
 
 _LOOPBACK_WILDCARD_RE: Final[re.Pattern[str]] = re.compile(
     r"^http://(127\.0\.0\.1|localhost|\[::1\]):\*((?:/[^\s?#]*)?)$"
 )
 
-type _DnsResolver = Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
-type _SecretValue = str | Callable[[], str | Awaitable[str]]
-type _UpstreamAuthMethod = Literal["client_secret_basic", "client_secret_post"]
-type _ClientAuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
-type _AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]
+type DnsResolver = Callable[[str], Sequence[str] | Awaitable[Sequence[str]]]
+type SecretValue = str | Callable[[], str | Awaitable[str]]
+type UpstreamAuthMethod = Literal["client_secret_basic", "client_secret_post"]
+type ClientAuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
+type AuthorizeHandler = Callable[[PKCEAuthorizationRequest], Awaitable[str | tuple[str, str | None]]]
 
 
 def generate_pkce_verifier(length: int = 64) -> str:
@@ -148,7 +107,7 @@ def derive_pkce_challenge(code_verifier: str) -> str:
 
 def verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
     """Verify a PKCE S256 ``code_verifier`` against ``expected_challenge`` in constant time."""
-    if not _PKCE_CHALLENGE_RE.fullmatch(expected_challenge):
+    if not PKCE_CHALLENGE_RE.fullmatch(expected_challenge):
         return False
     try:
         derived = derive_pkce_challenge(code_verifier)
@@ -162,7 +121,7 @@ class RegisteredOAuthClient(msgspec.Struct, frozen=True, gc=False, kw_only=True)
 
     client_id: str
     redirect_uris: tuple[str, ...] = ()
-    token_endpoint_auth_method: _ClientAuthMethod = "none"
+    token_endpoint_auth_method: ClientAuthMethod = "none"
     grant_types: tuple[str, ...] = ("authorization_code", "refresh_token")
     response_types: tuple[str, ...] = ("code",)
     allowed_scopes: tuple[str, ...] | None = None
@@ -175,7 +134,7 @@ class RegisteredOAuthClient(msgspec.Struct, frozen=True, gc=False, kw_only=True)
     def __post_init__(self) -> None:
         """Normalize ``allowed_scopes`` when explicitly provided."""
         if self.allowed_scopes is not None:
-            msgspec.structs.force_setattr(self, "allowed_scopes", _normalize_scopes(self.allowed_scopes))
+            msgspec.structs.force_setattr(self, "allowed_scopes", normalize_scopes(self.allowed_scopes))
 
     def __repr__(self) -> str:
         """Render client metadata without exposing secret hashes."""
@@ -200,7 +159,7 @@ class OAuthProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allowed_redirect_uris: tuple[str, ...] = ()
     default_scopes: tuple[str, ...] = ()
     upstream_scopes: tuple[str, ...] = ()
-    upstream_token_auth_method: _UpstreamAuthMethod = "client_secret_basic"
+    upstream_token_auth_method: UpstreamAuthMethod = "client_secret_basic"
     upstream_pkce: bool = True
     enable_dcr: bool = True
     enable_cimd: bool = True
@@ -223,23 +182,23 @@ class OAuthProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Validate endpoints, redirect allowlists, scopes, and numeric bounds."""
         if self.cache_url is not None:
             parse_url_scheme(self.cache_url)
-        _validate_endpoint_url(
+        validate_endpoint_url(
             self.issuer,
             allow_insecure_localhost=self.allow_insecure_localhost,
             label="OAuthProxyConfig.issuer",
         )
-        _validate_endpoint_url(
+        validate_endpoint_url(
             self.upstream_authorization_endpoint,
             allow_insecure_localhost=self.allow_insecure_localhost,
             label="OAuthProxyConfig.upstream_authorization_endpoint",
         )
-        _validate_endpoint_url(
+        validate_endpoint_url(
             self.upstream_token_endpoint,
             allow_insecure_localhost=self.allow_insecure_localhost,
             label="OAuthProxyConfig.upstream_token_endpoint",
         )
         if self.resource is not None:
-            _validate_endpoint_url(
+            validate_endpoint_url(
                 self.resource,
                 allow_insecure_localhost=self.allow_insecure_localhost,
                 label="OAuthProxyConfig.resource",
@@ -252,8 +211,8 @@ class OAuthProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise MCPAuthError("Invalid upstream_token_auth_method")
         for pattern in self.allowed_redirect_uris:
             _validate_allowlist_entry(pattern)
-        _normalize_scopes(self.default_scopes)
-        _normalize_scopes(self.upstream_scopes)
+        normalize_scopes(self.default_scopes)
+        normalize_scopes(self.upstream_scopes)
         if self.allowed_cimd_hosts is not None:
             normalized_hosts = tuple(host.strip().lower() for host in self.allowed_cimd_hosts)
             if any(not host or contains_control_or_whitespace(host) for host in normalized_hosts):
@@ -311,7 +270,7 @@ class OIDCProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allowed_redirect_uris: tuple[str, ...] = ()
     default_scopes: tuple[str, ...] = ("openid",)
     upstream_scopes: tuple[str, ...] = ()
-    upstream_token_auth_method: _UpstreamAuthMethod = "client_secret_basic"
+    upstream_token_auth_method: UpstreamAuthMethod = "client_secret_basic"
     upstream_pkce: bool = True
     enable_dcr: bool = True
     enable_cimd: bool = True
@@ -335,18 +294,18 @@ class OIDCProxyConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         """Validate public issuer, upstream OIDC issuer, and optional discovery URL."""
         if self.cache_url is not None:
             parse_url_scheme(self.cache_url)
-        _validate_endpoint_url(
+        validate_endpoint_url(
             self.issuer,
             allow_insecure_localhost=self.allow_insecure_localhost,
             label="OIDCProxyConfig.issuer",
         )
-        _validate_endpoint_url(
+        validate_endpoint_url(
             self.oidc_issuer,
             allow_insecure_localhost=self.allow_insecure_localhost,
             label="OIDCProxyConfig.oidc_issuer",
         )
         if self.discovery_url is not None:
-            _validate_endpoint_url(
+            validate_endpoint_url(
                 self.discovery_url,
                 allow_insecure_localhost=self.allow_insecure_localhost,
                 label="OIDCProxyConfig.discovery_url",
@@ -447,7 +406,7 @@ class OAuthTokenSet(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         )
 
 
-class _AuthTransaction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AuthTransaction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     client_id: str
     redirect_uri: str
     client_state: str | None
@@ -458,7 +417,7 @@ class _AuthTransaction(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     expires_at: float
 
 
-class _ProxyAuthCode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class ProxyAuthCode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     client_id: str
     redirect_uri: str
     code_challenge: str
@@ -471,7 +430,7 @@ class _ProxyAuthCode(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     expires_at: float
 
 
-class _AccessTokenRecord(msgspec.Struct, frozen=True, kw_only=True):
+class AccessTokenRecord(msgspec.Struct, frozen=True, kw_only=True):
     client_id: str
     subject: str
     scopes: tuple[str, ...]
@@ -481,7 +440,7 @@ class _AccessTokenRecord(msgspec.Struct, frozen=True, kw_only=True):
     upstream_access_token: str
 
 
-class _RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     client_id: str
     subject: str
     scopes: tuple[str, ...]
@@ -492,30 +451,30 @@ class _RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     expires_at: float
 
 
-def _load_pyjwt() -> Any:
+def load_pyjwt() -> Any:
     """Import PyJWT lazily through the optional ``oauth`` extra."""
     return ensure_module("jwt", package="pyjwt", install_package="pyjwt[crypto]")
 
 
-def _sha256_digest(value: str) -> bytes:
+def sha256_digest(value: str) -> bytes:
     return hashlib.sha256(value.encode("utf-8")).digest()
 
 
-def _normalize_scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
+def normalize_scopes(scopes: tuple[str, ...]) -> tuple[str, ...]:
     if any(not _SCOPE_TOKEN_RE.fullmatch(scope) for scope in scopes):
         raise MCPAuthError("Invalid OAuth scope")
     return tuple(dict.fromkeys(scopes))
 
 
-def _validate_endpoint_url(url: str, *, allow_insecure_localhost: bool, label: str) -> str:
+def validate_endpoint_url(url: str, *, allow_insecure_localhost: bool, label: str) -> str:
     try:
         return validate_https_url(url, allow_loopback_http=allow_insecure_localhost, label=label)
     except ValueError:
         raise MCPAuthError(f"Invalid OAuth URL for {label}") from None
 
 
-def _validate_remote_url_host(url: str, *, allow_insecure_localhost: bool, label: str) -> tuple[str, str | None]:
-    validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
+def validate_remote_url_host(url: str, *, allow_insecure_localhost: bool, label: str) -> tuple[str, str | None]:
+    validated = validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
     host = (urlsplit(validated).hostname or "").lower()
     resolvable_host = check_remote_host(
         host,
@@ -528,13 +487,13 @@ def _validate_remote_url_host(url: str, *, allow_insecure_localhost: bool, label
     return validated, resolvable_host
 
 
-def _validate_resolved_ips(
+def validate_resolved_ips(
     resolved_ips: Sequence[str],
     *,
     allow_insecure_localhost: bool,
     label: str,
 ) -> None:
-    validate_resolved_ips(
+    core_validation.validate_resolved_ips(
         resolved_ips,
         allow_loopback=allow_insecure_localhost,
         label=label,
@@ -542,18 +501,18 @@ def _validate_resolved_ips(
     )
 
 
-async def _assert_safe_remote_url(
+async def assert_safe_remote_url(
     url: str,
     *,
     allow_insecure_localhost: bool,
-    dns_resolver: _DnsResolver | None,
+    dns_resolver: DnsResolver | None,
     enforce_os_dns: bool,
     native_public_client: bool = False,
     label: str,
 ) -> str:
-    validated = _validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
+    validated = validate_endpoint_url(url, allow_insecure_localhost=allow_insecure_localhost, label=label)
     wrapped_resolver = (lambda host, _port: dns_resolver(host)) if dns_resolver is not None else None
-    await assert_safe_remote_url(
+    await core_validation.assert_safe_remote_url(
         validated,
         allow_loopback=allow_insecure_localhost,
         require_https=not allow_insecure_localhost,
@@ -567,7 +526,7 @@ async def _assert_safe_remote_url(
     return validated
 
 
-def _build_requester(
+def build_requester(
     client: "AsyncHttpRequester | None",
     *,
     allow_insecure_localhost: bool,
@@ -587,10 +546,10 @@ def _validate_allowlist_entry(entry: str) -> None:
         raise MCPAuthError("Invalid allowed_redirect_uris entry")
     if _LOOPBACK_WILDCARD_RE.fullmatch(entry):
         return
-    _validate_client_redirect_uri(entry)
+    validate_client_redirect_uri(entry)
 
 
-def _validate_client_redirect_uri(uri: str) -> str:
+def validate_client_redirect_uri(uri: str) -> str:
     if not uri or not uri.isascii() or not uri.isprintable() or contains_control_or_whitespace(uri) or "#" in uri:
         raise MCPAuthError("Invalid OAuth redirect_uri")
     try:
@@ -616,8 +575,8 @@ def _validate_client_redirect_uri(uri: str) -> str:
     return uri
 
 
-def _validate_redirect_uri(uri: str, allowlist: tuple[str, ...]) -> str:
-    validated = _validate_client_redirect_uri(uri)
+def validate_redirect_uri(uri: str, allowlist: tuple[str, ...]) -> str:
+    validated = validate_client_redirect_uri(uri)
     if not allowlist:
         raise MCPAuthError("redirect_uri is not permitted because allowed_redirect_uris is empty")
     if validated in allowlist:
@@ -632,13 +591,13 @@ def _validate_redirect_uri(uri: str, allowlist: tuple[str, ...]) -> str:
     raise MCPAuthError("redirect_uri is not in allowed_redirect_uris")
 
 
-def _looks_like_cimd_id(client_id: str, *, allow_insecure_localhost: bool) -> bool:
+def looks_like_cimd_id(client_id: str, *, allow_insecure_localhost: bool) -> bool:
     if client_id.startswith("https://"):
         return True
     return bool(allow_insecure_localhost and client_id.startswith("http://"))
 
 
-def _parse_single_value_params(raw_query: str) -> dict[str, str]:
+def parse_single_value_params(raw_query: str) -> dict[str, str]:
     parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=False)
     result: dict[str, str] = {}
     for key, values in parsed.items():
@@ -648,7 +607,7 @@ def _parse_single_value_params(raw_query: str) -> dict[str, str]:
     return result
 
 
-def _append_query_params(url: str, params: Mapping[str, str]) -> str:
+def append_query_params(url: str, params: Mapping[str, str]) -> str:
     parts = urlsplit(url)
     existing = parse_qs(parts.query, keep_blank_values=True)
     pairs: list[tuple[str, str]] = [(k, v) for k, vals in existing.items() for v in vals]
@@ -656,12 +615,12 @@ def _append_query_params(url: str, params: Mapping[str, str]) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), parts.fragment))
 
 
-def _format_basic_auth(client_id: str, client_secret: str) -> str:
+def format_basic_auth(client_id: str, client_secret: str) -> str:
     pair = f"{quote_plus(client_id)}:{quote_plus(client_secret)}".encode()
     return "Basic " + base64.b64encode(pair).decode("ascii")
 
 
-def _parse_basic_auth(header_value: str | None) -> tuple[str, str] | None:
+def parse_basic_auth(header_value: str | None) -> tuple[str, str] | None:
     if not header_value:
         return None
     scheme, _, encoded = header_value.partition(" ")
@@ -677,7 +636,7 @@ def _parse_basic_auth(header_value: str | None) -> tuple[str, str] | None:
     return unquote_plus(raw_id), unquote_plus(raw_secret)
 
 
-async def _resolve_secret(secret: _SecretValue) -> str:
+async def resolve_secret(secret: SecretValue) -> str:
     if isinstance(secret, str):
         resolved = secret
     else:
@@ -694,7 +653,7 @@ async def _resolve_secret(secret: _SecretValue) -> str:
     return resolved
 
 
-def _parse_expires_at(raw_expires_in: Any, now: float) -> float | None:
+def parse_expires_at(raw_expires_in: Any, now: float) -> float | None:
     if raw_expires_in is None or isinstance(raw_expires_in, bool):
         return None
     if isinstance(raw_expires_in, (int, float)) and math.isfinite(raw_expires_in) and raw_expires_in > 0:
@@ -702,17 +661,17 @@ def _parse_expires_at(raw_expires_in: Any, now: float) -> float | None:
     return None
 
 
-def _parse_scope_field(raw_scope: Any) -> tuple[str, ...]:
+def parse_scope_field(raw_scope: Any) -> tuple[str, ...]:
     if isinstance(raw_scope, str):
         parts = tuple(item for item in raw_scope.split() if item)
-        return _normalize_scopes(parts) if parts else ()
+        return normalize_scopes(parts) if parts else ()
     if isinstance(raw_scope, (list, tuple)):
         parts = tuple(item for item in raw_scope if isinstance(item, str) and item)
-        return _normalize_scopes(parts) if parts else ()
+        return normalize_scopes(parts) if parts else ()
     return ()
 
 
-def _extract_upstream_subject(document: Mapping[str, Any], fallback_client_id: str) -> str:
+def extract_upstream_subject(document: Mapping[str, Any], fallback_client_id: str) -> str:
     for field in ("sub", "subject", "username"):
         candidate = document.get(field)
         if isinstance(candidate, str) and candidate.strip():
@@ -720,7 +679,7 @@ def _extract_upstream_subject(document: Mapping[str, Any], fallback_client_id: s
     return f"client:{fallback_client_id}"
 
 
-def _matches_audiences(claim_value: Any, expected: tuple[str, ...]) -> bool:
+def matches_audiences(claim_value: Any, expected: tuple[str, ...]) -> bool:
     if isinstance(claim_value, str):
         return claim_value in expected
     if isinstance(claim_value, (list, tuple)):
@@ -728,7 +687,7 @@ def _matches_audiences(claim_value: Any, expected: tuple[str, ...]) -> bool:
     return False
 
 
-def _require_discovered_url(
+def require_discovered_url(
     document: Mapping[str, Any],
     field: str,
     *,
@@ -737,14 +696,14 @@ def _require_discovered_url(
     raw = document.get(field)
     if not isinstance(raw, str) or not raw:
         raise MCPAuthError(f"OIDC discovery document omitted {field}")
-    return _validate_endpoint_url(
+    return validate_endpoint_url(
         raw,
         allow_insecure_localhost=allow_insecure_localhost,
         label=f"OIDC {field}",
     )
 
 
-def _optional_discovered_url(
+def optional_discovered_url(
     document: Mapping[str, Any],
     field: str,
     *,
@@ -755,14 +714,14 @@ def _optional_discovered_url(
         return None
     if not isinstance(raw, str) or not raw:
         raise MCPAuthError(f"OIDC discovery document contains invalid {field}")
-    return _validate_endpoint_url(
+    return validate_endpoint_url(
         raw,
         allow_insecure_localhost=allow_insecure_localhost,
         label=f"OIDC {field}",
     )
 
 
-def _json_error(status: int, error: str, description: str) -> MCPHttpResponse:
+def json_error(status: int, error: str, description: str) -> MCPHttpResponse:
     return MCPHttpResponse(
         status=status,
         headers={"Content-Type": "application/json", "Cache-Control": "no-store", "Pragma": "no-cache"},
@@ -770,7 +729,7 @@ def _json_error(status: int, error: str, description: str) -> MCPHttpResponse:
     )
 
 
-def _method_not_allowed(allowed: str) -> MCPHttpResponse:
+def method_not_allowed(allowed: str) -> MCPHttpResponse:
     return MCPHttpResponse(
         status=405,
         headers={"Content-Type": "application/json", "Allow": allowed, "Cache-Control": "no-store"},
@@ -778,15 +737,15 @@ def _method_not_allowed(allowed: str) -> MCPHttpResponse:
     )
 
 
-def _decode_asgi_headers(raw_headers: Any) -> dict[str, str]:
-    return dict(decode_asgi_headers(raw_headers))
+def decode_asgi_headers(raw_headers: Any) -> dict[str, str]:
+    return dict(core_stream_host.decode_asgi_headers(raw_headers))
 
 
-async def _read_asgi_body(receive: Callable[..., Any]) -> bytes:
-    return await read_asgi_body(receive)
+async def read_asgi_body(receive: Callable[..., Any]) -> bytes:
+    return await core_stream_host.read_asgi_body(receive)
 
 
-async def _send_asgi_response(send: Callable[..., Any], response: MCPHttpResponse) -> None:
+async def send_asgi_response(send: Callable[..., Any], response: MCPHttpResponse) -> None:
     raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers.items()]
     await send({"type": "http.response.start", "status": response.status, "headers": raw_headers})
     await send({"type": "http.response.body", "body": response.body, "more_body": False})
@@ -795,7 +754,7 @@ async def _send_asgi_response(send: Callable[..., Any], response: MCPHttpRespons
 _LOOP_LOCKS_GUARD = threading.Lock()
 
 
-def _get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyncio.Lock:
+def get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     with _LOOP_LOCKS_GUARD:
         lock = locks.get(loop)
@@ -807,5 +766,5 @@ def _get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> asyn
         return lock
 
 
-async def _handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:
-    await handle_asgi_lifespan(receive, send, label="OAuthProxy")
+async def handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+    await core_stream_host.handle_asgi_lifespan(receive, send, label="OAuthProxy")

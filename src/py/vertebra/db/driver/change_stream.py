@@ -13,21 +13,7 @@ from vertebra.db.cdc import ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = (
-    "_AsyncMemoryCASCheckpointStore",
-    "_AsyncPollingChangeStreamSource",
-    "_BaseChangeStreamSource",
-    "_BasePollingChangeStreamSource",
-    "_SyncMemoryCASCheckpointStore",
-    "_SyncPollingChangeStreamSource",
-    "_compute_backoff_delay",
-    "_lookup_field",
-    "_read_feed_next_id",
-    "_sync_feed_cursor",
-    "_validate_cas_save",
-    "_validate_int_min",
-    "_validate_non_negative_float",
-)
+__all__ = ()
 
 
 class _CASCheckpointLike(Protocol):
@@ -47,7 +33,7 @@ class _PollIntervalConfig(Protocol):
     def poll_interval_seconds(self) -> float: ...
 
 
-def _lookup_field(row: Mapping[str, Any], target: str) -> Any:
+def lookup_field(row: Mapping[str, Any], target: str) -> Any:
     """Fetch a column value from a mapping row with case-insensitive fallback."""
     if target in row:
         return row[target]
@@ -63,7 +49,7 @@ def _lookup_field(row: Mapping[str, Any], target: str) -> Any:
     return None
 
 
-def _validate_int_min(
+def validate_int_min(
     value: int,
     field_name: str,
     minimum: int,
@@ -76,7 +62,7 @@ def _validate_int_min(
         raise error_cls(msg)
 
 
-def _validate_non_negative_float(
+def validate_non_negative_float(
     value: float,
     field_name: str = "poll_interval_seconds",
     *,
@@ -88,7 +74,7 @@ def _validate_non_negative_float(
         raise error_cls(msg)
 
 
-def _compute_backoff_delay(attempt: int, initial_seconds: float, max_seconds: float) -> float:
+def compute_backoff_delay(attempt: int, initial_seconds: float, max_seconds: float) -> float:
     """Compute bounded exponential reconnect backoff delay for 1-based ``attempt``."""
     if initial_seconds <= 0.0:
         return 0.0
@@ -231,7 +217,7 @@ class _MemoryCASCheckpointStoreBase[KeyT, CheckpointT: _CASCheckpointLike]:
         return self._clone(stored)
 
 
-class _SyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
+class SyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
     _MemoryCASCheckpointStoreBase[KeyT, CheckpointT]
 ):
     """Thread-safe synchronous in-memory optimistic CAS checkpoint store."""
@@ -260,7 +246,7 @@ class _SyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
             return self._clone(stored) if stored is not None else None
 
 
-class _AsyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
+class AsyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
     _MemoryCASCheckpointStoreBase[KeyT, CheckpointT]
 ):
     """Thread-safe asynchronous in-memory optimistic CAS checkpoint store."""
@@ -289,7 +275,7 @@ class _AsyncMemoryCASCheckpointStore[KeyT, CheckpointT: _CASCheckpointLike](
             return self._clone(stored) if stored is not None else None
 
 
-class _BaseChangeStreamSource[DriverT]:
+class BaseChangeStreamSource[DriverT]:
     """Root change-stream source mixin owning driver, ``ChangeFeed``, and closed lifecycle."""
 
     __slots__ = ("_closed", "_driver", "_feed")
@@ -329,8 +315,8 @@ class _BaseChangeStreamSource[DriverT]:
         return _read_feed_next_id(self._feed)
 
 
-class _BasePollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT](
-    _BaseChangeStreamSource[DriverT]
+class BasePollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT](
+    BaseChangeStreamSource[DriverT]
 ):
     """Shared config, checkpoint store, and ChangeFeed state for polling CDC sources."""
 
@@ -366,8 +352,8 @@ class _BasePollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Chec
         return self._checkpoint_store
 
 
-class _SyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT, CommitTokenT](
-    _BasePollingChangeStreamSource[DriverT, ConfigT, CheckpointT, StoreT],
+class SyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT, CommitTokenT](
+    BasePollingChangeStreamSource[DriverT, ConfigT, CheckpointT, StoreT],
     SyncChangeSource,
 ):
     """Synchronous polling change-stream source with lock-guarded poll/commit and wakeable sleep."""
@@ -438,8 +424,8 @@ class _SyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, Chec
         raise NotImplementedError
 
 
-class _AsyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT, CommitTokenT](
-    _BasePollingChangeStreamSource[DriverT, ConfigT, CheckpointT, StoreT],
+class AsyncPollingChangeStreamSource[DriverT, ConfigT: _PollIntervalConfig, CheckpointT, StoreT, CommitTokenT](
+    BasePollingChangeStreamSource[DriverT, ConfigT, CheckpointT, StoreT],
     AsyncChangeSource,
 ):
     """Asynchronous polling change-stream source with lock-guarded poll/commit and wakeable sleep."""

@@ -6,14 +6,10 @@ from vertebra.extensions.broker import (
     SyncBrokerLeaseSource,
 )
 from vertebra.extensions.sqlspec.provider._async import SQLSpecAsyncProvider
-from vertebra.extensions.sqlspec.provider._common import _BaseSQLSpecProvider as _BaseSQLSpecProvider
+from vertebra.extensions.sqlspec.provider._common import BaseSQLSpecProvider as BaseSQLSpecProvider
 from vertebra.extensions.sqlspec.provider._sync import SQLSpecSyncProvider
-from vertebra.extensions.sqlspec.provider.arrow import (
-    _coerce_pyarrow_table as _coerce_pyarrow_table,
-)
-from vertebra.extensions.sqlspec.provider.arrow import (
-    _unlink_arrow_shm as _unlink_arrow_shm,
-)
+from vertebra.extensions.sqlspec.provider.arrow import coerce_pyarrow_table as coerce_pyarrow_table
+from vertebra.extensions.sqlspec.provider.arrow import unlink_arrow_shm as unlink_arrow_shm
 from vertebra.extensions.sqlspec.provider.rpc import (
     BrokerRPCRequest,
     BrokerRPCResponse,

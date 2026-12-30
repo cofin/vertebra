@@ -20,7 +20,7 @@ from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod
-from vertebra.agent.mcp.middleware import _clone_json
+from vertebra.agent.mcp.middleware import clone_json
 from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted
@@ -617,8 +617,8 @@ class EventsBinding:
         events = [
             {
                 "name": event.name,
-                "inputSchema": _clone_json(event.input_schema),
-                "payloadSchema": _clone_json(event.payload_schema),
+                "inputSchema": clone_json(event.input_schema),
+                "payloadSchema": clone_json(event.payload_schema),
                 "delivery": ["poll", "push"] if _supports_push(source) else ["poll"],
                 **({"description": event.description} if event.description is not None else {}),
             }
@@ -820,14 +820,14 @@ _MAX_CURSOR_SIZE = 8192
 
 
 def _clone_event(event: EventOccurrence) -> EventOccurrence:
-    return msgspec.structs.replace(event, data=_clone_json(event.data))
+    return msgspec.structs.replace(event, data=clone_json(event.data))
 
 
 def _clone_event_type(event: EventType) -> EventType:
     return msgspec.structs.replace(
         event,
-        input_schema=_clone_json(event.input_schema),
-        payload_schema=_clone_json(event.payload_schema),
+        input_schema=clone_json(event.input_schema),
+        payload_schema=clone_json(event.payload_schema),
     )
 
 

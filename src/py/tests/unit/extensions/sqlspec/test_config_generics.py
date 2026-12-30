@@ -874,8 +874,8 @@ def test_derive_pool_and_memory_share_pool_default() -> None:
     assert mem_file_uri.share_pool is False
     explicit_shared = SQLiteSyncConfig(connection_config={"database": ":memory:"}, share_pool=True)
     assert explicit_shared.share_pool is True
-    assert sqlspec_driver_config._AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
-    assert sqlspec_driver_config._AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///app.db"}) is True
+    assert sqlspec_driver_config.AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
+    assert sqlspec_driver_config.AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///app.db"}) is True
 
     source = SQLiteSyncConfig(
         path=":memory:",

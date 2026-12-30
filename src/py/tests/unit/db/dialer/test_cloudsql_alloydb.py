@@ -23,7 +23,7 @@ from vertebra.db import (
     AsyncCloudSQLDialer,
     CloudSQLInstanceURI,
 )
-from vertebra.db.cloud._common import _BaseGCPDialer, _CredentialResponseRejectedError
+from vertebra.db.cloud._common import BaseGCPDialer, CredentialResponseRejectedError
 from vertebra.db.cloud.gcp import (
     AlloyDBAuthType,
     AlloyDBConfig,
@@ -989,16 +989,16 @@ def test_post_urllib_rejects_redirects_and_oversized_responses() -> None:
     )
     thread.start()
     try:
-        with pytest.raises(_CredentialResponseRejectedError, match="redirect"):
-            _BaseGCPDialer._post_urllib(
+        with pytest.raises(CredentialResponseRejectedError, match="redirect"):
+            BaseGCPDialer._post_urllib(
                 f"http://127.0.0.1:{port}/redirect",
                 b"{}",
                 {"Authorization": "Bearer secret-token"},
             )
         assert redirect_target_hits == 0
 
-        with pytest.raises(_CredentialResponseRejectedError, match="exceeds"):
-            _BaseGCPDialer._post_urllib(
+        with pytest.raises(CredentialResponseRejectedError, match="exceeds"):
+            BaseGCPDialer._post_urllib(
                 f"http://127.0.0.1:{port}/oversized",
                 b"{}",
                 {"Authorization": "Bearer secret-token"},

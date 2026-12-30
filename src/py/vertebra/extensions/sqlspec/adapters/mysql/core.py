@@ -32,10 +32,7 @@ from sqlspec.exceptions import (
 )
 
 from vertebra.db.adapters.mysql.config import MySQLConfig
-from vertebra.extensions.sqlspec.driver._helpers import (
-    URL_ALIAS_KEYS,
-    extract_url_alias,
-)
+from vertebra.extensions.sqlspec.driver.helpers import URL_ALIAS_KEYS, extract_url_alias
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json

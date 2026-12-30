@@ -33,7 +33,7 @@ __all__ = (
     "calculate_percentile",
 )
 
-_ACTIVE_TRACE_CTX: "ContextVar[TraceContext | None]" = ContextVar(
+ACTIVE_TRACE_CTX: "ContextVar[TraceContext | None]" = ContextVar(
     "_ACTIVE_TRACE_CTX",
     default=None,
 )
@@ -79,17 +79,17 @@ class TraceContext(msgspec.Struct, frozen=True, gc=False, kw_only=True, cache_ha
     @staticmethod
     def current() -> "TraceContext | None":
         """Return the active TraceContext from the current execution context."""
-        return _ACTIVE_TRACE_CTX.get()
+        return ACTIVE_TRACE_CTX.get()
 
     @staticmethod
     def set_current(ctx: "TraceContext | None") -> "Token[TraceContext | None]":
         """Bind ctx as the active W3C trace context for the current execution context."""
-        return _ACTIVE_TRACE_CTX.set(ctx)
+        return ACTIVE_TRACE_CTX.set(ctx)
 
     @staticmethod
     def reset_current(token: "Token[TraceContext | None]") -> None:
         """Restore the active W3C trace context to a previously captured token."""
-        _ACTIVE_TRACE_CTX.reset(token)
+        ACTIVE_TRACE_CTX.reset(token)
 
     def new_child(self) -> "TraceContext":
         """Create a child span context sharing trace_id."""

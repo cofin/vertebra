@@ -9,10 +9,7 @@ from sqlalchemy.dialects.postgresql.types import PGUuid
 from sqlalchemy.engine.interfaces import BindTyping
 from sqlalchemy.sql import sqltypes
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _AsyncDialectMixin,
-    _SyncDialectMixin,
-)
+from vertebra.extensions.sqlalchemy.dialects.base import AsyncDialectMixin, SyncDialectMixin
 from vertebra.extensions.sqlalchemy.types import HalfVector, PgVector, SparseVector
 
 __all__ = (
@@ -110,7 +107,7 @@ class _PostgreSQLDialectMixin:
     _disconnect_sqlstates = _PG_DISCONNECT_SQLSTATES
 
 
-class SyncPostgreSQLDialect(_PostgreSQLDialectMixin, _SyncDialectMixin, PGDialect):
+class SyncPostgreSQLDialect(_PostgreSQLDialectMixin, SyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 synchronous dialect for PostgreSQL (+vtb / +vertebra)."""
 
     driver = "vtb"
@@ -118,7 +115,7 @@ class SyncPostgreSQLDialect(_PostgreSQLDialectMixin, _SyncDialectMixin, PGDialec
     colspecs = _PG_COLSPECS
 
 
-class AsyncPostgreSQLDialect(_PostgreSQLDialectMixin, _AsyncDialectMixin, PGDialect):
+class AsyncPostgreSQLDialect(_PostgreSQLDialectMixin, AsyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 asynchronous dialect for PostgreSQL (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"

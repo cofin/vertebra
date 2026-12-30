@@ -536,11 +536,11 @@ async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal()
 
 async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under a native mount with the hub ready, the route returns a marker and the turn ends with a terminal op."""
-    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
+    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured
     from vertebra.agent.core import sse_hub
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
     try:
         provider = _GatedProvider()
@@ -554,12 +554,12 @@ async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(mon
         frames: list[dict[str, Any]] = []
         async with asyncio.timeout(2):
             while not frames or frames[-1]["op"] != "terminal":
-                frames += [frame for frame in _sse_captured() if frame["op"] in {"event", "terminal"}]
+                frames += [frame for frame in sse_captured() if frame["op"] in {"event", "terminal"}]
                 await asyncio.sleep(0.01)
         assert all(frame["op"] == "event" for frame in frames[:-1])
         assert frames[-1]["event"] == "done"
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 @pytest.mark.parametrize(
@@ -792,11 +792,11 @@ async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_
 
 async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Peer controller with HubStreamBroker and shared cache_store enforces turn_owner before attach."""
-    from vertebra._vertebra import TopicSubscription, _sse_capture, init_transport
+    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture
     from vertebra.agent.core import sse_hub
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
     shared_cache = SyncCacheStore("memory://")
     stub_queue = _StubQueueService()
@@ -824,7 +824,7 @@ async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeyp
         assert type(marker) is TopicSubscription
         assert marker.topic == f"turn:{ticket.turn_id}"
     finally:
-        _sse_capture(False)
+        sse_capture(False)
         shared_cache.close()
 
 

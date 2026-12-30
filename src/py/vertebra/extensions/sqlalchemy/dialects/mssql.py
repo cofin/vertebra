@@ -6,10 +6,10 @@ from typing import Any
 from sqlalchemy import exc
 from sqlalchemy.dialects.mssql.base import MSDialect, MSExecutionContext
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _AsyncDialectMixin,
-    _inspect_driver_server_version,
-    _SyncDialectMixin,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    AsyncDialectMixin,
+    SyncDialectMixin,
+    inspect_driver_server_version,
 )
 
 __all__ = (
@@ -71,7 +71,7 @@ class _MSSQLDialectMixin:
 
     def _get_server_version_info(self, connection: Any) -> tuple[int, ...]:
         """Resolve SQL Server version tuple from driver metadata, ProductVersion, or @@VERSION."""
-        raw_info = _inspect_driver_server_version(connection, dialect=self)
+        raw_info = inspect_driver_server_version(connection, dialect=self)
         if raw_info is not None:
             return raw_info
 
@@ -110,7 +110,7 @@ class _MSSQLDialectMixin:
     _disconnect_codes = frozenset({10054})
 
 
-class SyncMSSQLDialect(_MSSQLDialectMixin, _SyncDialectMixin, MSDialect):
+class SyncMSSQLDialect(_MSSQLDialectMixin, SyncDialectMixin, MSDialect):
     """SQLAlchemy 2.1 synchronous dialect for Microsoft SQL Server (+vtb / +vertebra)."""
 
     driver = "vtb"
@@ -120,7 +120,7 @@ class SyncMSSQLDialect(_MSSQLDialectMixin, _SyncDialectMixin, MSDialect):
     execution_ctx_cls = MSSQLExecutionContext
 
 
-class AsyncMSSQLDialect(_MSSQLDialectMixin, _AsyncDialectMixin, MSDialect):
+class AsyncMSSQLDialect(_MSSQLDialectMixin, AsyncDialectMixin, MSDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Microsoft SQL Server (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"

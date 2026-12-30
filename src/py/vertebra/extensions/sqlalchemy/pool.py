@@ -18,7 +18,7 @@ from vertebra._vertebra import LeaseBroker
 from vertebra.db.dbapi import SyncDBAPIConnection
 from vertebra.db.driver import InterfaceError, cached_pid
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.alchemy.broker import _BaseSessionBroker
+from vertebra.extensions.alchemy.broker import BaseSessionBroker
 from vertebra.extensions.broker import (
     AsyncBrokerLeaseSource,
     AsyncBrokerTransport,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from sqlalchemy.pool.base import _ConnDialect
 
 type PoolBrokerTransport = SyncBrokerTransport | AsyncBrokerTransport | SyncBrokerLeaseSource | AsyncBrokerLeaseSource
-type PoolBrokerInput = PoolBrokerTransport | _BaseSessionBroker
+type PoolBrokerInput = PoolBrokerTransport | BaseSessionBroker
 
 __all__ = (
     "AsyncBrokerPool",
@@ -652,7 +652,7 @@ class _TerminableConnection(Protocol):
 
 def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
     """Unwrap a session broker and validate the underlying lease transport or protocol."""
-    if isinstance(broker, _BaseSessionBroker):
+    if isinstance(broker, BaseSessionBroker):
         return broker.transport
     if isinstance(broker, (SyncBrokerTransport, AsyncBrokerTransport)):
         return broker

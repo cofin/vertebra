@@ -36,9 +36,9 @@ from vertebra.extensions.grpc import (
 )
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_msgpack, encode_json_bytes, encode_msgpack_bytes
@@ -681,13 +681,13 @@ class _FrameCapture:
 @pytest.fixture
 def frame_capture() -> Any:
     """Install a recording embedded stream sink."""
-    from vertebra._vertebra import _set_stream_sink, init_transport
+    from vertebra._vertebra import init_transport, set_stream_sink
 
     init_transport()
     capture = _FrameCapture()
-    _set_stream_sink(capture)
+    set_stream_sink(capture)
     yield capture
-    _set_stream_sink(None)
+    set_stream_sink(None)
 
 
 def _grpc_request(body: bytes | None, *, timeout: str | None = None, request_id: int = 31) -> Any:
@@ -939,7 +939,7 @@ async def test_grpc_plugin_registers_methods_routes_di_and_mount(frame_capture: 
     assert app.state["grpc_registry"] is plugin.registry
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync("grpc_registry") is plugin.registry
-    services_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/grpc-services")])
+    services_spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/grpc-services")])
     assert services_spec.invoker(Request.from_parts("GET", "/grpc-services", b"")) == [
         "/vertebra.echo.EchoService/EchoUnary"
     ]

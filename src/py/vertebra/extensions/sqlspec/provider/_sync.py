@@ -15,12 +15,12 @@ from vertebra.extensions.sqlspec.leases import (
     quarantine_lease,
     release_lease,
 )
-from vertebra.extensions.sqlspec.provider._common import SyncSQLSpecUpstream, _BaseSQLSpecProvider
+from vertebra.extensions.sqlspec.provider._common import BaseSQLSpecProvider, SyncSQLSpecUpstream
 from vertebra.extensions.sqlspec.provider.arrow import (
-    _consume_sync_iterator_chunk,
-    _ProviderStream,
-    _unlink_arrow_shm,
-    _write_vtbarrow_cursor,
+    ProviderStream,
+    consume_sync_iterator_chunk,
+    unlink_arrow_shm,
+    write_vtbarrow_cursor,
 )
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCRequest, BrokerRPCResponse
 from vertebra.typing import VertebraError
@@ -31,7 +31,7 @@ __all__ = ("SQLSpecSyncProvider",)
 _logger = logging.getLogger(__name__)
 
 
-class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
+class SQLSpecSyncProvider(BaseSQLSpecProvider[SyncSQLSpecUpstream]):
     """Synchronous host provider executing SQLSpec driver operations over pinned broker leases and Arrow SHM.
 
     Args:
@@ -104,7 +104,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         for key in keys:
             self._release_session(key, in_tx=self._tx_state_for(key, False))
         for name, cursor in arrow_items:
-            _unlink_arrow_shm(name, cursor)
+            unlink_arrow_shm(name, cursor)
 
     def _op_arrow_release(self, request: BrokerRPCRequest, key: tuple[int, int]) -> BrokerRPCResponse:
         """Release and unlink an active VTBARROW SHM segment referenced by request."""
@@ -256,7 +256,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         session = self._ensure_session(key, request.pool_name)
         arrow_res = session.select_to_arrow(*self._prepare_sql_args(request.sql, request.params))
         arrow_data, arrow_columns = self._extract_arrow_data(arrow_res)
-        cursor = _write_vtbarrow_cursor(arrow_data, columns=arrow_columns)
+        cursor = write_vtbarrow_cursor(arrow_data, columns=arrow_columns)
         return self._build_spilled_select_response(
             request, self._tx_state_for(key, request.in_tx), arrow_columns, None, cursor, key=key
         )
@@ -308,12 +308,12 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         cursor = self._detach_arrow_buffer(shm_name, key=key)
         if cursor is None:
             return
-        _unlink_arrow_shm(shm_name, cursor)
+        unlink_arrow_shm(shm_name, cursor)
 
     def _release_lease_arrow_buffers(self, key: tuple[int, int]) -> None:
         """Synchronously release and unlink every VTBARROW SHM segment tied to a lease."""
         for shm_name, cursor in self._pop_lease_arrow_items(key):
-            _unlink_arrow_shm(shm_name, cursor)
+            unlink_arrow_shm(shm_name, cursor)
 
     def _release_session(self, key: tuple[int, int], in_tx: bool) -> None:
         """Release a pinned session synchronously, quarantining on rollback or context-exit error."""
@@ -370,7 +370,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         in_tx = self._tx_state_for(key, request.in_tx)
         row_count = len(rows) if rowcount is None else rowcount
         if self._should_spill_select(rows) and import_optional("pyarrow") is not None:
-            cursor = _write_vtbarrow_cursor(rows, columns=columns)
+            cursor = write_vtbarrow_cursor(rows, columns=columns)
             return self._build_spilled_select_response(
                 request, in_tx, columns, row_count, cursor, key=key, json_positions=json_positions, rows=rows
             )
@@ -379,7 +379,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         )
 
     @staticmethod
-    def _close_stream_handle(stream: _ProviderStream) -> None:
+    def _close_stream_handle(stream: ProviderStream) -> None:
         """Close the underlying synchronous stream handle without raising."""
         stream.closed = True
         if stream.stream_obj is not None:
@@ -393,16 +393,16 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
 
     def _read_stream_chunk(
         self,
-        stream: _ProviderStream,
+        stream: ProviderStream,
         batch_size: int,
     ) -> tuple[list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the next batch_size chunk from an open synchronous stream."""
-        raw_rows, exhausted = _consume_sync_iterator_chunk(stream.iterator, batch_size)
+        raw_rows, exhausted = consume_sync_iterator_chunk(stream.iterator, batch_size)
         return self._finalize_stream_rows(stream, raw_rows, exhausted=exhausted, batch_size=batch_size)
 
     def _prime_stream(
         self,
-        stream: _ProviderStream,
+        stream: ProviderStream,
         chunk_rows: int,
     ) -> tuple[str, list[list[Any] | dict[str, Any]], list[str], bool]:
         """Read the initial chunk from a newly opened synchronous stream and register or close it."""
@@ -428,7 +428,7 @@ class SQLSpecSyncProvider(_BaseSQLSpecProvider[SyncSQLSpecUpstream]):
         """Open a paged synchronous SQLSpec row stream and return the first chunk."""
         stream_id = self._allocate_stream_id()
         stream_obj = session.select_stream(*self._prepare_sql_args(sql, params), chunk_size=chunk_rows)
-        stream = _ProviderStream(
+        stream = ProviderStream(
             stream_id=stream_id,
             lease_key=key,
             chunk_rows=chunk_rows,

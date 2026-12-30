@@ -128,7 +128,7 @@ class MCPServer:
                 exclude_tags=exclude_tags,
                 transforms=transforms,
             )
-        composable_core = _ComposableMCPCore(
+        composable_core = ComposableMCPCore(
             config=resolved_config,
             registry=self.registry,
             telemetry=telemetry,
@@ -136,7 +136,7 @@ class MCPServer:
             confirmation_gate=confirmation_gate,
             middleware=middleware,
         )
-        self._composable_core: _ComposableMCPCore = composable_core
+        self._composable_core: ComposableMCPCore = composable_core
         self.core: MCPCore = composable_core
         self.http_handler: MCPHttpHandler = MCPHttpHandler(self.core, bindings=bindings)
         self._lifespan: _LifespanFactory | None = lifespan
@@ -916,7 +916,7 @@ class MCPServer:
             await self.core.aclose()
 
 
-class _ComposableMCPCore(MCPCore):
+class ComposableMCPCore(MCPCore):
     """``MCPCore`` subclass supporting optional live proxy mounts without per-call overhead when unused."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

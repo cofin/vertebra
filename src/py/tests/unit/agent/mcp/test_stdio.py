@@ -15,7 +15,7 @@ from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, CLIENT_INFO_ME
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.mcp.stdio import run_stdio_server
 from vertebra.agent.mcp.stdio_bridge import BridgeResponse, PooledBridgeTransport, StaticTokenSource, _StdioRelay
-from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS
+from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError
 from vertebra.utils.serializers import decode_json, encode_json_bytes

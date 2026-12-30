@@ -8,11 +8,9 @@ from urllib.parse import urlparse
 
 import msgspec
 
+from vertebra import _vertebra
 from vertebra._vertebra import (
     InterfaceError,
-)
-from vertebra._vertebra import (
-    duckdb_bootstrap_statements as _native_duckdb_bootstrap_statements,
 )
 from vertebra.db.driver._common import DUCKDB_DIALECT_TAG, BaseDatabaseConfig
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
@@ -249,7 +247,7 @@ class DuckDBConfig(BaseDatabaseConfig, frozen=True):
     def bootstrap_statements(self) -> list[str]:
         """Return post-initialization `SET` and static `CREATE SECRET` statements."""
         resolved = self.resolved_path()
-        stmts = _native_duckdb_bootstrap_statements(
+        stmts = _vertebra.duckdb_bootstrap_statements(
             resolved,
             self.memory_limit_mb,
             self.threads,

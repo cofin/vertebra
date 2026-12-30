@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from vertebra import _vertebra
-from vertebra.db.arrow import ArrowCursor, _table_to_rows_and_cols, is_arrow_bulk_input
+from vertebra.db.arrow import ArrowCursor, is_arrow_bulk_input, table_to_rows_and_cols
 from vertebra.db.driver._common import MSSQL_DIALECT_TAG, normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
@@ -19,7 +19,7 @@ __all__ = (
     "rewrite_mssql_placeholders",
 )
 
-_DEFAULT_MSSQL_DSN: Final[str] = "mssql://127.0.0.1:1433/master"
+DEFAULT_MSSQL_DSN: Final[str] = "mssql://127.0.0.1:1433/master"
 
 
 class MSSQLCore:
@@ -86,7 +86,7 @@ class MSSQLCore:
     @staticmethod
     def _resolve_effective_dsn(config: "MSSQLConfig") -> str | None:
         """Omit the default `:1433` DSN string when a named instance or dynamic port is configured."""
-        if config.dsn == _DEFAULT_MSSQL_DSN and (config.instance_name is not None or config.port is None):
+        if config.dsn == DEFAULT_MSSQL_DSN and (config.instance_name is not None or config.port is None):
             return None
         return config.dsn
 
@@ -144,7 +144,7 @@ class MSSQLCore:
                 return None, col_list
             return data, col_list
 
-        rows, inferred_cols = _table_to_rows_and_cols(data, columns)
+        rows, inferred_cols = table_to_rows_and_cols(data, columns)
         for col in inferred_cols:
             validate_identifier(str(col), "column", allow_dots=False)
         if not rows or not inferred_cols:

@@ -165,7 +165,7 @@ class _NativeGrpc:
 @pytest.fixture
 async def native_grpc() -> Any:
     """Mount the native A2A gRPC routes on a real ``Vertebra`` over a real ``A2AService``."""
-    from vertebra._vertebra import _set_stream_sink, init_transport
+    from vertebra._vertebra import init_transport, set_stream_sink
     from vertebra.agent.a2a.grpc_routes import mount_a2a_grpc
     from vertebra.framework.app import Vertebra
 
@@ -185,7 +185,7 @@ async def native_grpc() -> Any:
 
     init_transport()
     frames = _Frames()
-    _set_stream_sink(frames)
+    set_stream_sink(frames)
     async with aclosing(A2AService(A2AConfig(allow_insecure_webhooks=True), executor=execute)) as service:
         app = Vertebra()
         mount_a2a_grpc(
@@ -193,7 +193,7 @@ async def native_grpc() -> Any:
         )
         routes = {route.path.rpartition("/")[2]: route.handler for route in app.routes}
         yield SimpleNamespace(client=_NativeGrpc(routes, frames), app=app, service=service, gate=gate)
-    _set_stream_sink(None)
+    set_stream_sink(None)
 
 
 _ALICE = (("a2a-version", "1.0"), ("x-fixture-caller", "alice"))

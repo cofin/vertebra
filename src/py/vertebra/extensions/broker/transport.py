@@ -22,7 +22,7 @@ from vertebra._vertebra import (
     StatementCache,
     stable_hash64,
 )
-from vertebra.db.driver._common import cached_pid
+from vertebra.db.driver import cached_pid
 from vertebra.extensions.broker._config import (
     BrokerConfig,
     BrokerMetrics,
@@ -33,9 +33,9 @@ from vertebra.extensions.broker._config import (
 from vertebra.extensions.broker._lease import (
     AsyncBrokerLeaseSource,
     AsyncConnectionLease,
+    BaseConnectionLease,
     SyncBrokerLeaseSource,
     SyncConnectionLease,
-    _BaseConnectionLease,
 )
 from vertebra.extensions.broker._stream import AsyncBrokerStream, SyncBrokerStream
 from vertebra.extensions.broker.dbrpc import (
@@ -77,7 +77,7 @@ __all__ = (
 type _SegmentKey = tuple[str, int] | tuple[str, str] | tuple[str, int, int]
 
 _TRANSPORT_REGISTRY_LOCK = threading.RLock()
-_ACTIVE_TRANSPORTS: dict[_SegmentKey, WeakSet["_BaseBrokerTransport"]] = {}
+_ACTIVE_TRANSPORTS: dict[_SegmentKey, WeakSet["BaseBrokerTransport"]] = {}
 
 
 class _PoolRoute(msgspec.Struct, frozen=True, kw_only=True):
@@ -90,7 +90,7 @@ class _PoolRoute(msgspec.Struct, frozen=True, kw_only=True):
     replica_bind_keys: tuple[str, ...]
 
 
-class _BaseBrokerTransport:
+class BaseBrokerTransport:
     """Shared base for shared-memory connection broker transports."""
 
     _DIALECT_TAGS: Final[dict[str, int]] = {
@@ -159,8 +159,8 @@ class _BaseBrokerTransport:
         self._l1_stmt_hits: int = 0
         self._l1_lock = threading.Lock()
         self._segment_key: _SegmentKey = self._compute_segment_key(raw_cfg, colocated=colocated_cache is not None)
-        self._active_leases: dict[str, _BaseConnectionLease] = {}
-        self._pinned_sessions: dict[str, _BaseConnectionLease] = {}
+        self._active_leases: dict[str, BaseConnectionLease] = {}
+        self._pinned_sessions: dict[str, BaseConnectionLease] = {}
         self._tx_routes: dict[str, tuple[int, int]] = {}
         self._partitions: dict[str, int] = {}
         self._partition_names: dict[int, str] = {}
@@ -264,7 +264,7 @@ class _BaseBrokerTransport:
         """Register primary and read-replica partitions and routing metadata for ``pool_name``."""
         if not pool_name:
             raise ValueError("pool_name must not be empty")
-        replica_entries = _normalize_replica_urls(pool_name, replica_urls)
+        replica_entries = normalize_replica_urls(pool_name, replica_urls)
         routes: dict[str, int] = {
             pool_name: self.register_partition(pool_name, pool_size=pool_size, max_overflow=max_overflow),
         }
@@ -581,7 +581,7 @@ class _BaseBrokerTransport:
         }
 
     @staticmethod
-    def _ensure_not_quarantined(lease: _BaseConnectionLease, message: str) -> None:
+    def _ensure_not_quarantined(lease: BaseConnectionLease, message: str) -> None:
         if lease.quarantined:
             raise LeaseQuarantinedError(lease.slot_index, lease.generation, message)
 
@@ -619,7 +619,7 @@ class _BaseBrokerTransport:
                 discovered_partition = resolved_partition is not None
         return effective_bind_key, resolved_bind_key, bind_hash, resolved_partition, discovered_partition
 
-    def _build_lease[TLease: _BaseConnectionLease](
+    def _build_lease[TLease: BaseConnectionLease](
         self,
         lease_cls: type[TLease],
         grant: Any,
@@ -709,7 +709,7 @@ class _BaseBrokerTransport:
             raise ValueError(f"lease_id component out of range: {lease_id!r}")
         return slot_idx, gen
 
-    def _renew_impl(self, lease: _BaseConnectionLease) -> None:
+    def _renew_impl(self, lease: BaseConnectionLease) -> None:
         with self._lock:
             if lease._quarantined:
                 raise LeaseQuarantinedError(lease.slot_index, lease.generation, "quarantined lease cannot be renewed")
@@ -753,10 +753,10 @@ class _BaseBrokerTransport:
 
     def _resolve_slot_generation(
         self,
-        target: _BaseConnectionLease | str | int | tuple[int, int],
+        target: BaseConnectionLease | str | int | tuple[int, int],
         generation: int | None = None,
-    ) -> tuple[_BaseConnectionLease | None, int, int]:
-        if isinstance(target, _BaseConnectionLease):
+    ) -> tuple[BaseConnectionLease | None, int, int]:
+        if isinstance(target, BaseConnectionLease):
             return target, target.slot_index, target.generation
         if isinstance(target, tuple):
             return None, int(target[0]), int(target[1])
@@ -772,7 +772,7 @@ class _BaseBrokerTransport:
                 return None, int(parts[0]), int(parts[1])
         raise ValueError(f"cannot resolve broker lease target: {target!r}")
 
-    def _quarantine_impl(self, target: _BaseConnectionLease | str | tuple[int, int]) -> None:
+    def _quarantine_impl(self, target: BaseConnectionLease | str | tuple[int, int]) -> None:
         lease, slot_idx, gen = self._resolve_slot_generation(target)
         self._native.quarantine(slot_idx, gen)
         pool_id = lease.pool_id if lease is not None else None
@@ -789,7 +789,7 @@ class _BaseBrokerTransport:
 
     def _dispose_quarantined_impl(
         self,
-        target: _BaseConnectionLease | int | tuple[int, int],
+        target: BaseConnectionLease | int | tuple[int, int],
         generation: int | None = None,
     ) -> None:
         _, slot_idx, gen = self._resolve_slot_generation(target, generation)
@@ -828,7 +828,7 @@ class _BaseBrokerTransport:
                 )
         return reclaimed
 
-    def _get_live_pinned[TLease: _BaseConnectionLease](
+    def _get_live_pinned[TLease: BaseConnectionLease](
         self,
         session_id: str,
         lease_cls: type[TLease],
@@ -838,7 +838,7 @@ class _BaseBrokerTransport:
             return existing
         return None
 
-    def _commit_pinned_session[TLease: _BaseConnectionLease](
+    def _commit_pinned_session[TLease: BaseConnectionLease](
         self,
         session_id: str,
         lease: TLease,
@@ -852,7 +852,7 @@ class _BaseBrokerTransport:
             self._pinned_sessions[session_id] = lease
             return lease, True
 
-    def _resolve_tx_lease_typed[TLease: _BaseConnectionLease](
+    def _resolve_tx_lease_typed[TLease: BaseConnectionLease](
         self,
         session_or_lease: TLease | str,
         lease_cls: type[TLease],
@@ -868,7 +868,7 @@ class _BaseBrokerTransport:
             return pinned
         raise LookupError(f"no pinned {label} found for session {session_or_lease!r}")
 
-    def _prepare_begin_tx(self, lease: _BaseConnectionLease, *, rebind_session: bool) -> None:
+    def _prepare_begin_tx(self, lease: BaseConnectionLease, *, rebind_session: bool) -> None:
         self._ensure_not_quarantined(lease, "cannot begin transaction on a quarantined lease")
         with self._lock:
             if lease._released or self._active_leases.get(lease.lease_id) is not lease:
@@ -881,7 +881,7 @@ class _BaseBrokerTransport:
                     )
                 self._pinned_sessions[lease._pinned_session_id] = lease
 
-    def _finalize_begin_tx(self, lease: _BaseConnectionLease, route: tuple[int, int] | None) -> None:
+    def _finalize_begin_tx(self, lease: BaseConnectionLease, route: tuple[int, int] | None) -> None:
         with self._lock:
             lease._in_transaction = True
             if route is not None:
@@ -889,7 +889,7 @@ class _BaseBrokerTransport:
             else:
                 self._tx_routes.pop(lease.lease_id, None)
 
-    def _finalize_end_tx(self, lease: _BaseConnectionLease) -> None:
+    def _finalize_end_tx(self, lease: BaseConnectionLease) -> None:
         with self._lock:
             lease._in_transaction = False
             self._tx_routes.pop(lease.lease_id, None)
@@ -911,7 +911,7 @@ class _BaseBrokerTransport:
 
     def _validate_savepoint_request(
         self,
-        lease: _BaseConnectionLease,
+        lease: BaseConnectionLease,
         name: str,
         dialect_tag: int,
         engine_pool_id: int,
@@ -939,7 +939,7 @@ class _BaseBrokerTransport:
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
-        lease: _BaseConnectionLease | None = None,
+        lease: BaseConnectionLease | None = None,
         chunk_rows: int = 0,
         request_id: int | None = None,
     ) -> DBRPCResponse:
@@ -982,11 +982,11 @@ class _BaseBrokerTransport:
             for ch, data, ts_ns, lid in self._native.drain_all_channels()
         ]
 
-    def _get_pinned_session_impl(self, session_id: str) -> _BaseConnectionLease | None:
+    def _get_pinned_session_impl(self, session_id: str) -> BaseConnectionLease | None:
         with self._lock:
             return self._pinned_sessions.get(session_id)
 
-    def _unpin_session_impl(self, session_id: str) -> _BaseConnectionLease | None:
+    def _unpin_session_impl(self, session_id: str) -> BaseConnectionLease | None:
         with self._lock:
             lease = self._pinned_sessions.pop(session_id, None)
             if lease is not None:
@@ -1029,7 +1029,7 @@ class _BaseBrokerTransport:
                     close_fn()
 
 
-class SyncBrokerTransport(_BaseBrokerTransport):
+class SyncBrokerTransport(BaseBrokerTransport):
     """Production synchronous shared-memory connection broker and statement cache transport."""
 
     def acquire(
@@ -1080,13 +1080,13 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         """Release an acquired connection lease synchronously."""
         return self._release_impl(lease_id)
 
-    def quarantine(self, target: _BaseConnectionLease | str | tuple[int, int]) -> None:
+    def quarantine(self, target: BaseConnectionLease | str | tuple[int, int]) -> None:
         """Move an active lease into quarantine until its session is explicitly disposed."""
         self._quarantine_impl(target)
 
     def dispose_quarantined(
         self,
-        target: _BaseConnectionLease | int | tuple[int, int],
+        target: BaseConnectionLease | int | tuple[int, int],
         generation: int | None = None,
     ) -> None:
         """Release a quarantined slot back into the free pool."""
@@ -1119,11 +1119,11 @@ class SyncBrokerTransport(_BaseBrokerTransport):
             lease.release()
         return winner
 
-    def get_pinned_session(self, session_id: str) -> _BaseConnectionLease | None:
+    def get_pinned_session(self, session_id: str) -> BaseConnectionLease | None:
         """Return currently pinned lease for ``session_id`` if still valid."""
         return self._get_pinned_session_impl(session_id)
 
-    def unpin_session(self, session_id: str) -> _BaseConnectionLease | None:
+    def unpin_session(self, session_id: str) -> BaseConnectionLease | None:
         """Detach logical ``session_id`` affinity without releasing the underlying lease."""
         return self._unpin_session_impl(session_id)
 
@@ -1229,7 +1229,7 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
-        lease: _BaseConnectionLease | None = None,
+        lease: BaseConnectionLease | None = None,
         chunk_rows: int = 0,
     ) -> DBRPCResponse:
         """Execute a single binary DBRPC operation against a registered engine pool."""
@@ -1251,7 +1251,7 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         sql: str = "",
         *,
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
-        lease: _BaseConnectionLease | None = None,
+        lease: BaseConnectionLease | None = None,
         chunk_size: int = 1024,
         chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
         on_cancel: "Callable[[], None] | None" = None,
@@ -1325,7 +1325,7 @@ class SyncBrokerTransport(_BaseBrokerTransport):
         self._execute_dbrpc_impl(route[0], route[1], op, savepoint=name, lease=lease)
 
 
-class AsyncBrokerTransport(_BaseBrokerTransport):
+class AsyncBrokerTransport(BaseBrokerTransport):
     """Production asynchronous shared-memory connection broker and statement cache transport."""
 
     def __init__(
@@ -1451,13 +1451,13 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         """Release an acquired connection lease asynchronously without blocking on SyncPool waiters."""
         return self._release_impl(lease_id)
 
-    async def quarantine(self, target: _BaseConnectionLease | str | tuple[int, int]) -> None:
+    async def quarantine(self, target: BaseConnectionLease | str | tuple[int, int]) -> None:
         """Move an active lease into quarantine asynchronously without blocking on SyncPool waiters."""
         self._quarantine_impl(target)
 
     async def dispose_quarantined(
         self,
-        target: _BaseConnectionLease | int | tuple[int, int],
+        target: BaseConnectionLease | int | tuple[int, int],
         generation: int | None = None,
     ) -> None:
         """Return a quarantined slot back to the free pool asynchronously without blocking on SyncPool waiters."""
@@ -1490,11 +1490,11 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
             await lease.release()
         return winner
 
-    async def get_pinned_session(self, session_id: str) -> _BaseConnectionLease | None:
+    async def get_pinned_session(self, session_id: str) -> BaseConnectionLease | None:
         """Return currently pinned lease for ``session_id`` asynchronously if still valid."""
         return self._get_pinned_session_impl(session_id)
 
-    async def unpin_session(self, session_id: str) -> _BaseConnectionLease | None:
+    async def unpin_session(self, session_id: str) -> BaseConnectionLease | None:
         """Detach logical ``session_id`` affinity asynchronously without releasing the underlying lease."""
         return self._unpin_session_impl(session_id)
 
@@ -1602,7 +1602,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         sql: str = "",
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
         savepoint: str | None = None,
-        lease: _BaseConnectionLease | None = None,
+        lease: BaseConnectionLease | None = None,
         chunk_rows: int = 0,
     ) -> DBRPCResponse:
         """Execute a single binary DBRPC operation asynchronously off the event loop."""
@@ -1625,7 +1625,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         sql: str = "",
         *,
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
-        lease: _BaseConnectionLease | None = None,
+        lease: BaseConnectionLease | None = None,
         chunk_size: int = 1024,
         chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
         on_cancel: "Callable[[], None] | None" = None,
@@ -1920,7 +1920,7 @@ class _PartitionWaitQueue:
         self.watcher_task: asyncio.Task[None] | None = None
 
 
-def _normalize_replica_urls(
+def normalize_replica_urls(
     pool_name: str,
     replica_urls: Mapping[str, str] | Sequence[str],
 ) -> list[tuple[str, str, str]]:

@@ -39,8 +39,8 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
 )
 from vertebra.extensions.sqlspec.events import (
     AdapterEventQueueStore,
-    _AsyncNotifyPumpMixin,
-    _SyncNotifyPumpMixin,
+    AsyncNotifyPumpMixin,
+    SyncNotifyPumpMixin,
     build_event_message_from_row,
 )
 from vertebra.typing import ImproperConfigurationError
@@ -536,7 +536,7 @@ class _OracleEventsBackendBase:
         return int(res) if isinstance(res, int) else 1
 
 
-class OracleSyncEventsBackend(_OracleEventsBackendBase, _SyncNotifyPumpMixin, SyncEventBackendProtocol):
+class OracleSyncEventsBackend(_OracleEventsBackendBase, SyncNotifyPumpMixin, SyncEventBackendProtocol):
     """Synchronous Oracle AQ / TxEventQ event backend over `SyncOracleNotificationSource`."""
 
     __slots__ = ("_cond", "_pump_done", "_pump_error", "_pump_stop", "_pump_thread", "_raw_queues")
@@ -723,7 +723,7 @@ class OracleSyncEventsBackend(_OracleEventsBackendBase, _SyncNotifyPumpMixin, Sy
             return (row, ev_id) if self._parse_rows_affected(res) > 0 else None
 
 
-class OracleAsyncEventsBackend(_OracleEventsBackendBase, _AsyncNotifyPumpMixin, AsyncEventBackendProtocol):
+class OracleAsyncEventsBackend(_OracleEventsBackendBase, AsyncNotifyPumpMixin, AsyncEventBackendProtocol):
     """Asynchronous Oracle AQ / TxEventQ event backend over `AsyncOracleNotificationSource`."""
 
     __slots__ = ("_channel_queues", "_pump_error", "_pump_stop", "_pump_task")

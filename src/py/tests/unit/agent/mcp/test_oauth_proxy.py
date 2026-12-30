@@ -2261,7 +2261,7 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
     owned_proxy = OAuthProxy(_proxy_config(), clock=clock)
     try:
         assert owned_proxy._native_public_client is True
-        await oauth_proxy_mod._assert_safe_remote_url(
+        await oauth_proxy_mod.assert_safe_remote_url(
             "https://idp.example.com/token",
             allow_insecure_localhost=False,
             dns_resolver=None,
@@ -2295,7 +2295,7 @@ async def test_oauth_proxy_lazy_head_eviction_and_native_public_dns_bypass(
     try:
         borrowed_proxy = OAuthProxy(_proxy_config(), client=injected, clock=clock)
         assert borrowed_proxy._native_public_client is False
-        await oauth_proxy_mod._assert_safe_remote_url(
+        await oauth_proxy_mod.assert_safe_remote_url(
             "https://idp.example.com/token",
             allow_insecure_localhost=False,
             dns_resolver=None,
@@ -2441,7 +2441,7 @@ async def test_oidc_proxy_discovery_checks_discovered_endpoints_with_native_publ
             },
         )
 
-    monkeypatch.setattr(oidc_mod, "_assert_safe_remote_url", _record_safe_url)
+    monkeypatch.setattr(oidc_mod, "assert_safe_remote_url", _record_safe_url)
     proxy = OIDCProxy(oidc_cfg, clock=_Clock())
     orig_client = proxy._client
     proxy._client = _MockTransport(_handle)
@@ -2470,7 +2470,7 @@ async def test_oauth_proxy_memory_refresh_in_flight_blocks_non_refreshing_pop() 
     )
     try:
         refresh_token, refresh_body = await _issue_test_refresh_token(proxy)
-        digest = oauth_proxy_mod._sha256_digest(refresh_token)
+        digest = oauth_proxy_mod.sha256_digest(refresh_token)
         proxy._refresh_in_flight.add(digest)
         blocked = await proxy.handle_request(
             "POST",

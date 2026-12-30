@@ -35,14 +35,14 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-_OP_OPEN = 1
-_OP_FRAME = 2
-_OP_RECHECK = 3
-_OP_CLOSE = 4
-_REPLY_SEND = 1
-_REPLY_PUBLISH = 2
-_REPLY_TOPIC = 3
-_REPLY_EXPIRY = 4
+OP_OPEN = 1
+OP_FRAME = 2
+OP_RECHECK = 3
+OP_CLOSE = 4
+REPLY_SEND = 1
+REPLY_PUBLISH = 2
+REPLY_TOPIC = 3
+REPLY_EXPIRY = 4
 _PRUNE_BATCH = 64
 _EMPTY = b""
 
@@ -77,7 +77,7 @@ def collect_realtime_mounts(
     for prefix, target, _protocol in mounts:
         if isinstance(target, str):
             continue
-        joined = _join_prefix(parent, prefix)
+        joined = join_prefix(parent, prefix)
         if isinstance(target, LiveStateTicketMount):
             found.append((joined, target))
         elif isinstance(target, Vertebra):
@@ -145,10 +145,10 @@ def encode_reply(
     out = bytearray()
     if topic is not None:
         encoded = topic.encode()
-        out += _REPLY_TOPIC.to_bytes(1, "little") + len(encoded).to_bytes(4, "little") + encoded
+        out += REPLY_TOPIC.to_bytes(1, "little") + len(encoded).to_bytes(4, "little") + encoded
     if expires_at_ms is not None:
-        out += _REPLY_EXPIRY.to_bytes(1, "little") + (8).to_bytes(4, "little") + expires_at_ms.to_bytes(8, "little")
-    for kind, frames in ((_REPLY_SEND, direct), (_REPLY_PUBLISH, publications)):
+        out += REPLY_EXPIRY.to_bytes(1, "little") + (8).to_bytes(4, "little") + expires_at_ms.to_bytes(8, "little")
+    for kind, frames in ((REPLY_SEND, direct), (REPLY_PUBLISH, publications)):
         for frame in frames:
             out += kind.to_bytes(1, "little") + len(frame).to_bytes(4, "little") + frame
     return bytes(out)
@@ -195,21 +195,21 @@ class RealtimeConnections:
             view = memoryview(body)
             op = view[0]
             conn_id = int.from_bytes(view[1:9], "little")
-            if op == _OP_OPEN:
+            if op == OP_OPEN:
                 return await self._open(request, conn_id, view)
-            if op == _OP_CLOSE:
+            if op == OP_CLOSE:
                 with self._lock:
                     closed = self._entries.pop(conn_id, None)
                 if closed is not None:
                     closed.mount.close_socket(closed.socket)
                 return 204, _EMPTY
-            if op not in {_OP_FRAME, _OP_RECHECK}:
+            if op not in {OP_FRAME, OP_RECHECK}:
                 return 400, _EMPTY
             with self._lock:
                 entry = self._entries.get(conn_id)
             if entry is None:
                 return 410, _EMPTY
-            if op == _OP_FRAME:
+            if op == OP_FRAME:
                 return await _on_loop(entry.loop, self._frame(entry, bytes(view[9:])))
             return await _on_loop(entry.loop, self._recheck(entry))
         except Exception:
@@ -310,7 +310,7 @@ class _Entry(msgspec.Struct, frozen=True):
     expires_at: float
 
 
-def _join_prefix(parent: str, prefix: str) -> str:
+def join_prefix(parent: str, prefix: str) -> str:
     return "/" + "/".join(part for part in (parent.strip("/"), prefix.strip("/")) if part)
 
 

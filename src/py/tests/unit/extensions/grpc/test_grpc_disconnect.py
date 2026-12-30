@@ -10,7 +10,7 @@ import msgspec
 import pytest
 
 import vertebra.extensions.grpc.registry as grpc_registry_mod
-from vertebra._vertebra import _RequestTask, drive_native_batch, init_transport
+from vertebra._vertebra import RequestTask, drive_native_batch, init_transport
 from vertebra.extensions.grpc import (
     GrpcServiceRegistry,
     decode_lpm_frames,
@@ -571,7 +571,7 @@ async def test_direct_driven_unary_handle_asgi_promotes_task_for_timeout_and_dis
 
     before = asyncio.all_tasks(loop)
     drive_native_batch([(9902, _run_call(), 200)], loop_obj=loop)
-    request_tasks = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before) if isinstance(t, _RequestTask)]
+    request_tasks = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before) if isinstance(t, RequestTask)]
     assert len(request_tasks) == 1
     assert observed_initial_task[0] is not None
     await asyncio.wait_for(entered.wait(), 2.0)

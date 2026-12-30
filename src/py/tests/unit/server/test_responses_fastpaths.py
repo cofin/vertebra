@@ -15,10 +15,12 @@ from vertebra import _vertebra as native
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
 from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, mark_observation_before_send
+from vertebra.server.responses import coercion as response_coercion
+from vertebra.server.responses import media as response_media
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import encode_json_bytes
@@ -32,13 +34,13 @@ def test_json_containers_keep_serializer_and_completion(native: bool, container:
     events: list[Any] = []
 
     def submit_raw(request_id: int, status: int, body: bytes, headers: bytes) -> None:
-        assert headers == responses._JSON_CONTENT_TYPE_COMPACT
+        assert headers == response_media.JSON_CONTENT_TYPE_COMPACT
         events.append((request_id, status, body))
 
     def submit(response: Response) -> None:
         events.append((response.request_id, response.status, bytes(response.body)))
 
-    responses._submit_coerced(
+    response_coercion.submit_coerced(
         payload, 11, submit, submit_raw if native else None, status_code=201, on_complete=lambda: events.append("done")
     )
     assert events == [(11, 201, encode_json_bytes(payload)), "done"]
@@ -59,7 +61,7 @@ async def test_async_json_container_encoders_and_hooks(hook: bool) -> None:
     ctx = ExceptionDispatchContext(before_send=(before_send,) if hook else (), type_encoders={Item: lambda _: "item"})
     submitted: list[Response] = []
     raw: list[Any] = []
-    await responses._await_async_item(
+    await response_coercion.await_async_item(
         result(), 5, None, submitted.append, lambda *args: raw.append(args), exception_context=ctx
     )
     if hook:
@@ -67,7 +69,7 @@ async def test_async_json_container_encoders_and_hooks(hook: bool) -> None:
         assert [(item.status, bytes(item.body)) for item in submitted] == [(202, b'["item"]')]
     else:
         assert not submitted
-        assert raw == [(5, 200, b'["item"]', responses._JSON_CONTENT_TYPE_COMPACT)]
+        assert raw == [(5, 200, b'["item"]', response_media.JSON_CONTENT_TYPE_COMPACT)]
 
 
 async def test_async_custom_content_type_preserves_route_encoder() -> None:
@@ -75,8 +77,8 @@ async def test_async_custom_content_type_preserves_route_encoder() -> None:
         return {"n": 1}
 
     submitted: list[Response] = []
-    content = responses._build_response_content_type("application/custom", lambda value, _: bytes([value["n"]]))
-    await responses._await_async_item(result(), 7, None, submitted.append, None, content_type=content)
+    content = response_media.build_response_content_type("application/custom", lambda value, _: bytes([value["n"]]))
+    await response_coercion.await_async_item(result(), 7, None, submitted.append, None, content_type=content)
     assert bytes(submitted[0].body) == b"\x01"
     assert dict(submitted[0].headers)[b"content-type"] == b"application/custom"
 
@@ -98,10 +100,13 @@ def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses(monkeypa
         value: int
 
     for index in range(600):
-        assert responses._classify_return_type(type(f"Reply{index}", (dict,), {})) == responses._RETURN_KIND_OTHER
+        assert (
+            response_coercion._classify_return_type(type(f"Reply{index}", (dict,), {}))
+            == response_coercion._RETURN_KIND_OTHER
+        )
     assert len(responses.coercion._RETURN_KIND_CACHE) <= 512
-    assert responses._classify_return_type(Custom) == responses._RETURN_KIND_OTHER
-    assert responses._classify_return_type(dict) == responses._RETURN_KIND_PLAIN_JSON
+    assert response_coercion._classify_return_type(Custom) == response_coercion._RETURN_KIND_OTHER
+    assert response_coercion._classify_return_type(dict) == response_coercion._RETURN_KIND_PLAIN_JSON
 
     compute_calls = 0
     orig_compute = responses.coercion._compute_return_kind
@@ -113,10 +118,10 @@ def test_return_kind_memo_bounds_dynamic_types_and_preserves_subclasses(monkeypa
 
     responses.coercion._RETURN_KIND_CACHE.clear()
     monkeypatch.setattr(responses.coercion, "_compute_return_kind", counting_compute)
-    assert responses._classify_return_type(PayloadStruct) == responses._RETURN_KIND_OTHER
-    assert responses._classify_return_type(PayloadStruct) == responses._RETURN_KIND_OTHER
+    assert response_coercion._classify_return_type(PayloadStruct) == response_coercion._RETURN_KIND_OTHER
+    assert response_coercion._classify_return_type(PayloadStruct) == response_coercion._RETURN_KIND_OTHER
     assert compute_calls == 1
-    assert responses._classify_return_type(Custom) == responses._RETURN_KIND_OTHER
+    assert response_coercion._classify_return_type(Custom) == response_coercion._RETURN_KIND_OTHER
     assert compute_calls == 2
 
 
@@ -143,14 +148,14 @@ async def test_await_async_item_observation_before_send_skips_materialize_and_pr
         msg = "_materialize_response must not run for plain observation-only async returns"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(responses.coercion, "_materialize_response", fail_materialize)
+    monkeypatch.setattr(responses.coercion, "materialize_response", fail_materialize)
 
     raw_submitted: list[tuple[Any, ...]] = []
     resp_submitted: list[Response] = []
 
     req_plain = Request.from_parts("GET", "/plain", request_id=701, handler_id=0)
     plugin._open_request_span(req_plain)
-    await responses._await_async_item(
+    await response_coercion.await_async_item(
         plain_route(),
         701,
         req_plain,
@@ -170,7 +175,7 @@ async def test_await_async_item_observation_before_send_skips_materialize_and_pr
 
     req_explicit = Request.from_parts("GET", "/explicit", request_id=702, handler_id=0)
     plugin._open_request_span(req_explicit)
-    await responses._await_async_item(
+    await response_coercion.await_async_item(
         explicit_route(),
         702,
         req_explicit,
@@ -218,7 +223,7 @@ async def test_before_send_and_telemetry_propagate_headers_on_special_returns(
     req = Request.from_parts(
         "GET",
         route_path,
-        handler_id=_make_handler_id("GET", route_path),
+        handler_id=make_handler_id("GET", route_path),
         request_id=701,
     )
     plugin._open_request_span(req)
@@ -253,7 +258,7 @@ async def test_before_send_and_telemetry_propagate_headers_on_special_returns(
 
     submitted: list[Response] = []
     frames: list[tuple[int, int, int, Any, bytes]] = []
-    await responses._await_async_item(
+    await response_coercion.await_async_item(
         _handler(),
         req.request_id,
         req,
@@ -311,12 +316,12 @@ async def test_sync_streaming_iterable_with_async_before_send_invokes_on_direct_
     async def _handler() -> tuple[int, list[tuple[str, str]], Iterator[bytes]]:
         return (200, [("content-type", "text/plain")], _failing_sync_gen())
 
-    req = Request.from_parts("GET", "/sync-err", handler_id=_make_handler_id("GET", "/sync-err"), request_id=702)
+    req = Request.from_parts("GET", "/sync-err", handler_id=make_handler_id("GET", "/sync-err"), request_id=702)
     ctx = ExceptionDispatchContext(before_send=(_AsyncDirectHook(),))
     submitted: list[Response] = []
     frames: list[tuple[int, int, int, Any, bytes]] = []
 
-    await responses._await_async_item(
+    await response_coercion.await_async_item(
         _handler(),
         req.request_id,
         req,

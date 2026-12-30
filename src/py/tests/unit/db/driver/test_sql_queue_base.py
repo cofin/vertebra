@@ -33,9 +33,9 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
+    BaseSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
-    _BaseSqlQueueStore,
     normalize_job_ids,
     parse_metadata,
     resolve_companion_table,
@@ -527,7 +527,7 @@ def test_task_envelope_and_record_metadata_and_array_compat(
     assert legacy_decoded.metadata == {}
 
 
-class _TestStore(_BaseSqlQueueStore):
+class _TestStore(BaseSqlQueueStore):
     __slots__ = ()
 
     def __init__(self, driver: Any) -> None:

@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 __all__ = (
     "CHANNEL_PATH_PARAM_RE",
     "SchemaEmitter",
-    "_BaseValidatorEmitter",
     "allocate_safe_ts_identifier",
     "extract_path_params",
     "format_ts_property_key",
@@ -493,7 +492,7 @@ def allocate_safe_ts_identifier(raw: str, used: set[str]) -> str:
     return candidate
 
 
-class _BaseValidatorEmitter(SchemaEmitter):
+class BaseValidatorEmitter(SchemaEmitter):
     """Shared TypeScript schema validator generator base used by Zod and Valibot emitters."""
 
     __slots__ = ("_current_decl", "_needs_unique_helper", "_recursive_edges", "_recursive_names")

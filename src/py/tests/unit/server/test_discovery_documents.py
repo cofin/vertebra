@@ -18,9 +18,9 @@ from vertebra._vertebra import (
     Request,
     Response,
     Router,
-    _reset_transport_mode,
     discovery_publish,
     discovery_withdraw,
+    reset_transport_mode,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
@@ -59,13 +59,13 @@ def test_discovery_publish_without_server_returns_false(monkeypatch: pytest.Monk
 
 
 def test_discovery_publish_shared_memory_without_lease_table_returns_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    _reset_transport_mode()
+    reset_transport_mode()
     monkeypatch.setenv("VERTEBRA_TRANSPORT_MODE", "shm")
     monkeypatch.delenv("VERTEBRA_BROKER_SHM_FD", raising=False)
     try:
         assert discovery_publish("/.well-known/x.json", b"{}", "application/json", '"e"') is False
     finally:
-        _reset_transport_mode()
+        reset_transport_mode()
 
 
 @pytest.mark.parametrize(

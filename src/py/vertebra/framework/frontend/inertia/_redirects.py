@@ -8,9 +8,9 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.framework.frontend.inertia._state import (
-    _pop_clear_flash_cookie,
-    _pop_staged_flash_cookie,
     persist_transient_state_for_redirect,
+    pop_clear_flash_cookie,
+    pop_staged_flash_cookie,
 )
 
 if TYPE_CHECKING:
@@ -105,7 +105,7 @@ class InertiaBack(msgspec.Struct, frozen=True):
         """Validate ``Referer`` and ``fallback``, resolve status/headers, and persist pending transient state."""
         resolved_config = _resolve_inertia_config(self.request, self.config)
         safe_fallback = _sanitize_same_origin_url(self.fallback, self.request, fallback="/")
-        referer = _get_header(self.request, "Referer")
+        referer = get_header(self.request, "Referer")
         safe_target = _sanitize_same_origin_url(referer, self.request, fallback=safe_fallback)
         safe_target = _apply_fragment(safe_target, self.fragment)
         status, out_headers, extra_cookie = _build_redirect_headers(
@@ -237,8 +237,8 @@ class InertiaRedirectMiddleware:
             if persistence.set_cookie_header is not None:
                 _append_set_cookie_if_missing(response, persistence.set_cookie_header)
 
-        staged_cookie = _pop_staged_flash_cookie(request)
-        clear_cookie = _pop_clear_flash_cookie(request)
+        staged_cookie = pop_staged_flash_cookie(request)
+        clear_cookie = pop_clear_flash_cookie(request)
         if staged_cookie is not None:
             _append_set_cookie_if_missing(response, staged_cookie)
         elif clear_cookie is not None:
@@ -252,7 +252,7 @@ _INERTIA_303_METHODS: Final[frozenset[str]] = frozenset({"PUT", "PATCH", "DELETE
 _REWRITE_TO_303_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 307})
 
 
-def _get_header(request: Any, name: str) -> str | None:
+def get_header(request: Any, name: str) -> str | None:
     """Lookup an HTTP request header case-insensitively."""
     headers = getattr(request, "headers", None)
     if headers is None:
@@ -278,7 +278,7 @@ def _get_header(request: Any, name: str) -> str | None:
 
 def _is_inertia_request(request: Any) -> bool:
     """Return True when ``request`` carries ``X-Inertia: true``."""
-    return (_get_header(request, "X-Inertia") or "").lower() == "true"
+    return (get_header(request, "X-Inertia") or "").lower() == "true"
 
 
 def _resolve_inertia_config(request: Any, explicit_config: Any) -> Any:
@@ -300,7 +300,7 @@ def _request_origin(request: Any) -> tuple[str, str] | None:
     """Extract ``(scheme, host)`` origin tuple from ``request`` when available."""
     host = getattr(request, "host", None)
     if not host:
-        host = _get_header(request, "Host")
+        host = get_header(request, "Host")
     if not host:
         return None
     scheme = getattr(request, "scheme", None) or "http"
@@ -383,14 +383,14 @@ def _build_redirect_headers(
 
     persistence = persist_transient_state_for_redirect(request, config=config)
     extra_cookie: str | None = None
-    staged_cookie = persistence.set_cookie_header or _pop_staged_flash_cookie(request)
+    staged_cookie = persistence.set_cookie_header or pop_staged_flash_cookie(request)
     if staged_cookie is not None:
         existing_set_cookie_key = next((k for k in out_headers if k.lower() == "set-cookie"), None)
         if existing_set_cookie_key is None:
             out_headers["Set-Cookie"] = staged_cookie
         elif out_headers[existing_set_cookie_key] != staged_cookie:
             extra_cookie = staged_cookie
-        _pop_staged_flash_cookie(request)
+        pop_staged_flash_cookie(request)
 
     return status, out_headers, extra_cookie
 

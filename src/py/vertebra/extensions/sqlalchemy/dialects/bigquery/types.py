@@ -7,15 +7,15 @@ from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine, UserDefinedType
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _GoogleSQLArray,
-    _GoogleSQLBinary,
-    _GoogleSQLDate,
-    _GoogleSQLJSONIndexType,
-    _GoogleSQLJSONIntIndexType,
-    _GoogleSQLJSONPathType,
-    _GoogleSQLJSONStrIndexType,
-    _GoogleSQLString,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    GoogleSQLArray,
+    GoogleSQLBinary,
+    GoogleSQLDate,
+    GoogleSQLJSONIndexType,
+    GoogleSQLJSONIntIndexType,
+    GoogleSQLJSONPathType,
+    GoogleSQLJSONStrIndexType,
+    GoogleSQLString,
     build_googlesql_json_path,
     format_googlesql_json_path,
     quote_googlesql_string_literal,
@@ -49,15 +49,15 @@ build_json_path = build_googlesql_json_path
 format_json_path = format_googlesql_json_path
 
 
-class BigQueryString(_GoogleSQLString):
+class BigQueryString(GoogleSQLString):
     """BigQuery Standard SQL string literal processor."""
 
 
-class BigQueryBinary(_GoogleSQLBinary):
+class BigQueryBinary(GoogleSQLBinary):
     """BigQuery Standard SQL bytes literal processor."""
 
 
-class BigQueryDate(_GoogleSQLDate):
+class BigQueryDate(GoogleSQLDate):
     """BigQuery Standard SQL DATE literal processor."""
 
 
@@ -88,23 +88,23 @@ class BigQueryTimestamp(sqltypes.TIMESTAMP):
         return lambda value: f"TIMESTAMP {quote_bq_string_literal(str(value))}"
 
 
-class BigQueryArray(_GoogleSQLArray):
+class BigQueryArray(GoogleSQLArray):
     """BigQuery Standard SQL ARRAY literal processor supporting NULL elements."""
 
 
-class BigQueryJSONIndexType(_GoogleSQLJSONIndexType):
+class BigQueryJSONIndexType(GoogleSQLJSONIndexType):
     """BigQuery JSONPath literal processor for generic JSON index expressions."""
 
 
-class BigQueryJSONIntIndexType(_GoogleSQLJSONIntIndexType):
+class BigQueryJSONIntIndexType(GoogleSQLJSONIntIndexType):
     """BigQuery JSONPath literal processor for integer JSON array index expressions."""
 
 
-class BigQueryJSONStrIndexType(_GoogleSQLJSONStrIndexType):
+class BigQueryJSONStrIndexType(GoogleSQLJSONStrIndexType):
     """BigQuery JSONPath literal processor for string JSON object key expressions."""
 
 
-class BigQueryJSONPathType(_GoogleSQLJSONPathType):
+class BigQueryJSONPathType(GoogleSQLJSONPathType):
     """BigQuery JSONPath bind and literal processor for nested JSON paths."""
 
 

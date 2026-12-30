@@ -16,14 +16,14 @@ from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.sqlspec.driver._helpers import URL_ALIAS_KEYS, extract_url_alias
 from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
     InitializedConnections,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
 )
+from vertebra.extensions.sqlspec.driver.helpers import URL_ALIAS_KEYS, extract_url_alias
 from vertebra.typing import ImproperConfigurationError as VertebraImproperConfigurationError
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
@@ -38,12 +38,7 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from uuid import UUID
 
-__all__ = (
-    "AsyncAdapterConfig",
-    "LazyStoreAttr",
-    "SyncAdapterConfig",
-    "_build_companion_index",
-)
+__all__ = ("AsyncAdapterConfig", "LazyStoreAttr", "SyncAdapterConfig")
 
 
 class LazyStoreAttr:
@@ -74,7 +69,7 @@ class LazyStoreAttr:
 _MISSING_HOOK: Final[Any] = object()
 
 
-class _AdapterLifecycleMixin:
+class AdapterLifecycleMixin:
     """Shared internal config resolution, pool derivation, and refcounted shared-pool lifecycle helpers."""
 
     __slots__ = ()
@@ -1063,7 +1058,7 @@ class _AdapterLifecycleMixin:
 
 class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterBase](
     SyncDatabaseConfig[ConnectionT, PoolT, DriverT],
-    _AdapterLifecycleMixin,
+    AdapterLifecycleMixin,
 ):
     """Synchronous SQLSpec database configuration backed by a Vertebra native driver."""
 
@@ -1087,8 +1082,8 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
     _config_cls: ClassVar[type[Any]]
     _driver_cls: ClassVar[type[Any]]
     driver_type: ClassVar[type[Any]]
-    _connection_context_class: ClassVar[type[Any]] = _AdapterSyncConnectionContext
-    _session_context_class: ClassVar[type[Any]] = _AdapterSyncSessionContext
+    _connection_context_class: ClassVar[type[Any]] = AdapterSyncConnectionContext
+    _session_context_class: ClassVar[type[Any]] = AdapterSyncSessionContext
 
     def __init__(
         self,
@@ -1254,7 +1249,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
         )
         self._pool_is_shared = is_shared
         if is_shared:
-            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_sync_driver, native)
+            self._pool_finalizer = weakref.finalize(self, AdapterLifecycleMixin._finalize_shared_sync_driver, native)
         return native
 
     def _close_pool(self) -> None:
@@ -1281,7 +1276,7 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
 
 class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapterBase](
     AsyncDatabaseConfig[ConnectionT, PoolT, DriverT],
-    _AdapterLifecycleMixin,
+    AdapterLifecycleMixin,
 ):
     """Asynchronous SQLSpec database configuration backed by a Vertebra native driver."""
 
@@ -1305,8 +1300,8 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     _config_cls: ClassVar[type[Any]]
     _driver_cls: ClassVar[type[Any]]
     driver_type: ClassVar[type[Any]]
-    _connection_context_class: ClassVar[type[Any]] = _AdapterAsyncConnectionContext
-    _session_context_class: ClassVar[type[Any]] = _AdapterAsyncSessionContext
+    _connection_context_class: ClassVar[type[Any]] = AdapterAsyncConnectionContext
+    _session_context_class: ClassVar[type[Any]] = AdapterAsyncSessionContext
 
     def __init__(
         self,
@@ -1447,7 +1442,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         )
         self._pool_is_shared = is_shared
         if is_shared:
-            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
+            self._pool_finalizer = weakref.finalize(self, AdapterLifecycleMixin._finalize_shared_async_driver, native)
         self.connection_instance = native
         return native
 
@@ -1493,7 +1488,7 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
         )
         self._pool_is_shared = is_shared
         if is_shared:
-            self._pool_finalizer = weakref.finalize(self, _AdapterLifecycleMixin._finalize_shared_async_driver, native)
+            self._pool_finalizer = weakref.finalize(self, AdapterLifecycleMixin._finalize_shared_async_driver, native)
         return native
 
     async def _close_pool(self) -> None:
@@ -1529,7 +1524,7 @@ class _FallbackCompanionIndex(NamedTuple):
     ddl: str
 
 
-def _build_companion_index(*, name: str, table: str, schema: str | None, ddl: str) -> Any:
+def build_companion_index(*, name: str, table: str, schema: str | None, ddl: str) -> Any:
     """Create a ``CompanionIndex`` descriptor without eagerly importing ``litestar``."""
     store_mod = sys.modules.get("sqlspec.extensions.litestar.store")
     companion_cls = getattr(store_mod, "CompanionIndex", None) if store_mod is not None else None

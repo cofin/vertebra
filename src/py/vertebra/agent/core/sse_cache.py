@@ -27,10 +27,10 @@ from vertebra.agent.core.sse import (
     SseReplay,
     SseReplayBuffer,
     SseStreamBroker,
-    _call_on_loop,
-    _running_loop,
+    call_on_loop,
     frame_flags,
     mark_frame,
+    running_loop,
 )
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
@@ -350,7 +350,7 @@ class CacheSseStreamBroker(SseStreamBroker):
             max_streams_per_owner=max_streams_per_owner,
             resync=resync,
         )
-        loop = _running_loop()
+        loop = running_loop()
         spawn_poller: _PollerState | None = None
         with self._lock:
             self._follower_sessions[id(follower)] = session_id
@@ -544,7 +544,7 @@ class CacheSseStreamBroker(SseStreamBroker):
         stop_event = asyncio.Event()
         poller = _PollerState(loop, stop_event)
         self._pollers[session_id] = poller
-        if loop is _running_loop():
+        if loop is running_loop():
             return poller
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(self._start_poller_on_loop, session_id, poller)
@@ -678,11 +678,11 @@ class CacheSseStreamBroker(SseStreamBroker):
         for frame, followers, subscribers in to_fan_out:
             self._fan_out(session_id, frame, followers, subscribers)
         if gap_followers:
-            current_loop = _running_loop()
+            current_loop = running_loop()
             for follower in gap_followers:
                 event = follower.event
                 if event is not None:
-                    _call_on_loop(follower.loop, current_loop, event.set)
+                    call_on_loop(follower.loop, current_loop, event.set)
         return progressed
 
     async def _poll_loop(self, session_id: str, poller: "_PollerState") -> None:
@@ -1145,7 +1145,7 @@ def _stop_poller(poller: _PollerState) -> None:
         if poller.task is not None and not poller.task.done():
             poller.task.cancel()
 
-    if poller.loop is _running_loop():
+    if poller.loop is running_loop():
         _cancel()
     elif not poller.loop.is_closed():
         with contextlib.suppress(RuntimeError):

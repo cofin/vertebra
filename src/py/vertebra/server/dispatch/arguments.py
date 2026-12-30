@@ -32,40 +32,27 @@ from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 
 if TYPE_CHECKING:
-    from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
+    from vertebra.server.dispatch.handlers import CompiledHandlerPlan
 
-__all__ = (
-    "_ParamExtractor",
-    "_SeedBuilder",
-    "_assemble_async_args",
-    "_assemble_sync_fast_args",
-    "_bind_guard_param_readers",
-    "_bind_param_extractor",
-    "_bind_request_seed_builder",
-    "_build_default_route_registry",
-    "_build_no_di_flat_invoker",
-    "_can_solve_subgraph_sync_fast",
-    "_compile_handler_param_plans",
-    "_resolve_sync_fast_di_arg",
-)
+__all__ = ()
 
 _WEBSOCKET_SEED_TYPES: frozenset[type[Any]] = frozenset({WebSocket, WebSocketConnectAuthorization})
 _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
     {Request, Route, Vertebra, State, SecurityContext, Principal, AuthorizationSnapshot, *_WEBSOCKET_SEED_TYPES}
 )
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
-_EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
+EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
 _EMPTY_SEED_MAP: dict[DependencyKey, Any] = {}
-type _ParamExtractor = Callable[[Any], Mapping[ParamKey, Any]]
-type _SeedBuilder = Callable[[Request], dict[DependencyKey, Any]]
-type _PreGuardReader = Callable[[Any], tuple[Mapping[ParamKey, Any], Mapping[str, Any] | None]]
-type _PostGuardReader = Callable[
+type ParamExtractor = Callable[[Any], Mapping[ParamKey, Any]]
+type SeedBuilder = Callable[[Request], dict[DependencyKey, Any]]
+type PreGuardReader = Callable[[Any], tuple[Mapping[ParamKey, Any], Mapping[str, Any] | None]]
+type PostGuardReader = Callable[
     [Any, Mapping[ParamKey, Any], Mapping[str, Any] | None, DIContext | None],
     Mapping[ParamKey, Any],
 ]
 
 
-class _ParamPlan(msgspec.Struct, frozen=True):
+class ParamPlan(msgspec.Struct, frozen=True):
     """Pre-compiled extraction plan for a single handler parameter."""
 
     name: str
@@ -79,7 +66,7 @@ class _ParamPlan(msgspec.Struct, frozen=True):
     is_seed: bool = False
 
 
-def _name_invoker[F: Callable[..., Any]](fn: F, name: str) -> F:
+def name_invoker[F: Callable[..., Any]](fn: F, name: str) -> F:
     """Assign the canonical invoker name to a specialized compiled closure."""
     fn.__name__ = name
     fn.__qualname__ = name
@@ -93,7 +80,7 @@ def _read_empty_path(_request: Any) -> Mapping[str, Any]:
 
 def _extract_empty_validated(_request: Any) -> Mapping[ParamKey, Any]:
     """Return the shared empty validated-parameter mapping for routes without declared parameters."""
-    return _EMPTY_VALIDATED_PARAMS
+    return EMPTY_VALIDATED_PARAMS
 
 
 def _pre_guard_empty(_request: Any) -> tuple[dict[ParamKey, Any], None]:
@@ -111,7 +98,7 @@ def _post_guard_noop(
     return validated
 
 
-def _bind_param_extractor(
+def bind_param_extractor(
     compiled_params: RequestParams | None,
     path_extractor: Callable[[Any], dict[str, Any]] | None,
 ) -> Callable[[Any], Mapping[ParamKey, Any]]:
@@ -132,15 +119,15 @@ def _bind_param_extractor(
     return _extract_with_path
 
 
-def _bind_guard_param_readers(
+def bind_guard_param_readers(
     guard_params: RequestParams | None,
     deferred_params: RequestParams | None,
     guard_path_extractor: Callable[[Any], dict[str, Any]] | None,
     deferred_path_extractor: Callable[[Any], dict[str, Any]] | None,
-) -> tuple[_PreGuardReader, _PostGuardReader]:
+) -> tuple[PreGuardReader, PostGuardReader]:
     """Bind pre-guard and post-guard parameter extractors once at route compile time."""
     if guard_params is None:
-        pre_reader: _PreGuardReader = _pre_guard_empty
+        pre_reader: PreGuardReader = _pre_guard_empty
     elif guard_path_extractor is None:
         guard_extract = guard_params.extract_and_validate
 
@@ -165,7 +152,7 @@ def _bind_guard_param_readers(
         pre_reader = _pre_guard_with_path
 
     if deferred_params is None:
-        post_reader: _PostGuardReader = _post_guard_noop
+        post_reader: PostGuardReader = _post_guard_noop
     else:
         deferred_extract = deferred_params.extract_and_validate
         read_deferred_path = deferred_path_extractor if deferred_path_extractor is not None else _read_empty_path
@@ -194,7 +181,7 @@ def _bind_guard_param_readers(
     return pre_reader, post_reader
 
 
-def _build_default_route_registry(
+def build_default_route_registry(
     dependencies: Mapping[DependencyKey, Provider] | None = None,
 ) -> DIRegistry:
     """Build a frozen default DIRegistry seeded with standard framework scopes and types."""
@@ -221,11 +208,11 @@ def _seed_request_only(request: Request) -> dict[DependencyKey, Any]:
     return {Request: request}
 
 
-def _bind_request_seed_builder(
+def bind_request_seed_builder(
     seed_request: bool,
     bound_route: Route | None,
     seed_route: bool,
-) -> _SeedBuilder:
+) -> SeedBuilder:
     """Bind a compile-time zero-branch request seed builder for ``Request`` and ``Route``."""
     if seed_request and seed_route and bound_route is not None:
 
@@ -273,7 +260,7 @@ def _match_seed_annotation(
     return None, False
 
 
-def _can_solve_subgraph_sync_fast(
+def can_solve_subgraph_sync_fast(
     route_registry: DIRegistry,
     root_key: DependencyKey,
     *,
@@ -318,7 +305,7 @@ def _can_solve_subgraph_sync_fast(
 
 
 def _resolve_standalone_seed(
-    plan: _ParamPlan,
+    plan: ParamPlan,
     app_ctx: DIContext | None,
 ) -> Any:
     """Resolve a framework seed parameter when no route DIRegistry is attached."""
@@ -351,8 +338,8 @@ def _resolve_standalone_seed(
     raise DIScopeError(msg)
 
 
-def _resolve_sync_fast_di_arg(
-    plan: _ParamPlan,
+def resolve_sync_fast_di_arg(
+    plan: ParamPlan,
     di_key: DependencyKey,
     validated: Mapping[ParamKey, Any],
     registry: DIRegistry,
@@ -441,7 +428,7 @@ def _resolve_sync_fast_di_arg(
     )
 
 
-def _resolve_aux_plan_arg(plan: _ParamPlan, ctx: DIContext | None) -> Any:
+def _resolve_aux_plan_arg(plan: ParamPlan, ctx: DIContext | None) -> Any:
     """Resolve ``di_context``, ``default``, ``seed``, and fallback handler arguments."""
     kind = plan.kind
     if kind == "di_context":
@@ -453,8 +440,8 @@ def _resolve_aux_plan_arg(plan: _ParamPlan, ctx: DIContext | None) -> Any:
     return plan.default if plan.has_default else None
 
 
-def _assemble_sync_fast_args(
-    plans: tuple[_ParamPlan, ...],
+def assemble_sync_fast_args(
+    plans: tuple[ParamPlan, ...],
     request: Request,
     validated: Mapping[ParamKey, Any],
     registry: DIRegistry,
@@ -479,7 +466,7 @@ def _assemble_sync_fast_args(
             return [request]
         if kind == "di" and plan.di_key is not None:
             return [
-                _resolve_sync_fast_di_arg(
+                resolve_sync_fast_di_arg(
                     plan,
                     plan.di_key,
                     validated,
@@ -519,7 +506,7 @@ def _assemble_sync_fast_args(
                 ):
                     handler_cache = {}
             append(
-                _resolve_sync_fast_di_arg(
+                resolve_sync_fast_di_arg(
                     plan,
                     plan.di_key,
                     validated,
@@ -538,8 +525,8 @@ def _assemble_sync_fast_args(
     return args
 
 
-def _assemble_sync_args(
-    plans: tuple[_ParamPlan, ...],
+def assemble_sync_args(
+    plans: tuple[ParamPlan, ...],
     request: Request,
     validated: Mapping[ParamKey, Any],
     ctx: DIContext | None,
@@ -570,8 +557,8 @@ def _assemble_sync_args(
     return args
 
 
-async def _assemble_async_args(
-    plans: tuple[_ParamPlan, ...],
+async def assemble_async_args(
+    plans: tuple[ParamPlan, ...],
     request: Request,
     validated: Mapping[ParamKey, Any],
     ctx: DIContext | None,
@@ -602,21 +589,21 @@ async def _assemble_async_args(
     return args
 
 
-def _compile_handler_param_plans(
+def compile_handler_param_plans(
     bindings: Sequence[Any],
     *,
     handler_name: str,
     route_registry: DIRegistry | None,
     path_param_names: frozenset[str],
     bound_route: Route | None,
-) -> tuple[list[_ParamPlan], list[ParamDeclaration], list[DependencyKey], bool, bool, bool, bool]:
+) -> tuple[list[ParamPlan], list[ParamDeclaration], list[DependencyKey], bool, bool, bool, bool]:
     """Classify handler bindings into _ParamPlan entries, parameter declarations, and DI metadata.
 
     Raises:
         DIRegistrationError: A parameter cannot be planned, or names ``WebSocket`` or
             ``WebSocketConnectAuthorization`` outside a ``WEBSOCKET`` route.
     """
-    param_plans: list[_ParamPlan] = []
+    param_plans: list[ParamPlan] = []
     handler_param_decls: list[ParamDeclaration] = []
     handler_di_keys: list[DependencyKey] = []
     has_di_params = False
@@ -634,7 +621,7 @@ def _compile_handler_param_plans(
             if inner_ann is DIContext:
                 has_di_context_param = True
                 param_plans.append(
-                    _ParamPlan(
+                    ParamPlan(
                         name=binding.name,
                         kind="di_context",
                         has_default=binding.has_default,
@@ -649,7 +636,7 @@ def _compile_handler_param_plans(
             if dep_key is None:
                 if binding.has_default:
                     param_plans.append(
-                        _ParamPlan(
+                        ParamPlan(
                             name=binding.name,
                             kind="default",
                             has_default=True,
@@ -671,7 +658,7 @@ def _compile_handler_param_plans(
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
                 has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
-                    _ParamPlan(
+                    ParamPlan(
                         name=binding.name,
                         kind="di",
                         di_key=dep_key,
@@ -686,7 +673,7 @@ def _compile_handler_param_plans(
 
             if binding.has_default:
                 param_plans.append(
-                    _ParamPlan(
+                    ParamPlan(
                         name=binding.name,
                         kind="default",
                         has_default=True,
@@ -715,7 +702,7 @@ def _compile_handler_param_plans(
                 or route_registry.providers[Request].is_seed
             ):
                 param_plans.append(
-                    _ParamPlan(
+                    ParamPlan(
                         name=binding.name,
                         kind="request",
                         has_default=binding.has_default,
@@ -732,7 +719,7 @@ def _compile_handler_param_plans(
                 has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
                 has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
                 param_plans.append(
-                    _ParamPlan(
+                    ParamPlan(
                         name=binding.name,
                         kind="di",
                         di_key=seed_type,
@@ -746,7 +733,7 @@ def _compile_handler_param_plans(
                 continue
 
             param_plans.append(
-                _ParamPlan(
+                ParamPlan(
                     name=binding.name,
                     kind="seed",
                     di_key=seed_type,
@@ -768,7 +755,7 @@ def _compile_handler_param_plans(
         if param_decl is not None:
             handler_param_decls.append(param_decl)
             param_plans.append(
-                _ParamPlan(
+                ParamPlan(
                     name=binding.name,
                     kind="param",
                     param_key=param_decl.param_key,
@@ -796,7 +783,7 @@ def _compile_handler_param_plans(
     )
 
 
-def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -> Callable[[Any], Any]:
+def build_no_di_flat_invoker(plan: "CompiledHandlerPlan", invoker_name: str) -> Callable[[Any], Any]:
     """Build a zero-branch invoker for unguarded handlers with no DI dependencies."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans
@@ -809,12 +796,12 @@ def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -
         def _invoke_no_params(
             request: Request,
             _h: Any = handler,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
             _app_ctx: DIContext | None = app_ctx,
         ) -> Any:
-            return _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, _app_ctx))
+            return _h(*assemble_sync_args(_plans, request, EMPTY_VALIDATED_PARAMS, _app_ctx))
 
-        return _name_invoker(_invoke_no_params, invoker_name)
+        return name_invoker(_invoke_no_params, invoker_name)
 
     param_keys = tuple(p.param_key for p in compiled_plans if p.kind == "param" and p.param_key is not None)
     if compiled_plans and len(param_keys) == len(compiled_plans):
@@ -829,7 +816,7 @@ def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -
                 ) -> Any:
                     return _h(*_extract_pos(request, _EMPTY_PARAM_MAP))
 
-                return _name_invoker(_invoke_pos_no_path, invoker_name)
+                return name_invoker(_invoke_pos_no_path, invoker_name)
 
             def _invoke_pos_with_path(
                 request: Request,
@@ -839,7 +826,7 @@ def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -
             ) -> Any:
                 return _h(*_extract_pos(request, _read_path(request)))
 
-            return _name_invoker(_invoke_pos_with_path, invoker_name)
+            return name_invoker(_invoke_pos_with_path, invoker_name)
 
     extract = compiled_params.extract_and_validate
     if path_extractor is None:
@@ -847,22 +834,22 @@ def _build_no_di_flat_invoker(plan: "_CompiledHandlerPlan", invoker_name: str) -
         def _invoke_no_path(
             request: Request,
             _h: Any = handler,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
             _extract: Callable[..., dict[ParamKey, Any]] = extract,
             _app_ctx: DIContext | None = app_ctx,
         ) -> Any:
-            return _h(*_assemble_sync_args(_plans, request, _extract(request), _app_ctx))
+            return _h(*assemble_sync_args(_plans, request, _extract(request), _app_ctx))
 
-        return _name_invoker(_invoke_no_path, invoker_name)
+        return name_invoker(_invoke_no_path, invoker_name)
 
     def _invoke_with_path(
         request: Request,
         _h: Any = handler,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
         _extract: Callable[..., dict[ParamKey, Any]] = extract,
         _read_path: Callable[[Any], dict[str, Any]] = path_extractor,
         _app_ctx: DIContext | None = app_ctx,
     ) -> Any:
-        return _h(*_assemble_sync_args(_plans, request, _extract(request, _read_path(request)), _app_ctx))
+        return _h(*assemble_sync_args(_plans, request, _extract(request, _read_path(request)), _app_ctx))
 
-    return _name_invoker(_invoke_with_path, invoker_name)
+    return name_invoker(_invoke_with_path, invoker_name)

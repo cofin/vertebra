@@ -21,7 +21,7 @@ from vertebra.agent.sessions._codec import (
 )
 from vertebra.agent.sessions.protocol import ANONYMOUS_OWNER, SessionRevisionConflictError
 from vertebra.typing import PreconditionError, UnsupportedBackendError
-from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
+from vertebra.utils.weak_cache import WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
     from vertebra.storage import AsyncObjectStore

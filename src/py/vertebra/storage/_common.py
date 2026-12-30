@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlparse
 
 from vertebra._vertebra import AsyncGcpTokenCache, GoogleCloudAuthError, SyncGcpTokenCache
 from vertebra.storage.config import (
-    _EXPLICIT_GCS_CREDENTIAL_KEYS,
+    EXPLICIT_GCS_CREDENTIAL_KEYS,
     GCS_DEFAULT_SCOPES,
     AzureConfig,
     GCSConfig,
@@ -27,7 +27,7 @@ from vertebra.storage.config import (
     S3Config,
     StorageConfig,
 )
-from vertebra.storage.signing import _derive_signing_from_config, _ensure_native_module, _ObjectStoreSigner
+from vertebra.storage.signing import ObjectStoreSigner, derive_signing_from_config, ensure_native_module
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_module
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from vertebra.storage._native import SyncObjectStore as NativeSyncObjectStore
     from vertebra.storage.signing import SigningConfig
 
-__all__ = ("_BaseObjectStore", "_arrow")
+__all__ = ()
 
 _SUPPORTED_SCHEMES: Final[frozenset[str]] = frozenset(
     {
@@ -112,7 +112,7 @@ _SIGNING_BACKFILL_RULES: Final[tuple[tuple[frozenset[str], str, tuple[tuple[str,
 )
 
 
-class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectStore]:
+class BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectStore]:
     """Base class providing fail-closed target validation, native backend binding, and URL signing helpers."""
 
     __slots__ = (
@@ -156,7 +156,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
             merged_opts = dict(cfg_opts)
             if options:
                 merged_opts.update(options)
-            signing = signing if signing is not None else _derive_signing_from_config(raw_target)
+            signing = signing if signing is not None else derive_signing_from_config(raw_target)
         else:
             msg = f"Unsupported storage target configuration: {type(raw_target).__name__}"
             raise ImproperConfigurationError(msg)
@@ -167,7 +167,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         self._url = cleaned_url
         self._scheme = scheme
         self._options = merged_opts
-        self._signer: _ObjectStoreSigner | None = _ObjectStoreSigner(self, signing) if signing is not None else None
+        self._signer: ObjectStoreSigner | None = ObjectStoreSigner(self, signing) if signing is not None else None
         self._gcp_token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = token_cache
         self._backfill_options_from_signing()
         self._local_root_resolved: str | None = None
@@ -441,7 +441,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         asynchronous: bool,
     ) -> None:
         resolved_cache = self._coerce_token_cache(token_cache, asynchronous=asynchronous)
-        _BaseObjectStore.__init__(self, target, options=options, signing=signing, token_cache=resolved_cache)
+        BaseObjectStore.__init__(self, target, options=options, signing=signing, token_cache=resolved_cache)
         native_mod = self._ensure_native_module()
         if native_instance is not None:
             self._native = native_instance
@@ -643,11 +643,11 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     def _has_explicit_gcs_credentials(self) -> bool:
         """Return True when explicit GCS credential options were provided."""
-        return any(key in self._options for key in _EXPLICIT_GCS_CREDENTIAL_KEYS)
+        return any(key in self._options for key in EXPLICIT_GCS_CREDENTIAL_KEYS)
 
     def _validate_explicit_gcs_credentials(self) -> None:
         """Raise ImproperConfigurationError when an explicit GCS credential option is empty."""
-        for key in _EXPLICIT_GCS_CREDENTIAL_KEYS:
+        for key in EXPLICIT_GCS_CREDENTIAL_KEYS:
             if key in self._options and not self._options[key].strip():
                 msg = f"GCS credential option {key!r} must not be empty"
                 raise ImproperConfigurationError(msg)
@@ -746,7 +746,7 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
 
     @classmethod
     def _ensure_native_module(cls) -> Any:
-        return _ensure_native_module()
+        return ensure_native_module()
 
     @staticmethod
     def _normalize_key(path: str) -> str:
@@ -933,6 +933,6 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         return [self._key(source) for source in sources], self._key(dst)
 
 
-def _arrow() -> Any:
+def arrow() -> Any:
     """Load the Arrow codec module on demand."""
     return import_module("vertebra.storage.arrow")

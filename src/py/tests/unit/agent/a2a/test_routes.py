@@ -1627,11 +1627,11 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On a native mount with the hub ready, v1.0 streams return a marker and each event is one hub publish."""
-    from vertebra._vertebra import TopicSubscription, _sse_capture, _sse_captured, init_transport
+    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured
     from vertebra.agent.a2a.models import Artifact
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     monkeypatch.setattr(streaming, "hub_transport_ready", lambda: True)
     gate = asyncio.Event()
 
@@ -1660,12 +1660,12 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
             "POST", "/rpc", headers, rpc("SubscribeToTask", {"id": task_id}), alice
         )
         assert type(sub) is TopicSubscription and sub.resume_seq == 0 and sub.topic != body.topic
-        _sse_captured()
+        sse_captured()
         gate.set()
         frames: list[dict[str, Any]] = []
         async with asyncio.timeout(5):
             while sum(frame["op"] == "terminal" for frame in frames) < 2:
-                frames += _sse_captured()
+                frames += sse_captured()
                 await asyncio.sleep(0.01)
         terminals = [frame for frame in frames if frame["op"] == "terminal"]
         assert {frame["topic"] for frame in terminals} == {body.topic, sub.topic}
@@ -1674,16 +1674,16 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
         assert b"jsonrpc" not in terminals[0]["data"]
         assert decode_json(terminals[0]["data"])["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
     finally:
-        _sse_capture(False)
+        sse_capture(False)
         await service.aclose()
 
 
 async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """A subscribe to a finished task opens no hub stream, and a failure after opening one closes it."""
-    from vertebra._vertebra import _sse_capture, _sse_captured, init_transport
+    from vertebra._vertebra import init_transport, sse_capture, sse_captured
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     monkeypatch.setattr(streaming, "hub_transport_ready", lambda: True)
     service = A2AService(A2AConfig(path="/rpc"))
     try:
@@ -1693,13 +1693,13 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
         alice = AgentContext(CallerIdentity(user_id="alice", tenant_id="red", auth_scheme="jwt"))
         _, _, payload = await handler.handle_request("POST", "/rpc", headers, rpc("SendMessage", message), alice)
         task_id = decode_json(cast("bytes", payload))["result"]["task"]["id"]
-        _sse_captured()
+        sse_captured()
         _, _, payload = await handler.handle_request(
             "POST", "/rpc", headers, rpc("SubscribeToTask", {"id": task_id}), alice
         )
         assert isinstance(payload, bytes) and b"error" in payload
         assert service._wire_streams == {}
-        assert [frame["op"] for frame in _sse_captured()] == []
+        assert [frame["op"] for frame in sse_captured()] == []
 
         def broken_attach(*_: object, **__: object) -> object:
             raise RuntimeError("attach failed")
@@ -1708,10 +1708,10 @@ async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.Mo
         streaming_message = {**message, "message": {**message["message"], "messageId": "m-leak"}}
         await handler.handle_request("POST", "/rpc", headers, rpc("SendStreamingMessage", streaming_message), alice)
         assert service._wire_streams == {}
-        ops = [frame["op"] for frame in _sse_captured()]
+        ops = [frame["op"] for frame in sse_captured()]
         assert ops.count("configure") == ops.count("close") == 1
     finally:
-        _sse_capture(False)
+        sse_capture(False)
         await service.aclose()
 
 

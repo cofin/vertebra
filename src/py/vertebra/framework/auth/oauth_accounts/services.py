@@ -11,7 +11,7 @@ from vertebra._vertebra import HttpClientError
 from vertebra.framework.auth._common import emit_auth_event
 from vertebra.framework.auth.oauth import InvalidProviderGrantError, OAuthError, OAuthIdentity, ProviderTokenSet
 from vertebra.framework.auth.oauth_accounts.models import (
-    _REVOCABLE_TOKEN_TYPES,
+    REVOCABLE_TOKEN_TYPES,
     AccountLinkError,
     LinkedProviderAccount,
     OAuthAccountError,
@@ -25,23 +25,17 @@ from vertebra.framework.auth.oauth_accounts.models import (
 from vertebra.framework.auth.oauth_accounts.stores import OAuthAccountStore, OAuthTokenClient
 from vertebra.framework.auth.oauth_accounts.tokens import (
     StoredProviderTokens,
-    _needs_rotation,
     decode_provider_tokens,
     encode_provider_tokens,
+    needs_rotation,
 )
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEventSink
-from vertebra.framework.security.operations import _KeyedAsyncLocks
+from vertebra.framework.security.operations import KeyedAsyncLocks
 from vertebra.framework.security.revocation import SecurityEpochStore
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _new_event_id as new_event_id,
-)
-from vertebra.framework.security.revocation import (
-    _utc_now as utc_now,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import new_event_id as new_event_id
+from vertebra.framework.security.revocation import utc_now as utc_now
 
 __all__ = ("OAuthAccountService",)
 
@@ -89,7 +83,7 @@ class OAuthAccountService:
         self._event_sink = event_sink
         self._provision_unknown = provision_unknown
         self._clock: Callable[[], datetime] = clock or utc_now
-        self._refresh_locks = _KeyedAsyncLocks()
+        self._refresh_locks = KeyedAsyncLocks()
 
     @property
     def store(self) -> OAuthAccountStore:
@@ -317,7 +311,7 @@ class OAuthAccountService:
                 _logger.exception("OAuth token decryption failed during unlink for provider %r", provider)
                 await self._stage_revocation_failure(
                     stored,
-                    failed_token_types=_REVOCABLE_TOKEN_TYPES,
+                    failed_token_types=REVOCABLE_TOKEN_TYPES,
                     occurred_at=now,
                     last_error="token_decryption_failed",
                 )
@@ -368,7 +362,7 @@ class OAuthAccountService:
                 )
             current_tokens = self._decode_tokens(stored.protected, account_id=account_id, provider=provider)
             if stored.reference.version != observed.reference.version:
-                if _needs_rotation(self._protector, stored.protected):
+                if needs_rotation(self._protector, stored.protected):
                     await self._reencrypt_stored(stored, current_tokens, now=now)
                 return current_tokens
             if current_tokens.refresh_token is None:
@@ -376,7 +370,7 @@ class OAuthAccountService:
                     "oauth_reauthorization_required",
                     "Stored OAuth tokens do not include a refresh token",
                 )
-            rotated_key = _needs_rotation(self._protector, stored.protected)
+            rotated_key = needs_rotation(self._protector, stored.protected)
             try:
                 refreshed = await self._oauth_client.refresh_token(provider, current_tokens.refresh_token)
             except InvalidProviderGrantError:
@@ -511,7 +505,7 @@ class OAuthAccountService:
             account_id=account_id,
             provider=provider,
         )
-        if _needs_rotation(self._protector, stored.protected):
+        if needs_rotation(self._protector, stored.protected):
             await self._reencrypt_stored(stored, tokens, now=aware_utc(self._clock()))
         return tokens
 

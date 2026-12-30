@@ -341,7 +341,7 @@ class SqlQueueDialect(msgspec.Struct, frozen=True, gc=False):
         return sql, tuple(values[name] for name in order)
 
 
-class _BaseSqlQueueStore:
+class BaseSqlQueueStore:
     """Build queue statements without owning a transaction or performing driver I/O."""
 
     __slots__ = ("_driver", "_lease_table_name", "_notification_source", "_table_name", "_unique_keys_table_name")
@@ -825,7 +825,7 @@ class _BaseSqlQueueStore:
         )
 
 
-class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelRequestCapable, SyncQueuePayloadCapable):
+class BaseSyncSqlQueueStore(BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelRequestCapable, SyncQueuePayloadCapable):
     """Execute common synchronous queue operations with adapter-specific SQL hooks."""
 
     __slots__ = ()
@@ -1148,7 +1148,7 @@ class BaseSyncSqlQueueStore(_BaseSqlQueueStore, SyncQueueStore, SyncQueueCancelR
 
 
 class BaseAsyncSqlQueueStore(
-    _BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCancelRequestCapable, AsyncQueuePayloadCapable
+    BaseSqlQueueStore, AsyncQueueStore, AsyncQueueCancelRequestCapable, AsyncQueuePayloadCapable
 ):
     """Execute common asynchronous queue operations with adapter-specific SQL hooks."""
 

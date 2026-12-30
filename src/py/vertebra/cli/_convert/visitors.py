@@ -4,35 +4,13 @@ import ast
 import difflib
 from collections.abc import Sequence
 
-from vertebra.cli._convert.models import _DTOConfigSpec, _ModelFieldInfo, _SourceIndex, _TextEdit
-from vertebra.cli._convert.rules import _DICT_ATTRS, _NON_BODY_MARKER_NAMES, _NON_BODY_TYPE_NAMES
+from vertebra.cli._convert.models import DTOConfigSpec, ModelFieldInfo, SourceIndex, TextEdit
+from vertebra.cli._convert.rules import DICT_ATTRS, NON_BODY_MARKER_NAMES, NON_BODY_TYPE_NAMES
 
-__all__ = (
-    "_ReferenceRenameVisitor",
-    "_StateAttributeVisitor",
-    "_annotation_mentions_any",
-    "_annotation_skips_request_body",
-    "_apply_edits",
-    "_build_diff",
-    "_build_parent_map",
-    "_collect_args_with_defaults",
-    "_decorator_has_kwarg",
-    "_extract_class_fields",
-    "_extract_dto_config",
-    "_extract_simple_name",
-    "_find_enclosing_stmt",
-    "_find_helpers_insertion_offset",
-    "_find_import_insertion_offset",
-    "_format_import_from",
-    "_format_struct_field",
-    "_is_explicit_param_or_di_call",
-    "_rewrite_call_kwarg_edits",
-    "_route_decorator_accepts_body",
-    "_string_annotation_skips_request_body",
-)
+__all__ = ()
 
 
-class _StateAttributeVisitor(ast.NodeVisitor):
+class StateAttributeVisitor(ast.NodeVisitor):
     """Find non-dict attribute accesses on ``State``-annotated parameters within a function body."""
 
     __slots__ = ("_state_params", "hits")
@@ -42,7 +20,7 @@ class _StateAttributeVisitor(ast.NodeVisitor):
         self.hits: list[tuple[ast.Attribute, str, str]] = []
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if isinstance(node.value, ast.Name) and node.value.id in self._state_params and node.attr not in _DICT_ATTRS:
+        if isinstance(node.value, ast.Name) and node.value.id in self._state_params and node.attr not in DICT_ATTRS:
             self.hits.append((node, node.value.id, node.attr))
         self.generic_visit(node)
 
@@ -56,17 +34,17 @@ class _StateAttributeVisitor(ast.NodeVisitor):
         return
 
     def _visit_nested_callable(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        shadowed = {arg.arg for arg, _ in _collect_args_with_defaults(node.args)}
+        shadowed = {arg.arg for arg, _ in collect_args_with_defaults(node.args)}
         remaining = self._state_params - shadowed
         if not remaining:
             return
-        nested = _StateAttributeVisitor(remaining)
+        nested = StateAttributeVisitor(remaining)
         for stmt in node.body:
             nested.visit(stmt)
         self.hits.extend(nested.hits)
 
 
-class _ReferenceRenameVisitor(ast.NodeVisitor):
+class ReferenceRenameVisitor(ast.NodeVisitor):
     """Collect non-shadowed symbol reference edits while respecting local bindings."""
 
     __slots__ = ("_handled_nodes", "_rename_map", "_shadowed", "name_edits", "string_annotation_edits")
@@ -114,7 +92,7 @@ class _ReferenceRenameVisitor(ast.NodeVisitor):
         if node.returns is not None:
             self._visit_annotation(node.returns)
 
-        local_names = {arg.arg for arg, _ in _collect_args_with_defaults(node.args)}
+        local_names = {arg.arg for arg, _ in collect_args_with_defaults(node.args)}
         if node.args.vararg is not None:
             local_names.add(node.args.vararg.arg)
         if node.args.kwarg is not None:
@@ -125,7 +103,7 @@ class _ReferenceRenameVisitor(ast.NodeVisitor):
         self._shadowed.pop()
 
     def _visit_arguments(self, args: ast.arguments) -> None:
-        for arg, default_node in _collect_args_with_defaults(args):
+        for arg, default_node in collect_args_with_defaults(args):
             if arg.annotation is not None:
                 self._visit_annotation(arg.annotation)
             if default_node is not None:
@@ -145,7 +123,7 @@ class _ReferenceRenameVisitor(ast.NodeVisitor):
         self.visit(expr)
 
 
-def _collect_args_with_defaults(args: ast.arguments) -> list[tuple[ast.arg, ast.expr | None]]:
+def collect_args_with_defaults(args: ast.arguments) -> list[tuple[ast.arg, ast.expr | None]]:
     positional = list(args.posonlyargs) + list(args.args)
     default_offset = len(positional) - len(args.defaults)
     pairs: list[tuple[ast.arg, ast.expr | None]] = []
@@ -157,13 +135,13 @@ def _collect_args_with_defaults(args: ast.arguments) -> list[tuple[ast.arg, ast.
     return pairs
 
 
-def _decorator_has_kwarg(dec: ast.expr, kw_name: str) -> bool:
+def decorator_has_kwarg(dec: ast.expr, kw_name: str) -> bool:
     if not isinstance(dec, ast.Call):
         return False
     return any(kw.arg == kw_name for kw in dec.keywords)
 
 
-def _route_decorator_accepts_body(dec: ast.expr) -> bool:
+def route_decorator_accepts_body(dec: ast.expr) -> bool:
     if not isinstance(dec, ast.Call):
         return False
     for kw in dec.keywords:
@@ -187,14 +165,14 @@ def _route_decorator_accepts_body(dec: ast.expr) -> bool:
     return False
 
 
-def _is_explicit_param_or_di_call(expr: ast.expr) -> bool:
+def is_explicit_param_or_di_call(expr: ast.expr) -> bool:
     if isinstance(expr, ast.Call):
-        callee_name = _extract_simple_name(expr.func)
-        return callee_name in _NON_BODY_MARKER_NAMES
+        callee_name = extract_simple_name(expr.func)
+        return callee_name in NON_BODY_MARKER_NAMES
     return False
 
 
-def _extract_simple_name(expr: ast.expr) -> str | None:
+def extract_simple_name(expr: ast.expr) -> str | None:
     if isinstance(expr, ast.Name):
         return expr.id
     if isinstance(expr, ast.Attribute):
@@ -202,56 +180,56 @@ def _extract_simple_name(expr: ast.expr) -> str | None:
     return None
 
 
-def _annotation_skips_request_body(annotation: ast.expr) -> bool:
+def annotation_skips_request_body(annotation: ast.expr) -> bool:
     if isinstance(annotation, ast.Name):
-        return annotation.id in _NON_BODY_TYPE_NAMES
+        return annotation.id in NON_BODY_TYPE_NAMES
 
     if isinstance(annotation, ast.Attribute):
-        return annotation.attr in _NON_BODY_TYPE_NAMES
+        return annotation.attr in NON_BODY_TYPE_NAMES
 
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _annotation_skips_request_body(annotation.left) or _annotation_skips_request_body(annotation.right)
+        return annotation_skips_request_body(annotation.left) or annotation_skips_request_body(annotation.right)
 
     if isinstance(annotation, ast.Subscript):
-        outer = _extract_simple_name(annotation.value)
-        if outer in _NON_BODY_TYPE_NAMES:
+        outer = extract_simple_name(annotation.value)
+        if outer in NON_BODY_TYPE_NAMES:
             return True
         if outer == "Annotated" and isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
             base = annotation.slice.elts[0]
-            if _annotation_skips_request_body(base):
+            if annotation_skips_request_body(base):
                 return True
             for meta in annotation.slice.elts[1:]:
-                if _is_explicit_param_or_di_call(meta):
+                if is_explicit_param_or_di_call(meta):
                     return True
-                meta_name = _extract_simple_name(meta)
-                if meta_name in _NON_BODY_MARKER_NAMES or meta_name in _NON_BODY_TYPE_NAMES:
+                meta_name = extract_simple_name(meta)
+                if meta_name in NON_BODY_MARKER_NAMES or meta_name in NON_BODY_TYPE_NAMES:
                     return True
         if outer in ("Optional", "Union"):
             elts = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
-            return any(_annotation_skips_request_body(elt) for elt in elts)
+            return any(annotation_skips_request_body(elt) for elt in elts)
 
     return False
 
 
-def _string_annotation_skips_request_body(inner: str) -> bool:
+def string_annotation_skips_request_body(inner: str) -> bool:
     try:
         parsed = ast.parse(inner, mode="eval")
     except SyntaxError:
-        return any(inner.startswith(prefix) for prefix in _NON_BODY_TYPE_NAMES)
-    return _annotation_skips_request_body(parsed.body)
+        return any(inner.startswith(prefix) for prefix in NON_BODY_TYPE_NAMES)
+    return annotation_skips_request_body(parsed.body)
 
 
-def _annotation_mentions_any(annotation: ast.expr, target_names: set[str]) -> bool:
+def annotation_mentions_any(annotation: ast.expr, target_names: set[str]) -> bool:
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             parsed = ast.parse(annotation.value, mode="eval")
         except SyntaxError:
             return annotation.value.strip() in target_names
-        return _annotation_mentions_any(parsed.body, target_names)
+        return annotation_mentions_any(parsed.body, target_names)
     return any(isinstance(node, ast.Name) and node.id in target_names for node in ast.walk(annotation))
 
 
-def _format_import_from(
+def format_import_from(
     module: str,
     aliases: Sequence[tuple[str, str | None]],
     indent: str,
@@ -268,7 +246,7 @@ def _format_import_from(
     return f"{first_prefix}from {module} import (\n{body}{indent})"
 
 
-def _find_import_insertion_offset(tree: ast.Module, index: _SourceIndex) -> int:
+def find_import_insertion_offset(tree: ast.Module, index: SourceIndex) -> int:
     insert_after_line = 0
     for idx, stmt in enumerate(tree.body):
         if (
@@ -288,7 +266,7 @@ def _find_import_insertion_offset(tree: ast.Module, index: _SourceIndex) -> int:
     return index.line_end_offset(insert_after_line)
 
 
-def _apply_edits(source: str, edits: Sequence[_TextEdit]) -> tuple[str, int]:
+def apply_edits(source: str, edits: Sequence[TextEdit]) -> tuple[str, int]:
     """Splice source once, inserting before replacements and preferring outer spans."""
     if not edits:
         return source, 0
@@ -309,7 +287,7 @@ def _apply_edits(source: str, edits: Sequence[_TextEdit]) -> tuple[str, int]:
     return "".join(pieces), applied
 
 
-def _build_diff(original: str, updated: str, path: str) -> str:
+def build_diff(original: str, updated: str, path: str) -> str:
     return "".join(
         difflib.unified_diff(
             original.splitlines(keepends=True),
@@ -320,7 +298,7 @@ def _build_diff(original: str, updated: str, path: str) -> str:
     )
 
 
-def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+def build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
     """Build a mapping from ``id(child)`` to parent AST node across ``tree``."""
     parents: dict[int, ast.AST] = {}
     for parent in ast.walk(tree):
@@ -329,7 +307,7 @@ def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
     return parents
 
 
-def _find_enclosing_stmt(node: ast.AST, parent_map: dict[int, ast.AST]) -> ast.stmt | None:
+def find_enclosing_stmt(node: ast.AST, parent_map: dict[int, ast.AST]) -> ast.stmt | None:
     """Return the nearest enclosing ``ast.stmt`` for ``node``."""
     cur: ast.AST | None = node
     while cur is not None:
@@ -339,7 +317,7 @@ def _find_enclosing_stmt(node: ast.AST, parent_map: dict[int, ast.AST]) -> ast.s
     return None
 
 
-def _find_helpers_insertion_offset(tree: ast.Module, index: _SourceIndex) -> int:
+def find_helpers_insertion_offset(tree: ast.Module, index: SourceIndex) -> int:
     """Return the character offset after leading docstrings and top-level imports."""
     insert_after_line = 0
     for idx, stmt in enumerate(tree.body):
@@ -362,22 +340,22 @@ def _find_helpers_insertion_offset(tree: ast.Module, index: _SourceIndex) -> int
 
 def _is_class_var_annotation(annotation: ast.expr) -> bool:
     if isinstance(annotation, ast.Subscript):
-        return _extract_simple_name(annotation.value) == "ClassVar"
-    return _extract_simple_name(annotation) == "ClassVar"
+        return extract_simple_name(annotation.value) == "ClassVar"
+    return extract_simple_name(annotation) == "ClassVar"
 
 
 def _extract_dto_field_mark(annotation: ast.expr) -> tuple[str, str | None]:
     """Strip ``dto_field(...)`` / ``Mark.*`` metadata from ``Annotated[...]`` when present."""
     if not (
         isinstance(annotation, ast.Subscript)
-        and _extract_simple_name(annotation.value) == "Annotated"
+        and extract_simple_name(annotation.value) == "Annotated"
         and isinstance(annotation.slice, ast.Tuple)
         and len(annotation.slice.elts) >= 2
     ):
         return "", None
     mark: str | None = None
     for meta in annotation.slice.elts[1:]:
-        if isinstance(meta, ast.Call) and _extract_simple_name(meta.func) == "dto_field":
+        if isinstance(meta, ast.Call) and extract_simple_name(meta.func) == "dto_field":
             if meta.args and isinstance(meta.args[0], ast.Constant) and isinstance(meta.args[0].value, str):
                 mark = meta.args[0].value
             for kw in meta.keywords:
@@ -390,9 +368,9 @@ def _extract_dto_field_mark(annotation: ast.expr) -> tuple[str, str | None]:
     return "", mark
 
 
-def _extract_class_fields(cls_node: ast.ClassDef, index: _SourceIndex) -> tuple[_ModelFieldInfo, ...]:
+def extract_class_fields(cls_node: ast.ClassDef, index: SourceIndex) -> tuple[ModelFieldInfo, ...]:
     """Extract annotated instance fields from a model ``ClassDef``."""
-    fields: list[_ModelFieldInfo] = []
+    fields: list[ModelFieldInfo] = []
     for stmt in cls_node.body:
         if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
             continue
@@ -409,15 +387,15 @@ def _extract_class_fields(cls_node: ast.ClassDef, index: _SourceIndex) -> tuple[
         ):
             ann_text = index.slice_node(stmt.annotation.slice.elts[0])
         default_text = index.slice_node(stmt.value) if stmt.value is not None else None
-        is_dc_field = isinstance(stmt.value, ast.Call) and _extract_simple_name(stmt.value.func) == "field"
+        is_dc_field = isinstance(stmt.value, ast.Call) and extract_simple_name(stmt.value.func) == "field"
         is_ms_field = (
             isinstance(stmt.value, ast.Call)
             and isinstance(stmt.value.func, ast.Attribute)
-            and _extract_simple_name(stmt.value.func.value) == "msgspec"
+            and extract_simple_name(stmt.value.func.value) == "msgspec"
             and stmt.value.func.attr == "field"
         )
         fields.append(
-            _ModelFieldInfo(
+            ModelFieldInfo(
                 name=name,
                 annotation=ann_text,
                 default=default_text,
@@ -441,7 +419,7 @@ def _extract_string_collection(expr: ast.expr) -> tuple[tuple[str, ...], bool]:
     return tuple(items), False
 
 
-def _extract_dto_config(call: ast.Call, index: _SourceIndex) -> _DTOConfigSpec:
+def extract_dto_config(call: ast.Call, index: SourceIndex) -> DTOConfigSpec:
     """Extract static configuration options from a ``DTOConfig(...)`` call."""
     del index
     exclude: tuple[str, ...] = ()
@@ -494,7 +472,7 @@ def _extract_dto_config(call: ast.Call, index: _SourceIndex) -> _DTOConfigSpec:
             else:
                 dynamic = True
 
-    return _DTOConfigSpec(
+    return DTOConfigSpec(
         exclude=exclude,
         include=include,
         rename_fields=rename_fields,
@@ -505,8 +483,8 @@ def _extract_dto_config(call: ast.Call, index: _SourceIndex) -> _DTOConfigSpec:
     )
 
 
-def _format_struct_field(
-    field: _ModelFieldInfo,
+def format_struct_field(
+    field: ModelFieldInfo,
     *,
     rename_to: str | None = None,
     partial: bool = False,
@@ -553,17 +531,17 @@ def _format_struct_field(
 def _append_sequence_items_edit(
     seq_node: ast.List | ast.Tuple,
     items: Sequence[str],
-    index: _SourceIndex,
+    index: SourceIndex,
     *,
     is_tuple: bool,
-) -> _TextEdit:
+) -> TextEdit:
     seq_start, seq_end = index.span(seq_node)
     close_pos = seq_end - 1
     if not seq_node.elts:
         body = ", ".join(items)
         if is_tuple and len(items) == 1:
             body = f"{body},"
-        return _TextEdit(start=seq_start + 1, end=close_pos, replacement=body)
+        return TextEdit(start=seq_start + 1, end=close_pos, replacement=body)
 
     last_elt = seq_node.elts[-1]
     last_end = index.span(last_elt)[1]
@@ -572,19 +550,19 @@ def _append_sequence_items_edit(
         elem_indent = index.line_indent(last_elt.lineno)
         close_indent = index.line_indent(seq_node.end_lineno or seq_node.lineno)
         joined = "".join(f",\n{elem_indent}{item}" for item in items)
-        return _TextEdit(start=last_end, end=close_pos, replacement=f"{joined},\n{close_indent}")
-    return _TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}")
+        return TextEdit(start=last_end, end=close_pos, replacement=f"{joined},\n{close_indent}")
+    return TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}")
 
 
 def _append_dict_entries_edit(
     dict_node: ast.Dict,
     entries: Sequence[str],
-    index: _SourceIndex,
-) -> _TextEdit:
+    index: SourceIndex,
+) -> TextEdit:
     dict_start, dict_end = index.span(dict_node)
     close_pos = dict_end - 1
     if not dict_node.values:
-        return _TextEdit(start=dict_start + 1, end=close_pos, replacement=", ".join(entries))
+        return TextEdit(start=dict_start + 1, end=close_pos, replacement=", ".join(entries))
 
     last_val = dict_node.values[-1]
     last_end = index.span(last_val)[1]
@@ -593,21 +571,21 @@ def _append_dict_entries_edit(
         elem_indent = index.line_indent(last_val.lineno)
         close_indent = index.line_indent(dict_node.end_lineno or dict_node.lineno)
         joined = "".join(f",\n{elem_indent}{entry}" for entry in entries)
-        return _TextEdit(start=last_end, end=close_pos, replacement=f"{joined},\n{close_indent}")
-    return _TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(entries)}")
+        return TextEdit(start=last_end, end=close_pos, replacement=f"{joined},\n{close_indent}")
+    return TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(entries)}")
 
 
-def _rewrite_call_kwarg_edits(
+def rewrite_call_kwarg_edits(
     call: ast.Call,
-    index: _SourceIndex,
+    index: SourceIndex,
     *,
     remove_kws: set[str],
     replace_kws: dict[str, str],
     append_list_kws: dict[str, list[str]],
     append_dict_kws: dict[str, list[str]],
-) -> list[_TextEdit]:
+) -> list[TextEdit]:
     """Compute non-overlapping edits for removing, replacing, and merging call kwargs."""
-    edits: list[_TextEdit] = []
+    edits: list[TextEdit] = []
     local_replace = dict(replace_kws)
     present_kws: dict[str, ast.keyword] = {kw.arg: kw for kw in call.keywords if kw.arg is not None}
     extra_tail_kwargs: list[str] = []
@@ -628,7 +606,7 @@ def _rewrite_call_kwarg_edits(
             else:
                 v_start, v_end = index.span(existing.value)
                 orig = index.slice_node(existing.value)
-                edits.append(_TextEdit(start=v_start, end=v_end, replacement=f"[*{orig}, {', '.join(items)}]"))
+                edits.append(TextEdit(start=v_start, end=v_end, replacement=f"[*{orig}, {', '.join(items)}]"))
         else:
             rendered = f"{kw_name}=[{', '.join(items)}]"
             if removable_slots:
@@ -647,7 +625,7 @@ def _rewrite_call_kwarg_edits(
             else:
                 v_start, v_end = index.span(existing.value)
                 orig = index.slice_node(existing.value)
-                edits.append(_TextEdit(start=v_start, end=v_end, replacement=f"{{**{orig}, {', '.join(entries)}}}"))
+                edits.append(TextEdit(start=v_start, end=v_end, replacement=f"{{**{orig}, {', '.join(entries)}}}"))
         else:
             rendered = f"{kw_name}={{{', '.join(entries)}}}"
             if removable_slots:
@@ -669,7 +647,7 @@ def _rewrite_call_kwarg_edits(
     for s, e, item in all_items:
         if isinstance(item, ast.keyword) and item.arg is not None:
             if item.arg in local_replace:
-                edits.append(_TextEdit(start=s, end=e, replacement=local_replace[item.arg]))
+                edits.append(TextEdit(start=s, end=e, replacement=local_replace[item.arg]))
                 deleted_flags.append(False)
             elif item.arg in remove_kws:
                 deleted_flags.append(True)
@@ -684,9 +662,9 @@ def _rewrite_call_kwarg_edits(
 
     if all_items and all(deleted_flags):
         if extra_tail_kwargs:
-            edits.append(_TextEdit(start=lparen + 1, end=rparen, replacement=", ".join(extra_tail_kwargs)))
+            edits.append(TextEdit(start=lparen + 1, end=rparen, replacement=", ".join(extra_tail_kwargs)))
         else:
-            edits.append(_TextEdit(start=lparen + 1, end=rparen, replacement=""))
+            edits.append(TextEdit(start=lparen + 1, end=rparen, replacement=""))
         return edits
 
     tail_consumed = False
@@ -700,7 +678,7 @@ def _rewrite_call_kwarg_edits(
             run_end += 1
 
         if run_end + 1 < len(all_items):
-            edits.append(_TextEdit(start=all_items[idx][0], end=all_items[run_end + 1][0], replacement=""))
+            edits.append(TextEdit(start=all_items[idx][0], end=all_items[run_end + 1][0], replacement=""))
         else:
             prev_end = all_items[idx - 1][1]
             tail_slice = index.source[prev_end:rparen]
@@ -716,13 +694,13 @@ def _rewrite_call_kwarg_edits(
                 tail_repl = "".join(f", {kw}" for kw in extra_tail_kwargs)
             else:
                 tail_repl = ""
-            edits.append(_TextEdit(start=prev_end, end=rparen, replacement=tail_repl))
+            edits.append(TextEdit(start=prev_end, end=rparen, replacement=tail_repl))
             tail_consumed = True
         idx = run_end + 1
 
     if extra_tail_kwargs and not tail_consumed:
         if not all_items:
-            edits.append(_TextEdit(start=lparen + 1, end=rparen, replacement=", ".join(extra_tail_kwargs)))
+            edits.append(TextEdit(start=lparen + 1, end=rparen, replacement=", ".join(extra_tail_kwargs)))
         else:
             last_end = all_items[-1][1]
             tail_slice = index.source[last_end:rparen]
@@ -733,6 +711,6 @@ def _rewrite_call_kwarg_edits(
                 tail_repl = f"{added},\n{close_indent}"
             else:
                 tail_repl = "".join(f", {kw}" for kw in extra_tail_kwargs)
-            edits.append(_TextEdit(start=last_end, end=rparen, replacement=tail_repl))
+            edits.append(TextEdit(start=last_end, end=rparen, replacement=tail_repl))
 
     return edits

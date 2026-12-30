@@ -26,7 +26,7 @@ from vertebra.di import (
     inspect_callable_bindings,
 )
 from vertebra.di.core import unwrap_optional_type
-from vertebra.di.registry import _match_seed_key
+from vertebra.di.registry import match_seed_key
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
@@ -34,7 +34,7 @@ from vertebra.framework.params import (
     compile_request_params,
     extract_param_declaration,
 )
-from vertebra.framework.params.request import _lookup_request_content_type
+from vertebra.framework.params.request import lookup_request_content_type
 from vertebra.framework.security.principal import Guard, Principal, SecurityContext
 from vertebra.utils.module_loader import ensure_module, import_module
 from vertebra.utils.serializers import (
@@ -510,7 +510,7 @@ class ProcedureRouter:
                             )
                         continue
 
-                    seed_key = _match_seed_key(binding.annotation, proc_registry.providers)
+                    seed_key = match_seed_key(binding.annotation, proc_registry.providers)
                     if seed_key is not None:
                         if handler_ctx.has_seed(seed_key):
                             kwargs[binding.name] = await handler_ctx.solve(seed_key)
@@ -1035,7 +1035,7 @@ async def _enforce_proc_guards(
     validated: "Mapping[ParamKey, Any]",
 ) -> None:
     """Evaluate compiled procedure guard plans inside ``req_ctx`` using shared dispatch guard enforcement."""
-    await _dispatch_guards()._enforce_guards_async(
+    await _dispatch_guards().enforce_guards_async(
         plans,
         request,
         req_ctx,
@@ -1052,7 +1052,7 @@ def _coerce_procedure_payload(
     request: Request | None = None,
 ) -> Any:
     """Coerce raw Request buffer, gRPC LPM frame, JSON/MsgPack bytes, or mapping payload into input_type."""
-    content_type = _lookup_request_content_type(request)
+    content_type = lookup_request_content_type(request)
     is_grpc = content_type.startswith("application/grpc")
 
     if payload is None and request is not None:

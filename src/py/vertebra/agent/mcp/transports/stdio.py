@@ -14,22 +14,17 @@ import msgspec
 
 from vertebra import __version__
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
-from vertebra.agent.mcp.client import (
-    MCPClientError,
-    RootsSpec,
-    _build_handlers_and_capabilities,
-    _build_listen_notifications,
-    _dispatch_client_notification,
-    _InputHandler,
-    _invoke_server_request_handler,
-    _Observer,
+from vertebra.agent.mcp.client import MCPClientError, RootsSpec
+from vertebra.agent.mcp.client.models import (
+    InputHandler,
+    Observer,
+    build_handlers_and_capabilities,
+    build_listen_notifications,
+    dispatch_client_notification,
+    invoke_server_request_handler,
 )
 from vertebra.agent.mcp.models import MCP_SESSION_PROTOCOL_VERSION
-from vertebra.agent.mcp.transports._mixin import (
-    MAX_SERVER_REQUEST_TASKS,
-    _MCPTransportMethodsMixin,
-    _NotificationQueue,
-)
+from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS, MCPTransportMethodsMixin, NotificationQueue
 from vertebra.utils.concurrency import (
     BrokenResourceError,
     ClosedResourceError,
@@ -97,7 +92,7 @@ class StdioServerConfig(msgspec.Struct, frozen=True, kw_only=True):
         return (self.command, *self.args)
 
 
-class StdioMCPTransport(_MCPTransportMethodsMixin):
+class StdioMCPTransport(MCPTransportMethodsMixin):
     """Subprocess stdio ``MCPTransport`` using explicit argv, bounded buffering, and SIGTERM -> SIGKILL teardown."""
 
     _STDERR_BUFFER_LIMIT = 65_536
@@ -117,12 +112,12 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         inherit_env: bool | None = None,
         client_info: Mapping[str, Any] | None = None,
         client_capabilities: Mapping[str, Any] | None = None,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
+        sampling_handler: InputHandler | None = None,
+        elicitation_handler: InputHandler | None = None,
         roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        on_notification: _Observer | None = None,
+        log_handler: Observer | None = None,
+        progress_handler: Observer | None = None,
+        on_notification: Observer | None = None,
         protocol_version: str = MCP_SESSION_PROTOCOL_VERSION,
     ) -> None:
         if isinstance(command, StdioServerConfig):
@@ -165,7 +160,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         self._client_info = (
             dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
         )
-        self._handlers, self._capabilities = _build_handlers_and_capabilities(
+        self._handlers, self._capabilities = build_handlers_and_capabilities(
             client_capabilities=client_capabilities,
             sampling_handler=sampling_handler,
             elicitation_handler=elicitation_handler,
@@ -180,7 +175,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
-        self._notifications = _NotificationQueue(
+        self._notifications = NotificationQueue(
             maxsize=self._NOTIFICATION_QUEUE_LIMIT,
             label="MCP stdio",
             logger=logger,
@@ -288,7 +283,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
     ) -> AsyncIterator[dict[str, Any]]:
         """Subscribe to matching stdio notifications and yield incoming notification frames."""
         await self.initialize()
-        filter_payload = _build_listen_notifications(
+        filter_payload = build_listen_notifications(
             notifications,
             resource_subscriptions=resource_subscriptions,
             tools_list_changed=tools_list_changed,
@@ -531,12 +526,12 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         future.set_result(result)
 
     async def _handle_server_request(self, frame: dict[str, Any]) -> None:
-        response_envelope = await _invoke_server_request_handler(frame, self._handlers, self._capabilities)
+        response_envelope = await invoke_server_request_handler(frame, self._handlers, self._capabilities)
         if not self._closed:
             with contextlib.suppress(MCPClientError):
                 await self._write_frame(response_envelope)
         if self._on_notification is not None:
-            await _dispatch_client_notification(
+            await dispatch_client_notification(
                 frame,
                 log_handler=None,
                 progress_handler=None,

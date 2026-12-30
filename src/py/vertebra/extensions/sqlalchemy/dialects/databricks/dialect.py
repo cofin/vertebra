@@ -11,12 +11,13 @@ from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.schema import Table
 from sqlalchemy.types import TypeEngine
 
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _ArraysizeExecutionContext,
-    _BaseReflectionMixin,
-    _parse_version_tuple,
-    _register_dialect_kw_args,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    ArraysizeExecutionContext,
+    AsyncDialectMixin,
+    BaseReflectionMixin,
+    SyncDialectMixin,
+    parse_version_tuple,
+    register_dialect_kw_args,
 )
 from vertebra.extensions.sqlalchemy.dialects.databricks.compiler import (
     DatabricksCompiler,
@@ -98,7 +99,7 @@ _DATABRICKS_DISCONNECT_REGEX: Final[re.Pattern[str]] = re.compile(
 )
 
 
-class DatabricksExecutionContext(_ArraysizeExecutionContext):
+class DatabricksExecutionContext(ArraysizeExecutionContext):
     """Execution context supporting Databricks REST v2.0 and Thrift execution modes."""
 
     def post_exec(self) -> None:
@@ -116,7 +117,7 @@ class DatabricksExecutionContext(_ArraysizeExecutionContext):
         return 0
 
 
-class DatabricksReflectionMixin(_BaseReflectionMixin):
+class DatabricksReflectionMixin(BaseReflectionMixin):
     """Unity Catalog INFORMATION_SCHEMA reflection methods shared by sync and async Databricks dialects."""
 
     ischema_names: ClassVar[dict[str, Any]]
@@ -600,7 +601,7 @@ class DatabricksDialectMixin(DatabricksReflectionMixin):
         return args, kwargs
 
 
-class SyncDatabricksDialect(DatabricksDialectMixin, _SyncDialectMixin, DefaultDialect):
+class SyncDatabricksDialect(DatabricksDialectMixin, SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for Databricks SQL (+vtb / +vertebra)."""
 
     name = "databricks"
@@ -608,7 +609,7 @@ class SyncDatabricksDialect(DatabricksDialectMixin, _SyncDialectMixin, DefaultDi
     supports_statement_cache = True
 
 
-class AsyncDatabricksDialect(DatabricksDialectMixin, _AsyncDialectMixin, DefaultDialect):
+class AsyncDatabricksDialect(DatabricksDialectMixin, AsyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Databricks SQL (+vtb_async / +vertebra_async)."""
 
     name = "databricks"
@@ -638,7 +639,7 @@ def format_databricks_info_schema_table(catalog: str | None, view_name: str) -> 
 
 def _parse_databricks_version(raw: Any) -> tuple[int, ...] | None:
     if isinstance(raw, (tuple, list)):
-        return _parse_version_tuple(raw)
+        return parse_version_tuple(raw)
     if raw is None:
         return None
     match = _DATABRICKS_VERSION_RE.search(str(raw).strip())
@@ -678,4 +679,4 @@ def _databricks_url_uses_rest(url: "URL") -> bool:
     return True
 
 
-_register_dialect_kw_args("databricks", DatabricksDialectMixin.construct_arguments)
+register_dialect_kw_args("databricks", DatabricksDialectMixin.construct_arguments)

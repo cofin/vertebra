@@ -14,18 +14,16 @@ from vertebra import __version__
 from vertebra.agent.core.awaitables import aclose_quietly, maybe_await
 from vertebra.agent.core.context import AgentContext, ProgressReporter
 from vertebra.agent.core.validation import require_positive_finite
-from vertebra.agent.mcp.client import (
-    MCPClientError,
-    RootsSpec,
-    _build_handlers_and_capabilities,
-    _build_listen_notifications,
-    _dispatch_client_notification,
-    _events,
-    _InputHandler,
-    _invoke_server_request_handler,
-    _Observer,
-    _response_envelope,
-    mcp_request_headers,
+from vertebra.agent.mcp.client import MCPClientError, RootsSpec, mcp_request_headers
+from vertebra.agent.mcp.client.models import (
+    InputHandler,
+    Observer,
+    build_handlers_and_capabilities,
+    build_listen_notifications,
+    dispatch_client_notification,
+    events,
+    invoke_server_request_handler,
+    response_envelope,
 )
 from vertebra.agent.mcp.models import (
     MCP_PROTOCOL_VERSION,
@@ -34,11 +32,7 @@ from vertebra.agent.mcp.models import (
 )
 from vertebra.agent.mcp.protocol import stateless_request_meta
 from vertebra.agent.mcp.service import MCPCore
-from vertebra.agent.mcp.transports._mixin import (
-    MAX_SERVER_REQUEST_TASKS,
-    _MCPTransportMethodsMixin,
-    _NotificationQueue,
-)
+from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS, MCPTransportMethodsMixin, NotificationQueue
 from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -65,7 +59,7 @@ def is_in_memory_target(target: Any) -> bool:
     return isinstance(service, MCPCore)
 
 
-class InMemoryMCPTransport(_MCPTransportMethodsMixin):
+class InMemoryMCPTransport(MCPTransportMethodsMixin):
     """Zero-socket in-process ``MCPTransport`` driving ``MCPServer``, ``MCPCore``, or ``MCPHttpHandler`` directly."""
 
     _NOTIFICATION_QUEUE_LIMIT = 256
@@ -74,12 +68,12 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         self,
         target: "MCPServer | MCPCore | MCPHttpHandler",
         *,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
+        sampling_handler: InputHandler | None = None,
+        elicitation_handler: InputHandler | None = None,
         roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        on_notification: _Observer | None = None,
+        log_handler: Observer | None = None,
+        progress_handler: Observer | None = None,
+        on_notification: Observer | None = None,
         client_info: Mapping[str, Any] | None = None,
         client_capabilities: Mapping[str, Any] | None = None,
         context: AgentContext | None = None,
@@ -93,7 +87,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         self._client_info = (
             dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
         )
-        self._handlers, self._capabilities = _build_handlers_and_capabilities(
+        self._handlers, self._capabilities = build_handlers_and_capabilities(
             client_capabilities=client_capabilities,
             sampling_handler=sampling_handler,
             elicitation_handler=elicitation_handler,
@@ -111,7 +105,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         self._relay_task: asyncio.Task[None] | None = None
         self._relay_ready: asyncio.Event | None = None
         self._relay_callback_tasks: set[asyncio.Task[None]] = set()
-        self._notifications = _NotificationQueue(
+        self._notifications = NotificationQueue(
             maxsize=self._NOTIFICATION_QUEUE_LIMIT,
             label="InMemoryMCPTransport",
             logger=logger,
@@ -185,7 +179,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
                 raw_resp = await self._core.handle_payload(encode_json_bytes(init_payload), ctx)
             if raw_resp is None:
                 raise MCPClientError("In-memory MCP server returned no initialize response")
-            result = _response_envelope(decode_json(raw_resp), 200, req_id)
+            result = response_envelope(decode_json(raw_resp), 200, req_id)
 
             sid = ctx.metadata.get("mcp_created_session_id") or ctx.session_id
             if isinstance(sid, str) and sid:
@@ -212,7 +206,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream stateless ``subscriptions/listen`` notifications directly from ``MCPCore``."""
         await self.initialize()
-        filter_payload = _build_listen_notifications(
+        filter_payload = build_listen_notifications(
             notifications,
             resource_subscriptions=resource_subscriptions,
             tools_list_changed=tools_list_changed,
@@ -245,18 +239,18 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         )
         if response.stream is None:
             envelope = decode_json(response.body) if response.body else {}
-            _response_envelope(envelope, response.status, req_id)
+            response_envelope(envelope, response.status, req_id)
             return
 
         stream = cast("AsyncIterator[bytes]", response.stream)
-        async for _, event in _events(stream):
+        async for _, event in events(stream):
             if not event.strip():
                 continue
             frame = decode_json(event)
             if not isinstance(frame, dict):
                 continue
             if "error" in frame:
-                _response_envelope(frame, response.status, req_id)
+                response_envelope(frame, response.status, req_id)
                 return
             if "method" in frame:
                 yield frame
@@ -339,7 +333,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
             raw_resp = await self._core.handle_payload(encode_json_bytes(payload), req_ctx)
         if raw_resp is None:
             raise MCPClientError(f"In-memory MCP server returned no response for {method}")
-        return _response_envelope(decode_json(raw_resp), 200, req_id)
+        return response_envelope(decode_json(raw_resp), 200, req_id)
 
     def _make_request_context(
         self,
@@ -413,7 +407,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
             stream = cast("AsyncIterator[bytes]", await self._core.open_session_stream(session_id, owner_id=owner_id))
             if ready is not None:
                 ready.set()
-            async for _, event in _events(stream):
+            async for _, event in events(stream):
                 if not event.strip():
                     continue
                 try:
@@ -453,7 +447,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         if "id" in frame:
             await self._handle_server_request(frame)
             return
-        await _dispatch_client_notification(
+        await dispatch_client_notification(
             frame,
             log_handler=self._log_handler,
             progress_handler=self._progress_handler,
@@ -461,14 +455,14 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         )
 
     async def _handle_server_request(self, frame: dict[str, Any]) -> None:
-        response_envelope = await _invoke_server_request_handler(frame, self._handlers, self._capabilities)
+        response_envelope = await invoke_server_request_handler(frame, self._handlers, self._capabilities)
         self._core.submit_client_response(self._session_id, response_envelope, context=self._context)
         if self._on_notification is not None:
             await maybe_await(self._on_notification(frame))
 
     async def _handle_log_callback(self, log_params: dict[str, Any]) -> None:
         frame = {"jsonrpc": "2.0", "method": "notifications/message", "params": dict(log_params)}
-        await _dispatch_client_notification(
+        await dispatch_client_notification(
             frame,
             log_handler=self._log_handler,
             progress_handler=None,
@@ -477,7 +471,7 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
 
     async def _handle_progress_callback(self, progress_params: dict[str, Any]) -> None:
         frame = {"jsonrpc": "2.0", "method": "notifications/progress", "params": dict(progress_params)}
-        await _dispatch_client_notification(
+        await dispatch_client_notification(
             frame,
             log_handler=None,
             progress_handler=self._progress_handler,

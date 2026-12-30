@@ -73,7 +73,7 @@ def test_hub_broker_attach_returns_marker_with_scoped_topic_and_prelude() -> Non
 
 def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
     """A detach notice for the last subscription runs ``on_detach`` once and clears the stream."""
-    from vertebra._vertebra import _sse_push_detached
+    from vertebra._vertebra import sse_push_detached
     from vertebra.agent.core.sse_hub import HubStreamBroker
 
     with HubCapture():
@@ -83,11 +83,11 @@ def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
         broker.attach("s1", on_detach=detached.append, evict_on_detach=True)
         broker.attach("s1")
         other.attach("s2")
-        _sse_push_detached("reap:s1")
+        sse_push_detached("reap:s1")
         assert broker.reap() == ()
         assert detached == []
-        _sse_push_detached("reap:s1")
-        _sse_push_detached("reap:unknown")
+        sse_push_detached("reap:s1")
+        sse_push_detached("reap:unknown")
         assert broker.reap() == ("s1",)
         assert detached == ["s1"]
         assert broker.active_stream_ids() == ()
@@ -96,13 +96,13 @@ def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
 
 def test_hub_broker_reattach_reconfigures_topic_for_first_owner() -> None:
     """Every attach re-sends ``configure`` with the first owner, so a dropped topic is re-claimed for it."""
-    from vertebra._vertebra import _sse_push_detached
+    from vertebra._vertebra import sse_push_detached
     from vertebra.agent.core.sse_hub import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="reclaim")
         broker.attach("s1", owner_id="alice")
-        _sse_push_detached("reclaim:s1")
+        sse_push_detached("reclaim:s1")
         assert broker.reap() == ("s1",)
         broker.attach("s1", owner_id="bob")
         frames = hub.frames()
@@ -114,7 +114,7 @@ def test_hub_broker_reattach_reconfigures_topic_for_first_owner() -> None:
 
 async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
     """A loop timer reaps detach notices while any stream holds an ``on_detach`` callback."""
-    from vertebra._vertebra import _sse_push_detached
+    from vertebra._vertebra import sse_push_detached
     from vertebra.agent.core import sse_hub
 
     monkeypatch.setattr(sse_hub, "_REAP_INTERVAL_SECONDS", 0.01)
@@ -122,7 +122,7 @@ async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pyt
         broker = sse_hub.HubStreamBroker(namespace="timer")
         detached: list[str] = []
         broker.attach("s1", on_detach=detached.append)
-        _sse_push_detached("timer:s1")
+        sse_push_detached("timer:s1")
         async with asyncio.timeout(2):
             while not detached:
                 await asyncio.sleep(0.01)

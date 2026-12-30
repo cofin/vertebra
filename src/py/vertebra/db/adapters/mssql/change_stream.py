@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from vertebra._vertebra import OperationalError, SerializationFailure
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.change_stream import (
-    _AsyncPollingChangeStreamSource,
-    _BasePollingChangeStreamSource,
-    _lookup_field,
-    _SyncMemoryCASCheckpointStore,
-    _SyncPollingChangeStreamSource,
-    _validate_int_min,
-    _validate_non_negative_float,
+    AsyncPollingChangeStreamSource,
+    BasePollingChangeStreamSource,
+    SyncMemoryCASCheckpointStore,
+    SyncPollingChangeStreamSource,
+    lookup_field,
+    validate_int_min,
+    validate_non_negative_float,
 )
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.text import quote_bracket_identifier, validate_identifier
@@ -81,9 +81,9 @@ class MSSQLChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
         validate_identifier(self.table, "table", allow_dots=False)
         validate_identifier(self.schema, "schema", allow_dots=False)
         if self.start_version is not None:
-            _validate_int_min(self.start_version, "start_version", 0)
-        _validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
-        _validate_int_min(self.max_rows_per_poll, "max_rows_per_poll", 1)
+            validate_int_min(self.start_version, "start_version", 0)
+        validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
+        validate_int_min(self.max_rows_per_poll, "max_rows_per_poll", 1)
 
     @property
     def table_key(self) -> str:
@@ -111,9 +111,9 @@ class MSSQLCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
         if not self.table_key.strip():
             msg = "table_key must not be empty"
             raise ValueError(msg)
-        _validate_int_min(self.sync_version, "sync_version", 0, error_cls=ValueError)
-        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
-        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
+        validate_int_min(self.sync_version, "sync_version", 0, error_cls=ValueError)
+        validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, sync_version: int, next_event_id: int) -> "MSSQLCheckpoint":
         """Return the next monotonic checkpoint with ``version + 1``."""
@@ -149,7 +149,7 @@ class MSSQLCheckpointStore(Protocol):
         ...
 
 
-class MemoryMSSQLCheckpointStore(_SyncMemoryCASCheckpointStore[str, MSSQLCheckpoint]):
+class MemoryMSSQLCheckpointStore(SyncMemoryCASCheckpointStore[str, MSSQLCheckpoint]):
     """Thread-safe in-memory optimistic CAS checkpoint store for SQL Server Change Tracking."""
 
     __slots__ = ()
@@ -216,7 +216,7 @@ class _AsyncSelectDriver(Protocol):
 
 
 class _BaseMSSQLChangeStreamSource[DriverT](
-    _BasePollingChangeStreamSource[DriverT, MSSQLChangeConfig, MSSQLCheckpoint, MSSQLCheckpointStore]
+    BasePollingChangeStreamSource[DriverT, MSSQLChangeConfig, MSSQLCheckpoint, MSSQLCheckpointStore]
 ):
     """Shared SQL Server Change Tracking query builders, ChangeFeed wiring, and checkpoint state."""
 
@@ -289,7 +289,7 @@ class _BaseMSSQLChangeStreamSource[DriverT](
     def _extract_current_version(row: Any) -> int:
         raw_version: Any = None
         if isinstance(row, Mapping):
-            raw_version = _lookup_field(row, "current_version")
+            raw_version = lookup_field(row, "current_version")
             if raw_version is None and len(row) == 1:
                 raw_version = next(iter(row.values()))
         elif isinstance(row, (tuple, list)) and row:
@@ -302,7 +302,7 @@ class _BaseMSSQLChangeStreamSource[DriverT](
     def _validate_min_valid_version(self, row: Any, last_version: int) -> None:
         raw_version: Any = None
         if isinstance(row, Mapping):
-            raw_version = _lookup_field(row, "min_valid_version")
+            raw_version = lookup_field(row, "min_valid_version")
             if raw_version is None and len(row) == 1:
                 raw_version = next(iter(row.values()))
         elif isinstance(row, (tuple, list)) and row:
@@ -329,8 +329,8 @@ class _BaseMSSQLChangeStreamSource[DriverT](
         for raw_row in rows:
             if isinstance(raw_row, Mapping):
                 row_dict = dict(raw_row)
-                raw_row_version = _lookup_field(raw_row, "SYS_CHANGE_VERSION")
-                raw_op = _lookup_field(raw_row, "SYS_CHANGE_OPERATION")
+                raw_row_version = lookup_field(raw_row, "SYS_CHANGE_VERSION")
+                raw_op = lookup_field(raw_row, "SYS_CHANGE_OPERATION")
             else:
                 row_dict = {"value": raw_row}
                 raw_row_version = None
@@ -378,7 +378,7 @@ class _BaseMSSQLChangeStreamSource[DriverT](
 
 class SyncMSSQLChangeStreamSource(
     _BaseMSSQLChangeStreamSource[_SyncSelectDriver],
-    _SyncPollingChangeStreamSource[
+    SyncPollingChangeStreamSource[
         _SyncSelectDriver, MSSQLChangeConfig, MSSQLCheckpoint, MSSQLCheckpointStore, tuple[int, int]
     ],
 ):
@@ -403,7 +403,7 @@ class SyncMSSQLChangeStreamSource(
 
 class AsyncMSSQLChangeStreamSource(
     _BaseMSSQLChangeStreamSource[_AsyncSelectDriver],
-    _AsyncPollingChangeStreamSource[
+    AsyncPollingChangeStreamSource[
         _AsyncSelectDriver, MSSQLChangeConfig, MSSQLCheckpoint, MSSQLCheckpointStore, tuple[int, int]
     ],
 ):

@@ -596,7 +596,7 @@ pub fn register_webtransport_handler(
 }
 
 #[pyfunction]
-#[pyo3(name = "_has_webtransport_handler")]
+#[pyo3(name = "has_webtransport_handler")]
 fn has_webtransport_handler_py() -> bool {
     if shm_transport_initialized() {
         return has_shm_webtransport_sink();
@@ -606,13 +606,13 @@ fn has_webtransport_handler_py() -> bool {
 }
 
 #[pyfunction]
-#[pyo3(name = "_handle_webtransport_request")]
+#[pyo3(name = "handle_webtransport_request")]
 fn handle_webtransport_request_py(py: Python<'_>, req: &Bound<'_, Request>) -> PyResult<()> {
     handle_webtransport_request(py, req)
 }
 
 #[pyfunction]
-#[pyo3(name = "_close_webtransport_sessions")]
+#[pyo3(name = "close_webtransport_sessions")]
 fn close_webtransport_sessions_py(py: Python<'_>) {
     py.detach(close_all_shm_sessions);
 }
@@ -849,7 +849,7 @@ impl WebTransportSessionOps for SyntheticSessionState {
 }
 
 #[pyclass(
-    name = "_SyntheticWebTransportStreamPeer",
+    name = "SyntheticWebTransportStreamPeer",
     module = "vertebra._vertebra",
     frozen,
     immutable_type
@@ -908,7 +908,7 @@ impl SyntheticWebTransportStreamPeer {
 }
 
 #[pyclass(
-    name = "_SyntheticWebTransportPeer",
+    name = "SyntheticWebTransportPeer",
     module = "vertebra._vertebra",
     frozen,
     immutable_type
@@ -1051,7 +1051,7 @@ impl SyntheticWebTransportPeer {
 
 #[pyfunction]
 #[pyo3(
-    name = "_synthetic_webtransport_pair",
+    name = "synthetic_webtransport_pair",
     signature = (session_id=4, path="/wt", headers=None, submit_to_bridge=false)
 )]
 fn synthetic_webtransport_pair(

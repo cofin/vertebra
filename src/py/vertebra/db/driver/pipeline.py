@@ -8,14 +8,9 @@ from typing import Any, ClassVar, Self
 
 from vertebra.utils.concurrency import shield_cleanup
 
-__all__ = (
-    "_AsyncSQLPipelineBase",
-    "_SQLPipelineBase",
-    "_SyncSQLPipelineBase",
-    "_next_pipeline_savepoint_name",
-)
+__all__ = ()
 
-type _QueuedOp = tuple[str, str, Sequence[Any] | Mapping[str, Any] | None, type[Any] | None]
+type QueuedOp = tuple[str, str, Sequence[Any] | Mapping[str, Any] | None, type[Any] | None]
 
 _PIPELINE_SAVEPOINT_LOCK = threading.Lock()
 _PIPELINE_SAVEPOINT_COUNTER = itertools.count(1)
@@ -28,7 +23,7 @@ def _next_pipeline_savepoint_name(prefix: str = "_vtb_pipe") -> str:
     return f"{prefix}_{seq}"
 
 
-class _SQLPipelineBase[DriverT]:
+class SQLPipelineBase[DriverT]:
     """Shared no-I/O state, savepoint naming, and operation queueing for SQL pipelines."""
 
     __slots__ = (
@@ -56,7 +51,7 @@ class _SQLPipelineBase[DriverT]:
         """Initialize a pipeline bound to ``driver`` without performing I/O."""
         self._driver: DriverT = driver
         self._transaction: bool = self._default_transaction if transaction is None else bool(transaction)
-        self._ops: list[_QueuedOp] = []
+        self._ops: list[QueuedOp] = []
         self._tx_active: bool = False
         self._owns_tx: bool = False
         self._savepoint_name: str | None = None
@@ -94,7 +89,7 @@ class _SQLPipelineBase[DriverT]:
         return _next_pipeline_savepoint_name(self._savepoint_prefix)
 
 
-class _SyncSQLPipelineBase[DriverT](_SQLPipelineBase[DriverT]):
+class SyncSQLPipelineBase[DriverT](SQLPipelineBase[DriverT]):
     """Synchronous SQL pipeline base with delayed commit and nested savepoint lifecycle."""
 
     __slots__ = ()
@@ -145,7 +140,7 @@ class _SyncSQLPipelineBase[DriverT](_SQLPipelineBase[DriverT]):
                 self._rollback_scope()
             raise
 
-    def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+    def _execute_batch(self, queued: list[QueuedOp]) -> list[Any]:
         """Execute queued statements sequentially against ``self._driver``."""
         out: list[Any] = []
         if self._pass_schema_type:
@@ -221,7 +216,7 @@ class _SyncSQLPipelineBase[DriverT](_SQLPipelineBase[DriverT]):
             self._savepoint_name = None
 
 
-class _AsyncSQLPipelineBase[DriverT](_SQLPipelineBase[DriverT]):
+class AsyncSQLPipelineBase[DriverT](SQLPipelineBase[DriverT]):
     """Asynchronous SQL pipeline base with delayed commit, nested savepoints, and shielded rollback."""
 
     __slots__ = ()
@@ -272,7 +267,7 @@ class _AsyncSQLPipelineBase[DriverT](_SQLPipelineBase[DriverT]):
                 await shield_cleanup(self._rollback_scope())
             raise
 
-    async def _execute_batch(self, queued: list[_QueuedOp]) -> list[Any]:
+    async def _execute_batch(self, queued: list[QueuedOp]) -> list[Any]:
         """Execute queued statements sequentially against ``self._driver``."""
         out: list[Any] = []
         if self._pass_schema_type:

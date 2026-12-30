@@ -37,17 +37,17 @@ from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses, worker
 from vertebra.server import worker as server_worker_module
 from vertebra.server.dispatch.batch import (
-    _WEBSOCKET_HANDLER_ID,
-    _ZPAGES_HANDLER_ID,
+    WEBSOCKET_HANDLER_ID,
+    ZPAGES_HANDLER_ID,
     get_worker_executor,
     shutdown_worker_executor,
 )
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
 from vertebra.server.gil_audit import GilAuditReport
-from vertebra.server.loops import _TASKZ_PROBE_TASK_NAME, EventLoopPool, LoopBackend
+from vertebra.server.loops import TASKZ_PROBE_TASK_NAME, EventLoopPool, LoopBackend
 from vertebra.server.mounts.middleware import MiddlewareMountRunner
-from vertebra.server.mounts.spec import _AsgiMountRunner, _instantiate_mount_runners
+from vertebra.server.mounts.spec import AsgiMountRunner, instantiate_mount_runners
 from vertebra.server.platform import ZPagesPlugin, ZPagesRegistry
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.asgi.ws_bridge import (
@@ -60,7 +60,8 @@ from vertebra.server.protocols.asgi.ws_bridge import (
     AsgiWebSocketRequest,
 )
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
-from vertebra.server.responses import _JSON_CONTENT_TYPE_COMPACT, _format_default_native_error
+from vertebra.server.responses.coercion import format_default_native_error
+from vertebra.server.responses.media import JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.worker import Worker, WorkerStartupError
 from vertebra.server.worker import lifespan as worker_lifespan
 from vertebra.server.worker import runner as worker_runner_module
@@ -237,7 +238,7 @@ def test_asgi_mount_runner_times_out_and_cancels_task() -> None:
             raise
 
     try:
-        runner = _AsgiMountRunner(never_responds, pool, batch_timeout=0.05)
+        runner = AsgiMountRunner(never_responds, pool, batch_timeout=0.05)
         responses = runner([make_request(handler_id=99, request_id=7, path="/slow")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 7)]
         assert cancelled.wait(timeout=2.0)
@@ -269,7 +270,7 @@ def test_asgi_mount_runner_batch_timeout_cancels_scheduled_task_without_warnings
                 raise RuntimeError("cleanup boom")
 
     try:
-        runner = _AsgiMountRunner(slow_asgi, pool, batch_timeout=0.05)
+        runner = AsgiMountRunner(slow_asgi, pool, batch_timeout=0.05)
         responses = runner([make_request(handler_id=101, request_id=19, path="/hang")])
         assert [(r.status, r.body, r.request_id) for r in responses] == [(504, b"Gateway Timeout", 19)]
         assert len(scheduled_tasks) == 1
@@ -307,9 +308,9 @@ def test_asgi_mount_runner_reads_batch_timeout_from_environment(
         monkeypatch.setenv("VERTEBRA_ASGI_BATCH_TIMEOUT", raw)
     pool = EventLoopPool(size=2)
     try:
-        mounts = _instantiate_mount_runners([("/api", _ok_asgi, "asgi")], pool)
+        mounts = instantiate_mount_runners([("/api", _ok_asgi, "asgi")], pool)
         runner = mounts[0][1]
-        assert isinstance(runner, _AsgiMountRunner)
+        assert isinstance(runner, AsgiMountRunner)
         assert runner.batch_timeout == expected
     finally:
         pool.stop()
@@ -322,7 +323,7 @@ def test_asgi_mount_batch_timeout_rejects_invalid_values(monkeypatch: pytest.Mon
     pool = EventLoopPool(size=2)
     try:
         with pytest.raises(ImproperConfigurationError, match="VERTEBRA_ASGI_BATCH_TIMEOUT"):
-            _instantiate_mount_runners([("/api", _ok_asgi, "asgi")], pool)
+            instantiate_mount_runners([("/api", _ok_asgi, "asgi")], pool)
     finally:
         pool.stop()
 
@@ -547,7 +548,7 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
+        lambda _timeout: [make_request(handler_id=ZPAGES_HANDLER_ID, request_id=41, path="/statusz")],
     )
     monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("sync-native-zpages")
@@ -559,7 +560,7 @@ def test_worker_process_batch_intercepts_zpages_before_all_sync_native(
     req_id, status, body, content_type = raw_submissions[0]
     assert req_id == 41
     assert status == 200
-    assert content_type == _JSON_CONTENT_TYPE_COMPACT
+    assert content_type == JSON_CONTENT_TYPE_COMPACT
     payload = decode_json(body)
     assert payload["service"] == "sync-native-zpages"
 
@@ -620,7 +621,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
         worker.runner,
         "get_batch",
         lambda _timeout: _FakeRequestBatch(
-            [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]
+            [make_request(handler_id=ZPAGES_HANDLER_ID, request_id=42, path="/statusz")]
         ),
     )
     monkeypatch.setattr(worker.runner, "drive_asgi_batch", fail_driver("asgi"))
@@ -637,7 +638,7 @@ def test_worker_process_batch_intercepts_zpages_before_single_root_fastpaths(
     req_id, status, body, content_type = raw_submissions[0]
     assert req_id == 42
     assert status == 200
-    assert content_type == _JSON_CONTENT_TYPE_COMPACT
+    assert content_type == JSON_CONTENT_TYPE_COMPACT
     assert decode_json(body)["service"] == f"single-root-{fastpath}"
 
 
@@ -674,7 +675,7 @@ def test_worker_single_websocket_op_bypasses_single_root_fastpaths(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: _FakeRequestBatch([make_request(handler_id=_WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
+        lambda _timeout: _FakeRequestBatch([make_request(handler_id=WEBSOCKET_HANDLER_ID, request_id=9, path="/ws")]),
     )
     for name in ("asgi", "rsgi", "wsgi"):
         monkeypatch.setattr(
@@ -709,7 +710,7 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
         stop_event.set()
 
     batches: list[list[Request]] = [
-        [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=55, path="/taskz")],
+        [make_request(handler_id=ZPAGES_HANDLER_ID, request_id=55, path="/taskz")],
     ]
 
     def fake_get_batch(_timeout: int) -> list[Request]:
@@ -749,11 +750,11 @@ def test_worker_handle_zpage_taskz_background_shard_pool_uses_async(
     req_id, status, body, content_type = raw_submissions[0]
     assert req_id == 55
     assert status == 200
-    assert content_type == _JSON_CONTENT_TYPE_COMPACT
+    assert content_type == JSON_CONTENT_TYPE_COMPACT
     payload = decode_json(body)
     task_names = {entry["task_name"] for entry in payload["tasks"]}
     assert "shard-active-job" in task_names
-    assert _TASKZ_PROBE_TASK_NAME not in task_names
+    assert TASKZ_PROBE_TASK_NAME not in task_names
 
 
 def test_worker_handle_zpage_taskz_inline_single_loop_uses_sync() -> None:
@@ -863,7 +864,7 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     monkeypatch.setattr(
         worker.runner,
         "get_batch",
-        lambda _timeout: [make_request(handler_id=_ZPAGES_HANDLER_ID, request_id=77, path="/brokerz")],
+        lambda _timeout: [make_request(handler_id=ZPAGES_HANDLER_ID, request_id=77, path="/brokerz")],
     )
     monkeypatch.setattr(worker.runner, "submit_response_raw", fake_submit_response_raw)
     zpages = ZPagesRegistry("broken-broker")
@@ -872,7 +873,7 @@ def test_worker_handle_zpage_broken_broker_returns_500_json(
     w.run()
 
     assert raw_submissions == [
-        (77, 500, b'{"error":"zpages_internal_error"}', _JSON_CONTENT_TYPE_COMPACT),
+        (77, 500, b'{"error":"zpages_internal_error"}', JSON_CONTENT_TYPE_COMPACT),
     ]
 
 
@@ -915,7 +916,7 @@ def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
             "get_batch",
             lambda _timeout: [
                 make_request(
-                    handler_id=_ZPAGES_HANDLER_ID,
+                    handler_id=ZPAGES_HANDLER_ID,
                     request_id=78,
                     path="/debug/pprof/heap",
                     query=query,
@@ -931,7 +932,7 @@ def test_worker_handle_zpage_heap_preserves_query_and_tracemalloc_opt_in(
         req_id, status, body, content_type = raw_submissions[0]
         assert req_id == 78
         assert status == expected_status
-        assert content_type == _JSON_CONTENT_TYPE_COMPACT
+        assert content_type == JSON_CONTENT_TYPE_COMPACT
         payload = decode_json(body)
         assert payload["tracemalloc_active"] is expect_active
         assert tracemalloc.is_tracing() is expect_active
@@ -1253,7 +1254,7 @@ def test_worker_websocket_registry_routes_rsgi_asgi_and_blocks_wsgi_mounts(
     )
     pool = EventLoopPool(size=1)
     try:
-        mounts = _instantiate_mount_runners(
+        mounts = instantiate_mount_runners(
             [
                 ("/api", _ws_mount_asgi, "asgi"),
                 ("/api/legacy", _ws_mount_wsgi, "wsgi"),
@@ -1839,7 +1840,7 @@ def test_worker_observation_before_send_preserves_native_fastpaths(
             msg = "_materialize_response must not run for plain observation-only returns"
             raise AssertionError(msg)
 
-        monkeypatch.setattr(responses.coercion, "_materialize_response", fail_materialize)
+        monkeypatch.setattr(responses.coercion, "materialize_response", fail_materialize)
 
         sync_batch = [
             make_request(handler_id=handler_id("GET", "/sync-json"), request_id=101, path="/sync-json"),
@@ -2316,7 +2317,7 @@ def _process_exc_batch(
             try:
                 result = loop_obj.run_until_complete(coro)
             except (HTTPException, RuntimeError, ValueError, _DomainOutage) as exc:
-                result = _format_default_native_error(exc, req_id, req.method, req.path)
+                result = format_default_native_error(exc, req_id, req.method, req.path)
             if isinstance(result, Response):
                 if result.request_id == 0:
                     result.request_id = req_id
@@ -2841,13 +2842,13 @@ def test_asgi_event_loop_pool_sharded_mount_runners() -> None:
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok"})
 
-        mounts = _instantiate_mount_runners([("/api", _dummy_asgi, "asgi")], pool)
+        mounts = instantiate_mount_runners([("/api", _dummy_asgi, "asgi")], pool)
         assert len(mounts) == 1
         prefix, runner, proto = mounts[0]
         assert prefix == "/api"
         assert proto == "asgi"
-        assert isinstance(runner, _AsgiMountRunner)
-        assert type(runner).__name__ == "_AsgiMountRunner"
+        assert isinstance(runner, AsgiMountRunner)
+        assert type(runner).__name__ == "AsgiMountRunner"
     finally:
         pool.stop()
 

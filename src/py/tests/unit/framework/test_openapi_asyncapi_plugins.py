@@ -18,7 +18,6 @@ from vertebra import (
 from vertebra._vertebra import Response
 from vertebra.di import NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.asyncapi import (
     AsyncAPIConfig,
     AsyncAPIPlugin,
@@ -45,6 +44,7 @@ from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.framework.routing.router import Controller, Route, Router, get, http_query, post, websocket
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.serializers import schema_components
 
 
@@ -131,7 +131,7 @@ def test_openapi_plugin_auto_attached_mounts_schema_and_docs_portals() -> None:
     assert route_paths.count("/docs") == 1
     assert route_paths.count("/swagger") == 1
 
-    schema_id = _make_handler_id("GET", "/openapi.json")
+    schema_id = make_handler_id("GET", "/openapi.json")
     spec = app._handlers[schema_id]()
     assert spec["info"]["title"] == "API"
     assert spec["info"]["version"] == "2.0.0"
@@ -141,7 +141,7 @@ def test_openapi_plugin_auto_attached_mounts_schema_and_docs_portals() -> None:
     assert spec["paths"]["/hello"]["get"]["summary"] == "Say hello."
     assert "ItemResponse" in spec["components"]["schemas"]
 
-    docs_id = _make_handler_id("GET", "/docs")
+    docs_id = make_handler_id("GET", "/docs")
     docs_response = app._handlers[docs_id]()
     assert isinstance(docs_response, Response)
     assert docs_response.status == 200
@@ -190,8 +190,8 @@ def test_openapi_plugin_respects_occupied_schema_and_docs_routes() -> None:
 
     assert [route.path for route in app.routes].count("/openapi.json") == 1
     assert [route.path for route in app.routes].count("/docs") == 1
-    assert app._handlers[_make_handler_id("GET", "/openapi.json")]() == {"custom": True}
-    assert app._handlers[_make_handler_id("GET", "/docs")]() == "custom-docs"
+    assert app._handlers[make_handler_id("GET", "/openapi.json")]() == {"custom": True}
+    assert app._handlers[make_handler_id("GET", "/docs")]() == "custom-docs"
 
 
 @pytest.mark.parametrize(
@@ -272,7 +272,7 @@ def test_openapi_plugin_incremental_receive_route_after_init() -> None:
     assert spec["paths"]["/added"]["get"]["tags"] == ["late"]
     assert spec["paths"]["/added"]["get"]["summary"] == "Late route."
 
-    schema_id = _make_handler_id("GET", "/openapi.json")
+    schema_id = make_handler_id("GET", "/openapi.json")
     served_spec = app._handlers[schema_id]()
     assert "/added" in served_spec["paths"]
 
@@ -364,7 +364,7 @@ def test_asyncapi_plugin_discovers_realtime_routes_and_ignores_http_routes(
     assert app.state["asyncapi_builder"] is plugin.builder
     assert isinstance(plugin.builder, AsyncAPISpecBuilder)
 
-    schema_id = _make_handler_id("GET", "/asyncapi.json")
+    schema_id = make_handler_id("GET", "/asyncapi.json")
     assert schema_id in app.handler_index
     doc = app._handlers[schema_id]()
 
@@ -515,7 +515,7 @@ def test_openapi_spec_builder_from_app_and_enable_docs(docs_path: str) -> None:
     assert "/custom-openapi.json" in route_paths
     assert "/docs" in route_paths
 
-    docs_id = _make_handler_id("GET", docs_path)
+    docs_id = make_handler_id("GET", docs_path)
     docs_resp = app._handlers[docs_id]()
     assert isinstance(docs_resp, Response)
     assert docs_resp.status == 200
@@ -809,7 +809,7 @@ def test_openapi_omits_websocket_routes() -> None:
         return "pong"
 
     app = Vertebra(route_handlers=[rooms, ping], openapi_config=OpenAPIConfig(title="API"))
-    spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+    spec = app._handlers[make_handler_id("GET", "/openapi.json")]()
 
     assert "/ping" in spec["paths"]
     assert "/rooms" not in spec["paths"]

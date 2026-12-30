@@ -20,9 +20,9 @@ from vertebra.framework.queues.base import (
 )
 from vertebra.telemetry.otel import SpanData, SpanExporter, TraceContext
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils._weak_cache import WeakIdentityCache, callable_cache_target
 from vertebra.utils.lifecycle import LameDuckController
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.weak_cache import WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence

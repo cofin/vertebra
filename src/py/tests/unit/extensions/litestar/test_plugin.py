@@ -72,7 +72,7 @@ from vertebra.extensions.litestar.store import RedisStore, ValkeyStore, _RedisSt
 from vertebra.server.channels import ChannelBus
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.runner import AsgiRunner
-from vertebra.server.responses import _schedule_coros
+from vertebra.server.responses.background import schedule_coros
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
@@ -261,7 +261,7 @@ def test_drive_coro_promotes_yielded_coroutine_to_asyncio_task() -> None:
 
     pool = EventLoopPool(size=1)
     try:
-        _schedule_coros(pool, [yielded_then_task_group()])
+        schedule_coros(pool, [yielded_then_task_group()])
         assert finished.wait(timeout=2.0)
     finally:
         pool.stop()

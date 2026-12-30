@@ -24,8 +24,7 @@ except ImportError as exc:
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request, Response
-    from vertebra.framework.exceptions import ExceptionHandler
-    from vertebra.server.responses import _AsyncErrorStub
+    from vertebra.framework.exceptions import AsyncErrorStub, ExceptionHandler
 
 __all__ = (
     "create_repository_exception_handler",
@@ -62,7 +61,7 @@ def repository_error_to_problem_details(
 
 
 def exception_to_http_response(
-    request: "Request | _AsyncErrorStub | None",
+    request: "Request | AsyncErrorStub | None",
     exc: RepositoryError,
     *,
     foreign_key_error_status_code: int = 409,
@@ -87,7 +86,7 @@ def create_repository_exception_handler(
     """Build a Vertebra exception handler mapping ``RepositoryError`` subclasses to RFC 9457 responses."""
 
     def _handle_repository_error(
-        request: "Request | _AsyncErrorStub | None",
+        request: "Request | AsyncErrorStub | None",
         exc: RepositoryError,
     ) -> "Response":
         return exception_to_http_response(

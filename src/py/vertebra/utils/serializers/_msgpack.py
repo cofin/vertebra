@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, overload
 
 from msgspec.msgpack import Decoder, Encoder
 
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers._schema import (
-    _THREAD_ENCODER_POOL,
+    THREAD_ENCODER_POOL,
     DecimalFormat,
     MsgPackUuidFormat,
     get_thread_msgpack_encoder,
     normalize_fallback_value,
 )
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable, Mapping
@@ -96,12 +96,12 @@ class MsgPackSerializer:
     def encode_bytes(self, value: Any) -> bytes:
         """Encode Python data directly into MessagePack bytes."""
         if self._decimal_format == "string" and self._uuid_format == "canonical":
-            encoder = _THREAD_ENCODER_POOL.default_msgpack_encoder
+            encoder = THREAD_ENCODER_POOL.default_msgpack_encoder
             if encoder is None:
                 encoder = _init_default_msgpack_encoder()
             return encoder.encode(value)
         encoder = get_thread_msgpack_encoder(
-            enc_hook=_normalize_msgpack_enc_value,
+            enc_hook=normalize_msgpack_enc_value,
             decimal_format=self._decimal_format,
             uuid_format=self._uuid_format,
         )
@@ -110,13 +110,13 @@ class MsgPackSerializer:
     def encode_into(self, value: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset``."""
         if self._decimal_format == "string" and self._uuid_format == "canonical":
-            encoder = _THREAD_ENCODER_POOL.default_msgpack_encoder
+            encoder = THREAD_ENCODER_POOL.default_msgpack_encoder
             if encoder is None:
                 encoder = _init_default_msgpack_encoder()
             encoder.encode_into(value, buffer, offset)
             return
         encoder = get_thread_msgpack_encoder(
-            enc_hook=_normalize_msgpack_enc_value,
+            enc_hook=normalize_msgpack_enc_value,
             decimal_format=self._decimal_format,
             uuid_format=self._uuid_format,
         )
@@ -176,11 +176,11 @@ class MsgPackSerializer:
 def _init_default_msgpack_encoder() -> Encoder:
     """Create and cache the calling thread's default msgspec MessagePack encoder."""
     encoder = Encoder(
-        enc_hook=_normalize_msgpack_enc_value,
+        enc_hook=normalize_msgpack_enc_value,
         decimal_format="string",
         uuid_format="canonical",
     )
-    _THREAD_ENCODER_POOL.default_msgpack_encoder = encoder
+    THREAD_ENCODER_POOL.default_msgpack_encoder = encoder
     return encoder
 
 
@@ -196,7 +196,7 @@ def _build_custom_msgpack_encoder(frozen_map: "Mapping[Any, Callable[[Any], Any]
             encoder = frozen_map.get(base)
             if encoder is not None:
                 return encoder(value)
-        return _normalize_msgpack_enc_value(value)
+        return normalize_msgpack_enc_value(value)
 
     return Encoder(enc_hook=_enc_hook)
 
@@ -272,7 +272,7 @@ def decode_msgpack(
     return get_default_msgpack_serializer().decode(raw, type=type, ext_hook=ext_hook)
 
 
-def _normalize_msgpack_enc_value(value: Any) -> Any:
+def normalize_msgpack_enc_value(value: Any) -> Any:
     """Convert non-native values into MessagePack-compatible types."""
     return normalize_fallback_value(value, format_name="MessagePack")
 

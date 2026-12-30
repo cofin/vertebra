@@ -391,7 +391,7 @@ class ArrowCursor:
             return cursor.to_structs(schema_type)
         if not self._rows:
             return []
-        return _hydrate_rows_with_schema(self._rows, self.columns, schema_type)
+        return hydrate_rows_with_schema(self._rows, self.columns, schema_type)
 
     def release(self) -> bool:
         """Release any underlying native shared-memory region or anonymous mmap.
@@ -833,7 +833,7 @@ class ArrowArrayView:
         return self._capsules
 
 
-def _hydrate_rows_with_schema(
+def hydrate_rows_with_schema(
     rows: Sequence[Any],
     columns: Sequence[str],
     schema_type: type[Any] | None = None,
@@ -887,4 +887,4 @@ def _rows_to_dicts(rows: Sequence[Any], columns: Sequence[str]) -> list[dict[str
     return [{col: (r[i] if i < len(r) else None) for i, col in enumerate(columns)} for r in rows]
 
 
-_table_to_rows_and_cols = ArrowCursor._table_to_rows_and_cols
+table_to_rows_and_cols = ArrowCursor._table_to_rows_and_cols

@@ -94,7 +94,7 @@ def run_cli_token_command(argv: "Sequence[str]", *, timeout_s: float) -> str:
         ImproperConfigurationError: If ``argv`` is empty or ``timeout_s`` is not positive and finite.
         OperationalError: If the executable cannot be launched, times out, or exits non-zero.
     """
-    _validate_positive_timeout(timeout_s, field_name="timeout_s")
+    validate_positive_timeout(timeout_s, field_name="timeout_s")
     cmd = list(argv)
     if not cmd or not cmd[0].strip():
         msg = "CLI token command argv must begin with a non-empty executable name"
@@ -149,7 +149,7 @@ def parse_cli_output(provider: DatabricksCliProvider, stdout: str) -> CliToken:
     return _parse_gcloud_cli_stdout(stdout)
 
 
-def _validate_positive_timeout(value: float, *, field_name: str) -> float:
+def validate_positive_timeout(value: float, *, field_name: str) -> float:
     """Validate that a timeout value is finite and strictly positive."""
     if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
         msg = f"{field_name} must be a finite positive number, got {value!r}"
@@ -169,7 +169,7 @@ def _validate_cli_host(host_url: str) -> str:
     return normalized
 
 
-def _validate_bearer_token(raw: object, *, label: str = "Databricks token") -> str:
+def validate_bearer_token(raw: object, *, label: str = "Databricks token") -> str:
     """Validate a bearer token string, rejecting blanks and CR/LF/NUL control characters."""
     if not isinstance(raw, str):
         msg = f"{label} must be a non-empty string"
@@ -255,7 +255,7 @@ def _parse_timestamp_value(raw: Any, *, field_name: str) -> float:
 def _parse_databricks_cli_json(stdout: str) -> CliToken:
     """Parse ``databricks auth token`` JSON output."""
     payload = _decode_cli_json_object(stdout, provider="databricks")
-    token = _validate_bearer_token(payload.get("access_token"), label="databricks CLI access_token")
+    token = validate_bearer_token(payload.get("access_token"), label="databricks CLI access_token")
     raw_expiry = payload.get("expiry")
     expires_at = _parse_timestamp_value(raw_expiry, field_name="expiry") if raw_expiry is not None else None
     return CliToken(token=token, expires_at=expires_at)
@@ -264,7 +264,7 @@ def _parse_databricks_cli_json(stdout: str) -> CliToken:
 def _parse_az_cli_json(stdout: str) -> CliToken:
     """Parse ``az account get-access-token --output json`` output."""
     payload = _decode_cli_json_object(stdout, provider="az")
-    token = _validate_bearer_token(payload.get("accessToken"), label="az CLI accessToken")
+    token = validate_bearer_token(payload.get("accessToken"), label="az CLI accessToken")
     raw_expires_on = payload.get("expires_on")
     raw_expires_iso = payload.get("expiresOn")
     if raw_expires_on is not None:
@@ -282,5 +282,5 @@ def _parse_gcloud_cli_stdout(stdout: str) -> CliToken:
         msg = "gcloud CLI token must not contain CR characters"
         raise ImproperConfigurationError(msg)
     single_line = stdout.removesuffix("\n")
-    token = _validate_bearer_token(single_line, label="gcloud CLI token")
+    token = validate_bearer_token(single_line, label="gcloud CLI token")
     return CliToken(token=token, expires_at=None)

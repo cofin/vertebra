@@ -13,7 +13,7 @@ from typing import Any, Final, Literal, cast, overload
 
 import msgspec
 
-from vertebra._vertebra import LogSink as _CoreLogSink
+from vertebra import _vertebra
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.config_tools import FALSE_VALUES, TRUE_VALUES
 from vertebra.utils.serializers import encode_json_bytes
@@ -105,10 +105,10 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         }
         policy: LogOverflowPolicy = policy_map.get(raw_policy, "drop_oldest")
         json_format = (
-            _parse_strict_bool(section["json_format"], field="json_format") if "json_format" in section else True
+            parse_strict_bool(section["json_format"], field="json_format") if "json_format" in section else True
         )
         access_log_enabled = (
-            _parse_strict_bool(section["access_log_enabled"], field="access_log_enabled")
+            parse_strict_bool(section["access_log_enabled"], field="access_log_enabled")
             if "access_log_enabled" in section
             else True
         )
@@ -197,7 +197,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     ) -> "LogHandler | None":
         """Configure standard library logging to emit through LogSink off-GIL."""
         root = logging.getLogger(root_logger_name)
-        if preserve_user_handlers and _has_user_handlers(root):
+        if preserve_user_handlers and has_user_handlers(root):
             return None
         for existing in tuple(root.handlers):
             if isinstance(existing, LogHandler):
@@ -208,7 +208,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             overflow_policy=self.overflow_policy,
             target="stdout",
         )
-        log_level = _resolve_log_level(self.level)
+        log_level = resolve_log_level(self.level)
         handler = LogHandler(sink, log_format=self.resolved_log_format())
         handler.setLevel(log_level)
         root.setLevel(log_level)
@@ -339,7 +339,7 @@ class LogSink:
         self.overflow_policy: LogOverflowPolicy = overflow_policy
         self._target = target
         self._flush_interval_ms = flush_interval_ms
-        self._native = _CoreLogSink(
+        self._native = _vertebra.LogSink(
             target=target,
             capacity=self.capacity,
             overflow_policy=overflow_policy,
@@ -432,8 +432,8 @@ class LogHandler(logging.Handler):
                 self.sink.write_bytes(self.formatter.format(record).encode("utf-8"))
                 return
             trace_id, span_id = self._resolve_trace_context(record)
-            extras = _extract_extra_fields(record)
-            plain_line = _format_plain_record(record, trace_id, span_id, extras)
+            extras = extract_extra_fields(record)
+            plain_line = format_plain_record(record, trace_id, span_id, extras)
             self.sink.write_bytes(plain_line.encode("utf-8"))
             return
 
@@ -452,11 +452,11 @@ class LogHandler(logging.Handler):
             payload["exception"] = _format_exception_text(record, self.formatter)
         if record.stack_info:
             payload["stack_info"] = _format_stack_text(record, self.formatter)
-        payload.update(_extract_extra_fields(record))
+        payload.update(extract_extra_fields(record))
         try:
             encoded = encode_json_bytes(payload)
         except (TypeError, RecursionError):
-            encoded = encode_json_bytes(_json_safe_mapping(payload))
+            encoded = encode_json_bytes(json_safe_mapping(payload))
         self.sink.write_bytes(encoded)
 
     def _resolve_trace_context(self, record: logging.LogRecord) -> tuple[str | None, str | None]:
@@ -504,7 +504,7 @@ class _CallableLogFormatter(logging.Formatter):
         return self.format(log_record)
 
 
-def _parse_strict_bool(value: object, *, field: str) -> bool:
+def parse_strict_bool(value: object, *, field: str) -> bool:
     """Parse a boolean or strict boolean token string, rejecting ambiguous values."""
     if isinstance(value, bool):
         return value
@@ -526,7 +526,7 @@ def _normalize_log_handler_format(log_format: str) -> Literal["json", "plain"]:
     return "json"
 
 
-def _resolve_log_level(level: str) -> int:
+def resolve_log_level(level: str) -> int:
     """Resolve a logging level name (including ``TRACE`` and ``WARN``) to its integer threshold."""
     normalized = level.strip().lower()
     if normalized not in VALID_LOG_LEVELS:
@@ -559,7 +559,7 @@ def _is_user_handler(handler: logging.Handler) -> bool:
     )
 
 
-def _has_user_handlers(root: logging.Logger) -> bool:
+def has_user_handlers(root: logging.Logger) -> bool:
     """Return True when root or any non-internal named logger carries a user handler."""
     if any(_is_user_handler(handler) for handler in root.handlers):
         return True
@@ -575,7 +575,7 @@ def _has_user_handlers(root: logging.Logger) -> bool:
     return False
 
 
-def _extract_extra_fields(
+def extract_extra_fields(
     record: logging.LogRecord,
     *,
     reserved: frozenset[str] = _LOG_HANDLER_RESERVED_FIELDS,
@@ -613,7 +613,7 @@ def _format_extra_value(value: Any) -> str:
     return text
 
 
-def _format_extra_pairs(extras: Mapping[str, Any]) -> str:
+def format_extra_pairs(extras: Mapping[str, Any]) -> str:
     """Render mapping items as space-separated ``key=value`` pairs."""
     if not extras:
         return ""
@@ -645,7 +645,7 @@ def _format_stack_text(
     return str(record.stack_info)
 
 
-def _append_record_diagnostics(
+def append_record_diagnostics(
     line: str,
     record: logging.LogRecord,
     *,
@@ -663,7 +663,7 @@ def _append_record_diagnostics(
     return line
 
 
-def _format_plain_record(
+def format_plain_record(
     record: logging.LogRecord,
     trace_id: str | None = None,
     span_id: str | None = None,
@@ -684,13 +684,13 @@ def _format_plain_record(
         text_extras["span_id"] = span_id
     if extras:
         text_extras.update(extras)
-    extra_suffix = _format_extra_pairs(text_extras)
+    extra_suffix = format_extra_pairs(text_extras)
     if extra_suffix:
         line = f"{line} | {extra_suffix}"
-    return _append_record_diagnostics(line, record, formatter=formatter, cache_exc_text=cache_exc_text)
+    return append_record_diagnostics(line, record, formatter=formatter, cache_exc_text=cache_exc_text)
 
 
-def _json_safe_mapping(payload: Mapping[str, Any]) -> dict[str, Any]:
+def json_safe_mapping(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Convert all values in a log payload mapping to JSON-safe representations."""
     return {key: _json_safe_value(value) for key, value in payload.items()}
 

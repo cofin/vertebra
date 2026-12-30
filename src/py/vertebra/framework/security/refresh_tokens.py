@@ -33,12 +33,12 @@ from vertebra.framework.security.operations import (
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.revocation import (
-    _aware_utc,
-    _encode_b64url,
-    _is_strict_claim_text,
-    _new_event_id,
-    _new_id,
-    _utc_now,
+    aware_utc,
+    encode_b64url,
+    is_strict_claim_text,
+    new_event_id,
+    new_id,
+    utc_now,
 )
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
@@ -111,11 +111,11 @@ class TokenPair(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = "TokenPair.refresh_expires_in must be a positive integer"
             raise ValueError(msg)
         if self.expires_at is not None:
-            utc_expires = _aware_utc(self.expires_at)
+            utc_expires = aware_utc(self.expires_at)
             if utc_expires is not self.expires_at:
                 msgspec.structs.force_setattr(self, "expires_at", utc_expires)
         if self.refresh_expires_at is not None:
-            utc_refresh_expires = _aware_utc(self.refresh_expires_at)
+            utc_refresh_expires = aware_utc(self.refresh_expires_at)
             if utc_refresh_expires is not self.refresh_expires_at:
                 msgspec.structs.force_setattr(self, "refresh_expires_at", utc_refresh_expires)
 
@@ -152,13 +152,13 @@ class RefreshTokenRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     refresh_token: str | None = None
 
 
-type _TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
+type TokenErrorCode = Literal["invalid_request", "invalid_grant", "rate_limited", "temporarily_unavailable"]
 
 
 class TokenErrorResponse(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Error body returned by the built-in refresh and logout endpoints."""
 
-    error: _TokenErrorCode
+    error: TokenErrorCode
     outcome: RefreshRotationOutcome | None = None
 
 
@@ -194,7 +194,7 @@ class RefreshTokenService:
         self._epoch_store = epoch_store
         self._rate_limits = rate_limits
         self._events = events
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._entropy = entropy
 
     @property
@@ -228,7 +228,7 @@ class RefreshTokenService:
         now: datetime | None = None,
     ) -> tuple[str, RefreshTokenRecord]:
         """Mint and persist a fresh single-use refresh token, returning ``(raw_token, record)``."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         if security_epoch is not None:
             resolved_epoch = security_epoch
         elif self._epoch_store is not None:
@@ -236,10 +236,10 @@ class RefreshTokenService:
         else:
             resolved_epoch = 0
         raw_token = self._generate_raw_token()
-        resolved_family_id = family_id if family_id is not None else _new_id("rf_")
-        resolved_auth_time = _aware_utc(auth_time) if auth_time is not None else current
+        resolved_family_id = family_id if family_id is not None else new_id("rf_")
+        resolved_auth_time = aware_utc(auth_time) if auth_time is not None else current
         record = RefreshTokenRecord(
-            token_id=_new_id("rt_"),
+            token_id=new_id("rt_"),
             token_hash=hash_refresh_token(raw_token),
             family_id=resolved_family_id,
             subject=subject,
@@ -287,9 +287,9 @@ class RefreshTokenService:
         except ValueError:
             return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
 
-        explicit_now = _aware_utc(now) if now is not None else None
+        explicit_now = aware_utc(now) if now is not None else None
         try:
-            current = explicit_now if explicit_now is not None else _aware_utc(self._clock())
+            current = explicit_now if explicit_now is not None else aware_utc(self._clock())
             existing = await self._store.get_by_hash(token_hash)
             if existing is None:
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
@@ -319,7 +319,7 @@ class RefreshTokenService:
 
             new_raw_token = self._generate_raw_token()
             replacement = RefreshTokenRecord(
-                token_id=_new_id("rt_"),
+                token_id=new_id("rt_"),
                 token_hash=hash_refresh_token(new_raw_token),
                 family_id=existing.family_id,
                 subject=existing.subject,
@@ -387,12 +387,12 @@ class RefreshTokenService:
 
     async def revoke_family(self, family_id: str, *, now: datetime | None = None) -> int:
         """Revoke all refresh tokens belonging to ``family_id`` and return the newly revoked count."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         return await self._store.revoke_family(family_id, now=current)
 
     async def revoke_subject(self, subject: str, *, now: datetime | None = None) -> int:
         """Revoke all refresh-token families belonging to ``subject`` and return the newly revoked count."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         return await self._store.revoke_subject(subject, now=current)
 
     async def _find_record(self, raw_token: str) -> RefreshTokenRecord | None:
@@ -405,7 +405,7 @@ class RefreshTokenService:
 
     def _generate_raw_token(self) -> str:
         raw_bytes = self._entropy(self._config.token_bytes)
-        return f"{self._config.token_prefix}{_encode_b64url(raw_bytes)}"
+        return f"{self._config.token_prefix}{encode_b64url(raw_bytes)}"
 
     async def _handle_replay(
         self,
@@ -464,7 +464,7 @@ class RefreshTokenService:
         if self._events is None:
             return
         event = SecurityEvent(
-            event_id=_new_event_id(),
+            event_id=new_event_id(),
             occurred_at=occurred_at,
             operation=REFRESH_ROTATE,
             outcome=outcome,
@@ -507,7 +507,7 @@ class TokenPairService:
         self._refresh_service = refresh_service
         self._cookie_config = cookie_config
         self._revocation_store: _AccessTokenRevoker | None = revocation_store
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
 
     @property
     def cookie_config(self) -> TokenCookieConfig | None:
@@ -536,9 +536,9 @@ class TokenPairService:
             msg = "TokenPairService requires cookie_config when set_cookies=True"
             raise ImproperConfigurationError(msg)
 
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         if isinstance(principal_or_account, Principal):
-            if not principal_or_account.is_authenticated or not _is_strict_claim_text(principal_or_account.subject):
+            if not principal_or_account.is_authenticated or not is_strict_claim_text(principal_or_account.subject):
                 return InvalidCredentials()
             subject = principal_or_account.subject
             tenant_id = principal_or_account.tenant_id
@@ -578,7 +578,7 @@ class TokenPairService:
         if isinstance(access_result, (InvalidCredentials, VerificationUnavailable)):
             return access_result
 
-        auth_time = _resolve_auth_time(evidence, fallback=current)
+        auth_time = resolve_auth_time(evidence, fallback=current)
         security_traits = tuple(sorted(trait.value for trait in evidence.traits)) if evidence is not None else ()
         try:
             raw_refresh, refresh_record = await self._refresh_service.issue(
@@ -589,7 +589,7 @@ class TokenPairService:
                 roles=effective_roles,
                 email=effective_email,
                 auth_time=auth_time,
-                amr=_resolve_amr(evidence),
+                amr=resolve_amr(evidence),
                 security_traits=security_traits,
                 now=current,
             )
@@ -628,14 +628,14 @@ class TokenPairService:
             msg = "TokenPairService requires cookie_config when set_cookies=True"
             raise ImproperConfigurationError(msg)
 
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         rotation = await self._refresh_service.rotate(
             raw_refresh_token,
             client_key=client_key,
             now=current,
         )
         if rotation.outcome is not RefreshRotationOutcome.ROTATED:
-            if set_cookies and _clears_token_cookies(rotation):
+            if set_cookies and clears_token_cookies(rotation):
                 self.clear_cookies(request=request, response=response)
             return rotation
 
@@ -676,7 +676,7 @@ class TokenPairService:
                     "Failed to revoke refresh-token family %r after access-token issuance failure",
                     record.family_id,
                 )
-            if set_cookies and _clears_token_cookies(access_result):
+            if set_cookies and clears_token_cookies(access_result):
                 self.clear_cookies(request=request, response=response)
             return access_result
 
@@ -807,7 +807,7 @@ class TokenPairService:
             msg = "TokenPairService.logout requires subject when revoking access_jti"
             raise ValueError(msg)
 
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         revoked_count = 0
         if family_id is not None:
             revoked_count = await self._refresh_service.revoke_family(family_id, now=current)
@@ -855,7 +855,7 @@ class TokenPairService:
             msg = "TokenPairService requires cookie_config when clear_cookies=True"
             raise ImproperConfigurationError(msg)
 
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         revoked_count = 0
         if refresh_token is not None:
             record = await self._refresh_service._find_record(refresh_token)
@@ -893,7 +893,7 @@ _CLEAR_COOKIE_OUTCOMES: Final[frozenset[RefreshRotationOutcome]] = frozenset(
 _logger = logging.getLogger(__name__)
 
 
-def _clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | VerificationUnavailable) -> bool:
+def clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | VerificationUnavailable) -> bool:
     """Return True when a failed refresh ``result`` leaves the presented token permanently unusable.
 
     Access-token issuance failures arrive only after a successful rotation whose family is then revoked.
@@ -901,7 +901,7 @@ def _clears_token_cookies(result: RefreshRotationResult | InvalidCredentials | V
     return not isinstance(result, RefreshRotationResult) or result.outcome in _CLEAR_COOKIE_OUTCOMES
 
 
-def _resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
+def resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
     if evidence is None:
         return ()
     if evidence.amr:
@@ -909,11 +909,11 @@ def _resolve_amr(evidence: AuthenticationEvidence | None) -> tuple[str, ...]:
     return tuple(sorted(evidence.methods))
 
 
-def _resolve_auth_time(evidence: AuthenticationEvidence | None, *, fallback: datetime) -> datetime:
+def resolve_auth_time(evidence: AuthenticationEvidence | None, *, fallback: datetime) -> datetime:
     if evidence is None or evidence.authenticated_at is None:
         return fallback
     if isinstance(evidence.authenticated_at, datetime):
-        return _aware_utc(evidence.authenticated_at)
+        return aware_utc(evidence.authenticated_at)
     return datetime.fromtimestamp(float(evidence.authenticated_at), tz=UTC)
 
 

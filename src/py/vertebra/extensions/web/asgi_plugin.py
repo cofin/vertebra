@@ -44,13 +44,13 @@ from vertebra.server.routing.compiled import has_custom_exception_handlers, set_
 from vertebra.server.routing.direct import send_asgi_direct
 from vertebra.server.routing.paths import (
     BaseRouteCompiler,
-    _compile_match_regex,
+    compile_match_regex,
     make_handler_id,
     normalize_path_for_matchit,
 )
 from vertebra.server.routing.paths import ExtractedRoute as BaseExtractedRoute
 from vertebra.server.routing.paths import RouterTable as BaseRouterTable
-from vertebra.server.routing.paths import _extract_param_types_from_path as _extract_core_param_types
+from vertebra.server.routing.paths import extract_param_types_from_path as extract_core_param_types
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 
@@ -858,7 +858,7 @@ def _route_has_middleware(route: Any, endpoint: Any, *, mode: Literal["starlette
 
 
 def _extract_fastapi_param_types_from_path(path: str, dependant: Any = None) -> dict[str, str]:
-    param_types = _extract_core_param_types(path)
+    param_types = extract_core_param_types(path)
     for field in getattr(dependant, "path_params", None) or ():
         name = getattr(field, "name", None)
         if not isinstance(name, str) or param_types.get(name, "str") != "str":
@@ -935,9 +935,9 @@ def _walk_asgi_routes(
         param_types = (
             _extract_fastapi_param_types_from_path(full_path, dependant=dependant)
             if mode == "fastapi"
-            else _extract_core_param_types(full_path)
+            else extract_core_param_types(full_path)
         )
-        regex_pattern = _compile_match_regex(full_path)
+        regex_pattern = compile_match_regex(full_path)
         route_name = getattr(route, "name", None)
         resolved_name = route_name if isinstance(route_name, str) else None
         body_field = getattr(route, "body_field", None) if mode == "fastapi" else None

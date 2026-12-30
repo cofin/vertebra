@@ -24,27 +24,29 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _is_unopened_native_driver,
-    _record_exit_exception,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+    is_unopened_native_driver,
+    record_exit_exception,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSQLiteDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSQLiteDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[SQLiteSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[SQLiteAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncSQLiteDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncSQLiteDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[SQLiteSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[SQLiteAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "SQLiteAsyncConfig",
@@ -174,33 +176,33 @@ class SQLiteSyncConnectionContext(_SyncConnectionBase):
                 reset_fn()
             except BaseException as exc:
                 _logger.debug("SQLite session reset hook failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite session reset hook failed")
-        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+                primary_exc = record_exit_exception(primary_exc, exc, "SQLite session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not is_unopened_native_driver(conn, check_closed=True):
             if callable(getattr(conn, "select", None)):
                 try:
                     for stmt in _collect_detach_statements(conn.select("PRAGMA database_list")):
                         conn.execute(stmt)
                 except BaseException as exc:
                     _logger.debug("SQLite database detach failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite database detach failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "SQLite database detach failed")
                 try:
                     temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
                     for stmt in _collect_temp_drop_statements(temp_rows):
                         conn.execute(stmt)
                 except BaseException as exc:
                     _logger.debug("SQLite temp object cleanup failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "SQLite temp object cleanup failed")
             try:
                 conn.execute("PRAGMA optimize")
             except BaseException as exc:
                 _logger.debug("SQLite PRAGMA optimize failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite PRAGMA optimize failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "SQLite PRAGMA optimize failed")
             for stmt in _build_baseline_reset_pragmas(config):
                 try:
                     conn.execute(stmt)
                 except BaseException as exc:
                     _logger.debug("SQLite reset PRAGMA failed (%s)", stmt, exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite reset PRAGMA failed ({stmt})")
+                    primary_exc = record_exit_exception(primary_exc, exc, f"SQLite reset PRAGMA failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
 
@@ -231,8 +233,8 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                     await shield_cleanup(res)
             except BaseException as exc:
                 _logger.debug("SQLite async session reset hook failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async session reset hook failed")
-        if callable(getattr(conn, "execute", None)) and not _is_unopened_native_driver(conn, check_closed=True):
+                primary_exc = record_exit_exception(primary_exc, exc, "SQLite async session reset hook failed")
+        if callable(getattr(conn, "execute", None)) and not is_unopened_native_driver(conn, check_closed=True):
             if callable(getattr(conn, "select", None)):
                 try:
                     db_rows = conn.select("PRAGMA database_list")
@@ -244,7 +246,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                             await shield_cleanup(exec_res)
                 except BaseException as exc:
                     _logger.debug("SQLite async database detach failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "SQLite async database detach failed")
                 try:
                     temp_rows = conn.select(_SQLITE_TEMP_OBJECTS_SQL)
                     if inspect.isawaitable(temp_rows):
@@ -255,14 +257,14 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                             await shield_cleanup(exec_res)
                 except BaseException as exc:
                     _logger.debug("SQLite async temp object cleanup failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
+                    primary_exc = record_exit_exception(primary_exc, exc, "SQLite async temp object cleanup failed")
             try:
                 opt_res = conn.execute("PRAGMA optimize")
                 if inspect.isawaitable(opt_res):
                     await shield_cleanup(opt_res)
             except BaseException as exc:
                 _logger.debug("SQLite async PRAGMA optimize failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "SQLite async PRAGMA optimize failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "SQLite async PRAGMA optimize failed")
             for stmt in _build_baseline_reset_pragmas(config):
                 try:
                     stmt_res = conn.execute(stmt)
@@ -270,7 +272,7 @@ class SQLiteAsyncConnectionContext(_AsyncConnectionBase):
                         await shield_cleanup(stmt_res)
                 except BaseException as exc:
                     _logger.debug("SQLite async reset PRAGMA failed (%s)", stmt, exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, exc, f"SQLite async reset PRAGMA failed ({stmt})")
+                    primary_exc = record_exit_exception(primary_exc, exc, f"SQLite async reset PRAGMA failed ({stmt})")
         if primary_exc is not None:
             raise primary_exc
 
@@ -279,7 +281,7 @@ class SQLiteSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `SQLiteSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = SQLiteSyncConnectionContext
     _engine_label: ClassVar[str] = "SQLite"
 
 
@@ -287,11 +289,11 @@ class SQLiteAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `SQLiteAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = SQLiteAsyncConnectionContext
     _engine_label: ClassVar[str] = "SQLite"
 
 
-class _SQLiteConfigMixin(_AdapterLifecycleMixin):
+class _SQLiteConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O SQLite configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

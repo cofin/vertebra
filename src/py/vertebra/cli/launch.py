@@ -17,7 +17,7 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.server.mounts.spec import MountSpec, serialize_mount_specs
 from vertebra.server.platform import CgroupQuota
-from vertebra.telemetry.logger import VALID_LOG_FORMATS, VALID_LOG_LEVELS, _parse_strict_bool
+from vertebra.telemetry.logger import VALID_LOG_FORMATS, VALID_LOG_LEVELS, parse_strict_bool
 from vertebra.utils.config_tools import read_pyproject_section
 
 __all__ = (
@@ -343,7 +343,7 @@ def load_logging_pyproject_config(project_dir: Path | None = None) -> dict[str, 
     parsed_json_format: bool | None = None
     if "json_format" in section:
         try:
-            parsed_json_format = _parse_strict_bool(section["json_format"], field="json_format")
+            parsed_json_format = parse_strict_bool(section["json_format"], field="json_format")
         except ValueError as exc:
             raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 
@@ -368,7 +368,7 @@ def load_logging_pyproject_config(project_dir: Path | None = None) -> dict[str, 
 
     if "access_log_enabled" in section:
         try:
-            config["access_log_enabled"] = _parse_strict_bool(
+            config["access_log_enabled"] = parse_strict_bool(
                 section["access_log_enabled"],
                 field="access_log_enabled",
             )

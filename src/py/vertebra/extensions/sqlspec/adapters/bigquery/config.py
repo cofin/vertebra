@@ -30,26 +30,28 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncBigQueryDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncBigQueryDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[BigQuerySyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[BigQueryAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncBigQueryDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncBigQueryDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[BigQuerySyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[BigQueryAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "BigQueryAsyncConfig",
@@ -245,7 +247,7 @@ class BigQuerySyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `BigQuerySyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = BigQuerySyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = BigQuerySyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
 
 
@@ -253,11 +255,11 @@ class BigQueryAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `BigQueryAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = BigQueryAsyncConnectionContext
     _engine_label: ClassVar[str] = "BigQuery"
 
 
-class _BigQueryConfigMixin(_AdapterLifecycleMixin):
+class _BigQueryConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O BigQuery configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

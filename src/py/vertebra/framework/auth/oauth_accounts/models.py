@@ -9,15 +9,9 @@ import msgspec
 
 from vertebra.framework.auth.oauth import InvalidProviderGrantError
 from vertebra.framework.security.crypto import ProtectedSecret
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_text as is_strict_text,
-)
-from vertebra.framework.security.revocation import (
-    _valid_security_epoch as valid_security_epoch,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import is_strict_text as is_strict_text
+from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
 
 __all__ = (
     "LINK_PURPOSES",
@@ -31,7 +25,6 @@ __all__ = (
     "OAuthRevocationFailure",
     "UnlinkOutcome",
     "UnlinkStatus",
-    "_provider_account_id",
 )
 
 type OAuthLinkPurpose = Literal["oauth-link", "oauth-unlink", "oauth-scope-upgrade"]
@@ -156,7 +149,7 @@ class OAuthRevocationFailure(msgspec.Struct, frozen=True, kw_only=True):
             if not is_strict_text(value):
                 msg = f"OAuthRevocationFailure.{label} must be non-empty strict text"
                 raise ValueError(msg)
-        if not self.failed_token_types or not self.failed_token_types.issubset(_REVOCABLE_TOKEN_TYPES):
+        if not self.failed_token_types or not self.failed_token_types.issubset(REVOCABLE_TOKEN_TYPES):
             msg = "OAuthRevocationFailure.failed_token_types must be a non-empty subset of access_token/refresh_token"
             raise ValueError(msg)
         if isinstance(self.attempts, bool) or self.attempts < 1:
@@ -236,13 +229,13 @@ class OAuthLinkProof(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         return not (self.expires_at is not None and now is not None and aware_utc(now) >= self.expires_at)
 
 
-_REVOCABLE_TOKEN_TYPES: Final[frozenset[str]] = frozenset({"access_token", "refresh_token"})
+REVOCABLE_TOKEN_TYPES: Final[frozenset[str]] = frozenset({"access_token", "refresh_token"})
 
 
 def _is_valid_link_purpose(value: str) -> bool:
     return value in LINK_PURPOSES
 
 
-def _provider_account_id(provider: str, issuer: str, subject: str) -> str:
+def provider_account_id(provider: str, issuer: str, subject: str) -> str:
     digest = hashlib.sha256(f"{provider}\x00{issuer}\x00{subject}".encode()).hexdigest()
     return f"oauth_{digest}"

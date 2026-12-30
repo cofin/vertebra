@@ -84,7 +84,7 @@ from vertebra.framework.queues.backends.oracle import OracleQueueBackend
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 from vertebra.framework.queues.backends.redis import RedisQueueBackend
 from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
-from vertebra.framework.queues.backends.sql import _SqlQueueBackendBase
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase
 from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
 from vertebra.framework.queues.base import (
     QueueCancelTaskCapable,
@@ -1050,7 +1050,7 @@ class _NoCancelQueueStore:
         await self._delegate.aclose()
 
 
-class _SqlHarnessBackend(_SqlQueueBackendBase[Any, Any]):
+class _SqlHarnessBackend(SqlQueueBackendBase[Any, Any]):
     """Concrete _SqlQueueBackendBase subclass for unit-testing shared SQL backend behavior."""
 
     def __init__(self, store: Any, *, config: QueueConfig | None = None) -> None:

@@ -24,11 +24,8 @@ from vertebra.framework.security import (
     SecurityContext,
 )
 from vertebra.framework.security.guards import (
-    _compile_callable_guard_plan,
-    _compile_guard_plans,
-    _compile_security_guard_plan,
-    _GuardArg,
-    _GuardPlan,
+    GuardArg,
+    GuardPlan,
 )
 from vertebra.framework.security.principal import (
     AuthorizationPredicate,
@@ -36,36 +33,24 @@ from vertebra.framework.security.principal import (
     resolve_authorization,
 )
 from vertebra.server.dispatch.arguments import (
-    _EMPTY_VALIDATED_PARAMS,
-    _assemble_async_args,
-    _assemble_sync_args,
-    _assemble_sync_fast_args,
-    _bind_guard_param_readers,
-    _bind_request_seed_builder,
-    _name_invoker,
-    _ParamPlan,
-    _PostGuardReader,
-    _PreGuardReader,
-    _SeedBuilder,
+    EMPTY_VALIDATED_PARAMS,
+    ParamPlan,
+    PostGuardReader,
+    PreGuardReader,
+    SeedBuilder,
+    assemble_async_args,
+    assemble_sync_args,
+    assemble_sync_fast_args,
+    bind_guard_param_readers,
+    bind_request_seed_builder,
+    name_invoker,
 )
-from vertebra.server.responses import _direct_submit_status
+from vertebra.server.responses.coercion import direct_submit_status
 
 if TYPE_CHECKING:
-    from vertebra.server.dispatch.handlers import _CompiledHandlerPlan
+    from vertebra.server.dispatch.handlers import CompiledHandlerPlan
 
-__all__ = (
-    "_GuardArg",
-    "_GuardPlan",
-    "_build_async_scoped_guarded",
-    "_build_sync_fast_guarded",
-    "_build_sync_scoped_guarded",
-    "_compile_callable_guard_plan",
-    "_compile_guard_plans",
-    "_compile_security_guard_plan",
-    "_enforce_guards_async",
-    "_enforce_guards_sync",
-    "inspect_callable_bindings",
-)
+__all__ = ("inspect_callable_bindings",)
 
 _UNRESOLVED_GUARD_ARG: Final[object] = object()
 
@@ -139,7 +124,7 @@ async def _resolve_security_context_async(
     return sec_ctx
 
 
-def _guard_arg_fallback(arg: _GuardArg, guard: Callable[..., Any]) -> Any:
+def _guard_arg_fallback(arg: GuardArg, guard: Callable[..., Any]) -> Any:
     """Return the default or None for an unresolved guard argument, raising DIScopeError otherwise."""
     if arg.has_default:
         return arg.default
@@ -259,11 +244,11 @@ def _enforce_authorization_predicate(
         raise PermissionDeniedError(decision.code)
 
 
-def _enforce_guards_sync(
-    plans: tuple[_GuardPlan, ...],
+def enforce_guards_sync(
+    plans: tuple[GuardPlan, ...],
     request: Request,
     req_ctx: DIContext | None,
-    validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
+    validated: Mapping[ParamKey, Any] = EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
 ) -> None:
     """Evaluate pre-compiled synchronous guard plans, raising 401 or 403 on rejection."""
@@ -321,11 +306,11 @@ def _enforce_guards_sync(
             _reject_sync_guard_result(guard, res)
 
 
-async def _enforce_guards_async(
+async def enforce_guards_async(
     plans: tuple[Any, ...],
     request: Request | None,
     req_ctx: DIContext | None,
-    validated: Mapping[ParamKey, Any] = _EMPTY_VALIDATED_PARAMS,
+    validated: Mapping[ParamKey, Any] = EMPTY_VALIDATED_PARAMS,
     app_ctx: DIContext | None = None,
     *,
     target: str = "request",
@@ -392,14 +377,14 @@ async def _enforce_guards_async(
             _raise_guard_rejected(guard, target=target)
 
 
-def _build_sync_fast_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
+def build_sync_fast_guarded(plan: "CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a guarded pure-sync fast-path invoker with compile-time bound guard/deferred readers."""
     handler = plan.handler
     compiled_plans = plan.compiled_plans
     guards = plan.guard_plans
     app_ctx = plan.bound_app_ctx
     registry = plan.route_registry
-    pre_guard, post_guard = _bind_guard_param_readers(
+    pre_guard, post_guard = bind_guard_param_readers(
         plan.guard_compiled_params,
         plan.deferred_compiled_params,
         plan.guard_path_extractor,
@@ -411,53 +396,53 @@ def _build_sync_fast_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], An
         def _invoke_guarded_no_di(
             request: Request,
             _h: Any = handler,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _app_ctx: DIContext | None = app_ctx,
-            _pre: _PreGuardReader = pre_guard,
-            _post: _PostGuardReader = post_guard,
+            _pre: PreGuardReader = pre_guard,
+            _post: PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
-            _enforce_guards_sync(_guards, request, None, validated, _app_ctx)
+            enforce_guards_sync(_guards, request, None, validated, _app_ctx)
             validated = _post(request, validated, cached_path, None)
-            return _h(*_assemble_sync_args(_plans, request, validated, _app_ctx))
+            return _h(*assemble_sync_args(_plans, request, validated, _app_ctx))
 
-        return _name_invoker(_invoke_guarded_no_di, "_invoke_sync_fast")
+        return name_invoker(_invoke_guarded_no_di, "_invoke_sync_fast")
 
     req_idx = plan.req_scope_index
     handler_idx = plan.handler_scope_index
-    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
+    build_seeds = bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
 
     def _invoke_guarded_di(
         request: Request,
         _h: Any = handler,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _guards: tuple[_GuardPlan, ...] = guards,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
+        _guards: tuple[GuardPlan, ...] = guards,
         _reg: DIRegistry = registry,
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int | None = req_idx,
         _h_idx: int | None = handler_idx,
-        _build_seeds: _SeedBuilder = build_seeds,
-        _pre: _PreGuardReader = pre_guard,
-        _post: _PostGuardReader = post_guard,
+        _build_seeds: SeedBuilder = build_seeds,
+        _pre: PreGuardReader = pre_guard,
+        _post: PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
-        _enforce_guards_sync(_guards, request, None, validated, _app_ctx)
+        enforce_guards_sync(_guards, request, None, validated, _app_ctx)
         validated = _post(request, validated, cached_path, None)
-        call_args = _assemble_sync_fast_args(
+        call_args = assemble_sync_fast_args(
             _plans, request, validated, _reg, _app_ctx, _build_seeds(request), _req_idx, _h_idx
         )
         return _h(*call_args)
 
-    return _name_invoker(_invoke_guarded_di, "_invoke_sync_fast")
+    return name_invoker(_invoke_guarded_di, "_invoke_sync_fast")
 
 
 def _build_sync_scoped_guarded_req(
-    plan: "_CompiledHandlerPlan",
+    plan: "CompiledHandlerPlan",
     registry: DIRegistry,
     req_idx: int,
-    pre_guard: _PreGuardReader,
-    post_guard: _PostGuardReader,
+    pre_guard: PreGuardReader,
+    post_guard: PostGuardReader,
 ) -> Callable[[Any], Any]:
     """Build a guarded request-scoped sync invoker specialized by has_handler_scope."""
     handler = plan.handler
@@ -467,7 +452,7 @@ def _build_sync_scoped_guarded_req(
     guards = plan.guard_plans
     app_ctx = plan.bound_app_ctx
     handler_idx = plan.handler_scope_index
-    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
+    build_seeds = bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
 
     if plan.has_handler_scope and handler_idx is not None:
 
@@ -476,15 +461,15 @@ def _build_sync_scoped_guarded_req(
             _h: Any = handler,
             _capture: bool = capture,
             _status: int = default_status,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _h_idx: int = handler_idx,
-            _build_seeds: _SeedBuilder = build_seeds,
-            _pre: _PreGuardReader = pre_guard,
-            _post: _PostGuardReader = post_guard,
+            _build_seeds: SeedBuilder = build_seeds,
+            _pre: PreGuardReader = pre_guard,
+            _post: PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
             with DIContext._create_fast(
@@ -495,15 +480,15 @@ def _build_sync_scoped_guarded_req(
                 seeds=_build_seeds(request),
                 request_params=validated,
             ) as req_ctx:
-                _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
+                enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
                 validated = _post(request, validated, cached_path, req_ctx)
                 with DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx:
-                    result = _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                    result = _h(*assemble_sync_args(_plans, request, validated, handler_ctx))
                     if _capture:
-                        req_ctx.response_status = _direct_submit_status(result, _status)
+                        req_ctx.response_status = direct_submit_status(result, _status)
                     return result
 
-        return _name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
+        return name_invoker(_invoke_req_handler, "_invoke_sync_scoped")
 
     if plan.guard_compiled_params is None and plan.deferred_compiled_params is None:
 
@@ -512,12 +497,12 @@ def _build_sync_scoped_guarded_req(
             _h: Any = handler,
             _capture: bool = capture,
             _status: int = default_status,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
-            _build_seeds: _SeedBuilder = build_seeds,
+            _build_seeds: SeedBuilder = build_seeds,
         ) -> Any:
             with DIContext._create_fast(
                 _reg,
@@ -525,29 +510,29 @@ def _build_sync_scoped_guarded_req(
                 _req_idx,
                 parent=_app_ctx,
                 seeds=_build_seeds(request),
-                request_params=_EMPTY_VALIDATED_PARAMS,
+                request_params=EMPTY_VALIDATED_PARAMS,
             ) as req_ctx:
-                _enforce_guards_sync(_guards, request, req_ctx, _EMPTY_VALIDATED_PARAMS, _app_ctx)
-                result = _h(*_assemble_sync_args(_plans, request, _EMPTY_VALIDATED_PARAMS, req_ctx))
+                enforce_guards_sync(_guards, request, req_ctx, EMPTY_VALIDATED_PARAMS, _app_ctx)
+                result = _h(*assemble_sync_args(_plans, request, EMPTY_VALIDATED_PARAMS, req_ctx))
                 if _capture:
-                    req_ctx.response_status = _direct_submit_status(result, _status)
+                    req_ctx.response_status = direct_submit_status(result, _status)
                 return result
 
-        return _name_invoker(_invoke_req_no_params, "_invoke_sync_scoped")
+        return name_invoker(_invoke_req_no_params, "_invoke_sync_scoped")
 
     def _invoke_req_only(
         request: Request,
         _h: Any = handler,
         _capture: bool = capture,
         _status: int = default_status,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _guards: tuple[_GuardPlan, ...] = guards,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
+        _guards: tuple[GuardPlan, ...] = guards,
         _reg: DIRegistry = registry,
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int = req_idx,
-        _build_seeds: _SeedBuilder = build_seeds,
-        _pre: _PreGuardReader = pre_guard,
-        _post: _PostGuardReader = post_guard,
+        _build_seeds: SeedBuilder = build_seeds,
+        _pre: PreGuardReader = pre_guard,
+        _post: PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
         with DIContext._create_fast(
@@ -558,21 +543,21 @@ def _build_sync_scoped_guarded_req(
             seeds=_build_seeds(request),
             request_params=validated,
         ) as req_ctx:
-            _enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
+            enforce_guards_sync(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
-            result = _h(*_assemble_sync_args(_plans, request, validated, req_ctx))
+            result = _h(*assemble_sync_args(_plans, request, validated, req_ctx))
             if _capture:
-                req_ctx.response_status = _direct_submit_status(result, _status)
+                req_ctx.response_status = direct_submit_status(result, _status)
             return result
 
-    return _name_invoker(_invoke_req_only, "_invoke_sync_scoped")
+    return name_invoker(_invoke_req_only, "_invoke_sync_scoped")
 
 
-def _build_sync_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
+def build_sync_scoped_guarded(plan: "CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a specialized guarded scoped sync invoker by (has_req_scope, has_handler_scope)."""
     registry = plan.route_registry
     req_idx = plan.req_scope_index
-    pre_guard, post_guard = _bind_guard_param_readers(
+    pre_guard, post_guard = bind_guard_param_readers(
         plan.guard_compiled_params,
         plan.deferred_compiled_params,
         plan.guard_path_extractor,
@@ -593,49 +578,49 @@ def _build_sync_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], 
         def _invoke_handler_only(
             request: Request,
             _h: Any = handler,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _guard_ctx: DIContext | None = guard_fallback_ctx,
             _h_idx: int = handler_idx,
-            _pre: _PreGuardReader = pre_guard,
-            _post: _PostGuardReader = post_guard,
+            _pre: PreGuardReader = pre_guard,
+            _post: PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
-            _enforce_guards_sync(_guards, request, _guard_ctx, validated, _app_ctx)
+            enforce_guards_sync(_guards, request, _guard_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, None)
             with DIContext._create_fast(
                 _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
-                return _h(*_assemble_sync_args(_plans, request, validated, handler_ctx))
+                return _h(*assemble_sync_args(_plans, request, validated, handler_ctx))
 
-        return _name_invoker(_invoke_handler_only, "_invoke_sync_scoped")
+        return name_invoker(_invoke_handler_only, "_invoke_sync_scoped")
 
     def _invoke_unscoped(
         request: Request,
         _h: Any = handler,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _guards: tuple[_GuardPlan, ...] = guards,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
+        _guards: tuple[GuardPlan, ...] = guards,
         _app_ctx: DIContext | None = app_ctx,
         _guard_ctx: DIContext | None = guard_fallback_ctx,
-        _pre: _PreGuardReader = pre_guard,
-        _post: _PostGuardReader = post_guard,
+        _pre: PreGuardReader = pre_guard,
+        _post: PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
-        _enforce_guards_sync(_guards, request, _guard_ctx, validated, _app_ctx)
+        enforce_guards_sync(_guards, request, _guard_ctx, validated, _app_ctx)
         validated = _post(request, validated, cached_path, None)
-        return _h(*_assemble_sync_args(_plans, request, validated, _app_ctx))
+        return _h(*assemble_sync_args(_plans, request, validated, _app_ctx))
 
-    return _name_invoker(_invoke_unscoped, "_invoke_sync_scoped")
+    return name_invoker(_invoke_unscoped, "_invoke_sync_scoped")
 
 
 def _build_async_scoped_guarded_req(
-    plan: "_CompiledHandlerPlan",
+    plan: "CompiledHandlerPlan",
     registry: DIRegistry,
     req_idx: int,
-    pre_guard: _PreGuardReader,
-    post_guard: _PostGuardReader,
+    pre_guard: PreGuardReader,
+    post_guard: PostGuardReader,
 ) -> Callable[[Any], Any]:
     """Build a guarded request-scoped async invoker specialized by has_handler_scope."""
     handler = plan.handler
@@ -646,7 +631,7 @@ def _build_async_scoped_guarded_req(
     guards = plan.guard_plans
     app_ctx = plan.bound_app_ctx
     handler_idx = plan.handler_scope_index
-    build_seeds = _bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
+    build_seeds = bind_request_seed_builder(plan.seed_request, plan.bound_route, plan.seed_route)
 
     if plan.has_handler_scope and handler_idx is not None:
 
@@ -656,15 +641,15 @@ def _build_async_scoped_guarded_req(
             _capture: bool = capture,
             _status: int = default_status,
             _h_is_async: bool = handler_is_async,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _req_idx: int = req_idx,
             _h_idx: int = handler_idx,
-            _build_seeds: _SeedBuilder = build_seeds,
-            _pre: _PreGuardReader = pre_guard,
-            _post: _PostGuardReader = post_guard,
+            _build_seeds: SeedBuilder = build_seeds,
+            _pre: PreGuardReader = pre_guard,
+            _post: PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
             async with DIContext._create_fast(
@@ -675,17 +660,17 @@ def _build_async_scoped_guarded_req(
                 seeds=_build_seeds(request),
                 request_params=validated,
             ) as req_ctx:
-                await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
+                await enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
                 validated = _post(request, validated, cached_path, req_ctx)
                 async with DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx:
-                    result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                    result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
                     if _h_is_async or inspect.isawaitable(result):
                         result = await result
                     if _capture:
-                        req_ctx.response_status = _direct_submit_status(result, _status)
+                        req_ctx.response_status = direct_submit_status(result, _status)
                     return result
 
-        return _name_invoker(_invoke_req_handler, "_invoke_compiled_async")
+        return name_invoker(_invoke_req_handler, "_invoke_compiled_async")
 
     async def _invoke_req_only(
         request: Request,
@@ -693,14 +678,14 @@ def _build_async_scoped_guarded_req(
         _capture: bool = capture,
         _status: int = default_status,
         _h_is_async: bool = handler_is_async,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _guards: tuple[_GuardPlan, ...] = guards,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
+        _guards: tuple[GuardPlan, ...] = guards,
         _reg: DIRegistry = registry,
         _app_ctx: DIContext | None = app_ctx,
         _req_idx: int = req_idx,
-        _build_seeds: _SeedBuilder = build_seeds,
-        _pre: _PreGuardReader = pre_guard,
-        _post: _PostGuardReader = post_guard,
+        _build_seeds: SeedBuilder = build_seeds,
+        _pre: PreGuardReader = pre_guard,
+        _post: PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
         async with DIContext._create_fast(
@@ -711,23 +696,23 @@ def _build_async_scoped_guarded_req(
             seeds=_build_seeds(request),
             request_params=validated,
         ) as req_ctx:
-            await _enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
+            await enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
-            result = _h(*(await _assemble_async_args(_plans, request, validated, req_ctx)))
+            result = _h(*(await assemble_async_args(_plans, request, validated, req_ctx)))
             if _h_is_async or inspect.isawaitable(result):
                 result = await result
             if _capture:
-                req_ctx.response_status = _direct_submit_status(result, _status)
+                req_ctx.response_status = direct_submit_status(result, _status)
             return result
 
-    return _name_invoker(_invoke_req_only, "_invoke_compiled_async")
+    return name_invoker(_invoke_req_only, "_invoke_compiled_async")
 
 
-def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any], Any]:
+def build_async_scoped_guarded(plan: "CompiledHandlerPlan") -> Callable[[Any], Any]:
     """Build a specialized guarded async invoker by (has_req_scope, has_handler_scope)."""
     registry = plan.route_registry
     req_idx = plan.req_scope_index
-    pre_guard, post_guard = _bind_guard_param_readers(
+    pre_guard, post_guard = bind_guard_param_readers(
         plan.guard_compiled_params,
         plan.deferred_compiled_params,
         plan.guard_path_extractor,
@@ -750,25 +735,25 @@ def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any],
             request: Request,
             _h: Any = handler,
             _h_is_async: bool = handler_is_async,
-            _plans: tuple[_ParamPlan, ...] = compiled_plans,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _plans: tuple[ParamPlan, ...] = compiled_plans,
+            _guards: tuple[GuardPlan, ...] = guards,
             _reg: DIRegistry = registry,
             _app_ctx: DIContext | None = app_ctx,
             _guard_ctx: DIContext | None = guard_fallback_ctx,
             _h_idx: int = handler_idx,
-            _pre: _PreGuardReader = pre_guard,
-            _post: _PostGuardReader = post_guard,
+            _pre: PreGuardReader = pre_guard,
+            _post: PostGuardReader = post_guard,
         ) -> Any:
             validated, cached_path = _pre(request)
-            await _enforce_guards_async(_guards, request, _guard_ctx, validated, _app_ctx)
+            await enforce_guards_async(_guards, request, _guard_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, None)
             async with DIContext._create_fast(
                 _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
-                result = _h(*(await _assemble_async_args(_plans, request, validated, handler_ctx)))
+                result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
                 return await result if _h_is_async or inspect.isawaitable(result) else result
 
-        return _name_invoker(_invoke_handler_only, "_invoke_compiled_async")
+        return name_invoker(_invoke_handler_only, "_invoke_compiled_async")
 
     if (
         plan.guard_compiled_params is None
@@ -780,14 +765,14 @@ def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any],
         async def _invoke_unscoped_no_params(
             request: Request,
             _h: Any = handler,
-            _guards: tuple[_GuardPlan, ...] = guards,
+            _guards: tuple[GuardPlan, ...] = guards,
             _app_ctx: DIContext | None = app_ctx,
             _guard_ctx: DIContext | None = guard_fallback_ctx,
         ) -> Any:
-            await _enforce_guards_async(_guards, request, _guard_ctx, _EMPTY_VALIDATED_PARAMS, _app_ctx)
+            await enforce_guards_async(_guards, request, _guard_ctx, EMPTY_VALIDATED_PARAMS, _app_ctx)
             return await _h()
 
-        return _name_invoker(_invoke_unscoped_no_params, "_invoke_compiled_async")
+        return name_invoker(_invoke_unscoped_no_params, "_invoke_compiled_async")
 
     use_async_assemble = plan.has_di_params and app_ctx is not None
 
@@ -795,23 +780,23 @@ def _build_async_scoped_guarded(plan: "_CompiledHandlerPlan") -> Callable[[Any],
         request: Request,
         _h: Any = handler,
         _h_is_async: bool = handler_is_async,
-        _plans: tuple[_ParamPlan, ...] = compiled_plans,
-        _guards: tuple[_GuardPlan, ...] = guards,
+        _plans: tuple[ParamPlan, ...] = compiled_plans,
+        _guards: tuple[GuardPlan, ...] = guards,
         _app_ctx: DIContext | None = app_ctx,
         _guard_ctx: DIContext | None = guard_fallback_ctx,
         _use_async_di: bool = use_async_assemble,
-        _pre: _PreGuardReader = pre_guard,
-        _post: _PostGuardReader = post_guard,
+        _pre: PreGuardReader = pre_guard,
+        _post: PostGuardReader = post_guard,
     ) -> Any:
         validated, cached_path = _pre(request)
-        await _enforce_guards_async(_guards, request, _guard_ctx, validated, _app_ctx)
+        await enforce_guards_async(_guards, request, _guard_ctx, validated, _app_ctx)
         validated = _post(request, validated, cached_path, None)
         call_args = (
-            await _assemble_async_args(_plans, request, validated, _app_ctx)
+            await assemble_async_args(_plans, request, validated, _app_ctx)
             if _use_async_di
-            else _assemble_sync_args(_plans, request, validated, _app_ctx)
+            else assemble_sync_args(_plans, request, validated, _app_ctx)
         )
         result = _h(*call_args)
         return await result if _h_is_async or inspect.isawaitable(result) else result
 
-    return _name_invoker(_invoke_unscoped, "_invoke_compiled_async")
+    return name_invoker(_invoke_unscoped, "_invoke_compiled_async")

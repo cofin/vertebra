@@ -23,19 +23,17 @@ from vertebra.extensions.sqlspec.adapters.postgres.events import (
     PostgresEventQueueStore,
     PostgresSyncEventsBackend,
 )
-from vertebra.extensions.sqlspec.driver import (
-    AsyncAdapterConfig,
-    LazyStoreAttr,
-    SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _reset_connection_async,
-    _reset_connection_sync,
+from vertebra.extensions.sqlspec.driver import AsyncAdapterConfig, LazyStoreAttr, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+    reset_connection_async,
+    reset_connection_sync,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
+from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -43,15 +41,15 @@ if TYPE_CHECKING:
 
     from vertebra.db.cloud import DatabaseTokenProvider
 
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncPostgreSQLDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncPostgreSQLDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[PostgresSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[PostgresAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncPostgreSQLDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncPostgreSQLDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[PostgresSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[PostgresAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "PostgresAsyncConfig",
@@ -184,7 +182,7 @@ class PostgresSyncConnectionContext(_SyncConnectionBase):
             self._config.driver_features.get("session_reset_statement", "RESET ALL")
         )
         if statement is not None:
-            _reset_connection_sync(conn, statement)
+            reset_connection_sync(conn, statement)
 
 
 class PostgresAsyncConnectionContext(_AsyncConnectionBase):
@@ -200,14 +198,14 @@ class PostgresAsyncConnectionContext(_AsyncConnectionBase):
             self._config.driver_features.get("session_reset_statement", "RESET ALL")
         )
         if statement is not None:
-            await _reset_connection_async(conn, statement)
+            await reset_connection_async(conn, statement)
 
 
 class PostgresSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager yielding a fresh `PostgresSyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = PostgresSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = PostgresSyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
 
 
@@ -215,11 +213,11 @@ class PostgresAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `PostgresAsyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = PostgresAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = PostgresAsyncConnectionContext
     _engine_label: ClassVar[str] = "PostgreSQL"
 
 
-class _PostgresConfigMixin(_AdapterLifecycleMixin):
+class _PostgresConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O PostgreSQL configuration, DSN normalization, and pool derivation helpers."""
 
     if not TYPE_CHECKING:

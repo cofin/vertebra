@@ -7,10 +7,11 @@ import pytest
 
 from vertebra._vertebra import Request
 from vertebra.di import TypeDependency
-from vertebra.framework.app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra
 from vertebra.framework.frontend.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.server.dispatch.handlers import compile_handler_spec
-from vertebra.server.responses import _materialize_response
+from vertebra.server.responses.coercion import materialize_response
+from vertebra.server.routing.paths import make_handler_id
 
 
 def test_htmx_plugin_injects_request_and_materializes_response() -> None:
@@ -27,7 +28,7 @@ def test_htmx_plugin_injects_request_and_materializes_response() -> None:
             trigger={"saved": True},
         )
 
-    hx_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/hx-save")])
+    hx_spec = compile_handler_spec(app._handlers[make_handler_id("POST", "/hx-save")])
     hx_raw = hx_spec.invoker(
         Request.from_parts(
             "POST",
@@ -36,7 +37,7 @@ def test_htmx_plugin_injects_request_and_materializes_response() -> None:
             headers=[("hx-request", "true"), ("hx-target", "card-7")],
         )
     )
-    hx_resp = _materialize_response(hx_raw, 1, hx_spec.status_code)
+    hx_resp = materialize_response(hx_raw, 1, hx_spec.status_code)
     header_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in hx_resp.headers}
     assert hx_resp.status == 201
     assert header_map["content-type"] == "text/html; charset=utf-8"
@@ -47,7 +48,7 @@ def test_htmx_plugin_injects_request_and_materializes_response() -> None:
 
 def _htmx_native_headers(response: HTMXResponse) -> dict[str, str]:
     """Materialize an HTMXResponse into a native response and return its headers by lowercase name."""
-    native = _materialize_response(response, 1, 200)
+    native = materialize_response(response, 1, 200)
     return {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in native.headers}
 
 
@@ -195,5 +196,5 @@ def test_htmx_plugin_provides_request_details_only_for_htmx_requests(
     def hx_probe(hx: TypeDependency[HTMXRequest]) -> HTMXRequest:
         return hx
 
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/hx-probe")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/hx-probe")])
     assert spec.invoker(Request.from_parts("GET", "/hx-probe", b"", headers=headers)) == expected

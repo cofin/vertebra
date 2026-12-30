@@ -9,10 +9,10 @@ from sqlalchemy.sql import elements, sqltypes
 from sqlalchemy.sql.compiler import RESERVED_WORDS, DDLCompiler
 from sqlalchemy.sql.schema import Column, Identity, PrimaryKeyConstraint, Table
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _BacktickIdentifierPreparer,
-    _DeclarativeTypeCompiler,
-    _NamedBindSQLCompiler,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    BacktickIdentifierPreparer,
+    DeclarativeTypeCompiler,
+    NamedBindSQLCompiler,
 )
 from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
     MAP,
@@ -66,7 +66,7 @@ _DATABRICKS_RESERVED_WORDS: set[str] = set(
 )
 
 
-class DatabricksIdentifierPreparer(_BacktickIdentifierPreparer):
+class DatabricksIdentifierPreparer(BacktickIdentifierPreparer):
     """Identifier preparer quoting Databricks and Unity Catalog identifiers with backticks."""
 
     _escape_with_backslash = False
@@ -96,7 +96,7 @@ class DatabricksIdentifierPreparer(_BacktickIdentifierPreparer):
         return True
 
 
-class DatabricksTypeCompiler(_DeclarativeTypeCompiler):
+class DatabricksTypeCompiler(DeclarativeTypeCompiler):
     """Type compiler mapping SQLAlchemy generic and Databricks types to Databricks SQL."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {
@@ -192,7 +192,7 @@ class DatabricksTypeCompiler(_DeclarativeTypeCompiler):
         return f"STRUCT<{', '.join(rendered)}>"
 
 
-class DatabricksCompiler(_NamedBindSQLCompiler):
+class DatabricksCompiler(NamedBindSQLCompiler):
     """SQL statement compiler for Databricks SQL with :name named binds."""
 
     _bind_template = ":%(name)s"

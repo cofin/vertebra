@@ -12,9 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import msgspec
 
 from vertebra._vertebra import (
-    Request as _NativeRequest,
-)
-from vertebra._vertebra import (
+    Request,
     RequestBatch,
     drive_asgi_batch,
     submit_stream_frame,
@@ -40,7 +38,6 @@ __all__ = (
     "VALID_MOUNT_PROTOCOLS",
     "MountSpec",
     "WorkerStartupError",
-    "_instantiate_mount_runners",
     "build_mounted_app_from_env",
     "deserialize_mount_specs",
     "load_mounts_pyproject_config",
@@ -161,7 +158,7 @@ def parse_mount_spec(raw: str) -> MountSpec:
     if not raw_prefix.strip():
         msg = f"Mount specification prefix cannot be empty, got: {raw!r}"
         raise ValueError(msg)
-    prefix = _normalize_mount_prefix(raw_prefix)
+    prefix = normalize_mount_prefix(raw_prefix)
     rhs = rhs.strip()
     protocol = "auto"
     if "@" in rhs:
@@ -193,7 +190,7 @@ def deserialize_mount_specs(raw: str) -> tuple[MountSpec, ...]:
         if not isinstance(item, Mapping):
             msg = f"Each VERTEBRA_MOUNTS entry must be an object, got: {type(item).__name__}"
             raise ValueError(msg)
-        prefix = _normalize_mount_prefix(str(item.get("prefix", "")))
+        prefix = normalize_mount_prefix(str(item.get("prefix", "")))
         target = validate_mount_target_spec(str(item.get("target", "")), prefix=prefix or "/")
         protocol = str(item.get("protocol", "auto")).strip().lower() or "auto"
         if protocol not in VALID_MOUNT_PROTOCOLS:
@@ -251,7 +248,7 @@ def load_mounts_pyproject_config(project_dir: Path | None = None) -> tuple[Mount
         if isinstance(entry, str):
             specs.append(parse_mount_spec(f"{prefix_str}={entry}"))
         elif isinstance(entry, Mapping):
-            prefix = _normalize_mount_prefix(prefix_str)
+            prefix = normalize_mount_prefix(prefix_str)
             raw_target = entry.get("target")
             if not isinstance(raw_target, str):
                 msg = f"[tool.vertebra.mounts] entry for {prefix_str!r} must include a string 'target'"
@@ -347,7 +344,7 @@ def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) ->
     entries = app._mounts
     options = app._mount_options
     for spec in mount_specs:
-        matches = [index for index, entry in enumerate(entries) if _normalize_mount_prefix(entry[0]) == spec.prefix]
+        matches = [index for index, entry in enumerate(entries) if normalize_mount_prefix(entry[0]) == spec.prefix]
         first_match = matches[0] if matches else None
         for index in reversed(matches):
             del entries[index]
@@ -369,7 +366,7 @@ def _apply_mount_overrides(app: "Vertebra", mount_specs: Sequence[MountSpec]) ->
             options.insert(first_match, override_opts)
 
 
-def _normalize_mount_prefix(prefix: str) -> str:
+def normalize_mount_prefix(prefix: str) -> str:
     """Normalize a mount prefix so root maps to empty string and sub-paths have no trailing slash."""
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in prefix):
         msg = f"Control characters are not allowed in mount prefix {prefix!r}"
@@ -433,7 +430,7 @@ def _resolve_asgi_batch_timeout() -> float | None:
     return None if timeout == 0 else timeout
 
 
-def _resolve_configured_interface() -> InterfaceMode:
+def resolve_configured_interface() -> InterfaceMode:
     """Resolve optional VERTEBRA_INTERFACE override when mount protocol is 'auto'."""
     raw = os.environ.get("VERTEBRA_INTERFACE", "auto").strip().lower()
     if raw == "asgi":
@@ -468,7 +465,7 @@ async def _drain_loop_tick() -> None:
     return
 
 
-class _AsgiMountRunner:
+class AsgiMountRunner:
     """Sharded ASGI mount runner dispatching across an ``EventLoopPool``."""
 
     __slots__ = ("_batch_timeout", "_inherit_before_send", "_inherit_state", "_pool", "_runner", "_ws_middlewares")
@@ -606,7 +603,7 @@ class _AsgiMountRunner:
             req_list = requests if isinstance(requests, list | tuple) else list(requests)
             if not req_list:
                 return
-            if isinstance(req_list[0], _NativeRequest):
+            if isinstance(req_list[0], Request):
                 drive_asgi_batch(
                     self._runner.dispatch_app,
                     req_list,
@@ -633,7 +630,7 @@ class _AsgiMountRunner:
         )
 
 
-def _instantiate_mount_runners(
+def instantiate_mount_runners(
     mounts: Sequence[tuple[str, Any, str]],
     scheduler: EventLoopPool | None = None,
     *,
@@ -641,7 +638,7 @@ def _instantiate_mount_runners(
 ) -> list[tuple[str, Any, str]]:
     """Build ``(prefix, runner_callable, resolved_protocol)`` tuples for each mount."""
     primary_loop: asyncio.AbstractEventLoop | None = scheduler.primary_loop if scheduler is not None else None
-    configured_iface = _resolve_configured_interface()
+    configured_iface = resolve_configured_interface()
     asgi_batch_timeout = _resolve_asgi_batch_timeout()
     result: list[tuple[str, Any, str]] = []
     for prefix, raw_app, protocol in mounts:
@@ -651,7 +648,7 @@ def _instantiate_mount_runners(
         state = lifespan_states.get(prefix) if lifespan_states is not None else None
         if resolved == "asgi":
             if scheduler is not None and scheduler.size > 1:
-                runner: Any = _AsgiMountRunner(
+                runner: Any = AsgiMountRunner(
                     app,
                     scheduler,
                     mount_prefix=prefix,

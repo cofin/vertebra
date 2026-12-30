@@ -15,24 +15,26 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
 )
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSybaseDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSybaseDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[Any]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncSybaseDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncSybaseDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = AdapterAsyncSessionContext[Any]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "SybaseAsyncConfig",
@@ -166,7 +168,7 @@ class SybaseSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh ``SybaseSyncDriver`` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = SybaseSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = SybaseSyncConnectionContext
     _engine_label: ClassVar[str] = "Sybase"
 
 
@@ -174,11 +176,11 @@ class SybaseAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh ``SybaseAsyncDriver`` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = SybaseAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = SybaseAsyncConnectionContext
     _engine_label: ClassVar[str] = "Sybase"
 
 
-class _SybaseConfigMixin(_AdapterLifecycleMixin):
+class _SybaseConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O SAP ASE / Sybase configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

@@ -7,14 +7,14 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, Unpack
 
 from vertebra.testing._common import (
-    _BaseTestClient,
-    _BodyContentInput,
-    _BodyRequestOptions,
-    _CookiesInput,
-    _FilesInput,
-    _FormDataInput,
-    _HeadersInput,
-    _QueryParamsInput,
+    BaseTestClient,
+    BodyContentInput,
+    BodyRequestOptions,
+    CookiesInput,
+    FilesInput,
+    FormDataInput,
+    HeadersInput,
+    QueryParamsInput,
 )
 from vertebra.testing._response import TestResponse
 from vertebra.testing._websocket import SyncWebSocketTestSession
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 __all__ = ("SyncTestClient", "create_test_client")
 
 
-class SyncTestClient(_BaseTestClient):
+class SyncTestClient(BaseTestClient):
     """Synchronous in-process HTTP test client driving Vertebra's compiled dispatch pipeline."""
 
     __test__: ClassVar[bool] = False
@@ -149,13 +149,13 @@ class SyncTestClient(_BaseTestClient):
         method: str,
         url: str,
         *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
+        content: "BodyContentInput" = None,
+        data: "FormDataInput" = None,
         json: Any = None,
-        files: "_FilesInput" = None,
+        files: "FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Dispatch a single HTTP request synchronously and return a ``TestResponse``."""
@@ -184,27 +184,27 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``GET`` request."""
         return self.request("GET", url, params=params, headers=headers, cookies=cookies, client=client)
 
-    def post(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
+    def post(self, url: str, **kwargs: Unpack[BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``POST`` request."""
         return self.request("POST", url, **kwargs)
 
-    def put(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
+    def put(self, url: str, **kwargs: Unpack[BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``PUT`` request."""
         return self.request("PUT", url, **kwargs)
 
-    def patch(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
+    def patch(self, url: str, **kwargs: Unpack[BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``PATCH`` request."""
         return self.request("PATCH", url, **kwargs)
 
-    def delete(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
+    def delete(self, url: str, **kwargs: Unpack[BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``DELETE`` request."""
         return self.request("DELETE", url, **kwargs)
 
@@ -212,9 +212,9 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``HEAD`` request."""
@@ -224,15 +224,15 @@ class SyncTestClient(_BaseTestClient):
         self,
         url: str,
         *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> TestResponse:
         """Send an HTTP ``OPTIONS`` request."""
         return self.request("OPTIONS", url, params=params, headers=headers, cookies=cookies, client=client)
 
-    def query(self, url: str, **kwargs: Unpack[_BodyRequestOptions]) -> TestResponse:
+    def query(self, url: str, **kwargs: Unpack[BodyRequestOptions]) -> TestResponse:
         """Send an HTTP ``QUERY`` request."""
         return self.request("QUERY", url, **kwargs)
 
@@ -242,9 +242,9 @@ class SyncTestClient(_BaseTestClient):
         url: str,
         *,
         subprotocols: Sequence[str] = (),
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
         client: tuple[str, int] | None = None,
         extensions: Mapping[str, Mapping[str, Any]] | None = None,
         handshake_timeout: float | None = 5.0,

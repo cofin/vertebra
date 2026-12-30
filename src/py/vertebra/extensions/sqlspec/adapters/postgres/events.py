@@ -32,8 +32,8 @@ from vertebra.extensions.sqlspec.adapters.postgres.core import (
 )
 from vertebra.extensions.sqlspec.events import (
     AdapterEventQueueStore,
-    _AsyncNotifyPumpMixin,
-    _SyncNotifyPumpMixin,
+    AsyncNotifyPumpMixin,
+    SyncNotifyPumpMixin,
     build_event_message_from_row,
 )
 from vertebra.utils.serializers import decode_json, encode_json
@@ -220,7 +220,7 @@ class _PostgresEventsBackendBase:
         return source
 
 
-class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin, SyncEventBackendProtocol):
+class PostgresSyncEventsBackend(_PostgresEventsBackendBase, SyncNotifyPumpMixin, SyncEventBackendProtocol):
     """Synchronous PostgreSQL event backend combining LISTEN/NOTIFY with `EventQueueStore` spill."""
 
     __slots__ = ("_cond", "_pump_done", "_pump_error", "_pump_stop", "_pump_thread", "_raw_queues")
@@ -386,7 +386,7 @@ class PostgresSyncEventsBackend(_PostgresEventsBackendBase, _SyncNotifyPumpMixin
         return _row_to_event_message(row, channel) if row is not None else None
 
 
-class PostgresAsyncEventsBackend(_PostgresEventsBackendBase, _AsyncNotifyPumpMixin, AsyncEventBackendProtocol):
+class PostgresAsyncEventsBackend(_PostgresEventsBackendBase, AsyncNotifyPumpMixin, AsyncEventBackendProtocol):
     """Asynchronous PostgreSQL event backend combining LISTEN/NOTIFY with `EventQueueStore` spill."""
 
     __slots__ = ("_channel_queues", "_pump_error", "_pump_stop", "_pump_task")

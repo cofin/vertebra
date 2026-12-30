@@ -29,12 +29,8 @@ from vertebra.extensions.sqlspec.adapters.spanner.data_dictionary import (
     SpannerAsyncDataDictionary,
     SpannerSyncDataDictionary,
 )
-from vertebra.extensions.sqlspec.driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    _arrow_cursor_to_pyarrow,
-    callable_accepts_param,
-)
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver, callable_accepts_param
+from vertebra.extensions.sqlspec.driver.base import arrow_cursor_to_pyarrow
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_pyarrow
@@ -649,7 +645,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
             exc_handler = self.handle_database_exceptions()
             with exc_handler:
                 cursor = native_arrow_fn(sql, params, **native_kwargs)
-                arrow_data, num_rows = _arrow_cursor_to_pyarrow(cursor, return_format)
+                arrow_data, num_rows = arrow_cursor_to_pyarrow(cursor, return_format)
                 return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)
             self._check_pending_exception(exc_handler)
         return super().select_to_arrow(
@@ -1062,7 +1058,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
             exc_handler = self.handle_database_exceptions()
             async with exc_handler:
                 cursor = await cast("Any", native_arrow_fn)(sql, params, **native_kwargs)
-                arrow_data, num_rows = _arrow_cursor_to_pyarrow(cursor, return_format)
+                arrow_data, num_rows = arrow_cursor_to_pyarrow(cursor, return_format)
                 return ArrowResult(statement=prepared, data=arrow_data, rows_affected=num_rows)
             self._check_pending_exception(exc_handler)
         return await super().select_to_arrow(

@@ -17,13 +17,9 @@ from vertebra._vertebra import (
     Headers,
     Request,
     RequestBatch,
+    Response,
     drive_asgi_batch,
-)
-from vertebra._vertebra import (
-    Response as _NativeResponse,
-)
-from vertebra._vertebra import (
-    submit_stream_frame as _native_submit_stream_frame,
+    submit_stream_frame,
 )
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.queues import (
@@ -36,7 +32,7 @@ from vertebra.server.protocols.asgi.queues import (
     ChunkCallback,
     StreamSubmitter,
 )
-from vertebra.server.responses import submit_response as _native_submit_response
+from vertebra.server.responses import submit_response
 from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.server.routing.direct import PayloadTooLargeError, attach_framework_fastpath
 from vertebra.typing import ImproperConfigurationError
@@ -591,7 +587,7 @@ class AsgiRunner:
     def _emit_trailers(self, resp: AsgiResponse, request_id: int) -> None:
         """Submit trailing HTTP headers via ``submit_stream_frame``."""
         req_id = resp.request_id or request_id
-        _native_submit_stream_frame(
+        submit_stream_frame(
             req_id,
             resp.status,
             STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL,
@@ -611,10 +607,10 @@ class AsgiRunner:
         request_id: int,
         *,
         stream_submitter: StreamSubmitter | None = None,
-        unary_submitter: Callable[[_NativeResponse], None] | None = None,
+        unary_submitter: Callable[[Response], None] | None = None,
     ) -> None:
-        active_stream = _native_submit_stream_frame if stream_submitter is None else stream_submitter
-        active_unary = _native_submit_response if unary_submitter is None else unary_submitter
+        active_stream = submit_stream_frame if stream_submitter is None else stream_submitter
+        active_unary = submit_response if unary_submitter is None else unary_submitter
         req_id = request.request_id or request_id
         scope = self._build_scope(request)
         body = self._extract_body(request)
@@ -727,10 +723,10 @@ class AsgiRunner:
         return send.response
 
     @staticmethod
-    def _submit_fallback_500(active_unary: Callable[[_NativeResponse], None], request_id: int) -> None:
+    def _submit_fallback_500(active_unary: Callable[[Response], None], request_id: int) -> None:
         try:
             active_unary(
-                _NativeResponse(
+                Response(
                     500,
                     b"Internal Server Error",
                     [("content-type", "text/plain")],
@@ -740,28 +736,28 @@ class AsgiRunner:
         except Exception:
             logger.exception("Failed to submit error response for request_id=%d", request_id)
 
-    def _to_native_response(self, resp: AsgiResponse, request_id: int) -> _NativeResponse:
+    def _to_native_response(self, resp: AsgiResponse, request_id: int) -> Response:
         """Convert an ``AsgiResponse`` to a Rust ``Response`` without extra body copies."""
         hdr_arg: Any = resp.raw_headers or (list(resp.headers) or None)
         req_id = resp.request_id or request_id
         if resp.file_path is not None:
             try:
-                return _NativeResponse.from_file(
+                return Response.from_file(
                     resp.file_path,
                     status=resp.status,
                     headers=hdr_arg,
                     request_id=req_id,
                 )
             except OSError:
-                return _NativeResponse(resp.status, bytes(resp.body), hdr_arg, req_id)
+                return Response(resp.status, bytes(resp.body), hdr_arg, req_id)
         if resp.zero_copy_buffer is not None:
-            return _NativeResponse.from_buffer(
+            return Response.from_buffer(
                 resp.status,
                 resp.zero_copy_buffer,
                 hdr_arg,
                 req_id,
             )
-        return _NativeResponse(
+        return Response(
             resp.status,
             bytes(resp.body),
             hdr_arg,
