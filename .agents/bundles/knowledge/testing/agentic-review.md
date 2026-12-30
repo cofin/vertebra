@@ -12,6 +12,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:bb-learn
+    at: "2026-12-30T07:05:00Z"
+    commit: "80ddd0933"
   - by: agent:executor
     at: "2026-12-20T21:40:00Z"
     commit: "712f80c60"
@@ -79,7 +82,7 @@ The Vertebra agentic review system provides automated, manifest-driven static an
    - `make review-route BASE=origin/main` routes changed repository files to their designated area reviewers.
 2. **Review Execution, Static Type/Extras Gates, and Ledger Validation**:
    - Area reviewers audit code against authoritative checklists (`RT-01..12`, `HTTP-01..12`, `FFI-01..10`, `PY-01..14`, etc.).
-   - `make review-check` enforces AST-level Python structural invariants in [`tools/scripts/review_setup/validator.py`](../../../../tools/scripts/review_setup/validator.py)[^src-tools-scripts-review-setup-py], including `PY-07` (clean domain naming without `Vertebra*`, `Native*`, `*Vtb*`, or `X = Y` compatibility aliases) and `PYO3-01` (storage-plane adapters must use native Rust Tokio awaitables instead of `to_thread`), while `make lint-all` (Ruff `TID251` and `PLC0415`) enforces `PY-08`.
+   - `make review-check` enforces AST-level Python structural invariants in [`tools/scripts/review_setup/validator.py`](../../../../tools/scripts/review_setup/validator.py)[^src-tools-scripts-review-setup-py], including `PY-07` (clean domain naming without `Vertebra*`, `Native*`, `*Vtb*`, or `X = Y` compatibility aliases), `python_imports` (rejecting cross-module imports of single-underscore symbols other than `_vertebra`/`_native`, cross-directory underscore module imports outside the four reserved package-local names, cross-package private module imports, `_Rust`/`_Native` import aliases, and plain-to-underscore import aliases), and `PYO3-01` (storage-plane adapters must use native Rust Tokio awaitables instead of `to_thread`), while `make lint-all` (Ruff `TID251` and `PLC0415`) enforces `PY-08`.
    - `make lint` and `make lint-all` ([`Makefile`](../../../../Makefile)[^src-makefile]) compose `lint-ts`, `lint-py`, `stubtest`, and `lint-rs`: Biome + `bun run typecheck` (`tsc --noEmit` and `tsc -p tsconfig.test.json`), `uv run --no-sync` across Ruff, Mypy, and bare `pyright` (`src/py/vertebra` and `tools`), bidirectional extras verification via [`tools/scripts/check_extras.py`](../../../../tools/scripts/check_extras.py)[^src-check-extras-py], package metadata verification via `tools/scripts/check_package_metadata.py`, fail-loud extension presence checks + `mypy.stubtest` across all 17 extensions, and Rust `cargo fmt` + `cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings`.
    - Findings adhere to machine-validated Markdown ledgers checked via `uv run --no-sync python -m tools.scripts.review_setup ledger <path>`.
 3. **Coverage & Test-Hygiene Gates**:

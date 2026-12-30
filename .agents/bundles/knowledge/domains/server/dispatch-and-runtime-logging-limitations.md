@@ -27,10 +27,10 @@ sources:
   resource: repo:src/py/vertebra/server/dispatch/handlers.py::compile_handler_table
   title: Handler spec compilation and pre-merged route exception contexts
 - id: vtb-guards
-  resource: repo:src/py/vertebra/server/dispatch/guards.py::_GuardPlan
+  resource: repo:src/py/vertebra/server/dispatch/guards.py::GuardPlan
   title: Precompiled guard plans and security context resolution
 - id: vtb-responses
-  resource: repo:src/py/vertebra/server/responses/coercion.py::_await_async_item
+  resource: repo:src/py/vertebra/server/responses/coercion.py::await_async_item
   title: Async response completion and before_send predicate
 - id: vtb-worker
   resource: repo:src/py/vertebra/server/worker/runner.py::Worker._process_native_batch
@@ -51,7 +51,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/response.rs
   title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
 - id: vtb-security-guards
-  resource: repo:src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan
+  resource: repo:src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan
   title: Guard parameter annotation and positional binding compilation
 - id: vtb-cli-workers
   resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
@@ -77,7 +77,7 @@ sources:
 
 <!-- truth: start -->
 - `before_send` hooks run on every fully buffered result (including `Response`, `RawJsonResponse`, `RawMsgPackResponse`, `bytes`, `str`, JSON payloads, non-streaming `msgspec.Struct` responses, and `BackgroundResponse` wrapping a buffered payload); streaming, tuple, Arrow cursor, `StreamingStorageResponse`, and foreign response-object results keep their direct submission path with post-completion `before_send` notification (`on_complete` / `_notify_direct_submit_async`) rather than pre-submit response replacement [^vtb-dispatch] [^vtb-responses].
-- `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`; `_GuardPlan` stores `security_ctx_scope_index` and `principal_scope_index` without unused DI key fields [^vtb-guards] [^vtb-security-guards].
+- `Guard` instances resolve their `SecurityContext` through `_resolve_security_context_sync` and `_resolve_security_context_async`; `GuardPlan` stores `security_ctx_scope_index` and `principal_scope_index` without unused DI key fields [^vtb-guards] [^vtb-security-guards].
 - Callable guards bind their first two unmarked positional parameters to `request` and `route` only when unannotated or annotated as `Any` or `object`; an unrecognized type annotation at any position or a third unmarked parameter raises `DIRegistrationError` at compile time [^vtb-security-guards].
 - A guard typed `Principal` with no default rejects an unauthenticated request with 403.
 - A callable guard typed `SecurityContext` or `Principal` resolves the registered non-seed security provider through the request `DIContext`, so its route never uses the sync fast path. `SecurityPlugin` always registers a `"security_context"` provider, so this applies to every such guard in an app with that plugin.
@@ -86,7 +86,7 @@ sources:
 - A worker `error_handler` is called once as `(request, exc)`. A handler written as `(exc, request)` receives its arguments in the wrong positions.
 - Guards that declare explicit parameter markers run after request parameter validation, so a request failing both returns 400.
 - Custom `coerce_response` callbacks can be pre-validated via `prepare_response_coercer` (stored in `_PREPARED_COERCERS`), and unprepared callbacks are inspected once and cached in `_DIRECT_COERCER_CACHE` through cycle-free `WeakIdentityCache` (`vertebra.utils._weak_cache`, also used to cache callback arity outside error and hot paths in queue runners, storage, and session object stores); only unweakrefable unprepared callables fall back to per-error `inspect.signature` [^vtb-dispatch-exceptions] [^vtb-weak-cache].
-- Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `_await_async_item` with the real request [^vtb-responses].
+- Routes with exception handlers, `after_exception`, `before_send`, `debug=True`, or a worker `error_handler` never use `drive_native_batch`. They go through `await_async_item` with the real request [^vtb-responses].
 - Native dispatch passes handler coroutines directly to Rust. Static route metadata supplies the method and path on error.
 - Unmatched 404s use app-level exception handlers and hooks only when the caller passes `exception_context` to `dispatch_batch`.
 - WSGI mount errors always use `handle_exception_sync`; async exception handlers there run through `asyncio.run` on the calling thread.
@@ -159,8 +159,8 @@ sources:
 
 [^vtb-dispatch]: `src/py/vertebra/server/dispatch/batch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
 [^vtb-handler-spec]: `src/py/vertebra/server/dispatch/handlers.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
-[^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::_GuardPlan` — Precompiled guard plans and security context resolution.
-[^vtb-responses]: `src/py/vertebra/server/responses/coercion.py::_await_async_item` — Async response completion and `before_send` predicate.
+[^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::GuardPlan` — Precompiled guard plans and security context resolution.
+[^vtb-responses]: `src/py/vertebra/server/responses/coercion.py::await_async_item` — Async response completion and `before_send` predicate.
 [^vtb-worker]: `src/py/vertebra/server/worker/runner.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
 [^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch.py` — Guard binding and dispatch exception handling tests.
 [^vtb-http-tls]: `src/rs/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.
@@ -168,7 +168,7 @@ sources:
 [^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
 [^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
 [^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
-[^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
+[^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner.py::inspect_app_summary` — Startup banner route count and plugin inspection.
 [^vtb-dispatch-exceptions]: `src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.

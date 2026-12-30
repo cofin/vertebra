@@ -162,7 +162,7 @@ sources:
     resource: repo:src/ts/vertebra-client/src/vite/index.ts::buildManifestModule
     title: "Vite virtual manifest plugin with abortable polling, route maps, and generateManifestTypes"
   - id: frontend-assets-py
-    resource: repo:src/py/vertebra/framework/frontend/assets.py::_FALLBACK_CLIENT_SUBPATHS
+    resource: repo:src/py/vertebra/framework/frontend/assets.py::FALLBACK_CLIENT_SUBPATHS
     title: "Authoritative 24-entry @vertebra/client subpath export fallback table"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
@@ -360,7 +360,7 @@ This chapter covers source modules under `src/ts/vertebra-client/src/`, `package
 [^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
 [^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
 [^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
-[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 24 `@vertebra/client` exports.
+[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 26 `@vertebra/client` exports.
 [^sse-cursor-tests]: `src/ts/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
 [^sse-parser-tests]: `src/ts/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
 [^react-suspense-tests]: `src/ts/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.

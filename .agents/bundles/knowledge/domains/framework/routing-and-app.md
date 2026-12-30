@@ -48,7 +48,7 @@ sources:
     resource: repo:src/py/tests/unit/server/test_dispatch.py
     title: Request scoping and early rejection
   - id: guard-inputs
-    resource: repo:src/py/vertebra/server/dispatch/guards.py::_compile_callable_guard_plan
+    resource: repo:src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan
     title: Typed guard parameter bindings
   - id: flat-routing
     resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
@@ -60,7 +60,7 @@ sources:
     resource: repo:src/py/vertebra/framework/app/discovery.py::publish_discovery_document
     title: Per-app discovery ownership
   - id: raw-types
-    resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
+    resource: repo:src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES
     title: Directly submitted response classes
   - id: raw-response
     resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
@@ -69,7 +69,7 @@ sources:
     resource: repo:src/rs/vertebra-http/src/assets/mod.rs
     title: Static asset handling
   - id: media-error
-    resource: repo:src/py/vertebra/framework/exceptions.py::_UnrenderableMediaTypeError
+    resource: repo:src/py/vertebra/framework/exceptions.py::UnrenderableMediaTypeError
     title: Media-type rendering errors
   - id: src-routing-rs-fold
     resource: repo:src/rs/vertebra-core/src/router.rs
@@ -187,7 +187,7 @@ sources:
 - `vertebra/__init__.py` and `vertebra/framework/__init__.py` enforce PEP 810 `__lazy_modules__` + PEP 562 `__getattr__` lazy imports (including `di`, `params`, `auth`, `database`, `realtime_auth` (`vertebra.framework.realtime.auth`), `storage`, and `vite`), and all JSON and MessagePack serialization routes through `JSONSerializer` and `MsgPackSerializer` in `vertebra.utils.serializers`.
 - `framework/app/routing.py` builds the ingress route table and flattens eligible eager mounts. Parameterized mounts capture their prefix parameters. Matching folds repeated and trailing slashes while preserving `raw_path` [^flat-routing][^router-core].
 - Each app tracks its own active prefixes and discovery documents. Rust serves static mount assets through `vertebra-http/src/assets/` [^publish-documents][^mount-assets].
-- `_DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
+- `DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
 - `UploadFile` (`vertebra`, `vertebra.framework`, `vertebra.framework.params`), `MultipartBody`, and `BodyKwarg(multipart_form_part_limit=...)` decode `multipart/form-data` payloads via Rust `parse_multipart_body` (`RequestParams`), supporting single/optional/list/tuple uploads and mixed text/file models while raising `PayloadTooLargeException` (413) on limit violations and `ParamValidationError` (400) on missing required files or invalid boundaries [^src-framework-params-multipart-py].
 - `ResponseCacheConfig` (`default_expiration=60`, `key_builder=default_cache_key_builder`, `store="response_cache"`, `cache_response_filter=default_cache_response_filter`), `CACHE_FOREVER`, and collision-resistant `v2:<len>:<method><len>:<scheme><len>:<authority><len>:<path><len>:<sorted_query>` keys wire into `Vertebra(response_cache_config=...)`, `AppConfig`, `Route`, `Router`, and route decorators (`cache`, `cache_key_builder`), auto-provisioning `MemoryStore` under `app.stores[config.store]` when absent [^src-framework-cache-py].
 <!-- truth: end -->
@@ -224,7 +224,7 @@ At a mounted prefix, check the request method before returning 405. For example,
 
 [`_attach_route_content_type`](../../../../../src/py/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-content-type] unwraps `Annotated` and type aliases before selecting a renderer. Other annotations default to JSON except `Response` subclasses. Unannotated byte returns have no automatic content type. Sync and async handlers share the same compiled header. Explicit response headers take precedence.
 
-A string result is UTF-8 encoded and byte results pass through unchanged. For other values, the MessagePack and JSON renderers apply request `type_encoders`. An unsupported value raises `_UnrenderableMediaTypeError`. The default non-debug 500 response has a JSON body and retains only `text/plain`, `application/json` or a `+json` content type. Other types fall back to `application/json` [^raw-types][^media-error].
+A string result is UTF-8 encoded and byte results pass through unchanged. For other values, the MessagePack and JSON renderers apply request `type_encoders`. An unsupported value raises `UnrenderableMediaTypeError`. The default non-debug 500 response has a JSON body and retains only `text/plain`, `application/json` or a `+json` content type. Other types fall back to `application/json` [^raw-types][^media-error].
 
 ## 2. Static Files & SPA Serving (`framework/frontend/static.py`)
 
@@ -317,13 +317,13 @@ Python `_MIME_TYPES` and Rust `mime_for_path` carry this table. Unlisted extensi
 [^flat-routing]: `src/py/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
 [^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
 [^publish-documents]: `src/py/vertebra/framework/app/discovery.py::publish_discovery_document` — Per-app discovery ownership.
-[^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^raw-types]: `src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^mount-assets]: `src/rs/vertebra-http/src/assets/mod.rs` — Static asset handling.
-[^media-error]: `src/py/vertebra/framework/exceptions.py::_UnrenderableMediaTypeError` — Media-type rendering errors.
+[^media-error]: `src/py/vertebra/framework/exceptions.py::UnrenderableMediaTypeError` — Media-type rendering errors.
 [^src-routing-rs-fold]: `src/rs/vertebra-core/src/router.rs` — Shared router and request path normalization.
 [^src-request-app]: `src/rs/vertebra-py/src/request.rs` — Native Request with the app getter.
-[^guard-inputs]: `src/py/vertebra/server/dispatch/guards.py::_compile_callable_guard_plan` — Typed guard parameter bindings.
+[^guard-inputs]: `src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan` — Typed guard parameter bindings.
 [^guard-sharing]: `src/py/tests/unit/server/test_dispatch.py` — Request scoping and early rejection.
 [^guard-schema]: `src/py/tests/unit/framework/security/test_policy_authorization_and_di_guards.py::test_guard_binds_keyword_only_headers_and_dependencies` — Sync and async guards with nested header declarations.
 [^mount-method]: `src/py/tests/unit/server/test_vertebra_mount.py::test_child_mount_wins_over_parent_method_mismatch_and_not_found` — Per-method dispatch at mounted paths.
