@@ -1,6 +1,7 @@
 """Application and server lifecycle coordination primitives."""
 
 import asyncio
+import functools
 import threading
 import time
 import weakref
@@ -90,7 +91,7 @@ class LameDuckController:
         """Acquire an in-flight slot for ``task`` and release it on completion or cancellation."""
         shard = self._acquire_shard(1)
         try:
-            task.add_done_callback(self._release_tracked_task)
+            task.add_done_callback(functools.partial(self._release_tracked_task, shard))
         except Exception:
             self._release_shard(shard, 1)
             raise
@@ -161,9 +162,9 @@ class LameDuckController:
                 for idx in range(acquired):
                     self._shards[idx].lock.release()
 
-    def _release_tracked_task(self, _task: object) -> None:
-        """Release one in-flight request slot when a tracked task or future completes."""
-        self.release_request(1)
+    def _release_tracked_task(self, shard: "_InFlightShard", _task: object) -> None:
+        """Release the acquired shard slot when a tracked task or future completes."""
+        self._release_shard(shard, 1)
 
 
 class _InFlightShard:

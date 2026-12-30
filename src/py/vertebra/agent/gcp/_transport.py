@@ -1,6 +1,7 @@
 """Internal pooled JSON transport and resource segment validation for Google Cloud adapters."""
 
 from collections.abc import Mapping
+from threading import Lock
 from typing import Any
 
 import msgspec
@@ -16,7 +17,7 @@ __all__ = ("GcpJsonTransport",)
 class GcpJsonTransport:
     """Shared pooled JSON HTTP transport enforcing no redirects, host guards, and 401 refresh."""
 
-    __slots__ = ("_auth_provider", "_client", "_owns_client", "_timeout_s", "_uses_ambient_adc")
+    __slots__ = ("_auth_provider", "_client", "_lock", "_owns_client", "_timeout_s", "_uses_ambient_adc")
 
     def __init__(
         self,
@@ -36,6 +37,7 @@ class GcpJsonTransport:
         self._auth_provider: GCPAgentIdentityAuthProvider = resolved_auth
         self._uses_ambient_adc: bool = resolved_auth.uses_ambient_adc
         self._client: AsyncHttpClient | AsyncHttpRequester | None = http_client
+        self._lock = Lock()
         self._owns_client: bool = http_client is None
         self._timeout_s: float = validated_timeout
 
@@ -96,15 +98,18 @@ class GcpJsonTransport:
 
     async def aclose(self) -> None:
         """Close an internally owned ``AsyncHttpClient`` while leaving injected clients open."""
-        if self._client is not None and self._owns_client:
+        with self._lock:
+            if self._client is None or not self._owns_client:
+                return
             client, self._client = self._client, None
-            if isinstance(client, AsyncHttpClient):
-                client.close()
+        if isinstance(client, AsyncHttpClient):
+            client.close()
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
-        if self._client is None:
-            self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
+            return self._client
 
 
 def _extract_safe_error_detail(content: bytes) -> str:

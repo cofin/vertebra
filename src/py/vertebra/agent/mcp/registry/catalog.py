@@ -24,7 +24,7 @@ from vertebra.agent.mcp.models import (
     ResourceEntry,
     ResourceTemplateEntry,
 )
-from vertebra.agent.mcp.transforms import ComponentCatalog, coerce_tags, matches_tag_filter
+from vertebra.agent.mcp.transforms import ComponentCatalog, _compile_uri_template, coerce_tags, matches_tag_filter
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -588,8 +588,7 @@ def effective_compiled_templates(registry: "ToolRegistry") -> tuple[_CompiledTem
     for uri_t, entry in catalog.resource_templates.items():
         cached_pattern = registry._template_patterns.get(uri_t)
         if cached_pattern is None:
-            pattern = re.compile("^" + _TEMPLATE_VARIABLE.sub(r"([^/]+)", uri_t) + "$")
-            param_names = tuple(_TEMPLATE_VARIABLE.findall(uri_t))
+            pattern, param_names = _compile_uri_template(uri_t)
         else:
             pattern, param_names = cached_pattern
         entries.append((pattern, param_names, entry))

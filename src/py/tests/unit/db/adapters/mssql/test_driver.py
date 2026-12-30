@@ -772,6 +772,9 @@ async def test_mssql_repeated_close_direct_executemany_and_incremental_streaming
             sync_seen_params.append(params)
             return self
 
+        def close(self) -> None:
+            return None
+
     class _FakeSyncClient:
         closed = False
         in_transaction = False
@@ -805,6 +808,9 @@ async def test_mssql_repeated_close_direct_executemany_and_incremental_streaming
             _ = sql
             async_seen_params.append(params)
             return self
+
+        async def close(self) -> None:
+            return None
 
     class _FakeAsyncClient:
         closed = False
@@ -906,6 +912,15 @@ async def test_mssql_execute_many_empty_and_single_pass_iterator_auth_retry(
 
                 return _coro()
             return self._run(params)
+
+        def close(self) -> Any:
+            if mode == "async":
+
+                async def _coro() -> None:
+                    return None
+
+                return _coro()
+            return None
 
     class _Client:
         closed = False

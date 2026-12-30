@@ -672,8 +672,9 @@ class _BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSt
         and junctions before checking containment against the storage root.
         """
         root, prefix = self._local_root_resolved, self._local_root_prefix
-        assert root is not None
-        assert prefix is not None
+        if root is None or prefix is None:
+            msg = "Local storage root is not initialized"
+            raise RuntimeError(msg)
         if not key:
             return root
         is_windows = os.name == "nt"

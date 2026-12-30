@@ -1136,8 +1136,14 @@ def test_embedded_python_runtime_detection_guard_and_env_apply(
     recorded_env: dict[str, str] = {}
 
     class _FakePopen:
-        def __init__(self, _cmd: list[str], env: dict[str, str]) -> None:
+        pid = 4242
+
+        def __init__(self, _cmd: list[str], env: dict[str, str], **kwargs: Any) -> None:
             recorded_env.update(env)
+            recorded_env["_start_new_session"] = str(kwargs.get("start_new_session"))
+
+        def poll(self) -> int | None:
+            return None
 
         def wait(self, timeout: float | None = None) -> int:
             return 0
@@ -1810,10 +1816,15 @@ class _ReadOnlyLitestarApp:
 
 
 class _DummyLitestarPlugin:
-    """Minimal plugin stub exposing ``_finalized_app``."""
+    """Minimal plugin stub exposing ``finalized_app``."""
 
     def __init__(self, app: Any) -> None:
         self._finalized_app = app
+
+    @property
+    def finalized_app(self) -> Any:
+        """Return the finalized app stub."""
+        return self._finalized_app
 
 
 class _DummyLitestarEnv:
@@ -1932,3 +1943,120 @@ def test_litestar_run_restores_env_when_raw_env_factory_raises(
     assert isinstance(result.exception, RuntimeError)
     assert os.environ.get("LITESTAR_DEBUG") is None
     assert os.environ.get("LITESTAR_PDB") is None
+    assert os.environ.get("LITESTAR_FORCE_DEBUG") is None
+    assert os.environ.get("LITESTAR_FORCE_PDB") is None
+
+
+def test_supervisor_forwards_sighup_enforces_sigterm_timeout_and_uses_killpg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supervisor starts POSIX children in a new session, forwards SIGHUP via os.kill, and escalates via killpg."""
+    import signal
+
+    from vertebra.supervisor import _supervisor as supervisor_mod
+
+    sent_signals: list[tuple[int, int]] = []
+    killpg_calls: list[tuple[int, int]] = []
+    captured_kwargs: dict[str, Any] = {}
+    installed_handlers: dict[int, Any] = {}
+
+    class _HangingProc:
+        pid = 9001
+
+        def __init__(self, _cmd: list[str], **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+            self.sent: list[int] = []
+            self.waits = 0
+
+        def poll(self) -> int | None:
+            return None
+
+        def send_signal(self, signum: int) -> None:
+            self.sent.append(signum)
+
+        def kill(self) -> None:
+            self.sent.append(-9)
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits += 1
+            if self.waits == 1:
+                if hasattr(signal, "SIGHUP") and signal.SIGHUP in installed_handlers:
+                    installed_handlers[signal.SIGHUP](signal.SIGHUP, None)
+                installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+            if timeout is not None and self.waits <= 3:
+                raise subprocess.TimeoutExpired(cmd="server", timeout=timeout)
+            return -9
+
+    sup_any: Any = supervisor_mod
+    monkeypatch.setattr(sup_any.subprocess, "Popen", _HangingProc)
+    monkeypatch.setattr(sup_any.os, "kill", lambda pid, sig: sent_signals.append((pid, sig)))
+    monkeypatch.setattr(sup_any.os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)))
+    monkeypatch.setattr(sup_any.signal, "getsignal", lambda _sig: signal.SIG_DFL)
+    monkeypatch.setattr(sup_any.signal, "signal", installed_handlers.__setitem__)
+    monkeypatch.setattr(
+        supervisor_mod.EmbeddedPythonRuntime,
+        "require_shared_library",
+        lambda self, _binary: None,
+    )
+
+    rc = supervisor_mod.run_supervisor(
+        server_cmd=["/bin/true"],
+        env={},
+        drain_timeout_ms=10,
+        shutdown_timeout_ms=10,
+    )
+    assert rc == -9
+    if os.name == "posix":
+        assert captured_kwargs.get("start_new_session") is True
+        assert sent_signals == [(9001, signal.SIGHUP)]
+        assert killpg_calls == [(9001, signal.SIGKILL)]
+
+
+def test_litestar_run_exports_force_env_warns_readonly_debug_and_uses_public_helpers(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_supervisor: Callable[..., dict[str, Any]],
+) -> None:
+    """Litestar run exports FORCE env vars, warns on read-only debug=False, and reuses public litestar.cli helpers."""
+    monkeypatch.delenv("LITESTAR_FORCE_DEBUG", raising=False)
+    monkeypatch.delenv("LITESTAR_FORCE_PDB", raising=False)
+    app = _ReadOnlyLitestarApp()
+    seen: dict[str, Any] = {}
+
+    def _on_supervisor(_kwargs: dict[str, Any]) -> None:
+        seen["force_debug"] = os.environ.get("LITESTAR_FORCE_DEBUG")
+        seen["force_pdb"] = os.environ.get("LITESTAR_FORCE_PDB")
+
+    fake_supervisor(litestar_cli_mod, on_call=_on_supervisor)
+    fake_cli = types.SimpleNamespace(
+        isatty=lambda: True,
+        show_app_info=lambda target: seen.setdefault("shown", target),
+        validate_ssl_file_paths=lambda c, k: (c, k),
+        create_ssl_files=lambda c, k: (c, k),
+    )
+    monkeypatch.setitem(sys.modules, "litestar.cli", fake_cli)
+    monkeypatch.setattr(
+        litestar_cli_mod,
+        "render_banner",
+        lambda **kwargs: seen.setdefault("banner_log_level", kwargs.get("log_level")),
+    )
+    preflight_calls: list[Any] = []
+    monkeypatch.setattr(litestar_cli_mod, "preflight_colocated_workers", preflight_calls.append)
+
+    cmd = build_litestar_run_command(cast("Any", _DummyLitestarPlugin(app)), _noop_lifespan)
+    group = click.Group("litestar")
+    group.add_command(cmd)
+    result = runner.invoke(
+        group,
+        ["run", "--debug", "--pdb", "--log-level", "warning", "--with-workers"],
+        obj=_DummyLitestarEnv(app, app_path="demo:app"),
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["force_debug"] == "1"
+    assert seen["force_pdb"] == "1"
+    assert seen["banner_log_level"] == "warning"
+    assert seen["shown"] is app
+    assert preflight_calls == [app]
+    assert "read-only debug property" in result.output
+    assert os.environ.get("LITESTAR_FORCE_DEBUG") is None
+    assert os.environ.get("LITESTAR_FORCE_PDB") is None

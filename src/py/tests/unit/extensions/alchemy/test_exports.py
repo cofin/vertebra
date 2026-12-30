@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import gc
 import importlib
 import inspect
 import sys
@@ -1452,5 +1453,65 @@ async def test_async_session_broker_future_handle_and_bare_sync_awaitable_error(
         assert inspect.getcoroutinestate(created_coros[0]) == inspect.CORO_CLOSED
         assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
         assert broker.in_use == 0
+    finally:
+        transport.close()
+
+
+async def test_session_broker_weak_conn_tracking_resolve_failure_and_offload_release() -> None:
+    """Session brokers avoid id() reuse leaks, release on factory error, and offload SyncConnectionLease release."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=1000))
+    sync_broker = SyncSessionBroker(transport=transport, bind_key="weak-track")
+    async_broker = AsyncSessionBroker(transport=transport, bind_key="weak-track-async")
+
+    class _WeakConn:
+        pass
+
+    class _SlottedConn:
+        __slots__ = ()
+
+    try:
+        weak_conn: _WeakConn | None = _WeakConn()
+        stale_id = id(weak_conn)
+        sync_broker.on_checkout(weak_conn)
+        assert stale_id in sync_broker._conn_leases
+        weak_conn = None
+        gc.collect()
+        assert stale_id not in sync_broker._conn_leases
+        assert sync_broker.in_use == 0
+
+        slotted_conn = _SlottedConn()
+        sync_broker.on_checkout(slotted_conn)
+        assert id(slotted_conn) in sync_broker._conn_leases
+        sync_broker.on_checkin(slotted_conn)
+        assert id(slotted_conn) not in sync_broker._conn_leases
+
+        def _boom_factory() -> Any:
+            raise RuntimeError("factory failed")
+
+        before_sync_in_use = sync_broker.in_use
+        with pytest.raises(RuntimeError, match="factory failed"), sync_broker.provide_session(_boom_factory):
+            pass
+        assert sync_broker.in_use == before_sync_in_use
+
+        before_async_in_use = async_broker.in_use
+        with pytest.raises(RuntimeError, match="factory failed"):
+            async with async_broker.provide_session(_boom_factory):
+                pass
+        assert async_broker.in_use == before_async_in_use
+
+        lease = await async_broker.acquire_lease()
+        main_tid = threading.get_ident()
+        release_tids: list[int] = []
+        orig_release = lease.release
+
+        def _recording_release() -> None:
+            release_tids.append(threading.get_ident())
+            orig_release()
+
+        lease.release = _recording_release
+        assert await async_broker._release_async_target(lease) is True
+        assert len(release_tids) == 1
+        assert release_tids[0] != main_tid
+        assert async_broker.in_use == before_async_in_use
     finally:
         transport.close()

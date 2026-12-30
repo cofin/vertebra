@@ -1958,3 +1958,49 @@ async def test_flask_cache_backend_atomic_delete_readonly_remote_and_sync_clear(
     assert backend.set("keep", "gone") is True
     assert backend.clear() is True
     assert backend.get("keep") is None
+
+
+def test_flask_cache_session_requires_secret_when_signing_enabled() -> None:
+    """CacheSessionInterface raises RuntimeError when sign_cookie=True without a secret."""
+    app = Flask("unsigned_sess_app")
+    app.secret_key = None
+    iface = CacheSessionInterface(store=SyncCacheStore("memory://", key_prefix="req_sec:"), sign_cookie=True)
+    app.session_interface = iface
+
+    with pytest.raises(RuntimeError, match="sign_cookie=True"):
+        iface._sign_sid(app, "valid_sid_123")
+    with pytest.raises(RuntimeError, match="sign_cookie=True"):
+        iface._unsign_sid(app, "valid_sid_123")
+
+    unsigned_iface = CacheSessionInterface(
+        store=SyncCacheStore("memory://", key_prefix="unsigned:"),
+        sign_cookie=False,
+    )
+    assert unsigned_iface._sign_sid(app, "valid_sid_123") == "valid_sid_123"
+    assert unsigned_iface._unsign_sid(app, "valid_sid_123") == "valid_sid_123"
+
+
+async def test_flask_cache_backend_set_many_ttl_kwarg_and_mget_length_check() -> None:
+    """CacheBackend passes ttl= to Vertebra stores, timeout= to third-party clients, and validates mget length."""
+    vtb_store = SyncCacheStore("memory://", key_prefix="fb_vtb:")
+    vtb_backend = CacheBackend(default_timeout=60, key_prefix="ns:", remote_client=vtb_store)
+    assert vtb_backend.set_many({"a": 1, "b": 2}) is True
+    assert vtb_store.get("ns:a") is not None
+
+    recorded: dict[str, Any] = {}
+
+    class _TimeoutClient:
+        def set_many(self, mapping: dict[str, bytes], *, timeout: int | None = None) -> None:
+            recorded["mapping"] = mapping
+            recorded["timeout"] = timeout
+
+        def mget(self, keys: list[str]) -> list[bytes | None]:
+            return [None] * (len(keys) - 1)
+
+    timeout_backend = CacheBackend(default_timeout=30, key_prefix="tp:", remote_client=_TimeoutClient())
+    assert timeout_backend.set_many({"x": 1}) is True
+    assert recorded["timeout"] == 30
+    with pytest.raises(RuntimeError, match="mget returned"):
+        timeout_backend.get_many("x", "y")
+    with pytest.raises(RuntimeError, match="mget returned"):
+        await timeout_backend.aget_many("x", "y")

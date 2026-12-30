@@ -267,8 +267,27 @@ class SharedQueueBackend:
             for rec_key, raw, data in expired:
                 if len(claimed) >= batch_size:
                     break
+                expires_at = data.get("expires_at")
+                if expires_at is not None and float(expires_at) <= now:
+                    ring.cas_record(rec_key, raw, None)
+                    continue
+                current_attempt = int(data.get("attempt", 1))
+                max_retries = int(data.get("max_retries", 3))
+                if current_attempt >= max_retries:
+                    if ring.cas_record(rec_key, raw, None):
+                        dlq_id = uuid.uuid4().hex
+                        dlq_env = self._dict_to_envelope(data, receipt_handle=None)
+                        dlq_payload = {
+                            "dlq_id": dlq_id,
+                            "envelope": self._envelope_to_dict(dlq_env, status="dlq", seq=0),
+                            "error_type": "VisibilityTimeoutExpired",
+                            "error_message": f"Visibility timeout expired after {current_attempt} attempts",
+                            "failed_at": now,
+                        }
+                        ring.put_record(f"dlq:{dlq_id}", encode_json_bytes(dlq_payload))
+                    continue
                 new_handle = uuid.uuid4().hex
-                new_attempt = int(data.get("attempt", 1)) + 1
+                new_attempt = current_attempt + 1
                 reclaimed_env = self._dict_to_envelope(data, receipt_handle=new_handle, attempt=new_attempt)
                 updated = self._envelope_to_dict(
                     reclaimed_env,

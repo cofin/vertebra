@@ -131,9 +131,7 @@ class CacheBackend:
         if rc is not None:
             if hasattr(rc, "mget"):
                 raw_values = _call_remote_sync(rc.mget, full_keys)
-                return [
-                    None if raw is None else decode_simple_value(raw, self._serializer) for raw in (raw_values or ())
-                ]
+                return _decode_mget_values(raw_values, len(full_keys), self._serializer)
             return [self.get(k) for k in keys]
         if self._local is None:
             return [None for _ in keys]
@@ -149,9 +147,7 @@ class CacheBackend:
         if rc is not None:
             if hasattr(rc, "mget"):
                 raw_values = await _call_remote_async(rc.mget, full_keys)
-                return [
-                    None if raw is None else decode_simple_value(raw, self._serializer) for raw in (raw_values or ())
-                ]
+                return _decode_mget_values(raw_values, len(full_keys), self._serializer)
             return [await self.aget(k) for k in keys]
         return self.get_many(*keys)
 
@@ -167,7 +163,8 @@ class CacheBackend:
                 _call_remote_sync(rc.mset, encoded)
                 return True
             if hasattr(rc, "set_many"):
-                _call_remote_sync(rc.set_many, encoded, timeout=effective)
+                ttl_kwarg = _resolve_set_many_ttl_kwarg(rc)
+                _call_remote_sync(rc.set_many, encoded, **{ttl_kwarg: effective})
                 return True
             if hasattr(rc, "set"):
                 for fk, raw in encoded.items():
@@ -190,7 +187,8 @@ class CacheBackend:
                 await _call_remote_async(rc.mset, encoded)
                 return True
             if hasattr(rc, "set_many"):
-                await _call_remote_async(rc.set_many, encoded, timeout=effective)
+                ttl_kwarg = _resolve_set_many_ttl_kwarg(rc)
+                await _call_remote_async(rc.set_many, encoded, **{ttl_kwarg: effective})
                 return True
             if hasattr(rc, "set"):
                 for fk, raw in encoded.items():
@@ -587,6 +585,29 @@ class _FlaskCachingBackendImpl:
 
     def _resolve_ttl(self, timeout: int | float | timedelta | None) -> tuple[bool, float | None]:
         return resolve_cache_ttl(timeout, default_timeout=self.default_timeout, zero_means_forever=True)
+
+
+def _decode_mget_values(raw_values: Any, expected_count: int, serializer: CacheSerializer) -> list[Any]:
+    if raw_values is None:
+        msg = f"Remote mget returned None for {expected_count} keys"
+        raise RuntimeError(msg)
+    values = list(raw_values)
+    if len(values) != expected_count:
+        msg = f"Remote mget returned {len(values)} values for {expected_count} keys"
+        raise RuntimeError(msg)
+    return [None if raw is None else decode_simple_value(raw, serializer) for raw in values]
+
+
+def _resolve_set_many_ttl_kwarg(client: Any) -> str:
+    if isinstance(client, (SyncCacheStore, AsyncCacheStore)):
+        return "ttl"
+    try:
+        params = inspect.signature(client.set_many).parameters
+    except (TypeError, ValueError):
+        return "timeout"
+    if "ttl" in params and "timeout" not in params:
+        return "ttl"
+    return "timeout"
 
 
 def _call_remote_sync(fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:

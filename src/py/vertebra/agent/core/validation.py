@@ -117,7 +117,10 @@ def parse_http_authority(
     """Parse and validate an HTTP(S) URL into ``(scheme, host, port, path, authority)``."""
     if not url or not url.strip() or contains_control_or_whitespace(url):
         raise error_cls(f"Invalid {label}: {url!r}")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise error_cls(f"Invalid {label}: {url!r}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise error_cls(f"Disallowed {label} scheme {scheme!r}; only 'http' and 'https' are permitted")

@@ -107,7 +107,9 @@ class BearerAuthGuard:
         if jwks_verifier is not None:
             self.verifier = jwks_verifier
         else:
-            assert jwks_config is not None
+            if jwks_config is None:
+                msg = "BearerAuthGuard requires either jwks_verifier or jwks_config"
+                raise ValueError(msg)
             self.verifier = JWKSVerifier(jwks_config)
         self.required_scopes = set(required_scopes)
         self.header_name = header_name.lower()

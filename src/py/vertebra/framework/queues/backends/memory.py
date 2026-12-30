@@ -134,6 +134,28 @@ class MemoryQueueBackend:
                     break
                 env, _ = self._in_flight.pop(handle)
                 self._cancel_requested.discard(env.task_id)
+                if env.expires_at is not None and env.expires_at <= now:
+                    self._update_record(env.task_id, status="expired", completed_at=now, worker_id=None)
+                    self._evict_idempotency_for(env)
+                    continue
+                if env.attempt >= env.max_retries:
+                    dlq_id = uuid.uuid4().hex
+                    entry = DeadLetterEntry(
+                        dlq_id=dlq_id,
+                        envelope=env,
+                        error_type="VisibilityTimeoutExpired",
+                        error_message=f"Visibility timeout expired after {env.attempt} attempts",
+                        failed_at=now,
+                    )
+                    self._dlq[dlq_id] = entry
+                    self._update_record(
+                        env.task_id,
+                        status="dead_letter",
+                        error=f"{entry.error_type}: {entry.error_message}",
+                        completed_at=now,
+                        worker_id=None,
+                    )
+                    continue
                 new_handle = uuid.uuid4().hex
                 reclaimed_env = msgspec.structs.replace(
                     env,
@@ -164,6 +186,7 @@ class MemoryQueueBackend:
                     raw_env = queue.popleft()
                     if raw_env.expires_at is not None and raw_env.expires_at <= now:
                         self._update_record(raw_env.task_id, status="expired", completed_at=now)
+                        self._evict_idempotency_for(raw_env)
                         continue
                     handle = uuid.uuid4().hex
                     active_env = msgspec.structs.replace(raw_env, receipt_handle=handle)
@@ -188,16 +211,18 @@ class MemoryQueueBackend:
         if not envelope.receipt_handle:
             return False
         with self._lock:
-            removed = self._in_flight.pop(envelope.receipt_handle, None) is not None
-            if removed:
+            removed_entry = self._in_flight.pop(envelope.receipt_handle, None)
+            if removed_entry is not None:
                 self._cancel_requested.discard(envelope.task_id)
+                self._evict_idempotency_for(removed_entry[0])
                 self._update_record(
                     envelope.task_id,
                     status="completed",
                     completed_at=time.time(),
                     worker_id=None,
                 )
-            return removed
+                return True
+            return False
 
     async def heartbeat(
         self,
@@ -212,8 +237,7 @@ class MemoryQueueBackend:
             if isinstance(envelope_or_ids, TaskEnvelope):
                 handle = envelope_or_ids.receipt_handle
                 entry = self._in_flight.get(handle) if handle else None
-                if entry is not None and entry[0].task_id == envelope_or_ids.task_id:
-                    assert handle is not None
+                if handle is not None and entry is not None and entry[0].task_id == envelope_or_ids.task_id:
                     self._in_flight[handle] = (entry[0], new_locked_until)
                     cancelled = (
                         frozenset({envelope_or_ids.task_id})
@@ -566,6 +590,11 @@ class MemoryQueueBackend:
                 self._records.pop(rec.task_id, None)
                 self._results.pop(rec.task_id, None)
                 self._cancel_requested.discard(rec.task_id)
+                if rec.envelope is not None:
+                    self._evict_idempotency_for(rec.envelope)
+                elif rec.idempotency_key:
+                    self._idempotency_keys.discard(rec.idempotency_key)
+                    self._idempotency_envelopes.pop(rec.idempotency_key, None)
                 purged_ids.add(rec.task_id)
 
             for dlq_id, entry in list(self._dlq.items()):
@@ -700,6 +729,7 @@ class MemoryQueueBackend:
             if promoted < batch_size and env.scheduled_at is not None and env.scheduled_at <= current_time:
                 if env.expires_at is not None and env.expires_at <= current_time:
                     self._update_record(env.task_id, status="expired", completed_at=current_time)
+                    self._evict_idempotency_for(env)
                     continue
                 lane = env.lane if env.lane in self._lanes else self._config.default_lane
                 self._insert_lane_envelope(lane, env)
@@ -762,9 +792,19 @@ class MemoryQueueBackend:
         for env in self._scheduled:
             if env.expires_at is not None and env.expires_at <= now:
                 self._update_record(env.task_id, status="expired", completed_at=now)
+                self._evict_idempotency_for(env)
             else:
                 remaining_sched.append(env)
         self._scheduled = remaining_sched
+
+    def _evict_idempotency_for(self, envelope: TaskEnvelope) -> None:
+        key = envelope.idempotency_key
+        if not key:
+            return
+        existing = self._idempotency_envelopes.get(key)
+        if existing is None or existing.task_id == envelope.task_id:
+            self._idempotency_keys.discard(key)
+            self._idempotency_envelopes.pop(key, None)
 
     def _update_record(self, task_id: str, **updates: object) -> None:
         existing = self._records.get(task_id)

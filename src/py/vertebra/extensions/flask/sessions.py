@@ -226,7 +226,8 @@ class _CacheSessionInterfaceMixin:
             return sid
         secret = self._resolve_secret(app)
         if secret is None:
-            return sid
+            msg = "CacheSessionInterface requires app.secret_key or secret= when sign_cookie=True"
+            raise RuntimeError(msg)
         sig = hmac.new(secret, sid.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{sid}.{sig}"
 
@@ -235,7 +236,8 @@ class _CacheSessionInterfaceMixin:
             return cookie_value if self._is_valid_sid_token(cookie_value) else None
         secret = self._resolve_secret(app)
         if secret is None:
-            return cookie_value if self._is_valid_sid_token(cookie_value) else None
+            msg = "CacheSessionInterface requires app.secret_key or secret= when sign_cookie=True"
+            raise RuntimeError(msg)
         sid, sep, provided_sig = cookie_value.rpartition(".")
         if not sep or not self._is_valid_sid_token(sid):
             return None

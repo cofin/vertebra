@@ -471,7 +471,8 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
         effective_workers = self.workers
         if effective_workers is None:
             raw_workers = env.get("VERTEBRA_WORKERS", "").strip()
-            if raw_workers.lstrip("-").isdigit():
+            worker_digits = raw_workers.removeprefix("-")
+            if worker_digits.isascii() and worker_digits.isdigit():
                 effective_workers = int(raw_workers)
 
         if raw_topology in {"", "auto"}:

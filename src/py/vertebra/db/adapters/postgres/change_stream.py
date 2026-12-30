@@ -767,7 +767,9 @@ class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicati
     async def _open_fresh_stream(self) -> "AsyncPostgresReplication":
         """Open a single native replication stream generation with reconnect=False."""
         await self._ensure_initialized()
-        assert self._identity is not None
+        if self._identity is None:
+            msg = "Replication identity is not initialized"
+            raise RuntimeError(msg)
         attempts = 0
         backoff = self._config.initial_backoff_seconds
         while True:
@@ -811,7 +813,9 @@ class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicati
         """Validate and monotonically apply a durable checkpoint snapshot."""
         if loaded is None:
             return
-        assert self._identity is not None
+        if self._identity is None:
+            msg = "Replication identity is not initialized"
+            raise RuntimeError(msg)
         self._validate_identity_match(self._identity, loaded)
         if self._checkpoint is None or (loaded.version, loaded.commit_end_lsn) >= (
             self._checkpoint.version,
@@ -949,7 +953,9 @@ class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicati
 
     def _build_next_checkpoint(self, commit_end_lsn: int) -> PostgresCheckpoint:
         """Construct the target monotonic checkpoint for ``commit_end_lsn``."""
-        assert self._identity is not None
+        if self._identity is None:
+            msg = "Replication identity is not initialized"
+            raise RuntimeError(msg)
         next_event_id = self._lsn_to_event_id.get(commit_end_lsn, self._feed._next_id)
         if self._checkpoint is None:
             return PostgresCheckpoint(
@@ -966,7 +972,9 @@ class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicati
     async def _run_ack_transaction(self, commit_end_lsn: int) -> PostgresCheckpoint:
         """Execute CAS save before native wire acknowledge under single-flight gating."""
         await self._ensure_initialized()
-        assert self._identity is not None
+        if self._identity is None:
+            msg = "Replication identity is not initialized"
+            raise RuntimeError(msg)
         try:
             target = self._build_next_checkpoint(commit_end_lsn)
             saved = await asyncio.wait_for(

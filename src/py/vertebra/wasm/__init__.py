@@ -541,7 +541,9 @@ class WASMPluginHost:
         engine: Any,
         ticker: "_EpochTicker | None",
     ) -> "_CompiledArtifact":
-        assert _wasmtime is not None
+        if _wasmtime is None:
+            msg = "wasmtime runtime is not loaded"
+            raise RuntimeError(msg)
         instance_pre: Any = None
         component_linker: Any = None
         if is_component:

@@ -1,6 +1,7 @@
 """Unit tests for vertebra.agent.gcp auth, Model Armor, Grounding, and BigQuery analytics."""
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal, cast
 
 import pytest
@@ -21,6 +22,7 @@ from vertebra.agent.gcp import (
     ModelArmorHook,
     ModelArmorVerdict,
 )
+from vertebra.agent.gcp._transport import GcpJsonTransport
 from vertebra.agent.hooks import HookContext, ModelCallResponse, RuntimeHook
 from vertebra.agent.runtime import AgentStreamFrame, TurnRequest, TurnResponse
 from vertebra.agent.telemetry import AgentAuditEvent
@@ -767,3 +769,14 @@ async def test_bigquery_analytics_stable_insert_id_chunking_and_partial_retry() 
             assert received_batches[1][1]["json"]["event_type"] == "evt.2"
     finally:
         client.close()
+
+
+async def test_gcp_json_transport_initializes_and_closes_client_thread_safely() -> None:
+    """Concurrent _ensure_client calls return one shared AsyncHttpClient and aclose shuts it down once."""
+    transport = GcpJsonTransport(auth_provider=GCPAgentIdentityAuthProvider(token_cache=_FakeOAuthTokenCache()))
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        clients = list(executor.map(lambda _idx: transport._ensure_client(), range(16)))
+    assert len({id(client) for client in clients}) == 1
+    await transport.aclose()
+    await transport.aclose()
+    assert transport._client is None

@@ -328,7 +328,9 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         if self._closed:
             raise MCPClientError("InMemoryMCPTransport is closed")
         await self.initialize()
-        assert self._context is not None
+        if self._context is None:
+            msg = "InMemoryMCPTransport context is not initialized"
+            raise RuntimeError(msg)
         req_id = next(self._id_counter)
         call_params = dict(params)
         req_ctx = self._make_request_context(call_params, req_id, enable_progress=enable_progress)
@@ -346,7 +348,9 @@ class InMemoryMCPTransport(_MCPTransportMethodsMixin):
         *,
         enable_progress: bool,
     ) -> AgentContext:
-        assert self._context is not None
+        if self._context is None:
+            msg = "InMemoryMCPTransport context is not initialized"
+            raise RuntimeError(msg)
         if not enable_progress or (self._progress_handler is None and self._on_notification is None):
             return self._context
         raw_meta = params.get("_meta")

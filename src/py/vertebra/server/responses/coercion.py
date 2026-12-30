@@ -694,6 +694,7 @@ def _submit_background_response_sync(
             before_send_ctx=before_send_ctx,
             request=request,
             on_status=on_status,
+            type_encoders=type_encoders,
         )
         if special_outcome is True:
             _invoke_on_complete(on_complete, scheduler=scheduler)
@@ -743,6 +744,7 @@ async def _submit_background_response_async(
             before_send_ctx=ctx if ctx.before_send else None,
             request=resolved_target if ctx.before_send else None,
             on_status=lambda code: status_box.__setitem__(0, code),
+            type_encoders=ctx.type_encoders,
         )
         if special_outcome is True:
             if ctx.before_send:
@@ -847,6 +849,7 @@ def _submit_coerced(
         before_send_ctx=before_send_ctx,
         request=request,
         on_status=on_status,
+        type_encoders=type_encoders,
     )
     if special_outcome is True:
         _invoke_on_complete(on_complete, scheduler=scheduler)
@@ -1012,6 +1015,7 @@ async def _await_async_item(
             before_send_ctx=ctx if ctx.before_send else None,
             request=resolved_special_target,
             on_status=lambda code: status_box.__setitem__(0, code),
+            type_encoders=ctx.type_encoders,
         )
         if special_outcome is True:
             if ctx.before_send and resolved_special_target is not None:
@@ -1087,6 +1091,7 @@ def _dispatch_special_return(
     request: Request | _AsyncErrorStub | None = None,
     on_status: Callable[[int], None] | None = None,
     apply_headers: bool = True,
+    type_encoders: TypeEncoders = None,
 ) -> bool | Coroutine[Any, Any, None]:
     """Handle gRPC streams, Arrow, StreamingStorageResponse, BackgroundResponse, unary tuples, or sync/async streaming returns."""
     if _is_background_response(raw):
@@ -1109,11 +1114,12 @@ def _dispatch_special_return(
                 request=request,
                 on_status=on_status,
                 apply_headers=apply_headers,
+                type_encoders=type_encoders,
             )
             if inspect.iscoroutine(dispatched):
                 return _run_after_special_dispatch(dispatched, bg_tasks)
         else:
-            response = _materialize_background_response(raw, request_id, status_code)
+            response = _materialize_background_response(raw, request_id, status_code, type_encoders)
             submit(response)
         if not bg_tasks:
             return True

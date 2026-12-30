@@ -178,6 +178,10 @@ class EmbeddedPythonRuntime(msgspec.Struct, frozen=True, gc=False):
         return env
 
 
+class _SigtermInterrupt(BaseException):
+    """Internal control-flow signal raised on main-thread SIGTERM to enforce shutdown timeout."""
+
+
 def run_supervisor(
     *,
     server_cmd: list[str],
@@ -201,23 +205,54 @@ def run_supervisor(
     full_env["VERTEBRA_DRAIN_TIMEOUT_MS"] = str(drain_timeout_ms)
     full_env["VERTEBRA_SHUTDOWN_TIMEOUT_MS"] = str(resolved_shutdown_ms)
 
-    proc = subprocess.Popen(server_cmd, env=full_env)
+    popen_kwargs: dict[str, Any] = {"env": full_env}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(server_cmd, **popen_kwargs)
     prev_sigterm = None
+    prev_sighup = None
     installed_sigterm = False
-    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+    installed_sighup = False
+    stopping = False
+    if threading.current_thread() is threading.main_thread():
+        if hasattr(signal, "SIGTERM"):
 
-        def _forward_sigterm(signum: int, _frame: object) -> None:
-            if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.send_signal(signum)
+            def _forward_sigterm(signum: int, _frame: object) -> None:
+                nonlocal stopping
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.send_signal(signum)
+                if not stopping:
+                    stopping = True
+                    raise _SigtermInterrupt
 
-        with contextlib.suppress(OSError, ValueError):
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, _forward_sigterm)
-            installed_sigterm = True
+            with contextlib.suppress(OSError, ValueError):
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, _forward_sigterm)
+                installed_sigterm = True
+        if os.name == "posix" and hasattr(signal, "SIGHUP"):
+
+            def _forward_sighup(_signum: int, _frame: object) -> None:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(proc.pid, signal.SIGHUP)
+
+            with contextlib.suppress(OSError, ValueError):
+                prev_sighup = signal.getsignal(signal.SIGHUP)
+                signal.signal(signal.SIGHUP, _forward_sighup)
+                installed_sighup = True
     try:
         return proc.wait()
+    except _SigtermInterrupt:
+        return _wait_or_force_stop(proc, resolved_shutdown_ms / 1000)
     except KeyboardInterrupt:
+        stopping = True
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                if os.name == "posix" and hasattr(signal, "SIGTERM"):
+                    proc.send_signal(signal.SIGTERM)
+                else:
+                    proc.terminate()
         banner_mod = sys.modules.get("vertebra.cli.banner")
         if banner_mod is not None:
             with contextlib.suppress(Exception):
@@ -228,28 +263,47 @@ def run_supervisor(
         if installed_sigterm and prev_sigterm is not None:
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(signal.SIGTERM, prev_sigterm)
+        if installed_sighup and prev_sighup is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGHUP, prev_sighup)
+
+
+def _force_kill_process(proc: subprocess.Popen[Any]) -> None:
+    """Terminate the child process group with ``SIGKILL`` on POSIX, falling back to ``proc.kill()``."""
+    if os.name == "posix" and hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
 
 
 def _wait_or_force_stop(proc: subprocess.Popen[Any], timeout_s: float, *, force_timeout_s: float = 5.0) -> int:
     """Wait ``timeout_s`` for the server to drain, then make it exit.
 
     A draining server ignores further ``SIGTERM`` signals, so on POSIX the follow-up is ``SIGINT``,
-    which makes it exit without draining. ``SIGKILL`` follows if it is still running
-    ``force_timeout_s`` later.
+    which makes it exit without draining. Repeated ``KeyboardInterrupt`` escalates immediately so a
+    second ``Ctrl+C`` never leaves a detached child process running. Forced escalation after
+    ``force_timeout_s`` sends ``SIGKILL`` to the child's process group on POSIX when available,
+    falling back to ``proc.kill()``.
 
     Returns:
         The server's exit code.
     """
     try:
         return proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
         logger.warning("Server did not exit after timeout, stopping it without draining")
-        proc.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
     try:
         return proc.wait(timeout=force_timeout_s)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
         logger.warning("Server still running, killing it")
-        proc.kill()
+        _force_kill_process(proc)
         return proc.wait()
 
 

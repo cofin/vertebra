@@ -2,13 +2,10 @@
 
 import asyncio
 import contextlib
-import ipaddress
 import logging
 import secrets
-import socket
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, Protocol, cast, runtime_checkable
-from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 import msgspec
@@ -53,7 +50,13 @@ from vertebra.agent.confirmation import ConfirmationTicket
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity, CancellationToken
 from vertebra.agent.core.schema import Tool, ToolAnnotations, ToolCall, ToolSpec
-from vertebra.agent.core.validation import match_allowed_host
+from vertebra.agent.core.validation import (
+    check_remote_host,
+    match_allowed_host,
+    parse_http_authority,
+    resolve_os_host_ips,
+    validate_resolved_ips,
+)
 from vertebra.agent.mcp.client import MCPClient, MCPStreamableHttpClient
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.skills import SkillCatalog
@@ -207,6 +210,21 @@ class ACPService:
             entries=plan_tree_to_acp_entries(plan),
         )
         await _send_session_update(connection, session_id, update)
+
+    @property
+    def capabilities(self) -> ACPAgentCapabilities:
+        """Return the advertised ACP agent capabilities."""
+        return self._capabilities_payload()
+
+    @property
+    def available_modes(self) -> tuple[ACPSessionMode, ...]:
+        """Return the available ACP session modes."""
+        return self._available_modes()
+
+    @property
+    def available_commands(self) -> tuple[ACPAvailableCommand, ...]:
+        """Return the available ACP slash commands."""
+        return self._available_commands()
 
     async def aclose(self) -> None:
         """Close all attached session MCP clients and cancel active turns."""
@@ -1508,64 +1526,33 @@ def _tool_kind(target_tool: Tool) -> str:
     return "other"
 
 
-def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return _is_blocked_ip(addr.ipv4_mapped)
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
-
-
 async def _validate_mcp_server_url(
     url: str,
     *,
     allowed_hosts: Sequence[str],
     allow_private_addresses: bool,
 ) -> None:
-    parsed = urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise ACPProtocolError(-32602, f"Invalid MCP server URL: {url!r}")
     try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+        _scheme, host, port, _path, authority = parse_http_authority(url, label="MCP server URL")
     except ValueError as exc:
-        raise ACPProtocolError(-32602, f"Invalid MCP server URL port: {url!r}") from exc
-    host = parsed.hostname.lower()
-    if allowed_hosts and not match_allowed_host(parsed.netloc, allowed_hosts):
+        raise ACPProtocolError(-32602, str(exc)) from exc
+    if allowed_hosts and not match_allowed_host(authority, allowed_hosts):
         raise ACPProtocolError(-32602, f"MCP server host {host!r} is not in allowed_hosts")
-    if not allow_private_addresses:
-        if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
-            raise ACPProtocolError(-32602, f"MCP server host {host!r} is blocked by private-address policy")
-        try:
-            literal_addr = ipaddress.ip_address(host)
-        except ValueError:
-            literal_addr = None
-        if literal_addr is not None:
-            if _is_blocked_ip(literal_addr):
-                raise ACPProtocolError(-32602, f"MCP server IP {host!r} is blocked by private-address policy")
+    try:
+        resolvable_host = check_remote_host(
+            host,
+            allow_private=allow_private_addresses,
+            label="MCP server URL",
+        )
+        if resolvable_host is None:
             return
         try:
-            addr_infos = await run_sync(socket.getaddrinfo, host, port)
+            resolved_ips = await run_sync(resolve_os_host_ips, resolvable_host, port)
         except OSError as exc:
-            raise ACPProtocolError(-32602, f"MCP server host {host!r} could not be resolved") from exc
-        if not addr_infos:
-            raise ACPProtocolError(-32602, f"MCP server host {host!r} resolved to no addresses")
-        for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
-            raw_ip = str(sockaddr[0]).split("%", 1)[0]
-            try:
-                resolved_addr = ipaddress.ip_address(raw_ip)
-            except ValueError as exc:
-                raise ACPProtocolError(-32602, f"MCP server host {host!r} resolved to invalid IP {raw_ip!r}") from exc
-            if _is_blocked_ip(resolved_addr):
-                raise ACPProtocolError(
-                    -32602,
-                    f"MCP server host {host!r} resolved to blocked address {raw_ip!r}",
-                )
+            raise ValueError(f"MCP server host {host!r} could not be resolved") from exc
+        validate_resolved_ips(resolved_ips, host=resolvable_host, label="MCP server URL")
+    except ValueError as exc:
+        raise ACPProtocolError(-32602, str(exc)) from exc
 
 
 def _flatten_mcp_env(env_entries: Sequence[Mapping[str, str]], *, server_name: str) -> dict[str, str] | None:

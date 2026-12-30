@@ -1253,7 +1253,8 @@ def test_orchestrator_build_codegen_vite_and_native_branches(tmp_path: Path, mon
     done_event = threading.Event()
 
     class _FakeBundler:
-        is_dev_mode = True
+        def is_dev_mode(self) -> bool:
+            return True
 
         def __init__(self, _cfg: Any, dev_config: Any = None) -> None:
             self.dev_config = dev_config

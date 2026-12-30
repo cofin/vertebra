@@ -285,6 +285,8 @@ class ServerRunner:
                 if returned_env:
                     hook_env.update(returned_env)
             merged_env = {**os.environ, **hook_env, **self.env}
+            if self.env.get("GRANIAN_WORKERS_KILL_TIMEOUT") == "":
+                merged_env.pop("GRANIAN_WORKERS_KILL_TIMEOUT", None)
             self._process = subprocess.Popen(
                 self.cmd,
                 env=merged_env,

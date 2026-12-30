@@ -207,7 +207,9 @@ class JWTAuthBackendImpl:
             if self._jwks_verifier is not None:
                 principal = await self._jwks_verifier.verify_header(auth_val)
             else:
-                assert self._guard is not None
+                if self._guard is None:
+                    msg = "JWTAuthBackendImpl requires either jwks_verifier or guard"
+                    raise RuntimeError(msg)
                 principal = self._guard.verify_header(auth_val)
         except ValueError as exc:
             if self._raise_on_invalid and self._auth_error_cls is not None:

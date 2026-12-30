@@ -6,13 +6,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from alembic.autogenerate import produce_migrations, render_python_code
+from alembic.autogenerate import comparators, produce_migrations, render_python_code
 from alembic.ddl import impl as alembic_ddl_impl
 from alembic.ddl.impl import DefaultImpl
 from alembic.operations import Operations
 from alembic.operations.ops import AlterColumnOp, ModifyTableOps, UpgradeOps
 from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
-from alembic.util import PriorityDispatchResult
+from alembic.util import DispatchPriority, PriorityDispatchResult
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, insert, text
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import UserDefinedType
@@ -47,6 +47,7 @@ from vertebra.extensions.sqlalchemy.alembic import (
     compare_column_types,
     render_item,
 )
+from vertebra.extensions.sqlalchemy.alembic import hooks as alembic_hooks
 from vertebra.extensions.sqlalchemy.dialects import (
     SyncBigQueryDialect,
     SyncDatabricksDialect,
@@ -401,3 +402,55 @@ def test_spanner_alembic_impl_batches_ddl_in_exec_and_offline_sql() -> None:
     assert "Singers" in offline_sql
     assert ";" in offline_sql
     assert "COMMIT;" in offline_sql
+
+
+@pytest.mark.parametrize(
+    ("inspected_spec", "expected_modified"),
+    [
+        ("VECTOR(3)", False),
+        ("VECTOR(3, FLOAT32)", False),
+        ("VECTOR(32)", True),
+        ("VECTOR(13, FLOAT32)", True),
+        ("VECTOR(*, FLOAT32)", True),
+    ],
+)
+def test_alembic_vector_dim_boundary_and_hook_idempotency(
+    inspected_spec: str,
+    expected_modified: bool,
+) -> None:
+    """VECTOR dimension matching checks boundaries and register_alembic_hooks is idempotent."""
+
+    class _ReflectedVectorType(UserDefinedType[Any]):
+        cache_ok = True
+
+        def __init__(self, spec: str) -> None:
+            self._spec = spec
+
+        def get_col_spec(self, **kw: Any) -> str:
+            _ = kw
+            return self._spec
+
+    meta_type = Vector(3)
+    op = AlterColumnOp("docs", "embedding")
+    res = compare_column_types(
+        cast("Any", SimpleNamespace(dialect=cast("Any", SyncPostgreSQLDialect)())),
+        op,
+        None,
+        "docs",
+        "embedding",
+        Column("embedding", _ReflectedVectorType(inspected_spec)),
+        Column("embedding", meta_type),
+    )
+    assert res is PriorityDispatchResult.STOP
+    assert (op.modify_type is meta_type) is expected_modified
+
+    col_key = ("column", "default", DispatchPriority.FIRST)
+    tbl_key = ("table", "default", DispatchPriority.MEDIUM)
+    alembic_hooks.register_alembic_hooks()
+    alembic_hooks.register_alembic_hooks()
+    col_matches = [entry for entry in comparators._registry[col_key] if entry == (compare_column_types, "types")]
+    tbl_matches = [
+        entry for entry in comparators._registry[tbl_key] if entry == (alembic_hooks.compare_table_options, None)
+    ]
+    assert len(col_matches) == 1
+    assert len(tbl_matches) == 1

@@ -430,7 +430,7 @@ class RouteLabels:
         self._lock = threading.Lock()
         self._apps: tuple[Vertebra, ...] = ()
         self._labels: dict[int, str] = {}
-        self._unindexed: set[int] = set()
+        self._unindexed: frozenset[int] = frozenset()
         self._handler_count = 0
 
     def bind(self, app: "Vertebra") -> None:
@@ -472,8 +472,9 @@ class RouteLabels:
             label = self._labels.get(handler_id)
             if label is None:
                 if len(self._unindexed) >= self._MAX_UNINDEXED:
-                    self._unindexed.clear()
-                self._unindexed.add(handler_id)
+                    self._unindexed = frozenset((handler_id,))
+                else:
+                    self._unindexed = self._unindexed | {handler_id}
             return label
 
     def _load(
@@ -487,7 +488,7 @@ class RouteLabels:
             for handler_id, info in index.items():
                 labels[handler_id] = f"{info.method} {info.path}"
         self._labels = labels
-        self._unindexed.difference_update(labels.keys())
+        self._unindexed = self._unindexed - labels.keys()
         self._handler_count = sum(map(len, indexes)) if total_handlers is None else total_handlers
 
 

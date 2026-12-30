@@ -670,6 +670,23 @@ async def test_background_response_submits_before_running_tasks() -> None:
     assert decode_json(submitted[1].body) == {"mode": "async"}
     assert {k.lower(): v for k, v in submitted[1].headers}[b"x-fastpath"] == b"async"
 
+    class _Box:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+    encoded_outcome = _dispatch_special_return(
+        BackgroundResponse(
+            content={"box": _Box("ok")},
+            background=sync_task,
+            status_code=200,
+        ),
+        request_id=403,
+        submit=fake_submit,
+        type_encoders={_Box: lambda item: item.value},
+    )
+    assert encoded_outcome is True
+    assert decode_json(submitted[2].body) == {"box": "ok"}
+
 
 async def test_background_response_worker_app_and_route_middleware_runs_after_submit(
     caplog: pytest.LogCaptureFixture,

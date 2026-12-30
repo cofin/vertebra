@@ -424,6 +424,34 @@ class FakeRedisStreamClient:
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
         """Simulate execution of queue promotion and lease renewal scripts."""
         del numkeys
+        if "XACK" in script and "XADD" in script:
+            stream_key, dest_key, cancel_key = str(keys_and_args[0]), str(keys_and_args[1]), str(keys_and_args[2])
+            group, entry_id = str(keys_and_args[3]), str(keys_and_args[4])
+            maxlen_raw = int(keys_and_args[5]) if keys_and_args[5] else 0
+            acked = await self.xack(stream_key, group, entry_id)
+            if acked <= 0:
+                return None
+            field_args = keys_and_args[6:]
+            fields = {str(field_args[idx]): str(field_args[idx + 1]) for idx in range(0, len(field_args), 2)}
+            dest_id = await self.xadd(dest_key, fields, maxlen=maxlen_raw or None)
+            await self.xdel(stream_key, entry_id)
+            self._kv.pop(cancel_key, None)
+            return dest_id
+        if "XACK" in script and "ZADD" in script:
+            stream_key, scheduled_key, cancel_key = (
+                str(keys_and_args[0]),
+                str(keys_and_args[1]),
+                str(keys_and_args[2]),
+            )
+            group, entry_id = str(keys_and_args[3]), str(keys_and_args[4])
+            score, payload = float(keys_and_args[5]), str(keys_and_args[6])
+            acked = await self.xack(stream_key, group, entry_id)
+            if acked <= 0:
+                return 0
+            await self.zadd(scheduled_key, {payload: score})
+            await self.xdel(stream_key, entry_id)
+            self._kv.pop(cancel_key, None)
+            return 1
         if "XPENDING" in script and "XACK" in script:
             stream_key, cancel_key, group, consumer, entry_id = (
                 str(keys_and_args[0]),

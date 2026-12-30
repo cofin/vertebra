@@ -7,6 +7,8 @@ from contextvars import ContextVar
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, Self, overload
 
+import msgspec
+
 from vertebra.db.adapters.oracle.change_stream import (
     AsyncOracleChangeStreamSource,
     OracleChangeConfig,
@@ -260,6 +262,17 @@ class _OraclePoolBase[NativePoolT: _OraclePoolShape]:
         return base_kwargs, attr_overrides
 
 
+class _OracleRequestState(msgspec.Struct, frozen=True):
+    """Per-context immutable Oracle request state isolated via a per-driver `ContextVar`."""
+
+    last_out_binds: Any = None
+    last_piggyback_frame: bytes | None = None
+    pending_session_attrs: OracleSessionAttrs | None = None
+    query_session_attrs: OracleSessionAttrs | None = None
+    pending_txn_priority: str | None = None
+    session_context: dict[tuple[str, str], str] | None = None
+
+
 class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _OracleClientShape](
     CommonDriverMixin[OracleConfig]
 ):
@@ -273,21 +286,17 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 
     _client: ClientT
     _cursor_opts: dict[str, Any]
+    _default_pending_session_attrs: OracleSessionAttrs | None
     _in_transaction: bool
-    _last_out_binds: Any
-    _last_piggyback_frame: bytes | None
     _last_pipeline_outcomes: tuple[Any, ...]
     _lease_at_checkout: bool
     _native_pool: NativePoolT | None
-    _pending_session_attrs: OracleSessionAttrs | None
-    _pending_txn_priority: str | None
     _pipe_savepoint_seq: int
     _pipeline_active: bool
     _pool: PoolT | NativePoolT | None
     _pool_target: NativePoolT | None
-    _query_session_attrs: OracleSessionAttrs | None
+    _request_state_var: ContextVar[_OracleRequestState | None]
     _session_callback_ran: bool
-    _session_context: dict[tuple[str, str], str]
     _tx_events: list[str]
 
     def __init__(
@@ -303,21 +312,21 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         object.__setattr__(self, "_pool", pool)
         object.__setattr__(self, "_client", client)
         object.__setattr__(self, "_in_transaction", False)
-        object.__setattr__(self, "_session_context", {})
         initial_attrs = self.config.session_attrs()
-        object.__setattr__(
-            self,
-            "_pending_session_attrs",
+        default_pending = (
             initial_attrs
             if any((initial_attrs.client_identifier, initial_attrs.module, initial_attrs.action, initial_attrs.ecid))
-            else None,
+            else None
         )
-        object.__setattr__(self, "_last_piggyback_frame", None)
-        object.__setattr__(self, "_pending_txn_priority", None)
+        object.__setattr__(self, "_default_pending_session_attrs", default_pending)
+        object.__setattr__(
+            self,
+            "_request_state_var",
+            ContextVar(f"_oracle_request_state_{id(self)}", default=None),
+        )
         object.__setattr__(self, "_pipe_savepoint_seq", 0)
         object.__setattr__(self, "_pipeline_active", False)
         object.__setattr__(self, "_last_pipeline_outcomes", ())
-        object.__setattr__(self, "_last_out_binds", None)
         object.__setattr__(self, "_tx_events", [])
         features = self.config.driver_features
         object.__setattr__(
@@ -340,7 +349,106 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             None if (lease_at_checkout or self.config.session_callback is not None) else native_pool,
         )
         object.__setattr__(self, "_session_callback_ran", False)
-        object.__setattr__(self, "_query_session_attrs", None)
+
+    def _current_request_state(self) -> _OracleRequestState:
+        state = self._request_state_var.get()
+        if state is None:
+            return _OracleRequestState(pending_session_attrs=self._default_pending_session_attrs)
+        return state
+
+    def _update_request_state(self, **changes: Any) -> _OracleRequestState:
+        updated = msgspec.structs.replace(self._current_request_state(), **changes)
+        self._request_state_var.set(updated)
+        return updated
+
+    @property
+    def _last_out_binds(self) -> Any:
+        return self._current_request_state().last_out_binds
+
+    @_last_out_binds.setter
+    def _last_out_binds(self, value: Any) -> None:
+        self._update_request_state(last_out_binds=value)
+
+    @property
+    def _last_piggyback_frame(self) -> bytes | None:
+        return self._current_request_state().last_piggyback_frame
+
+    @_last_piggyback_frame.setter
+    def _last_piggyback_frame(self, value: bytes | None) -> None:
+        self._update_request_state(last_piggyback_frame=value)
+
+    @property
+    def _pending_session_attrs(self) -> OracleSessionAttrs | None:
+        return self._current_request_state().pending_session_attrs
+
+    @_pending_session_attrs.setter
+    def _pending_session_attrs(self, value: OracleSessionAttrs | None) -> None:
+        self._update_request_state(pending_session_attrs=value)
+
+    @property
+    def _query_session_attrs(self) -> OracleSessionAttrs | None:
+        return self._current_request_state().query_session_attrs
+
+    @_query_session_attrs.setter
+    def _query_session_attrs(self, value: OracleSessionAttrs | None) -> None:
+        self._update_request_state(query_session_attrs=value)
+
+    @property
+    def _pending_txn_priority(self) -> str | None:
+        return self._current_request_state().pending_txn_priority
+
+    @_pending_txn_priority.setter
+    def _pending_txn_priority(self, value: str | None) -> None:
+        self._update_request_state(pending_txn_priority=value)
+
+    @property
+    def _session_context(self) -> dict[tuple[str, str], str]:
+        state = self._request_state_var.get()
+        if state is None:
+            ctx: dict[tuple[str, str], str] = {}
+            self._request_state_var.set(
+                _OracleRequestState(
+                    pending_session_attrs=self._default_pending_session_attrs,
+                    session_context=ctx,
+                )
+            )
+            return ctx
+        if state.session_context is None:
+            ctx = {}
+            self._request_state_var.set(msgspec.structs.replace(state, session_context=ctx))
+            return ctx
+        return state.session_context
+
+    @_session_context.setter
+    def _session_context(self, value: dict[tuple[str, str], str]) -> None:
+        self._update_request_state(session_context=value)
+
+    def _track_session_context(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None,
+    ) -> None:
+        current = self._current_request_state().session_context
+        updated = dict(current) if current is not None else {}
+        OracleCore.track_session_context_sql(updated, sql, parameters)
+        self._update_request_state(session_context=updated)
+
+    def _set_session_context_entry(self, key: tuple[str, str], value: str) -> None:
+        current = self._current_request_state().session_context
+        updated = dict(current) if current is not None else {}
+        updated[key] = value
+        self._update_request_state(session_context=updated)
+
+    def _pop_session_context_entry(self, key: tuple[str, str]) -> None:
+        current = self._current_request_state().session_context
+        if current is None or key not in current:
+            return
+        updated = dict(current)
+        updated.pop(key, None)
+        self._update_request_state(session_context=updated)
+
+    def _clear_session_context(self) -> None:
+        self._update_request_state(session_context={})
 
     @property
     def out_binds(self) -> Any:
@@ -397,7 +505,8 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         ecid: str | None = None,
     ) -> None:
         """Queue updated session tracing attributes to be piggybacked onto the next SQL round-trip."""
-        prev = self._pending_session_attrs
+        state = self._current_request_state()
+        prev = state.pending_session_attrs
         merged = OracleSessionAttrs(
             client_identifier=client_identifier
             if client_identifier is not None
@@ -406,8 +515,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             action=action if action is not None else (prev.action if prev else None),
             ecid=ecid if ecid is not None else (prev.ecid if prev else None),
         )
-        object.__setattr__(self, "_pending_session_attrs", merged)
-        prev_query = self._query_session_attrs
+        prev_query = state.query_session_attrs
         merged_query = OracleSessionAttrs(
             client_identifier=client_identifier
             if client_identifier is not None
@@ -416,7 +524,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
             action=action if action is not None else (prev_query.action if prev_query else None),
             ecid=ecid if ecid is not None else (prev_query.ecid if prev_query else None),
         )
-        object.__setattr__(self, "_query_session_attrs", merged_query)
+        self._update_request_state(pending_session_attrs=merged, query_session_attrs=merged_query)
         active = self._get_pinned_lease() or (self._client if self._pool is None else None)
         if active is not None and (self.config.session_callback is None or self._session_callback_ran):
             active.set_session_attrs(
@@ -472,11 +580,11 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         return typed_entry
 
     def _apply_pending_session_attrs(self, client: ClientT) -> None:
-        if self._pending_session_attrs is None:
+        state = self._current_request_state()
+        if state.pending_session_attrs is None:
             return
-        attrs = self._pending_session_attrs
-        object.__setattr__(self, "_pending_session_attrs", None)
-        object.__setattr__(self, "_query_session_attrs", None)
+        attrs = state.pending_session_attrs
+        self._update_request_state(pending_session_attrs=None, query_session_attrs=None)
         if any((attrs.client_identifier, attrs.module, attrs.action, attrs.ecid)):
             client.set_session_attrs(
                 client_identifier=attrs.client_identifier,
@@ -499,22 +607,24 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 
     def _finish_non_pooled_session_callback(self) -> None:
         object.__setattr__(self, "_session_callback_ran", True)
-        object.__setattr__(self, "_pending_session_attrs", self._query_session_attrs)
-        object.__setattr__(self, "_query_session_attrs", None)
+        self._update_request_state(
+            pending_session_attrs=self._current_request_state().query_session_attrs,
+            query_session_attrs=None,
+        )
 
     def _prepare_pool_acquire_attrs(self) -> OracleSessionAttrs | None:
+        state = self._current_request_state()
         if self.config.session_callback is not None and isinstance(self._pool, _OraclePoolBase):
-            attrs = self._query_session_attrs
+            attrs = state.query_session_attrs
         else:
-            attrs = self._pending_session_attrs
-        object.__setattr__(self, "_pending_session_attrs", None)
-        object.__setattr__(self, "_query_session_attrs", None)
+            attrs = state.pending_session_attrs
+        self._update_request_state(pending_session_attrs=None, query_session_attrs=None)
         return attrs
 
     def _capture_piggyback(self, client: ClientT) -> None:
         frame = client.last_piggyback_frame
         if frame is not None:
-            object.__setattr__(self, "_last_piggyback_frame", bytes(frame))
+            self._last_piggyback_frame = bytes(frame)
 
     def _finalize_suspended_dml(
         self,
@@ -522,10 +632,10 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         parameters: Sequence[Any] | Mapping[str, Any] | None,
         result: Any,
     ) -> tuple[int, Any]:
-        OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+        self._track_session_context(sql, parameters)
         object.__setattr__(self, "_in_transaction", False)
         self._tx_events.append("SUSPEND_SESSIONLESS")
-        object.__setattr__(self, "_last_out_binds", result.out_binds)
+        self._last_out_binds = result.out_binds
         return int(result.rowcount), result.lastrowid
 
     def _validate_load_from_arrow_args(
@@ -842,16 +952,16 @@ class SyncOracleDriver(
         normalized = _normalize_txn_priority(priority)
         pinned = self._get_pinned_lease()
         if pinned is not None:
-            object.__setattr__(self, "_pending_txn_priority", None)
+            self._pending_txn_priority = None
             _call_client_hook(pinned, "set_transaction_priority", normalized)
             return
         if self._pool is None:
-            object.__setattr__(self, "_pending_txn_priority", None)
+            self._pending_txn_priority = None
             self._ensure_non_pooled_session_callback()
             self._apply_pending_session_attrs(self._client)
             _call_client_hook(self._client, "set_transaction_priority", normalized)
             return
-        object.__setattr__(self, "_pending_txn_priority", normalized)
+        self._pending_txn_priority = normalized
 
     def begin(self) -> None:
         """Begin an explicit Oracle transaction and pin the connection lease in a guarded `ContextVar`."""
@@ -1015,7 +1125,7 @@ class SyncOracleDriver(
         )
         self.execute(sql, params)
         attribute = config.setting_name.rsplit(".", 1)[-1]
-        self._session_context[(namespace, attribute)] = str(tenant_value)
+        self._set_session_context_entry((namespace, attribute), str(tenant_value))
         return str(tenant_value)
 
     def exit_tenant_scope(
@@ -1038,11 +1148,11 @@ class SyncOracleDriver(
             self.evict_connection()
             raise
         attribute = config.setting_name.rsplit(".", 1)[-1]
-        self._session_context.pop((namespace, attribute), None)
+        self._pop_session_context_entry((namespace, attribute))
 
     def evict_connection(self) -> None:
         """Permanently evict or close the active physical session so tainted tenant state is never reused."""
-        self._session_context.clear()
+        self._clear_session_context()
         self._in_transaction = False
         entry = self._pop_pinned_entry()
         if entry is not None:
@@ -1073,7 +1183,7 @@ class SyncOracleDriver(
             )
             self._last_out_binds = out_values
             if touches:
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
             return rowcount, lastrowid
 
         out_binds = kwargs.get("out_binds")
@@ -1263,7 +1373,7 @@ class SyncOracleDriver(
         if force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS:
             coerced = OracleCore.coerce_parameters(parameters, features=self.config.driver_features)
             with self._checkout_client() as active_client:
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
                 effective_batch = int(batch_size) if batch_size is not None and batch_size > 0 else 8192
                 raw_cursor: Any = active_client.query_arrow(
                     sql,
@@ -1519,7 +1629,7 @@ class SyncOracleDriver(
         if self._pending_txn_priority is None:
             return
         priority = self._pending_txn_priority
-        object.__setattr__(self, "_pending_txn_priority", None)
+        self._pending_txn_priority = None
         _call_client_hook(client, "set_transaction_priority", priority)
 
     def _execute_query_with_out_binds(
@@ -1534,7 +1644,7 @@ class SyncOracleDriver(
             cur.execute(sql, parameters, out_binds=out_binds)
             self._last_out_binds = cur.out_binds
             if getattr(cur, "touches_session_context", False):
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
             rows = cur.fetchall()
             names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
             return rows, names
@@ -1935,16 +2045,16 @@ class AsyncOracleDriver(
         normalized = _normalize_txn_priority(priority)
         pinned = self._get_pinned_lease()
         if pinned is not None:
-            object.__setattr__(self, "_pending_txn_priority", None)
+            self._pending_txn_priority = None
             await _call_client_hook(pinned, "set_transaction_priority", normalized)
             return
         if self._pool is None:
-            object.__setattr__(self, "_pending_txn_priority", None)
+            self._pending_txn_priority = None
             await self._ensure_non_pooled_session_callback()
             self._apply_pending_session_attrs(self._client)
             await _call_client_hook(self._client, "set_transaction_priority", normalized)
             return
-        object.__setattr__(self, "_pending_txn_priority", normalized)
+        self._pending_txn_priority = normalized
 
     async def begin(self) -> None:
         """Begin an explicit asynchronous Oracle transaction and pin the connection lease in a guarded `ContextVar`."""
@@ -2108,7 +2218,7 @@ class AsyncOracleDriver(
         )
         await self.execute(sql, params)
         attribute = config.setting_name.rsplit(".", 1)[-1]
-        self._session_context[(namespace, attribute)] = str(tenant_value)
+        self._set_session_context_entry((namespace, attribute), str(tenant_value))
         return str(tenant_value)
 
     async def exit_tenant_scope(
@@ -2131,11 +2241,11 @@ class AsyncOracleDriver(
             await self.evict_connection()
             raise
         attribute = config.setting_name.rsplit(".", 1)[-1]
-        self._session_context.pop((namespace, attribute), None)
+        self._pop_session_context_entry((namespace, attribute))
 
     async def evict_connection(self) -> None:
         """Permanently evict or close the active asynchronous physical session so tainted tenant state is never reused."""
-        self._session_context.clear()
+        self._clear_session_context()
         self._in_transaction = False
         entry = self._pop_pinned_entry()
         if entry is not None:
@@ -2166,7 +2276,7 @@ class AsyncOracleDriver(
             )
             self._last_out_binds = out_values
             if touches:
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
             return rowcount, lastrowid
 
         out_binds = kwargs.get("out_binds")
@@ -2369,7 +2479,7 @@ class AsyncOracleDriver(
         if force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS:
             coerced = OracleCore.coerce_parameters(parameters, features=self.config.driver_features)
             async with self._checkout_client() as active_client:
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
                 effective_batch = int(batch_size) if batch_size is not None and batch_size > 0 else 8192
                 raw_cursor: Any = await active_client.query_arrow(
                     sql,
@@ -2631,7 +2741,7 @@ class AsyncOracleDriver(
         if self._pending_txn_priority is None:
             return
         priority = self._pending_txn_priority
-        object.__setattr__(self, "_pending_txn_priority", None)
+        self._pending_txn_priority = None
         await _call_client_hook(client, "set_transaction_priority", priority)
 
     async def _execute_query_with_out_binds(
@@ -2646,7 +2756,7 @@ class AsyncOracleDriver(
             await cur.execute(sql, parameters, out_binds=out_binds)
             self._last_out_binds = cur.out_binds
             if getattr(cur, "touches_session_context", False):
-                OracleCore.track_session_context_sql(self._session_context, sql, parameters)
+                self._track_session_context(sql, parameters)
             rows = await cur.fetchall()
             names = tuple(str(col[0]) for col in cur.description) if cur.description else ()
             return rows, names

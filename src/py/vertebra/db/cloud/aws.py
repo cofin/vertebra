@@ -188,7 +188,9 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             if cached is not None:
                 return cached
         region = self.region
-        assert region is not None
+        if region is None:
+            msg = "AWS region is required before resolving credentials"
+            raise ImproperConfigurationError(msg)
         creds = _resolve_aws_credentials(
             self.access_key_id,
             self.secret_access_key,
@@ -207,7 +209,9 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
 
     def _mint_sigv4_snapshot(self, now_ts: float, force_refresh: bool = False) -> TokenSnapshot:
         region = self.region
-        assert region is not None
+        if region is None:
+            msg = "AWS region is required before minting a SigV4 token"
+            raise ImproperConfigurationError(msg)
         creds = self._resolve_cached_credentials(now_ts, force_refresh=force_refresh)
         host_header, service, action, db_user = self._sigv4_params()
         token = _sign_sigv4_presigned_token(
@@ -583,7 +587,9 @@ class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
     @property
     def ca_pem(self) -> str:
         """Return the active Root CA PEM bundle (`aws_rds_root_ca_pem()` by default)."""
-        assert self._ca_pem is not None
+        if self._ca_pem is None:
+            msg = "AWS RDS CA PEM bundle is not initialized"
+            raise RuntimeError(msg)
         return self._ca_pem
 
     def connection_kwargs(self, *, database: str | None = None, **overrides: Any) -> dict[str, Any]:

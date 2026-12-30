@@ -58,7 +58,7 @@ class AsyncServerDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional protocol version identifier emitted as ``protocolVersion``."""
 
 
-class AsyncOperationDef(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class AsyncOperationDef(msgspec.Struct, frozen=True, kw_only=True):
     """AsyncAPI 3.1.0 operation definition binding a ``send`` or ``receive`` action to a channel."""
 
     action: Literal["send", "receive"]

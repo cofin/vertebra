@@ -2,10 +2,12 @@
 
 import io
 import logging
+import logging.config
 import sys
+import unittest._log
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -651,3 +653,40 @@ def test_deduplicated_formatters_and_log_handler_preserve_exact_output() -> None
     assert "span_id=span-456" in plain_bytes
     assert 'user_note="hello world"' in plain_bytes
     assert "ValueError: boom" in plain_bytes
+
+
+def test_extract_litestar_formatter_falls_back_to_litestar_logger_and_detaches_containers() -> None:
+    """When logging_config is None, inspect litestar logger handlers while skipping internal handlers."""
+    litestar_logger = logging.getLogger("litestar")
+    original_handlers = list(litestar_logger.handlers)
+    null_handler = logging.NullHandler()
+    capturing_cls = cast("Any", unittest._log)._CapturingHandler
+    unittest_handler = capturing_cls()
+    custom_handler = logging.StreamHandler(io.StringIO())
+    custom_handler.setFormatter(logging.Formatter("V3:%(levelname)s:%(message)s"))
+    try:
+        litestar_logger.handlers = [null_handler, unittest_handler, custom_handler]
+        formatter = LoggingConfig.extract_litestar_formatter(None)
+        assert formatter is not None
+        assert formatter({"level": "INFO", "message": "ready"}) == "V3:INFO:ready"
+    finally:
+        litestar_logger.handlers = original_handlers
+
+    base_cfg = logging.config.BaseConfigurator({"version": 1})
+    conv_formatters = logging.config.ConvertingDict(
+        {
+            "standard": logging.config.ConvertingDict(
+                {
+                    "format": "%(levelname)s|%(message)s",
+                    "stream": io.TextIOWrapper(io.BytesIO()),
+                    "tags": logging.config.ConvertingList(["a", "b"]),
+                    "pair": logging.config.ConvertingTuple(("x", "y")),
+                }
+            )
+        }
+    )
+    cast("Any", conv_formatters).configurator = base_cfg
+    cast("Any", conv_formatters["standard"]).configurator = base_cfg
+    detached = LoggingConfig.extract_litestar_formatter(SimpleNamespace(formatters=conv_formatters))
+    assert detached is not None
+    assert detached({"level": "WARNING", "message": "ok"}) == "WARNING|ok"

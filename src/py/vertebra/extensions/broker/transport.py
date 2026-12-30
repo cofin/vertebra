@@ -612,7 +612,8 @@ class _BaseBrokerTransport:
         resolved_partition = partition
         discovered_partition = False
         if resolved_partition is None and effective_bind_key is not None and self._native.partition_count() > 0:
-            resolved_partition = self._partitions.get(effective_bind_key)
+            with self._lock:
+                resolved_partition = self._partitions.get(effective_bind_key)
             if resolved_partition is None:
                 resolved_partition = self._native.lookup_partition(bind_hash)
                 discovered_partition = resolved_partition is not None

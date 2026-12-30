@@ -659,7 +659,7 @@ def _resolve_pool_broker_target(broker: object) -> PoolBrokerTransport:
     if (
         callable(getattr(broker, "acquire", None))
         and callable(getattr(broker, "quarantine", None))
-        and isinstance(broker, SyncBrokerLeaseSource)
+        and isinstance(broker, (SyncBrokerLeaseSource, AsyncBrokerLeaseSource))
     ):
         return cast("PoolBrokerTransport", broker)
     msg = (

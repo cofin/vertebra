@@ -87,8 +87,24 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
 
     if hasattr(app_config, "dependencies") and isinstance(app_config.dependencies, dict):
         di_mod = import_optional("litestar.di")
+        provider_cls = getattr(di_mod, "Provider", None) if di_mod is not None else None
         provide_cls = getattr(di_mod, "Provide", None) if di_mod is not None else None
-        if provide_cls is not None:
+        if provider_cls is not None:
+            dependency_scopes = getattr(app_config, "dependency_scopes", None)
+            scope: Any = dependency_scopes[0] if dependency_scopes else "app"
+            app_config.dependencies["mcp_registry"] = provider_cls(
+                lambda: plugin.mcp_registry,
+                key="mcp_registry",
+                scope=scope,
+                sync_to_thread=False,
+            )
+            app_config.dependencies["agent_runtime"] = provider_cls(
+                lambda: plugin.runtime,
+                key="agent_runtime",
+                scope=scope,
+                sync_to_thread=False,
+            )
+        elif provide_cls is not None:
             app_config.dependencies["mcp_registry"] = provide_cls(
                 lambda: plugin.mcp_registry,
                 sync_to_thread=False,

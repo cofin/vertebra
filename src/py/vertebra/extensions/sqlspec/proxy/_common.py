@@ -1,8 +1,10 @@
 """SQLSpec broker framing, projection and error mapping."""
 
+import inspect
 import os
-from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+import types
+from collections.abc import Buffer, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin
 
 import msgspec
 import sqlspec.exceptions as sqlspec_exceptions
@@ -47,10 +49,68 @@ __all__ = (
     "_BaseProxyDriverMixin",
     "_BaseProxySessionContext",
     "_Projection",
+    "_detect_transport_mode",
     "_raise_for_error",
     "_unwrap_typed_value",
     "_validate_rpc_response",
 )
+
+
+_RAW_BUFFER_TYPES: tuple[type[Any], ...] = (bytes, bytearray, memoryview, Buffer)
+_RAW_BUFFER_NAMES: frozenset[str] = frozenset(
+    {
+        "bytes",
+        "bytearray",
+        "memoryview",
+        "Buffer",
+        "builtins.bytes",
+        "builtins.bytearray",
+        "builtins.memoryview",
+        "collections.abc.Buffer",
+        "typing_extensions.Buffer",
+    }
+)
+
+
+def _strip_annotated_str(raw: str) -> str:
+    text = raw.strip().strip("'\"")
+    for prefix in ("Annotated[", "typing.Annotated[", "typing_extensions.Annotated["):
+        if text.startswith(prefix) and text.endswith("]"):
+            inner = text[len(prefix) : -1]
+            return inner.split(",", 1)[0].strip().strip("'\"")
+    return text
+
+
+def _is_raw_buffer_annotation(ann: Any) -> bool:
+    if isinstance(ann, str):
+        parts = [_strip_annotated_str(part) for part in ann.split("|") if part.strip()]
+        return bool(parts) and all(part in _RAW_BUFFER_NAMES for part in parts)
+    origin = get_origin(ann)
+    while origin is Annotated:
+        args = get_args(ann)
+        if not args:
+            return False
+        ann = args[0]
+        origin = get_origin(ann)
+    if origin in (Union, types.UnionType):
+        args = get_args(ann)
+        return bool(args) and all(_is_raw_buffer_annotation(arg) for arg in args)
+    return ann in _RAW_BUFFER_TYPES
+
+
+def _detect_transport_mode(transport: Callable[[Any], Any]) -> Literal["rpc", "raw"]:
+    """Infer whether a callable transport expects raw msgpack bytes or a `BrokerRPCRequest`."""
+    is_builtin = isinstance(transport, (types.BuiltinFunctionType, types.BuiltinMethodType))
+    try:
+        params = list(inspect.signature(transport).parameters.values())
+    except (TypeError, ValueError):
+        return "raw" if is_builtin else "rpc"
+    if not params:
+        return "rpc"
+    ann = params[0].annotation
+    if ann is inspect.Parameter.empty:
+        return "raw" if is_builtin else "rpc"
+    return "raw" if _is_raw_buffer_annotation(ann) else "rpc"
 
 
 class _Projection(msgspec.Struct, frozen=True, kw_only=True):
@@ -260,6 +320,7 @@ class _BaseProxyDriverMixin:
         pool_name: str,
         statement_config: Any,
         driver_features: dict[str, Any] | None,
+        transport_mode: Literal["rpc", "raw"] | None = None,
     ) -> tuple[StatementConfig, dict[str, Any], Any, Any]:
         """Resolve transport, broker, statement config, and driver features before super().__init__."""
         driver = cast("Any", self)
@@ -272,7 +333,7 @@ class _BaseProxyDriverMixin:
         elif callable(provider):
             driver.provider = None
             driver._transport_fn = provider
-            driver._transport_mode = None
+            driver._transport_mode = transport_mode if transport_mode is not None else _detect_transport_mode(provider)
             resolved_broker = broker
             upstream_cfg = None
         else:
@@ -675,14 +736,14 @@ class _BaseProxyDriverMixin:
     ) -> Any:
         """Decode a VTBARROW SHM segment into an Arrow Table or ArrowCursor."""
         cursor = cls._read_arrow_shm_cursor(shm_name, byte_len, row_count, columns)
-        pa = import_optional("pyarrow")
-        if pa is not None:
-            return cursor.to_arrow_table()
-        return ArrowCursor(
-            bytes(cursor.buffer_view()),
-            rows=[tuple(r.get(c) for c in columns) for r in cursor.to_pylist()],
-            columns=columns,
-        )
+        with cursor:
+            pa = import_optional("pyarrow")
+            if pa is not None:
+                return cursor.to_arrow_table()
+            with cursor.buffer_view() as view:
+                payload = bytes(view)
+            rows = [tuple(r.get(c) for c in columns) for r in cursor.to_pylist()]
+        return ArrowCursor(payload, rows=rows, columns=columns)
 
     @staticmethod
     def _read_arrow_ipc_table(ipc_bytes: bytes, row_count: int, columns: Sequence[str]) -> Any:

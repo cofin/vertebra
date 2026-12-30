@@ -287,13 +287,13 @@ def _serialize_acp_service(service: ACPService) -> dict[str, Any]:
     return {
         "path": service.config.path,
         "agentInfo": agent_info,
-        "capabilities": to_json_builtins(service._capabilities_payload()),
+        "capabilities": to_json_builtins(service.capabilities),
         "requireAuthentication": service.config.require_authentication,
         "enableHttpTransport": service.config.enable_http_transport,
         "availableModels": list(service.config.available_models),
         "authMethods": to_json_builtins(service.config.auth_methods),
-        "modes": to_json_builtins(service._available_modes()),
-        "commands": to_json_builtins(service._available_commands()),
+        "modes": to_json_builtins(service.available_modes),
+        "commands": to_json_builtins(service.available_commands),
     }
 
 

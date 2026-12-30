@@ -2266,3 +2266,44 @@ async def test_fused_session_delegates_custom_rollback_and_reset_hooks(mode: Lit
         assert events == [("rollback", True), ("should_reset", True)]
     finally:
         await settle(mode, cfg.close())
+
+
+async def test_create_driver_retains_shared_refcount_and_closes_atomically(
+    mode: Literal["sync", "async"],
+    tmp_path: Path,
+) -> None:
+    """`create_driver()` retains shared-pool refcount and concurrent `close()` decrements at most once."""
+    db_file = tmp_path / f"create_driver_refcount_{mode}.sqlite"
+    cfg_cls: Any = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
+    cfg: Any = cfg_cls(database=str(db_file), share_pool=True)
+    driver: Any = cfg.create_driver()
+    shared = driver.connection
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
+
+    dropped: Any = cfg.create_driver()
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 3
+    del dropped
+    gc.collect()
+    if mode == "async":
+        await asyncio.sleep(0)
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
+
+    await settle(mode, cfg.close_pool())
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 1
+
+    if mode == "sync":
+        barrier = threading.Barrier(2)
+
+        def _close_worker() -> None:
+            barrier.wait()
+            driver.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_close_worker)
+            f2 = pool.submit(_close_worker)
+            f1.result()
+            f2.result()
+    else:
+        await asyncio.gather(driver.close(), driver.close())
+
+    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0

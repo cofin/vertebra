@@ -1560,6 +1560,7 @@ class _BaseTestClient:
                 before_send_ctx=effective_ctx if effective_ctx.before_send else None,
                 request=request if effective_ctx.before_send else None,
                 on_status=lambda code: status_box.__setitem__(0, code),
+                type_encoders=effective_ctx.type_encoders,
             )
             if outcome is True:
                 return _CapturedDirectResult(

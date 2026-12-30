@@ -4484,3 +4484,125 @@ def test_duckdb_live_like_escape_contains(needle: str, expected_labels: list[str
             assert [row[0] for row in cursor.fetchall()] == expected_labels
     finally:
         wrapper.close()
+
+
+@pytest.mark.parametrize("dialect", ["googlesql", "spangres"])
+def test_spanner_time_trunc_sql_with_tzname(dialect: Literal["googlesql", "spangres"]) -> None:
+    """Verify Spanner time_trunc_sql parses string TimeField values even when tzname is provided."""
+    from vertebra.extensions.django.db.backends.spanner.base import SpannerOperations
+
+    conn = cast("Any", SimpleNamespace(dialect=dialect, timezone_name="UTC"))
+    ops = SpannerOperations(conn)
+    sql, params = ops.time_trunc_sql("hour", "start_time", [], tzname="America/New_York")
+    if dialect == "spangres":
+        assert "CAST(('1970-01-01 ' || CAST(start_time AS text)) AS timestamptz)" in sql
+        assert "AT TIME ZONE %s" in sql
+        assert params == ("hour", "America/New_York")
+    else:
+        assert "PARSE_TIMESTAMP('%H:%M:%E*S', CAST(start_time AS STRING))" in sql
+        assert sql == "TIMESTAMP_TRUNC(PARSE_TIMESTAMP('%H:%M:%E*S', CAST(start_time AS STRING)), HOUR, %s)"
+        assert params == ("America/New_York",)
+
+
+def test_oracle_quote_name_iso_week_day_and_standalone_indexes() -> None:
+    """Verify Oracle preserves quoted lowercase identifiers, uses locale-independent ISO weekday, and lists indexes."""
+    from vertebra.extensions.django.db.backends.oracle.base import _OracleIntrospection, _OracleOperations
+
+    ops = _OracleOperations(cast("Any", SimpleNamespace()))
+    assert ops.quote_name('"my_lower"') == '"my_lower"'
+    assert ops.quote_name("my_table") == '"MY_TABLE"'
+    assert ops.quote_name('a"b') == '"A""B"'
+    assert ops.date_extract_sql("iso_week_day", "created_at", []) == (
+        "(TRUNC(created_at) - TRUNC(created_at, 'IW') + 1)",
+        (),
+    )
+    assert ops.date_extract_sql("iso_week_day", "COALESCE(created_at, %s)", ["fallback"]) == (
+        "(TRUNC(COALESCE(created_at, %s)) - TRUNC(COALESCE(created_at, %s), 'IW') + 1)",
+        ("fallback", "fallback"),
+    )
+
+    class _IndexCursor:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any]] = []
+
+        def execute(self, query: str, params: Any = None) -> None:
+            self.calls.append((query, params))
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            if len(self.calls) == 1:
+                return [("PK_ORDERS", "P", "ID", None, None)]
+            return [
+                ("IDX_ORDERS_SKU", "NORMAL", "UNIQUE", "SKU", "ASC"),
+                ("IDX_ORDERS_SKU", "NORMAL", "UNIQUE", "CREATED_AT", "DESC"),
+            ]
+
+    introspection = _OracleIntrospection(cast("Any", SimpleNamespace()))
+    cursor = _IndexCursor()
+    constraints = introspection.get_constraints(cursor, "orders")
+    assert constraints["pk_orders"]["primary_key"] is True
+    assert constraints["idx_orders_sku"]["index"] is True
+    assert constraints["idx_orders_sku"]["unique"] is False
+    assert constraints["idx_orders_sku"]["columns"] == ["sku", "created_at"]
+    assert constraints["idx_orders_sku"]["orders"] == ["ASC", "DESC"]
+
+
+def test_postgres_sequence_reset_escaping_and_standalone_indexes() -> None:
+    """Verify PostgreSQL escapes single quotes in sequence resets and includes standalone indexes."""
+    from vertebra.extensions.django.db.backends.postgresql.base import _PostgreSQLIntrospection, _PostgreSQLOperations
+
+    ops = _PostgreSQLOperations(cast("Any", SimpleNamespace()))
+    stmts = ops.sequence_reset_by_name_sql(no_style(), [{"table": "user's_orders", "column": "id'col"}])
+    assert "pg_get_serial_sequence('\"user''s_orders\"', 'id''col')" in stmts[0]
+
+    class _PgIndexCursor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute(self, _query: str, _params: Any = None) -> None:
+            self.calls += 1
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            if self.calls == 1:
+                return [("orders_pkey", "p", ["id"], None, None)]
+            return [
+                ("orders_pkey", ["id"], ["ASC"], True, True, "btree", None),
+                ("idx_orders_created", ["created_at"], ["DESC"], False, False, "btree", None),
+            ]
+
+    constraints = _PostgreSQLIntrospection(cast("Any", SimpleNamespace())).get_constraints(_PgIndexCursor(), "orders")
+    assert constraints["orders_pkey"]["primary_key"] is True
+    assert constraints["idx_orders_created"]["index"] is True
+    assert constraints["idx_orders_created"]["unique"] is False
+    assert constraints["idx_orders_created"]["columns"] == ["created_at"]
+    assert constraints["idx_orders_created"]["orders"] == ["DESC"]
+    assert constraints["idx_orders_created"]["type"] == "idx"
+
+
+def test_mysql_get_constraints_includes_standalone_indexes() -> None:
+    """Verify MySQL get_constraints includes standalone indexes from information_schema.statistics."""
+    from vertebra.extensions.django.db.backends.mysql.base import _MySQLIntrospection
+
+    class _MySqlIndexCursor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def execute(self, _query: str, _params: Any = None) -> None:
+            self.calls += 1
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            if self.calls == 1:
+                return [("PRIMARY", "PRIMARY KEY", "id", None, None)]
+            return [
+                ("PRIMARY", 0, "id", "A", "BTREE"),
+                ("idx_orders_sku", 0, "sku", "D", "BTREE"),
+            ]
+
+    constraints = _MySQLIntrospection(cast("Any", SimpleNamespace())).get_constraints(_MySqlIndexCursor(), "orders")
+    assert constraints["PRIMARY"]["primary_key"] is True
+    assert constraints["PRIMARY"]["index"] is True
+    assert constraints["PRIMARY"]["orders"] == ["ASC"]
+    assert constraints["idx_orders_sku"]["index"] is True
+    assert constraints["idx_orders_sku"]["unique"] is True
+    assert constraints["idx_orders_sku"]["columns"] == ["sku"]
+    assert constraints["idx_orders_sku"]["orders"] == ["DESC"]
+    assert constraints["idx_orders_sku"]["type"] == "idx"

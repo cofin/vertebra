@@ -138,10 +138,8 @@ def map_native_database_exception(exc: BaseException) -> Exception | None:
         return DialectNotSupportedError(message)
 
     if isinstance(exc, NativeOperationalError) or "timeout" in lower or "deadline" in lower:
-        if any(token in lower for token in ("timeout", "timed out", "deadline", "1205", "57014")):
+        if any(token in lower for token in ("timeout", "timed out", "deadline", "1205")):
             return QueryTimeoutError(message)
-        if "deadlock" in lower:
-            return DeadlockError(message)
         if any(token in lower for token in ("connection", "refused", "unreachable", "reset by peer")):
             return DatabaseConnectionError(message)
         return OperationalError(message)
@@ -154,7 +152,7 @@ def map_native_database_exception(exc: BaseException) -> Exception | None:
     if isinstance(exc, (BigQueryError, SpannerError, GoogleCloudError)) or is_google_api_exception(exc):
         if "ALREADY_EXISTS" in code_str or "already exists" in lower:
             return UniqueViolationError(message)
-        if "DEADLINE_EXCEEDED" in code_str or "timeout" in lower:
+        if "DEADLINE_EXCEEDED" in code_str:
             return QueryTimeoutError(message)
         if "PERMISSION_DENIED" in code_str or "UNAUTHENTICATED" in code_str:
             return PermissionDeniedError(message)

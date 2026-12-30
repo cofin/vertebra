@@ -495,11 +495,25 @@ class DatabaseRegistry:
         )
 
     async def aclose(self) -> None:
-        """Snapshot and clear cached alias drivers under the lock, then close them outside the lock."""
+        """Snapshot and clear cached alias, shared, and dialer entries plus key locks, then close outside the lock."""
         with self._lock:
-            drivers: list[Any] = [*self._drivers.values(), *self._sync_drivers.values()]
+            drivers: list[Any] = [
+                *self._drivers.values(),
+                *self._sync_drivers.values(),
+                *self._shared_sync_drivers.values(),
+                *self._shared_async_drivers_no_loop.values(),
+                *self._shared_dialers.values(),
+            ]
+            for loop_cache in self._shared_async_drivers.values():
+                drivers.extend(loop_cache.values())
             self._drivers.clear()
             self._sync_drivers.clear()
+            self._shared_sync_drivers.clear()
+            self._shared_async_drivers.clear()
+            self._shared_async_drivers_no_loop.clear()
+            self._shared_dialers.clear()
+            self._key_locks.clear()
+            self._loop_key_locks.clear()
         closed_ids: set[int] = set()
         first_error: Exception | None = None
         for driver in drivers:

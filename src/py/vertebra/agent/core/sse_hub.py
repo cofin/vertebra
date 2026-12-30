@@ -517,7 +517,9 @@ class HubStreamBroker(SseStreamBroker):
         if self._closed and not self._outbox:
             return
         store = self.shared_store
-        assert store is not None
+        if store is None:
+            msg = "Shared store must be configured before starting SSE writer"
+            raise RuntimeError(msg)
         loop = asyncio.get_running_loop()
         writer = self._writer
         if writer is None or writer.done() or writer.get_loop() is not loop:
@@ -530,15 +532,18 @@ class HubStreamBroker(SseStreamBroker):
             self._drained.clear()
         _RELAY.ensure(store, self.key_prefix)
         wake = self._wake
-        assert wake is not None
+        if wake is None:
+            msg = "SSE writer wake event was not initialized"
+            raise RuntimeError(msg)
         wake.set()
 
     async def _write(self) -> None:
         """Append queued entries to the shared log in order per topic, then apply them with the store sequence."""
         store = self.shared_store
         wake = self._wake
-        assert store is not None
-        assert wake is not None
+        if store is None or wake is None:
+            msg = "SSE writer requires shared_store and wake event"
+            raise RuntimeError(msg)
         while True:
             chains: dict[str, list[_LogEntry]] = {}
             with self._lock:

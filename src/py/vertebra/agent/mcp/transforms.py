@@ -760,19 +760,25 @@ def _make_transformed_tool_callable(
     return _wrapper
 
 
+def _compile_uri_template(uri_template: str) -> tuple[re.Pattern[str], tuple[str, ...]]:
+    """Compile a URI template into a regex pattern and parameter names with escaped literals."""
+    parts: list[str] = ["^"]
+    param_names: list[str] = []
+    last_end = 0
+    for match in _TEMPLATE_VARIABLE.finditer(uri_template):
+        parts.append(re.escape(uri_template[last_end : match.start()]))
+        parts.append(r"([^/]+)")
+        param_names.append(match.group(1))
+        last_end = match.end()
+    parts.append(re.escape(uri_template[last_end:]))
+    parts.append("$")
+    return re.compile("".join(parts)), tuple(param_names)
+
+
 def _compile_templates(templates: Mapping[str, ResourceTemplateEntry]) -> tuple[_CompiledTemplate, ...]:
     compiled: list[_CompiledTemplate] = []
     for uri_t, entry in templates.items():
-        parts: list[str] = ["^"]
-        last_end = 0
-        for match in _TEMPLATE_VARIABLE.finditer(uri_t):
-            parts.append(re.escape(uri_t[last_end : match.start()]))
-            parts.append(r"([^/]+)")
-            last_end = match.end()
-        parts.append(re.escape(uri_t[last_end:]))
-        parts.append("$")
-        pattern = re.compile("".join(parts))
-        param_names = tuple(_TEMPLATE_VARIABLE.findall(uri_t))
+        pattern, param_names = _compile_uri_template(uri_t)
         compiled.append((pattern, param_names, entry))
     return tuple(compiled)
 

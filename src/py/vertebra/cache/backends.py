@@ -2,6 +2,7 @@
 
 import hashlib
 import struct
+import threading
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -39,6 +40,12 @@ __all__ = (
 
 _ENVELOPE_HEADER_BYTES = 24
 _OBJECT_INCR_MAX_RETRIES = 16
+_INCR_WITH_TTL_SCRIPT = (
+    "local existed = redis.call('EXISTS', KEYS[1]); "
+    "local v = redis.call('INCRBY', KEYS[1], ARGV[1]); "
+    "if existed == 0 then redis.call('PEXPIRE', KEYS[1], ARGV[2]) end; "
+    "return v"
+)
 _MSGPACK_DEADLINE_FORMATS: dict[int, tuple[str, int]] = {
     0xCA: (">f", 4),
     0xCB: (">d", 8),
@@ -534,7 +541,7 @@ class _AsyncSharedBackend(_BaseSharedBackend):
 class _BaseRespBackend:
     """Shared key building, TTL conversion, reply decoding, and stats helpers for RESP backends."""
 
-    __slots__ = ("_capacity", "_default_ttl", "_driver", "_hits", "_key_prefix", "_misses")
+    __slots__ = ("_capacity", "_default_ttl", "_driver", "_hits", "_key_prefix", "_misses", "_stats_lock")
 
     def __init__(self, driver: Any, *, key_prefix: str, default_ttl: float | None, capacity: int) -> None:
         self._driver = driver
@@ -543,6 +550,7 @@ class _BaseRespBackend:
         self._capacity = capacity
         self._hits = 0
         self._misses = 0
+        self._stats_lock = threading.Lock()
 
     @property
     def driver(self) -> Any:
@@ -551,22 +559,26 @@ class _BaseRespBackend:
 
     def stats(self) -> CacheStats:
         """Return a snapshot of RESP backend counters."""
-        return CacheStats(
-            hits=self._hits, misses=self._misses, evictions=0, expirations=0, size=0, capacity=self._capacity
-        )
+        with self._stats_lock:
+            hits = self._hits
+            misses = self._misses
+        return CacheStats(hits=hits, misses=misses, evictions=0, expirations=0, size=0, capacity=self._capacity)
 
     def record_hit(self) -> None:
         """Record an L1 hit against this backend's hit counter."""
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
 
     def _driver_key(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
 
     def _record_get(self, raw: bytes | None) -> bytes | None:
         if raw is None:
-            self._misses += 1
+            with self._stats_lock:
+                self._misses += 1
             return None
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
         return raw
 
     def _remaining_pttl(self, pttl_ms: int) -> float | None:
@@ -579,13 +591,16 @@ class _BaseRespBackend:
         if isinstance(pttl_reply, Exception):
             raise pttl_reply
         if raw_reply is None:
-            self._misses += 1
+            with self._stats_lock:
+                self._misses += 1
             return None
         pttl_ms = int(pttl_reply)
         if pttl_ms == -2:
-            self._misses += 1
+            with self._stats_lock:
+                self._misses += 1
             return None
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
         return bytes(raw_reply), self._remaining_pttl(pttl_ms)
 
     def _decode_incr_existing_reply(self, reply: Any) -> tuple[int, float | None] | None:
@@ -599,14 +614,20 @@ class _BaseRespBackend:
 
     def _decode_pipeline_gets(self, unique_keys: "Sequence[str]", replies: "Sequence[Any]") -> dict[str, bytes]:
         result: dict[str, bytes] = {}
+        hit_inc = 0
+        miss_inc = 0
         for key, reply in zip(unique_keys, replies, strict=True):
             if isinstance(reply, Exception):
                 raise reply
             if reply is None:
-                self._misses += 1
+                miss_inc += 1
             else:
-                self._hits += 1
+                hit_inc += 1
                 result[key] = bytes(reply)
+        if hit_inc or miss_inc:
+            with self._stats_lock:
+                self._hits += hit_inc
+                self._misses += miss_inc
         return result
 
     def _scan_pattern(self, prefix: str) -> tuple[str, str]:
@@ -681,12 +702,16 @@ class _SyncRespBackend(_BaseRespBackend):
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         dkey = self._driver_key(key)
         if self._default_ttl is not None and self._default_ttl > 0:
-            created = self._driver.execute_command(
-                "SET", dkey, str(delta).encode("utf-8"), "PX", _keys._resolve_px_ms(self._default_ttl), "NX"
-            )
-            if created is not None and created is not False:
-                return delta, self._default_ttl
-        elif self._default_ttl is not None and self._default_ttl <= 0:
+            px_ms = _keys._resolve_px_ms(self._default_ttl)
+            try:
+                return (
+                    int(self._driver.eval_script(_INCR_WITH_TTL_SCRIPT, (dkey,), (str(delta), str(px_ms)))),
+                    self._default_ttl,
+                )
+            except Exception as exc:
+                self._raise_if_int_error(key, exc)
+                raise
+        if self._default_ttl is not None and self._default_ttl <= 0:
             existing = self._driver.get(dkey)
             if existing is None:
                 return delta, self._default_ttl
@@ -833,12 +858,16 @@ class _AsyncRespBackend(_BaseRespBackend):
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         dkey = self._driver_key(key)
         if self._default_ttl is not None and self._default_ttl > 0:
-            created = await self._driver.execute_command(
-                "SET", dkey, str(delta).encode("utf-8"), "PX", _keys._resolve_px_ms(self._default_ttl), "NX"
-            )
-            if created is not None and created is not False:
-                return delta, self._default_ttl
-        elif self._default_ttl is not None and self._default_ttl <= 0:
+            px_ms = _keys._resolve_px_ms(self._default_ttl)
+            try:
+                return (
+                    int(await self._driver.eval_script(_INCR_WITH_TTL_SCRIPT, (dkey,), (str(delta), str(px_ms)))),
+                    self._default_ttl,
+                )
+            except Exception as exc:
+                self._raise_if_int_error(key, exc)
+                raise
+        if self._default_ttl is not None and self._default_ttl <= 0:
             existing = await self._driver.get(dkey)
             if existing is None:
                 return delta, self._default_ttl
@@ -928,7 +957,17 @@ class _AsyncRespBackend(_BaseRespBackend):
 class _BaseObjectBackend:
     """Shared key encoding, envelope framing, expiry math, and metrics for object-storage backends."""
 
-    __slots__ = ("_capacity", "_clock", "_default_ttl", "_expirations", "_hits", "_misses", "_ns_dir", "_store")
+    __slots__ = (
+        "_capacity",
+        "_clock",
+        "_default_ttl",
+        "_expirations",
+        "_hits",
+        "_misses",
+        "_ns_dir",
+        "_stats_lock",
+        "_store",
+    )
 
     def __init__(
         self, store: Any, *, ns_dir: str, default_ttl: float | None, capacity: int, clock: "Callable[[], float]"
@@ -941,24 +980,30 @@ class _BaseObjectBackend:
         self._hits = 0
         self._misses = 0
         self._expirations = 0
+        self._stats_lock = threading.Lock()
 
     def replace_store(self, store: Any) -> None:
         self._store = store
 
     def stats(self) -> CacheStats:
         """Return a snapshot of object-storage cache metrics."""
+        with self._stats_lock:
+            hits = self._hits
+            misses = self._misses
+            expirations = self._expirations
         return CacheStats(
-            hits=self._hits,
-            misses=self._misses,
+            hits=hits,
+            misses=misses,
             evictions=0,
-            expirations=self._expirations,
+            expirations=expirations,
             size=0,
             capacity=self._capacity,
         )
 
     def record_hit(self) -> None:
         """Record an L1 hit against this backend's hit counter."""
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
 
     def _object_key(self, key: str) -> str:
         return _keys._object_store_key(self._ns_dir, key)
@@ -974,7 +1019,8 @@ class _BaseObjectBackend:
 
     def _check_deadline_live(self, deadline: float | None) -> bool:
         if deadline is not None and self._clock() >= deadline:
-            self._expirations += 1
+            with self._stats_lock:
+                self._expirations += 1
             return False
         return True
 
@@ -985,16 +1031,20 @@ class _BaseObjectBackend:
 
     def _record_get_live(self, found: tuple[float | None, bytes] | None) -> bytes | None:
         if found is None:
-            self._misses += 1
+            with self._stats_lock:
+                self._misses += 1
             return None
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
         return found[1]
 
     def _record_get_with_ttl(self, found: tuple[float | None, bytes] | None) -> tuple[bytes, float | None] | None:
         if found is None:
-            self._misses += 1
+            with self._stats_lock:
+                self._misses += 1
             return None
-        self._hits += 1
+        with self._stats_lock:
+            self._hits += 1
         return found[1], self._remaining_ttl(found[0])
 
     def _can_reclaim_expired(self, etag: str | None, raw: bytes) -> bool:
@@ -1067,10 +1117,10 @@ class _SyncObjectBackend(_BaseObjectBackend):
         return self._create(key, _keys._encode_envelope(value, self._deadline_for_ttl(effective_ttl)))
 
     def delete(self, key: str) -> bool:
-        existed = self._is_live_header(key)
-        if existed:
+        exists, is_live = self._header_state(key)
+        if exists:
             self._store.delete(self._object_key(key))
-        return existed
+        return is_live
 
     def has(self, key: str) -> bool:
         return self._is_live_header(key)
@@ -1087,7 +1137,9 @@ class _SyncObjectBackend(_BaseObjectBackend):
 
     def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         result = self._incr_impl(key, delta, create=True)
-        assert result is not None
+        if result is None:
+            msg = f"Failed to initialize cache key {key!r}"
+            raise RuntimeError(msg)
         return result
 
     def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
@@ -1210,15 +1262,18 @@ class _SyncObjectBackend(_BaseObjectBackend):
             f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
         )
 
-    def _is_live_header(self, key: str) -> bool:
+    def _header_state(self, key: str) -> tuple[bool, bool]:
         store_key = self._object_key(key)
         try:
             decoded, deadline = _decode_envelope_deadline(self._store.get_range(store_key, 0, _ENVELOPE_HEADER_BYTES))
             if not decoded:
                 deadline, _ = _keys._decode_envelope(self._store.get(store_key))
         except FileNotFoundError:
-            return False
-        return self._check_deadline_live(deadline)
+            return False, False
+        return True, self._check_deadline_live(deadline)
+
+    def _is_live_header(self, key: str) -> bool:
+        return self._header_state(key)[1]
 
     def _get_live(self, key: str) -> tuple[float | None, bytes] | None:
         return self._check_live(self._get_any(key))
@@ -1303,10 +1358,10 @@ class _AsyncObjectBackend(_BaseObjectBackend):
         return await self._create(key, _keys._encode_envelope(value, self._deadline_for_ttl(effective_ttl)))
 
     async def delete(self, key: str) -> bool:
-        existed = await self._is_live_header(key)
-        if existed:
+        exists, is_live = await self._header_state(key)
+        if exists:
             await self._store.delete(self._object_key(key))
-        return existed
+        return is_live
 
     async def has(self, key: str) -> bool:
         return await self._is_live_header(key)
@@ -1323,7 +1378,9 @@ class _AsyncObjectBackend(_BaseObjectBackend):
 
     async def incr(self, key: str, delta: int) -> tuple[int, float | None]:
         result = await self._incr_impl(key, delta, create=True)
-        assert result is not None
+        if result is None:
+            msg = f"Failed to initialize cache key {key!r}"
+            raise RuntimeError(msg)
         return result
 
     async def incr_existing(self, key: str, delta: int) -> tuple[int, float | None] | None:
@@ -1459,7 +1516,7 @@ class _AsyncObjectBackend(_BaseObjectBackend):
             f"Failed to increment object cache key {key!r} after {_OBJECT_INCR_MAX_RETRIES} retries"
         )
 
-    async def _is_live_header(self, key: str) -> bool:
+    async def _header_state(self, key: str) -> tuple[bool, bool]:
         store_key = self._object_key(key)
         try:
             decoded, deadline = _decode_envelope_deadline(
@@ -1468,8 +1525,11 @@ class _AsyncObjectBackend(_BaseObjectBackend):
             if not decoded:
                 deadline, _ = _keys._decode_envelope(await self._store.get(store_key))
         except FileNotFoundError:
-            return False
-        return self._check_deadline_live(deadline)
+            return False, False
+        return True, self._check_deadline_live(deadline)
+
+    async def _is_live_header(self, key: str) -> bool:
+        return (await self._header_state(key))[1]
 
     async def _get_live(self, key: str) -> tuple[float | None, bytes] | None:
         return self._check_live(await self._get_any(key))

@@ -556,3 +556,50 @@ def test_named_configs_roundtrip_via_sync_cache_store(configs: list[PushNotifica
         assert config.id is not None
         reader.delete_named_config(task_id, config.id, owner_id)
     assert writer.named_configs(task_id, owner_id) == ()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://[::invalid/hook",
+        "https://[fe80::1::2]/hook",
+    ],
+    ids=["unclosed-ipv6", "double-compressed-ipv6"],
+)
+def test_validate_webhook_url_rejects_malformed_ipv6(bad_url: str) -> None:
+    """Malformed IPv6 literals raise ValueError rather than escaping raw urlsplit errors."""
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=False)
+    with pytest.raises(ValueError, match="Invalid webhook URL"):
+        dispatcher.validate_webhook_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    "schemes",
+    [(), ("",)],
+    ids=["empty-schemes", "blank-scheme"],
+)
+async def test_push_dispatcher_rejects_missing_auth_scheme_without_index_error(
+    monkeypatch: pytest.MonkeyPatch,
+    schemes: tuple[str, ...],
+) -> None:
+    """v1 delivery with credentials and missing auth schemes fails closed with ValueError instead of IndexError."""
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    webhook = StubRequester(lambda *_: HttpResponse(204))
+    dispatcher = PushNotificationDispatcher(allow_insecure_webhooks=True, http_client=webhook)
+    config = PushNotificationConfig(
+        id="cfg-bad-scheme",
+        url="https://hooks.example.com/v1",
+        token="test-token-placeholder",
+        authentication=PushNotificationAuthenticationInfo(
+            schemes=schemes,
+            credentials="test-token-placeholder",
+        ),
+    )
+    event = TaskStatusUpdateEvent(task_id="task-bad-scheme", status=TaskStatus(state="working"), final=False)
+    with pytest.raises(ValueError, match="at least one scheme"):
+        await dispatcher._deliver(config, event, v1=True)
+    assert webhook.calls == []

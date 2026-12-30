@@ -233,7 +233,9 @@ class AzureEntraTokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict=Tr
 
     def _invoke_fetcher(self, scope: str) -> Any:
         fetcher = self.fetcher
-        assert fetcher is not None
+        if fetcher is None:
+            msg = "AzureEntraTokenProvider fetcher is not configured"
+            raise RuntimeError(msg)
         mode: str = self.__dict__["_fetcher_mode"]
         if mode == "no_args":
             return fetcher()

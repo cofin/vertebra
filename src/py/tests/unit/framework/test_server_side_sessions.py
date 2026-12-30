@@ -27,12 +27,13 @@ from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
 from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.middleware import MiddlewareProtocol
 from vertebra.framework.security import AuthSession, KVSessionStore
-from vertebra.framework.security.sessions import MemorySessionStore
+from vertebra.framework.security.sessions import MemorySessionStore, _decode_auth_session
 from vertebra.framework.sessions import ServerSideSessionMiddleware
 from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, NamespacedStore, StoresPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import TaskGroup, run_async
+from vertebra.utils.serializers import encode_json_bytes
 
 _TEST_SECRET = "super-secret-session-signing-key-2026"
 
@@ -1195,3 +1196,78 @@ async def test_memory_session_store_bounded_heap_pruning_and_purge_expired() -> 
     assert await store.purge_expired() == 6
     assert len(store._sessions) == 5000
     assert await store.list_for_account("acct-exp") == ()
+
+
+async def test_kv_session_store_touch_respects_concurrent_revoke_and_strict_base64() -> None:
+    """KVSessionStore.touch does not resurrect revoked sessions and _decode_auth_session validates base64."""
+    now = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+    backend = MemoryStore()
+    store = KVSessionStore(backend, clock=lambda: now)
+    session = _make_auth_session("sid-race", "acct-race", now)
+    await store.create(session)
+
+    entered_lock = asyncio.Event()
+    allow_touch = asyncio.Event()
+
+    class _RaceStore(MemoryStore):
+        def __init__(self, inner: MemoryStore) -> None:
+            self._inner = inner
+            self._triggered = False
+
+        async def get(self, key: str, renew_for: int | timedelta | None = None) -> bytes | None:
+            value = await self._inner.get(key, renew_for=renew_for)
+            if key == store._session_key("sid-race") and not self._triggered:
+                self._triggered = True
+                entered_lock.set()
+                await allow_touch.wait()
+            return value
+
+        async def set(
+            self,
+            key: str,
+            value: str | bytes,
+            expires_in: int | timedelta | None = None,
+        ) -> None:
+            await self._inner.set(key, value, expires_in=expires_in)
+
+        async def set_if_absent(
+            self,
+            key: str,
+            value: str | bytes,
+            expires_in: int | timedelta | None = None,
+        ) -> bool:
+            return await self._inner.set_if_absent(key, value, expires_in=expires_in)
+
+        async def delete(self, key: str) -> None:
+            await self._inner.delete(key)
+
+        async def delete_all(self) -> None:
+            await self._inner.delete_all()
+
+        async def exists(self, key: str) -> bool:
+            return await self._inner.exists(key)
+
+        async def expires_in(self, key: str) -> int | None:
+            return await self._inner.expires_in(key)
+
+    race_store = KVSessionStore(_RaceStore(backend), clock=lambda: now)
+    touch_task = asyncio.create_task(race_store.touch("sid-race", now=now + timedelta(seconds=10)))
+    await entered_lock.wait()
+    assert await store.revoke("sid-race") is True
+    allow_touch.set()
+    assert await touch_task is None
+    assert await store.get("sid-race") is None
+
+    invalid_payload = encode_json_bytes(
+        {
+            "session_id": "sid-bad",
+            "account_id": "acct-bad",
+            "security_epoch": 1,
+            "created_at": now.isoformat(),
+            "authenticated_at": now.isoformat(),
+            "last_seen_at": now.isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "binding_digest": "not!valid@base64",
+        }
+    )
+    assert _decode_auth_session(invalid_payload) is None

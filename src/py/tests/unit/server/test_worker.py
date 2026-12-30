@@ -15,7 +15,7 @@ import time
 import tracemalloc
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -3293,6 +3293,25 @@ async def test_lame_duck_tracks_cancellation_unstarted_coros_and_contention() ->
     del dropped_coro
     gc.collect()
     assert controller.in_flight == 0
+
+    cross_shard_controller = LameDuckController()
+    sweep_calls = 0
+    original_sweep = cross_shard_controller._release_across_shards
+
+    def _spy_sweep(count: int) -> None:
+        nonlocal sweep_calls
+        sweep_calls += 1
+        original_sweep(count)
+
+    cast("Any", cross_shard_controller)._release_across_shards = _spy_sweep
+    cross_future: Future[None] = Future()
+    cross_shard_controller.track_task(cross_future)
+    assert cross_shard_controller.in_flight == 1
+    completer = threading.Thread(target=cross_future.set_result, args=(None,))
+    completer.start()
+    completer.join(timeout=5.0)
+    assert cross_shard_controller.in_flight == 0
+    assert sweep_calls == 0
 
     thread_count = 8
     barrier = threading.Barrier(thread_count)

@@ -38,6 +38,7 @@ from tests._support.sql import (
     make_sync_items_config,
 )
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
+from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.extensions.broker.transport import AsyncBrokerTransport, BrokerConfig
 from vertebra.extensions.sqlspec.adapters.sqlite import (
@@ -1259,3 +1260,35 @@ def test_provider_build_spilled_select_response_releases_empty_buffer_view(
     finally:
         provider.close()
         cfg.close_pool()
+
+
+def test_write_vtbarrow_cursor_closes_buffer_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_write_vtbarrow_cursor releases ArrowCursor.buffer_view() on success and PermissionError."""
+    events: list[str] = []
+
+    class _TrackedView:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> bytes:
+            events.append("enter")
+            return self._payload
+
+        def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+            events.append("exit")
+
+    class _TrackedCursor(ArrowCursor):
+        def buffer_view(self) -> Any:
+            return _TrackedView(b"ipc-bytes")
+
+    class _FakeNativeArrowCursor:
+        @staticmethod
+        def write_ipc_to_shm(*_args: Any) -> Any:
+            raise PermissionError("no shm")
+
+    monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _FakeNativeArrowCursor)
+    cursor = _TrackedCursor(b"ipc-bytes", columns=("id",), used_shm=False, row_count=1)
+    result = provider_arrow._write_vtbarrow_cursor(cursor)
+    assert events == ["enter", "exit"]
+    assert result.used_shm is False
+    assert result.row_count == 1

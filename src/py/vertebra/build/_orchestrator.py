@@ -124,6 +124,7 @@ class BuildOrchestrator:
         self._frontend_base = frontend_prefix.rstrip("/") + "/" if frontend_prefix is not None else None
         self._dev_port: int | None = None
         self._vite_server: DevServerProcess | None = None
+        self._vite_proxy_url_set: str | None = None
         self._native_bundler: Any = None
         self._dev_sdk_client: Path | None = None
         self._dev_watch_thread: threading.Thread | None = None
@@ -135,9 +136,11 @@ class BuildOrchestrator:
         """Return True while code generation or the native bundler watches for changes."""
         if self._codegen_watcher is not None and self._codegen_watcher.is_running:
             return True
+        is_dev_mode = getattr(self._native_bundler, "is_dev_mode", None)
         return (
             self._native_bundler is not None
-            and getattr(self._native_bundler, "is_dev_mode", False)
+            and callable(is_dev_mode)
+            and bool(is_dev_mode())
             and self._dev_watch_thread is not None
             and self._dev_watch_thread.is_alive()
         )
@@ -165,6 +168,10 @@ class BuildOrchestrator:
             with contextlib.suppress(Exception):
                 self._vite_server.stop()
             self._vite_server = None
+        if self._vite_proxy_url_set is not None:
+            if os.environ.get("VERTEBRA_VITE_PROXY") == self._vite_proxy_url_set:
+                os.environ.pop("VERTEBRA_VITE_PROXY", None)
+            self._vite_proxy_url_set = None
 
     def build(self) -> bool:
         """Run a production build, returning True if a frontend entry was built."""
@@ -482,6 +489,7 @@ class BuildOrchestrator:
             self._vite_server.start()
             if self._frontend_base is None:
                 os.environ["VERTEBRA_VITE_PROXY"] = self._vite_server.proxy_url
+                self._vite_proxy_url_set = self._vite_server.proxy_url
             atexit.register(self.stop)
         else:
             run_vite_build(frontend_root)
@@ -757,7 +765,7 @@ def run_vite_build(project_dir: Path, *, manager: PackageManager | None = None) 
     """Run a one-shot Vite production build."""
     cmd = _resolve_vite_argv("build", project_dir=project_dir, manager=manager)
     env = build_node_path_env(project_dir)
-    result = subprocess.run(cmd, cwd=project_dir, env=env, check=False)
+    result = subprocess.run(cmd, cwd=project_dir, env=env, check=False, timeout=300)
     if result.returncode != 0:
         msg = f"Vite build exited with status {result.returncode}"
         raise RuntimeError(msg)

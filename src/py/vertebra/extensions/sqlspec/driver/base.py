@@ -54,6 +54,8 @@ except ImportError as exc:
     raise MissingDependencyError("sqlspec", install_package="sqlspec") from exc
 
 if TYPE_CHECKING:
+    import weakref
+
     from sqlspec.builder import QueryBuilder
     from sqlspec.core import StatementFilter
     from sqlspec.core.cache import CachedQuery
@@ -253,9 +255,11 @@ class BaseSyncDriver(SyncProjection):
     """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = (
+        "__weakref__",
         "_bound_connection",
         "_data_dictionary",
         "_driver_closed",
+        "_driver_finalizer",
         "_exception_handler",
         "_fetch_json_bytes_fn",
         "_fetch_msgpack_bytes_fn",
@@ -304,6 +308,7 @@ class BaseSyncDriver(SyncProjection):
         super().__init__(connection, resolved_cfg, driver_features, observability)
         self._shared_pool: bool = shared_pool
         self._driver_closed: bool = False
+        self._driver_finalizer: weakref.finalize[Any, Any] | None = None
         self._data_dictionary: Any = None
         self._exception_handler: _DeferredSyncExceptionHandler | None = None
         self._bound_connection: Any = connection
@@ -761,15 +766,17 @@ class BaseSyncDriver(SyncProjection):
 
     def close(self) -> None:
         """Release the underlying native driver, respecting shared-pool reference counts."""
-        if self._driver_closed:
+        should_close, is_shared = SyncAdapterConfig._claim_driver_close(self)
+        if not should_close:
             return
-        self._driver_closed = True
-        if self._shared_pool or SyncAdapterConfig._shared_native_refcount(self.connection) > 0:
-            SyncAdapterConfig._release_shared_native_driver(self.connection, close_when_unshared=True)
+        native = self.connection
+        if native is None:
             return
-        close_fn = getattr(self.connection, "close", None)
+        close_fn = getattr(native, "close", None)
         if callable(close_fn):
             close_fn()
+        if is_shared:
+            SyncAdapterConfig._evict_closed_from_default_registry(native)
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Collect rows and column names from a native cursor for direct cache-hit paths."""
@@ -1232,9 +1239,11 @@ class BaseAsyncDriver(AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = (
+        "__weakref__",
         "_bound_connection",
         "_data_dictionary",
         "_driver_closed",
+        "_driver_finalizer",
         "_exception_handler",
         "_fetch_json_bytes_fn",
         "_fetch_msgpack_bytes_fn",
@@ -1283,6 +1292,7 @@ class BaseAsyncDriver(AsyncProjection):
         super().__init__(connection, resolved_cfg, driver_features, observability)
         self._shared_pool: bool = shared_pool
         self._driver_closed: bool = False
+        self._driver_finalizer: weakref.finalize[Any, Any] | None = None
         self._data_dictionary: Any = None
         self._exception_handler: _DeferredAsyncExceptionHandler | None = None
         self._bound_connection: Any = connection
@@ -1752,17 +1762,19 @@ class BaseAsyncDriver(AsyncProjection):
 
     async def close(self) -> None:
         """Release the underlying async native driver, respecting shared-pool reference counts."""
-        if self._driver_closed:
+        should_close, is_shared = AsyncAdapterConfig._claim_driver_close(self)
+        if not should_close:
             return
-        self._driver_closed = True
-        if self._shared_pool or AsyncAdapterConfig._shared_native_refcount(self.connection) > 0:
-            await AsyncAdapterConfig._release_shared_native_driver_async(self.connection, close_when_unshared=True)
+        native = self.connection
+        if native is None:
             return
-        close_fn = getattr(self.connection, "close", None)
+        close_fn = getattr(native, "close", None)
         if callable(close_fn):
             res = close_fn()
             if isinstance(res, Awaitable):
                 await res
+        if is_shared:
+            AsyncAdapterConfig._evict_closed_from_default_registry(native)
 
     def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
         """Collect rows and column names from a native cursor for direct cache-hit paths."""

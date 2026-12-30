@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
@@ -370,6 +371,53 @@ def _vtb_data(
     )
 
 
+def _is_free_threaded_python() -> bool:
+    """Return True when the active interpreter runs with ``Py_GIL_DISABLED``."""
+    gil_disabled = sysconfig.get_config_var("Py_GIL_DISABLED")
+    if gil_disabled not in (None, 0, "0", ""):
+        return True
+    gil_check = getattr(sys, "_is_gil_enabled", None)
+    return bool(callable(gil_check) and not gil_check())
+
+
+def _granian_args(
+    app: str,
+    *,
+    port: int,
+    interface: str,
+    factory: bool = False,
+    workers: int | None = None,
+    loop: str | None = None,
+    workers_kill_timeout: int | None = None,
+    blocking_threads: int | None = None,
+) -> list[str]:
+    """Build Granian 3.0 CLI arguments enforcing free-threaded and ASGI constraints."""
+    args: list[str] = ["-m", "granian", app]
+    if factory:
+        args.append("--factory")
+    args.extend(["--interface", interface, "--host", "127.0.0.1", "--port", str(port)])
+    if workers is not None:
+        args.extend(["--workers", str(workers)])
+    if interface != "wsgi" and loop is not None:
+        args.extend(["--loop", loop])
+    if interface == "asgi":
+        effective_blocking = 1 if blocking_threads is None else min(1, max(1, blocking_threads))
+        args.extend(["--blocking-threads", str(effective_blocking)])
+    elif blocking_threads is not None:
+        args.extend(["--blocking-threads", str(max(1, blocking_threads))])
+    if workers_kill_timeout is not None and not _is_free_threaded_python():
+        args.extend(["--workers-kill-timeout", str(workers_kill_timeout)])
+    return args
+
+
+def _granian_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Mask ``GRANIAN_WORKERS_KILL_TIMEOUT`` on free-threaded Python runtimes."""
+    env = dict(base_env) if base_env is not None else {}
+    if _is_free_threaded_python():
+        env["GRANIAN_WORKERS_KILL_TIMEOUT"] = ""
+    return env
+
+
 def _granian_data(
     name: str,
     app: str,
@@ -381,19 +429,26 @@ def _granian_data(
     category: str = "framework-baseline",
     adapter: str = "none",
     extra_env: dict[str, str] | None = None,
+    loop: str = "uvloop",
+    workers_kill_timeout: int | None = None,
+    blocking_threads: int | None = None,
 ) -> tuple[str, Target]:
-    args: list[str] = ["-m", "granian", app]
-    if factory:
-        args.append("--factory")
-    args.extend(["--interface", interface, "--host", "127.0.0.1", "--port", str(port), "--workers", "4"])
-    if interface != "wsgi":
-        args.extend(["--loop", "uvloop"])
+    args = _granian_args(
+        app,
+        port=port,
+        interface=interface,
+        factory=factory,
+        workers=4,
+        loop=loop,
+        workers_kill_timeout=workers_kill_timeout,
+        blocking_threads=blocking_threads,
+    )
     return name, Target(
         name=name,
         topology=Topology.BASELINE,
         cmd=_py(*args),
         port=port,
-        env={**_DATA_PER_WORKER_ENV, **(extra_env or {})},
+        env=_granian_env({**_DATA_PER_WORKER_ENV, **(extra_env or {})}),
         description=description,
         category=category,
         transport=interface,
@@ -616,19 +671,38 @@ ALL_TARGETS: dict[str, Target] = dict(
                 name="granian-asgi",
                 topology=Topology.BASELINE,
                 cmd=_py(
-                    "-m",
-                    "granian",
-                    "tools.benchmarks.apps.asgi:app",
-                    "--interface",
-                    "asgi",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8003",
+                    *_granian_args(
+                        "tools.benchmarks.apps.asgi:app",
+                        port=8003,
+                        interface="asgi",
+                        blocking_threads=1,
+                    )
                 ),
                 port=8003,
+                env=_granian_env,
                 description="Granian ASGI",
                 category="baseline",
+            ),
+        ),
+        (
+            "granian-asgi-zuvloop",
+            Target(
+                name="granian-asgi-zuvloop",
+                topology=Topology.BASELINE,
+                cmd=_py(
+                    *_granian_args(
+                        "tools.benchmarks.apps.asgi:app",
+                        port=8007,
+                        interface="asgi",
+                        loop="zuvloop",
+                        blocking_threads=1,
+                    )
+                ),
+                port=8007,
+                env=_granian_env,
+                description="Granian ASGI with zuvloop event loop",
+                category="loop",
+                transport="asgi",
             ),
         ),
         (
@@ -637,20 +711,27 @@ ALL_TARGETS: dict[str, Target] = dict(
                 name="granian-rsgi",
                 topology=Topology.BASELINE,
                 cmd=_py(
-                    "-m",
-                    "granian",
-                    "tools.benchmarks.targets:rsgi_app",
-                    "--interface",
-                    "rsgi",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8006",
+                    *_granian_args(
+                        "tools.benchmarks.targets:rsgi_app",
+                        port=8006,
+                        interface="rsgi",
+                    )
                 ),
                 port=8006,
+                env=_granian_env,
                 description="Granian RSGI",
                 category="baseline",
             ),
+        ),
+        _vtb(
+            "vtb-embedded-asgi-zuvloop",
+            f"{_VTB_APP}:asgi_app",
+            8005,
+            "Vertebra embedded, ASGI adapter, zuvloop event loop, 1 worker",
+            extra_args=("--asgi", "--loop", "zuvloop"),
+            env={"VERTEBRA_LOOP": "zuvloop"},
+            category="loop",
+            transport="asgi",
         ),
         (
             "uvicorn-httptools",
@@ -1116,6 +1197,7 @@ DATA_BASELINE_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t
 DATA_FREETHREADED_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "data-freethreaded"]
 FRAMEWORK_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "framework-baseline"]
 GRPC_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "grpc"]
+LOOP_TARGETS: list[str] = [name for name, t in ALL_TARGETS.items() if t.category == "loop"]
 PG_ABLATION_TARGETS: list[str] = [
     "vtb-data-shm-native-4w",
     "vtb-data-shm-native-4w-broker",

@@ -132,12 +132,16 @@ class AgentRuntime:
             seen.add(resource_id)
             if isinstance(resource, (_AsyncClosable, _SyncClosable)):
                 unique_closables.append(resource)
-        async with AsyncExitStack() as stack:
-            for closable in reversed(unique_closables):
-                if isinstance(closable, _AsyncClosable):
-                    stack.push_async_callback(closable.aclose)
-                else:
-                    stack.callback(closable.close)
+
+        async def _close_all() -> None:
+            async with AsyncExitStack() as stack:
+                for closable in reversed(unique_closables):
+                    if isinstance(closable, _AsyncClosable):
+                        stack.push_async_callback(closable.aclose)
+                    else:
+                        stack.callback(closable.close)
+
+        await shield_cleanup(_close_all())
 
     async def run_turn(
         self,
@@ -485,15 +489,7 @@ class AgentRuntime:
                                 session_id=state.session_id,
                                 turn_id=state.turn_id,
                             ):
-                                assert delta.call_id is not None
-                                assert delta.tool_name is not None
-                                step_calls.append(
-                                    ToolCall(
-                                        id=delta.call_id,
-                                        name=delta.tool_name,
-                                        arguments=delta.arguments or {},
-                                    )
-                                )
+                                step_calls.append(self._tool_call_from_delta(delta))
                             if (
                                 state.active_agent.mode == "single_turn"
                                 and state.active_agent.output_schema is not None
@@ -892,7 +888,7 @@ class AgentRuntime:
         finally:
             close = getattr(stream, "aclose", None)
             if close is not None:
-                await close()
+                await shield_cleanup(close())
 
     def _resolve_active_agent(self, agent_name: str | None = None) -> Agent:
         if isinstance(self.agent, Agent):
@@ -1111,6 +1107,17 @@ class AgentRuntime:
             }.get(response.status, ""),
             usage=response.usage,
             payload={"status": response.status} if response.status != "completed" else None,
+        )
+
+    @staticmethod
+    def _tool_call_from_delta(delta: ModelDelta) -> ToolCall:
+        if delta.call_id is None or delta.tool_name is None:
+            msg = "Validated model tool call delta is missing call_id or tool_name"
+            raise RuntimeError(msg)
+        return ToolCall(
+            id=delta.call_id,
+            name=delta.tool_name,
+            arguments=delta.arguments or {},
         )
 
     @staticmethod

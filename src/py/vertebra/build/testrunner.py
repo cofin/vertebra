@@ -297,6 +297,7 @@ def _run_subprocess_runner(
         capture_output=True,
         text=True,
         check=False,
+        timeout=300,
     )
     duration_ms = (time.perf_counter() - start) * 1000.0
     ok = completed.returncode == 0

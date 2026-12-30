@@ -1,5 +1,6 @@
 """Alembic 1.18+ autogenerate column comparator and item rendering hooks for Vertebra types."""
 
+import re
 from typing import TYPE_CHECKING, Any, Literal
 
 from alembic.autogenerate import comparators
@@ -104,9 +105,13 @@ def render_item(
 
 
 def register_alembic_hooks() -> None:
-    """Register Alembic 1.18+ column and table comparator hooks."""
-    comparators.dispatch_for("column", subgroup="types", priority=DispatchPriority.FIRST)(compare_column_types)
-    comparators.dispatch_for("table")(compare_table_options)
+    """Register Alembic 1.18+ column and table comparator hooks idempotently."""
+    col_key = ("column", "default", DispatchPriority.FIRST)
+    if (compare_column_types, "types") not in comparators._registry.get(col_key, ()):
+        comparators.dispatch_for("column", subgroup="types", priority=DispatchPriority.FIRST)(compare_column_types)
+    tbl_key = ("table", "default", DispatchPriority.MEDIUM)
+    if (compare_table_options, None) not in comparators._registry.get(tbl_key, ()):
+        comparators.dispatch_for("table")(compare_table_options)
 
 
 type _VectorType = Vector | PgVector | HalfVector | SparseVector | OracleVector | SpannerVector
@@ -139,7 +144,7 @@ def _compare_vector_types(
     dialect_name = getattr(getattr(autogen_context, "dialect", None), "name", "").lower()
     if "VECTOR" in inspected_str:
         meta_dim = metadata_type.dimensions
-        if meta_dim is not None and str(meta_dim) not in inspected_str:
+        if meta_dim is not None and re.search(rf"\(\s*{meta_dim}\s*[,)]", inspected_str) is None:
             alter_column_op.modify_type = metadata_type
         return PriorityDispatchResult.STOP
     if dialect_name == "duckdb" and ("FLOAT[" in inspected_str or "REAL[" in inspected_str):

@@ -524,6 +524,7 @@ def _bundle_batch(
         check=False,
         text=True,
         env=env,
+        timeout=300,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "Bun did not finish the static frontend build")

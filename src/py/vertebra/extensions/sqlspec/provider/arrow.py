@@ -154,13 +154,15 @@ def _write_vtbarrow_cursor(
     columns: Sequence[str] | None = None,
 ) -> ArrowCursor:
     """Write a PyArrow table or row sequence into a VTBARROW POSIX SHM ArrowCursor."""
-    if isinstance(data, ArrowCursor) and (view := data.buffer_view()):
-        row_count = data.row_count
-        try:
-            native = NativeArrowCursor.write_ipc_to_shm(ArrowCursor._next_shm_segment_name(), view, row_count)
-        except PermissionError:
-            return ArrowCursor(bytes(view), columns=data.columns, used_shm=False, row_count=row_count)
-        return ArrowCursor(native, columns=data.columns, used_shm=True, row_count=row_count)
+    if isinstance(data, ArrowCursor):
+        with data.buffer_view() as view:
+            if view:
+                row_count = data.row_count
+                try:
+                    native = NativeArrowCursor.write_ipc_to_shm(ArrowCursor._next_shm_segment_name(), view, row_count)
+                except PermissionError:
+                    return ArrowCursor(bytes(view), columns=data.columns, used_shm=False, row_count=row_count)
+                return ArrowCursor(native, columns=data.columns, used_shm=True, row_count=row_count)
 
     pa = ensure_module("pyarrow", package="pyarrow")
     table = _coerce_pyarrow_table(pa, data, columns=columns)

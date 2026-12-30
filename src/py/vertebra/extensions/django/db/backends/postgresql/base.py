@@ -327,9 +327,11 @@ class _PostgreSQLOperations(BaseDatabaseOperations):
             column = seq.get("column") or "id"
             quoted_table = self.quote_name(table)
             quoted_col = self.quote_name(column)
+            table_literal = quoted_table.replace("'", "''")
+            column_literal = str(column).replace("'", "''")
             statements.append(
                 f"{style.SQL_KEYWORD('SELECT')} setval("
-                f"pg_get_serial_sequence('{quoted_table}', '{column}'), "
+                f"pg_get_serial_sequence('{table_literal}', '{column_literal}'), "
                 f"COALESCE(MAX({quoted_col}), 1), MAX({quoted_col}) IS NOT NULL) "
                 f"{style.SQL_KEYWORD('FROM')} {quoted_table};"
             )
@@ -468,7 +470,7 @@ class _PostgreSQLIntrospection(BaseDatabaseIntrospection):
             "WHERE c.relname = %s AND pg_catalog.pg_table_is_visible(c.oid)",
             [table_name],
         )
-        return {
+        constraints: dict[str, dict[str, Any]] = {
             name: make_constraint_entry(
                 columns=list(cols or ()),
                 primary_key=kind == "p",
@@ -479,6 +481,38 @@ class _PostgreSQLIntrospection(BaseDatabaseIntrospection):
             )
             for name, kind, cols, ref_table, ref_cols in cursor.fetchall()
         }
+        cursor.execute(
+            "SELECT c2.relname, "
+            "ARRAY(SELECT a.attname FROM unnest(i.indkey, i.indoption) WITH ORDINALITY AS k(attnum, opt, ord) "
+            "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum ORDER BY k.ord), "
+            "ARRAY(SELECT CASE WHEN am.amname = 'btree' THEN "
+            "CASE WHEN (k.opt & 1) = 1 THEN 'DESC' ELSE 'ASC' END ELSE NULL END "
+            "FROM unnest(i.indkey, i.indoption) WITH ORDINALITY AS k(attnum, opt, ord) ORDER BY k.ord), "
+            "i.indisprimary, i.indisunique, am.amname, "
+            "CASE WHEN i.indexprs IS NOT NULL THEN pg_catalog.pg_get_indexdef(i.indexrelid) ELSE NULL END "
+            "FROM pg_catalog.pg_index i "
+            "JOIN pg_catalog.pg_class c ON c.oid = i.indrelid "
+            "JOIN pg_catalog.pg_class c2 ON c2.oid = i.indexrelid "
+            "JOIN pg_catalog.pg_am am ON am.oid = c2.relam "
+            "WHERE c.relname = %s AND pg_catalog.pg_table_is_visible(c.oid)",
+            [table_name],
+        )
+        for idx_name, cols, orders, is_primary, is_unique, amname, definition in cursor.fetchall():
+            if idx_name in constraints:
+                constraints[idx_name]["index"] = True
+                continue
+            cleaned_cols = [col for col in (cols or ()) if col is not None]
+            cleaned_orders = [order for order in (orders or ()) if order is not None]
+            constraints[idx_name] = make_constraint_entry(
+                columns=cleaned_cols,
+                primary_key=bool(is_primary),
+                unique=bool(is_unique),
+                index=True,
+                orders=cleaned_orders or None,
+                constraint_type="idx" if amname == "btree" else amname,
+                definition=definition,
+            )
+        return constraints
 
 
 class _PostgreSQLSchemaEditor(BaseDatabaseSchemaEditor):

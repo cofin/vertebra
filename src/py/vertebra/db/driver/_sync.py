@@ -133,10 +133,13 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a query and return unboxed tuple rows."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            if cur.description is None:
-                return []
-            rows: list[tuple[Any, ...]] = cur.fetchall()
-            return rows
+            try:
+                if cur.description is None:
+                    return []
+                rows: list[tuple[Any, ...]] = cur.fetchall()
+                return rows
+            finally:
+                cur.close()
         rows, _ = self.execute_with_description(sql, parameters, **kwargs)
         return rows
 
@@ -149,12 +152,15 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a query and return `(tuple_rows, column_names)`."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            description = cur.description
-            if description is None:
-                return [], ()
-            names = tuple(col[0] for col in description)
-            rows: list[tuple[Any, ...]] = cur.fetchall()
-            return rows, names
+            try:
+                description = cur.description
+                if description is None:
+                    return [], ()
+                names = tuple(col[0] for col in description)
+                rows: list[tuple[Any, ...]] = cur.fetchall()
+                return rows, names
+            finally:
+                cur.close()
         raise NotImplementedError
 
     def select(
@@ -180,12 +186,15 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a query and return the first row, raising `NotFoundError` when 0 rows match."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            description = cur.description
-            row = cur.fetchone() if description is not None else None
-            if row is None or description is None:
-                raise self._no_row_error()
-            names = tuple(col[0] for col in description)
-            return self.hydrate_rows((row,), names, schema_type)[0]
+            try:
+                description = cur.description
+                row = cur.fetchone() if description is not None else None
+                if row is None or description is None:
+                    raise self._no_row_error()
+                names = tuple(col[0] for col in description)
+                return self.hydrate_rows((row,), names, schema_type)[0]
+            finally:
+                cur.close()
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             raise self._no_row_error()
@@ -202,12 +211,15 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a query and return the first row or `None` when empty."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            description = cur.description
-            row = cur.fetchone() if description is not None else None
-            if row is None or description is None:
-                return None
-            names = tuple(col[0] for col in description)
-            return self.hydrate_rows((row,), names, schema_type)[0]
+            try:
+                description = cur.description
+                row = cur.fetchone() if description is not None else None
+                if row is None or description is None:
+                    return None
+                names = tuple(col[0] for col in description)
+                return self.hydrate_rows((row,), names, schema_type)[0]
+            finally:
+                cur.close()
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             return None
@@ -225,12 +237,15 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a `SELECT` query and return at most `size` rows."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            description = cur.description
-            if description is None:
-                return []
-            rows = cur.fetchmany(size)
-            names = tuple(col[0] for col in description)
-            return self.hydrate_rows(rows, names, schema_type)
+            try:
+                description = cur.description
+                if description is None:
+                    return []
+                rows = cur.fetchmany(size)
+                names = tuple(col[0] for col in description)
+                return self.hydrate_rows(rows, names, schema_type)
+            finally:
+                cur.close()
         rows, cols = self.execute_with_description(sql, parameters, **kwargs)
         return self.hydrate_rows(rows[:size], cols, schema_type)
 
@@ -245,10 +260,13 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a query and return the first scalar column, raising `NotFoundError` when 0 rows match."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            row = cur.fetchone() if cur.description is not None else None
-            if row is None:
-                raise self._no_row_error()
-            return self._coerce_scalar(row[0] if row else None, value_type)
+            try:
+                row = cur.fetchone() if cur.description is not None else None
+                if row is None:
+                    raise self._no_row_error()
+                return self._coerce_scalar(row[0] if row else None, value_type)
+            finally:
+                cur.close()
         rows, _ = self.execute_with_description(sql, parameters, **kwargs)
         if not rows:
             raise self._no_row_error()
@@ -267,10 +285,13 @@ class SyncDatabaseDriver[ConfigT: BaseDatabaseConfig](CommonDriverMixin[ConfigT]
         """Execute a `SELECT` query and return the first scalar value or `None` when empty."""
         if self._cursor_backed:
             cur = self._execute_cursor(sql, parameters)
-            row = cur.fetchone() if cur.description is not None else None
-            if row is None:
-                return None
-            return self._coerce_scalar(row[0] if row else None, value_type)
+            try:
+                row = cur.fetchone() if cur.description is not None else None
+                if row is None:
+                    return None
+                return self._coerce_scalar(row[0] if row else None, value_type)
+            finally:
+                cur.close()
         rows, _ = self.execute_with_description(sql, parameters, **kwargs)
         if not rows or not rows[0]:
             return None

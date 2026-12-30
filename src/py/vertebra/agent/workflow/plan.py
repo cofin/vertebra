@@ -395,7 +395,9 @@ class WorkflowEngine:
             )
 
         cancelled = await run._commit(run_id, cancel)
-        assert cancelled is not None
+        if cancelled is None:
+            msg = f"Workflow plan '{run_id}' did not return a checkpoint after cancellation"
+            raise RuntimeError(msg)
         return cancelled
 
     async def revise_plan(
@@ -435,7 +437,9 @@ class WorkflowEngine:
             )
 
         revised = await run._commit(run_id, revise)
-        assert revised is not None
+        if revised is None:
+            msg = f"Workflow plan '{run_id}' did not return a checkpoint after revision"
+            raise RuntimeError(msg)
         return revised
 
     async def reconcile_plan(
@@ -478,7 +482,9 @@ class WorkflowEngine:
             )
 
         revised = await run._commit(run_id, reconcile, (step_id,) if outcome == "completed" else ())
-        assert revised is not None
+        if revised is None:
+            msg = f"Workflow plan '{run_id}' did not return a checkpoint after reconciliation"
+            raise RuntimeError(msg)
         return revised
 
     async def _prune_expired_checkpoints(self, store: "WorkflowCheckpointStore") -> None:
@@ -909,11 +915,15 @@ class _PlanRun:
     async def _run_prepared(self, run_id: str, prepared: _PreparedStep) -> None:
         """Consume the step's approval when it has one, then dispatch it and commit its outcome."""
         reservation = prepared.reservation
-        assert reservation is not None
+        if reservation is None:
+            msg = f"Prepared workflow step '{prepared.step.id}' has no reservation"
+            raise RuntimeError(msg)
         step = prepared.step
         try:
             if prepared.confirmation_token is not None:
-                assert self.gate is not None
+                if self.gate is None:
+                    msg = "Confirmation gate is required to consume workflow step approval"
+                    raise RuntimeError(msg)
                 try:
                     consumed = await self.gate.consume_call_approval(
                         prepared.confirmation_token,

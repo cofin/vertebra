@@ -215,7 +215,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         try:
             await self.initialize()
         except BaseException:
-            await self.aclose()
+            await shield_cleanup(self.aclose())
             raise
         return self
 
@@ -244,8 +244,11 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
             cwd=self._cwd,
             env=resolved_env,
         )
-        assert self._proc.stdout is not None
-        self._reader_task = asyncio.create_task(self._read_stdout_loop(self._proc.stdout))
+        stdout = self._proc.stdout
+        if stdout is None:
+            msg = "MCP stdio subprocess started without stdout pipe"
+            raise RuntimeError(msg)
+        self._reader_task = asyncio.create_task(self._read_stdout_loop(stdout))
         if self._capture_stderr and self._proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
 
@@ -327,7 +330,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         finally:
             self._listen_queues.discard(send_stream)
             with contextlib.suppress(ClosedResourceError, BrokenResourceError):
-                await send_stream.aclose()
+                await shield_cleanup(send_stream.aclose())
             if not self._closed:
                 for uri in subscribed_uris:
                     with contextlib.suppress(MCPClientError, OSError):
@@ -342,7 +345,7 @@ class StdioMCPTransport(_MCPTransportMethodsMixin):
         self._fail_all_pending(MCPClientError("MCP stdio transport closed"))
         for queue in tuple(self._listen_queues):
             with contextlib.suppress(ClosedResourceError, BrokenResourceError):
-                await queue.aclose()
+                await shield_cleanup(queue.aclose())
         self._listen_queues.clear()
 
         callback_tasks = tuple(self._callback_tasks)

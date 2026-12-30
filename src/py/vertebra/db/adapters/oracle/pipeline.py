@@ -49,7 +49,7 @@ class _OraclePipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
         batch_payload: list[tuple[str, Any, bool]] = []
         for kind, sql, params, _ in queued:
             coerced = OracleCore.coerce_parameters(params, features=features)
-            OracleCore.track_session_context_sql(self._driver._session_context, sql, params)
+            self._driver._track_session_context(sql, params)
             batch_payload.append((sql, coerced, kind == "select"))
         return batch_payload, features
 

@@ -308,7 +308,10 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     ) -> int:
         """Execute a DML or DDL statement and return affected row count."""
         cur = self._execute_cursor(sql, parameters)
-        return max(int(cur.rowcount), 0)
+        try:
+            return max(int(cur.rowcount), 0)
+        finally:
+            cur.close()
 
     def execute_dml(
         self,
@@ -336,11 +339,18 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         params = parameter_sets if isinstance(parameter_sets, (list, tuple)) else list(parameter_sets)
         if not params:
             return 0
+
+        def _exec_many(c: "SyncMSSQLClient") -> int:
+            cur = c.cursor()
+            try:
+                cur.executemany(sql, params)
+                return max(int(cur.rowcount), 0)
+            finally:
+                cur.close()
+
         if self.config.token_provider is None:
-            cur = client.cursor().executemany(sql, params)
-        else:
-            cur = self._run_with_client(lambda c: c.cursor().executemany(sql, params))
-        return max(int(cur.rowcount), 0)
+            return _exec_many(client)
+        return self._run_with_client(_exec_many)
 
     def select_to_arrow(
         self,
@@ -400,9 +410,18 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
     ) -> "SyncMSSQLCursor":
         client = self._ensure_open()
         bound = parameters or ()
+
+        def _exec_cur(c: "SyncMSSQLClient") -> "SyncMSSQLCursor":
+            cur = c.cursor()
+            try:
+                return cur.execute(sql, bound)
+            except BaseException:
+                cur.close()
+                raise
+
         if self.config.token_provider is None:
-            return client.cursor().execute(sql, bound)
-        return self._run_with_client(lambda c: c.cursor().execute(sql, bound))
+            return _exec_cur(client)
+        return self._run_with_client(_exec_cur)
 
     def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:
@@ -626,7 +645,10 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     ) -> int:
         """Execute a DML or DDL statement asynchronously and return affected row count."""
         cur = await self._execute_cursor(sql, parameters)
-        return max(int(cur.rowcount), 0)
+        try:
+            return max(int(cur.rowcount), 0)
+        finally:
+            await cur.close()
 
     async def execute_dml(
         self,
@@ -654,11 +676,18 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         params = parameter_sets if isinstance(parameter_sets, (list, tuple)) else list(parameter_sets)
         if not params:
             return 0
+
+        async def _exec_many(c: "AsyncMSSQLClient") -> int:
+            cur = c.cursor()
+            try:
+                await cur.executemany(sql, params)
+                return max(int(cur.rowcount), 0)
+            finally:
+                await cur.close()
+
         if self.config.token_provider is None:
-            cur = await client.cursor().executemany(sql, params)
-        else:
-            cur = await self._run_with_client(lambda c: c.cursor().executemany(sql, params))
-        return max(int(cur.rowcount), 0)
+            return await _exec_many(client)
+        return await self._run_with_client(_exec_many)
 
     async def select_to_arrow(
         self,
@@ -720,9 +749,18 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
     ) -> "AsyncMSSQLCursor":
         client = self._ensure_open()
         bound = parameters or ()
+
+        async def _exec_cur(c: "AsyncMSSQLClient") -> "AsyncMSSQLCursor":
+            cur = c.cursor()
+            try:
+                return await cur.execute(sql, bound)
+            except BaseException:
+                await cur.close()
+                raise
+
         if self.config.token_provider is None:
-            return await client.cursor().execute(sql, bound)
-        return await self._run_with_client(lambda c: c.cursor().execute(sql, bound))
+            return await _exec_cur(client)
+        return await self._run_with_client(_exec_cur)
 
     async def _refresh_aad_token(self, *, force_refresh: bool = False) -> None:
         if self.config.token_provider is None or self._client is None:

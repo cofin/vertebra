@@ -864,6 +864,7 @@ def test_sync_alloydb_connect_reassembles_fragmented_header_and_rejects_oversize
         def __init__(self, chunks: list[bytes]) -> None:
             self._chunks = list(chunks)
             self.recv_calls = 0
+            self.closed = False
 
         def sendall(self, _data: bytes) -> None:
             return None
@@ -873,6 +874,9 @@ def test_sync_alloydb_connect_reassembles_fragmented_header_and_rejects_oversize
             if not self._chunks:
                 return b""
             return self._chunks.pop(0)
+
+        def close(self) -> None:
+            self.closed = True
 
     class _FakeRawSocket:
         def __init__(self) -> None:
@@ -910,6 +914,7 @@ def test_sync_alloydb_connect_reassembles_fragmented_header_and_rejects_oversize
     with pytest.raises(ValueError, match="exceeds"):
         dialer.connect("127.0.0.1", oauth2_token="tok", ssl_context=fake_ctx_dos)
     assert tls_dos.recv_calls == 1
+    assert tls_dos.closed is True
     assert raw_dos.closed is True
 
 

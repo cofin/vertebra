@@ -1,6 +1,5 @@
 """Tool, resource, completion, and prompt registration."""
 
-import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,7 +19,6 @@ from vertebra.agent.mcp.models import (
     coerce_mcp_icons,
 )
 from vertebra.agent.mcp.registry.catalog import (
-    _TEMPLATE_VARIABLE,
     ComponentKind,
     MCPAppAudience,
     RegistryChangeKind,
@@ -48,11 +46,19 @@ from vertebra.agent.mcp.registry.catalog import (
     set_enabled_state,
     validate_ui_links_for,
 )
-from vertebra.agent.mcp.transforms import ComponentCatalog, ComponentTransform, coerce_tags, matches_tag_filter
+from vertebra.agent.mcp.transforms import (
+    ComponentCatalog,
+    ComponentTransform,
+    _compile_uri_template,
+    coerce_tags,
+    matches_tag_filter,
+)
 from vertebra.agent.tools import build_tools
 from vertebra.typing import ToolProvider
 
 if TYPE_CHECKING:
+    import re
+
     from vertebra.agent.confirmation import AsyncConfirmationGate
     from vertebra.agent.mcp.routes import WsgiMCPApp
 
@@ -454,10 +460,7 @@ class ToolRegistry:
         resolved_tags = _extract_component_tags(tags, template, template.meta)
         self._templates[template.uriTemplate] = template
         self._template_tags[template.uriTemplate] = resolved_tags
-        self._template_patterns[template.uriTemplate] = (
-            re.compile("^" + _TEMPLATE_VARIABLE.sub(r"([^/]+)", template.uriTemplate) + "$"),
-            tuple(_TEMPLATE_VARIABLE.findall(template.uriTemplate)),
-        )
+        self._template_patterns[template.uriTemplate] = _compile_uri_template(template.uriTemplate)
         if enabled:
             self._disabled_templates.discard(template.uriTemplate)
         else:

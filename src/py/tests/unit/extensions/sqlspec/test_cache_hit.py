@@ -65,6 +65,7 @@ from vertebra.extensions.sqlspec.driver import (
     build_cached_statement_config,
     native_statement_config,
 )
+from vertebra.extensions.sqlspec.driver.projection import _prepare_raw_select_hit
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -1569,3 +1570,22 @@ async def test_closed_session_projections_execute_many_and_custom_hook_safety(
         assert custom_calls == 2
     finally:
         await settle(mode, custom_driver.close())
+
+
+def test_prepare_raw_select_hit_skips_when_sqlcommenter_enabled() -> None:
+    """_prepare_raw_select_hit bypasses cached raw select when enable_sqlcommenter is True."""
+    cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    try:
+        with cfg.provide_session() as driver:
+            driver.select("SELECT 1 AS n")
+            assert (
+                _prepare_raw_select_hit(driver, driver._cache_hit_owner().execute, "SELECT 1 AS n", (), None, {})
+                is not None
+            )
+            driver.statement_config = driver.statement_config.replace(enable_sqlcommenter=True)
+            assert (
+                _prepare_raw_select_hit(driver, driver._cache_hit_owner().execute, "SELECT 1 AS n", (), None, {})
+                is None
+            )
+    finally:
+        cfg.close_pool()

@@ -578,7 +578,9 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         return self._owned_long_read_client
 
     async def _invoke_transport(self, method: str, headers: dict[str, str], body: bytes) -> Any:
-        assert self.transport is not None
+        if self.transport is None:
+            msg = "Custom MCP HTTP transport callable is not configured"
+            raise RuntimeError(msg)
         if self._transport_accepts_method:
             return await maybe_await(self.transport(method, self.base_url, headers, body))
         return await maybe_await(self.transport(self.base_url, headers, body))

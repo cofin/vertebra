@@ -733,6 +733,7 @@ async def _run_worker_middleware_request(
                         request=error_req,
                         on_status=functools.partial(_set_status_box, status_box),
                         apply_headers=False,
+                        type_encoders=base_ctx.type_encoders,
                     )
                     if inspect.iscoroutine(dispatched):
                         await dispatched

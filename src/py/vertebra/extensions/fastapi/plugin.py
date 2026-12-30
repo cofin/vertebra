@@ -170,26 +170,27 @@ class VertebraPlugin(BaseAsgiVertebraPlugin):
         """
         if app is None:
             return
-        route_sig = self._routes_signature(app)
-        if self._finalized_app is app and self._finalized_routes_sig == route_sig:
-            return
-        if (
-            self._finalized_app is app
-            and self._generated_openapi_schema is not None
-            and getattr(app, "openapi_schema", None) is self._generated_openapi_schema
-        ):
-            with contextlib.suppress(AttributeError, TypeError):
-                app.openapi_schema = None
-        self._finalized_app = app
-        self._finalized_routes_sig = route_sig
-        state = ensure_app_state(app)
-        self._finalize(
-            app,
-            state,
-            offload_config=self._config,
-            strip_python_middleware=is_rust_offload_active(),
-            track_generated_openapi=True,
-        )
+        with self._finalize_lock:
+            route_sig = self._routes_signature(app)
+            if self._finalized_app is app and self._finalized_routes_sig == route_sig:
+                return
+            if (
+                self._finalized_app is app
+                and self._generated_openapi_schema is not None
+                and getattr(app, "openapi_schema", None) is self._generated_openapi_schema
+            ):
+                with contextlib.suppress(AttributeError, TypeError):
+                    app.openapi_schema = None
+            state = ensure_app_state(app)
+            self._finalize(
+                app,
+                state,
+                offload_config=self._config,
+                strip_python_middleware=is_rust_offload_active(),
+                track_generated_openapi=True,
+            )
+            self._finalized_app = app
+            self._finalized_routes_sig = route_sig
 
     def _finalize(
         self,

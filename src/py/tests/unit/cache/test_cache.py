@@ -18,7 +18,12 @@ from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache.backends import _AsyncRespBackend, _decode_envelope_deadline, _SyncRespBackend
+from vertebra.cache.backends import (
+    _INCR_WITH_TTL_SCRIPT,
+    _AsyncRespBackend,
+    _decode_envelope_deadline,
+    _SyncRespBackend,
+)
 from vertebra.cache.keys import _ENVELOPE_MAGIC, _INCR_EXISTING_SCRIPT, _decode_envelope, _encode_envelope
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, PreconditionError, reset_dependency_cache
@@ -2466,3 +2471,43 @@ def test_shm_incr_existing_concurrent_and_i64_overflow() -> None:
         finally:
             for store in stores:
                 store.close()
+
+
+async def test_resp_incr_uses_atomic_lua_and_object_delete_removes_expired_object() -> None:
+    """Sync and async RESP incr use _INCR_WITH_TTL_SCRIPT with default_ttl and object delete removes expired entries."""
+    calls: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+
+    class _SyncIncrDriver:
+        def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[str, ...]) -> Any:
+            calls.append((script, keys, args))
+            return 5
+
+    class _AsyncIncrDriver:
+        async def eval_script(self, script: str, keys: tuple[str, ...], args: tuple[str, ...]) -> Any:
+            calls.append((script, keys, args))
+            return 8
+
+    sync_be = _SyncRespBackend(cast("Any", _SyncIncrDriver()), key_prefix="p:", default_ttl=2.5, capacity=16)
+    async_be = _AsyncRespBackend(
+        cast("Any", _AsyncIncrDriver()), key_prefix="p:", default_ttl=2.5, capacity=16, is_valkey=False
+    )
+    assert sync_be.incr("hits", 5) == (5, 2.5)
+    assert await async_be.incr("hits", 3) == (8, 2.5)
+    assert calls == [
+        (_INCR_WITH_TTL_SCRIPT, ("p:hits",), ("5", "2500")),
+        (_INCR_WITH_TTL_SCRIPT, ("p:hits",), ("3", "2500")),
+    ]
+
+    now = [100.0]
+    inner_store = SyncObjectStore.from_memory()
+    cache = SyncCacheStore("memory://", _clock=lambda: now[0])
+    cache._store = cast("Any", inner_store)
+    try:
+        cache.set("temp", b"value", ttl=5.0)
+        obj_key = cast("Any", cache._backend)._object_key("temp")
+        now[0] = 110.0
+        assert cache.delete("temp") is False
+        with pytest.raises(FileNotFoundError):
+            inner_store.head(obj_key)
+    finally:
+        cache.close()
