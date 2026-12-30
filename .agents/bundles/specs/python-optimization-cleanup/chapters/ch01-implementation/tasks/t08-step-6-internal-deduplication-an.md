@@ -6,7 +6,7 @@ title: "Step 6: Internal Deduplication and File Folds"
 description: "Consolidate the 3 `_running_loop_or_none` copies (`server/{loops,platform,channels}.py`) into `vertebra.utils.concurrency`."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -122,12 +122,13 @@ generated:
   by: agent:bb-planner
   at: 2026-12-30T02:28:31Z
 created_at: 2026-12-30T02:28:31Z
-commit: null
+commit: 8c7737cec
 tags: [feature]
 sources:
   - id: plan-artifact
     resource: artifact://implementation_plan.md
     title: "Source implementation plan"
+completed_at: 2026-12-30T05:33:00Z
 ---
 
 # Step 6: Internal Deduplication and File Folds

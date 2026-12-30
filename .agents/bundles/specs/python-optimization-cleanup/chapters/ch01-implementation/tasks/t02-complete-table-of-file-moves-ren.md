@@ -6,7 +6,7 @@ title: "Complete Table of File Moves, Renames, Additions, and Removals"
 description: "Complete Table of File Moves, Renames, Additions, and Removals"
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -98,12 +98,13 @@ generated:
   by: agent:bb-planner
   at: 2026-12-30T02:28:31Z
 created_at: 2026-12-30T02:28:31Z
-commit: null
+commit: 8c7737cec
 tags: [feature]
 sources:
   - id: plan-artifact
     resource: artifact://implementation_plan.md
     title: "Source implementation plan"
+completed_at: 2026-12-30T05:33:00Z
 ---
 
 # Complete Table of File Moves, Renames, Additions, and Removals

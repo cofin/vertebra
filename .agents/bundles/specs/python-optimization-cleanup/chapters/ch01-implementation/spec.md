@@ -63,17 +63,17 @@ Cut Python runtime hot-path latency and cold-start import time by at least 20%, 
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Decisions Needed Before Execution (tasks/t01-decisions-needed-before-executio.md)
-- [ ] t02 — Complete Table of File Moves, Renames, Additions, and Removals (tasks/t02-complete-table-of-file-moves-ren.md)
+- [x] [8c7737c] t01 — Decisions Needed Before Execution (tasks/t01-decisions-needed-before-executio.md)
+- [x] [8c7737c] t02 — Complete Table of File Moves, Renames, Additions, and Removals (tasks/t02-complete-table-of-file-moves-ren.md)
 - [x] [607261f] t03 — Step 1: Correctness Fixes, Free-Threaded Safety, and Production `assert` Removal (tasks/t03-step-1-correctness-fixes-free-th.md)
 - [x] [607261f] t04 — Step 2: Ecosystem Alignment (Zero-Break) (tasks/t04-step-2-ecosystem-alignment-zero-.md)
 - [x] [4adb13c] t05 — Step 3: Cold-Start Import-Time Reduction (Target: >= 40% Cut on CLI and App Imports) (tasks/t05-step-3-cold-start-import-time-re.md)
 - [x] [4adb13c] t06 — Step 4: Runtime Hot-Path Optimizations (Target: >= 20% Python-Bound Speedup) (tasks/t06-step-4-runtime-hot-path-optimiza.md)
 - [x] [060c422] t07 — Step 5: Naming, Private Symbols, and Re-Export Cleanup (Litestar Convention) (tasks/t07-step-5-naming-private-symbols-an.md)
-- [ ] t08 — Step 6: Internal Deduplication and File Folds (tasks/t08-step-6-internal-deduplication-an.md)
-- [ ] t09 — Step 7: Complexity, Readability, and Slop Cleanup (tasks/t09-step-7-complexity-readability-an.md)
-- [ ] t10 — Step 8: Optional Public API and Behavior Change Proposals (Not in Default Scope) (tasks/t10-step-8-optional-public-api-and-b.md)
-- [ ] t11 — Automated Checks (tasks/t11-automated-checks.md)
+- [x] [8c7737c] t08 — Step 6: Internal Deduplication and File Folds (tasks/t08-step-6-internal-deduplication-an.md)
+- [x] [8c7737c] t09 — Step 7: Complexity, Readability, and Slop Cleanup (tasks/t09-step-7-complexity-readability-an.md)
+- [-] t10 — Step 8: Optional Public API and Behavior Change Proposals (Not in Default Scope) (tasks/t10-step-8-optional-public-api-and-b.md)
+- [x] [8c7737c] t11 — Automated Checks (tasks/t11-automated-checks.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 
