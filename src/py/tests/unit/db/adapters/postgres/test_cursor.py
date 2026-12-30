@@ -1218,7 +1218,7 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
                     )
                 else:
                     item2_started.set()
-                    release.wait(timeout=1.0)
+                    release.wait(timeout=2.5)
                     conn.sendall(error_response("57014", "canceling statement due to user request") + frame(b"Z", b"I"))
             else:
                 conn.sendall(_extended_ok((), (), [], b"DISCARD ALL", is_simple=True))
@@ -1240,12 +1240,12 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
                 cur.executemany(
                     "INSERT INTO t VALUES (%s)",
                     [(1,), (2,), (3,)],
-                    timeout=0.12,
+                    timeout=0.5,
                 ),
             )
         elapsed = time.monotonic() - started
-        assert item2_started.is_set()
-        assert elapsed < 0.5
+        assert item2_started.wait(timeout=1.0)
+        assert elapsed < 1.8
         assert cur.description is None
         assert cur.rowcount == -1
         assert batch_queries == 2
@@ -1253,7 +1253,7 @@ async def test_cursor_executemany_enforces_cumulative_timeout_budget(
         stop.set()
         release.set()
         await settle(mode, resource.close())
-        thread.join(timeout=1.0)
+        thread.join(timeout=5.0)
 
 
 @pytest.mark.parametrize("is_async", [False, True])

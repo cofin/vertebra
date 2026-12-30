@@ -54,12 +54,16 @@ class _FakeGatewayWebSocket:
         self.sent: list[dict[str, Any]] = []
         self.closed = False
         self.close_event = asyncio.Event()
+        self.heartbeat_sent = asyncio.Event()
+        self.drained = asyncio.Event()
 
     async def send(self, payload: str) -> None:
         """Record a JSON frame sent by the Discord Gateway client."""
         decoded = decode_json(payload)
         assert isinstance(decoded, dict)
         self.sent.append(decoded)
+        if decoded.get("op") == 1:
+            self.heartbeat_sent.set()
 
     async def close(self) -> None:
         """Mark the fake WebSocket closed and unblock any pending wait."""
@@ -75,6 +79,7 @@ class _FakeGatewayWebSocket:
                 return
             yield frame
             await asyncio.sleep(0)
+        self.drained.set()
         if self._wait_for_close and not self.closed:
             await self.close_event.wait()
 
@@ -568,12 +573,14 @@ async def test_discord_gateway_run_dev_loop_and_self_message_filter(use_stop_eve
     """Gateway dev loop sends IDENTIFY and heartbeats, ignores bot self-messages, and replies via REST."""
     _, pub_hex = _make_ed25519_pair()
     posted_messages: list[WireRequest] = []
+    reply_posted = asyncio.Event()
 
     def handler(req: WireRequest) -> WireResponse:
         if req.method == "GET" and req.target == "/gateway/bot":
             assert req.header("authorization") == "Bot test-token-placeholder"
             return WireResponse(status=200, chunks=(encode_json_bytes({"url": "wss://gateway.example.invalid"}),))
         posted_messages.append(req)
+        reply_posted.set()
         return WireResponse(status=200, chunks=(encode_json_bytes({"id": "reply-1"}),))
 
     frames = [
@@ -628,8 +635,13 @@ async def test_discord_gateway_run_dev_loop_and_self_message_filter(use_stop_eve
             if stop_event is not None:
 
                 async def _trigger_stop() -> None:
-                    await asyncio.sleep(0.05)
-                    stop_event.set()
+                    try:
+                        async with asyncio.timeout(5.0):
+                            await fake_ws.heartbeat_sent.wait()
+                            await fake_ws.drained.wait()
+                            await reply_posted.wait()
+                    finally:
+                        stop_event.set()
 
                 async with TaskGroup() as tg:
                     tg.start_soon(_trigger_stop)
