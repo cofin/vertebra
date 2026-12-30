@@ -1,4 +1,4 @@
-import { isPlainObject } from "../internal/http";
+import { isPlainObject, isSafeKey } from "../internal/http";
 import {
   fnv1aFieldId,
   LiveStateClient,
@@ -90,7 +90,7 @@ function normalizeRecordPayload(record: Record<string, unknown>): Record<string,
   const normalized: Record<string, unknown> = {};
   for (const [rawKey, rawValue] of Object.entries(record)) {
     const mappedKey = Object.hasOwn(WORKFLOW_FIELD_MAP, rawKey) ? WORKFLOW_FIELD_MAP[rawKey] : rawKey;
-    if (mappedKey === undefined || mappedKey === "__proto__") {
+    if (mappedKey === undefined || !isSafeKey(mappedKey)) {
       continue;
     }
     if (mappedKey === rawKey || !Object.hasOwn(record, mappedKey)) {

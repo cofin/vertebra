@@ -2,8 +2,15 @@ import { MCPClient, MCPClientError, type MCPClientOptions } from "./agent/mcp";
 import { MCP_CONFIRMATION_REQUIRED_CODE, MCP_CONFIRMATION_TOKEN_META_KEY } from "./agent/mcp_protocol";
 import type { CsrfFetchOptions } from "./csrf";
 import { assertNotAborted, combineSignals, forwardAbort, raceWithAbort } from "./internal/abort";
-import { dispatchWithSignal, isPlainObject } from "./internal/http";
-import { isSingleSlashRelative, normalizeOrigin } from "./internal/url";
+import { dispatchCsrfWithSignal } from "./internal/csrf_fetch";
+import { cancelUnusedBody, dispatchWithSignal, forEachHeader, isPlainObject, setBearerHeader } from "./internal/http";
+import {
+  isSingleSlashRelative,
+  normalizeOrigin,
+  parseHttpUrl,
+  resolveCurrentLocationInfo,
+  resolveHttpEndpoint,
+} from "./internal/url";
 
 export type WebMCPConfirmationMode = "auto" | "client" | "server";
 
@@ -138,59 +145,21 @@ function getBrowserModelContext(explicit?: BrowserModelContext | null): BrowserM
   if (doc !== undefined && doc !== null && typeof doc === "object" && "modelContext" in doc && doc.modelContext) {
     return doc.modelContext;
   }
-  if (typeof navigator !== "undefined" && "modelContext" in navigator) {
-    return (navigator as unknown as { modelContext?: BrowserModelContext }).modelContext ?? null;
+  const nav = globalRecord.navigator as { modelContext?: BrowserModelContext } | undefined;
+  if (nav !== undefined && nav !== null && typeof nav === "object" && "modelContext" in nav && nav.modelContext) {
+    return nav.modelContext;
   }
   return null;
 }
 
 function isWebMCPManifest(value: WebMCPManifest | RegisterWebMCPOptions | undefined): value is WebMCPManifest {
-  return value !== undefined && "tools" in value && Array.isArray((value as WebMCPManifest).tools);
-}
-
-function getGlobalLocationOrigin(): { readonly origin: string; readonly href: string } | null {
-  if (typeof globalThis.location !== "object" || globalThis.location === null) {
-    return null;
-  }
-  const { origin, href } = globalThis.location;
-  if (typeof href === "string" && href !== "") {
-    const parsedHref = parseHttpUrl(href);
-    if (parsedHref !== null) {
-      return { origin: parsedHref.origin, href: parsedHref.href };
-    }
-  }
-  if (typeof origin === "string" && origin !== "" && origin !== "null") {
-    const parsedOrigin = parseHttpUrl(origin);
-    if (parsedOrigin !== null) {
-      return { origin: parsedOrigin.origin, href: parsedOrigin.href };
-    }
-  }
-  return null;
-}
-
-function parseHttpUrl(value: string): URL | null {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function resolveHttpEndpoint(endpoint: string, locationInfo: { readonly href: string } | null): URL | null {
-  const direct = parseHttpUrl(endpoint);
-  if (direct !== null) {
-    return direct;
-  }
-  if (locationInfo === null) {
-    return null;
-  }
-  try {
-    const resolved = new URL(endpoint, locationInfo.href);
-    return resolved.protocol === "http:" || resolved.protocol === "https:" ? resolved : null;
-  } catch {
-    return null;
-  }
+  return (
+    value !== undefined &&
+    value !== null &&
+    typeof value === "object" &&
+    "tools" in value &&
+    Array.isArray((value as WebMCPManifest).tools)
+  );
 }
 
 interface ConfirmationEndpoint {
@@ -246,13 +215,13 @@ function resolveConfirmationUrl(endpoint: ConfirmationEndpoint, token: string, m
     : `${template.replace(/\/+$/, "")}/${encodedToken}`;
 
   if (endpoint.source === "manifest") {
-    const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, getGlobalLocationOrigin());
+    const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, resolveCurrentLocationInfo());
     return resolveManifestConfirmationUrl(expanded, endpoint.manifestBase, resolvedMcp);
   }
   if (parseHttpUrl(expanded) !== null) {
     return expanded;
   }
-  const locationInfo = getGlobalLocationOrigin();
+  const locationInfo = resolveCurrentLocationInfo();
   const resolvedMcp = resolveHttpEndpoint(mcpEndpoint, locationInfo);
   if (locationInfo !== null) {
     if (endpoint.source === "default" && resolvedMcp !== null && resolvedMcp.origin !== locationInfo.origin) {
@@ -365,7 +334,16 @@ function validateToolDescriptor(raw: unknown, seenNames: Set<string>): WebMCPToo
   if (raw.annotations !== undefined && !isPlainObject(raw.annotations)) {
     throw new TypeError(`WebMCP tool '${raw.name}' annotations must be an object`);
   }
-  return raw as unknown as WebMCPToolDescriptor;
+  return {
+    name: raw.name,
+    description: raw.description,
+    inputSchema: raw.inputSchema,
+    ...(raw.title !== undefined ? { title: raw.title } : {}),
+    ...(raw.outputSchema !== undefined ? { outputSchema: raw.outputSchema } : {}),
+    ...(raw.endpoint !== undefined ? { endpoint: raw.endpoint } : {}),
+    ...(raw.requiresConfirmation !== undefined ? { requiresConfirmation: raw.requiresConfirmation } : {}),
+    ...(raw.annotations !== undefined ? { annotations: raw.annotations } : {}),
+  };
 }
 
 function validateWebMCPManifest(raw: unknown): WebMCPManifest {
@@ -407,21 +385,27 @@ async function loadWebMCPManifest(
     return { manifest: validateWebMCPManifest(manifestOrOptions), manifestBase: null };
   }
   const url = resolvedOptions.manifestUrl ?? "/.well-known/webmcp.json";
+  const isProtected =
+    resolvedOptions.headers !== undefined ||
+    resolvedOptions.credentials !== undefined ||
+    resolvedOptions.tokenProvider !== undefined;
   const resp = await dispatchWithSignal(
     url,
     {
       method: "GET",
       headers: { Accept: "application/json", ...(resolvedOptions.headers ?? {}) },
+      ...(isProtected ? { redirect: "manual" as const } : {}),
     },
     { signal: resolvedOptions.signal, fetchImpl: fetchFn, passForeignSignalToCustomFetch: true },
   );
   if (!resp.ok) {
+    cancelUnusedBody(resp);
     throw new Error(`Failed to fetch WebMCP manifest from ${url}: HTTP ${resp.status}`);
   }
   const rawManifest: unknown = await resp.json();
   return {
     manifest: validateWebMCPManifest(rawManifest),
-    manifestBase: resolveHttpEndpoint(url, getGlobalLocationOrigin()),
+    manifestBase: resolveHttpEndpoint(url, resolveCurrentLocationInfo()),
   };
 }
 
@@ -430,12 +414,12 @@ function createHeaderTrust(
   trustedOrigins: readonly string[] | undefined,
 ): (endpoint: URL) => boolean {
   const trusted = new Set<string>();
-  const baseOrigin = manifestBase?.origin ?? getGlobalLocationOrigin()?.origin;
+  const baseOrigin = manifestBase?.origin ?? resolveCurrentLocationInfo()?.origin;
   if (baseOrigin !== undefined) {
     trusted.add(baseOrigin);
   }
   for (const origin of trustedOrigins ?? []) {
-    const normalized = normalizeOrigin(origin, { allowPath: true, allowCredentials: true });
+    const normalized = normalizeOrigin(origin, { allowPath: false, allowCredentials: false });
     if (normalized !== null) {
       trusted.add(normalized);
     }
@@ -468,7 +452,7 @@ function createMcpClientResolver(
           const activeSignal = signal ?? request.signal;
           const csrfOpt = resolvedOptions.csrf === false ? false : (resolvedOptions.csrf ?? true);
           const effectiveFetch = typeof csrfOpt === "object" && csrfOpt.fetch !== undefined ? csrfOpt.fetch : fetchFn;
-          return dispatchWithSignal(
+          return dispatchCsrfWithSignal(
             request.url,
             {
               method: request.method,
@@ -525,24 +509,32 @@ async function submitConfirmationDecision(
     return;
   }
 
-  const resolvedConfirmationUrl = resolveHttpEndpoint(confirmationUrl, getGlobalLocationOrigin());
+  const resolvedConfirmationUrl = resolveHttpEndpoint(confirmationUrl, resolveCurrentLocationInfo());
   const includeCallerHeaders =
     resolvedConfirmationUrl !== null
       ? ctx.sendsHeaders(resolvedConfirmationUrl)
       : isSingleSlashRelative(confirmationUrl);
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-    ...(includeCallerHeaders ? (ctx.resolvedOptions.headers ?? {}) : {}),
-  };
+  const headers = new Headers();
+  if (includeCallerHeaders) {
+    forEachHeader(ctx.resolvedOptions.headers, (key, value) => headers.set(key, value));
+    if (ctx.resolvedOptions.tokenProvider) {
+      const token = await ctx.resolvedOptions.tokenProvider();
+      assertNotAborted(callSignal);
+      if (token) {
+        setBearerHeader(headers, token);
+      }
+    }
+  }
+  headers.set("Content-Type", "application/json");
+  headers.set("Accept", "application/json");
   const body = JSON.stringify({ decision });
 
   const csrfOpt = ctx.resolvedOptions.csrf === false ? false : (ctx.resolvedOptions.csrf ?? true);
   const effectiveFetch = typeof csrfOpt === "object" && csrfOpt.fetch !== undefined ? csrfOpt.fetch : ctx.fetchFn;
   const response = await raceWithAbort(
-    dispatchWithSignal(
+    dispatchCsrfWithSignal(
       confirmationUrl,
-      { method: "POST", headers, body },
+      { method: "POST", headers, body, redirect: "manual" },
       {
         signal: callSignal,
         csrf: csrfOpt,
@@ -552,6 +544,7 @@ async function submitConfirmationDecision(
     ),
     callSignal,
   );
+  cancelUnusedBody(response);
 
   if (decision === "approve" && !response.ok) {
     throw new MCPClientError(`Failed to submit WebMCP confirmation decision: HTTP ${response.status}`, {
@@ -747,6 +740,16 @@ async function registerToolsInContext(
 
     try {
       await ctx.registerTool(tool, { signal: controller.signal });
+      if (controller.signal.aborted) {
+        if (typeof ctx.unregisterTool === "function") {
+          try {
+            await ctx.unregisterTool(tool.name);
+          } catch {
+            // Ignore cleanup failure for aborted registration
+          }
+        }
+        continue;
+      }
       ctxMap.set(tool.name, controller);
       ownedControllers.set(tool.name, controller);
       registeredTools.push(tool);

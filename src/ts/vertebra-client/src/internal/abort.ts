@@ -5,6 +5,21 @@ export function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new Error("The operation was aborted");
 }
 
+export function abortError(reason?: unknown): Error {
+  if (
+    (reason instanceof Error || (typeof DOMException !== "undefined" && reason instanceof DOMException)) &&
+    reason.name === "AbortError"
+  ) {
+    return reason;
+  }
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted", "AbortError");
+  }
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
 export function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw abortReason(signal);

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { dispatchCsrfWithSignal } from "../src/internal/csrf_fetch";
 import { cancelUnusedBody, dispatchWithSignal, isPlainObject } from "../src/internal/http";
 import { createSyntheticAbortController } from "./helpers";
 
@@ -53,17 +54,17 @@ describe("internal/http", () => {
       seenCsrf.push(init ?? {});
       return new Response("ok");
     };
-    await dispatchWithSignal(
+    await dispatchCsrfWithSignal(
       "https://example.com/c",
       { method: "POST" },
       { signal: foreignController.signal, csrf: { fetch: csrfFetchImpl } },
     );
-    await dispatchWithSignal(
+    await dispatchCsrfWithSignal(
       "https://example.com/d",
       { method: "POST" },
       { signal: foreignController.signal, csrf: { fetch: csrfFetchImpl }, passForeignSignalToCustomFetch: true },
     );
-    await dispatchWithSignal(
+    await dispatchCsrfWithSignal(
       "https://example.com/e",
       { method: "POST" },
       { signal: foreignController.signal, csrf: true, fetchImpl: csrfFetchImpl, passForeignSignalToCustomFetch: true },

@@ -1,6 +1,7 @@
 import type { CsrfFetchOptions } from "../csrf";
 import { combineSignals, raceWithAbort } from "../internal/abort";
-import { cancelUnusedBody, dispatchWithSignal, isPlainObject } from "../internal/http";
+import { dispatchCsrfWithSignal } from "../internal/csrf_fetch";
+import { cancelUnusedBody, hasEventStreamMediaType, isPlainObject } from "../internal/http";
 import { readSseEvents, type SseEventMeta } from "../internal/sse_events";
 
 export type { SseEventMeta } from "../internal/sse_events";
@@ -345,7 +346,7 @@ export class AgentStreamClient {
       const req = input instanceof Request && reqInit === undefined ? input : new Request(input, reqInit);
       return this.transport(req);
     };
-    return dispatchWithSignal(url, init, {
+    return dispatchCsrfWithSignal(url, init, {
       signal: options.signal,
       csrf: this.csrf,
       fetchImpl: fetchAdapter,
@@ -395,8 +396,7 @@ export class AgentStreamClient {
       if (!resp.body) {
         throw new Error("Chat stream response has no body");
       }
-      const contentType = resp.headers.get("content-type")?.toLowerCase() ?? "";
-      if (!contentType.includes("text/event-stream")) {
+      if (!hasEventStreamMediaType(resp.headers.get("content-type"))) {
         cancelUnusedBody(resp);
         throw new Error("Chat stream requires text/event-stream content-type");
       }

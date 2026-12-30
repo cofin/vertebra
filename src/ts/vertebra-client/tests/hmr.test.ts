@@ -174,4 +174,32 @@ describe("HotReloadClient", () => {
     expect(fakeWindow.__vertebra_hmr).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("normalizes missing leading slash on hmrPath and skips ping when socket is not OPEN", () => {
+    vi.useFakeTimers();
+    const sockets: FakeHmrSocket[] = [];
+    vi.stubGlobal("window", {
+      location: { protocol: "http:", host: "127.0.0.1:8000", href: "http://127.0.0.1:8000/", reload: vi.fn() },
+    });
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeHmrSocket {
+        constructor(url: string) {
+          super(url);
+          sockets.push(this);
+        }
+      },
+    );
+    const client = new HotReloadClient("__vertebra/hmr");
+    client.connect();
+    const sock = sockets[0];
+    if (!sock) throw new Error("expected socket");
+    expect(sock.url).toBe("ws://127.0.0.1:8000/__vertebra/hmr");
+    sock.readyState = FakeHmrSocket.OPEN;
+    sock.onopen?.({} as Event);
+    sock.readyState = FakeHmrSocket.CLOSING;
+    vi.advanceTimersByTime(60_000);
+    expect(sock.sent).toEqual([]);
+    client.destroy();
+  });
 });

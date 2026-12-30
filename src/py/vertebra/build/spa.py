@@ -153,6 +153,7 @@ for (const item of serviceWorkers) {
     entrypoints: [item.entry], outdir: item.outdir, target: "browser", format: "esm",
     splitting: false, minify, env: "disable",
     naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
+    loader: { ".wasm": "file" },
     plugins: [sdkPlugin],
   });
   if (!res.success) {

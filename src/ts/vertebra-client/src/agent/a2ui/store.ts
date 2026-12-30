@@ -58,6 +58,7 @@ function resolveDefaultRootId(
 
 const DEFAULT_MAX_SURFACES = 64;
 const DEFAULT_MAX_COMPONENTS_PER_SURFACE = 1024;
+const A2UI_OPERATIONS = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"] as const;
 
 /** Zero-dependency reactive A2UI v1.0 surface processor and state store. */
 export class A2UISurfaceStore {
@@ -66,6 +67,7 @@ export class A2UISurfaceStore {
   private readonly maxComponentsPerSurface: number;
   private readonly onErrorCallback?: (error: A2UIError) => void;
   private readonly surfaces = new Map<string, A2UISurfaceState>();
+  private surfacesSnapshot: ReadonlyMap<string, A2UISurfaceState> | null = null;
   private readonly listeners = new Set<A2UISurfaceStoreListener>();
   private lastError?: A2UIError;
 
@@ -105,7 +107,10 @@ export class A2UISurfaceStore {
 
   /** Return a readonly snapshot map of all active surfaces. */
   getSurfaces(): ReadonlyMap<string, A2UISurfaceState> {
-    return new Map(this.surfaces);
+    if (this.surfacesSnapshot === null) {
+      this.surfacesSnapshot = new Map(this.surfaces);
+    }
+    return this.surfacesSnapshot;
   }
 
   /** Return all currently active surface IDs. */
@@ -138,6 +143,7 @@ export class A2UISurfaceStore {
   /** Clear all surfaces and reset `lastError`. */
   clear(): void {
     this.surfaces.clear();
+    this.surfacesSnapshot = null;
     this.lastError = undefined;
   }
 
@@ -165,33 +171,32 @@ export class A2UISurfaceStore {
       });
     }
 
-    const operations = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface"].filter(
-      (op) => op in message && message[op] !== undefined,
-    );
-    if (operations.length !== 1) {
+    let operation: (typeof A2UI_OPERATIONS)[number] | undefined;
+    let operationCount = 0;
+    for (const candidate of A2UI_OPERATIONS) {
+      if (candidate in message && message[candidate] !== undefined) {
+        operationCount += 1;
+        operation = candidate;
+        if (operationCount > 1) break;
+      }
+    }
+    if (operationCount !== 1 || operation === undefined) {
       return this.recordError({
         code: "INVALID_MESSAGE",
         message: "A2UI message must specify exactly one operation",
       });
     }
 
-    if ("createSurface" in message && message.createSurface !== undefined) {
-      return this.handleCreateSurface(message.createSurface);
+    switch (operation) {
+      case "createSurface":
+        return this.handleCreateSurface(message.createSurface);
+      case "updateComponents":
+        return this.handleUpdateComponents(message.updateComponents);
+      case "updateDataModel":
+        return this.handleUpdateDataModel(message.updateDataModel);
+      case "deleteSurface":
+        return this.handleDeleteSurface(message.deleteSurface);
     }
-    if ("updateComponents" in message && message.updateComponents !== undefined) {
-      return this.handleUpdateComponents(message.updateComponents);
-    }
-    if ("updateDataModel" in message && message.updateDataModel !== undefined) {
-      return this.handleUpdateDataModel(message.updateDataModel);
-    }
-    if ("deleteSurface" in message && message.deleteSurface !== undefined) {
-      return this.handleDeleteSurface(message.deleteSurface);
-    }
-
-    return this.recordError({
-      code: "INVALID_MESSAGE",
-      message: "Unsupported or missing A2UI message operation",
-    });
   }
 
   private handleCreateSurface(raw: unknown): A2UIProcessResult {
@@ -262,6 +267,7 @@ export class A2UISurfaceStore {
     };
 
     this.surfaces.set(surfaceId, state);
+    this.surfacesSnapshot = null;
     this.notify({ type: "createSurface", surfaceId });
     return { ok: true, surfaceId };
   }
@@ -298,6 +304,7 @@ export class A2UISurfaceStore {
     };
 
     this.surfaces.set(surfaceId, nextState);
+    this.surfacesSnapshot = null;
     this.notify({ type: "updateComponents", surfaceId });
     return { ok: true, surfaceId };
   }
@@ -349,6 +356,7 @@ export class A2UISurfaceStore {
       revision: existing.revision + 1,
     };
     this.surfaces.set(surfaceId, nextState);
+    this.surfacesSnapshot = null;
     this.notify({ type: "updateDataModel", surfaceId });
     return { ok: true, surfaceId };
   }
@@ -413,6 +421,7 @@ export class A2UISurfaceStore {
       });
     }
     this.surfaces.delete(surfaceId);
+    this.surfacesSnapshot = null;
     this.notify({ type: "deleteSurface", surfaceId });
     return { ok: true, surfaceId };
   }
@@ -430,7 +439,8 @@ export class A2UISurfaceStore {
       };
     }
     const parsed: A2UIComponent[] = [];
-    const uniqueIds = new Set<string>(target.keys());
+    let uniqueCount = target.size;
+    let addedIds: Set<string> | null = null;
     for (const item of rawComponents) {
       const comp = parseComponent(item);
       if (!comp) {
@@ -452,14 +462,18 @@ export class A2UISurfaceStore {
           };
         }
       }
-      uniqueIds.add(comp.id);
-      if (uniqueIds.size > this.maxComponentsPerSurface) {
-        return {
-          code: "INVALID_MESSAGE",
-          message: "A2UI maxComponentsPerSurface limit exceeded",
-          surfaceId,
-          componentId: comp.id,
-        };
+      if (!target.has(comp.id) && (addedIds === null || !addedIds.has(comp.id))) {
+        uniqueCount += 1;
+        if (uniqueCount > this.maxComponentsPerSurface) {
+          return {
+            code: "INVALID_MESSAGE",
+            message: "A2UI maxComponentsPerSurface limit exceeded",
+            surfaceId,
+            componentId: comp.id,
+          };
+        }
+        addedIds ??= new Set<string>();
+        addedIds.add(comp.id);
       }
       parsed.push(comp);
     }
@@ -477,10 +491,15 @@ export class A2UISurfaceStore {
   }
 
   private notify(event: A2UISurfaceStoreEvent): void {
-    if (this.listeners.size === 0) {
+    const size = this.listeners.size;
+    if (size === 0) {
       return;
     }
     const snapshot = this.getSurfaces();
+    if (size === 1) {
+      this.listeners.values().next().value?.(snapshot, event);
+      return;
+    }
     for (const listener of Array.from(this.listeners)) {
       listener(snapshot, event);
     }

@@ -14,16 +14,18 @@ Run `vtb js install` to link declarations into `.vertebra/client` and write `.ve
 
 | Import Path | Description |
 | --- | --- |
-| `@vertebra/client` | Root barrel re-exporting HTTP, SSE, WebSocket, live state, APEX, Arrow, Wasm, HMR, store, telemetry, router, WebMCP, agent, and ACP clients. |
-| `@vertebra/client/vite` | Vite plugin for virtual route manifests, declaration generation, and abortable typegen polling. |
-| `@vertebra/client/react` | React 19 context provider, scoped query cache, SSR transfer, Suspense query/mutation hooks, and realtime bindings. |
-| `@vertebra/client/vue` | Vue 3 provider, scoped query cache, SSR transfer, reactive query/mutation composables, and realtime bindings. |
-| `@vertebra/client/svelte` | Svelte context helpers, scoped query cache, SSR transfer, reactive query/mutation stores, and realtime bindings. |
-| `@vertebra/client/angular` | Angular DI tokens, scoped query cache, SSR transfer, client service, signal query/mutation, and realtime helpers. |
-| `@vertebra/client/htmx` | HTMX 2 request header, automatic CSRF injection, and JSON payload header helper. |
-| `@vertebra/client/csrf` | Origin-checked CSRF token discovery (`getCsrfToken`, `isTrustedOrigin`) and fetch helpers (`csrfFetch`, `createCsrfFetch`). |
-| `@vertebra/client/store` | Client-side reactive `SessionStore`, per-request `createSessionStore` factory, and default browser `store`. |
-| `@vertebra/client/hmr` | Development hot-reload client and HMR wire protocol types. |
+| `@vertebra/client` | Root barrel exporting HTTP, SSE, WebSocket, live state, APEX, Arrow, Wasm, HMR, store, telemetry, router, WebMCP, and agent clients. |
+| `@vertebra/client/vite` | Vite plugin for route manifests, declaration generation, and abortable typegen polling. |
+| `@vertebra/client/react` | React 19 provider, query cache, SSR transfer, Suspense hooks, and realtime bindings. |
+| `@vertebra/client/vue` | Vue 3 provider, query cache, SSR transfer, reactive composables, and realtime bindings. |
+| `@vertebra/client/svelte` | Svelte helpers, query cache, SSR transfer, reactive stores, and realtime bindings. |
+| `@vertebra/client/angular` | Angular DI tokens, query cache, SSR transfer, client service, signal, and realtime helpers. |
+| `@vertebra/client/htmx` | HTMX 2 request header, CSRF injection, and JSON payload header helper. |
+| `@vertebra/client/csrf` | CSRF discovery (`getCsrfToken`, `isTrustedOrigin`) and fetch helpers (`csrfFetch`, `createCsrfFetch`). |
+| `@vertebra/client/store` | Reactive `SessionStore`, `createSessionStore` factory, and default `store`. |
+| `@vertebra/client/hmr` | Hot-reload client and HMR wire protocol types. |
+| `@vertebra/client/sse` | Reconnecting `SseClient` with cursor tracking and idempotency deduplication. |
+| `@vertebra/client/websocket` | Reconnecting `WebSocketClient` for JSON pub/sub and binary frames. |
 | `@vertebra/client/wasm` | Browser WebAssembly loader, memory ABI options, and magic-byte constants. |
 | `@vertebra/client/arrow` | Apache Arrow IPC stream client, options, and wire constants. |
 | `@vertebra/client/live` | Binary live-state client, hybrid logical clock, offline delta queue, opcodes, and FNV-1a hashing. |

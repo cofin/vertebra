@@ -893,7 +893,7 @@ def _render_web_package_json(config: AIStudioExportConfig) -> str:
         },
         "dependencies": {
             "@google/genai": "^1.0.0",
-            "@vertebra/client": "^0.12.0",
+            "@vertebra/client": "^0.13.0",
             "react": "^19.0.0",
             "react-dom": "^19.0.0",
         },

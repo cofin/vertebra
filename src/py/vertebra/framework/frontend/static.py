@@ -491,11 +491,14 @@ _SPA_SHELL_CACHE: CopyOnWriteBoundedCache[tuple[Path, int, int, int, int, str | 
 )
 _PRELOAD_ERROR_RECOVERY_SCRIPT: Final[str] = (
     "window.addEventListener('vite:preloadError',function(e){"
-    "var k='__vertebra_preload_reload_at',n=Date.now(),l=0;"
-    "try{l=Number(sessionStorage.getItem(k)||'0');}catch(_){}"
+    "if(e.defaultPrevented)return;"
+    "var k='__vertebra_preload_reload_at',n=Date.now(),l=0,p=null;"
+    "try{p=sessionStorage.getItem(k);l=Number(p||'0');}catch(_){return;}"
     "if(!l||Math.abs(n-l)>10000){"
     "try{sessionStorage.setItem(k,String(n));}catch(_){return;}"
-    "e.preventDefault();window.location.reload();"
+    "try{window.location.reload();e.preventDefault();}catch(_){"
+    "try{p!==null?sessionStorage.setItem(k,p):sessionStorage.removeItem(k);}catch(__){}"
+    "}"
     "}});"
 )
 

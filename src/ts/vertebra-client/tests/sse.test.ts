@@ -158,4 +158,19 @@ describe("SseClient pause, resume, abort, and event identity", () => {
     expect(client.getLastEventId()).toBeNull();
     client.close();
   });
+
+  it("permanently closes on close() so subsequent connect() and on() are no-ops", () => {
+    const client = new SseClient("/events");
+    const received: unknown[] = [];
+    client.on("message", (data) => received.push(data));
+    client.connect();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    client.close();
+    const lateUnsub = client.on("message", (data) => received.push(data));
+    expect(() => lateUnsub()).not.toThrow();
+    client.connect();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    FakeEventSource.instances[0]?.emitMessage("message", JSON.stringify({ n: 1 }), "id-1");
+    expect(received).toEqual([]);
+  });
 });

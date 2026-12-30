@@ -1382,11 +1382,13 @@ describe("ACPClient", () => {
         Response.json({ jsonrpc: "2.0", id: 1, result: {} }, { headers: { "acp-session-id": "s" } }),
       ),
       requestTimeoutMs: 5000,
+      connectTimeoutMs: 5000,
       isClosedOrManuallyClosed: () => false,
       nextRequestId: () => 1,
       setPending: () => undefined,
       takePending: () => undefined,
       processDecodedPayload: () => undefined,
+      processParsedFrame: () => undefined,
       waitForNotificationQueue: async () => undefined,
       reportProtocolError: () => undefined,
       onSseOpened: () => undefined,
@@ -1420,11 +1422,13 @@ describe("ACPClient", () => {
       url: "https://agent.example.com/acp",
       fetchImpl,
       requestTimeoutMs: 5000,
+      connectTimeoutMs: 5000,
       isClosedOrManuallyClosed: () => false,
       nextRequestId: () => 1,
       setPending: () => undefined,
       takePending: () => undefined,
       processDecodedPayload: () => undefined,
+      processParsedFrame: () => undefined,
       waitForNotificationQueue: async () => undefined,
       reportProtocolError: () => undefined,
       onSseOpened: () => undefined,
@@ -1515,5 +1519,51 @@ describe("ACPClient", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("ignores stale socket close events after reconnect and does not switch activeTransport when auto HTTP fallback fails", async () => {
+    const sockets: FakeWebSocket[] = [];
+    const client = new ACPClient({
+      url: "wss://acp.example.com/ws",
+      httpUrl: "ftp://invalid.example.com/acp",
+      transport: "auto",
+      autoReconnect: false,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      fetch: vi.fn(),
+    });
+    const connectP = client.connect();
+    const first = sockets[0];
+    if (!first) throw new Error("expected FakeWebSocket");
+    first.onclose?.call(first as unknown as WebSocket, { code: 1006, reason: "refused" } as CloseEvent);
+    await expect(connectP).rejects.toThrow();
+    expect(client.isClosed).toBe(true);
+
+    const onClose = vi.fn();
+    const wsOnlySockets: FakeWebSocket[] = [];
+    const wsClient = new ACPClient({
+      url: "wss://acp.example.com/ws",
+      transport: "websocket",
+      autoReconnect: false,
+      onClose,
+      webSocketFactory: (url) => {
+        const ws = new FakeWebSocket(url);
+        wsOnlySockets.push(ws);
+        return ws;
+      },
+    });
+    const p1 = wsClient.connect();
+    const s1 = wsOnlySockets[0];
+    if (!s1) throw new Error("expected s1");
+    s1.simulateOpen();
+    await p1;
+    const staleClose = s1.onclose;
+    wsClient.close();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    staleClose?.call(s1 as unknown as WebSocket, { code: 1006, reason: "late" } as CloseEvent);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

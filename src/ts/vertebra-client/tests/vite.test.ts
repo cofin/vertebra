@@ -85,7 +85,10 @@ describe("Vite plugin adapter", () => {
       rawId: "\0virtual:custom-routes",
     });
     expect(typeof code).toBe("string");
-    expect(mockFetch).toHaveBeenCalledWith("http://localhost:8000/__vertebra/manifest.json");
+    expect(mockFetch).toHaveBeenCalledWith(
+      "http://localhost:8000/__vertebra/manifest.json",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
 
     const evaluated = evaluateEmittedModule(code as string);
     expect(Object.isFrozen(evaluated.routes)).toBe(true);

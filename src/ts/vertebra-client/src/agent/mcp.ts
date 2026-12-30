@@ -5,7 +5,8 @@ import {
   isRequestCompatibleSignal,
   raceWithAbort,
 } from "../internal/abort";
-import { dispatchWithSignal, isPlainObject } from "../internal/http";
+import { cancelUnusedBody, dispatchWithSignal, isPlainObject, setBearerHeader } from "../internal/http";
+import { parseHttpUrl } from "../internal/url";
 import { TraceContext } from "../telemetry";
 import { type JsonObject, rpcIdentifier } from "./json";
 import {
@@ -52,6 +53,11 @@ export {
   type MCPTask,
   parseMcpJsonRpcResponse,
 } from "./mcp_protocol";
+
+const MCP_MODES = new Set<string>(["stateless", "session", "auto"]);
+const MCP_INPUT_CAPABILITY_VALUES = new Set<string>(Object.values(MCP_INPUT_CAPABILITIES));
+const MCP_ELICITATION_ACTIONS = new Set<unknown>(["accept", "decline", "cancel"]);
+const MCP_TERMINAL_TASK_STATUSES = new Set<string>(["completed", "failed", "cancelled"]);
 
 export class MCPClient {
   readonly baseUrl: string;
@@ -139,7 +145,7 @@ export class MCPClient {
     const inferredMode: MCPMode =
       options.sessionId || MCP_SESSION_VERSIONS.includes(options.protocolVersion ?? "") ? "session" : "stateless";
     const mode = options.mode ?? inferredMode;
-    if (!["stateless", "session", "auto"].includes(mode)) throw new TypeError("Unknown MCP client mode");
+    if (!MCP_MODES.has(mode)) throw new TypeError("Unknown MCP client mode");
     const sessionMode = mode === "session";
     const version = options.protocolVersion ?? (sessionMode ? "2025-11-25" : MCP_PROTOCOL_VERSION);
     const validVersion = sessionMode ? MCP_SESSION_VERSIONS.includes(version) : version === MCP_PROTOCOL_VERSION;
@@ -173,7 +179,7 @@ export class MCPClient {
   private async requestHeaders(): Promise<Headers> {
     const headers = new Headers(this.configuredHeaders);
     const token = await this.tokenProvider?.();
-    if (token) headers.set("authorization", `Bearer ${token}`);
+    if (token) setBearerHeader(headers, token);
     headers.set("traceparent", TraceContext.formatChild(this.traceContext));
     return headers;
   }
@@ -248,15 +254,18 @@ export class MCPClient {
     const params = this.preparePostParams(method, original, headers, capabilities, sessionMode, version, name);
     const id = notification ? undefined : rpcIdentifier();
     const response = await this.dispatchPost(headers, JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal);
-    const result =
-      notification && response.ok
-        ? {}
-        : await parseMcpJsonRpcResponse(response, {
-            id,
-            sessionMode,
-            onNotification: this.onNotification,
-            signal,
-          });
+    let result: JsonObject;
+    if (notification && response.ok) {
+      cancelUnusedBody(response);
+      result = {};
+    } else {
+      result = await parseMcpJsonRpcResponse(response, {
+        id,
+        sessionMode,
+        onNotification: this.onNotification,
+        signal,
+      });
+    }
     return { result, sessionId: sessionMode ? (response.headers.get("mcp-session-id") ?? undefined) : undefined };
   }
 
@@ -292,9 +301,7 @@ export class MCPClient {
       {
         protocolVersion: nextVersion,
         capabilities: Object.fromEntries(
-          Object.entries(this.capabilities).filter(
-            ([capability]) => !Object.values(MCP_INPUT_CAPABILITIES).some((input) => input === capability),
-          ),
+          Object.entries(this.capabilities).filter(([capability]) => !MCP_INPUT_CAPABILITY_VALUES.has(capability)),
         ),
         clientInfo: this.clientInfo ?? MCP_CLIENT_INFO,
       },
@@ -478,8 +485,7 @@ export class MCPClient {
       if (
         !isPlainObject(value) ||
         (method === "roots/list" && !Array.isArray(value.roots)) ||
-        (method === "elicitation/create" &&
-          !["accept", "decline", "cancel"].some((action) => action === value.action)) ||
+        (method === "elicitation/create" && !MCP_ELICITATION_ACTIONS.has(value.action)) ||
         (method === "sampling/createMessage" &&
           (typeof value.model !== "string" || value.role !== "assistant" || !value.content))
       ) {
@@ -513,9 +519,7 @@ export class MCPClient {
       const valid =
         mode === "form"
           ? isPlainObject(params.requestedSchema) && params.requestedSchema.type === "object"
-          : typeof params.url === "string" &&
-            URL.canParse(params.url) &&
-            ["http:", "https:"].includes(new URL(params.url).protocol);
+          : typeof params.url === "string" && parseHttpUrl(params.url) !== null;
       if (!supported || !valid || typeof params.message !== "string") {
         throw new MCPClientError("Invalid or unsupported MCP elicitation request");
       }
@@ -549,7 +553,7 @@ export class MCPClient {
     do {
       const { result } = await this.post("tools/list", { cursor }, signal);
       this.rememberTools(result);
-      if (typeof name === "string" && this.toolHeaders.has(name)) return;
+      if (typeof name === "string" && (this.toolHeaders.has(name) || this.invalidTools.has(name))) return;
       cursor = typeof result.nextCursor === "string" && !seen.has(result.nextCursor) ? result.nextCursor : undefined;
       if (cursor) seen.add(cursor);
     } while (cursor);
@@ -608,14 +612,17 @@ export class MCPClient {
     const headers = await this.requestHeaders();
     headers.set("mcp-protocol-version", version);
     headers.set("mcp-session-id", ownedSessionId);
-    const response = await this.transport(
-      new Request(this.endpoint, {
+    const response = await dispatchWithSignal(
+      this.endpoint,
+      {
         method: "DELETE",
         redirect: "manual",
         credentials: this.credentials,
         headers,
-      }),
+      },
+      { fetchImpl: (input, reqInit) => this.transport(new Request(input, reqInit)) },
     );
+    cancelUnusedBody(response);
     if (!response.ok && response.status !== 404 && response.status !== 405) {
       throw new MCPClientError("MCP session termination failed", { status: response.status });
     }
@@ -692,19 +699,23 @@ export class MCPClient {
     taskId: string,
     options: { signal?: AbortSignal; timeoutMs?: number; onTask?: (task: MCPTask) => void | Promise<void> } = {},
   ): Promise<MCPTask> {
-    const deadline = AbortSignal.timeout(options.timeoutMs ?? 30_000);
+    const timeoutMs = options.timeoutMs ?? 30_000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new TypeError("MCP pollTask timeoutMs must be finite and positive");
+    }
+    const { deadline, clearDeadline } = createPollDeadline(timeoutMs);
     const { signal, cleanup } = combineSignals(deadline, options.signal);
     const submitted = new Set<string>();
     try {
       for (;;) {
         const task = await this.getTask(taskId, { signal });
         await options.onTask?.(task);
-        if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return task;
+        if (MCP_TERMINAL_TASK_STATUSES.has(task.status)) return task;
         if (task.status === "input_required" && isPlainObject(task.inputRequests)) {
-          const pending = Object.fromEntries(Object.entries(task.inputRequests).filter(([key]) => !submitted.has(key)));
-          if (Object.keys(pending).length) {
+          const { pending, pendingKeys } = collectPendingInputs(task.inputRequests, submitted);
+          if (pendingKeys.length > 0) {
             await this.updateTask(taskId, await this.resolveInputs(pending, task, signal), { signal });
-            for (const key of Object.keys(pending)) submitted.add(key);
+            for (const key of pendingKeys) submitted.add(key);
           }
         }
         const interval = task.pollIntervalMs;
@@ -714,7 +725,38 @@ export class MCPClient {
         );
       }
     } finally {
+      clearDeadline?.();
       cleanup?.();
     }
   }
+}
+
+function createPollDeadline(timeoutMs: number): { deadline: AbortSignal; clearDeadline?: () => void } {
+  if (typeof AbortSignal.timeout === "function") {
+    return { deadline: AbortSignal.timeout(timeoutMs) };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(
+      typeof DOMException !== "undefined"
+        ? new DOMException("The operation timed out", "TimeoutError")
+        : new Error("The operation timed out"),
+    );
+  }, timeoutMs);
+  return { deadline: controller.signal, clearDeadline: () => clearTimeout(timer) };
+}
+
+function collectPendingInputs(
+  requests: JsonObject,
+  submitted: Set<string>,
+): { pending: JsonObject; pendingKeys: string[] } {
+  const pending: JsonObject = {};
+  const pendingKeys: string[] = [];
+  for (const key in requests) {
+    if (Object.hasOwn(requests, key) && !submitted.has(key)) {
+      pending[key] = requests[key];
+      pendingKeys.push(key);
+    }
+  }
+  return { pending, pendingKeys };
 }

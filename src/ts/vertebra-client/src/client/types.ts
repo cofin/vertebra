@@ -1,7 +1,7 @@
 import type { CsrfFetchOptions } from "../csrf";
 import type { WebSocketClientOptions } from "../websocket";
 
-interface ClientConfig {
+export interface ClientConfig {
   /** Base URL of the Vertebra Python server. */
   baseURL: string;
   /** Custom headers to include in every request. */
@@ -25,8 +25,6 @@ interface ClientConfig {
   /** Enable automatic CSRF token injection via csrfFetch for non-bearer requests. Default: false. */
   csrf?: boolean | CsrfFetchOptions;
 }
-
-export type { ClientConfig };
 
 export interface ClientCallOptions {
   headers?: Record<string, string>;

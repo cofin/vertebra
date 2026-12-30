@@ -27,7 +27,7 @@ export interface QueryControllerConfig<TInput, TOutput> {
 }
 
 export interface QueryController<TInput> {
-  sync(currentInput: TInput | undefined, enabled: boolean, listen?: boolean): void;
+  sync(currentInput: TInput | undefined, enabled: boolean, listen?: boolean, precomputedKey?: string): void;
   resumeListening(): void;
   pauseListening(): void;
   abort(): void;
@@ -40,6 +40,10 @@ export function createQueryController<TInput = unknown, TOutput = unknown>(
 ): QueryController<TInput> {
   const { client, cache, method, path, options, getInput, isEnabled, sink } = config;
   const staleTime = options.staleTime ?? 0;
+  const keyScope =
+    options.headers !== undefined || options.requireBearer
+      ? { headers: options.headers, requireBearer: options.requireBearer }
+      : undefined;
 
   let activeController: AbortController | null = null;
   let activeKey: string | null = null;
@@ -52,10 +56,7 @@ export function createQueryController<TInput = unknown, TOutput = unknown>(
   const canRun = (): boolean => !disposed && isEnabled();
 
   const buildKey = (currentInput: TInput | undefined): string =>
-    QueryCache.requestKey(method, path, currentInput, {
-      headers: options.headers,
-      requireBearer: options.requireBearer,
-    });
+    QueryCache.requestKey(method, path, currentInput, keyScope);
 
   const detachKeyListener = (clearKey: boolean): void => {
     unsubscribeKey?.();
@@ -134,14 +135,14 @@ export function createQueryController<TInput = unknown, TOutput = unknown>(
     });
   };
 
-  const sync = (currentInput: TInput | undefined, enabled: boolean, listen = true): void => {
+  const sync = (currentInput: TInput | undefined, enabled: boolean, listen = true, precomputedKey?: string): void => {
     if (disposed || !enabled) {
       detachKeyListener(true);
       abortActive();
       sink.onIdle();
       return;
     }
-    const key = buildKey(currentInput);
+    const key = precomputedKey ?? buildKey(currentInput);
     const keyChanged = activeKey !== key || unsubscribeKey === null;
     if (listen) {
       attachKeyListener(key);

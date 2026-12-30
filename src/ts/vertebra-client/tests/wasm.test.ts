@@ -432,4 +432,45 @@ describe("WASMClient", () => {
       }
     },
   );
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid maxMemoryPages=%s",
+    (maxMemoryPages) => {
+      expect(() => new WASMClient({ maxMemoryPages })).toThrow(RangeError);
+    },
+  );
+
+  it("rejects unsafe integer packed pointers and preserves primary error when free() throws", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const owned = new WASMClient({ memoryAbi: "owned-v1", maxMemoryPages: 1 });
+    const unsafeInstance = {
+      exports: {
+        memory,
+        alloc: () => 64,
+        free: vi.fn(),
+        unsafe: () => Number.MAX_SAFE_INTEGER + 1,
+        trap: () => {
+          throw new WebAssembly.RuntimeError("primary trap");
+        },
+        throwingFree: undefined,
+      },
+    } as unknown as WebAssembly.Instance;
+    expect(() => owned.callMsgpack(unsafeInstance, "unsafe", new Uint8Array([1]))).toThrow(TypeError);
+
+    const free = vi.fn(() => {
+      throw new Error("secondary free boom");
+    });
+    const trapInstance = {
+      exports: {
+        memory,
+        alloc: () => 64,
+        free,
+        trap: () => {
+          throw new WebAssembly.RuntimeError("primary trap");
+        },
+      },
+    } as unknown as WebAssembly.Instance;
+    expect(() => owned.callMsgpack(trapInstance, "trap", new Uint8Array([1]))).toThrow("primary trap");
+    expect(free).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as rootExports from "../src/index";
 import {
   createRoutes,
@@ -283,5 +283,16 @@ describe("createRoutes", () => {
       api.wsUrl("rooms.join", { room_id: 123 });
     };
     expect(typeof _typeChecks).toBe("function");
+  });
+
+  it("resolves wsUrl from globalThis.location.origin when window is undefined", () => {
+    vi.stubGlobal("window", undefined);
+    vi.stubGlobal("location", { origin: "https://worker.example", href: "https://worker.example/sw.js" });
+    try {
+      const wsRoutes = { "rooms.join": { method: "WS", path: "/ws/rooms/{id:int}" } } as const;
+      expect(wsUrl(wsRoutes, "rooms.join", { id: 7 })).toBe("wss://worker.example/ws/rooms/7");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

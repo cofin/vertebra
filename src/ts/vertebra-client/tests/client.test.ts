@@ -30,8 +30,16 @@ function staticModules(entry: string): Map<string, string> {
 
 describe.runIf(existsSync(dist))("built client", () => {
   it("packs every declared JavaScript entry and declaration without source maps or decorator helpers", () => {
-    expect(Object.keys(manifest.exports)).toHaveLength(24);
-    for (const subpath of ["./agent/mcp", "./agent/a2a", "./agent/a2ui", "./agent/stream", "./agent/workflow"]) {
+    expect(Object.keys(manifest.exports)).toHaveLength(26);
+    for (const subpath of [
+      "./sse",
+      "./websocket",
+      "./agent/mcp",
+      "./agent/a2a",
+      "./agent/a2ui",
+      "./agent/stream",
+      "./agent/workflow",
+    ]) {
       expect(manifest.exports).toHaveProperty(subpath);
     }
     for (const entry of Object.values(manifest.exports)) {
@@ -49,6 +57,7 @@ describe.runIf(existsSync(dist))("built client", () => {
       expect(files.filter((file) => file.endsWith(".map"))).toEqual([]);
       for (const file of files.filter((file) => file.endsWith(".js"))) {
         const source = readFileSync(path.join(directory, file), "utf8");
+        expect(source.length, file).toBeGreaterThan(0);
         expect(source, file).not.toMatch(/Symbol\.metadata|Already initialized|addInitializer|\/\/# sourceMappingURL=/);
       }
     }
@@ -1351,5 +1360,75 @@ describe("HttpClient replay safety and CSRF policy", () => {
     expect(big.requestId).toBe(unsafeId);
     const small = await client.callWithResponse("GET", "/small");
     expect(small.requestId).toBe(42);
+  });
+
+  it("validates 422 fieldErrors entries, strips parameterized FormData content-type, rejects hex Retry-After, and cancels bodies on replay throw", async () => {
+    const malformedBody = JSON.parse(
+      '{"detail":"bad","field_errors":{"email":["required"],"mixed":["a",123],"__proto__":["x"],"constructor":["y"],"bad":"str"}}',
+    );
+    const mockFetch = vi.fn().mockResolvedValueOnce(Response.json(malformedBody, { status: 422 }));
+    vi.stubGlobal("fetch", mockFetch);
+    const client = new HttpClient({
+      baseURL: "https://api.test",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      retry: { maxAttempts: 0 },
+    });
+    await expect(client.call("POST", "/users", {})).rejects.toMatchObject({
+      fieldErrors: { email: ["required"] },
+    });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const fd = new FormData();
+    fd.append("file", "abc");
+    mockFetch.mockResolvedValueOnce(Response.json({ ok: true }));
+    await client.call("POST", "/upload", fd);
+    const uploadHeaders = new Headers(mockFetch.mock.calls[1]?.[1]?.headers);
+    expect(uploadHeaders.has("content-type")).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const retryClient = new HttpClient({
+        baseURL: "https://api.test",
+        retry: { maxAttempts: 1, initialDelay: 200 },
+      });
+      mockFetch
+        .mockResolvedValueOnce(new Response("busy", { status: 503, headers: { "Retry-After": "0x10" } }))
+        .mockResolvedValueOnce(Response.json({ ok: true }));
+      const pending = retryClient.call("GET", "/retry");
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toEqual({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const unauthorized = new Response(
+      new ReadableStream({
+        cancel: cancelSpy,
+      }),
+      { status: 401 },
+    );
+    mockFetch.mockResolvedValueOnce(unauthorized);
+    const authClient = new HttpClient({
+      baseURL: "https://api.test",
+      getAccessToken: () => "tok",
+      onUnauthorized: async () => {
+        throw new Error("refresh boom");
+      },
+      retry: { maxAttempts: 0 },
+    });
+    await expect(authClient.call("GET", "/me")).rejects.toThrow("refresh boom");
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    const foreignSignal = {
+      aborted: true,
+      reason: new Error("cross-realm abort"),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as AbortSignal;
+    await expect(client.call("GET", "/abort", undefined, { signal: foreignSignal })).rejects.toThrow(
+      "cross-realm abort",
+    );
   });
 });

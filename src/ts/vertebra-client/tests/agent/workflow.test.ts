@@ -40,6 +40,22 @@ describe("WorkflowLiveSubscriber", () => {
     unsubscribe();
   });
 
+  it("drops constructor and prototype keys from normalized workflow payloads", () => {
+    const subscriber = new WorkflowLiveSubscriber("workflow:run_safe");
+    const sid = fnv1aStateId("WorkflowLiveState");
+    subscriber.applyDelta({
+      opcode: StateOpcode.BatchPatch,
+      stateId: sid,
+      timestampNs: 1000n,
+      value: JSON.parse('{"__proto__":"bad","constructor":"bad","prototype":"bad","status":"running"}'),
+    });
+    const state = subscriber.getState() as unknown as Record<string, unknown>;
+    expect(Object.hasOwn(state, "constructor")).toBe(false);
+    expect(Object.hasOwn(state, "prototype")).toBe(false);
+    expect(Object.hasOwn(state, "__proto__")).toBe(false);
+    expect(subscriber.getState().status).toBe("running");
+  });
+
   it("stops its listeners and leaves the shared LiveStateClient subscribed", () => {
     const live = new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", {
       runId: "",

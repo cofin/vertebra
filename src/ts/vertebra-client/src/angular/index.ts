@@ -13,16 +13,8 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import {
-  type CacheEntry,
-  createQueryCache,
-  type GetOrCreateOptions,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-} from "../internal/query_cache";
+import { createQueryCache, type QueryCache, type QueryFilter } from "../internal/query_cache";
 import { createMutationController, createQueryController } from "../internal/query_controller";
-import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
 import type { SseClient, SseEventHandler } from "../sse";
@@ -37,10 +29,13 @@ const ownedCachesByInjector = new WeakMap<EnvironmentInjector, QueryCache>();
 
 export interface AngularQueryOptions extends ClientCallOptions {
   enabled?: () => boolean;
+  /** Milliseconds before a settled entry is considered stale. Values `<= 0` stay epoch-stable until invalidated. */
   staleTime?: number;
 }
 
 export interface AngularMutationOptions<TOutput = unknown> extends ClientCallOptions {
+  /** Optional query cache filter invalidated after a successful mutation. Defaults to `false` (no invalidation). */
+  invalidatePattern?: QueryFilter | false;
   onSuccess?: (data: TOutput) => void;
   onError?: (err: Error) => void;
 }
@@ -97,12 +92,38 @@ function getInjectorDestroyRef(envInjector: EnvironmentInjector | null): Destroy
   return inject(DestroyRef, { optional: true });
 }
 
+interface LinkedEnvironmentInjector extends EnvironmentInjector {
+  readonly parent?: LinkedEnvironmentInjector | null;
+}
+
+function findOwningEnvironmentInjector(
+  start: EnvironmentInjector | null,
+  client: HttpClient,
+): EnvironmentInjector | null {
+  if (!start || typeof start.get !== "function") {
+    return start;
+  }
+  const hasToken = start.get(VERTEBRA_CLIENT, null) === client;
+  let cursor: LinkedEnvironmentInjector | null | undefined = start as LinkedEnvironmentInjector;
+  while (cursor && typeof cursor.get === "function") {
+    if (cursor.get(VERTEBRA_CLIENT, null, { self: true }) === client) {
+      return cursor;
+    }
+    cursor = cursor.parent;
+  }
+  return hasToken ? null : start;
+}
+
 function registerOwnedClientCleanup(client: HttpClient): void {
   if (!ownedClients.has(client) || clientDestroyRegistered.has(client)) {
     return;
   }
   const envInjector = inject(EnvironmentInjector, { optional: true });
-  const destroyRef = getInjectorDestroyRef(envInjector);
+  const ownerInjector = findOwningEnvironmentInjector(envInjector, client);
+  if (envInjector && !ownerInjector) {
+    return;
+  }
+  const destroyRef = getInjectorDestroyRef(ownerInjector);
   if (destroyRef) {
     clientDestroyRegistered.add(client);
     destroyRef.onDestroy(() => {
@@ -172,7 +193,7 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
     path,
     options,
     getInput: () => untracked(() => input?.()),
-    isEnabled: () => !options.enabled || options.enabled(),
+    isEnabled: () => !options.enabled || untracked(options.enabled),
     sink: {
       onLoading: () => {
         loading.set(true);
@@ -195,10 +216,9 @@ export function injectQuery<TInput = unknown, TOutput = unknown>(
     },
   });
 
-  const effectRef = effect((onCleanup) => {
+  const effectRef = effect(() => {
     const currentInput = input?.();
     const enabled = !options.enabled || options.enabled();
-    onCleanup(controller.abort);
     untracked(() => {
       controller.sync(currentInput, enabled);
     });
@@ -226,6 +246,8 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
   options: AngularMutationOptions<TOutput> = {},
 ) {
   const client = resolveClient();
+  const invalidatePattern = options.invalidatePattern;
+  const cache = invalidatePattern !== undefined && invalidatePattern !== false ? injectQueryCache() : null;
   const destroyRef = inject(DestroyRef, { optional: true });
   const data = signal<TOutput | null>(null);
   const loading = signal(false);
@@ -235,7 +257,16 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
     client,
     method,
     path,
-    options,
+    options: cache
+      ? {
+          ...options,
+          onCommitSuccess: () => {
+            if (invalidatePattern !== false) {
+              cache.invalidate(invalidatePattern);
+            }
+          },
+        }
+      : options,
     abortable: true,
     sink: {
       onLoading: () => {
@@ -267,6 +298,14 @@ export function injectMutation<TInput = unknown, TOutput = unknown>(
     loading: loading.asReadonly(),
     error: error.asReadonly(),
     reset: controller.reset,
+  };
+}
+
+/** Return a helper to manually invalidate query cache entries from the current injector. */
+export function injectInvalidateQueries(): (filter?: QueryFilter) => void {
+  const cache = injectQueryCache();
+  return (filter?: QueryFilter) => {
+    cache.invalidate(filter);
   };
 }
 
@@ -330,13 +369,4 @@ export function injectACP(client: ACPClient, handler: ACPUpdateHandler, signal?:
   return registerAngularRealtime((onDispose) => bindACP(client, () => handler, signal, onDispose));
 }
 
-export {
-  type CacheEntry,
-  createQueryCache,
-  dehydrate,
-  type GetOrCreateOptions,
-  hydrate,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-};
+export * from "../internal/query_exports";

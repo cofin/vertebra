@@ -1,11 +1,17 @@
-import { cancelUnusedBody, isPlainObject } from "../internal/http";
+import {
+  cancelUnusedBody,
+  dispatchWithSignal,
+  hasEventStreamMediaType,
+  isPlainObject,
+  isSafeKey,
+} from "../internal/http";
 import { readSseEvents } from "../internal/sse_events";
+import { rewriteUrlProtocol } from "../internal/url";
 import {
   extractRpcError,
   isValidRequestId,
   registerPendingRequest,
   requestKey,
-  rewriteUrlProtocol,
   settlePendingFrame,
   startAbortScope,
   toAcpError,
@@ -21,17 +27,24 @@ import {
   type RequestId,
 } from "./types";
 
+const JSON_SSE_HEADERS: Readonly<Record<string, string>> = {
+  "content-type": "application/json",
+  accept: "application/json, text/event-stream",
+};
+
 export interface HttpTransportHost {
   readonly url: string;
   readonly httpUrlOption?: string;
   readonly customHeaders?: Record<string, string>;
   readonly fetchImpl?: typeof fetch;
   readonly requestTimeoutMs: number;
+  readonly connectTimeoutMs: number;
   readonly isClosedOrManuallyClosed: () => boolean;
   readonly nextRequestId: () => RequestId;
   readonly setPending: (key: string, entry: PendingRequest) => void;
   readonly takePending: (key: string) => PendingRequest | undefined;
   readonly processDecodedPayload: (text: string | null) => void;
+  readonly processParsedFrame: (frame: unknown) => void;
   readonly waitForNotificationQueue: () => Promise<void>;
   readonly reportProtocolError: (code: number, message: string, replyId?: RequestId | null) => void;
   readonly onSseOpened: (isReconnect: boolean) => void;
@@ -39,12 +52,31 @@ export interface HttpTransportHost {
 }
 
 export class ACPHttpTransport {
+  private readonly normalizedCustomHeaders: Record<string, string> | null;
   private httpSessionId?: string;
   private lastHttpEventId?: string;
   private httpSseAbortController: AbortController | null = null;
   private httpSseSessionId?: string;
 
-  constructor(private readonly host: HttpTransportHost) {}
+  constructor(private readonly host: HttpTransportHost) {
+    if (host.customHeaders) {
+      const normalized: Record<string, string> = Object.create(null);
+      let hasAny = false;
+      for (const key in host.customHeaders) {
+        if (!Object.hasOwn(host.customHeaders, key)) continue;
+        const lower = key.toLowerCase();
+        if (!isSafeKey(lower)) continue;
+        const value = host.customHeaders[key];
+        if (value !== undefined) {
+          normalized[lower] = value;
+          hasAny = true;
+        }
+      }
+      this.normalizedCustomHeaders = hasAny ? normalized : null;
+    } else {
+      this.normalizedCustomHeaders = null;
+    }
+  }
 
   get sessionId(): string | undefined {
     return this.httpSessionId;
@@ -53,13 +85,6 @@ export class ACPHttpTransport {
   clearSession(): void {
     this.httpSessionId = undefined;
     this.httpSseSessionId = undefined;
-  }
-
-  canFallbackToHttp(): boolean {
-    if (this.host.httpUrlOption !== undefined && this.host.httpUrlOption.length > 0) {
-      return this.isHttpCapableTarget(this.host.httpUrlOption);
-    }
-    return this.isHttpCapableTarget(this.host.url);
   }
 
   resolveFetch(): typeof fetch {
@@ -103,11 +128,11 @@ export class ACPHttpTransport {
     });
     let fetchPromise: Promise<Response>;
     try {
-      fetchPromise = fetchImpl(this.resolveHttpUrl(), {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      });
+      fetchPromise = dispatchWithSignal(
+        this.resolveHttpUrl(),
+        { method: "GET", headers },
+        { signal: controller.signal, fetchImpl, passForeignSignalToCustomFetch: true },
+      );
     } catch (error) {
       if (this.httpSseAbortController === controller) {
         this.httpSseAbortController = null;
@@ -129,24 +154,36 @@ export class ACPHttpTransport {
     const controller = new AbortController();
     this.httpSseAbortController = controller;
     this.httpSseSessionId = this.httpSessionId;
-    const onExternalAbort = () => controller.abort();
-    signal?.addEventListener("abort", onExternalAbort, { once: true });
+    let timedOut = false;
+    const connectScope = startAbortScope(this.host.connectTimeoutMs, {
+      signal,
+      onTimeout: () => {
+        timedOut = true;
+        controller.abort();
+      },
+      onAbort: () => controller.abort(),
+    });
 
     let handedOffToPump = false;
     try {
       const fetchImpl = this.resolveFetch();
-      const response = await fetchImpl(this.resolveHttpUrl(), {
-        method: "GET",
-        headers: this.buildHttpHeaders({
-          accept: "text/event-stream",
-          ...(this.lastHttpEventId !== undefined ? { "last-event-id": this.lastHttpEventId } : {}),
-        }),
-        signal: controller.signal,
-      });
+      const response = await dispatchWithSignal(
+        this.resolveHttpUrl(),
+        {
+          method: "GET",
+          headers: this.buildHttpHeaders({
+            accept: "text/event-stream",
+            ...(this.lastHttpEventId !== undefined ? { "last-event-id": this.lastHttpEventId } : {}),
+          }),
+        },
+        { signal: controller.signal, fetchImpl, passForeignSignalToCustomFetch: true },
+      );
 
       if (controller.signal.aborted || this.host.isClosedOrManuallyClosed()) {
         cancelUnusedBody(response);
-        throw new ACPClientError("ACP HTTP SSE connection aborted", { code: ACP_REQUEST_CANCELLED });
+        throw new ACPClientError(timedOut ? "ACP HTTP SSE connection timed out" : "ACP HTTP SSE connection aborted", {
+          code: ACP_REQUEST_CANCELLED,
+        });
       }
       if (!response.ok) {
         throw await this.parseHttpErrorResponse(response);
@@ -157,10 +194,16 @@ export class ACPHttpTransport {
       this.host.onSseOpened(isReconnect);
       handedOffToPump = true;
       void this.pumpHttpSseResponse(controller, response);
+    } catch (error) {
+      if (timedOut) {
+        throw new ACPClientError("ACP HTTP SSE connection timed out", { code: ACP_REQUEST_CANCELLED });
+      }
+      throw error;
     } finally {
-      signal?.removeEventListener("abort", onExternalAbort);
+      connectScope.cleanup();
       if (!handedOffToPump && this.httpSseAbortController === controller) {
         this.httpSseAbortController = null;
+        this.httpSseSessionId = undefined;
       }
     }
   }
@@ -168,6 +211,7 @@ export class ACPHttpTransport {
   stopHttpSseStream(): void {
     const controller = this.httpSseAbortController;
     this.httpSseAbortController = null;
+    this.httpSseSessionId = undefined;
     if (controller && !controller.signal.aborted) {
       controller.abort();
     }
@@ -175,24 +219,27 @@ export class ACPHttpTransport {
 
   private async sendHttpEnvelope(
     method: "POST" | "DELETE",
-    extraHeaders: Record<string, string>,
+    extraHeaders: Readonly<Record<string, string>>,
     body: Record<string, unknown> | undefined,
     options: { readonly captureSession?: boolean; readonly checkOk?: boolean } = {},
   ): Promise<void> {
     const scope = startAbortScope(this.host.requestTimeoutMs);
     try {
       const fetchImpl = this.resolveFetch();
-      const response = await fetchImpl(this.resolveHttpUrl(), {
-        method,
-        headers: this.buildHttpHeaders(extraHeaders),
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: scope.signal,
-      });
-      if (options.captureSession) {
-        this.captureHttpSessionId(response);
-      }
+      const response = await dispatchWithSignal(
+        this.resolveHttpUrl(),
+        {
+          method,
+          headers: this.buildHttpHeaders(extraHeaders),
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        },
+        { signal: scope.signal, fetchImpl, passForeignSignalToCustomFetch: true },
+      );
       if (options.checkOk && !response.ok) {
         throw await this.parseHttpErrorResponse(response);
+      }
+      if (options.captureSession && response.ok) {
+        this.captureHttpSessionId(response);
       }
       cancelUnusedBody(response);
     } finally {
@@ -203,18 +250,14 @@ export class ACPHttpTransport {
   async sendHttpNotification(method: string, params: Record<string, unknown>): Promise<void> {
     await this.sendHttpEnvelope(
       "POST",
-      { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      JSON_SSE_HEADERS,
       { jsonrpc: "2.0", method, params },
       { captureSession: true, checkOk: true },
     );
   }
 
   async postHttpReply(payload: Record<string, unknown>): Promise<void> {
-    await this.sendHttpEnvelope(
-      "POST",
-      { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      payload,
-    );
+    await this.sendHttpEnvelope("POST", JSON_SSE_HEADERS, payload);
   }
 
   async sendHttpDeleteBestEffort(sessionId: string): Promise<void> {
@@ -245,42 +288,16 @@ export class ACPHttpTransport {
     );
   }
 
-  private isHttpCapableTarget(rawUrl: string): boolean {
-    const trimmed = rawUrl.trim();
-    if (!trimmed) {
-      return false;
-    }
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith("http://") || lower.startsWith("https://")) {
-      return true;
-    }
-    if (lower.startsWith("ws://") || lower.startsWith("wss://")) {
-      return false;
-    }
-    const base = globalThis.location?.href;
-    if (base) {
-      try {
-        const resolved = new URL(trimmed, base);
-        return resolved.protocol === "http:" || resolved.protocol === "https:";
-      } catch {
-        return false;
-      }
-    }
-    return trimmed.startsWith("/");
-  }
-
-  private buildHttpHeaders(extra: Record<string, string>): Record<string, string> {
-    const headers: Record<string, string> = {};
-    if (this.host.customHeaders) {
-      for (const [key, value] of Object.entries(this.host.customHeaders)) {
-        headers[key.toLowerCase()] = value;
-      }
-    }
+  private buildHttpHeaders(extra: Readonly<Record<string, string>>): Record<string, string> {
+    const headers: Record<string, string> = this.normalizedCustomHeaders ? { ...this.normalizedCustomHeaders } : {};
     if (this.httpSessionId) {
       headers["acp-session-id"] = this.httpSessionId;
     }
-    for (const [key, value] of Object.entries(extra)) {
-      headers[key.toLowerCase()] = value;
+    for (const key in extra) {
+      if (Object.hasOwn(extra, key)) {
+        const value = extra[key];
+        if (value !== undefined) headers[key] = value;
+      }
     }
     return headers;
   }
@@ -366,37 +383,54 @@ export class ACPHttpTransport {
   ): Promise<void> {
     try {
       const fetchImpl = this.resolveFetch();
-      const response = await fetchImpl(this.resolveHttpUrl(), {
-        method: "POST",
-        headers: this.buildHttpHeaders({
-          "content-type": "application/json",
-          accept: "application/json, text/event-stream",
-        }),
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-        signal,
-      });
-      this.captureHttpSessionId(response);
-
+      const response = await dispatchWithSignal(
+        this.resolveHttpUrl(),
+        {
+          method: "POST",
+          headers: this.buildHttpHeaders(JSON_SSE_HEADERS),
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        },
+        { signal, fetchImpl, passForeignSignalToCustomFetch: true },
+      );
+      if (signal.aborted) {
+        cancelUnusedBody(response);
+        throw new ACPClientError(`ACP request "${method}" aborted`, { code: ACP_REQUEST_CANCELLED });
+      }
       if (!response.ok) {
         throw await this.parseHttpErrorResponse(response);
       }
+      this.captureHttpSessionId(response);
 
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      if (contentType.includes("text/event-stream")) {
+      if (hasEventStreamMediaType(response.headers.get("content-type"))) {
         const frame = await this.readHttpPostSseResponse(key, method, response, signal);
         await this.host.waitForNotificationQueue();
         settlePendingFrame(this.host.takePending(key), frame);
         return;
       }
 
-      const text = await response.text();
+      let text: string;
+      try {
+        text = await response.text();
+      } catch (error) {
+        cancelUnusedBody(response);
+        throw toAcpError(error, ACP_REQUEST_CANCELLED);
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
       } catch {
         throw new ACPClientError("Invalid ACP HTTP JSON-RPC response", { code: JSONRPC_PARSE_ERROR });
       }
-      if (!isPlainObject(parsed) || (!("result" in parsed) && !("error" in parsed))) {
+      if (
+        !isPlainObject(parsed) ||
+        parsed.jsonrpc !== "2.0" ||
+        (!("result" in parsed) && !("error" in parsed)) ||
+        ("error" in parsed
+          ? parsed.id !== null &&
+            parsed.id !== undefined &&
+            (!isValidRequestId(parsed.id) || requestKey(parsed.id) !== key)
+          : !isValidRequestId(parsed.id) || requestKey(parsed.id) !== key)
+      ) {
         throw new ACPClientError("Invalid ACP HTTP JSON-RPC response", { code: JSONRPC_INVALID_REQUEST });
       }
       await this.host.waitForNotificationQueue();
@@ -419,10 +453,7 @@ export class ACPHttpTransport {
     let matchedResponse: Record<string, unknown> | undefined;
     await readSseEvents(
       response,
-      (data, _eventName, meta) => {
-        if (meta.id !== undefined) {
-          this.lastHttpEventId = meta.id;
-        }
+      (data) => {
         const trimmed = data.trim();
         if (!trimmed) {
           return false;
@@ -436,6 +467,7 @@ export class ACPHttpTransport {
         }
         if (
           isPlainObject(parsed) &&
+          parsed.jsonrpc === "2.0" &&
           !("method" in parsed) &&
           ("result" in parsed || "error" in parsed) &&
           isValidRequestId(parsed.id) &&
@@ -444,16 +476,10 @@ export class ACPHttpTransport {
           matchedResponse = parsed;
           return true;
         }
-        this.host.processDecodedPayload(data);
+        this.host.processParsedFrame(parsed);
         return false;
       },
-      {
-        signal,
-        flushAtEnd: true,
-        onLastEventId: (evtId) => {
-          this.lastHttpEventId = evtId;
-        },
-      },
+      { signal, flushAtEnd: true },
     );
     if (!matchedResponse) {
       throw new ACPClientError(`ACP HTTP stream ended without response for "${method}"`, {

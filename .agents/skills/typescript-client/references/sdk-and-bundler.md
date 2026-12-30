@@ -7,13 +7,15 @@
 | `@vertebra/client` | `src/index.ts` | `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `HotReloadClient`, `routeUrl`, `wsUrl`, `registerWebMCPTools`, `WebMCPRegistrationHandle`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`, `MCPClient`, `A2AClient`, `ClientError`, `NetworkError`, `TimeoutError`, `ServerError`, `ValidationError` |
 | `@vertebra/client/csrf` | `src/csrf.ts` | `CSRF_SAFE_METHODS`, cookie reading, and CSRF-protected fetch wrappers |
 | `@vertebra/client/react` | `src/react/index.tsx` | `ClientProvider`, `useClient`, `useQuery`, `useMutation`, `useInvalidateQueries`, `createQueryCache`, `dehydrate`, `hydrate`, realtime stream hooks |
-| `@vertebra/client/vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQuery`, `useMutation`, `createQueryCache`, `dehydrate`, `hydrate`, realtime composables |
-| `@vertebra/client/svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `createQuery`, `createMutation`, `createQueryCache`, `dehydrate`, `hydrate`, realtime stores |
-| `@vertebra/client/angular` | `src/angular/index.ts` | `provideVertebra`, `provideQueryCache`, `@Injectable ClientService`, `injectQuery`, `injectMutation`, `createQueryCache`, `dehydrate`, `hydrate`, realtime bindings |
+| `@vertebra/client/vue` | `src/vue/index.ts` | `provideClient`, `useClient`, `useQuery`, `useMutation`, `useInvalidateQueries`, `createQueryCache`, `dehydrate`, `hydrate`, realtime composables |
+| `@vertebra/client/svelte` | `src/svelte/index.ts` | `setClient`, `getClient`, `createQuery`, `createMutation`, `createInvalidateQueries`, `createQueryCache`, `dehydrate`, `hydrate`, realtime stores |
+| `@vertebra/client/angular` | `src/angular/index.ts` | `provideVertebra`, `provideQueryCache`, `@Injectable ClientService`, `injectQuery`, `injectMutation`, `injectInvalidateQueries`, `createQueryCache`, `dehydrate`, `hydrate`, realtime bindings |
 | `@vertebra/client/htmx` | `src/htmx/index.ts` | `initHtmx(config)` integration |
 | `@vertebra/client/vite` | `src/vite/index.ts` | `vitePlugin(options)` and `VitePluginOptions` |
 | `@vertebra/client/store` | `src/store/index.ts` | `SessionStore`, `createSessionStore`, and `store` singleton |
 | `@vertebra/client/hmr` | `src/hmr/index.ts` | `HotReloadClient`, `initHotReload`, `ServerMessage` |
+| `@vertebra/client/sse` | `src/sse.ts` | `SseClient`, `SseClientOptions`, `SseEventHandler`, `SseMessageMeta` |
+| `@vertebra/client/websocket` | `src/websocket.ts` | `WebSocketClient`, `WebSocketClientOptions`, `PubSubWireFrame`, `WebSocketConnection` |
 | `@vertebra/client/live` | `src/live/index.ts` | `LiveStateClient`, `HybridLogicalClock`, `OfflineDeltaQueue`, `StateOpcode`, `fnv1aStateId`, `fnv1aFieldId` |
 | `@vertebra/client/apex` | `src/apex/index.ts` | `ApexRegion` `<vertebra-island>` custom elements and `ApexOfflineOutbox` |
 | `@vertebra/client/telemetry` | `src/telemetry.ts` | W3C `TraceContext` propagation |
@@ -31,5 +33,5 @@
 
 ## Native Wheel Distribution (`src/py/vertebra/server/_js/bundle/`)
 
-- `@vertebra/client` (v0.12.0) is distributed inside the `vertebra-server` Python wheel under `src/py/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `src/py/vertebra/framework/frontend/dev.py`.
-- `tsup.config.ts` `onSuccess` and `ImportMapGenerator.sync_wheel_client` sync all subpath entry points and `.d.ts` declaration files on build, and projects manage JS dependencies via `[tool.vertebra.js]` in `pyproject.toml` (`vtb js install` generating `.vertebra/import_map.json`).
+- `@vertebra/client` (v0.13.0) is distributed inside the `vertebra-server` Python wheel under `src/py/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `src/py/vertebra/framework/frontend/dev.py`.
+- `bun scripts/sync-bundle.mjs` (invoked after `tsup` and `tsc --emitDeclarationOnly`) and `ImportMapGenerator.sync_wheel_client` sync all subpath entry points and `.d.ts` declaration files on build, and projects manage JS dependencies via `[tool.vertebra.js]` in `pyproject.toml` (`vtb js install` generating `.vertebra/import_map.json`).

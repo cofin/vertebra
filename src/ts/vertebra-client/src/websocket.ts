@@ -1,5 +1,8 @@
-import { BoundedKeySet } from "./internal/lru_set";
+import { assertNotAborted } from "./internal/abort";
+import { IdempotencyTracker } from "./internal/lru_set";
 import { ReconnectScheduler } from "./internal/reconnect";
+import { WS_CLOSED, WS_CLOSING, WS_OPEN } from "./internal/socket";
+import { LOOPBACK_HOSTS, toWebSocketProtocol } from "./internal/url";
 
 export type WebSocketBinaryFrame = ArrayBuffer | ArrayBufferView<ArrayBuffer>;
 
@@ -84,11 +87,8 @@ const DEFAULT_MAX_RECONNECT_ATTEMPTS = 20;
 const DEFAULT_BASE_DELAY_MS = 1000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
-const MAX_IDEMPOTENCY_KEYS = 1024;
 const LIVESTATE_SUBPROTOCOL = "vertebra.livestate.v1";
 const TICKET_SUBPROTOCOL_PREFIX = "vertebra.ticket.";
-const OPEN = 1;
-const CLOSED = 3;
 
 export class WebSocketClient {
   private readonly url: string;
@@ -109,7 +109,7 @@ export class WebSocketClient {
 
   private subscriptions = new Map<string, Set<TopicCallback>>();
   private lastEventIds = new Map<string, string>();
-  private seenIdempotencyKeys = new BoundedKeySet(MAX_IDEMPOTENCY_KEYS);
+  private seenIdempotencyKeys = new IdempotencyTracker();
 
   constructor(url: string, options: WebSocketClientOptions = {}) {
     if (options.getAccessToken && (!options.connectSocket || !options.authOrigin || options.getAuthTicket)) {
@@ -247,7 +247,7 @@ export class WebSocketClient {
   /** Send a binary frame on the active connection. Return false if disconnected. */
   sendBinary(frame: WebSocketBinaryFrame): boolean {
     const ws = this.ws;
-    if (!this.connected || ws?.readyState !== OPEN) return false;
+    if (!this.connected || ws?.readyState !== WS_OPEN) return false;
     ws.send(frame);
     return true;
   }
@@ -268,7 +268,7 @@ export class WebSocketClient {
     const headers: Record<string, string> = {};
     if (this.options.getAuthTicket) {
       const ticket = await this.options.getAuthTicket(signal);
-      signal.throwIfAborted();
+      assertNotAborted(signal);
       if (ticket === null) return null;
       if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(ticket)) {
         if (this.attempt === attempt) {
@@ -281,7 +281,7 @@ export class WebSocketClient {
       protocols = [...accepted, `${TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
     } else if (this.options.getAccessToken) {
       const token = await this.options.getAccessToken(signal);
-      signal.throwIfAborted();
+      assertNotAborted(signal);
       if (token === null) return null;
       if (typeof token !== "string" || !token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
         if (this.attempt === attempt) {
@@ -360,8 +360,8 @@ export class WebSocketClient {
       this.options.onError?.(event);
       this.failAttempt(attempt);
     };
-    if (socket.readyState === OPEN) onOpen();
-    else if (socket.readyState === CLOSED) this.failAttempt(attempt);
+    if (socket.readyState === WS_OPEN) onOpen();
+    else if (socket.readyState === WS_CLOSED) this.failAttempt(attempt);
   }
 
   private handleBinaryFrame(attempt: ConnectionAttempt, data: unknown): void {
@@ -487,7 +487,7 @@ export class WebSocketClient {
   }
 
   private sendFrame(frame: PubSubWireFrame): boolean {
-    if (!this.connected || this.ws?.readyState !== OPEN || this.options.onBinaryMessage) {
+    if (!this.connected || this.ws?.readyState !== WS_OPEN || this.options.onBinaryMessage) {
       return false;
     }
     this.ws.send(JSON.stringify(frame));
@@ -524,11 +524,7 @@ export class WebSocketClient {
       return;
     }
 
-    if (
-      typeof frame.idempotencyKey === "string" &&
-      frame.idempotencyKey.trim().length > 0 &&
-      !this.seenIdempotencyKeys.add(frame.idempotencyKey)
-    ) {
+    if (this.seenIdempotencyKeys.isDuplicateKey(frame.idempotencyKey)) {
       return;
     }
 
@@ -563,7 +559,7 @@ export class WebSocketClient {
         this.sendFrame({ type: "ping" });
         return;
       }
-      if (!quiet || this.ws?.readyState !== OPEN) return;
+      if (!quiet || this.ws?.readyState !== WS_OPEN) return;
       try {
         this.sendBinary(probe());
       } catch {
@@ -601,9 +597,8 @@ function applicationProtocols(protocols?: string | string[]): string[] {
 
 function validateAuthTarget(url: string, options: WebSocketClientOptions): string {
   const target = new URL(url, globalThis.location?.href);
-  if (target.protocol === "https:") target.protocol = "wss:";
-  else if (target.protocol === "http:") target.protocol = "ws:";
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+  target.protocol = toWebSocketProtocol(target.protocol);
+  const loopback = LOOPBACK_HOSTS.has(target.hostname);
   if (
     target.username ||
     target.password ||
@@ -620,7 +615,7 @@ function validateAuthTarget(url: string, options: WebSocketClientOptions): strin
 }
 
 function closeSocket(socket: WebSocketConnection, code: number): void {
-  if (socket.readyState >= 2) return;
+  if (socket.readyState === WS_CLOSING || socket.readyState === WS_CLOSED) return;
   try {
     socket.close(code);
   } catch {

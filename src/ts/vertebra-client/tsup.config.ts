@@ -12,6 +12,8 @@ export default defineConfig({
     "src/htmx/index.ts",
     "src/store/index.ts",
     "src/hmr/index.ts",
+    "src/sse.ts",
+    "src/websocket.ts",
     "src/live/index.ts",
     "src/apex/index.ts",
     "src/telemetry.ts",
@@ -33,6 +35,6 @@ export default defineConfig({
   splitting: true,
   sourcemap: false,
   minify: true,
-  treeshake: true,
+  treeshake: { moduleSideEffects: false },
   external: ["react", "vue", "svelte", "@angular/core", "vite"],
 });

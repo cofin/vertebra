@@ -11,10 +11,10 @@ export const JSONRPC_METHOD_NOT_FOUND = -32601;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const JSONRPC_INTERNAL_ERROR = -32603;
 
+export { WS_CLOSED, WS_OPEN } from "../internal/socket";
+
 export const DEFAULT_REQUEST_TIMEOUT_MS = 300_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
-export const WS_OPEN = 1;
-export const WS_CLOSED = 3;
 
 export type ACPStopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
 
@@ -418,7 +418,6 @@ export class ACPClientError extends Error {
 export interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer?: ReturnType<typeof setTimeout>;
   cleanupAbort?: () => void;
   abort?: () => void;
 }

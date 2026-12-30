@@ -1,65 +1,156 @@
 import type { ClientCallOptions } from "../client/types";
-import { raceWithAbort } from "./abort";
+import { abortError, raceWithAbort } from "./abort";
 
 const PRIVATE_KEY_MARKER = "\0private:";
 
-function canonicalize(value: unknown, seen?: WeakSet<object>): unknown {
-  if (value === null || typeof value !== "object") {
-    return value;
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function stringifySortedFlatObject(obj: Record<string, unknown>, keys: string[], hasProtoKey: boolean): string {
+  keys.sort();
+  const copy: Record<string, unknown> = hasProtoKey ? Object.create(null) : {};
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i] ?? "";
+    copy[k] = obj[k];
   }
-  if (value instanceof Date) return value.toJSON();
-  const activeSeen = seen ?? new WeakSet<object>();
-  if (activeSeen.has(value)) {
-    return "[Circular]";
-  }
-  activeSeen.add(value);
+  return JSON.stringify(copy);
+}
+
+function stringifyComplexObject(
+  target: object,
+  obj: Record<string, unknown>,
+  keys: string[],
+  seen: WeakSet<object> | undefined,
+): string {
+  const nextSeen = seen ?? new WeakSet<object>();
+  nextSeen.add(target);
   try {
-    if (Array.isArray(value)) {
-      return value.map((item) => canonicalize(item, activeSeen));
+    let out = "";
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i] ?? "";
+      const v = stringifyCanonical(obj[k], nextSeen);
+      if (v === undefined) continue;
+      if (out.length > 0) out += ",";
+      out += `${JSON.stringify(k)}:${v}`;
     }
-    if (value instanceof Set) {
-      const keyed = Array.from(value, (item) => {
-        const canonical = canonicalize(item, activeSeen);
-        return [JSON.stringify(canonical) ?? "", canonical] as const;
-      });
-      keyed.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      return keyed.map(([, item]) => item);
-    }
-    if (value instanceof Map) {
-      const entries: [string, unknown][] = [];
-      for (const [k, v] of value.entries()) {
-        const keyStr = typeof k === "string" ? k : (JSON.stringify(canonicalize(k, activeSeen)) ?? String(k));
-        entries.push([keyStr, canonicalize(v, activeSeen)]);
-      }
-      entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      const result: Record<string, unknown> = Object.create(null);
-      for (const [k, v] of entries) {
-        result[k] = v;
-      }
-      return result;
-    }
-    const obj = value as Record<string, unknown>;
-    const sortedKeys = Object.keys(obj).sort();
-    const result: Record<string, unknown> = Object.create(null);
-    for (const key of sortedKeys) {
-      result[key] = canonicalize(obj[key], activeSeen);
-    }
-    return result;
+    return `{${out}}`;
   } finally {
-    activeSeen.delete(value);
+    nextSeen.delete(target);
   }
 }
 
-function createAbortError(reason?: unknown): Error {
-  if (reason instanceof Error && reason.name === "AbortError") {
-    return reason;
+function stringifyPlainObject(target: object, seen: WeakSet<object> | undefined): string {
+  const obj = target as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const len = keys.length;
+  if (len === 0) return "{}";
+  let sorted = true;
+  let hasComplex = false;
+  let hasProtoKey = false;
+  for (let i = 0; i < len; i += 1) {
+    const k = keys[i] ?? "";
+    if (i > 0 && (keys[i - 1] ?? "") > k) sorted = false;
+    if (k === "__proto__") hasProtoKey = true;
+    const v = obj[k];
+    if (v !== null && typeof v === "object") hasComplex = true;
+    else if (k === "toJSON" && typeof v === "function") hasComplex = true;
   }
-  if (typeof DOMException !== "undefined") {
-    return new DOMException("The operation was aborted", "AbortError");
+  if (!hasComplex) {
+    return sorted ? JSON.stringify(obj) : stringifySortedFlatObject(obj, keys, hasProtoKey);
   }
-  const err = new Error("The operation was aborted");
-  err.name = "AbortError";
-  return err;
+  if (!sorted) keys.sort();
+  return stringifyComplexObject(target, obj, keys, seen);
+}
+
+function stringifyArray(target: unknown[], nextSeen: WeakSet<object>): string {
+  const len = target.length;
+  if (len === 0) return "[]";
+  const parts = new Array<string>(len);
+  for (let i = 0; i < len; i += 1) {
+    const s = stringifyCanonical(target[i], nextSeen);
+    parts[i] = s === undefined ? "null" : s;
+  }
+  return `[${parts.join(",")}]`;
+}
+
+function stringifySet(target: Set<unknown>, nextSeen: WeakSet<object>): string {
+  if (target.size === 0) return "[]";
+  const parts: string[] = [];
+  let hasUndefined = false;
+  for (const item of target) {
+    const s = stringifyCanonical(item, nextSeen);
+    if (s === undefined) {
+      hasUndefined = true;
+      parts.push("");
+    } else {
+      parts.push(s);
+    }
+  }
+  if (parts.length > 1) parts.sort(compareStrings);
+  if (hasUndefined) {
+    for (let i = 0; i < parts.length; i += 1) {
+      if (parts[i] === "") parts[i] = "null";
+    }
+  }
+  return `[${parts.join(",")}]`;
+}
+
+function stringifyMap(target: Map<unknown, unknown>, nextSeen: WeakSet<object>): string {
+  if (target.size === 0) return "{}";
+  const entries: [string, string][] = [];
+  for (const [k, v] of target.entries()) {
+    const keyStr = typeof k === "string" ? k : (stringifyCanonical(k, nextSeen) ?? String(k));
+    const valStr = stringifyCanonical(v, nextSeen);
+    if (valStr !== undefined) entries.push([keyStr, valStr]);
+  }
+  if (entries.length === 0) return "{}";
+  if (entries.length > 1) entries.sort(([a], [b]) => compareStrings(a, b));
+  const parts: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const next = entries[i + 1];
+    if (entry && next?.[0] !== entry[0]) {
+      parts.push(`${JSON.stringify(entry[0])}:${entry[1]}`);
+    }
+  }
+  return `{${parts.join(",")}}`;
+}
+
+function stringifyCanonical(value: unknown, seen?: WeakSet<object>): string | undefined {
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "string") return JSON.stringify(value);
+  if (kind === "number") return Number.isFinite(value) ? String(value) : "null";
+  if (kind === "boolean") return value ? "true" : "false";
+  if (kind === "undefined" || kind === "function" || kind === "symbol") return undefined;
+  if (kind !== "object") return JSON.stringify(value);
+
+  const target = value as object;
+  if (seen?.has(target)) return '"[Circular]"';
+  const proto: unknown = Object.getPrototypeOf(target);
+  if (proto === Object.prototype || proto === null) {
+    return stringifyPlainObject(target, seen);
+  }
+  if (target instanceof Date) return JSON.stringify(target.toJSON());
+
+  const nextSeen = seen ?? new WeakSet<object>();
+  nextSeen.add(target);
+  try {
+    if (Array.isArray(target)) return stringifyArray(target, nextSeen);
+    if (target instanceof Set) return stringifySet(target, nextSeen);
+    if (target instanceof Map) return stringifyMap(target, nextSeen);
+    return stringifyPlainObject(target, nextSeen);
+  } finally {
+    nextSeen.delete(target);
+  }
+}
+
+function hasOwnEntries(record: Record<string, unknown>): boolean {
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) return true;
+  }
+  return false;
 }
 
 function matchGlob(pattern: string, text: string): boolean {
@@ -96,26 +187,27 @@ function stripPrivateSuffix(key: string): string {
   return markerIdx >= 0 ? key.slice(0, markerIdx) : key;
 }
 
-function matchesStringFilter(filter: string, key: string): boolean {
-  const publicKey = stripPrivateSuffix(key);
-  let candidate = publicKey;
-  if (filter.startsWith("/")) {
-    const colonIdx = publicKey.indexOf(":");
-    candidate = colonIdx >= 0 ? publicKey.slice(colonIdx + 1) : publicKey;
-  }
-  if (filter.includes("*")) {
-    return matchGlob(filter, candidate);
-  }
-  return candidate.startsWith(filter);
+function buildStringMatcher(filter: string): (key: string) => boolean {
+  const pathOnly = filter.startsWith("/");
+  const isGlob = filter.includes("*");
+  return (key: string): boolean => {
+    const publicKey = stripPrivateSuffix(key);
+    let candidate = publicKey;
+    if (pathOnly) {
+      const colonIdx = publicKey.indexOf(":");
+      candidate = colonIdx >= 0 ? publicKey.slice(colonIdx + 1) : publicKey;
+    }
+    return isGlob ? matchGlob(filter, candidate) : candidate.startsWith(filter);
+  };
 }
 
 function raceConsumerAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
-    return Promise.reject(createAbortError(signal.reason));
+    return Promise.reject(abortError(signal.reason));
   }
   return raceWithAbort(promise, signal).catch((err: unknown) => {
     if (signal.aborted) {
-      throw createAbortError(signal.reason);
+      throw abortError(signal.reason);
     }
     throw err;
   });
@@ -148,7 +240,7 @@ interface InFlightRequest {
   readonly key: string;
   readonly generation: number;
   readonly controller: AbortController;
-  readonly cleanups: Set<() => void>;
+  cleanup: (() => void) | Set<() => void> | null;
   signalledConsumers: number;
   unscopedSubscribers: number;
   aborted: boolean;
@@ -208,7 +300,7 @@ export class QueryCache {
 
   /** Build a stable cache key from request parameters. */
   static stableKey(method: string, path: string, input: unknown): string {
-    const inputKey = input !== undefined ? JSON.stringify(canonicalize(input)) : "";
+    const inputKey = input !== undefined ? stringifyCanonical(input) : "";
     return `${method}:${path}:${inputKey}`;
   }
 
@@ -220,16 +312,21 @@ export class QueryCache {
     options?: Pick<ClientCallOptions, "headers" | "requireBearer">,
   ): string {
     const base = QueryCache.stableKey(method, path, input);
-    const hasHeaders = options?.headers !== undefined && Object.keys(options.headers).length > 0;
+    const hasHeaders = options?.headers !== undefined && hasOwnEntries(options.headers);
     const requireBearer = options?.requireBearer === true;
     if (!hasHeaders && !requireBearer) {
       return base;
     }
-    const scope = canonicalize({
-      headers: hasHeaders ? options.headers : undefined,
-      requireBearer: requireBearer || undefined,
-    });
-    return `${base}${PRIVATE_KEY_MARKER}${JSON.stringify(scope)}`;
+    const headersPart = hasHeaders ? stringifyCanonical(options.headers) : undefined;
+    let scope = "";
+    if (headersPart !== undefined) {
+      scope = `"headers":${headersPart}`;
+    }
+    if (requireBearer) {
+      if (scope.length > 0) scope += ",";
+      scope += '"requireBearer":true';
+    }
+    return `${base}${PRIVATE_KEY_MARKER}{${scope}}`;
   }
 
   static isPrivateKey(key: string): boolean {
@@ -256,7 +353,10 @@ export class QueryCache {
     return entry.data;
   }
 
-  /** Get a cache entry if it exists and is not stale. */
+  /**
+   * Get a cache entry if it exists and is not stale.
+   * Values of `staleTime <= 0` keep entries epoch-stable until invalidated.
+   */
   get(key: string, staleTime: number): CacheEntry | undefined {
     const entry = this.entries.get(key);
     if (!entry || entry.settledError || !entry.settledPromise) return undefined;
@@ -275,7 +375,10 @@ export class QueryCache {
     return this.entries.get(key)?.promise ?? undefined;
   }
 
-  /** Get or create a pending promise for a cache key. */
+  /**
+   * Get or create a pending promise for a cache key.
+   * Values of `staleTime <= 0` keep settled entries epoch-stable until invalidated.
+   */
   getOrCreate<TData = unknown>(
     key: string,
     staleTime: number,
@@ -284,7 +387,7 @@ export class QueryCache {
   ): Promise<TData> {
     const consumerSignal = options?.signal;
     if (consumerSignal?.aborted) {
-      return Promise.reject(createAbortError(consumerSignal.reason));
+      return Promise.reject(abortError(consumerSignal.reason));
     }
 
     const activeEpoch = this.getEpoch(key);
@@ -292,7 +395,7 @@ export class QueryCache {
     const retainError = options?.retainError ?? this.retainError;
 
     if (entry?.settledPromise && entry.epoch === activeEpoch) {
-      if (staleTime === 0 || Date.now() - entry.timestamp < staleTime) {
+      if (staleTime <= 0 || Date.now() - entry.timestamp < staleTime) {
         this.touchEntry(key, entry);
         return entry.settledPromise as Promise<TData>;
       }
@@ -300,7 +403,7 @@ export class QueryCache {
 
     if (entry?.settledError && entry.epoch === activeEpoch) {
       const errorTs = entry.errorTimestamp ?? entry.timestamp;
-      if (staleTime === 0 || Date.now() - errorTs < staleTime) {
+      if (staleTime <= 0 || Date.now() - errorTs < staleTime) {
         this.touchEntry(key, entry);
         return entry.settledError as Promise<TData>;
       }
@@ -332,7 +435,7 @@ export class QueryCache {
       key,
       generation,
       controller: fetchController,
-      cleanups: new Set<() => void>(),
+      cleanup: null,
       signalledConsumers: 0,
       unscopedSubscribers: 0,
       aborted: false,
@@ -445,16 +548,9 @@ export class QueryCache {
   /** Invalidate a single exact cache key. */
   invalidateKey(key: string): void {
     this._version += 1;
-    const inFlight = this.activeInFlight.get(key);
-    if (inFlight) {
-      this.abortInFlight(inFlight);
-    }
-    const hadEntry = this.entries.delete(key);
-    if (hadEntry || this.keyListeners.has(key) || this.epochs.has(key)) {
-      this.setEpoch(key, (this.epochs.get(key) ?? 0) + 1);
-    }
-    this.setKeyVersion(key, this._version);
-    this.notify([key]);
+    this.invalidateMatchedKey(key);
+    this.notifyListeners(this.listeners);
+    this.notifySubscribers(key);
   }
 
   /** Invalidate cache entries matching an optional prefix, glob, or predicate filter. */
@@ -478,32 +574,39 @@ export class QueryCache {
 
   private invalidateAll(): void {
     this._version += 1;
-    for (const tracked of [...this.activeInFlight.values()]) {
-      this.abortInFlight(tracked);
+    if (this.activeInFlight.size > 0) {
+      for (const tracked of [...this.activeInFlight.values()]) {
+        this.abortInFlight(tracked);
+      }
     }
     this.entries.clear();
     this.epochs.clear();
     this.keyVersions.clear();
     this.baseEpoch += 1;
     this._globalInvalidateVersion = this._version;
-    this.notify([...this.keyListeners.keys()]);
+    this.notifyListeners(this.listeners);
+    if (this.keyListeners.size > 0) {
+      for (const key of [...this.keyListeners.keys()]) {
+        this.notifySubscribers(key);
+      }
+    }
   }
 
   private collectMatchingKeys(filter: QueryFilter): string[] {
-    const candidates = new Set<string>();
-    for (const keys of [this.entries.keys(), this.epochs.keys(), this.keyVersions.keys(), this.keyListeners.keys()]) {
-      for (const key of keys) {
-        candidates.add(key);
-      }
-    }
-
     const matching: string[] = [];
     const matcher =
-      typeof filter === "function"
-        ? (key: string) => filter(stripPrivateSuffix(key))
-        : (key: string) => matchesStringFilter(filter, key);
-    for (const key of candidates) {
-      if (matcher(key)) {
+      typeof filter === "function" ? (key: string) => filter(stripPrivateSuffix(key)) : buildStringMatcher(filter);
+    for (const key of this.entries.keys()) {
+      if (matcher(key)) matching.push(key);
+    }
+    for (const key of this.epochs.keys()) {
+      if (!this.entries.has(key) && matcher(key)) matching.push(key);
+    }
+    for (const key of this.keyVersions.keys()) {
+      if (!this.entries.has(key) && !this.epochs.has(key) && matcher(key)) matching.push(key);
+    }
+    for (const key of this.keyListeners.keys()) {
+      if (!this.entries.has(key) && !this.epochs.has(key) && !this.keyVersions.has(key) && matcher(key)) {
         matching.push(key);
       }
     }
@@ -571,13 +674,21 @@ export class QueryCache {
     }
   }
 
+  private removeCleanup(tracked: InFlightRequest, detach: () => void): void {
+    if (tracked.cleanup === detach) {
+      tracked.cleanup = null;
+    } else if (tracked.cleanup instanceof Set) {
+      tracked.cleanup.delete(detach);
+    }
+  }
+
   private attachSignalledConsumer(tracked: InFlightRequest, signal: AbortSignal): void {
     tracked.signalledConsumers += 1;
     let released = false;
     const onAbort = () => {
       if (released) return;
       released = true;
-      tracked.cleanups.delete(detach);
+      this.removeCleanup(tracked, detach);
       tracked.signalledConsumers -= 1;
       if (tracked.signalledConsumers === 0 && tracked.unscopedSubscribers === 0) {
         this.abortInFlight(tracked, signal.reason);
@@ -594,9 +705,15 @@ export class QueryCache {
       if (released) return;
       released = true;
       signal.removeEventListener("abort", onAbort);
-      tracked.cleanups.delete(detach);
+      this.removeCleanup(tracked, detach);
     };
-    tracked.cleanups.add(detach);
+    if (tracked.cleanup === null) {
+      tracked.cleanup = detach;
+    } else if (typeof tracked.cleanup === "function") {
+      tracked.cleanup = new Set([tracked.cleanup, detach]);
+    } else {
+      tracked.cleanup.add(detach);
+    }
     signal.addEventListener("abort", onAbort, { once: true });
   }
 
@@ -604,10 +721,15 @@ export class QueryCache {
     if (this.activeInFlight.get(tracked.key) === tracked) {
       this.activeInFlight.delete(tracked.key);
     }
-    for (const detach of [...tracked.cleanups]) {
-      detach();
+    const cleanup = tracked.cleanup;
+    tracked.cleanup = null;
+    if (typeof cleanup === "function") {
+      cleanup();
+    } else if (cleanup !== null) {
+      for (const detach of cleanup) {
+        detach();
+      }
     }
-    tracked.cleanups.clear();
   }
 
   private abortInFlight(tracked: InFlightRequest, reason?: unknown): void {
@@ -630,20 +752,25 @@ export class QueryCache {
   }
 
   private trimMetadataMap(map: Map<string, number>, excludeKey?: string): void {
-    if (map.size <= this.maxEntries) return;
+    let excess = map.size - this.maxEntries;
+    if (excess <= 0) return;
+    let fallbacks: string[] | null = null;
     for (const candidate of map.keys()) {
-      if (map.size <= this.maxEntries) return;
-      if (candidate === excludeKey) continue;
-      if (!this.entries.has(candidate) && !this.keyListeners.has(candidate)) {
+      if (candidate === excludeKey || this.keyListeners.has(candidate)) continue;
+      if (!this.entries.has(candidate)) {
         map.delete(candidate);
+        excess -= 1;
+        if (excess === 0) return;
+      } else if ((fallbacks?.length ?? 0) < excess) {
+        fallbacks ??= [];
+        fallbacks.push(candidate);
       }
     }
-    if (map.size <= this.maxEntries) return;
-    for (const candidate of map.keys()) {
-      if (map.size <= this.maxEntries) return;
-      if (candidate === excludeKey) continue;
-      if (!this.keyListeners.has(candidate)) {
-        map.delete(candidate);
+    if (fallbacks === null) return;
+    for (let i = 0; i < fallbacks.length && excess > 0; i += 1) {
+      const candidate = fallbacks[i];
+      if (candidate !== undefined && map.delete(candidate)) {
+        excess -= 1;
       }
     }
   }
@@ -666,7 +793,12 @@ export class QueryCache {
   }
 
   private notifyListeners(listeners: Set<() => void>): void {
-    if (!listeners.size) return;
+    const size = listeners.size;
+    if (size === 0) return;
+    if (size === 1) {
+      listeners.values().next().value?.();
+      return;
+    }
     for (const listener of [...listeners]) listener();
   }
 }

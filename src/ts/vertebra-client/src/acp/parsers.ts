@@ -1,7 +1,14 @@
-import { extractJsonRpcErrorObject } from "../agent/json";
-import { forwardAbort } from "../internal/abort";
+import { forwardAbort, raceWithAbort } from "../internal/abort";
 import { isPlainObject } from "../internal/http";
-import { normalizeOrigin, resolveCurrentLocationOrigin } from "../internal/url";
+import { extractJsonRpcErrorObject } from "../internal/jsonrpc";
+import { UTF8_DECODER } from "../internal/text";
+import {
+  isHttpProtocol,
+  LOOPBACK_HOSTS,
+  normalizeOrigin,
+  resolveCurrentLocationOrigin,
+  toWebSocketProtocol,
+} from "../internal/url";
 import {
   ACP_REQUEST_CANCELLED,
   type ACPAgentCapabilities,
@@ -33,106 +40,48 @@ import {
   type RequestId,
 } from "./types";
 
-const RESERVED_CONNECT_TOKEN_PARAMS: ReadonlySet<string> = new Set([
-  "access_token",
-  "authorization",
-  "bearer",
-  "jwt",
-  "token",
-]);
+const setOf = (words: string): ReadonlySet<string> => new Set(words.split(" "));
+const isIn =
+  <T extends string>(set: ReadonlySet<string>) =>
+  (value: unknown): value is T =>
+    typeof value === "string" && set.has(value);
+const isStr = (value: unknown): value is string => typeof value === "string";
 
-const VALID_STOP_REASONS: ReadonlySet<string> = new Set([
-  "end_turn",
-  "max_tokens",
-  "max_turn_requests",
-  "refusal",
-  "cancelled",
-]);
-
-const VALID_SESSION_UPDATE_KINDS: ReadonlySet<string> = new Set([
-  "agent_message_chunk",
-  "user_message_chunk",
-  "agent_thought_chunk",
-  "tool_call",
-  "tool_call_update",
-  "plan",
-  "available_commands_update",
-  "current_mode_update",
-  "config_option_update",
-  "session_info_update",
-]);
-
-const VALID_PERMISSION_OPTION_KINDS: ReadonlySet<string> = new Set([
-  "allow_once",
-  "allow_always",
-  "reject_once",
-  "reject_always",
-]);
-
-const VALID_TOOL_CALL_STATUSES: ReadonlySet<string> = new Set(["pending", "in_progress", "completed", "failed"]);
-const VALID_PLAN_STATUSES: ReadonlySet<string> = new Set(["pending", "in_progress", "completed"]);
-const VALID_PLAN_PRIORITIES: ReadonlySet<string> = new Set(["high", "medium", "low"]);
-const VALID_CONTENT_TYPES: ReadonlySet<string> = new Set(["text", "image", "audio", "resource_link", "resource"]);
-const VALID_TOOL_CONTENT_TYPES: ReadonlySet<string> = new Set(["content", "diff", "terminal"]);
+const RESERVED_CONNECT_TOKEN_PARAMS = setOf("access_token authorization bearer jwt token");
+const VALID_STOP_REASONS = setOf("end_turn max_tokens max_turn_requests refusal cancelled");
+const VALID_SESSION_UPDATE_KINDS = setOf(
+  "agent_message_chunk user_message_chunk agent_thought_chunk tool_call tool_call_update plan available_commands_update current_mode_update config_option_update session_info_update",
+);
+const VALID_PERMISSION_OPTION_KINDS = setOf("allow_once allow_always reject_once reject_always");
+const VALID_TOOL_CALL_STATUSES = setOf("pending in_progress completed failed");
+const VALID_PLAN_STATUSES = setOf("pending in_progress completed");
+const VALID_PLAN_PRIORITIES = setOf("high medium low");
+const VALID_CONTENT_TYPES = setOf("text image audio resource_link resource");
+const VALID_TOOL_CONTENT_TYPES = setOf("content diff terminal");
 
 export function requestKey(id: RequestId): string {
   return `${typeof id}:${String(id)}`;
 }
 
 export function isValidRequestId(value: unknown): value is RequestId {
-  return typeof value === "string" || (typeof value === "number" && Number.isInteger(value));
+  return isStr(value) || (typeof value === "number" && Number.isInteger(value));
 }
 
-export function isStopReason(value: unknown): value is ACPStopReason {
-  return typeof value === "string" && VALID_STOP_REASONS.has(value);
-}
+export const isStopReason = isIn<ACPStopReason>(VALID_STOP_REASONS);
+const isSessionUpdateKind = isIn<ACPSessionUpdateKind>(VALID_SESSION_UPDATE_KINDS);
+const isPermissionOptionKind = isIn<ACPPermissionOptionKind>(VALID_PERMISSION_OPTION_KINDS);
+const isToolCallStatus = isIn<NonNullable<ACPSessionUpdate["status"]>>(VALID_TOOL_CALL_STATUSES);
+const isPlanStatus = isIn<NonNullable<ACPPlanEntry["status"]>>(VALID_PLAN_STATUSES);
+const isPlanPriority = isIn<NonNullable<ACPPlanEntry["priority"]>>(VALID_PLAN_PRIORITIES);
+const isContentBlockType = isIn<ACPContentBlock["type"]>(VALID_CONTENT_TYPES);
+const isToolCallContentType = isIn<ACPToolCallContent["type"]>(VALID_TOOL_CONTENT_TYPES);
 
-function isSessionUpdateKind(value: unknown): value is ACPSessionUpdateKind {
-  return typeof value === "string" && VALID_SESSION_UPDATE_KINDS.has(value);
-}
-
-function isPermissionOptionKind(value: unknown): value is ACPPermissionOptionKind {
-  return typeof value === "string" && VALID_PERMISSION_OPTION_KINDS.has(value);
-}
-
-function isToolCallStatus(value: unknown): value is NonNullable<ACPSessionUpdate["status"]> {
-  return typeof value === "string" && VALID_TOOL_CALL_STATUSES.has(value);
-}
-
-function isPlanStatus(value: unknown): value is NonNullable<ACPPlanEntry["status"]> {
-  return typeof value === "string" && VALID_PLAN_STATUSES.has(value);
-}
-
-function isPlanPriority(value: unknown): value is NonNullable<ACPPlanEntry["priority"]> {
-  return typeof value === "string" && VALID_PLAN_PRIORITIES.has(value);
-}
-
-function isContentBlockType(value: unknown): value is ACPContentBlock["type"] {
-  return typeof value === "string" && VALID_CONTENT_TYPES.has(value);
-}
-
-function isToolCallContentType(value: unknown): value is ACPToolCallContent["type"] {
-  return typeof value === "string" && VALID_TOOL_CONTENT_TYPES.has(value);
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-export function optionalNullableString(value: unknown): string | null | undefined {
-  if (typeof value === "string" || value === null) {
-    return value;
-  }
-  return undefined;
-}
-
-function optionalBool(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function optionalInt(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
-}
+const optionalString = (value: unknown): string | undefined => (isStr(value) ? value : undefined);
+export const optionalNullableString = (value: unknown): string | null | undefined =>
+  isStr(value) || value === null ? value : undefined;
+const optionalBool = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
+const optionalInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isInteger(value) ? value : undefined;
 
 export function validatePositiveFinite(value: number, name: string): number {
   if (!Number.isFinite(value) || value <= 0) {
@@ -151,17 +100,45 @@ export function validateConnectTokenParam(param: string): string {
   return param;
 }
 
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
 function parseTargetSocketUrl(rawUrl: string): URL {
   const base = globalThis.location?.href;
   const parsed = base ? new URL(rawUrl, base) : new URL(rawUrl);
-  if (parsed.protocol === "http:") {
-    parsed.protocol = "ws:";
-  } else if (parsed.protocol === "https:") {
-    parsed.protocol = "wss:";
-  }
+  parsed.protocol = toWebSocketProtocol(parsed.protocol);
   return parsed;
+}
+
+export function isHttpCapableTarget(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://")) return true;
+  if (lower.startsWith("ws://") || lower.startsWith("wss://")) return false;
+  const base = globalThis.location?.href;
+  if (base) {
+    try {
+      return isHttpProtocol(new URL(trimmed, base).protocol);
+    } catch {
+      return false;
+    }
+  }
+  return trimmed.startsWith("/");
+}
+
+export function raceConnectWithAbort(
+  connectPromise: Promise<void>,
+  signal: AbortSignal,
+  transport: "websocket" | "http",
+): Promise<void> {
+  const message = transport === "http" ? "ACP HTTP connection aborted" : "ACP WebSocket connection aborted";
+  if (signal.aborted) {
+    return Promise.reject(new ACPClientError(message, { code: ACP_REQUEST_CANCELLED }));
+  }
+  return raceWithAbort(connectPromise, signal).catch((error: unknown) => {
+    if (signal.aborted) {
+      throw new ACPClientError(message, { code: ACP_REQUEST_CANCELLED });
+    }
+    throw error;
+  });
 }
 
 export function toAcpError(error: unknown, code: number = JSONRPC_INTERNAL_ERROR): ACPClientError {
@@ -269,41 +246,10 @@ export function settlePendingFrame(pending: PendingRequest | undefined, frame: R
   }
 }
 
-const PROTOCOL_REWRITES: Record<"http" | "ws", ReadonlyArray<readonly [string, string]>> = {
-  http: [
-    ["ws://", "http://"],
-    ["wss://", "https://"],
-  ],
-  ws: [
-    ["http://", "ws://"],
-    ["https://", "wss://"],
-  ],
-};
+export { rewriteUrlProtocol } from "../internal/url";
 
-const WS_PROTOCOL_MAP: Record<string, string> = { "http:": "ws:", "https:": "wss:" };
-
-export function rewriteUrlProtocol(rawUrl: string, target: "http" | "ws", relativeSlashOnly = false): string {
-  const trimmed = relativeSlashOnly ? rawUrl.trim() : rawUrl;
-  const fallback = relativeSlashOnly ? rawUrl : trimmed;
-  const lower = trimmed.toLowerCase();
-  for (const [from, to] of PROTOCOL_REWRITES[target]) {
-    if (lower.startsWith(from)) {
-      return `${to}${trimmed.slice(from.length)}`;
-    }
-  }
-  const base = globalThis.location?.href;
-  if (!base || (relativeSlashOnly && !trimmed.startsWith("/"))) {
-    return fallback;
-  }
-  try {
-    const resolved = new URL(trimmed, base);
-    if (target === "ws") {
-      resolved.protocol = WS_PROTOCOL_MAP[resolved.protocol] ?? resolved.protocol;
-    }
-    return resolved.toString();
-  } catch {
-    return fallback;
-  }
+export function normalizeAllowedOrigins(origins: readonly string[]): ReadonlySet<string> {
+  return new Set(origins.map((entry) => normalizeHttpOrigin(entry)));
 }
 
 function normalizeHttpOrigin(origin: string): string {
@@ -333,7 +279,11 @@ function resolveAcpLocationOrigin(): string | null {
 
 export function validateConnectTokenTarget(
   rawUrl: string,
-  options: { allowedOrigins?: readonly string[]; allowInsecureLoopback?: boolean } = {},
+  options: {
+    allowedOrigins?: readonly string[];
+    normalizedAllowedOrigins?: ReadonlySet<string>;
+    allowInsecureLoopback?: boolean;
+  } = {},
 ): string {
   const parsed = parseTargetSocketUrl(rawUrl);
   if (parsed.username || parsed.password) {
@@ -347,8 +297,8 @@ export function validateConnectTokenTarget(
   }
 
   const targetOrigin = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
-  if (options.allowedOrigins !== undefined) {
-    const allowed = new Set(options.allowedOrigins.map((entry) => normalizeHttpOrigin(entry)));
+  if (options.normalizedAllowedOrigins !== undefined || options.allowedOrigins !== undefined) {
+    const allowed = options.normalizedAllowedOrigins ?? normalizeAllowedOrigins(options.allowedOrigins ?? []);
     if (!allowed.has(targetOrigin)) {
       throw new TypeError(`ACP connectToken origin "${targetOrigin}" is not allowed`);
     }
@@ -368,14 +318,29 @@ export function appendQueryParameter(rawUrl: string, param: string, value: strin
   return parsed.toString();
 }
 
-let cachedTextDecoder: TextDecoder | undefined;
-
 export function decodeSocketPayload(data: unknown): string | null {
-  if (typeof data === "string") return data;
+  if (isStr(data)) return data;
   if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) return null;
-  cachedTextDecoder ??= new TextDecoder();
-  return cachedTextDecoder.decode(data);
+  return UTF8_DECODER.decode(data);
 }
+
+function mapObjects<T>(raw: unknown, map: (item: Record<string, unknown>) => T | null): T[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: T[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const mapped = map(item);
+    if (mapped !== null) out.push(mapped);
+  }
+  return out;
+}
+
+const parseIdNameItem = (
+  item: Record<string, unknown>,
+): { id: string; name: string; description?: string | null } | null =>
+  isStr(item.id) && isStr(item.name)
+    ? { id: item.id, name: item.name, description: optionalNullableString(item.description) }
+    : null;
 
 export function parseImplementationInfo(raw: unknown): ACPImplementationInfo | undefined {
   if (!isPlainObject(raw) || typeof raw.name !== "string") {
@@ -422,50 +387,19 @@ export function parseAgentCapabilities(raw: unknown): ACPAgentCapabilities {
 }
 
 export function parseAuthMethods(raw: unknown): ACPAuthMethod[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const methods: ACPAuthMethod[] = [];
-  for (const item of raw) {
-    if (isPlainObject(item) && typeof item.id === "string" && typeof item.name === "string") {
-      methods.push({
-        id: item.id,
-        name: item.name,
-        description: optionalNullableString(item.description),
-      });
-    }
-  }
-  return methods;
+  return mapObjects(raw, parseIdNameItem);
 }
 
 export function parseConfigOptions(raw: unknown): ACPConfigOption[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const options: ACPConfigOption[] = [];
-  for (const item of raw) {
-    if (
-      !isPlainObject(item) ||
-      typeof item.id !== "string" ||
-      typeof item.name !== "string" ||
-      item.type !== "select" ||
-      typeof item.currentValue !== "string"
-    ) {
-      continue;
-    }
-    const values: ACPConfigOptionValue[] = [];
-    if (Array.isArray(item.options)) {
-      for (const opt of item.options) {
-        if (isPlainObject(opt) && typeof opt.value === "string" && typeof opt.name === "string") {
-          values.push({
-            value: opt.value,
-            name: opt.name,
-            description: optionalNullableString(opt.description),
-          });
-        }
-      }
-    }
-    options.push({
+  return mapObjects(raw, (item) => {
+    if (!isStr(item.id) || !isStr(item.name) || item.type !== "select" || !isStr(item.currentValue)) return null;
+    const values =
+      mapObjects<ACPConfigOptionValue>(item.options, (opt) =>
+        isStr(opt.value) && isStr(opt.name)
+          ? { value: opt.value, name: opt.name, description: optionalNullableString(opt.description) }
+          : null,
+      ) ?? [];
+    return {
       id: item.id,
       name: item.name,
       type: "select",
@@ -473,26 +407,16 @@ export function parseConfigOptions(raw: unknown): ACPConfigOption[] | undefined 
       category: optionalNullableString(item.category),
       description: optionalNullableString(item.description),
       options: values,
-    });
-  }
-  return options;
+    };
+  });
 }
 
 export function parseSessionModes(raw: unknown): ACPSessionModesState | undefined {
-  if (!isPlainObject(raw) || typeof raw.currentModeId !== "string" || !Array.isArray(raw.availableModes)) {
-    return undefined;
-  }
-  const availableModes: ACPSessionMode[] = [];
-  for (const item of raw.availableModes) {
-    if (isPlainObject(item) && typeof item.id === "string" && typeof item.name === "string") {
-      availableModes.push({
-        id: item.id,
-        name: item.name,
-        description: optionalNullableString(item.description),
-      });
-    }
-  }
-  return { currentModeId: raw.currentModeId, availableModes };
+  if (!isPlainObject(raw) || !isStr(raw.currentModeId) || !Array.isArray(raw.availableModes)) return undefined;
+  return {
+    currentModeId: raw.currentModeId,
+    availableModes: mapObjects<ACPSessionMode>(raw.availableModes, parseIdNameItem) ?? [],
+  };
 }
 
 function parseContentBlock(raw: unknown): ACPContentBlock | null {
@@ -512,77 +436,44 @@ function parseContentBlock(raw: unknown): ACPContentBlock | null {
   };
 }
 
-function parseToolCallContents(raw: unknown): ACPToolCallContent[] | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-  const items: ACPToolCallContent[] = [];
-  for (const entry of raw) {
-    if (!isPlainObject(entry) || !isToolCallContentType(entry.type)) {
-      continue;
-    }
-    items.push({
-      type: entry.type,
-      content: parseContentBlock(entry.content),
-      path: optionalNullableString(entry.path),
-      oldText: optionalNullableString(entry.oldText),
-      newText: optionalNullableString(entry.newText),
-      terminalId: optionalNullableString(entry.terminalId),
-    });
-  }
-  return items;
-}
+const parseToolCallContents = (raw: unknown): ACPToolCallContent[] | null =>
+  mapObjects(raw, (entry) =>
+    isToolCallContentType(entry.type)
+      ? {
+          type: entry.type,
+          content: parseContentBlock(entry.content),
+          path: optionalNullableString(entry.path),
+          oldText: optionalNullableString(entry.oldText),
+          newText: optionalNullableString(entry.newText),
+          terminalId: optionalNullableString(entry.terminalId),
+        }
+      : null,
+  ) ?? null;
 
-function parsePlanEntries(raw: unknown): ACPPlanEntry[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const entries: ACPPlanEntry[] = [];
-  for (const item of raw) {
-    if (!isPlainObject(item) || typeof item.content !== "string") {
-      continue;
-    }
-    entries.push({
-      content: item.content,
-      status: isPlanStatus(item.status) ? item.status : undefined,
-      priority: isPlanPriority(item.priority) ? item.priority : undefined,
-    });
-  }
-  return entries;
-}
+const parsePlanEntries = (raw: unknown): ACPPlanEntry[] | undefined =>
+  mapObjects(raw, (item) =>
+    isStr(item.content)
+      ? {
+          content: item.content,
+          status: isPlanStatus(item.status) ? item.status : undefined,
+          priority: isPlanPriority(item.priority) ? item.priority : undefined,
+        }
+      : null,
+  );
 
-function parseLocations(raw: unknown): ACPToolCallLocation[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const locations: ACPToolCallLocation[] = [];
-  for (const item of raw) {
-    if (!isPlainObject(item) || typeof item.path !== "string") {
-      continue;
-    }
-    const line = optionalInt(item.line);
-    locations.push({ path: item.path, line: line ?? (item.line === null ? null : undefined) });
-  }
-  return locations;
-}
+const parseLocations = (raw: unknown): ACPToolCallLocation[] | undefined =>
+  mapObjects(raw, (item) =>
+    isStr(item.path)
+      ? { path: item.path, line: optionalInt(item.line) ?? (item.line === null ? null : undefined) }
+      : null,
+  );
 
-function parseAvailableCommands(raw: unknown): ACPAvailableCommand[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
-  const commands: ACPAvailableCommand[] = [];
-  for (const item of raw) {
-    if (!isPlainObject(item) || typeof item.name !== "string" || typeof item.description !== "string") {
-      continue;
-    }
-    commands.push({
-      name: item.name,
-      description: item.description,
-      input_hint: optionalNullableString(item.input_hint),
-    });
-  }
-  return commands;
-}
+const parseAvailableCommands = (raw: unknown): ACPAvailableCommand[] | undefined =>
+  mapObjects(raw, (item) =>
+    isStr(item.name) && isStr(item.description)
+      ? { name: item.name, description: item.description, input_hint: optionalNullableString(item.input_hint) }
+      : null,
+  );
 
 export function parseSessionUpdate(raw: unknown): ACPSessionUpdate | null {
   if (!isPlainObject(raw) || !isSessionUpdateKind(raw.sessionUpdate)) {

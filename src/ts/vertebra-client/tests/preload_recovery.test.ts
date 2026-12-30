@@ -204,4 +204,42 @@ describe("installPreloadErrorRecovery", () => {
     expect(typeof dispose).toBe("function");
     expect(() => dispose()).not.toThrow();
   });
+
+  it("skips defaultPrevented events, handles backward clock skew, and rolls back storage if reload throws", () => {
+    const onReload = vi.fn();
+    let now = 50_000;
+    const dispose = installPreloadErrorRecovery({ onReload, now: () => now });
+
+    const alreadyHandled = new Event("vite:preloadError", { cancelable: true });
+    alreadyHandled.preventDefault();
+    window.dispatchEvent(alreadyHandled);
+    expect(onReload).not.toHaveBeenCalled();
+
+    window.sessionStorage.setItem(DEFAULT_PRELOAD_ERROR_STORAGE_KEY, String(55_000));
+    dispatchPreloadError();
+    expect(onReload).not.toHaveBeenCalled();
+    dispose();
+
+    window.sessionStorage.setItem(DEFAULT_PRELOAD_ERROR_STORAGE_KEY, "1000");
+    now = 99_000;
+    const failingDispose = installPreloadErrorRecovery({
+      onReload: () => {
+        throw new Error("reload blocked");
+      },
+      now: () => now,
+    });
+    const swallow = (errEvent: Event): void => {
+      errEvent.preventDefault();
+    };
+    window.addEventListener("error", swallow);
+    try {
+      const ev = new Event("vite:preloadError", { cancelable: true });
+      window.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(window.sessionStorage.getItem(DEFAULT_PRELOAD_ERROR_STORAGE_KEY)).toBe("1000");
+    } finally {
+      window.removeEventListener("error", swallow);
+      failingDispose();
+    }
+  });
 });

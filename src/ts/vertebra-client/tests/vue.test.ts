@@ -503,4 +503,31 @@ describe("Vue adapter", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
     scope.stop();
   });
+
+  it("supports opt-in invalidatePattern on useMutation and exposes useInvalidateQueries", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ count: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ count: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ count: 3 }));
+
+    const scope = effectScope();
+    const result = scope.run(() => {
+      vueAdapter.provideClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } });
+      const query = vueAdapter.useQuery<undefined, { count: number }>("GET", "/items");
+      const mutation = vueAdapter.useMutation<{ name: string }, { ok: boolean }>("POST", "/items", {
+        invalidatePattern: "/items",
+      });
+      const invalidate = vueAdapter.useInvalidateQueries();
+      return { query, mutation, invalidate };
+    });
+    if (!result) throw new Error("expected result");
+    await vi.waitFor(() => expect(result.query.data.value).toEqual({ count: 1 }));
+    await result.mutation.mutate({ name: "a" });
+    await vi.waitFor(() => expect(result.query.data.value).toEqual({ count: 2 }));
+    result.invalidate("/items");
+    await vi.waitFor(() => expect(result.query.data.value).toEqual({ count: 3 }));
+    scope.stop();
+  });
 });

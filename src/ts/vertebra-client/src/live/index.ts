@@ -1,8 +1,12 @@
 import type { HttpClient } from "../client/client";
 import { ClientError, TimeoutError } from "../client/errors";
 import { abortReason } from "../internal/abort";
-import { isPlainObject } from "../internal/http";
+import { HybridLogicalClock } from "../internal/hlc";
+import { isPlainObject, isSafeKey } from "../internal/http";
+import { UTF8_ENCODER } from "../internal/text";
 import { type WebSocketBinaryFrame, WebSocketClient, type WebSocketClientOptions } from "../websocket";
+
+export { HybridLogicalClock };
 
 export const StateOpcode = {
   FieldSet: 0x01,
@@ -23,9 +27,6 @@ const FNV64_MASK = 0xffffffffffffffffn;
 
 const FNV32_OFFSET = 0x811c9dc5;
 const FNV32_PRIME = 0x01000193;
-const HLC_WALL_MASK = 0x0000ffffffffffffn;
-
-const UTF8_ENCODER = new TextEncoder();
 
 export function fnv1aStateId(name: string): bigint {
   const bytes = UTF8_ENCODER.encode(name);
@@ -47,61 +48,6 @@ export function fnv1aFieldId(name: string): number {
   return hash >>> 0;
 }
 
-export class HybridLogicalClock {
-  wallMs: bigint;
-  logical: number;
-
-  constructor(wallMs = 0n, logical = 0) {
-    this.wallMs = wallMs & HLC_WALL_MASK;
-    this.logical = logical & 0xffff;
-  }
-
-  pack(): bigint {
-    return ((this.wallMs & HLC_WALL_MASK) << 16n) | BigInt(this.logical & 0xffff);
-  }
-
-  static unpack(packed: bigint): HybridLogicalClock {
-    return new HybridLogicalClock((packed >> 16n) & HLC_WALL_MASK, Number(packed & 0xffffn));
-  }
-
-  tick(nowMs: bigint = BigInt(Date.now())): bigint {
-    const clamped = nowMs & HLC_WALL_MASK;
-    if (clamped > this.wallMs) {
-      this.wallMs = clamped;
-      this.logical = 0;
-    } else {
-      this.advanceLogical(this.logical + 1);
-    }
-    return this.pack();
-  }
-
-  receive(remotePacked: bigint, nowMs: bigint = BigInt(Date.now())): bigint {
-    const remote = HybridLogicalClock.unpack(remotePacked);
-    const clamped = nowMs & HLC_WALL_MASK;
-    if (clamped > this.wallMs && clamped > remote.wallMs) {
-      this.wallMs = clamped;
-      this.logical = 0;
-    } else if (this.wallMs === remote.wallMs) {
-      this.advanceLogical(Math.max(this.logical, remote.logical) + 1);
-    } else if (remote.wallMs > this.wallMs) {
-      this.wallMs = remote.wallMs;
-      this.advanceLogical(remote.logical + 1);
-    } else {
-      this.advanceLogical(this.logical + 1);
-    }
-    return this.pack();
-  }
-
-  private advanceLogical(nextLogical: number): void {
-    if (nextLogical > 0xffff) {
-      this.wallMs = (this.wallMs + 1n) & HLC_WALL_MASK;
-      this.logical = 0;
-    } else {
-      this.logical = nextLogical;
-    }
-  }
-}
-
 export interface StateDeltaMessage<T = unknown> {
   opcode: StateOpcodeValue;
   stateId: bigint;
@@ -117,13 +63,15 @@ const DEFAULT_MAX_OFFLINE_DELTAS = 256;
 export class OfflineDeltaQueue {
   private readonly entries = new Map<number | string, StateDeltaMessage>();
   private readonly maxEntries: number;
+  private readonly onEvict?: (delta: StateDeltaMessage) => void;
   private sequence = 0;
 
-  constructor(maxEntries = DEFAULT_MAX_OFFLINE_DELTAS) {
+  constructor(maxEntries = DEFAULT_MAX_OFFLINE_DELTAS, onEvict?: (delta: StateDeltaMessage) => void) {
     if (!Number.isInteger(maxEntries) || maxEntries < 1) {
       throw new TypeError("OfflineDeltaQueue maxEntries must be a positive integer");
     }
     this.maxEntries = maxEntries;
+    this.onEvict = onEvict;
   }
 
   enqueue(delta: StateDeltaMessage): void {
@@ -151,8 +99,11 @@ export class OfflineDeltaQueue {
 
   private insert(key: number | string, delta: StateDeltaMessage): void {
     if (this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next();
-      if (!oldest.done) this.entries.delete(oldest.value);
+      const oldest = this.entries.entries().next();
+      if (!oldest.done) {
+        this.entries.delete(oldest.value[0]);
+        this.onEvict?.(oldest.value[1]);
+      }
     }
     this.entries.set(key, delta);
   }
@@ -228,7 +179,11 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       maxOfflineDeltas?: number;
     },
   ) {
-    this.offlineQueue = new OfflineDeltaQueue(options?.maxOfflineDeltas);
+    this.offlineQueue = new OfflineDeltaQueue(options?.maxOfflineDeltas, (evicted) => {
+      if (evicted.opcode === StateOpcode.ActionCall && evicted.callId !== undefined) {
+        this.rejectPendingAction(evicted.callId, new Error("LiveState action evicted from offline queue"));
+      }
+    });
     this.stateName = stateName;
     this.stateId = fnv1aStateId(stateName);
     this.state = { ...initialState };
@@ -310,6 +265,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       this.transport = null;
       this.syncMark = null;
       this.setConnected(false);
+      this.rejectAllPendingActions(new Error("LiveState transport disconnected"));
       socket.close();
       if (wasConnected) {
         try {
@@ -557,22 +513,57 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return acceptedCount;
   }
 
+  private rejectPendingAction(callId: bigint, reason: unknown): void {
+    const pending = this.pendingActions.get(callId);
+    if (!pending) return;
+    this.pendingActions.delete(callId);
+    pending.cleanup();
+    pending.reject(reason);
+  }
+
+  private rejectAllPendingActions(reason: unknown): void {
+    if (this.pendingActions.size === 0) return;
+    const entries = [...this.pendingActions.values()];
+    this.pendingActions.clear();
+    for (const pending of entries) {
+      pending.cleanup();
+      pending.reject(reason);
+    }
+  }
+
   flushOfflineQueue(): StateDeltaMessage[] {
     if (this.transport && !this.transport.socket.isConnected()) return [];
     const drained = this.offlineQueue.drain();
-    for (const delta of drained) {
-      this.sendDelta(delta);
+    const sent: StateDeltaMessage[] = [];
+    for (let i = 0; i < drained.length; i += 1) {
+      const delta = drained[i];
+      if (!delta) continue;
+      try {
+        if (this.sendDelta(delta)) {
+          sent.push(delta);
+        }
+      } catch (error) {
+        for (let j = i; j < drained.length; j += 1) {
+          const remaining = drained[j];
+          if (remaining) this.offlineQueue.enqueue(remaining);
+        }
+        throw error;
+      }
     }
-    return drained;
+    return sent;
   }
 
-  private sendDelta(delta: StateDeltaMessage): void {
+  private sendDelta(delta: StateDeltaMessage): boolean {
     if (this.transport) {
       const { socket, codec } = this.transport;
-      if (!socket.sendBinary(codec.encode(delta))) this.offlineQueue.enqueue(delta);
-    } else {
-      this.onSend?.(delta);
+      if (!socket.sendBinary(codec.encode(delta))) {
+        this.offlineQueue.enqueue(delta);
+        return false;
+      }
+      return true;
     }
+    this.onSend?.(delta);
+    return true;
   }
 
   /** Encode a `SyncRequest` and record the clock reading its snapshot is compared against. */
@@ -614,7 +605,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   ): { ok: true; newEntries: Map<number, string> } | { ok: false; error: TypeError } {
     const newEntries = new Map<number, string>();
     for (const key of keys) {
-      if (!isSafeFieldKey(key)) {
+      if (!isSafeKey(key)) {
         return { ok: false, error: new TypeError(`Unsafe LiveState field name: "${key}"`) };
       }
       const existingId = this.fieldIds.get(key);
@@ -651,7 +642,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   private fieldIdFor(key: string): number {
     let fieldId = this.fieldIds.get(key);
     if (fieldId === undefined) {
-      if (!isSafeFieldKey(key)) {
+      if (!isSafeKey(key)) {
         throw new TypeError(`Unsafe LiveState field name: "${key}"`);
       }
       fieldId = fnv1aFieldId(key);
@@ -707,7 +698,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       }
       return { accepted: false, next };
     }
-    if (!isSafeFieldKey(key)) {
+    if (!isSafeKey(key)) {
       this.reportError(new TypeError(`Unsafe LiveState field name: "${key}"`));
       return { accepted: false, next };
     }
@@ -762,11 +753,12 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     }
     const base: Record<string, unknown> = next ?? this.state;
     let differs = keys.length !== countOwnKeys(base);
-    for (const key of keys) {
-      const fieldId = this.fieldIdFor(key);
-      this.fieldTimestamps.set(fieldId, timestampNs);
-      if (!differs && (!Object.is(base[key], value[key]) || !Object.hasOwn(base, key))) {
-        differs = true;
+    if (!differs) {
+      for (const key of keys) {
+        if (!Object.is(base[key], value[key]) || !Object.hasOwn(base, key)) {
+          differs = true;
+          break;
+        }
       }
     }
     return { accepted: true, next: differs ? copySafeFields(value, keys) : next };
@@ -814,6 +806,16 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return result.accepted;
   }
 
+  private advanceSnapshotTimestamps(rawKeys: string[], snapTs: bigint): void {
+    this.hlc.receive(snapTs);
+    for (const key of rawKeys) {
+      const fieldId = this.fieldIds.get(key);
+      if (fieldId !== undefined && (this.fieldTimestamps.get(fieldId) ?? 0n) < snapTs) {
+        this.fieldTimestamps.set(fieldId, snapTs);
+      }
+    }
+  }
+
   private applyServerSnapshotState(
     delta: StateDeltaMessage,
     replace: boolean,
@@ -834,23 +836,15 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     this.commitPreflight(preflight.newEntries);
     const current: Record<string, unknown> = this.state;
     const mark = replace ? this.syncMark : null;
-    if (replace) {
-      this.syncMark = null;
-    }
+    if (replace) this.syncMark = null;
     const kept = replace ? this.fieldsWrittenAfter(mark) : [];
     const incomingCloned = kept.length > 0;
-    const incoming = incomingCloned ? overlayKeptFields(delta.value, current, kept) : delta.value;
-    const keys = Object.keys(incoming);
-    let differs = false;
-    for (const key of keys) {
-      this.fieldIdFor(key);
-      if (!differs && (!Object.is(current[key], incoming[key]) || !Object.hasOwn(current, key))) {
-        differs = true;
-      }
+    const incoming = incomingCloned ? overlayKeptFields(delta.value, rawKeys, current, kept) : delta.value;
+    const keys = incomingCloned ? Object.keys(incoming) : rawKeys;
+    if (replace && delta.timestampNs !== undefined) {
+      this.advanceSnapshotTimestamps(rawKeys, delta.timestampNs);
     }
-    if (replace && !differs) {
-      differs = keys.length !== countOwnKeys(current);
-    }
+    const differs = snapshotDiffers(current, incoming, keys, replace);
     if (differs) {
       this.state = (
         replace
@@ -928,14 +922,10 @@ function countOwnKeys(record: Record<string, unknown>): number {
   return count;
 }
 
-function isSafeFieldKey(key: string): boolean {
-  return key !== "__proto__" && key !== "constructor" && key !== "prototype";
-}
-
 function copySafeFields(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
   const copy: Record<string, unknown> = {};
   for (const key of keys) {
-    if (isSafeFieldKey(key)) {
+    if (isSafeKey(key)) {
       copy[key] = source[key];
     }
   }
@@ -949,7 +939,7 @@ function mergeSafeFields(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...base };
   for (const key of incomingKeys) {
-    if (isSafeFieldKey(key)) {
+    if (isSafeKey(key)) {
       merged[key] = incoming[key];
     }
   }
@@ -958,12 +948,13 @@ function mergeSafeFields(
 
 function overlayKeptFields(
   incoming: Record<string, unknown>,
+  incomingKeys: readonly string[],
   current: Record<string, unknown>,
   kept: readonly string[],
 ): Record<string, unknown> {
-  const cloned = copySafeFields(incoming, Object.keys(incoming));
+  const cloned = copySafeFields(incoming, incomingKeys);
   for (const key of kept) {
-    if (!isSafeFieldKey(key)) continue;
+    if (!isSafeKey(key)) continue;
     if (Object.hasOwn(current, key)) cloned[key] = current[key];
     else delete cloned[key];
   }
@@ -1011,4 +1002,18 @@ async function requestTicket(
     }
     throw error;
   }
+}
+
+function snapshotDiffers(
+  current: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  keys: string[],
+  replace: boolean,
+): boolean {
+  for (const key of keys) {
+    if (!Object.is(current[key], incoming[key]) || !Object.hasOwn(current, key)) {
+      return true;
+    }
+  }
+  return replace && keys.length !== countOwnKeys(current);
 }

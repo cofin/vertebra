@@ -607,4 +607,15 @@ describe("cross-realm cancellation", () => {
       csrfFetch(usedReq, { token: "tok-1", currentOrigin: "https://app.example", fetch: customFetch }),
     ).rejects.toThrow(TypeError);
   });
+
+  it("returns null when reading document.cookie throws in a restricted context", () => {
+    const fakeDoc = {};
+    Object.defineProperty(fakeDoc, "cookie", {
+      get() {
+        throw new DOMException("Access denied", "SecurityError");
+      },
+    });
+    vi.stubGlobal("document", fakeDoc);
+    expect(getCsrfToken()).toBeNull();
+  });
 });

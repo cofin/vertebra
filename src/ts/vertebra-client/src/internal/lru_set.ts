@@ -2,11 +2,13 @@
  * O(1) bounded LRU string set using native Set insertion order.
  */
 
+export const DEFAULT_MAX_IDEMPOTENCY_KEYS = 1024;
+
 export class BoundedKeySet {
   private readonly set = new Set<string>();
   readonly capacity: number;
 
-  constructor(capacity = 1024) {
+  constructor(capacity = DEFAULT_MAX_IDEMPOTENCY_KEYS) {
     if (!Number.isInteger(capacity) || capacity <= 0) {
       throw new RangeError("BoundedKeySet capacity must be a positive integer");
     }
@@ -44,5 +46,24 @@ export class BoundedKeySet {
 
   clear(): void {
     this.set.clear();
+  }
+}
+
+export class IdempotencyTracker {
+  private readonly seen: BoundedKeySet;
+
+  constructor(capacity = DEFAULT_MAX_IDEMPOTENCY_KEYS) {
+    this.seen = new BoundedKeySet(capacity);
+  }
+
+  isDuplicateKey(key: unknown): boolean {
+    return typeof key === "string" && key.trim().length > 0 && !this.seen.add(key);
+  }
+
+  isDuplicatePayload(payload: unknown): boolean {
+    if (payload === null || typeof payload !== "object" || !("idempotencyKey" in payload)) {
+      return false;
+    }
+    return this.isDuplicateKey((payload as Record<string, unknown>).idempotencyKey);
   }
 }

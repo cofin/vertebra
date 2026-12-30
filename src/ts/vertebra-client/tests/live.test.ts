@@ -1355,4 +1355,60 @@ describe("LiveState ticket transport", () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(errors.length).toBeGreaterThanOrEqual(4);
   });
+
+  it("rejects evicted offline actions, preserves unsent deltas when flush throws, and rejects pending actions on transport dispose", async () => {
+    let shouldThrow = false;
+    const sent: StateDeltaMessage[] = [];
+    const client = new LiveStateClient(
+      "GameState",
+      { a: 0, b: 0 },
+      {
+        connected: false,
+        maxOfflineDeltas: 1,
+        onSend: (delta) => {
+          if (shouldThrow) throw new Error("send failed");
+          sent.push(delta);
+        },
+      },
+    );
+    const evictedAction = client.callAction("first");
+    const evictedCheck = expect(evictedAction).rejects.toThrow();
+    client.mutate("a", 1);
+    await evictedCheck;
+
+    const multi = new LiveStateClient(
+      "GameState",
+      { a: 0, b: 0 },
+      {
+        connected: false,
+        maxOfflineDeltas: 4,
+        onSend: (delta) => {
+          if (sent.length === 1) throw new Error("mid-flush boom");
+          sent.push(delta);
+        },
+      },
+    );
+    shouldThrow = false;
+    multi.mutate("a", 1);
+    multi.mutate("b", 2);
+    expect(() => multi.setConnected(true)).toThrow("mid-flush boom");
+    expect(sent).toHaveLength(1);
+    expect(multi.pendingOfflineCount).toBe(1);
+
+    const attached = new LiveStateClient("GameState", { a: 0 });
+    const detach = attached.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      codec: {
+        encode: () => Uint8Array.of(StateOpcode.ActionCall),
+        decode: () => ({ opcode: StateOpcode.SyncResponse, stateId: attached.stateId }),
+      },
+    });
+    const sock = LiveSocket.instances.at(-1);
+    if (!sock) throw new Error("expected LiveState socket");
+    sock.open();
+    const inflight = attached.callAction("pending");
+    detach();
+    await expect(inflight).rejects.toThrow();
+  });
 });

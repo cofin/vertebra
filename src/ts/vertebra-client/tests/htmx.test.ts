@@ -400,4 +400,25 @@ describe("HTMX adapter", () => {
     );
     expect(afterB["X-Second"]).toBeUndefined();
   });
+
+  it("supports Headers instances and ignores array header containers", () => {
+    const doc = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dispose = initHtmx({ baseURL: "http://api.test", headers: { "X-App": "web" } });
+
+    const headers = new Headers();
+    doc.dispatchEvent(new CustomEvent("htmx:configRequest", { detail: { verb: "POST", path: "/items", headers } }));
+    expect(headers.get("X-App")).toBe("web");
+    expect(headers.get("Content-Type")).toBe("application/json");
+
+    const arrayHeaders: string[] = [];
+    expect(() =>
+      doc.dispatchEvent(
+        new CustomEvent("htmx:configRequest", { detail: { verb: "GET", path: "/items", headers: arrayHeaders } }),
+      ),
+    ).not.toThrow();
+    expect(arrayHeaders).toEqual([]);
+    dispose();
+  });
 });

@@ -87,7 +87,7 @@ function extractPreloadPayload(event: Event): unknown {
  * Returns a cleanup disposer function; returns a no-op disposer during SSR.
  */
 export function installPreloadErrorRecovery(options: PreloadErrorRecoveryOptions = {}): PreloadErrorRecoveryDisposer {
-  if (typeof window === "undefined") {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
     return () => undefined;
   }
 
@@ -101,43 +101,68 @@ export function installPreloadErrorRecovery(options: PreloadErrorRecoveryOptions
     storage: storageOverride,
   } = options;
   const effectiveCooldownMs = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : 0;
+  let reloading = false;
 
-  const attemptReload = (event: Event, error: unknown): void => {
-    const storage = resolveStorage(storageOverride);
-    if (!storage) {
-      onGiveUp?.(error);
-      return;
-    }
-
-    const currentTime = now();
-    let lastReloadRaw: string | null;
+  const restoreRecordedAt = (storage: Pick<Storage, "getItem" | "setItem">, previous: string | null): void => {
     try {
-      lastReloadRaw = storage.getItem(storageKey);
+      if (previous !== null) {
+        storage.setItem(storageKey, previous);
+      } else if (typeof (storage as Partial<Storage>).removeItem === "function") {
+        (storage as Storage).removeItem(storageKey);
+      } else {
+        storage.setItem(storageKey, "");
+      }
     } catch {
-      onGiveUp?.(error);
-      return;
+      // Ignore rollback storage failures.
     }
+  };
 
-    if (lastReloadRaw !== null && lastReloadRaw !== "") {
-      const lastReloadAt = Number(lastReloadRaw);
-      if (Number.isFinite(lastReloadAt) && currentTime - lastReloadAt < effectiveCooldownMs) {
-        onGiveUp?.(error);
-        return;
+  const claimReloadSlot = (
+    storage: Pick<Storage, "getItem" | "setItem">,
+  ): { claimed: true; previous: string | null } | null => {
+    const currentTime = now();
+    let previous: string | null;
+    try {
+      previous = storage.getItem(storageKey);
+    } catch {
+      return null;
+    }
+    if (previous !== null && previous !== "") {
+      const lastReloadAt = Number(previous);
+      if (Number.isFinite(lastReloadAt) && Math.abs(currentTime - lastReloadAt) < effectiveCooldownMs) {
+        return null;
       }
     }
-
     try {
       storage.setItem(storageKey, String(currentTime));
     } catch {
+      return null;
+    }
+    return { claimed: true, previous };
+  };
+
+  const attemptReload = (event: Event, error: unknown): void => {
+    if (event.defaultPrevented || reloading) {
+      return;
+    }
+    const reloadFn =
+      onReload ?? (typeof window.location?.reload === "function" ? () => window.location.reload() : null);
+    const storage = reloadFn ? resolveStorage(storageOverride) : null;
+    const slot = storage ? claimReloadSlot(storage) : null;
+    if (!reloadFn || !storage || !slot) {
       onGiveUp?.(error);
       return;
     }
 
-    event.preventDefault();
-    if (onReload) {
-      onReload(error);
-    } else {
-      window.location.reload();
+    reloading = true;
+    try {
+      reloadFn(error);
+      event.preventDefault();
+    } catch (err) {
+      restoreRecordedAt(storage, slot.previous);
+      throw err;
+    } finally {
+      reloading = false;
     }
   };
 
@@ -173,6 +198,9 @@ export function installPreloadErrorRecovery(options: PreloadErrorRecoveryOptions
       return;
     }
     disposed = true;
+    if (typeof window.removeEventListener !== "function") {
+      return;
+    }
     window.removeEventListener("vite:preloadError", onPreloadError);
     if (catchDynamicImportErrors) {
       window.removeEventListener("error", onWindowError);

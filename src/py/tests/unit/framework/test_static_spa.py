@@ -1825,7 +1825,9 @@ def test_spa_preload_error_recovery_and_css_crossorigin_alignment(tmp_path: Path
     assert "vite:preloadError" in html_text
     assert "<script nonce=\"nonce-abc\">window.addEventListener('vite:preloadError'" in html_text
     assert "Math.abs(n-l)>10000" in html_text
-    assert "catch(_){return;}e.preventDefault();window.location.reload();" in html_text
+    assert "if(e.defaultPrevented)return;" in html_text
+    assert "try{window.location.reload();e.preventDefault();}catch(_){" in html_text
+    assert "sessionStorage.removeItem(k)" in html_text
     assert 'integrity="sha384-css" crossorigin="anonymous"' in html_text
     assert "</assets/app-12345678.css>; rel=preload; as=style; crossorigin=anonymous" in hints.links
     assert "</assets/app-12345678.js>; rel=modulepreload; as=script; crossorigin=anonymous" in hints.links

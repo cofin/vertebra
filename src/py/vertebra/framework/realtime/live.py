@@ -76,7 +76,7 @@ class HybridLogicalClock:
             self.wall_ms = current_ms
             self.logical = 0
         else:
-            self.logical = min(0xFFFF, self.logical + 1)
+            self._advance_logical(self.logical + 1)
         return self.pack()
 
     def receive(self, remote_packed: int, now_ms: int | None = None) -> int:
@@ -87,13 +87,20 @@ class HybridLogicalClock:
             self.wall_ms = current_ms
             self.logical = 0
         elif self.wall_ms == remote.wall_ms:
-            self.logical = min(0xFFFF, max(self.logical, remote.logical) + 1)
+            self._advance_logical(max(self.logical, remote.logical) + 1)
         elif remote.wall_ms > self.wall_ms:
             self.wall_ms = remote.wall_ms
-            self.logical = min(0xFFFF, remote.logical + 1)
+            self._advance_logical(remote.logical + 1)
         else:
-            self.logical = min(0xFFFF, self.logical + 1)
+            self._advance_logical(self.logical + 1)
         return self.pack()
+
+    def _advance_logical(self, next_logical: int) -> None:
+        if next_logical > 0xFFFF:
+            self.wall_ms = (self.wall_ms + 1) & _HLC_WALL_MASK
+            self.logical = 0
+        else:
+            self.logical = next_logical
 
 
 class StateDeltaFrame(msgspec.Struct, frozen=True, kw_only=True, array_like=True):
