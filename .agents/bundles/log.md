@@ -1,5 +1,11 @@
 # Bundle Activity Log
 
+## 2026-12-30
+
+- 2026-12-30 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-30 `sync`: Closed 0 task(s), recorded 2 commit(s), freed 0 claim(s), updated 1 file(s).
+- 2026-12-30 `spec`: Created python-optimization-cleanup (Python Optimization, Naming Cleanup, and Ecosystem Alignment).
+
 ## 2026-12-29
 
 - 2026-12-29 `archive`: hot-path-debloat (Faster requests, correct queues, and a smaller codebase) — 10 task(s) closed; removed from specs/
