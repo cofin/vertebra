@@ -80,10 +80,12 @@ export class ACPReverseRpcDispatcher {
       clearTimeout(timer);
     }
     this.activeTimers.clear();
-    const waiters = Array.from(this.releaseWaiters);
-    this.releaseWaiters.clear();
-    for (const release of waiters) {
-      release();
+    if (this.releaseWaiters.size > 0) {
+      const waiters = Array.from(this.releaseWaiters);
+      this.releaseWaiters.clear();
+      for (const release of waiters) {
+        release();
+      }
     }
     this.notificationChain = Promise.resolve();
     this.pendingSlots = 0;
@@ -181,7 +183,10 @@ export class ACPReverseRpcDispatcher {
       this.reportProtocolError(JSONRPC_PARSE_ERROR, "Parse error");
       return;
     }
+    this.processParsedFrame(parsed);
+  }
 
+  processParsedFrame(parsed: unknown): void {
     if (Array.isArray(parsed)) {
       this.reportProtocolError(JSONRPC_INVALID_REQUEST, "JSON-RPC batch requests are not supported by ACP");
       return;
@@ -422,6 +427,14 @@ export class ACPReverseRpcDispatcher {
     this.host.sendErrorReply(id, JSONRPC_INVALID_PARAMS, message);
   }
 
+  private requireNonEmpty(id: RequestId, method: string, field: string, value: unknown): string | null {
+    if (typeof value !== "string" || value.length === 0) {
+      this.invalidParams(id, `Invalid ${method} params: ${field} must be a non-empty string`);
+      return null;
+    }
+    return value;
+  }
+
   private checkOptionalInt(id: RequestId, method: string, name: string, value: unknown): boolean {
     if (value !== undefined && value !== null && (typeof value !== "number" || !Number.isInteger(value))) {
       this.invalidParams(id, `Invalid ${method} params: ${name} must be an integer`);
@@ -497,8 +510,8 @@ export class ACPReverseRpcDispatcher {
       this.missingMethod(id, "fs/read_text_file");
       return;
     }
-    if (typeof params.path !== "string" || params.path.length === 0) {
-      this.invalidParams(id, "Invalid fs/read_text_file params: path must be a non-empty string");
+    const path = this.requireNonEmpty(id, "fs/read_text_file", "path", params.path);
+    if (path === null) {
       return;
     }
     if (
@@ -509,7 +522,7 @@ export class ACPReverseRpcDispatcher {
     }
     const readParams: ACPReadTextFileParams = {
       sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
-      path: params.path,
+      path,
     };
     if (typeof params.line === "number") readParams.line = params.line;
     if (typeof params.limit === "number") readParams.limit = params.limit;
@@ -544,8 +557,8 @@ export class ACPReverseRpcDispatcher {
       this.missingMethod(id, "terminal/create");
       return;
     }
-    if (typeof params.command !== "string" || params.command.length === 0) {
-      this.invalidParams(id, "Invalid terminal/create params: command must be a non-empty string");
+    const command = this.requireNonEmpty(id, "terminal/create", "command", params.command);
+    if (command === null) {
       return;
     }
     if (params.args !== undefined && params.args !== null && !Array.isArray(params.args)) {
@@ -554,7 +567,7 @@ export class ACPReverseRpcDispatcher {
     }
     const createParams: ACPTerminalCreateParams = {
       sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
-      command: params.command,
+      command,
     };
     if (Array.isArray(params.args)) createParams.args = params.args.map((entry) => String(entry));
     if (typeof params.cwd === "string") createParams.cwd = params.cwd;
@@ -587,13 +600,13 @@ export class ACPReverseRpcDispatcher {
       this.missingMethod(id, method);
       return;
     }
-    if (typeof params.terminalId !== "string" || params.terminalId.length === 0) {
-      this.invalidParams(id, `Invalid ${method} params: terminalId must be a non-empty string`);
+    const terminalId = this.requireNonEmpty(id, method, "terminalId", params.terminalId);
+    if (terminalId === null) {
       return;
     }
     const callParams = {
       sessionId: typeof params.sessionId === "string" ? params.sessionId : "",
-      terminalId: params.terminalId,
+      terminalId,
     };
     await this.runClientRpc(id, async () => {
       const outcome = await fn.call(handler, callParams);

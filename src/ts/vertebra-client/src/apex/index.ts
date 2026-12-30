@@ -1,3 +1,6 @@
+import { HybridLogicalClock } from "../internal/hlc";
+import { isPlainObject } from "../internal/http";
+
 export interface ApexItemHandle {
   getValue(): string;
   setValue(value: string, displayValue?: string, suppressChangeEvent?: boolean): void;
@@ -53,9 +56,9 @@ export class ApexConflictError extends Error {
 
 export class ApexOfflineOutbox {
   private readonly maxCapacity: number;
-  private readonly queue: ApexOfflineMutationEntry[] = [];
-  private logicalCounter = 0;
-  private lastWallMs = 0n;
+  private readonly queue = new Map<string, ApexOfflineMutationEntry>();
+  private readonly clock = new HybridLogicalClock();
+  private nextSeq = 0;
   private flushChain: Promise<unknown> = Promise.resolve();
 
   constructor(maxCapacity = 512) {
@@ -63,30 +66,23 @@ export class ApexOfflineOutbox {
   }
 
   get size(): number {
-    return this.queue.length;
+    return this.queue.size;
   }
 
-  private nextHlc(nowMs = Date.now()): bigint {
-    const currentWallMs = BigInt(Math.trunc(nowMs));
-    if (currentWallMs > this.lastWallMs) {
-      this.lastWallMs = currentWallMs;
-      this.logicalCounter = 0;
-    } else if (this.logicalCounter >= 0xffff) {
-      this.lastWallMs += 1n;
-      this.logicalCounter = 0;
-    } else {
-      this.logicalCounter += 1;
-    }
-    return (this.lastWallMs << 16n) | BigInt(this.logicalCounter);
+  private nextHlc(nowMs?: number): bigint {
+    return this.clock.tick(nowMs !== undefined ? BigInt(Math.trunc(nowMs)) : undefined);
   }
 
-  private pushEntry(entry: ApexOfflineMutationEntry, replaceIdx = -1): ApexOfflineMutationEntry {
-    if (replaceIdx >= 0) {
-      this.queue.splice(replaceIdx, 1);
-    } else if (this.queue.length >= this.maxCapacity) {
-      this.queue.shift();
+  private pushEntry(key: string, entry: ApexOfflineMutationEntry): ApexOfflineMutationEntry {
+    if (this.queue.has(key)) {
+      this.queue.delete(key);
+    } else if (this.queue.size >= this.maxCapacity) {
+      const oldest = this.queue.keys().next().value;
+      if (oldest !== undefined) {
+        this.queue.delete(oldest);
+      }
     }
-    this.queue.push(entry);
+    this.queue.set(key, entry);
     return entry;
   }
 
@@ -97,21 +93,15 @@ export class ApexOfflineOutbox {
     options?: { mutationId?: string; etag?: string; nowMs?: number },
   ): ApexOfflineMutationEntry {
     const hlcTimestamp = this.nextHlc(options?.nowMs);
-    const existingIdx = this.queue.findIndex(
-      (entry) => entry.operation === "set_item" && entry.regionId === regionId && entry.itemName === itemName,
-    );
-    return this.pushEntry(
-      {
-        mutationId: options?.mutationId ?? `${regionId}:${itemName}:${hlcTimestamp}`,
-        regionId,
-        operation: "set_item",
-        hlcTimestamp,
-        itemName,
-        value,
-        ...(options?.etag !== undefined ? { etag: options.etag } : {}),
-      },
-      existingIdx,
-    );
+    return this.pushEntry(`s:${regionId.length}:${regionId}:${itemName}`, {
+      mutationId: options?.mutationId ?? `${regionId}:${itemName}:${hlcTimestamp}`,
+      regionId,
+      operation: "set_item",
+      hlcTimestamp,
+      itemName,
+      value,
+      ...(options?.etag !== undefined ? { etag: options.etag } : {}),
+    });
   }
 
   enqueueRowMutation(
@@ -121,7 +111,8 @@ export class ApexOfflineOutbox {
     options?: { mutationId?: string; etag?: string; nowMs?: number },
   ): ApexOfflineMutationEntry {
     const hlcTimestamp = this.nextHlc(options?.nowMs);
-    return this.pushEntry({
+    this.nextSeq += 1;
+    return this.pushEntry(`r:${this.nextSeq}`, {
       mutationId: options?.mutationId ?? `${regionId}:${operation}:${hlcTimestamp}`,
       regionId,
       operation,
@@ -132,22 +123,23 @@ export class ApexOfflineOutbox {
   }
 
   drain(): ApexOfflineMutationEntry[] {
-    return this.queue.splice(0, this.queue.length);
+    const entries = Array.from(this.queue.values());
+    this.queue.clear();
+    return entries;
   }
 
   flush(send: (entry: ApexOfflineMutationEntry) => Promise<number>): Promise<number> {
     const run = async (): Promise<number> => {
-      const snapshot = this.queue.slice();
+      const snapshot = Array.from(this.queue.entries());
       let accepted = 0;
-      for (const entry of snapshot) {
-        if (!this.queue.includes(entry)) {
+      for (const [key, entry] of snapshot) {
+        if (this.queue.get(key) !== entry) {
           continue;
         }
         const status = await send(entry);
         if (status >= 200 && status < 300) {
-          const idx = this.queue.indexOf(entry);
-          if (idx >= 0) {
-            this.queue.splice(idx, 1);
+          if (this.queue.get(key) === entry) {
+            this.queue.delete(key);
           }
           accepted += 1;
           continue;
@@ -187,59 +179,15 @@ export class ApexRegion {
   static parseIslands(attrs: Record<string, string>): IslandDescriptor;
   static parseIslands(input: string | Record<string, string>): IslandDescriptor[] | IslandDescriptor {
     if (typeof input === "string") {
-      const results: IslandDescriptor[] = [];
-      const attrRegex = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-      for (const attrText of extractIslandOpeningTags(input)) {
-        const attrs: Record<string, string> = {};
-        for (const attrMatch of attrText.matchAll(attrRegex)) {
-          const key = attrMatch[1];
-          const val = attrMatch[2] ?? attrMatch[3] ?? "";
-          if (key) {
-            attrs[key] = val;
-          }
-        }
-        results.push(ApexRegion.parseIslandAttributes(attrs));
-      }
-      return results;
+      return parseIslandsFromHtml(input);
     }
-    return ApexRegion.parseIslandAttributes(input);
-  }
-
-  private static parseIslandAttributes(attrs: Record<string, string>): IslandDescriptor {
-    const componentName = attrs["data-component"] ?? attrs["data-island"] ?? "default";
-    let props: Record<string, unknown> = {};
-    if (attrs["data-props"]) {
-      try {
-        const decoded = attrs["data-props"]
-          .replace(/&quot;/g, '"')
-          .replace(/&#x27;/g, "'")
-          .replace(/&#39;/g, "'")
-          .replace(/&lt;/g, "<")
-          .replace(/&gt;/g, ">")
-          .replace(/&amp;/g, "&");
-        props = JSON.parse(decoded) as Record<string, unknown>;
-      } catch {
-        props = {};
-      }
-    }
-    const descriptor: IslandDescriptor = {
-      tagName: "vertebra-island",
-      componentName,
-      props,
-    };
-    if (attrs["data-region-id"]) {
-      descriptor.regionId = attrs["data-region-id"];
-    }
-    if (attrs["data-live-channel"]) {
-      descriptor.liveChannel = attrs["data-live-channel"];
-    }
-    if (attrs["data-bound-items"]) {
-      descriptor.boundItems = attrs["data-bound-items"]
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-    }
-    return descriptor;
+    return buildIslandDescriptor(
+      input["data-component"] ?? input["data-island"],
+      input["data-props"],
+      input["data-region-id"],
+      input["data-live-channel"],
+      input["data-bound-items"],
+    );
   }
 
   static dispatchDynamicAction(
@@ -340,49 +288,140 @@ export class ApexRegion {
   }
 }
 
-const ISLAND_TAG_PREFIX = "<vertebra-island";
+const ISLAND_TAG_PREFIX_LEN = "<vertebra-island".length;
+const ISLAND_TAG_FIND_RE = /<vertebra-island/gi;
+const ISLAND_ATTR_RE = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
-function isTagNameBoundary(ch: string | undefined): boolean {
+function buildIslandDescriptor(
+  component: string | undefined,
+  rawProps: string | undefined,
+  regionId: string | undefined,
+  liveChannel: string | undefined,
+  rawBoundItems: string | undefined,
+): IslandDescriptor {
+  let props: Record<string, unknown> = {};
+  if (rawProps) {
+    try {
+      const decoded = rawProps.includes("&")
+        ? rawProps
+            .replaceAll("&quot;", '"')
+            .replaceAll("&#x27;", "'")
+            .replaceAll("&#39;", "'")
+            .replaceAll("&lt;", "<")
+            .replaceAll("&gt;", ">")
+            .replaceAll("&amp;", "&")
+        : rawProps;
+      const parsed: unknown = JSON.parse(decoded);
+      if (isPlainObject(parsed)) {
+        props = parsed;
+      }
+    } catch {
+      props = {};
+    }
+  }
+  const descriptor: IslandDescriptor = {
+    tagName: "vertebra-island",
+    componentName: component ?? "default",
+    props,
+  };
+  if (regionId) {
+    descriptor.regionId = regionId;
+  }
+  if (liveChannel) {
+    descriptor.liveChannel = liveChannel;
+  }
+  if (rawBoundItems) {
+    descriptor.boundItems = rawBoundItems
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return descriptor;
+}
+
+function isTagNameBoundaryCode(code: number): boolean {
   return (
-    ch === undefined ||
-    ch === ">" ||
-    ch === "/" ||
-    ch === " " ||
-    ch === "\t" ||
-    ch === "\n" ||
-    ch === "\r" ||
-    ch === "\f"
+    Number.isNaN(code) ||
+    code === 62 ||
+    code === 47 ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12
   );
 }
 
-function extractIslandOpeningTags(html: string): string[] {
-  const lower = html.toLowerCase();
-  const tags: string[] = [];
-  let pos = 0;
-  while (pos < lower.length) {
-    const start = lower.indexOf(ISLAND_TAG_PREFIX, pos);
-    if (start === -1) break;
-    const afterName = start + ISLAND_TAG_PREFIX.length;
-    if (!isTagNameBoundary(lower[afterName])) {
-      pos = afterName;
+function findOpeningTagEnd(html: string, start: number, len: number): number {
+  let quote = 0;
+  for (let i = start; i < len; i += 1) {
+    const code = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (code === quote) quote = 0;
+    } else if (code === 34 || code === 39) {
+      quote = code;
+    } else if (code === 62) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function parseIslandAttrText(attrText: string): IslandDescriptor {
+  let dataComponent: string | undefined;
+  let dataIsland: string | undefined;
+  let dataProps: string | undefined;
+  let dataRegionId: string | undefined;
+  let dataLiveChannel: string | undefined;
+  let dataBoundItems: string | undefined;
+  ISLAND_ATTR_RE.lastIndex = 0;
+  let attrMatch = ISLAND_ATTR_RE.exec(attrText);
+  while (attrMatch !== null) {
+    const val = attrMatch[2] ?? attrMatch[3] ?? "";
+    switch (attrMatch[1]) {
+      case "data-component":
+        dataComponent = val;
+        break;
+      case "data-island":
+        dataIsland = val;
+        break;
+      case "data-props":
+        dataProps = val;
+        break;
+      case "data-region-id":
+        dataRegionId = val;
+        break;
+      case "data-live-channel":
+        dataLiveChannel = val;
+        break;
+      case "data-bound-items":
+        dataBoundItems = val;
+        break;
+    }
+    attrMatch = ISLAND_ATTR_RE.exec(attrText);
+  }
+  return buildIslandDescriptor(dataComponent ?? dataIsland, dataProps, dataRegionId, dataLiveChannel, dataBoundItems);
+}
+
+function parseIslandsFromHtml(html: string): IslandDescriptor[] {
+  ISLAND_TAG_FIND_RE.lastIndex = 0;
+  let match = ISLAND_TAG_FIND_RE.exec(html);
+  if (match === null) {
+    return [];
+  }
+  const results: IslandDescriptor[] = [];
+  const len = html.length;
+  while (match !== null) {
+    const afterName = match.index + ISLAND_TAG_PREFIX_LEN;
+    if (!isTagNameBoundaryCode(html.charCodeAt(afterName))) {
+      match = ISLAND_TAG_FIND_RE.exec(html);
       continue;
     }
-    let quote: '"' | "'" | null = null;
-    let end = -1;
-    for (let i = afterName; i < html.length; i += 1) {
-      const ch = html[i];
-      if (quote !== null) {
-        if (ch === quote) quote = null;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === ">") {
-        end = i;
-        break;
-      }
-    }
+    const end = findOpeningTagEnd(html, afterName, len);
     if (end === -1) break;
-    tags.push(html.slice(afterName, end));
-    pos = end + 1;
+    results.push(parseIslandAttrText(html.slice(afterName, end)));
+    ISLAND_TAG_FIND_RE.lastIndex = end + 1;
+    match = ISLAND_TAG_FIND_RE.exec(html);
   }
-  return tags;
+  return results;
 }

@@ -1,6 +1,6 @@
 import type { Plugin, ViteDevServer } from "vite";
 import { combineSignals } from "../internal/abort";
-import { cancelUnusedBody } from "../internal/http";
+import { cancelUnusedBody, isPlainObject, isSafeKey } from "../internal/http";
 
 export {
   DEFAULT_PRELOAD_ERROR_COOLDOWN_MS,
@@ -66,17 +66,22 @@ const EMPTY_MANIFEST_MODULE =
   "export const routes = Object.freeze({});\nexport const websocketRoutes = Object.freeze({});\n";
 
 function normalizeManifestRoutes(
-  rawRoutes: ManifestPayload["routes"],
+  rawRoutes: unknown,
   fixedMethod?: string,
 ): Record<string, { method: string; path: string }> {
   const routes: Record<string, { method: string; path: string }> = {};
-  if (!rawRoutes || typeof rawRoutes !== "object") {
+  if (!isPlainObject(rawRoutes)) {
     return routes;
   }
-  for (const [name, entry] of Object.entries(rawRoutes)) {
+  for (const name in rawRoutes) {
+    if (!Object.hasOwn(rawRoutes, name) || !isSafeKey(name)) {
+      continue;
+    }
+    const entry = rawRoutes[name];
+    const record = isPlainObject(entry) ? entry : undefined;
     routes[name] = {
-      method: fixedMethod ?? (typeof entry?.method === "string" ? entry.method : "GET"),
-      path: typeof entry?.route === "string" ? entry.route : "",
+      method: fixedMethod ?? (typeof record?.method === "string" ? record.method : "GET"),
+      path: typeof record?.route === "string" ? record.route : "",
     };
   }
   return routes;
@@ -137,6 +142,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     readonly controller: AbortController;
     interval: ReturnType<typeof setInterval> | null;
     inFlight: boolean;
+    pendingRepoll: boolean;
     stopped: boolean;
     onHttpClose?: () => void;
   }
@@ -163,6 +169,24 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
 
   const pollTimeoutMs = Math.max(5_000, intervalMs * 2);
 
+  const isSessionActive = (session: PollSession): boolean =>
+    !session.stopped && session === activeSession && !session.controller.signal.aborted;
+
+  const notifyTypesUpdate = (session: PollSession, version: string): void => {
+    if (debug) {
+      console.log("[vertebra] Types updated, triggering HMR");
+    }
+    const mod = session.server.moduleGraph.getModuleById(resolvedVirtualModuleId);
+    if (mod) {
+      session.server.moduleGraph.invalidateModule(mod);
+    }
+    session.server.ws.send({
+      type: "custom",
+      event: "vertebra:types-update",
+      data: { version },
+    });
+  };
+
   const pollTypes = async (session: PollSession | null): Promise<void> => {
     if (!session || session.stopped || session !== activeSession || session.inFlight) return;
     session.inFlight = true;
@@ -172,33 +196,16 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`, {
         signal: pollSignal,
       });
-      if (session.stopped || session !== activeSession || session.controller.signal.aborted || !response.ok) {
+      if (!isSessionActive(session) || !response.ok) {
         cancelUnusedBody(response);
         return;
       }
-      const version = await response.text();
-      if (session.stopped || session !== activeSession || session.controller.signal.aborted || version === "") {
+      const version = (await response.text()).trim();
+      if (!isSessionActive(session) || version === "") {
         return;
       }
-
-      const isRecovery = hadLoadError;
-      const isVersionChange = lastVersion !== "" && version !== lastVersion;
-
-      if (isRecovery || isVersionChange) {
-        if (debug) {
-          console.log("[vertebra] Types updated, triggering HMR");
-        }
-
-        const mod = session.server.moduleGraph.getModuleById(resolvedVirtualModuleId);
-        if (mod) {
-          session.server.moduleGraph.invalidateModule(mod);
-        }
-
-        session.server.ws.send({
-          type: "custom",
-          event: "vertebra:types-update",
-          data: { version },
-        });
+      if (hadLoadError || (lastVersion !== "" && version !== lastVersion)) {
+        notifyTypesUpdate(session, version);
       }
       lastVersion = version;
       hadLoadError = false;
@@ -207,6 +214,10 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     } finally {
       cleanup?.();
       session.inFlight = false;
+      if (session.pendingRepoll && !session.stopped && session === activeSession) {
+        session.pendingRepoll = false;
+        void pollTypes(session);
+      }
     }
   };
 
@@ -225,14 +236,22 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         return null;
       }
       try {
-        const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`);
+        const timeoutSignal =
+          typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(pollTimeoutMs) : undefined;
+        const response = await fetch(
+          `${cleanServerUrl}/__vertebra/manifest.json`,
+          timeoutSignal ? { signal: timeoutSignal } : undefined,
+        );
         if (!response.ok) {
           cancelUnusedBody(response);
           throw new Error(`Server returned ${response.status}`);
         }
-        const manifest = (await response.json()) as ManifestPayload;
+        const rawManifest: unknown = await response.json();
+        if (!isPlainObject(rawManifest)) {
+          throw new Error("Invalid manifest payload");
+        }
         hadLoadError = false;
-        return buildManifestModule(manifest);
+        return buildManifestModule(rawManifest as ManifestPayload);
       } catch (err) {
         hadLoadError = true;
         if (failOnError) {
@@ -253,6 +272,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         controller: new AbortController(),
         interval: null,
         inFlight: false,
+        pendingRepoll: false,
         stopped: false,
       };
       activeSession = session;
@@ -282,7 +302,11 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
 
     handleHotUpdate({ file }) {
       if (file.endsWith(".py") && activeSession) {
-        void pollTypes(activeSession);
+        if (activeSession.inFlight) {
+          activeSession.pendingRepoll = true;
+        } else {
+          void pollTypes(activeSession);
+        }
       }
     },
   };

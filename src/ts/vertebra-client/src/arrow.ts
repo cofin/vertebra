@@ -4,8 +4,9 @@
 
 import { computeBackoffDelay } from "./client/retry";
 import type { CsrfFetchOptions } from "./csrf";
-import { abortableDelay, forwardAbort } from "./internal/abort";
-import { cancelUnusedBody, dispatchWithSignal } from "./internal/http";
+import { abortableDelay, assertNotAborted, forwardAbort, raceWithAbort } from "./internal/abort";
+import { dispatchCsrfWithSignal } from "./internal/csrf_fetch";
+import { cancelUnusedBody, extractMediaType, forEachHeader, setBearerHeader } from "./internal/http";
 
 export const ARROW_STREAM_MIME = "application/vnd.apache.arrow.stream";
 export const ARROW_FILE_MIME = "application/vnd.apache.arrow.file";
@@ -30,29 +31,17 @@ export interface ArrowStreamOptions {
   readonly csrf?: CsrfFetchOptions | boolean;
 }
 
-function appendNormalizedHeaders(target: Headers, source: HeadersInit | undefined): void {
-  if (source === undefined) {
-    return;
-  }
-  const normalized = new Headers(source);
-  normalized.forEach((value, key) => {
-    target.set(key, value);
+function writeArrowHeaders(target: Record<string, string>, source: HeadersInit | undefined): void {
+  forEachHeader(source, (key, value) => {
+    const lower = key.toLowerCase();
+    target[lower === "accept" ? "Accept" : lower] = value;
   });
 }
 
 function buildHeadersRecord(base: HeadersInit | undefined, override?: HeadersInit): Record<string, string> {
-  const merged = new Headers();
-  merged.set("Accept", ARROW_STREAM_MIME);
-  appendNormalizedHeaders(merged, base);
-  appendNormalizedHeaders(merged, override);
-  const record: Record<string, string> = {};
-  merged.forEach((value, key) => {
-    if (key === "accept") {
-      record.Accept = value;
-    } else {
-      record[key] = value;
-    }
-  });
+  const record: Record<string, string> = { Accept: ARROW_STREAM_MIME };
+  writeArrowHeaders(record, base);
+  writeArrowHeaders(record, override);
   return record;
 }
 
@@ -62,12 +51,10 @@ function validateArrowResponse(response: Response): void {
     throw new Error(`Failed to fetch Arrow IPC stream: HTTP ${response.status}`);
   }
   const contentType = response.headers.get("content-type");
-  if (contentType !== null && contentType.trim() !== "") {
-    const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (mediaType !== ARROW_STREAM_MIME && mediaType !== ARROW_FILE_MIME) {
-      cancelUnusedBody(response);
-      throw new Error(`Unexpected Arrow IPC content-type: ${contentType}`);
-    }
+  const mediaType = extractMediaType(contentType);
+  if (mediaType !== "" && mediaType !== ARROW_STREAM_MIME && mediaType !== ARROW_FILE_MIME) {
+    cancelUnusedBody(response);
+    throw new Error(`Unexpected Arrow IPC content-type: ${contentType}`);
   }
 }
 
@@ -125,9 +112,8 @@ export class ArrowStreamClient {
     if (bytes.byteLength < 8) {
       return false;
     }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (view.getUint32(0, true) === ARROW_CONTINUATION_MARKER) {
-      return view.getInt32(4, true) >= 0;
+    if (bytes[0] === 0xff && bytes[1] === 0xff && bytes[2] === 0xff && bytes[3] === 0xff) {
+      return ((bytes[7] ?? 0) & 0x80) === 0;
     }
     for (let i = 0; i < ARROW_FILE_MAGIC.byteLength; i += 1) {
       if (bytes[i] !== ARROW_FILE_MAGIC[i]) {
@@ -153,9 +139,9 @@ export class ArrowStreamClient {
       init?.headers !== undefined ? buildHeadersRecord(this.baseHeaders, init.headers) : { ...this.baseHeaders };
     if (this.tokenProvider) {
       const token = await this.tokenProvider();
-      callerSignal?.throwIfAborted();
+      assertNotAborted(callerSignal);
       if (token) {
-        headers.authorization = `Bearer ${token}`;
+        setBearerHeader(headers, token);
       }
     }
     return headers;
@@ -192,7 +178,7 @@ export class ArrowStreamClient {
         headers,
       };
       const effectiveFetch = this.csrfConfig !== null ? (this.csrfConfig.fetch ?? fetchFn) : fetchFn;
-      return await dispatchWithSignal(this.endpoint, requestInit, {
+      return await dispatchCsrfWithSignal(this.endpoint, requestInit, {
         signal: requestSignal,
         csrf: this.csrfConfig ?? undefined,
         fetchImpl: effectiveFetch,
@@ -213,7 +199,7 @@ export class ArrowStreamClient {
     const callerSignal = init?.signal ?? undefined;
 
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
-      callerSignal?.throwIfAborted();
+      assertNotAborted(callerSignal);
       const headers = await this.buildAttemptHeaders(init, callerSignal);
       try {
         const response = await this.fetchAttempt(fetchFn, headers, init, callerSignal);
@@ -252,6 +238,7 @@ export class ArrowStreamClient {
       throw new Error("Arrow IPC response has no readable body");
     }
 
+    const callerSignal = init?.signal ?? undefined;
     const reader = response.body.getReader();
     let headerValidated = false;
     let prefix: Uint8Array | null = null;
@@ -259,7 +246,9 @@ export class ArrowStreamClient {
 
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        assertNotAborted(callerSignal);
+        const { done, value } = callerSignal ? await raceWithAbort(reader.read(), callerSignal) : await reader.read();
+        assertNotAborted(callerSignal);
         if (done) {
           if (!headerValidated) {
             throw new Error("Invalid Arrow IPC payload");

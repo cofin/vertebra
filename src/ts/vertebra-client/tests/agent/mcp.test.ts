@@ -1474,4 +1474,57 @@ describe("JSON-RPC errors", () => {
       expect(extractJsonRpcErrorObject(raw)).toBeNull();
     }
   });
+
+  it("cancels response bodies on MCP notify and close DELETE responses", async () => {
+    const cancels: string[] = [];
+    const makeResponse = (label: string, status = 202, headers: Record<string, string> = {}) =>
+      new Response(
+        new ReadableStream({
+          cancel: () => {
+            cancels.push(label);
+          },
+        }),
+        { status, headers },
+      );
+
+    const fetchFn = vi.fn(async (req: Request) => {
+      if (req.method === "DELETE") return makeResponse("close", 200);
+      const body = (await req.json()) as { id?: unknown; method?: string; params?: { protocolVersion?: string } };
+      if (body.method === "initialize") {
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: body.params?.protocolVersion ?? MCP_PROTOCOL_VERSION,
+              capabilities: {},
+              serverInfo: { name: "srv", version: "1.0.0" },
+            },
+          },
+          { headers: { "mcp-session-id": "sess-1" } },
+        );
+      }
+      if (body.method === "server/discover") {
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: {} },
+          },
+          { headers: { "mcp-session-id": "sess-1" } },
+        );
+      }
+      return makeResponse("notify", 202);
+    });
+
+    const client = new MCPClient({
+      baseUrl: "https://api.example.com",
+      endpoint: "/mcp",
+      mode: "session",
+      transport: (req) => fetchFn(req),
+    });
+    await client.initialize();
+    await client.close();
+    expect(cancels).toEqual(["notify", "close"]);
+  });
 });

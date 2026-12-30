@@ -1,4 +1,6 @@
+import { isPlainObject } from "../internal/http";
 import { ReconnectScheduler } from "../internal/reconnect";
+import { WS_CLOSED, WS_CLOSING, WS_OPEN } from "../internal/socket";
 
 /**
  * Importing this module leaves the page unchanged. The development server's
@@ -28,6 +30,12 @@ function clearErrorOverlay(): void {
   }
 }
 
+function reloadPage(): void {
+  if (typeof window !== "undefined" && typeof window.location?.reload === "function") {
+    window.location.reload();
+  }
+}
+
 export interface HotReloadOptions {
   /**
    * Enable verbose HMR console logging.
@@ -46,7 +54,7 @@ class HotReloadClient {
   private readonly debug: boolean;
 
   constructor(hmrPath = DEFAULT_HMR_PATH, options: HotReloadOptions = {}) {
-    this.hmrPath = hmrPath;
+    this.hmrPath = hmrPath.startsWith("/") ? hmrPath : `/${hmrPath}`;
     this.debug = options.debug ?? false;
   }
 
@@ -58,7 +66,7 @@ class HotReloadClient {
 
   /** Whether the WebSocket is currently connected. */
   isConnected(): boolean {
-    return !this.destroyed && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return !this.destroyed && this.ws !== null && this.ws.readyState === WS_OPEN;
   }
 
   /** Open the WebSocket connection. */
@@ -126,7 +134,7 @@ class HotReloadClient {
   private handleSocketClose(socket: WebSocket, code: number): void {
     this.ws = null;
     this.detachSocket(socket);
-    if (socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) {
+    if (socket.readyState !== WS_CLOSED && socket.readyState !== WS_CLOSING) {
       try {
         socket.close();
       } catch {
@@ -157,12 +165,12 @@ class HotReloadClient {
       return;
     }
 
-    if (rawMsg === null || typeof rawMsg !== "object" || Array.isArray(rawMsg)) {
+    if (!isPlainObject(rawMsg)) {
       return;
     }
 
-    const msg = rawMsg as Record<string, unknown>;
-    const kind = typeof msg.type === "string" ? msg.type : typeof msg.event === "string" ? msg.event : undefined;
+    const kind =
+      typeof rawMsg.type === "string" ? rawMsg.type : typeof rawMsg.event === "string" ? rawMsg.event : undefined;
 
     switch (kind) {
       case "connected":
@@ -171,39 +179,44 @@ class HotReloadClient {
         break;
 
       case "update":
-        if (Array.isArray(msg.updates)) {
-          const updates = msg.updates.filter(
+        if (Array.isArray(rawMsg.updates)) {
+          const updates = rawMsg.updates.filter(
             (item): item is { path: string; timestamp: number } =>
-              item !== null &&
-              typeof item === "object" &&
-              typeof (item as Record<string, unknown>).path === "string" &&
-              typeof (item as Record<string, unknown>).timestamp === "number",
+              isPlainObject(item) && typeof item.path === "string" && typeof item.timestamp === "number",
           );
           this.handleUpdate(updates);
         }
         break;
 
       case "css-update":
-        if (typeof msg.path === "string") {
+        if (typeof rawMsg.path === "string") {
           clearErrorOverlay();
-          this.hotSwapCss(msg.path);
+          this.hotSwapCss(rawMsg.path);
         }
         break;
 
       case "full-reload":
-        this.log(`[vertebra] full reload: ${String(msg.reason ?? msg.path ?? "")}`);
+        this.log(`[vertebra] full reload: ${String(rawMsg.reason ?? rawMsg.path ?? "")}`);
         clearErrorOverlay();
-        window.location.reload();
+        reloadPage();
         break;
 
       case "ping":
-        this.ws?.send(JSON.stringify({ type: "pong" }));
+        if (this.ws?.readyState === WS_OPEN) {
+          this.ws.send(JSON.stringify({ type: "pong" }));
+        }
         break;
 
       case "types-update":
       case "vertebra:types-changed":
-        this.log(`[vertebra] types updated: ${String(msg.version ?? msg.generation ?? "")}`);
-        window.dispatchEvent(new CustomEvent("vertebra:types-update", { detail: msg }));
+        this.log(`[vertebra] types updated: ${String(rawMsg.version ?? rawMsg.generation ?? "")}`);
+        if (
+          typeof window !== "undefined" &&
+          typeof window.dispatchEvent === "function" &&
+          typeof CustomEvent === "function"
+        ) {
+          window.dispatchEvent(new CustomEvent("vertebra:types-update", { detail: rawMsg }));
+        }
         break;
 
       default:
@@ -219,26 +232,36 @@ class HotReloadClient {
       } else {
         this.log(`[vertebra] file changed: ${path}`);
         clearErrorOverlay();
-        window.location.reload();
+        reloadPage();
         return;
       }
     }
   }
 
   private hotSwapCss(path: string): void {
+    if (typeof window === "undefined" || typeof document === "undefined") {
+      return;
+    }
     const baseHref = window.location.href || `${window.location.protocol}//${window.location.host}/`;
-    const pageOrigin = new URL(baseHref).origin;
+    let pageOrigin: string;
+    try {
+      pageOrigin = new URL(baseHref).origin;
+    } catch {
+      clearErrorOverlay();
+      reloadPage();
+      return;
+    }
     let targetUrl: URL;
     try {
       targetUrl = new URL(path, baseHref);
     } catch {
       clearErrorOverlay();
-      window.location.reload();
+      reloadPage();
       return;
     }
     if (targetUrl.origin !== pageOrigin) {
       clearErrorOverlay();
-      window.location.reload();
+      reloadPage();
       return;
     }
 
@@ -266,7 +289,7 @@ class HotReloadClient {
       return;
     }
     clearErrorOverlay();
-    window.location.reload();
+    reloadPage();
   }
 
   private resetPingTimer(): void {

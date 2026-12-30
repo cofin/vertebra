@@ -1,21 +1,34 @@
 const HEX_32_RE = /^[0-9a-f]{32}$/i;
 const HEX_16_RE = /^[0-9a-f]{16}$/i;
 const HEX_2_RE = /^[0-9a-f]{2}$/i;
+const ZERO_TRACE_ID = "0".repeat(32);
+const ZERO_SPAN_ID = "0".repeat(16);
+const BYTE_HEX: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += BYTE_HEX[bytes[i] ?? 0] ?? "00";
+  }
+  return out;
+}
 
 function randomHex(byteLength: number): string {
-  const getRandomValues = globalThis.crypto?.getRandomValues?.bind(globalThis.crypto);
-  if (typeof getRandomValues !== "function") {
+  const cryptoObj = globalThis.crypto;
+  if (typeof cryptoObj?.getRandomValues !== "function") {
     throw new Error("crypto.getRandomValues is required for TraceContext ID generation");
   }
   const bytes = new Uint8Array(byteLength);
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    getRandomValues(bytes);
-    if (bytes.some((b) => b !== 0)) {
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    cryptoObj.getRandomValues(bytes);
+    for (let i = 0; i < byteLength; i += 1) {
+      if (bytes[i] !== 0) {
+        return bytesToHex(bytes);
+      }
     }
   }
   bytes[byteLength - 1] = 1;
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(bytes);
 }
 
 export class TraceContext {
@@ -28,8 +41,10 @@ export class TraceContext {
   constructor(version: string | number, traceId: string, spanId: string, traceFlags = 1, traceState?: string) {
     this.version =
       typeof version === "number"
-        ? (version & 0xff).toString(16).padStart(2, "0")
-        : version.toLowerCase().padStart(2, "0").slice(0, 2);
+        ? (BYTE_HEX[version & 0xff] ?? "00")
+        : version.length === 2
+          ? version.toLowerCase()
+          : version.toLowerCase().padStart(2, "0").slice(0, 2);
     this.traceId = traceId.toLowerCase();
     this.spanId = spanId.toLowerCase();
     this.traceFlags = traceFlags;
@@ -58,7 +73,7 @@ export class TraceContext {
       return null;
     }
     const version = Number.parseInt(verHex, 16);
-    if (version === 0xff || /^0+$/.test(traceId) || /^0+$/.test(spanId)) {
+    if (version === 0xff || traceId === ZERO_TRACE_ID || spanId === ZERO_SPAN_ID) {
       return null;
     }
     if (version === 0 && parts.length !== 4) {
@@ -72,9 +87,7 @@ export class TraceContext {
   }
 
   format(): string {
-    const ver = this.version.toLowerCase().padStart(2, "0").slice(0, 2);
-    const flags = (this.traceFlags & 0xff).toString(16).padStart(2, "0");
-    return `${ver}-${this.traceId.toLowerCase()}-${this.spanId.toLowerCase()}-${flags}`;
+    return `${this.version}-${this.traceId}-${this.spanId}-${BYTE_HEX[this.traceFlags & 0xff] ?? "00"}`;
   }
 
   static format(ctx: TraceContext): string {
@@ -85,9 +98,9 @@ export class TraceContext {
     const validCtx =
       ctx &&
       HEX_32_RE.test(ctx.traceId) &&
-      !/^0+$/.test(ctx.traceId) &&
+      ctx.traceId !== ZERO_TRACE_ID &&
       HEX_16_RE.test(ctx.spanId) &&
-      !/^0+$/.test(ctx.spanId) &&
+      ctx.spanId !== ZERO_SPAN_ID &&
       ctx.version.toLowerCase() !== "ff"
         ? ctx
         : null;
@@ -124,21 +137,23 @@ export class TraceContext {
         copyEntry(key, value);
       });
     } else {
-      for (const [key, value] of Object.entries(headers)) {
-        copyEntry(key, value);
+      const record = headers as Record<string, string>;
+      for (const key in record) {
+        if (Object.hasOwn(record, key)) {
+          const value = record[key];
+          if (value !== undefined) {
+            copyEntry(key, value);
+          }
+        }
       }
     }
 
     const child = TraceContext.createChild(ctx);
-
-    const out: Record<string, string> = {
-      ...normalized,
-      traceparent: child.format(),
-    };
+    normalized.traceparent = child.format();
     const traceState = child.traceState ?? existingTraceState;
     if (traceState !== undefined && traceState !== "") {
-      out.tracestate = traceState;
+      normalized.tracestate = traceState;
     }
-    return out;
+    return normalized;
   }
 }

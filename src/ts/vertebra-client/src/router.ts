@@ -1,4 +1,5 @@
 import { encodeCatchAllPath, encodeSingleSegment, PLACEHOLDER_PATTERN } from "./internal/route_path";
+import { resolveCurrentLocationOrigin, toWebSocketProtocol } from "./internal/url";
 
 export interface RouteDefinition {
   readonly method: string;
@@ -98,19 +99,24 @@ function appendQuery(path: string, query?: Record<string, RouteQueryValue>): str
   if (!query) {
     return path;
   }
-  const pairs: string[] = [];
-  for (const [k, v] of Object.entries(query)) {
+  let pairs: string[] | null = null;
+  for (const k in query) {
+    if (!Object.hasOwn(query, k)) continue;
+    const v = query[k];
     if (v === undefined || v === null) continue;
+    const encodedKey = encodeURIComponent(k);
     if (Array.isArray(v)) {
       for (const item of v) {
         if (item === undefined || item === null) continue;
-        pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);
+        pairs ??= [];
+        pairs.push(`${encodedKey}=${encodeURIComponent(String(item))}`);
       }
       continue;
     }
-    pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    pairs ??= [];
+    pairs.push(`${encodedKey}=${encodeURIComponent(String(v))}`);
   }
-  return pairs.length > 0 ? `${path}?${pairs.join("&")}` : path;
+  return pairs !== null ? `${path}?${pairs.join("&")}` : path;
 }
 
 function mergeRouteOptions(
@@ -205,14 +211,8 @@ function normalizeWsBase(rawBase: string | undefined): string {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new TypeError("WebSocket baseUrl must not contain embedded credentials");
   }
-  let wsProtocol: string;
-  if (parsed.protocol === "http:") {
-    wsProtocol = "ws:";
-  } else if (parsed.protocol === "https:") {
-    wsProtocol = "wss:";
-  } else if (parsed.protocol === "ws:" || parsed.protocol === "wss:") {
-    wsProtocol = parsed.protocol;
-  } else {
+  const wsProtocol = toWebSocketProtocol(parsed.protocol);
+  if (wsProtocol !== "ws:" && wsProtocol !== "wss:") {
     throw new TypeError(`Unsupported WebSocket baseUrl protocol: "${parsed.protocol}"`);
   }
   const basePath = parsed.pathname.replace(/\/+$/, "");
@@ -234,8 +234,7 @@ export function wsUrl<R extends RouteRegistry, K extends keyof R & string>(
     throw new Error(`Unknown WebSocket route: ${name}`);
   }
   const path = interpolateRoutePath(entry.path, params, options?.query);
-  const rawBase =
-    options?.baseUrl ?? (typeof window !== "undefined" && window.location ? window.location.origin : undefined);
+  const rawBase = options?.baseUrl ?? resolveCurrentLocationOrigin() ?? undefined;
   const wsBase = normalizeWsBase(rawBase);
   return `${wsBase}${path}`;
 }
@@ -249,17 +248,21 @@ export function createRoutes<const R extends RouteRegistry, const W extends Rout
   options?: CreateRoutesOptions<W>,
 ): RouteHelpers<R, W> {
   const defaultBaseUrl = options?.baseUrl;
+  const defaultOptions: RouteUrlOptions | undefined =
+    defaultBaseUrl !== undefined ? { baseUrl: defaultBaseUrl } : undefined;
   const wsRoutes = (options?.websocketRoutes ?? {}) as W;
 
   return {
     routes,
     route<K extends keyof R & string>(name: K, ...args: RouteCallArgs<RoutePathOf<R, K>>): string {
       const [params, callOptions] = args as [Record<string, RouteParamValue> | undefined, RouteUrlOptions | undefined];
-      return routeUrl(routes, name, params, mergeRouteOptions(defaultBaseUrl, callOptions));
+      const resolved = callOptions === undefined ? defaultOptions : mergeRouteOptions(defaultBaseUrl, callOptions);
+      return routeUrl(routes, name, params, resolved);
     },
     wsUrl<K extends keyof W & string>(name: K, ...args: RouteCallArgs<RoutePathOf<W, K>>): string {
       const [params, callOptions] = args as [Record<string, RouteParamValue> | undefined, RouteUrlOptions | undefined];
-      return wsUrl(wsRoutes, name, params, mergeRouteOptions(defaultBaseUrl, callOptions));
+      const resolved = callOptions === undefined ? defaultOptions : mergeRouteOptions(defaultBaseUrl, callOptions);
+      return wsUrl(wsRoutes, name, params, resolved);
     },
   };
 }

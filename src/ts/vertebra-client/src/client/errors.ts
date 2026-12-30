@@ -1,3 +1,5 @@
+import { isPlainObject, isSafeKey } from "../internal/http";
+
 export class ClientError extends Error {
   constructor(
     message: string,
@@ -39,37 +41,50 @@ export class ValidationError extends ClientError {
   }
 }
 
+function extractErrorMessage(data: Record<string, unknown>, fallback: string): string {
+  for (const field of ["detail", "title", "message", "error"] as const) {
+    const value = data[field];
+    if (typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return fallback;
+}
+
+function sanitizeFieldErrors(raw: unknown): Record<string, string[]> {
+  if (!isPlainObject(raw)) {
+    return {};
+  }
+  const sanitized: Record<string, string[]> = {};
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key) || !isSafeKey(key)) {
+      continue;
+    }
+    const value = raw[key];
+    if (Array.isArray(value) && value.every((item): item is string => typeof item === "string")) {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
 /**
  * Factory to parse an error response and throw the appropriate ClientError.
  */
 export async function throwParsedError(response: Response): Promise<never> {
   const status = response.status;
-  let message = "An unexpected error occurred";
+  const fallback = response.statusText || "An unexpected error occurred";
+  let message = fallback;
   let fieldErrors: Record<string, string[]> = {};
 
   try {
     const data: unknown = await response.json();
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      const record = data as Record<string, unknown>;
-      const candidate = [record.detail, record.title, record.message, record.error].find(
-        (value): value is string => typeof value === "string" && value.length > 0,
-      );
-      if (candidate !== undefined) {
-        message = candidate;
-      } else if (response.statusText) {
-        message = response.statusText;
-      }
-      const rawFieldErrors = record.field_errors || record.errors;
-      fieldErrors =
-        rawFieldErrors !== null && typeof rawFieldErrors === "object" && !Array.isArray(rawFieldErrors)
-          ? (rawFieldErrors as Record<string, string[]>)
-          : {};
-    } else if (response.statusText) {
-      message = response.statusText;
+    if (isPlainObject(data)) {
+      message = extractErrorMessage(data, fallback);
+      fieldErrors = sanitizeFieldErrors(data.field_errors ?? data.errors);
     }
   } catch {
-    // If not JSON, use the status text
-    message = response.statusText || message;
+    message = fallback;
   }
 
   if (status === 422) {

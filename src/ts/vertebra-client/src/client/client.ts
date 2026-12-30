@@ -1,14 +1,27 @@
 import { type CsrfFetchOptions, csrfFetch } from "../csrf";
-import { abortableDelay, forwardAbort, raceWithAbort } from "../internal/abort";
-import { cancelUnusedBody } from "../internal/http";
+import { abortableDelay, assertNotAborted, forwardAbort, raceWithAbort } from "../internal/abort";
+import {
+  cancelUnusedBody,
+  extractMediaType,
+  hasHeaderCaseInsensitive,
+  isPlainObject,
+  setBearerHeader,
+} from "../internal/http";
 import { encodeCatchAllPath, encodeSingleSegment, PLACEHOLDER_PATTERN } from "../internal/route_path";
+import { LOOPBACK_HOSTS, toWebSocketProtocol } from "../internal/url";
 import type { WebSocketClient } from "../websocket";
 import { NetworkError, TimeoutError, throwParsedError } from "./errors";
 import { computeBackoffDelay } from "./retry";
-import type { ClientCallOptions, ClientConfig, RouteResponse } from "./types";
+import type { ClientCallOptions, ClientConfig, RetryConfig, RouteResponse } from "./types";
 
 type OptionalConfig = Pick<ClientConfig, "getAccessToken" | "onUnauthorized" | "credentials" | "wsOptions" | "csrf">;
-type ResolvedConfig = Required<Omit<ClientConfig, keyof OptionalConfig>> & OptionalConfig;
+type ResolvedConfig = Required<Omit<ClientConfig, keyof OptionalConfig | "retry">> &
+  OptionalConfig & { retry: Required<RetryConfig> };
+
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const INVALID_HEADER_VALUE_RE = /[\0\r\n\u0100-\uffff]/;
+const DIGITS_RE = /^\d+$/;
+const RETRY_SECONDS_RE = /^-?\d+(?:\.\d+)?$/;
 
 interface BasePreparedRequest {
   url: string;
@@ -65,9 +78,6 @@ class HttpClient {
         retryableStatuses: config.retry?.retryableStatuses ?? [408, 429, 500, 502, 503, 504],
       },
     };
-    if (config.headers) {
-      validateHeaders(config.headers);
-    }
     this.defaultHeaders = buildNormalizedHeaders(config.headers);
     this.defaultHasAuth = Object.hasOwn(this.defaultHeaders, "authorization");
     this.isAbsoluteBase = baseURL.startsWith("http://") || baseURL.startsWith("https://");
@@ -109,7 +119,7 @@ class HttpClient {
     let authRetried = false;
 
     for (let attempt = 0; attempt <= req.maxAttempts; attempt++) {
-      options.signal?.throwIfAborted();
+      assertNotAborted(options.signal);
       const controller = new AbortController();
       const timeoutId = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
       const detach = options.signal && forwardAbort(options.signal, controller);
@@ -210,7 +220,7 @@ class HttpClient {
       this.parsedBase = {
         origin: url.origin,
         protocol: url.protocol,
-        loopback: ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+        loopback: LOOPBACK_HOSTS.has(url.hostname),
         hasUserInfo: Boolean(url.username || url.password),
       };
     }
@@ -235,12 +245,12 @@ class HttpClient {
 
   /** Set or clear the managed bearer on the per-call headers and return them. */
   private async authHeaders(headers: Headers, signal: AbortSignal): Promise<Headers> {
-    signal.throwIfAborted();
+    assertNotAborted(signal);
     const value = this.config.getAccessToken?.();
     const token = !value || typeof value === "string" ? value : await raceWithAbort(value, signal);
-    signal.throwIfAborted();
+    assertNotAborted(signal);
     if (token) {
-      headers.set("authorization", `Bearer ${token}`);
+      setBearerHeader(headers, token);
     } else {
       headers.delete("authorization");
     }
@@ -269,8 +279,10 @@ class HttpClient {
 
   private prepareRequest(method: string, path: string, input: unknown, options: ClientCallOptions): PreparedRequest {
     const { url, fullPath, bodyInput } = this.buildUrl(path, method, input);
-    const hasExplicitAuth = this.defaultHasAuth || hasHeader(options.headers, "authorization");
-    const managedAuth = !hasExplicitAuth && Boolean(this.config.getAccessToken || this.config.onUnauthorized);
+    const authConfigured = Boolean(this.config.getAccessToken || this.config.onUnauthorized);
+    const hasExplicitAuth =
+      this.defaultHasAuth || Boolean(options.headers && hasHeaderCaseInsensitive(options.headers, "authorization"));
+    const managedAuth = !hasExplicitAuth && authConfigured;
     const bearerProtected = Boolean(this.config.getAccessToken) || hasExplicitAuth;
     if (options.requireBearer && (!this.config.getAccessToken || hasExplicitAuth)) {
       throw new TypeError("This request requires a managed bearer token");
@@ -279,20 +291,26 @@ class HttpClient {
     if (authRequired) {
       this.verifyAuthTarget(url, bearerProtected, fullPath);
     }
+    let mergedHeaders: Record<string, string>;
+    let hasExplicitContentType = false;
+    let ownsMerged = false;
     if (options.headers) {
-      validateHeaders(options.headers);
+      const merged = mergeNormalizedHeaders(this.defaultHeaders, options.headers);
+      mergedHeaders = merged.headers;
+      hasExplicitContentType = merged.hasContentType;
+      ownsMerged = true;
+    } else {
+      mergedHeaders = this.defaultHeaders as Record<string, string>;
     }
-    let mergedHeaders = options.headers
-      ? mergeNormalizedHeaders(this.defaultHeaders, options.headers)
-      : this.defaultHeaders;
     if (
       isFormDataBody(bodyInput) &&
-      mergedHeaders["content-type"] === "application/json" &&
-      !hasHeader(options.headers, "content-type")
+      !hasExplicitContentType &&
+      extractMediaType(mergedHeaders["content-type"]) === "application/json"
     ) {
-      const nextHeaders = { ...mergedHeaders };
-      delete nextHeaders["content-type"];
-      mergedHeaders = nextHeaders;
+      if (!ownsMerged) {
+        mergedHeaders = { ...mergedHeaders };
+      }
+      delete mergedHeaders["content-type"];
     }
     const base = this.buildBasePreparedRequest(
       url,
@@ -348,9 +366,9 @@ class HttpClient {
       canReplayUnauthorized,
       credentials: options.requireBearer ? "omit" : (this.config.credentials ?? defaultCredentials),
       redirect: authRequired ? "manual" : undefined,
-      maxAttempts: canRetry ? (this.config.retry.maxAttempts ?? 3) : 0,
-      initialDelay: this.config.retry.initialDelay ?? 1000,
-      retryableStatuses: this.config.retry.retryableStatuses ?? [408, 429, 500, 502, 503, 504],
+      maxAttempts: canRetry ? this.config.retry.maxAttempts : 0,
+      initialDelay: this.config.retry.initialDelay,
+      retryableStatuses: this.config.retry.retryableStatuses,
     };
   }
 
@@ -363,27 +381,28 @@ class HttpClient {
     const csrfOptions: CsrfFetchOptions | null =
       csrfConfig === true ? {} : csrfConfig && typeof csrfConfig === "object" ? csrfConfig : null;
 
-    const fetchAttempt = (headers: HeadersInit) => {
-      if (csrfOptions !== null) {
-        return fetchCsrfResponse(req.url, {
-          ...csrfOptions,
-          method: req.method,
-          headers: headers instanceof Headers ? headers : new Headers(headers),
-          body: req.body,
-          signal,
-          credentials: req.credentials,
-          redirect: req.redirect,
-        });
-      }
-      return fetchResponse(req.url, {
-        method: req.method,
-        headers,
-        body: req.body,
+    const fetchAttempt = (headers: HeadersInit) =>
+      executeFetch(
+        csrfOptions !== null
+          ? csrfFetch(req.url, {
+              ...csrfOptions,
+              method: req.method,
+              headers,
+              body: req.body,
+              signal,
+              credentials: req.credentials,
+              redirect: req.redirect,
+            })
+          : fetch(req.url, {
+              method: req.method,
+              headers,
+              body: req.body,
+              signal,
+              credentials: req.credentials,
+              redirect: req.redirect,
+            }),
         signal,
-        credentials: req.credentials,
-        redirect: req.redirect,
-      });
-    };
+      );
     if (req.managedAuth) {
       const headers = await this.authHeaders(req.reqHeaders, signal);
       if (req.requireBearer && !headers.has("authorization")) {
@@ -416,15 +435,20 @@ class HttpClient {
     signal: AbortSignal,
     fetchAttempt: (headers: HeadersInit) => Promise<Response>,
   ): Promise<Response> {
-    if (!(await raceWithAbort(this.refreshAuth(previousAuthorization, generation), signal))) {
-      return response;
-    }
-    await this.authHeaders(reqHeaders, signal);
-    if (this.config.getAccessToken && !reqHeaders.has("authorization")) {
-      return response;
+    try {
+      if (!(await raceWithAbort(this.refreshAuth(previousAuthorization, generation), signal))) {
+        return response;
+      }
+      await this.authHeaders(reqHeaders, signal);
+      if (this.config.getAccessToken && !reqHeaders.has("authorization")) {
+        return response;
+      }
+      assertNotAborted(signal);
+    } catch (error) {
+      cancelUnusedBody(response);
+      throw error;
     }
     cancelUnusedBody(response);
-    signal.throwIfAborted();
     return fetchAttempt(reqHeaders);
   }
 
@@ -438,20 +462,19 @@ class HttpClient {
   ): { url: string; fullPath: string; bodyInput?: unknown } {
     const upperMethod = method.toUpperCase();
     const isGetOrHead = upperMethod === "GET" || upperMethod === "HEAD";
-    if (!input || typeof input !== "object" || Array.isArray(input) || isRawBodyInit(input)) {
+    if (!isPlainObject(input) || isRawBodyInit(input)) {
       return { url: this.joinUrl(path), fullPath: path, bodyInput: isGetOrHead ? undefined : input };
     }
 
-    const record = input as Record<string, unknown>;
     if (path.indexOf("{") === -1 && path.indexOf(":") === -1) {
       if (!isGetOrHead) {
-        return { url: this.joinUrl(path), fullPath: path, bodyInput: hasOwnKeys(record) ? input : undefined };
+        return { url: this.joinUrl(path), fullPath: path, bodyInput: hasOwnKeys(input) ? input : undefined };
       }
-      const fullPath = appendQueryParams(path, record);
+      const fullPath = appendQueryParams(path, input);
       return { url: this.joinUrl(fullPath), fullPath, bodyInput: undefined };
     }
 
-    const { fullPath, consumedKeys } = interpolatePathAndQuery(path, record, isGetOrHead);
+    const { fullPath, firstKey, consumedKeys } = interpolatePathAndQuery(path, input, isGetOrHead);
     const url = this.joinUrl(fullPath);
     if (isGetOrHead) {
       return { url, fullPath, bodyInput: undefined };
@@ -460,7 +483,7 @@ class HttpClient {
     return {
       url,
       fullPath,
-      bodyInput: extractRemainingBody(record, consumedKeys),
+      bodyInput: extractRemainingBody(input, firstKey, consumedKeys),
     };
   }
 
@@ -474,10 +497,7 @@ function shouldRetryStatus(req: PreparedRequest, attempt: number, status: number
 }
 
 function isJsonMediaType(contentType: string | null): boolean {
-  if (!contentType) {
-    return false;
-  }
-  const mediaType = (contentType.split(";", 1)[0] ?? "").trim().toLowerCase();
+  const mediaType = extractMediaType(contentType);
   return mediaType === "application/json" || mediaType === "application/problem+json" || mediaType.endsWith("+json");
 }
 
@@ -500,7 +520,7 @@ async function decodeRouteResponse<TOutput>(response: Response): Promise<RouteRe
   const rawRequestId = response.headers.get("X-Request-ID");
   let requestId: string | number | null = null;
   if (rawRequestId !== null) {
-    if (/^\d+$/.test(rawRequestId)) {
+    if (DIGITS_RE.test(rawRequestId)) {
       const parsed = Number(rawRequestId);
       requestId = Number.isSafeInteger(parsed) ? parsed : rawRequestId;
     } else {
@@ -517,7 +537,7 @@ async function decodeRouteResponse<TOutput>(response: Response): Promise<RouteRe
 }
 
 function mapAttemptError(error: unknown, controllerSignal: AbortSignal, callerSignal?: AbortSignal): Error {
-  callerSignal?.throwIfAborted();
+  assertNotAborted(callerSignal);
   if (
     controllerSignal.aborted ||
     ((error instanceof DOMException || error instanceof Error) && error.name === "AbortError")
@@ -530,8 +550,13 @@ function mapAttemptError(error: unknown, controllerSignal: AbortSignal, callerSi
   throw error;
 }
 
-function validateHeaders(headers: Record<string, string>): void {
-  void new Headers(headers);
+function assertValidHeader(name: string, value: string): void {
+  if (!HEADER_NAME_RE.test(name)) {
+    throw new TypeError(`Invalid header name: ${name}`);
+  }
+  if (INVALID_HEADER_VALUE_RE.test(value)) {
+    throw new TypeError(`Invalid header value for: ${name}`);
+  }
 }
 
 function hasOwnKeys(record: Record<string, unknown>): boolean {
@@ -546,7 +571,11 @@ function hasOwnKeys(record: Record<string, unknown>): boolean {
 function buildNormalizedHeaders(headers?: Record<string, string>): Readonly<Record<string, string>> {
   const normalized: Record<string, string> = {};
   if (headers) {
-    for (const [key, value] of Object.entries(headers)) {
+    for (const key in headers) {
+      if (!Object.hasOwn(headers, key)) continue;
+      const rawValue = headers[key];
+      const value = typeof rawValue === "string" ? rawValue : String(rawValue);
+      assertValidHeader(key, value);
       normalized[key.toLowerCase()] = value;
     }
   }
@@ -562,28 +591,21 @@ function buildNormalizedHeaders(headers?: Record<string, string>): Readonly<Reco
 function mergeNormalizedHeaders(
   defaults: Readonly<Record<string, string>>,
   overrides: Record<string, string>,
-): Record<string, string> {
+): { headers: Record<string, string>; hasContentType: boolean } {
   const merged: Record<string, string> = { ...defaults };
-  for (const [key, value] of Object.entries(overrides)) {
-    merged[key.toLowerCase()] = value;
-  }
-  if (!Object.hasOwn(merged, "content-type")) {
-    merged["content-type"] = "application/json";
-  }
-  if (!Object.hasOwn(merged, "accept")) {
-    merged.accept = "application/json";
-  }
-  return merged;
-}
-
-function hasHeader(headers: Record<string, string> | undefined, target: string): boolean {
-  if (!headers) return false;
-  for (const key in headers) {
-    if (Object.hasOwn(headers, key) && key.toLowerCase() === target) {
-      return true;
+  let hasContentType = false;
+  for (const key in overrides) {
+    if (!Object.hasOwn(overrides, key)) continue;
+    const rawValue = overrides[key];
+    const value = typeof rawValue === "string" ? rawValue : String(rawValue);
+    assertValidHeader(key, value);
+    const lower = key.toLowerCase();
+    if (lower === "content-type") {
+      hasContentType = true;
     }
+    merged[lower] = value;
   }
-  return false;
+  return { headers: merged, hasContentType };
 }
 
 function isFormDataBody(value: unknown): value is FormData {
@@ -650,7 +672,7 @@ function deriveWsUrl(baseURL: string): string {
     return `${baseURL.replace(/^http/i, "ws")}/__vertebra/ws`;
   }
   const resolved = new URL(baseURL || "/", globalThis.location?.href ?? "http://localhost");
-  const protocol = resolved.protocol === "https:" ? "wss:" : resolved.protocol === "http:" ? "ws:" : resolved.protocol;
+  const protocol = toWebSocketProtocol(resolved.protocol);
   const pathname = resolved.pathname.replace(/\/$/, "");
   return `${protocol}//${resolved.host}${pathname}/__vertebra/ws`;
 }
@@ -694,9 +716,9 @@ function interpolatePathAndQuery(
   path: string,
   input: Record<string, unknown>,
   isGetOrHead: boolean,
-): { fullPath: string; consumedKeys: Set<string> | null } {
+): { fullPath: string; firstKey: string | null; consumedKeys: Set<string> | null } {
   let queryParams: URLSearchParams | null = null;
-  const consumedKeys = new Set<string>();
+  const consumed: { first: string | null; set: Set<string> | null } = { first: null, set: null };
 
   const interpolatedPath = path.replace(
     PLACEHOLDER_PATTERN,
@@ -719,14 +741,19 @@ function interpolatePathAndQuery(
       const strVal = String(value);
       const isCatchAll = wildcardName !== undefined || braceType === "path";
       const encoded = isCatchAll ? encodeCatchAllPath(name, strVal) : encodeSingleSegment(name, strVal);
-      consumedKeys.add(name);
+      if (consumed.first === null || consumed.first === name) {
+        consumed.first = name;
+      } else {
+        consumed.set ??= new Set([consumed.first]);
+        consumed.set.add(name);
+      }
       return colonName !== undefined ? `${colonPrefix ?? ""}${encoded}` : encoded;
     },
   );
 
   if (isGetOrHead) {
     for (const key in input) {
-      if (!Object.hasOwn(input, key) || consumedKeys.has(key)) continue;
+      if (!Object.hasOwn(input, key) || key === consumed.first || consumed.set?.has(key)) continue;
       const value = input[key];
       if (value !== undefined && value !== null) {
         queryParams ??= new URLSearchParams();
@@ -736,20 +763,21 @@ function interpolatePathAndQuery(
   }
 
   const fullPath = queryParams ? `${interpolatedPath}?${queryParams.toString()}` : interpolatedPath;
-  return { fullPath, consumedKeys: consumedKeys.size > 0 ? consumedKeys : null };
+  return { fullPath, firstKey: consumed.first, consumedKeys: consumed.set };
 }
 
 function extractRemainingBody(
   input: Record<string, unknown>,
+  firstKey: string | null,
   consumedKeys: Set<string> | null,
 ): Record<string, unknown> | undefined {
-  if (consumedKeys === null) {
+  if (firstKey === null) {
     return hasOwnKeys(input) ? input : undefined;
   }
   const remaining: Record<string, unknown> = {};
   let remainingCount = 0;
   for (const key in input) {
-    if (Object.hasOwn(input, key) && !consumedKeys.has(key)) {
+    if (Object.hasOwn(input, key) && key !== firstKey && !consumedKeys?.has(key)) {
       remaining[key] = input[key];
       remainingCount++;
     }
@@ -757,22 +785,11 @@ function extractRemainingBody(
   return remainingCount > 0 ? remaining : undefined;
 }
 
-async function fetchResponse(url: string, init: RequestInit): Promise<Response> {
+async function executeFetch(pending: Promise<Response>, signal: AbortSignal): Promise<Response> {
   try {
-    return await fetch(url, init);
+    return await pending;
   } catch (error) {
-    if (error instanceof TypeError && !init.signal?.aborted) {
-      throw new NetworkError(error.message);
-    }
-    throw error;
-  }
-}
-
-async function fetchCsrfResponse(url: string, init: RequestInit & CsrfFetchOptions): Promise<Response> {
-  try {
-    return await csrfFetch(url, init);
-  } catch (error) {
-    if (error instanceof TypeError && !init.signal?.aborted) {
+    if (error instanceof TypeError && !signal.aborted) {
       throw new NetworkError(error.message);
     }
     throw error;
@@ -791,12 +808,14 @@ function parseRetryDelay(
   const retryAfter = response.headers.get("Retry-After");
   if (retryAfter) {
     const trimmed = retryAfter.trim();
-    if (trimmed.length > 0) {
+    if (RETRY_SECONDS_RE.test(trimmed)) {
       const seconds = Number(trimmed);
       if (Number.isFinite(seconds)) {
         return Math.min(maxRetryAfterMs, Math.max(0, seconds * 1000));
       }
-      // Try HTTP date format
+      return seconds < 0 ? 0 : maxRetryAfterMs;
+    }
+    if (trimmed.length > 0) {
       const date = Date.parse(trimmed);
       if (!Number.isNaN(date)) {
         return Math.min(maxRetryAfterMs, Math.max(0, date - Date.now()));

@@ -472,4 +472,14 @@ describe("query_transfer (t05)", () => {
     expect(await activePromise).toEqual({ from: "client" });
     expect(cache.get(keyOk, 0)?.data).toEqual({ from: "client" });
   });
+
+  it("treats negative staleTime identically to 0 in get() and getOrCreate()", async () => {
+    const cache = createQueryCache();
+    const key = QueryCache.stableKey("GET", "/items", undefined);
+    cache.set(key, { count: 1 });
+    expect(cache.get(key, -100)?.data).toEqual({ count: 1 });
+    const fetcher = vi.fn(async () => ({ count: 2 }));
+    await expect(cache.getOrCreate(key, -100, fetcher)).resolves.toEqual({ count: 1 });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });

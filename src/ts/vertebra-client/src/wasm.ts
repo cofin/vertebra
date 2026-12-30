@@ -2,10 +2,9 @@
  * Browser and Worker WebAssembly execution bridge (`@vertebra/client/wasm`).
  */
 
-export const WASM_MAGIC_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+import { UTF8_DECODER, UTF8_ENCODER } from "./internal/text";
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+export const WASM_MAGIC_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
 export type WasmMemoryAbi = "borrowed" | "owned-v1";
 
@@ -22,7 +21,11 @@ export class WASMClient {
   private readonly memoryAbi: WasmMemoryAbi;
 
   public constructor(options: WASMClientOptions = {}) {
-    this.maxMemoryPages = options.maxMemoryPages ?? 256;
+    const maxMemoryPages = options.maxMemoryPages ?? 256;
+    if (!Number.isSafeInteger(maxMemoryPages) || maxMemoryPages < 0) {
+      throw new RangeError("WASMClient maxMemoryPages must be a non-negative safe integer");
+    }
+    this.maxMemoryPages = maxMemoryPages;
     this.baseImports = options.imports ?? {};
     this.memoryAbi = options.memoryAbi ?? "borrowed";
   }
@@ -47,7 +50,11 @@ export class WASMClient {
     if (!WASMClient.isValidBinary(bytes)) {
       throw new Error("Invalid WebAssembly binary magic header");
     }
-    const module = await WebAssembly.compile(bytes as unknown as BufferSource);
+    const source =
+      bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : bytes.slice();
+    const module = await WebAssembly.compile(source);
     this.validateImportedMemories();
     const instance = await WebAssembly.instantiate(module, this.baseImports);
     this.validateMemories(Object.values(instance.exports));
@@ -100,7 +107,7 @@ export class WASMClient {
     }
   }
 
-  private assertMemoryRange(memory: WebAssembly.Memory, ptr: number, len: number, label: string): ArrayBuffer {
+  private assertMemoryRange(memory: WebAssembly.Memory, ptr: number, len: number, label: string): ArrayBufferLike {
     const buffer = memory.buffer;
     if (buffer.byteLength > this.memoryLimitBytes) {
       throw new RangeError("WebAssembly memory exceeds configured maxMemoryPages");
@@ -130,7 +137,7 @@ export class WASMClient {
   }
 
   private unpackResultPointer(rawResult: unknown, exportName: string): { readonly ptr: number; readonly len: number } {
-    if (typeof rawResult !== "bigint" && (typeof rawResult !== "number" || !Number.isInteger(rawResult))) {
+    if (typeof rawResult !== "bigint" && (typeof rawResult !== "number" || !Number.isSafeInteger(rawResult))) {
       throw new TypeError(`Export ${exportName} must return a packed i64 pointer/length`);
     }
     const packed = BigInt(rawResult);
@@ -159,6 +166,9 @@ export class WASMClient {
     let outLen = 0;
     let shouldFreeOut = false;
 
+    let result: Uint8Array | undefined;
+    let primaryError: unknown;
+    let hasPrimaryError = false;
     try {
       if (inLen > 0) {
         inPtr = this.normalizeInputPointer(allocFn(inLen));
@@ -167,44 +177,27 @@ export class WASMClient {
         new Uint8Array(inBuffer, inPtr, inLen).set(inputBytes);
       }
 
-      const rawResult = fn(inPtr, inLen);
-      const unpacked = this.unpackResultPointer(rawResult, exportName);
+      const unpacked = this.unpackResultPointer(fn(inPtr, inLen), exportName);
       outPtr = unpacked.ptr;
       outLen = unpacked.len;
 
       const outBuffer = this.assertMemoryRange(memory, outPtr, outLen, "output");
-      let aliasesInput = false;
-      if (inputAllocated && outLen > 0) {
-        const inEnd = inPtr + inLen;
-        const outEnd = outPtr + outLen;
-        const overlaps = outPtr < inEnd && inPtr < outEnd;
-        if (overlaps) {
-          if (outPtr === inPtr && outLen <= inLen) {
-            aliasesInput = true;
-          } else {
-            throw new RangeError(
-              `WebAssembly output range (${outPtr}, ${outLen}) partially intersects input range (${inPtr}, ${inLen})`,
-            );
-          }
-        }
-      }
-
-      if (outLen > 0 && !aliasesInput) {
-        shouldFreeOut = true;
-      }
-
-      return outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
-    } finally {
-      try {
-        if (shouldFreeOut) {
-          freeFn(outPtr, outLen);
-        }
-      } finally {
-        if (inputAllocated) {
-          freeFn(inPtr, inLen);
-        }
-      }
+      const aliasesInput = inputAllocated && checkOutputAliasesInput(inPtr, inLen, outPtr, outLen);
+      shouldFreeOut = outLen > 0 && !aliasesInput;
+      result = outLen === 0 ? new Uint8Array(0) : new Uint8Array(outBuffer, outPtr, outLen).slice();
+    } catch (err) {
+      primaryError = err;
+      hasPrimaryError = true;
     }
+
+    const freeFailure = releaseOwnedAllocations(
+      freeFn as (ptr: number, size: number) => unknown,
+      shouldFreeOut ? [outPtr, outLen] : null,
+      inputAllocated ? [inPtr, inLen] : null,
+    );
+    if (hasPrimaryError) throw primaryError;
+    if (freeFailure.hasError) throw freeFailure.error;
+    return result ?? new Uint8Array(0);
   }
 
   private callLinearMemoryBorrowed(
@@ -237,7 +230,7 @@ export class WASMClient {
       throw new Error(`Export ${exportName} is not a callable WebAssembly function`);
     }
     const jsonStr = JSON.stringify(payload);
-    const encoded = textEncoder.encode(jsonStr);
+    const encoded = UTF8_ENCODER.encode(jsonStr);
 
     if (this.memoryAbi === "owned-v1") {
       const outputBytes = this.callLinearMemoryOwned(
@@ -246,7 +239,7 @@ export class WASMClient {
         fn as (...args: unknown[]) => unknown,
         encoded,
       );
-      return JSON.parse(textDecoder.decode(outputBytes)) as TOutput;
+      return JSON.parse(UTF8_DECODER.decode(outputBytes)) as TOutput;
     }
 
     const allocFn = instance.exports.alloc ?? instance.exports.malloc;
@@ -259,11 +252,11 @@ export class WASMClient {
         fn as (...args: unknown[]) => unknown,
         encoded,
       );
-      return JSON.parse(textDecoder.decode(outputBytes)) as TOutput;
+      return JSON.parse(UTF8_DECODER.decode(outputBytes)) as TOutput;
     }
     const rawResult = fn(encoded);
     if (rawResult instanceof Uint8Array) {
-      return JSON.parse(textDecoder.decode(rawResult.slice())) as TOutput;
+      return JSON.parse(UTF8_DECODER.decode(rawResult.slice())) as TOutput;
     }
     if (typeof rawResult === "string") {
       return JSON.parse(rawResult) as TOutput;
@@ -297,4 +290,37 @@ export class WASMClient {
     }
     throw new TypeError(`Export ${exportName} did not return a Uint8Array`);
   }
+}
+
+function checkOutputAliasesInput(inPtr: number, inLen: number, outPtr: number, outLen: number): boolean {
+  if (outLen <= 0 || outPtr >= inPtr + inLen || inPtr >= outPtr + outLen) {
+    return false;
+  }
+  if (outPtr === inPtr && outLen <= inLen) {
+    return true;
+  }
+  throw new RangeError(
+    `WebAssembly output range (${outPtr}, ${outLen}) partially intersects input range (${inPtr}, ${inLen})`,
+  );
+}
+
+function releaseOwnedAllocations(
+  freeFn: (ptr: number, size: number) => unknown,
+  output: readonly [number, number] | null,
+  input: readonly [number, number] | null,
+): { hasError: boolean; error?: unknown } {
+  let hasError = false;
+  let error: unknown;
+  for (const range of [output, input]) {
+    if (range === null) continue;
+    try {
+      freeFn(range[0], range[1]);
+    } catch (err) {
+      if (!hasError) {
+        hasError = true;
+        error = err;
+      }
+    }
+  }
+  return { hasError, error };
 }

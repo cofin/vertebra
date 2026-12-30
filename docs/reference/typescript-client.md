@@ -24,6 +24,8 @@ Run `vtb js install` to link declarations into `.vertebra/client` and write `.ve
 | `@vertebra/client/csrf` | Origin-checked CSRF token discovery (`getCsrfToken`, `isTrustedOrigin`) and fetch helpers (`csrfFetch`, `createCsrfFetch`). |
 | `@vertebra/client/store` | Client-side reactive `SessionStore`, per-request `createSessionStore` factory, and default browser `store`. |
 | `@vertebra/client/hmr` | Development hot-reload client and HMR wire protocol types. |
+| `@vertebra/client/sse` | Reconnecting `SseClient` for Server-Sent Events with cursor tracking and idempotency deduplication. |
+| `@vertebra/client/websocket` | Reconnecting `WebSocketClient` for JSON pub/sub and binary realtime transports. |
 | `@vertebra/client/wasm` | Browser WebAssembly loader, memory ABI options, and magic-byte constants. |
 | `@vertebra/client/arrow` | Apache Arrow IPC stream client, options, and wire constants. |
 | `@vertebra/client/live` | Binary live-state client, hybrid logical clock, offline delta queue, opcodes, and FNV-1a hashing. |

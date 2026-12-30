@@ -13,16 +13,8 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import {
-  type CacheEntry,
-  createQueryCache,
-  type GetOrCreateOptions,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-} from "../internal/query_cache";
+import { createQueryCache, QueryCache, type QueryFilter } from "../internal/query_cache";
 import { createMutationController, createQueryController } from "../internal/query_controller";
-import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
 import type { SseClient, SseEventHandler } from "../sse";
@@ -33,10 +25,13 @@ const VERTEBRA_CACHE_SYMBOL = Symbol("vertebra-cache");
 
 export interface VueQueryOptions extends ClientCallOptions {
   enabled?: MaybeRefOrGetter<boolean>;
+  /** Milliseconds before a settled entry is considered stale. Values `<= 0` stay epoch-stable until invalidated. */
   staleTime?: number;
 }
 
 export interface VueMutationOptions<TOutput = unknown> extends ClientCallOptions {
+  /** Optional query cache filter invalidated after a successful mutation. Defaults to `false` (no invalidation). */
+  invalidatePattern?: QueryFilter | false;
   onSuccess?: (data: TOutput) => void;
   onError?: (err: Error) => void;
 }
@@ -44,8 +39,14 @@ export interface VueMutationOptions<TOutput = unknown> extends ClientCallOptions
 export function provideClient(configOrClient: ClientConfig | HttpClient, cache?: QueryCache): HttpClient {
   const isExternalClient = configOrClient instanceof HttpClient;
   const client = isExternalClient ? configOrClient : new HttpClient(configOrClient);
-  const ownedCache = cache ? null : createQueryCache();
-  const activeCache = cache ?? ownedCache ?? createQueryCache();
+  let activeCache: QueryCache;
+  let ownedCache: QueryCache | null = null;
+  if (cache) {
+    activeCache = cache;
+  } else {
+    ownedCache = createQueryCache();
+    activeCache = ownedCache;
+  }
   provide(VERTEBRA_SYMBOL, client);
   provide(VERTEBRA_CACHE_SYMBOL, activeCache);
   if (getCurrentScope()) {
@@ -121,12 +122,22 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     },
   });
 
+  const keyScope =
+    options.headers !== undefined || options.requireBearer
+      ? { headers: options.headers, requireBearer: options.requireBearer }
+      : undefined;
+  let latestInput: TInput | undefined;
+  let latestEnabled = false;
   const stopWatch = watch(
-    () => [toValue(input), Boolean(toValue(options.enabled ?? true))] as const,
-    ([currentInput, enabled]) => {
-      controller.sync(currentInput, enabled);
+    () => {
+      latestEnabled = Boolean(toValue(options.enabled ?? true));
+      latestInput = latestEnabled ? toValue(input) : undefined;
+      return latestEnabled ? QueryCache.requestKey(method, path, latestInput, keyScope) : "";
     },
-    { immediate: true, deep: true },
+    (key) => {
+      controller.sync(latestInput, latestEnabled, true, latestEnabled ? key : undefined);
+    },
+    { immediate: true },
   );
 
   if (getCurrentScope()) {
@@ -148,6 +159,8 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
   options: VueMutationOptions<TOutput> = {},
 ) {
   const client = useClient();
+  const invalidatePattern = options.invalidatePattern;
+  const cache = invalidatePattern !== undefined && invalidatePattern !== false ? useQueryCache() : null;
   const data = shallowRef<TOutput | null>(null);
   const loading = ref(false);
   const error = shallowRef<Error | null>(null);
@@ -156,7 +169,16 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
     client,
     method,
     path,
-    options,
+    options: cache
+      ? {
+          ...options,
+          onCommitSuccess: () => {
+            if (invalidatePattern !== false) {
+              cache.invalidate(invalidatePattern);
+            }
+          },
+        }
+      : options,
     sink: {
       onLoading: () => {
         loading.value = true;
@@ -184,6 +206,14 @@ export function useMutation<TInput = unknown, TOutput = unknown>(
   }
 
   return { mutate: controller.mutate, data, loading, error, reset: controller.reset };
+}
+
+/** Composable returning a helper to manually invalidate query cache entries. */
+export function useInvalidateQueries(): (filter?: QueryFilter) => void {
+  const cache = useQueryCache();
+  return (filter?: QueryFilter) => {
+    cache.invalidate(filter);
+  };
 }
 
 function registerScopeDispose(dispose: RealtimeDisposer): RealtimeDisposer {
@@ -223,13 +253,4 @@ export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: Ab
   return registerScopeDispose(bindACP(client, () => handler, signal));
 }
 
-export {
-  type CacheEntry,
-  createQueryCache,
-  dehydrate,
-  type GetOrCreateOptions,
-  hydrate,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-};
+export * from "../internal/query_exports";

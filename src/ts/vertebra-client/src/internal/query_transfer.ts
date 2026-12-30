@@ -1,9 +1,16 @@
-import { isPlainObject } from "./http";
+import { isPlainObject, isSafeKey } from "./http";
 import { QueryCache } from "./query_cache";
 
 const PUBLIC_PATH_RE = /^\/[A-Za-z0-9/_.-]*$/;
 
-const PROTOTYPE_MUTATION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const HTML_SCRIPT_ESCAPE_RE = /[<>&\u2028\u2029]/g;
+const HTML_SCRIPT_ESCAPES: Readonly<Record<string, string>> = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
 
 const FORBIDDEN_CREDENTIAL_KEYS = new Set([
   "accesstoken",
@@ -40,7 +47,7 @@ function isValidPublicPath(path: string): boolean {
 }
 
 function isForbiddenKey(key: string): boolean {
-  if (PROTOTYPE_MUTATION_KEYS.has(key)) return true;
+  if (!isSafeKey(key)) return true;
   const normalized = key.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
   return FORBIDDEN_CREDENTIAL_KEYS.has(normalized);
 }
@@ -96,12 +103,7 @@ function isSafeTransferValue(value: unknown, seen = new WeakSet<object>()): bool
 }
 
 function escapeForHtmlScript(json: string): string {
-  return json
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
+  return json.replace(HTML_SCRIPT_ESCAPE_RE, (ch) => HTML_SCRIPT_ESCAPES[ch] ?? ch);
 }
 
 function hasExactKeys(obj: Record<string, unknown>, expected: readonly string[]): boolean {

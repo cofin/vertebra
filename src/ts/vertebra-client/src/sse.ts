@@ -1,5 +1,6 @@
-import { BoundedKeySet } from "./internal/lru_set";
+import { IdempotencyTracker } from "./internal/lru_set";
 import { ReconnectScheduler } from "./internal/reconnect";
+import { ES_CLOSED, ES_OPEN } from "./internal/socket";
 
 export interface SseClientOptions {
   withCredentials?: boolean;
@@ -30,7 +31,6 @@ export type SseEventHandler<T = unknown> = (data: T, meta: SseMessageMeta) => vo
 const DEFAULT_MAX_RECONNECT_ATTEMPTS = 20;
 const DEFAULT_BASE_DELAY_MS = 500;
 const DEFAULT_MAX_DELAY_MS = 30_000;
-const MAX_IDEMPOTENCY_KEYS = 1024;
 
 export class SseClient {
   private readonly baseUrl: string;
@@ -51,7 +51,7 @@ export class SseClient {
   private aborted = false;
   private handlers = new Map<string, Set<SseEventHandler<unknown>>>();
   private boundDomListeners = new Map<string, (ev: Event) => void>();
-  private seenIdempotencyKeys = new BoundedKeySet(MAX_IDEMPOTENCY_KEYS);
+  private seenIdempotencyKeys = new IdempotencyTracker();
 
   constructor(url: string, options: SseClientOptions = {}) {
     this.baseUrl = url;
@@ -90,11 +90,14 @@ export class SseClient {
 
   /** Return `true` when the underlying `EventSource` is open. */
   isConnected(): boolean {
-    return this.es !== null && this.es.readyState === 1;
+    return this.es !== null && this.es.readyState === ES_OPEN;
   }
 
   /** Register a typed handler for `event` (use `"message"` for default unnamed events). */
   on<T = unknown>(event: string, handler: SseEventHandler<T>): () => void {
+    if (this.aborted) {
+      return () => undefined;
+    }
     let set = this.handlers.get(event);
     if (!set) {
       set = new Set();
@@ -130,7 +133,7 @@ export class SseClient {
       return;
     }
     if (typeof EventSource === "undefined") return;
-    if (this.es && this.es.readyState !== 2) return;
+    if (this.es && this.es.readyState !== ES_CLOSED) return;
     if (this.es) {
       this.cleanupEventSource();
     }
@@ -180,12 +183,14 @@ export class SseClient {
 
   /** Permanently close the SSE stream and cancel pending reconnect timers. */
   close(): void {
+    this.aborted = true;
     this.manuallyClosed = true;
     if (this.signal && this.onSignalAbort) {
       this.signal.removeEventListener("abort", this.onSignalAbort);
     }
     this.reconnect.cancel();
     this.cleanupEventSource();
+    this.handlers.clear();
   }
 
   private buildConnectionUrl(): string {
@@ -224,7 +229,7 @@ export class SseClient {
       this.lastEventId = msgEvent.lastEventId === "" ? null : msgEvent.lastEventId;
     }
     const parsed = this.decodeMessageData(msgEvent.data);
-    if (this.isDuplicatePayload(parsed)) {
+    if (this.seenIdempotencyKeys.isDuplicatePayload(parsed)) {
       return;
     }
     const meta: SseMessageMeta = {
@@ -252,14 +257,6 @@ export class SseClient {
     } catch {
       return raw;
     }
-  }
-
-  private isDuplicatePayload(parsed: unknown): boolean {
-    if (parsed === null || typeof parsed !== "object" || !("idempotencyKey" in parsed)) {
-      return false;
-    }
-    const key = (parsed as Record<string, unknown>).idempotencyKey;
-    return typeof key === "string" && key.trim().length > 0 && !this.seenIdempotencyKeys.add(key);
   }
 
   private cleanupEventSource(): void {

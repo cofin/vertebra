@@ -1,9 +1,10 @@
 import { name as sdkName, version as sdkVersion } from "../../package.json";
 import { isPlainObject } from "../internal/http";
 import { ReconnectScheduler } from "../internal/reconnect";
-import { ACPHttpTransport } from "./http_transport";
+import type { ACPHttpTransport, HttpTransportHost } from "./http_transport";
 import {
   buildClientCapabilities,
+  isHttpCapableTarget,
   isStopReason,
   optionalNullableString,
   parseAgentCapabilities,
@@ -12,6 +13,7 @@ import {
   parseImplementationInfo,
   parseSessionModes,
   parseUsage,
+  raceConnectWithAbort,
   registerPendingRequest,
   requestKey,
   validateConnectTokenParam,
@@ -83,7 +85,9 @@ export class ACPClient {
   private readonly terminalHandler?: ACPTerminalHandler;
 
   private readonly wsTransport: ACPWebSocketTransport;
-  private readonly httpTransport: ACPHttpTransport;
+  private readonly httpHost: HttpTransportHost;
+  private httpTransport: ACPHttpTransport | null = null;
+  private httpTransportPromise: Promise<ACPHttpTransport> | null = null;
   private readonly reverseRpc: ACPReverseRpcDispatcher;
 
   private activeTransport: "websocket" | "http";
@@ -98,6 +102,8 @@ export class ACPClient {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly globalUpdateHandlers = new Set<ACPUpdateHandler>();
   private readonly sessionUpdateHandlers = new Map<string, Set<ACPUpdateHandler>>();
+  private globalHandlersSnapshot: readonly ACPUpdateHandler[] | null = null;
+  private readonly sessionHandlersSnapshot = new Map<string, readonly ACPUpdateHandler[]>();
   private permissionHandler: ACPPermissionHandler | null;
 
   private cachedAgentCapabilities?: ACPAgentCapabilities;
@@ -183,8 +189,7 @@ export class ACPClient {
       onSocketError: (socket, error) => this.handleSocketFailure(socket, error),
       onSocketClose: (socket, code, reason, error) => this.handleSocketClose(socket, code, reason, error),
       onConnectTimeout: () => {
-        const isAutoFallback =
-          this.transportMode === "auto" && !this.hasOpenedOnce && this.httpTransport.canFallbackToHttp();
+        const isAutoFallback = this.transportMode === "auto" && !this.hasOpenedOnce && this.canFallbackToHttp();
         if (!isAutoFallback && !this.isReconnectingAttempt) {
           this.state = "closed";
         }
@@ -194,12 +199,13 @@ export class ACPClient {
       },
     });
 
-    this.httpTransport = new ACPHttpTransport({
+    this.httpHost = {
       url: resolved.url,
       httpUrlOption: resolved.httpUrl,
       customHeaders: resolved.headers ? { ...resolved.headers } : undefined,
       fetchImpl: resolved.fetch,
       requestTimeoutMs: this.requestTimeoutMs,
+      connectTimeoutMs,
       isClosedOrManuallyClosed: () => this.manuallyClosed || this.state === "closed",
       nextRequestId: () => {
         this.nextId += 1;
@@ -210,6 +216,7 @@ export class ACPClient {
       },
       takePending: (key) => this.takePending(key),
       processDecodedPayload: (text) => this.reverseRpc.processDecodedPayload(text),
+      processParsedFrame: (frame) => this.reverseRpc.processParsedFrame(frame),
       waitForNotificationQueue: () => this.reverseRpc.waitForNotificationQueue(),
       reportProtocolError: (code, message, replyId) => this.reverseRpc.reportProtocolError(code, message, replyId),
       onSseOpened: (isReconnect) => {
@@ -221,7 +228,37 @@ export class ACPClient {
         }
       },
       onSseExit: (error) => this.handleHttpSseExit(error),
-    });
+    };
+  }
+
+  private canFallbackToHttp(): boolean {
+    const candidate =
+      this.httpHost.httpUrlOption !== undefined && this.httpHost.httpUrlOption.length > 0
+        ? this.httpHost.httpUrlOption
+        : this.httpHost.url;
+    return isHttpCapableTarget(candidate);
+  }
+
+  private ensureHttpTransport(): Promise<ACPHttpTransport> {
+    if (this.httpTransport !== null) {
+      return Promise.resolve(this.httpTransport);
+    }
+    if (this.httpTransportPromise === null) {
+      const pending = import("./http_transport")
+        .then(({ ACPHttpTransport }) => {
+          const instance = new ACPHttpTransport(this.httpHost);
+          this.httpTransport = instance;
+          return instance;
+        })
+        .catch((error: unknown) => {
+          if (this.httpTransportPromise === pending) {
+            this.httpTransportPromise = null;
+          }
+          throw error;
+        });
+      this.httpTransportPromise = pending;
+    }
+    return this.httpTransportPromise;
   }
 
   get isConnected(): boolean {
@@ -249,8 +286,13 @@ export class ACPClient {
   /** Register a global `session/update` listener and return an unsubscribe closure. */
   onUpdate(handler: ACPUpdateHandler): () => void {
     this.globalUpdateHandlers.add(handler);
+    this.globalHandlersSnapshot = null;
+    this.sessionHandlersSnapshot.clear();
     return () => {
-      this.globalUpdateHandlers.delete(handler);
+      if (this.globalUpdateHandlers.delete(handler)) {
+        this.globalHandlersSnapshot = null;
+        this.sessionHandlersSnapshot.clear();
+      }
     };
   }
 
@@ -262,7 +304,8 @@ export class ACPClient {
   /** Open the underlying ACP transport connection, appending any single-use connect token for WebSockets. */
   async connect(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) {
-      throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
+      const msg = this.activeTransport === "http" ? "ACP HTTP connection aborted" : "ACP WebSocket connection aborted";
+      throw new ACPClientError(msg, { code: ACP_REQUEST_CANCELLED });
     }
     if (this.state === "open") {
       return;
@@ -271,7 +314,7 @@ export class ACPClient {
       throw new ACPClientError("ACP client is closed", { code: ACP_REQUEST_CANCELLED });
     }
     if (this.connectPromise) {
-      return signal ? this.wsTransport.raceConnectWithAbort(this.connectPromise, signal) : this.connectPromise;
+      return signal ? raceConnectWithAbort(this.connectPromise, signal, this.activeTransport) : this.connectPromise;
     }
 
     const wasReconnecting = this.state === "reconnecting";
@@ -298,19 +341,20 @@ export class ACPClient {
     this.manuallyClosed = true;
     this.reconnectScheduler.cancel();
 
-    const activeHttpSessionId = this.activeTransport === "http" ? this.httpTransport.sessionId : undefined;
+    const http = this.httpTransport;
+    const activeHttpSessionId = this.activeTransport === "http" ? http?.sessionId : undefined;
     this.state = "closed";
     this.cachedAgentCapabilities = undefined;
     this.cachedProtocolVersion = undefined;
-    this.httpTransport.clearSession();
-    this.httpTransport.stopHttpSseStream();
+    http?.clearSession();
+    http?.stopHttpSseStream();
     this.reverseRpc.reset();
 
     this.failAllPending(new ACPClientError("ACP client closed", { code: ACP_REQUEST_CANCELLED }));
     this.wsTransport.close(code, reason);
 
-    if (activeHttpSessionId) {
-      void this.httpTransport.sendHttpDeleteBestEffort(activeHttpSessionId);
+    if (activeHttpSessionId && http) {
+      void http.sendHttpDeleteBestEffort(activeHttpSessionId);
     }
 
     this.emitCloseOnce({ code, reason });
@@ -346,7 +390,7 @@ export class ACPClient {
     };
     this.cachedProtocolVersion = result.protocolVersion;
     this.cachedAgentCapabilities = result.agentCapabilities;
-    if (this.activeTransport === "http" && this.httpTransport.sessionId && this.state === "open") {
+    if (this.activeTransport === "http" && this.httpTransport?.sessionId && this.state === "open") {
       this.httpTransport.startHttpSseStream();
     }
     return result;
@@ -361,7 +405,7 @@ export class ACPClient {
     if (!isPlainObject(raw) || typeof raw.authenticated !== "boolean") {
       throw new ACPClientError(`Invalid ACP ${method} response`, { code: JSONRPC_INTERNAL_ERROR });
     }
-    return { ...raw, authenticated: raw.authenticated };
+    return raw as Record<string, unknown> & { authenticated: boolean };
   }
 
   /** Authenticate the ACP connection using an advertised authentication method. */
@@ -515,7 +559,7 @@ export class ACPClient {
     content: string | ACPContentBlock[],
     options: ACPPromptOptions = {},
   ): Promise<ACPPromptResult> {
-    const blocks: ACPContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : [...content];
+    const blocks: ACPContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content;
     const raw = await this.withSessionUpdates(sessionId, "session/prompt", { sessionId, prompt: blocks }, options);
     if (!isPlainObject(raw) || !isStopReason(raw.stopReason)) {
       throw new ACPClientError("Invalid ACP session/prompt response", { code: JSONRPC_INTERNAL_ERROR });
@@ -553,7 +597,13 @@ export class ACPClient {
   }
 
   private async connectHttp(wasReconnecting: boolean, signal?: AbortSignal): Promise<void> {
-    const promise = this.httpTransport.openHttpConnection(wasReconnecting, signal);
+    const promise = (async () => {
+      const transport = await this.ensureHttpTransport();
+      if (this.state === "closed" || this.manuallyClosed) {
+        throw new ACPClientError("ACP client is closed", { code: ACP_REQUEST_CANCELLED });
+      }
+      await transport.openHttpConnection(wasReconnecting, signal);
+    })();
     this.connectPromise = promise;
     try {
       await promise;
@@ -579,7 +629,7 @@ export class ACPClient {
         this.onReconnect?.();
       }
     } catch (error) {
-      if (this.tryFallbackToHttp(wasReconnecting, error, signal)) {
+      if (await this.tryFallbackToHttp(wasReconnecting, error, signal)) {
         return;
       }
       this.handleConnectFailure(wasReconnecting, error, signal);
@@ -619,44 +669,62 @@ export class ACPClient {
     this.state = "closed";
   }
 
-  private tryFallbackToHttp(wasReconnecting: boolean, error: unknown, signal?: AbortSignal): boolean {
+  private async tryFallbackToHttp(wasReconnecting: boolean, error: unknown, signal?: AbortSignal): Promise<boolean> {
     if (
       this.transportMode !== "auto" ||
       wasReconnecting ||
       signal?.aborted ||
       this.manuallyClosed ||
       !(error instanceof ACPClientError) ||
-      !this.httpTransport.canFallbackToHttp()
+      !this.canFallbackToHttp()
     ) {
       return false;
     }
-    this.activeTransport = "http";
-    this.wsTransport.clearSocket();
-    this.httpTransport.resolveFetch();
-    this.state = "open";
-    this.hasOpenedOnce = true;
-    this.reconnectScheduler.opened();
-    return true;
+    try {
+      const transport = await this.ensureHttpTransport();
+      if (this.state === "closed" || this.manuallyClosed || signal?.aborted) {
+        return false;
+      }
+      transport.resolveFetch();
+      transport.resolveHttpUrl();
+      this.activeTransport = "http";
+      this.wsTransport.clearSocket();
+      this.state = "open";
+      this.hasOpenedOnce = true;
+      this.reconnectScheduler.opened();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private handleSocketFailure(socket: ACPWebSocketLike, error: ACPClientError): void {
-    if (this.wsTransport.socket !== socket && this.state === "closed") {
+    if (this.wsTransport.socket !== socket || this.state === "closed") {
       return;
     }
     const isInitialAutoFallback =
-      this.state === "connecting" &&
-      this.transportMode === "auto" &&
-      !this.hasOpenedOnce &&
-      this.httpTransport.canFallbackToHttp();
-    const keepForReconnect =
-      !this.manuallyClosed && (this.isReconnectingAttempt || (this.autoReconnect && this.state === "open"));
+      this.state === "connecting" && this.transportMode === "auto" && !this.hasOpenedOnce && this.canFallbackToHttp();
+    if (this.autoReconnect && !this.manuallyClosed && this.state === "open") {
+      this.failAllPending(error);
+      if (!this.scheduleReconnect(1006, error.message)) {
+        this.closeWithError(1006, error.message, error);
+      }
+      return;
+    }
+    const keepForReconnect = !this.manuallyClosed && this.isReconnectingAttempt;
     if (!isInitialAutoFallback && !keepForReconnect) {
       this.state = "closed";
+      this.failAllPending(error);
+      this.emitCloseOnce({ code: 1006, reason: error.message });
+      return;
     }
     this.failAllPending(error);
   }
 
   private handleSocketClose(socket: ACPWebSocketLike, code: number, reason: string, error: ACPClientError): void {
+    if (this.wsTransport.socket !== socket) {
+      return;
+    }
     this.wsTransport.clearIfMatches(socket);
     this.wsTransport.detachSocketHandlers(socket);
     this.cachedAgentCapabilities = undefined;
@@ -665,8 +733,7 @@ export class ACPClient {
     this.failAllPending(error);
 
     if (this.state === "connecting") {
-      const canFallback =
-        this.transportMode === "auto" && !this.hasOpenedOnce && this.httpTransport.canFallbackToHttp();
+      const canFallback = this.transportMode === "auto" && !this.hasOpenedOnce && this.canFallbackToHttp();
       if (!canFallback && !this.isReconnectingAttempt) {
         this.state = "closed";
         this.emitCloseOnce({ code, reason });
@@ -689,7 +756,7 @@ export class ACPClient {
     if (this.manuallyClosed || this.state === "closed" || this.isReconnectingAttempt) {
       return;
     }
-    if (this.autoReconnect && this.httpTransport.sessionId) {
+    if (this.autoReconnect && this.httpTransport?.sessionId) {
       const reason = error instanceof Error ? error.message : "ACP HTTP SSE stream closed";
       if (!this.scheduleReconnect(1006, reason)) {
         this.closeWithError(
@@ -720,7 +787,7 @@ export class ACPClient {
     this.isReconnectingAttempt = true;
     const promise =
       this.activeTransport === "http"
-        ? this.httpTransport.openHttpSseConnection(undefined, true)
+        ? this.ensureHttpTransport().then((transport) => transport.openHttpSseConnection(undefined, true))
         : this.wsTransport.openSocket();
     this.connectPromise = promise;
     try {
@@ -761,7 +828,6 @@ export class ACPClient {
 
   private failAllPending(error: ACPClientError): void {
     for (const entry of this.pending.values()) {
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
       entry.cleanupAbort?.();
       entry.abort?.();
       entry.reject(error);
@@ -773,7 +839,6 @@ export class ACPClient {
     const pending = this.pending.get(key);
     if (pending) {
       this.pending.delete(key);
-      if (pending.timer !== undefined) clearTimeout(pending.timer);
       pending.cleanupAbort?.();
     }
     return pending;
@@ -784,7 +849,7 @@ export class ACPClient {
       return;
     }
     if (this.activeTransport === "http") {
-      if (!this.httpTransport.sessionId) {
+      if (!this.httpTransport?.sessionId) {
         return;
       }
       void this.httpTransport.sendHttpNotification("session/cancel", { sessionId }).catch(() => undefined);
@@ -803,7 +868,9 @@ export class ACPClient {
   private sendNotification(method: string, params: Record<string, unknown>): void | Promise<void> {
     this.assertOpenForSend();
     if (this.activeTransport === "http") {
-      return this.httpTransport.sendHttpNotification(method, params);
+      return this.httpTransport
+        ? this.httpTransport.sendHttpNotification(method, params)
+        : this.ensureHttpTransport().then((transport) => transport.sendHttpNotification(method, params));
     }
     this.wsTransport.sendFrame({ jsonrpc: "2.0", method, params });
   }
@@ -824,7 +891,11 @@ export class ACPClient {
     }
 
     if (this.activeTransport === "http") {
-      return this.httpTransport.sendHttpRequest(method, params, signal, onAbortNotify);
+      return this.httpTransport
+        ? this.httpTransport.sendHttpRequest(method, params, signal, onAbortNotify)
+        : this.ensureHttpTransport().then((transport) =>
+            transport.sendHttpRequest(method, params, signal, onAbortNotify),
+          );
     }
 
     this.nextId += 1;
@@ -864,7 +935,7 @@ export class ACPClient {
       return;
     }
     if (this.activeTransport === "http") {
-      if (!allowHttp || !this.httpTransport.sessionId) {
+      if (!allowHttp || !this.httpTransport?.sessionId) {
         return;
       }
       void this.httpTransport.postHttpReply(payload).catch(() => undefined);
@@ -894,8 +965,19 @@ export class ACPClient {
 
   private collectUpdateHandlers(sessionId: string): readonly ACPUpdateHandler[] {
     const local = this.sessionUpdateHandlers.get(sessionId);
-    if (!local?.size) return this.globalUpdateHandlers.size ? [...this.globalUpdateHandlers] : NO_HANDLERS;
-    return this.globalUpdateHandlers.size ? [...this.globalUpdateHandlers, ...local] : [...local];
+    if (!local?.size) {
+      if (!this.globalUpdateHandlers.size) return NO_HANDLERS;
+      if (this.globalHandlersSnapshot === null) {
+        this.globalHandlersSnapshot = [...this.globalUpdateHandlers];
+      }
+      return this.globalHandlersSnapshot;
+    }
+    let cached = this.sessionHandlersSnapshot.get(sessionId);
+    if (!cached) {
+      cached = this.globalUpdateHandlers.size ? [...this.globalUpdateHandlers, ...local] : [...local];
+      this.sessionHandlersSnapshot.set(sessionId, cached);
+    }
+    return cached;
   }
 
   private addSessionUpdateHandler(sessionId: string, handler: ACPUpdateHandler): () => void {
@@ -905,12 +987,15 @@ export class ACPClient {
       this.sessionUpdateHandlers.set(sessionId, handlers);
     }
     handlers.add(handler);
+    this.sessionHandlersSnapshot.delete(sessionId);
     return () => {
       const current = this.sessionUpdateHandlers.get(sessionId);
       if (!current) {
         return;
       }
-      current.delete(handler);
+      if (current.delete(handler)) {
+        this.sessionHandlersSnapshot.delete(sessionId);
+      }
       if (current.size === 0) {
         this.sessionUpdateHandlers.delete(sessionId);
       }

@@ -1,5 +1,11 @@
-import { abortReason, isRequestCompatibleSignal, raceWithAbort } from "./internal/abort";
-import { isSingleSlashRelative, normalizeHttpOrigin, resolveCurrentLocationOrigin } from "./internal/url";
+import { abortReason, isRequestCompatibleSignal } from "./internal/abort";
+import { raceFetchResponse } from "./internal/http";
+import {
+  isHttpProtocol,
+  isSingleSlashRelative,
+  normalizeHttpOrigin,
+  resolveCurrentLocationOrigin,
+} from "./internal/url";
 
 /** Default CSRF cookie name matching Vertebra's server-side `CsrfConfig.cookie_name`. */
 export const DEFAULT_CSRF_COOKIE_NAME = "vtb_csrf";
@@ -54,10 +60,19 @@ function decodeCookieValue(rawValue: string): string {
 }
 
 function readCsrfCookie(cookieName: string): string | null {
-  if (cookieName === "" || typeof document === "undefined" || typeof document.cookie !== "string") {
+  if (cookieName === "" || typeof document === "undefined") {
     return null;
   }
-  const segments = document.cookie.split(";");
+  let rawCookie: unknown;
+  try {
+    rawCookie = document.cookie;
+  } catch {
+    return null;
+  }
+  if (typeof rawCookie !== "string" || rawCookie === "") {
+    return null;
+  }
+  const segments = rawCookie.split(";");
   for (const segment of segments) {
     const trimmed = segment.trim();
     const separatorIndex = trimmed.indexOf("=");
@@ -131,10 +146,6 @@ export function getCsrfToken(options?: CsrfTokenOptions): string | null {
   const globalKey = options?.globalKey ?? DEFAULT_CSRF_GLOBAL_KEY;
 
   return readCsrfCookie(cookieName) ?? readCsrfMeta(metaName) ?? readCsrfGlobal(globalKey);
-}
-
-function isHttpProtocol(protocol: string): boolean {
-  return protocol === "http:" || protocol === "https:";
 }
 
 function hasCredentials(url: URL): boolean {
@@ -287,12 +298,13 @@ export function isSafeMethod(method: string, safeMethods?: ReadonlySet<string> |
 
 function resolveRequestTargetAndMethod(
   input: RequestInfo | URL,
+  requestInput: Request | null,
   methodOverride?: string,
 ): { readonly target: string | URL; readonly method: string } {
-  if (isRequestLike(input)) {
+  if (requestInput !== null) {
     return {
-      target: input.url,
-      method: (methodOverride ?? input.method ?? "GET").toUpperCase(),
+      target: requestInput.url,
+      method: (methodOverride ?? requestInput.method ?? "GET").toUpperCase(),
     };
   }
   return {
@@ -301,12 +313,44 @@ function resolveRequestTargetAndMethod(
   };
 }
 
-function resolveInitialHeaders(input: RequestInfo | URL, initHeaders?: HeadersInit): Headers {
+function hasHeaderInSource(source: unknown, headerName: string, lowerName: string): boolean {
+  if (source === undefined || source === null) {
+    return false;
+  }
+  if (typeof Headers !== "undefined" && source instanceof Headers) {
+    return source.has(headerName);
+  }
+  if (Array.isArray(source)) {
+    for (const entry of source) {
+      if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].toLowerCase() === lowerName) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (typeof source === "object") {
+    const headersLike = source as {
+      has?: unknown;
+      forEach?: unknown;
+    };
+    if (typeof headersLike.has === "function" && typeof headersLike.forEach === "function") {
+      return (headersLike.has as (name: string) => boolean)(headerName);
+    }
+    for (const key in source as Record<string, unknown>) {
+      if (Object.hasOwn(source, key) && key.toLowerCase() === lowerName) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function resolveInitialHeaders(requestInput: Request | null, initHeaders?: HeadersInit): Headers {
   if (initHeaders !== undefined) {
     return copyHeaders(initHeaders);
   }
-  if (isRequestLike(input)) {
-    return copyHeaders(input.headers);
+  if (requestInput !== null) {
+    return copyHeaders(requestInput.headers);
   }
   return new Headers();
 }
@@ -336,22 +380,16 @@ async function extractForeignRequestBody(input: Request, method: string): Promis
 }
 
 function copyDefinedRequestFields(input: Request, target: RequestInit): void {
-  const source = input as unknown as Record<string, unknown>;
-  const fields = [
-    "credentials",
-    "mode",
-    "cache",
-    "redirect",
-    "referrer",
-    "referrerPolicy",
-    "integrity",
-    "keepalive",
-  ] as const;
-  for (const field of fields) {
-    if (target[field] === undefined && source[field] !== undefined) {
-      (target as Record<string, unknown>)[field] = source[field];
-    }
+  if (target.credentials === undefined && input.credentials !== undefined) target.credentials = input.credentials;
+  if (target.mode === undefined && input.mode !== undefined) target.mode = input.mode;
+  if (target.cache === undefined && input.cache !== undefined) target.cache = input.cache;
+  if (target.redirect === undefined && input.redirect !== undefined) target.redirect = input.redirect;
+  if (target.referrer === undefined && input.referrer !== undefined) target.referrer = input.referrer;
+  if (target.referrerPolicy === undefined && input.referrerPolicy !== undefined) {
+    target.referrerPolicy = input.referrerPolicy;
   }
+  if (target.integrity === undefined && input.integrity !== undefined) target.integrity = input.integrity;
+  if (target.keepalive === undefined && input.keepalive !== undefined) target.keepalive = input.keepalive;
 }
 
 async function normalizeForeignRequest(
@@ -384,11 +422,12 @@ async function invokeFetch(
   fetchImpl: typeof globalThis.fetch,
   isNativeFetch: boolean,
   input: RequestInfo | URL,
+  requestInput: Request | null,
   method: string,
   requestInit: RequestInit,
   omitInitWhenUnmodified: boolean,
 ): Promise<Response> {
-  if (isRequestLike(input) && input.bodyUsed) {
+  if (requestInput?.bodyUsed) {
     throw new TypeError("Cannot fetch a Request whose body has already been used");
   }
 
@@ -405,10 +444,11 @@ async function invokeFetch(
 
   let targetInput: RequestInfo | URL = input;
   let forwardedInit: RequestInit = requestInit;
-  const isForeignRequest = isRequestLike(input) && !(typeof Request !== "undefined" && input instanceof Request);
+  const isForeignRequest =
+    requestInput !== null && !(typeof Request !== "undefined" && requestInput instanceof Request);
 
   if (isForeignRequest) {
-    const normalized = await normalizeForeignRequest(input, method, requestInit);
+    const normalized = await normalizeForeignRequest(requestInput, method, requestInit);
     targetInput = normalized.target;
     forwardedInit = normalized.init;
   } else if (isUrlLike(input) && !(typeof URL !== "undefined" && input instanceof URL)) {
@@ -426,7 +466,7 @@ async function invokeFetch(
       throw abortReason(activeSignal);
     }
     const { signal: _omitted, ...initWithoutSignal } = forwardedInit;
-    return raceWithAbort(fetchImpl(targetInput, initWithoutSignal), activeSignal);
+    return raceFetchResponse(fetchImpl(targetInput, initWithoutSignal), activeSignal);
   }
 
   return omitInitWhenUnmodified && !isForeignRequest ? fetchImpl(targetInput) : fetchImpl(targetInput, forwardedInit);
@@ -458,14 +498,16 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
     throw new Error("Global fetch is not available; pass a custom fetch implementation in options.");
   }
 
-  const { target, method } = resolveRequestTargetAndMethod(input, requestInit.method);
+  const requestInput = isRequestLike(input) ? input : null;
+  const { target, method } = resolveRequestTargetAndMethod(input, requestInput, requestInit.method);
   let injectedHeader = false;
   if (!isSafeMethod(method, safeMethods) && isTrustedOrigin(target, trustedOrigins, currentOrigin)) {
-    const headers = resolveInitialHeaders(input, requestInit.headers);
-    if (!headers.has(headerName)) {
+    const headerSource = requestInit.headers !== undefined ? requestInit.headers : requestInput?.headers;
+    if (!hasHeaderInSource(headerSource, headerName, headerName.toLowerCase())) {
       const resolvedToken =
         explicitToken !== undefined ? explicitToken : getCsrfToken({ cookieName, metaName, globalKey });
       if (resolvedToken !== null && resolvedToken !== "") {
+        const headers = resolveInitialHeaders(requestInput, requestInit.headers);
         headers.set(headerName, resolvedToken);
         requestInit.headers = headers;
         injectedHeader = true;
@@ -474,7 +516,7 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
   }
 
   if (injectedHeader) {
-    const effectiveRedirect = requestInit.redirect ?? (isRequestLike(input) ? input.redirect : undefined);
+    const effectiveRedirect = requestInit.redirect ?? requestInput?.redirect;
     if (effectiveRedirect !== "manual") {
       requestInit.redirect = "error";
     }
@@ -484,6 +526,7 @@ export async function csrfFetch(input: RequestInfo | URL, init?: CsrfRequestInit
     fetchImpl,
     fetchImpl === globalThis.fetch,
     input,
+    requestInput,
     method,
     requestInit,
     init === undefined && !injectedHeader,

@@ -53,6 +53,8 @@ FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
     ("./htmx", "./htmx/index.js", "./htmx/index.d.ts"),
     ("./store", "./store/index.js", "./store/index.d.ts"),
     ("./hmr", "./hmr/index.js", "./hmr/index.d.ts"),
+    ("./sse", "./sse.js", "./sse.d.ts"),
+    ("./websocket", "./websocket.js", "./websocket.d.ts"),
     ("./wasm", "./wasm.js", "./wasm.d.ts"),
     ("./arrow", "./arrow.js", "./arrow.d.ts"),
     ("./live", "./live/index.js", "./live/index.d.ts"),

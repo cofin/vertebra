@@ -1360,3 +1360,31 @@ async def test_client_scalar_uses_one_canonical_encoding(monkeypatch: pytest.Mon
     assert await room.handle_client_frame(noncanonical) == [canonical]
     assert encoded == [canonical]
     assert state.score == 7
+
+
+@pytest.mark.parametrize(
+    ("local_wall", "local_logical", "remote_wall", "remote_logical", "now_ms", "expected_wall"),
+    [
+        (1000, 0xFFFF, None, None, 1000, 1001),
+        (1000, 0xFFFF, 1000, 0xFFFF, 1000, 1001),
+        (990, 3, 1005, 0xFFFF, 990, 1006),
+        (1005, 0xFFFF, 1000, 1, 1000, 1006),
+    ],
+)
+def test_hlc_carries_logical_overflow_into_wall_ms(
+    local_wall: int,
+    local_logical: int,
+    remote_wall: int | None,
+    remote_logical: int | None,
+    now_ms: int,
+    expected_wall: int,
+) -> None:
+    clock = HybridLogicalClock(wall_ms=local_wall, logical=local_logical)
+    if remote_wall is None or remote_logical is None:
+        packed = clock.tick(now_ms=now_ms)
+    else:
+        remote = HybridLogicalClock(wall_ms=remote_wall, logical=remote_logical).pack()
+        packed = clock.receive(remote, now_ms=now_ms)
+    assert packed == ((expected_wall << 16) | 0)
+    assert clock.wall_ms == expected_wall
+    assert clock.logical == 0

@@ -245,6 +245,7 @@ import {
   dehydrate,
   hydrate,
   injectACP,
+  injectInvalidateQueries,
   injectLiveState,
   injectMutation,
   injectQuery,
@@ -780,5 +781,38 @@ describe("Angular adapter", () => {
     expect(mutation.error()).toBeNull();
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("supports opt-in invalidatePattern, injectInvalidateQueries, and keeps in-flight query alive on equal-key signal updates", async () => {
+    const mockFetch = vi.mocked(fetch);
+    const first = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    mockFetch
+      .mockImplementationOnce((_url, init) => {
+        if (init?.signal) signals.push(init.signal);
+        return first.promise;
+      })
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ count: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ count: 3 }));
+
+    angularRuntime.registerProvider(provideVertebra({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }));
+    const filter = angularRuntime.signal({ page: 1 });
+    const query = injectQuery<{ page: number }, { count: number }>("GET", "/items", () => filter());
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+
+    filter.set({ page: 1 });
+    expect(signals[0]?.aborted).toBe(false);
+    first.resolve(jsonResponse({ count: 1 }));
+    await vi.waitFor(() => expect(query.data()).toEqual({ count: 1 }));
+
+    const mutation = injectMutation<{ name: string }, { ok: boolean }>("POST", "/items", {
+      invalidatePattern: "/items",
+    });
+    const invalidate = injectInvalidateQueries();
+    await mutation.mutate({ name: "a" });
+    await vi.waitFor(() => expect(query.data()).toEqual({ count: 2 }));
+    invalidate("/items");
+    await vi.waitFor(() => expect(query.data()).toEqual({ count: 3 }));
   });
 });

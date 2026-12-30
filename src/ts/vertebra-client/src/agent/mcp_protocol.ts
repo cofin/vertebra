@@ -1,7 +1,8 @@
 import { name as sdkName, version as sdkVersion } from "../../package.json";
-import { cancelUnusedBody, isPlainObject } from "../internal/http";
+import { cancelUnusedBody, extractMediaType, hasEventStreamMediaType, isPlainObject } from "../internal/http";
+import { UTF8_ENCODER } from "../internal/text";
 import type { TraceContext } from "../telemetry";
-import { consumeRpcSse, extractJsonRpcErrorObject, type JsonObject } from "./json";
+import { consumeRpcSse, type JsonObject, unwrapJsonRpcEnvelope } from "./json";
 
 export const MCP_PROTOCOL_VERSION = "2026-07-28";
 export const MCP_SESSION_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -65,16 +66,26 @@ export class MCPInputPending extends MCPClientError {
   }
 }
 
-const textEncoder = new TextEncoder();
+const BASE64_CHUNK_SIZE = 0x8000;
+const EMPTY_SCHEMA_CHILDREN: readonly unknown[] = [];
+const MCP_TASK_STATUSES = new Set<unknown>(["working", "input_required", "completed", "failed", "cancelled"]);
 
 /** Encode a routing header using the MCP 2026-07-28 UTF-8 Base64 sentinel when needed. */
 export function encodeMcpHeaderValue(value: string): string {
   if (/^[\x20-\x7E\t]*$/.test(value) && value === value.trim() && !value.startsWith("=?base64?")) {
     return value;
   }
-  const bytes = textEncoder.encode(value);
-  const binary = Array.from(bytes, (byte) => String.fromCodePoint(byte)).join("");
-  const encoded = typeof btoa === "function" ? btoa(binary) : Buffer.from(bytes).toString("base64");
+  const bytes = UTF8_ENCODER.encode(value);
+  let encoded: string;
+  if (typeof Buffer === "function") {
+    encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  } else {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + BASE64_CHUNK_SIZE));
+    }
+    encoded = btoa(binary);
+  }
   return `=?base64?${encoded}?=`;
 }
 
@@ -126,11 +137,12 @@ function parseMcpHeaderAnnotation(
     throw new MCPClientError("Invalid x-mcp-header annotation");
   }
   seen.add(name.toLowerCase());
-  return { name: `Mcp-Param-${name}`, path, type };
+  return { name: `Mcp-Param-${name}`, path: path.slice(), type };
 }
 
-function mcpSchemaChildDefinitions(node: JsonObject, key: string): unknown[] {
+function mcpSchemaChildDefinitions(node: JsonObject, key: string): readonly unknown[] {
   const child = node[key];
+  if (child === undefined) return EMPTY_SCHEMA_CHILDREN;
   if (Array.isArray(child)) return child;
   if (isPlainObject(child) && MCP_SCHEMA_MAP_CHILDREN.has(key)) return Object.values(child);
   return [child];
@@ -139,22 +151,27 @@ function mcpSchemaChildDefinitions(node: JsonObject, key: string): unknown[] {
 export function mcpParameterHeaders(schema: JsonObject): ParameterHeader[] {
   const result: ParameterHeader[] = [];
   const seen = new Set<string>();
-  function visit(node: JsonObject, path: string[], reachable: boolean): void {
+  const path: string[] = [];
+  function visit(node: JsonObject, reachable: boolean): void {
     const header = parseMcpHeaderAnnotation(node, path, reachable, seen);
     if (header) result.push(header);
     if (isPlainObject(node.properties)) {
       const childReachable = reachable && !("$ref" in node);
       for (const [key, child] of Object.entries(node.properties)) {
-        if (isPlainObject(child)) visit(child, [...path, key], childReachable);
+        if (isPlainObject(child)) {
+          path.push(key);
+          visit(child, childReachable);
+          path.pop();
+        }
       }
     }
     for (const key of MCP_SCHEMA_CHILDREN) {
       for (const definition of mcpSchemaChildDefinitions(node, key)) {
-        if (isPlainObject(definition)) visit(definition, path, false);
+        if (isPlainObject(definition)) visit(definition, false);
       }
     }
   }
-  visit(schema, [], true);
+  visit(schema, true);
   return result;
 }
 
@@ -171,21 +188,25 @@ export function setMcpParameterHeaders(headers: Headers, declarations: Parameter
 }
 
 function mcpEnvelope(frame: unknown, status: number, id?: string | number): JsonObject {
-  if (!isPlainObject(frame) || frame.jsonrpc !== "2.0") {
-    throw new MCPClientError("Invalid MCP JSON-RPC envelope", { status });
+  const parsed = unwrapJsonRpcEnvelope(frame, { requireVersion2: true, expectedId: id });
+  if (parsed.kind === "error") {
+    throw new MCPClientError(parsed.error.message, { code: parsed.error.code, status, data: parsed.error.data });
   }
-  if ("error" in frame) {
-    const error = extractJsonRpcErrorObject(frame.error);
-    if (!error || (id !== undefined && frame.id != null && frame.id !== id) || "result" in frame) {
+  if (parsed.kind === "invalid") {
+    if (parsed.reason === "envelope") {
+      throw new MCPClientError("Invalid MCP JSON-RPC envelope", { status });
+    }
+    if (parsed.reason === "error" || (parsed.reason === "id" && isPlainObject(frame) && "error" in frame)) {
       throw new MCPClientError("Invalid MCP JSON-RPC error", { status });
     }
-    throw new MCPClientError(error.message, { code: error.code, status, data: error.data });
-  }
-  if (status < 200 || status >= 300) throw new MCPClientError(`MCP HTTP error ${status}`, { status });
-  if ((id !== undefined && frame.id !== id) || !isPlainObject(frame.result)) {
+    if (status < 200 || status >= 300) throw new MCPClientError(`MCP HTTP error ${status}`, { status });
     throw new MCPClientError("Invalid MCP JSON-RPC response", { status });
   }
-  return frame.result;
+  if (status < 200 || status >= 300) throw new MCPClientError(`MCP HTTP error ${status}`, { status });
+  if (!isPlainObject(parsed.result)) {
+    throw new MCPClientError("Invalid MCP JSON-RPC response", { status });
+  }
+  return parsed.result;
 }
 
 /** Read one JSON-RPC response and close its request-scoped SSE stream. */
@@ -194,7 +215,8 @@ export async function parseMcpJsonRpcResponse(
   options: { id?: string | number; sessionMode?: boolean; onNotification?: MCPCallback; signal?: AbortSignal } = {},
 ): Promise<JsonObject> {
   try {
-    if (response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+    const contentType = response.headers.get("content-type");
+    if (hasEventStreamMediaType(contentType)) {
       if (!response.ok) {
         cancelUnusedBody(response);
         throw new MCPClientError(`MCP HTTP error ${response.status}`, { status: response.status });
@@ -221,6 +243,17 @@ export async function parseMcpJsonRpcResponse(
       );
       if (result) return result;
       throw new MCPClientError("MCP event stream ended without a response", { status: response.status });
+    }
+    const mediaType = extractMediaType(contentType);
+    if (
+      !response.ok &&
+      mediaType !== "" &&
+      mediaType !== "application/json" &&
+      mediaType !== "application/problem+json" &&
+      !mediaType.endsWith("+json")
+    ) {
+      cancelUnusedBody(response);
+      throw new MCPClientError(`MCP HTTP error ${response.status}`, { status: response.status });
     }
     return mcpEnvelope(await response.json(), response.status, options.id);
   } catch (error) {
@@ -264,10 +297,7 @@ export interface MCPTask extends JsonObject {
 
 export function mcpTask(result: JsonObject): MCPTask {
   const task = isPlainObject(result.task) ? result.task : result;
-  if (
-    typeof task.taskId !== "string" ||
-    !["working", "input_required", "completed", "failed", "cancelled"].some((status) => status === task.status)
-  ) {
+  if (typeof task.taskId !== "string" || !MCP_TASK_STATUSES.has(task.status)) {
     throw new MCPClientError("Invalid MCP task result");
   }
   return task as MCPTask;

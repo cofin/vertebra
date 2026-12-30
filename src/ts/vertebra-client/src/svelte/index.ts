@@ -1,19 +1,11 @@
 import { getContext, onDestroy, setContext } from "svelte";
-import { derived, get, type Readable, writable } from "svelte/store";
+import { derived, type Readable, writable } from "svelte/store";
 import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import {
-  type CacheEntry,
-  createQueryCache,
-  type GetOrCreateOptions,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-} from "../internal/query_cache";
+import { createQueryCache, type QueryCache, type QueryFilter } from "../internal/query_cache";
 import { createMutationController, createQueryController } from "../internal/query_controller";
-import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
 import type { SseClient, SseEventHandler } from "../sse";
@@ -30,6 +22,7 @@ export interface SvelteQueryState<TOutput> {
 
 export interface SvelteQueryOptions extends ClientCallOptions {
   enabled?: boolean | (() => boolean) | Readable<boolean>;
+  /** Milliseconds before a settled entry is considered stale. Values `<= 0` stay epoch-stable until invalidated. */
   staleTime?: number;
 }
 
@@ -48,6 +41,8 @@ export interface SvelteMutationState<TOutput = unknown> {
 }
 
 export interface SvelteMutationOptions<TOutput = unknown> extends ClientCallOptions {
+  /** Optional query cache filter invalidated after a successful mutation. Defaults to `false` (no invalidation). */
+  invalidatePattern?: QueryFilter | false;
   onSuccess?: (data: TOutput) => void;
   onError?: (err: Error) => void;
 }
@@ -83,7 +78,7 @@ function selectField<TState, TValue>(source: Readable<TState>, selector: (state:
         set(next);
       }
     },
-    selector(get(source)),
+    undefined as TValue,
   );
   return {
     subscribe(run, invalidate) {
@@ -121,8 +116,14 @@ function registerDestroy(fn: () => void): void {
 export function setClient(configOrClient: ClientConfig | HttpClient, cache?: QueryCache): HttpClient {
   const isExternalClient = configOrClient instanceof HttpClient;
   const client = isExternalClient ? configOrClient : new HttpClient(configOrClient);
-  const ownedCache = cache ? null : createQueryCache();
-  const activeCache = cache ?? ownedCache ?? createQueryCache();
+  let activeCache: QueryCache;
+  let ownedCache: QueryCache | null = null;
+  if (cache) {
+    activeCache = cache;
+  } else {
+    ownedCache = createQueryCache();
+    activeCache = ownedCache;
+  }
   setContext(VERTEBRA_KEY, client);
   setContext(VERTEBRA_CACHE_KEY, activeCache);
   registerDestroy(() => {
@@ -169,16 +170,19 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
   let hasStoreSubscribers = false;
   const inputUnsubscribers: Array<() => void> = [];
 
+  const inputIsReadable = isReadable<TInput>(input);
+  const enabledIsReadable = isReadable<boolean>(options.enabled);
+
   const isEnabled = (): boolean => {
     if (destroyed) return false;
     if (options.enabled === undefined) return true;
-    if (isReadable<boolean>(options.enabled)) return latestEnabled;
-    return typeof options.enabled === "function" ? options.enabled() : options.enabled;
+    if (enabledIsReadable) return latestEnabled;
+    return typeof options.enabled === "function" ? options.enabled() : (options.enabled as boolean);
   };
 
   const resolveInput = (): TInput | undefined => {
-    if (isReadable<TInput>(input)) return latestInput;
-    return typeof input === "function" ? (input as () => TInput)() : input;
+    if (inputIsReadable) return latestInput;
+    return typeof input === "function" ? (input as () => TInput)() : (input as TInput | undefined);
   };
 
   const state = writable<SvelteQueryState<TOutput>>({ data: null, loading: false, error: null }, () => {
@@ -212,9 +216,9 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     controller.sync(resolveInput(), isEnabled(), hasStoreSubscribers);
   };
 
-  if (isReadable<TInput>(input)) {
+  if (inputIsReadable) {
     inputUnsubscribers.push(
-      input.subscribe((value) => {
+      (input as Readable<TInput>).subscribe((value) => {
         latestInput = value;
         if (initialized) {
           syncFromCurrent();
@@ -223,9 +227,9 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
     );
   }
 
-  if (isReadable<boolean>(options.enabled)) {
+  if (enabledIsReadable) {
     inputUnsubscribers.push(
-      options.enabled.subscribe((value) => {
+      (options.enabled as Readable<boolean>).subscribe((value) => {
         latestEnabled = value;
         if (initialized) {
           syncFromCurrent();
@@ -236,7 +240,7 @@ export function createQuery<TInput = unknown, TOutput = unknown>(
 
   initialized = true;
   if (isEnabled()) {
-    controller.sync(resolveInput(), true, true);
+    controller.sync(resolveInput(), true, hasStoreSubscribers);
   }
 
   const destroy = (): void => {
@@ -270,13 +274,24 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
   options: SvelteMutationOptions<TOutput> = {},
 ): SvelteMutationResult<TInput, TOutput> {
   const client = getClient();
+  const invalidatePattern = options.invalidatePattern;
+  const cache = invalidatePattern !== undefined && invalidatePattern !== false ? getQueryCache() : null;
   const state = writable<SvelteMutationState<TOutput>>({ data: null, loading: false, error: null });
 
   const controller = createMutationController<TInput, TOutput>({
     client,
     method,
     path,
-    options,
+    options: cache
+      ? {
+          ...options,
+          onCommitSuccess: () => {
+            if (invalidatePattern !== false) {
+              cache.invalidate(invalidatePattern);
+            }
+          },
+        }
+      : options,
     sink: {
       onLoading: () => state.update((prev) => ({ ...prev, loading: true, error: null })),
       onSuccess: (result) => state.set({ data: result, loading: false, error: null }),
@@ -294,6 +309,14 @@ export function createMutation<TInput = unknown, TOutput = unknown>(
     error: selectField(state, (current) => current.error),
     mutate: controller.mutate,
     reset: controller.reset,
+  };
+}
+
+/** Return a helper to manually invalidate query cache entries from Svelte context. */
+export function createInvalidateQueries(): (filter?: QueryFilter) => void {
+  const cache = getQueryCache();
+  return (filter?: QueryFilter) => {
+    cache.invalidate(filter);
   };
 }
 
@@ -332,13 +355,4 @@ export function createACP(client: ACPClient, handler: ACPUpdateHandler, signal?:
   return registerRealtimeDestroy(bindACP(client, () => handler, signal));
 }
 
-export {
-  type CacheEntry,
-  createQueryCache,
-  dehydrate,
-  type GetOrCreateOptions,
-  hydrate,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-};
+export * from "../internal/query_exports";

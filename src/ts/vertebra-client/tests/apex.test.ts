@@ -200,4 +200,18 @@ describe("ApexRegion, reactive islands, and offline sync outbox", () => {
     ]);
     expect(region.outbox.size).toBe(0);
   });
+
+  it("returns empty props for non-object data-props, avoids double-decoding entities, and rolls HLC cleanly", () => {
+    const islands = ApexRegion.parseIslands(
+      '<vertebra-island data-component="A" data-props="[1,2]"></vertebra-island>' +
+        '<vertebra-island data-component="B" data-props="{&quot;text&quot;:&quot;&amp;quot;&quot;}"></vertebra-island>',
+    );
+    expect(islands[0]?.props).toEqual({});
+    expect(islands[1]?.props).toEqual({ text: "&quot;" });
+
+    const outbox = new ApexOfflineOutbox();
+    const overflowWall = 0x1_0000_0000_0005;
+    const entry = outbox.enqueueItemMutation("R1", "P1_X", "v", { nowMs: overflowWall });
+    expect((entry.hlcTimestamp as bigint) >> 16n).toBe(BigInt(overflowWall) & 0x0000ffffffffffffn);
+  });
 });

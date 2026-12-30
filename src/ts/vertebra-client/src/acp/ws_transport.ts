@@ -1,7 +1,9 @@
 import { combineSignals, raceWithAbort } from "../internal/abort";
+import { WS_CLOSED, WS_OPEN } from "../internal/socket";
+import { rewriteUrlProtocol } from "../internal/url";
 import {
   appendQueryParameter,
-  rewriteUrlProtocol,
+  normalizeAllowedOrigins,
   startAbortScope,
   toAcpError,
   validateConnectTokenTarget,
@@ -12,8 +14,6 @@ import {
   type ACPClientOptions,
   type ACPWebSocketLike,
   JSONRPC_INTERNAL_ERROR,
-  WS_CLOSED,
-  WS_OPEN,
 } from "./types";
 
 export interface WebSocketTransportHost {
@@ -38,6 +38,7 @@ export class ACPWebSocketTransport {
   private ws: ACPWebSocketLike | null = null;
   private activeConnectCancel: ((error: ACPClientError) => void) | null = null;
   private tokenAbortController: AbortController | null = null;
+  private normalizedAllowedOrigins?: ReadonlySet<string>;
 
   constructor(private readonly host: WebSocketTransportHost) {}
 
@@ -100,23 +101,14 @@ export class ACPWebSocketTransport {
     }
   }
 
-  raceConnectWithAbort(connectPromise: Promise<void>, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
-      return Promise.reject(new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED }));
-    }
-    return raceWithAbort(connectPromise, signal).catch((error: unknown) => {
-      if (signal.aborted) {
-        throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
-      }
-      throw error;
-    });
-  }
-
   async openSocket(signal?: AbortSignal): Promise<void> {
     let targetUrl = this.host.url;
     if (this.host.connectToken !== undefined) {
+      if (this.host.allowedOrigins !== undefined && this.normalizedAllowedOrigins === undefined) {
+        this.normalizedAllowedOrigins = normalizeAllowedOrigins(this.host.allowedOrigins);
+      }
       targetUrl = validateConnectTokenTarget(targetUrl, {
-        allowedOrigins: this.host.allowedOrigins,
+        normalizedAllowedOrigins: this.normalizedAllowedOrigins,
         allowInsecureLoopback: this.host.allowInsecureLoopback,
       });
       const token = await this.resolveConnectToken(signal);
@@ -237,12 +229,22 @@ export class ACPWebSocketTransport {
       };
 
       socket.onerror = () => {
+        if (this.ws !== socket) {
+          return;
+        }
         const error = new ACPClientError("ACP WebSocket error", { code: ACP_REQUEST_CANCELLED });
+        this.detachSocketHandlers(socket);
         this.host.onSocketError(socket, error);
+        if (this.ws === socket) {
+          this.ws = null;
+        }
         finish(error);
       };
 
       socket.onclose = (event) => {
+        if (this.ws !== socket) {
+          return;
+        }
         const closeCode = typeof event.code === "number" ? event.code : 1006;
         const closeReason = typeof event.reason === "string" ? event.reason : "";
         const suffix = closeReason ? `: ${closeReason}` : "";
@@ -266,7 +268,6 @@ export class ACPWebSocketTransport {
     }
     const tokenController = new AbortController();
     this.tokenAbortController = tokenController;
-    const tokenPromise = Promise.resolve(this.host.connectToken());
     const { signal: combined, cleanup } = combineSignals(tokenController.signal, signal);
     try {
       if (this.host.isClosed() || tokenController.signal.aborted) {
@@ -275,6 +276,7 @@ export class ACPWebSocketTransport {
       if (signal?.aborted) {
         throw new ACPClientError("ACP WebSocket connection aborted", { code: ACP_REQUEST_CANCELLED });
       }
+      const tokenPromise = Promise.resolve(this.host.connectToken());
       return await raceWithAbort(tokenPromise, combined);
     } catch (error: unknown) {
       if (this.host.isClosed() || tokenController.signal.aborted) {

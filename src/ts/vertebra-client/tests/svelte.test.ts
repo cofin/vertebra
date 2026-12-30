@@ -516,4 +516,33 @@ describe("Svelte adapter", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
     query.destroy();
   });
+
+  it("defers QueryCache listener until subscribed and supports invalidatePattern and createInvalidateQueries", async () => {
+    const mockFetch = vi.mocked(fetch);
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ count: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ count: 2 }))
+      .mockResolvedValueOnce(jsonResponse({ count: 3 }));
+
+    const cache = svelteAdapter.createQueryCache();
+    const onKeyChangeSpy = vi.spyOn(cache, "onKeyChange");
+    svelteAdapter.setClient({ baseURL: "http://api.test", retry: { maxAttempts: 0 } }, cache);
+    const query = svelteAdapter.createQuery<undefined, { count: number }>("GET", "/items");
+    expect(onKeyChangeSpy).not.toHaveBeenCalled();
+
+    const unsub = query.subscribe(() => undefined);
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ count: 1 }));
+
+    const mutation = svelteAdapter.createMutation<{ name: string }, { ok: boolean }>("POST", "/items", {
+      invalidatePattern: "/items",
+    });
+    const invalidate = svelteAdapter.createInvalidateQueries();
+    await mutation.mutate({ name: "a" });
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ count: 2 }));
+    invalidate("/items");
+    await vi.waitFor(() => expect(get(query.data)).toEqual({ count: 3 }));
+    unsub();
+    query.destroy();
+  });
 });

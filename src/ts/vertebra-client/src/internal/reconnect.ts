@@ -19,7 +19,7 @@ export class ReconnectScheduler {
   schedule(onRetry: () => void): boolean {
     this.clearRetryTimer();
     this.clearStableTimer();
-    if (this.attempts >= this.maxAttempts) {
+    if (!(this.attempts < this.maxAttempts)) {
       return false;
     }
     const delay = computeBackoffDelay(this.attempts, this.baseDelayMs, this.maxDelayMs);
@@ -33,6 +33,7 @@ export class ReconnectScheduler {
 
   /** Record that the connection opened; attempts return to zero once it stays open for the stable period. */
   opened(): void {
+    this.clearRetryTimer();
     this.clearStableTimer();
     if (this.stableAfterMs <= 0) {
       this.attempts = 0;

@@ -1,8 +1,8 @@
 import { assertNotAborted } from "../internal/abort";
-import { cancelUnusedBody, dispatchWithSignal, isPlainObject } from "../internal/http";
-import { readSseEvents } from "../internal/sse_events";
+import { cancelUnusedBody, dispatchWithSignal, hasEventStreamMediaType, isPlainObject } from "../internal/http";
+import { isHttpProtocol } from "../internal/url";
 import { TraceContext } from "../telemetry";
-import { extractJsonRpcErrorObject, rpcIdentifier } from "./json";
+import { buildAgentHeaders, consumeRpcSse, rpcIdentifier, unwrapJsonRpcEnvelope } from "./json";
 
 export class A2AClientError extends Error {
   readonly status?: number;
@@ -50,12 +50,15 @@ const A2A_V03_METHODS = {
   SubscribeToTask: "tasks/resubscribe",
 } as const;
 
+const A2A_STREAM_VARIANT_FIELDS = ["task", "message", "statusUpdate", "artifactUpdate"] as const;
+const A2A_MESSAGE_VARIANT_FIELDS = ["task", "message"] as const;
+
 type A2AMethod = keyof typeof A2A_V03_METHODS;
 type A2ABinding = "JSONRPC" | "HTTP+JSON";
 
 function a2aHttpEndpoint(value: string, base: string | undefined): string {
   const url = new URL(value, base);
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
+  if (!isHttpProtocol(url.protocol)) {
     throw new TypeError("A2A endpoint must use HTTP or HTTPS");
   }
   return url.href;
@@ -92,32 +95,32 @@ function a2aOfficialMessage(input: A2AMessageInput): Record<string, unknown> {
 }
 
 function a2aRpcResult(envelope: unknown, id: string, v03: boolean, status?: number): unknown {
-  if (!isPlainObject(envelope) || (!v03 && envelope.jsonrpc !== "2.0")) {
-    throw new A2AClientError("Invalid A2A JSON-RPC response", { status });
+  const parsed = unwrapJsonRpcEnvelope(envelope, { requireVersion2: !v03, expectedId: v03 ? undefined : id });
+  if (parsed.kind === "ok") return parsed.result;
+  if (parsed.kind === "error") {
+    throw new A2AClientError("A2A JSON-RPC error", { status, code: parsed.error.code, data: parsed.error.data });
   }
-  if ("error" in envelope) {
-    if (!v03 && envelope.id != null && envelope.id !== id) {
-      throw new A2AClientError("A2A JSON-RPC response ID mismatch", { status });
-    }
-    const err = extractJsonRpcErrorObject(envelope.error);
-    if (!err || "result" in envelope) {
-      throw new A2AClientError("Invalid A2A JSON-RPC error", { status });
-    }
-    throw new A2AClientError("A2A JSON-RPC error", { status, code: err.code, data: err.data });
-  }
-  if (!v03 && envelope.id !== id) {
+  if (parsed.reason === "id") {
     throw new A2AClientError("A2A JSON-RPC response ID mismatch", { status });
   }
-  if (!("result" in envelope)) {
-    throw new A2AClientError("Invalid A2A JSON-RPC response", { status });
+  if (parsed.reason === "error") {
+    throw new A2AClientError("Invalid A2A JSON-RPC error", { status });
   }
-  return envelope.result;
+  throw new A2AClientError("Invalid A2A JSON-RPC response", { status });
 }
 
 function a2aVariant(value: unknown, fields: readonly string[], status?: number): Record<string, unknown> {
   if (!isPlainObject(value)) throw new A2AClientError("Invalid A2A response result", { status });
-  const variants = fields.filter((field) => field in value);
-  const variant = variants.length === 1 && variants[0] !== undefined ? value[variants[0]] : undefined;
+  let foundKey: string | undefined;
+  let count = 0;
+  for (const field of fields) {
+    if (field in value) {
+      count += 1;
+      if (count > 1) break;
+      foundKey = field;
+    }
+  }
+  const variant = count === 1 && foundKey !== undefined ? value[foundKey] : undefined;
   if (!isPlainObject(variant)) throw new A2AClientError("Invalid A2A response result", { status });
   return variant;
 }
@@ -178,20 +181,24 @@ export class A2AClient {
       : undefined;
   }
 
-  private async buildHeaders(extra: Record<string, string>, includeTrace = true): Promise<Headers> {
+  private async buildHeaders(extra: Record<string, string>, includeTrace = true): Promise<Record<string, string>> {
     assertNotAborted(this.signal);
-    const headers = new Headers(this.configuredHeaders);
-    const token = await this.tokenProvider?.();
-    assertNotAborted(this.signal);
-    if (token) headers.set("authorization", `Bearer ${token}`);
+    let traceparent: string | undefined;
+    let tracestate: string | undefined;
     if (includeTrace) {
-      const traceparent = TraceContext.formatChild(this.traceContext);
-      headers.set("traceparent", traceparent);
+      traceparent = TraceContext.formatChild(this.traceContext);
       if (this.traceContext?.traceState && traceparent.slice(3, 35) === this.traceContext.traceId) {
-        headers.set("tracestate", this.traceContext.traceState);
+        tracestate = this.traceContext.traceState;
       }
     }
-    for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+    const headers = await buildAgentHeaders({
+      baseHeaders: this.configuredHeaders,
+      extraHeaders: extra,
+      tokenProvider: this.tokenProvider,
+      traceparent,
+      tracestate,
+    });
+    assertNotAborted(this.signal);
     return headers;
   }
 
@@ -225,6 +232,7 @@ export class A2AClient {
     const resp = await this.dispatch(cardUrl, { method: "GET", headers });
 
     if (resp.status === 304 && this.cachedCard) {
+      cancelUnusedBody(resp);
       return this.cachedCard;
     }
 
@@ -362,71 +370,57 @@ export class A2AClient {
   ): Promise<void> {
     const headers: Record<string, string> = { accept: "text/event-stream" };
     if (lastEventId) headers["last-event-id"] = lastEventId;
+    let response: Response;
+    let id = "";
     if (this.useHttpJson) {
       const path =
         method === "SendStreamingMessage"
           ? "/message:stream"
           : `/tasks/${encodeURIComponent(String(params.id ?? ""))}:subscribe`;
-      const response = await this.requestRest(
-        path,
-        "POST",
-        method === "SendStreamingMessage" ? params : undefined,
-        headers,
-      );
-      if (!response.ok || !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+      response = await this.requestRest(path, "POST", method === "SendStreamingMessage" ? params : undefined, headers);
+      if (!response.ok || !hasEventStreamMediaType(response.headers.get("content-type"))) {
         await this.parseRestResponse(response);
         throw new A2AClientError("A2A streaming response requires text/event-stream", { status: response.status });
       }
-      await readSseEvents(
-        response,
-        (raw, eventName) => {
-          let payload: unknown;
-          try {
-            payload = JSON.parse(raw);
-          } catch {
-            throw new A2AClientError("Invalid A2A stream payload", { status: response.status });
-          }
+    } else {
+      const rpc = await this.postJsonRpc(method, params, headers);
+      response = rpc.response;
+      id = rpc.id;
+      if (!response.ok || !hasEventStreamMediaType(response.headers.get("content-type"))) {
+        await this.responseResult(response, id);
+        throw new A2AClientError("A2A streaming response requires text/event-stream", { status: response.status });
+      }
+    }
+
+    const useHttpJson = this.useHttpJson;
+    await consumeRpcSse(
+      response,
+      (payload, eventName) => {
+        if (useHttpJson) {
           if (eventName === "error") {
             const code = isPlainObject(payload) && typeof payload.code === "number" ? payload.code : undefined;
             const data = isPlainObject(payload) && "data" in payload ? payload.data : undefined;
             throw new A2AClientError("A2A stream reported an error", { status: response.status, code, data });
           }
-          if (!this.v03) a2aVariant(payload, ["task", "message", "statusUpdate", "artifactUpdate"], response.status);
+          if (!this.v03) a2aVariant(payload, A2A_STREAM_VARIANT_FIELDS, response.status);
           onEvent(payload);
           return false;
-        },
-        { signal: this.signal },
-      );
-      return;
-    }
-
-    const { response, id } = await this.postJsonRpc(method, params, headers);
-    if (!response.ok || !response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-      await this.responseResult(response, id);
-      throw new A2AClientError("A2A streaming response requires text/event-stream", { status: response.status });
-    }
-    const dispatched = await readSseEvents(
-      response,
-      (raw, eventName) => {
-        let envelope: unknown;
-        try {
-          envelope = JSON.parse(raw);
-        } catch {
-          throw new A2AClientError("Invalid A2A stream payload", { status: response.status });
         }
-        const result = a2aRpcResult(envelope, id, this.v03, response.status);
+        const result = a2aRpcResult(payload, id, this.v03, response.status);
         if (eventName === "error") {
           throw new A2AClientError("A2A stream reported an error", { status: response.status });
         }
-        if (!this.v03) a2aVariant(result, ["task", "message", "statusUpdate", "artifactUpdate"], response.status);
-        onEvent(this.v03 ? envelope : result);
+        if (!this.v03) a2aVariant(result, A2A_STREAM_VARIANT_FIELDS, response.status);
+        onEvent(this.v03 ? payload : result);
         return false;
       },
-      { signal: this.signal },
+      {
+        signal: this.signal,
+        allowEmpty: useHttpJson,
+        parseError: () => new A2AClientError("Invalid A2A stream payload", { status: response.status }),
+        emptyError: () => new A2AClientError("A2A stream ended without response events", { status: response.status }),
+      },
     );
-    if (dispatched === 0) {
-      throw new A2AClientError("A2A stream ended without response events", { status: response.status });
-    }
   }
 
   async sendMessage(message: A2AMessageInput, configuration: Record<string, unknown> = {}): Promise<unknown> {
@@ -437,11 +431,11 @@ export class A2AClient {
     if (this.useHttpJson) {
       const response = await this.requestRest("/message:send", "POST", params);
       const result = await this.parseRestResponse(response);
-      return this.v03 ? result : a2aVariant(result, ["task", "message"], response.status);
+      return this.v03 ? result : a2aVariant(result, A2A_MESSAGE_VARIANT_FIELDS, response.status);
     }
     const { response, id } = await this.postJsonRpc("SendMessage", params);
     const result = await this.responseResult(response, id);
-    return this.v03 ? result : a2aVariant(result, ["task", "message"], response.status);
+    return this.v03 ? result : a2aVariant(result, A2A_MESSAGE_VARIANT_FIELDS, response.status);
   }
 
   async streamMessage(message: A2AMessageInput, onEvent: (event: unknown) => void): Promise<void> {

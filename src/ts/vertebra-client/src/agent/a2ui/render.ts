@@ -1,13 +1,7 @@
-import { isPlainObject } from "../../internal/http";
-import { isSingleSlashRelative } from "../../internal/url";
+import { isPlainObject, isSafeKey } from "../../internal/http";
+import { isSingleSlashRelative, parseHttpUrl } from "../../internal/url";
 import { resolveA2UIBinding } from "./pointer";
-import {
-  type A2UIComponent,
-  type A2UIRenderNode,
-  type A2UISurfaceState,
-  FORBIDDEN_PATH_KEYS,
-  STRUCTURAL_COMPONENT_KEYS,
-} from "./types";
+import { type A2UIComponent, type A2UIRenderNode, type A2UISurfaceState, STRUCTURAL_COMPONENT_KEYS } from "./types";
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   "&": "&amp;",
@@ -85,7 +79,7 @@ function projectComponentNode(
 
   const props: Record<string, unknown> = {};
   for (const [key, rawValue] of Object.entries(component)) {
-    if (STRUCTURAL_COMPONENT_KEYS.has(key) || FORBIDDEN_PATH_KEYS.has(key)) {
+    if (STRUCTURAL_COMPONENT_KEYS.has(key) || !isSafeKey(key)) {
       continue;
     }
     const resolved = resolveA2UIBinding(rawValue, surface.dataModel);
@@ -138,15 +132,8 @@ function sanitizeUrl(raw: unknown): string | null {
   if (isSingleSlashRelative(trimmed) || trimmed.startsWith("#")) {
     return trimmed;
   }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.toString();
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  const parsed = parseHttpUrl(trimmed);
+  return parsed !== null ? parsed.toString() : null;
 }
 
 function renderTableHtml(node: A2UIRenderNode, baseAttrs: string): string {

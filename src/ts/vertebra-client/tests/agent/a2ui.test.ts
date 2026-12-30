@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   A2UI_BASIC_CATALOG_ID,
   A2UI_PROTOCOL_VERSION,
+  A2UI_STANDARD_CATALOG_IDS,
   type A2UIError,
   type A2UIMessage,
   A2UISurfaceStore,
@@ -14,9 +15,30 @@ import {
   resolveA2UIBinding,
   resolveA2UIPointer,
 } from "../../src/agent/a2ui";
-import { deleteAtPointer, upsertAtPointer } from "../../src/agent/a2ui/pointer";
+import { applyPointerUpdate } from "../../src/agent/a2ui/pointer";
+
+function deleteAtPointer(
+  root: Readonly<Record<string, unknown>>,
+  segments: readonly string[],
+): Record<string, unknown> {
+  const outcome = applyPointerUpdate(root, segments, undefined, "delete");
+  return outcome.ok ? outcome.dataModel : (root as Record<string, unknown>);
+}
+
+function upsertAtPointer(
+  root: Readonly<Record<string, unknown>>,
+  segments: readonly string[],
+  value: unknown,
+  mode: "replace" | "merge",
+): Record<string, unknown> {
+  const outcome = applyPointerUpdate(root, segments, value, mode);
+  return outcome.ok ? outcome.dataModel : (root as Record<string, unknown>);
+}
 
 describe("A2UI structural sharing", () => {
+  it("keeps every standard catalog ID unique", () => {
+    expect(new Set(A2UI_STANDARD_CATALOG_IDS).size).toBe(A2UI_STANDARD_CATALOG_IDS.length);
+  });
   it("copies only the path and detaches incoming payloads in replace and merge modes", () => {
     const state = { a: { b: { c: 1, keep: {} }, sibling: {} }, unrelated: {} };
     const payload = { child: [4] };

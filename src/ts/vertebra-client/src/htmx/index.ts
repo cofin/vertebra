@@ -63,12 +63,6 @@ function targetHasFormEncoding(elt: unknown): boolean {
   return false;
 }
 
-function hasFormHeader(headers: Record<string, string>): boolean {
-  return Object.entries(headers).some(
-    ([key, value]) => key.toLowerCase() === "content-type" && isFormContentType(value),
-  );
-}
-
 function isFormDataBody(detail: Record<string, unknown>): boolean {
   if (typeof FormData === "undefined") {
     return false;
@@ -76,22 +70,41 @@ function isFormDataBody(detail: Record<string, unknown>): boolean {
   return detail.parameters instanceof FormData || detail.formData instanceof FormData;
 }
 
-function hasFormEncoding(
-  detail: Record<string, unknown>,
-  headers: Record<string, string>,
-  target: EventTarget | null,
-): boolean {
-  return (
-    isFormDataBody(detail) ||
-    hasFormHeader(headers) ||
-    isFormContentType(detail.encoding) ||
-    targetHasFormEncoding(detail.elt ?? target)
-  );
+function hasFormEncoding(detail: Record<string, unknown>, target: EventTarget | null): boolean {
+  return isFormDataBody(detail) || isFormContentType(detail.encoding) || targetHasFormEncoding(detail.elt ?? target);
 }
 
-function hasHeaderCaseInsensitive(headers: Record<string, string>, headerName: string): boolean {
-  const lowerTarget = headerName.toLowerCase();
-  return Object.keys(headers).some((key) => key.toLowerCase() === lowerTarget);
+interface HeaderWriter {
+  has(lowerName: string, rawName?: string): boolean;
+  set(name: string, value: string, lowerName?: string): void;
+}
+
+function createHeaderWriter(rawHeaders: object): HeaderWriter | null {
+  if (Array.isArray(rawHeaders)) {
+    return null;
+  }
+  if (typeof Headers !== "undefined" && rawHeaders instanceof Headers) {
+    return {
+      has: (lowerName, rawName) => rawHeaders.has(rawName ?? lowerName),
+      set: (name, value) => rawHeaders.set(name, value),
+    };
+  }
+  const record = rawHeaders as Record<string, string>;
+  let present: Set<string> | null = null;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      present ??= new Set<string>();
+      present.add(key.toLowerCase());
+    }
+  }
+  return {
+    has: (lowerName) => Boolean(present?.has(lowerName)),
+    set: (name, value, lowerName) => {
+      record[name] = value;
+      present ??= new Set<string>();
+      present.add(lowerName ?? name.toLowerCase());
+    },
+  };
 }
 
 function resolveBaseUrlOrigin(baseURL: string | undefined): string | null {
@@ -151,29 +164,30 @@ function resolveHeaderTrustedOrigins(config: HtmxConfig): readonly string[] | un
 }
 
 function applyHtmxCsrfHeader(
-  config: HtmxConfig,
+  csrfOptions: CsrfFetchOptions,
+  csrfTrustedOrigins: readonly string[] | undefined,
+  headerName: string,
+  lowerHeaderName: string,
   target: string | null,
   currentOrigin: string | undefined,
-  headers: Record<string, string>,
+  headers: HeaderWriter,
   verb: string,
 ): void {
-  if (config.csrf === false || verb === "" || target === null) {
+  if (verb === "" || target === null) {
     return;
   }
-  const csrfOptions: CsrfFetchOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : {};
   if (isSafeMethod(verb, csrfOptions.safeMethods)) {
     return;
   }
-  if (!isTrustedOrigin(target, csrfOptions.trustedOrigins, csrfOptions.currentOrigin ?? currentOrigin)) {
+  if (!isTrustedOrigin(target, csrfTrustedOrigins, csrfOptions.currentOrigin ?? currentOrigin)) {
     return;
   }
-  const headerName = csrfOptions.headerName ?? DEFAULT_CSRF_HEADER_NAME;
-  if (hasHeaderCaseInsensitive(headers, headerName)) {
+  if (headers.has(lowerHeaderName, headerName)) {
     return;
   }
   const resolvedToken = csrfOptions.token !== undefined ? csrfOptions.token : getCsrfToken(csrfOptions);
   if (resolvedToken !== null && resolvedToken !== "") {
-    headers[headerName] = resolvedToken;
+    headers.set(headerName, resolvedToken, lowerHeaderName);
   }
 }
 
@@ -193,7 +207,35 @@ export function initHtmx(config: HtmxConfig): () => void {
 
   const doc = document;
   const headerTrustedOrigins = resolveHeaderTrustedOrigins(config);
+  const csrfEnabled = config.csrf !== false;
+  const csrfOptions: CsrfFetchOptions = typeof config.csrf === "object" && config.csrf !== null ? config.csrf : {};
+  const baseOrigin = resolveBaseUrlOrigin(config.baseURL);
+  const csrfTrustedOrigins = csrfOptions.trustedOrigins ?? (baseOrigin !== null ? [baseOrigin] : undefined);
+  const csrfHeaderName = csrfOptions.headerName ?? DEFAULT_CSRF_HEADER_NAME;
+  const csrfLowerHeaderName = csrfHeaderName.toLowerCase();
+  const configuredHeaders = config.headers
+    ? Object.entries(config.headers).map(([key, value]) => [key, value, key.toLowerCase()] as const)
+    : null;
+  const needsTarget = (configuredHeaders !== null && configuredHeaders.length > 0) || csrfEnabled;
   let disposed = false;
+
+  const applyConfiguredHeaders = (
+    headers: HeaderWriter,
+    target: string | null,
+    docOrigin: string | undefined,
+  ): void => {
+    if (!configuredHeaders || configuredHeaders.length === 0 || target === null) {
+      return;
+    }
+    if (!isTrustedOrigin(target, headerTrustedOrigins, docOrigin)) {
+      return;
+    }
+    for (const [key, value, lower] of configuredHeaders) {
+      if (!headers.has(lower, key)) {
+        headers.set(key, value, lower);
+      }
+    }
+  };
 
   const onConfigRequest = (event: Event): void => {
     if (!("detail" in event) || typeof event.detail !== "object" || event.detail === null) {
@@ -203,30 +245,38 @@ export function initHtmx(config: HtmxConfig): () => void {
     if (typeof detail.headers !== "object" || detail.headers === null) {
       return;
     }
-    const headers = detail.headers as Record<string, string>;
-    const docBase = resolveDocumentBase(doc);
-    const target = resolveRequestTarget(detail.path, docBase);
-
-    if (config.headers && target !== null && isTrustedOrigin(target, headerTrustedOrigins, docBase?.origin)) {
-      for (const [key, value] of Object.entries(config.headers)) {
-        if (!hasHeaderCaseInsensitive(headers, key)) {
-          headers[key] = value;
-        }
-      }
+    const headers = createHeaderWriter(detail.headers);
+    if (headers === null) {
+      return;
     }
+    const docBase = needsTarget ? resolveDocumentBase(doc) : null;
+    const target = needsTarget ? resolveRequestTarget(detail.path, docBase) : null;
+
+    applyConfiguredHeaders(headers, target, docBase?.origin);
 
     const rawVerb =
       typeof detail.verb === "string" ? detail.verb : typeof detail.method === "string" ? detail.method : "";
     const verb = rawVerb.toUpperCase();
     if (
       BODY_METHODS.has(verb) &&
-      !hasHeaderCaseInsensitive(headers, "content-type") &&
-      !hasFormEncoding(detail, headers, event.target)
+      !headers.has("content-type", "Content-Type") &&
+      !hasFormEncoding(detail, event.target)
     ) {
-      headers["Content-Type"] = "application/json";
+      headers.set("Content-Type", "application/json", "content-type");
     }
 
-    applyHtmxCsrfHeader(config, target, docBase?.origin, headers, verb);
+    if (csrfEnabled) {
+      applyHtmxCsrfHeader(
+        csrfOptions,
+        csrfTrustedOrigins,
+        csrfHeaderName,
+        csrfLowerHeaderName,
+        target,
+        docBase?.origin,
+        headers,
+        verb,
+      );
+    }
   };
 
   const onResponseError = (event: Event): void => {

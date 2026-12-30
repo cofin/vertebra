@@ -14,18 +14,10 @@ import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
 import { HttpClient } from "../client/client";
 import type { ClientCallOptions, ClientConfig } from "../client/types";
-import { forwardAbort } from "../internal/abort";
+import { abortError, forwardAbort } from "../internal/abort";
 import { pickCallOptions } from "../internal/call_options";
-import {
-  type CacheEntry,
-  createQueryCache,
-  type GetOrCreateOptions,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-} from "../internal/query_cache";
+import { createQueryCache, QueryCache, type QueryFilter } from "../internal/query_cache";
 import { createMutationController, type MutationController } from "../internal/query_controller";
-import { dehydrate, hydrate } from "../internal/query_transfer";
 import { bindACP, bindLiveState, bindSse, bindSubscription, type RealtimeDisposer } from "../internal/realtime_binding";
 import type { LiveStateClient } from "../live/index";
 import type { SseClient, SseEventHandler } from "../sse";
@@ -45,10 +37,15 @@ const queryConsumers = new WeakMap<Promise<unknown>, Map<AbortSignal | undefined
 function suspenseConsumer(
   cache: QueryCache,
   key: string,
+  staleTime: number,
   signal: AbortSignal | undefined,
   load: (signal: AbortSignal) => Promise<unknown>,
 ): QueryConsumer {
-  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  if (signal?.aborted) throw signal.reason ?? abortError();
+  const cached = cache.get(key, staleTime);
+  if (cached?.settledPromise) {
+    return { promise: cached.settledPromise, subscribe: () => noopUnsubscribe };
+  }
   const pending = cache.pendingPromise(key);
   const existing = pending && queryConsumers.get(pending)?.get(signal);
   if (existing) return existing;
@@ -104,6 +101,7 @@ export interface ClientProviderProps {
 
 export interface UseQueryOptions extends ClientCallOptions {
   enabled?: boolean;
+  /** Milliseconds before a settled entry is considered stale. Values `<= 0` stay epoch-stable until invalidated. */
   staleTime?: number;
 }
 
@@ -116,7 +114,14 @@ export interface UseMutationOptions<TOutput = unknown> extends ClientCallOptions
 export function ClientProvider({ config, cache, children }: ClientProviderProps) {
   const isExternalClient = config instanceof HttpClient;
   const configObj = isExternalClient ? undefined : config;
-  const configKey = configObj ? QueryCache.stableKey("CLIENT", "", configObj) : "";
+  const configKeyRef = useRef<{ config: ClientConfig | undefined; key: string }>({ config: undefined, key: "" });
+  if (configObj !== configKeyRef.current.config) {
+    configKeyRef.current = {
+      config: configObj,
+      key: configObj ? QueryCache.stableKey("CLIENT", "", configObj) : "",
+    };
+  }
+  const configKey = configKeyRef.current.key;
   const client = useMemo(
     () => (isExternalClient ? config : new HttpClient(config)),
     [
@@ -137,8 +142,13 @@ export function ClientProvider({ config, cache, children }: ClientProviderProps)
       configObj?.wsOptions?.binaryHeartbeat,
     ],
   );
-  const ownedCache = useMemo(() => (cache ? null : createQueryCache()), [cache, client]);
-  const activeCache = cache ?? ownedCache ?? createQueryCache();
+  const { activeCache, ownedCache } = useMemo(() => {
+    if (cache) {
+      return { activeCache: cache, ownedCache: null as QueryCache | null };
+    }
+    const created = createQueryCache();
+    return { activeCache: created, ownedCache: created as QueryCache | null };
+  }, [cache, client]);
 
   useEffect(() => {
     return () => {
@@ -200,9 +210,15 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const retry = options?.retry;
   const retryUnauthorized = options?.retryUnauthorized;
   const requireBearer = options?.requireBearer;
-  const headersKey = headers ? QueryCache.stableKey("HEADERS", "", headers) : "";
 
-  const key = enabled ? QueryCache.requestKey(method, path, input, { headers, requireBearer }) : "";
+  const key = enabled
+    ? QueryCache.requestKey(
+        method,
+        path,
+        input,
+        headers !== undefined || requireBearer ? { headers, requireBearer } : undefined,
+      )
+    : "";
   const subscribe = useCallback(
     (onStoreChange: () => void) => (enabled ? cache.onKeyChange(key, onStoreChange) : noopUnsubscribe),
     [cache, enabled, key],
@@ -221,7 +237,7 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
   const consumer = useMemo(() => {
     if (!enabled) return null;
     const callOptions = pickCallOptions({ headers, timeout, retry, retryUnauthorized, requireBearer });
-    return suspenseConsumer(cache, key, signal, (consumerSignal) =>
+    return suspenseConsumer(cache, key, staleTime, signal, (consumerSignal) =>
       cache.getOrCreate<TOutput>(
         key,
         staleTime,
@@ -241,7 +257,6 @@ export function useQuery<TInput = unknown, TOutput = unknown>(
     retry,
     retryUnauthorized,
     requireBearer,
-    headersKey,
     key,
     version,
   ]);
@@ -451,13 +466,4 @@ export function useACP(client: ACPClient, handler: ACPUpdateHandler, signal?: Ab
   return useRealtimeBinding(client, undefined, handler, signal, (getHandler) => bindACP(client, getHandler, signal));
 }
 
-export {
-  type CacheEntry,
-  createQueryCache,
-  dehydrate,
-  type GetOrCreateOptions,
-  hydrate,
-  QueryCache,
-  type QueryCacheOptions,
-  type QueryFilter,
-};
+export * from "../internal/query_exports";

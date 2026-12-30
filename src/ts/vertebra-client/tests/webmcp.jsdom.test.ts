@@ -391,4 +391,57 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     await vi.waitFor(() => expect(h2.errors).toHaveLength(1));
     expect(h2.errors[0]?.name).toBe("delete_item");
   });
+
+  it("handles null manifest without crashing on 'in', ignores credentialed or path-bearing trustedOrigins, and handles abort during async registerTool", async () => {
+    const ctx = { registerTool: vi.fn(), unregisterTool: vi.fn() };
+    const fetchedHandle = await registerWebMCPTools(null as unknown as WebMCPManifest, { modelContext: ctx });
+    expect(fetchedHandle.tools.map((t) => t.name)).toEqual(["delete_item"]);
+    fetchedHandle.dispose();
+
+    const seenSecrets: Array<string | null> = [];
+    const customFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenSecrets.push(
+        new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("x-secret"),
+      );
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      const parsed = JSON.parse(rawBody) as { id?: unknown };
+      return Response.json({
+        jsonrpc: "2.0",
+        id: parsed.id ?? 1,
+        result: { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: {}, content: [] },
+      });
+    });
+    const crossHandle = await registerWebMCPTools(
+      { ...MANIFEST, mcpEndpoint: "https://api.example.com/mcp" },
+      {
+        modelContext: ctx,
+        fetchImpl: customFetch,
+        headers: { "X-Secret": "s3cr3t" },
+        trustedOrigins: ["https://user:pass@api.example.com", "https://api.example.com/subpath"],
+      },
+    );
+    await crossHandle.tools[0]?.execute({});
+    expect(seenSecrets.every((v) => v === null)).toBe(true);
+    crossHandle.dispose();
+
+    let resolveRegister: (() => void) | undefined;
+    const unregister = vi.fn();
+    const abortCtrl = new AbortController();
+    const asyncCtx = {
+      registerTool: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRegister = resolve;
+          }),
+      ),
+      unregisterTool: unregister,
+    };
+    const pending = registerWebMCPTools(MANIFEST, { modelContext: asyncCtx, signal: abortCtrl.signal });
+    await vi.waitFor(() => expect(asyncCtx.registerTool).toHaveBeenCalledTimes(1));
+    abortCtrl.abort();
+    resolveRegister?.();
+    const handle = await pending;
+    expect(handle.tools).toEqual([]);
+    expect(unregister).toHaveBeenCalledWith("delete_item");
+  });
 });
