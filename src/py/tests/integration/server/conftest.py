@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Generator, Iterator, Mapping
 from pathlib import Path
@@ -473,12 +474,52 @@ def _wait_for_health(port: int, proc: subprocess.Popen[str]) -> bool:
     return False
 
 
+class _WorkerPortAllocator:
+    """Allocate localhost TCP ports from disjoint per-xdist-worker bands outside OS ephemeral ranges."""
+
+    _RANGE_START = 16000
+    _PORTS_PER_WORKER = 256
+    _WORKER_BAND_COUNT = 40
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._offset = 0
+
+    def reserve(self) -> int:
+        """Bind and release the next unused port in this worker's disjoint band."""
+        base = self._worker_base()
+        with self._lock:
+            start_offset = self._offset
+            for step in range(self._PORTS_PER_WORKER):
+                offset = (start_offset + step) % self._PORTS_PER_WORKER
+                candidate = base + offset
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    try:
+                        sock.bind(("127.0.0.1", candidate))
+                    except OSError:
+                        continue
+                    self._offset = (offset + 1) % self._PORTS_PER_WORKER
+                    return candidate
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    @classmethod
+    def _worker_base(cls) -> int:
+        worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+        if worker.startswith("gw") and worker[2:].isdigit():
+            band = int(worker[2:]) % cls._WORKER_BAND_COUNT
+        else:
+            band = os.getpid() % cls._WORKER_BAND_COUNT
+        return cls._RANGE_START + band * cls._PORTS_PER_WORKER
+
+
+_PORT_ALLOCATOR = _WorkerPortAllocator()
+
+
 def _reserve_ephemeral_port() -> int:
-    """Reserve and release an ephemeral localhost TCP port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    """Reserve and release a free localhost TCP port from this worker's disjoint port band."""
+    return _PORT_ALLOCATOR.reserve()
 
 
 def _probe_health_nonblocking(

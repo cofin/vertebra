@@ -226,6 +226,55 @@ async def test_embedding_broker_bulk_preemption_for_interactive_query() -> None:
     assert completion_order[0] == "interactive"
 
 
+async def test_embedding_broker_bulk_waits_for_inflight_interactive_flush() -> None:
+    """Verify bulk submit_batch waits when _flush_loop already popped pending and is mid-inference."""
+    completion_order: list[str] = []
+    loop = asyncio.get_running_loop()
+    first_chunk_entered = asyncio.Event()
+    interactive_entered = threading.Event()
+    allow_interactive_finish = threading.Event()
+    blocked_once = False
+
+    def coordinated_backend(texts: list[str], dims: int) -> list[list[float]]:
+        nonlocal blocked_once
+        if texts == ["interactive-query"]:
+            interactive_entered.set()
+            allow_interactive_finish.wait(timeout=2.0)
+        elif not blocked_once:
+            blocked_once = True
+            loop.call_soon_threadsafe(first_chunk_entered.set)
+            interactive_entered.wait(timeout=2.0)
+            loop.call_soon_threadsafe(loop.call_later, 0.05, allow_interactive_finish.set)
+        return [[float(i + 1), 1.0, 0.0, 0.0][:dims] for i in range(len(texts))]
+
+    broker = EmbeddingBroker(
+        backend_fn=coordinated_backend,
+        dimensions=4,
+        config=EmbeddingBrokerConfig(
+            max_batch_requests=16,
+            max_batch_tokens=4096,
+            coalesce_window_ms=0.0,
+            bulk_chunk_size=2,
+            isolate_gil_subprocess=False,
+        ),
+    )
+
+    async def run_bulk() -> VectorBatchView:
+        res = await broker.submit_batch([f"doc-{i}" for i in range(8)])
+        completion_order.append("bulk")
+        return res
+
+    async def run_interactive() -> None:
+        await first_chunk_entered.wait()
+        v = await broker.submit_single("interactive-query")
+        assert v.dimensions == 4
+        completion_order.append("interactive")
+
+    bulk_batch, _ = await asyncio.gather(run_bulk(), run_interactive())
+    assert bulk_batch.count == 8
+    assert completion_order == ["interactive", "bulk"]
+
+
 @pytest.mark.parametrize("coalesce_ms", [5000.0, 1000.0])
 async def test_embedding_broker_concurrent_batches_and_close_wakes_waiters(coalesce_ms: float) -> None:
     """Concurrent batches synchronize via asyncio.Event barriers and close() wakes blocked waiters immediately."""

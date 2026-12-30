@@ -156,21 +156,16 @@ class EmbeddingBroker:
         chunk_size = max(1, self._config.bulk_chunk_size)
         all_rows: list[list[float]] = [[] for _ in range(len(text_list))]
         for offset in range(0, len(text_list), chunk_size):
-            if state.pending:
-                await self._drain_pending_once(state)
+            await self._yield_to_interactive(state)
             await asyncio.sleep(0)
-            if state.pending:
-                await self._drain_pending_once(state)
+            await self._yield_to_interactive(state)
 
             chunk_texts = text_list[offset : offset + chunk_size]
             chunk_rows = await asyncio.to_thread(self._execute_length_sorted_rows, chunk_texts)
             for rel_idx, row in enumerate(chunk_rows):
                 all_rows[offset + rel_idx] = row
             await asyncio.sleep(0)
-            if state.pending:
-                if state.wakeup_event is not None:
-                    state.wakeup_event.set()
-                await self._drain_pending_once(state)
+            await self._yield_to_interactive(state)
 
         return VectorBatchView.from_f32_rows(all_rows, normalize=True)
 
@@ -346,7 +341,11 @@ class EmbeddingBroker:
             self._prune_closed_loops_locked(target_loop)
             state = self._loop_states.get(target_loop)
             if state is None:
-                state = _BrokerLoopState(pending=deque(), subprocess_lock=asyncio.Lock())
+                state = _BrokerLoopState(
+                    pending=deque(),
+                    subprocess_lock=asyncio.Lock(),
+                    drain_lock=asyncio.Lock(),
+                )
                 self._loop_states[target_loop] = state
                 weakref.finalize(target_loop, self._terminate_state_ref, weakref.ref(state))
             return state
@@ -382,39 +381,48 @@ class EmbeddingBroker:
                 state.flush_task = None
                 state.wakeup_event = None
 
+    async def _yield_to_interactive(self, state: "_BrokerLoopState") -> None:
+        """Wait for any in-flight interactive drain and service one queued batch before continuing bulk chunks."""
+        if state.pending or state.drain_lock.locked():
+            if state.wakeup_event is not None:
+                state.wakeup_event.set()
+            await self._drain_pending_once(state)
+            await asyncio.sleep(0)
+
     async def _drain_pending_once(self, state: "_BrokerLoopState") -> None:
         """Drain one token-budgeted batch of singular requests and resolve their futures."""
-        if not state.pending:
-            return
-        batch_items: list[_QueuedBrokerRequest] = []
-        token_sum = 0
-        while state.pending and len(batch_items) < self._config.max_batch_requests:
-            nxt = state.pending[0]
-            if batch_items and token_sum + nxt.estimated_tokens > self._config.max_batch_tokens:
-                break
-            token_sum += nxt.estimated_tokens
-            batch_items.append(state.pending.popleft())
+        async with state.drain_lock:
+            if not state.pending:
+                return
+            batch_items: list[_QueuedBrokerRequest] = []
+            token_sum = 0
+            while state.pending and len(batch_items) < self._config.max_batch_requests:
+                nxt = state.pending[0]
+                if batch_items and token_sum + nxt.estimated_tokens > self._config.max_batch_tokens:
+                    break
+                token_sum += nxt.estimated_tokens
+                batch_items.append(state.pending.popleft())
 
-        texts = [item.text for item in batch_items]
-        try:
-            if self.should_quarantine_subprocess():
-                batch_view = await self.submit_batch_in_subprocess(texts)
-            else:
-                rows = await asyncio.to_thread(self._execute_length_sorted_rows, texts)
-                batch_view = VectorBatchView.from_f32_rows(rows, normalize=True)
-            for idx, item in enumerate(batch_items):
-                if not item.future.done():
-                    item.future.set_result(batch_view[idx])
-        except asyncio.CancelledError:
-            for item in batch_items:
-                if not item.future.done():
-                    item.future.cancel()
-            raise
-        except Exception as exc:
-            _logger.debug("Embedding batch execution failed; propagating to futures", exc_info=True)
-            for item in batch_items:
-                if not item.future.done():
-                    item.future.set_exception(exc)
+            texts = [item.text for item in batch_items]
+            try:
+                if self.should_quarantine_subprocess():
+                    batch_view = await self.submit_batch_in_subprocess(texts)
+                else:
+                    rows = await asyncio.to_thread(self._execute_length_sorted_rows, texts)
+                    batch_view = VectorBatchView.from_f32_rows(rows, normalize=True)
+                for idx, item in enumerate(batch_items):
+                    if not item.future.done():
+                        item.future.set_result(batch_view[idx])
+            except asyncio.CancelledError:
+                for item in batch_items:
+                    if not item.future.done():
+                        item.future.cancel()
+                raise
+            except Exception as exc:
+                _logger.debug("Embedding batch execution failed; propagating to futures", exc_info=True)
+                for item in batch_items:
+                    if not item.future.done():
+                        item.future.set_exception(exc)
 
     def _execute_length_sorted_rows(self, texts: list[str]) -> list[list[float]]:
         """Sort texts by token count, split length outliers into sub-batches, and scatter back to caller order."""
@@ -519,6 +527,7 @@ class _BrokerLoopState(msgspec.Struct, weakref=True):
 
     pending: deque[_QueuedBrokerRequest]
     subprocess_lock: asyncio.Lock
+    drain_lock: asyncio.Lock
     wakeup_event: asyncio.Event | None = None
     closed: bool = False
     flush_task: asyncio.Task[None] | None = None

@@ -10,7 +10,12 @@ on:
         type: boolean
         default: true
       publish_release_tag:
-        description: Optional existing GitHub Release tag (e.g. v0.12.0) to publish directly to PyPI without rebuilding
+        description: Optional existing GitHub Release tag (e.g. v0.12.0) to publish directly to PyPI (or attach and publish when paired with resume_run_id) without rebuilding
+        type: string
+        required: false
+        default: ""
+      resume_run_id:
+        description: Optional prior Release workflow run ID whose cibw-* artifacts should be smoke-tested, verified, and (when publish_release_tag is set) published without rebuilding
         type: string
         required: false
         default: ""
@@ -21,7 +26,7 @@ permissions:
 jobs:
   validate_release_manifest:
     name: Validate release manifest
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release_tag == '' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (inputs.publish_release_tag == '' && inputs.resume_run_id == '') }}
     runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
@@ -598,7 +603,17 @@ jobs:
   test_wheels:
     name: Smoke test core, server, and optional wheels on ${{ matrix.os }} (${{ matrix.libc }})
     needs: [build_core_canary, build_wheels, build_sdist]
+    if: >-
+      ${{
+        always() && !cancelled() && (
+          (needs.build_core_canary.result == 'success' && needs.build_wheels.result == 'success' && needs.build_sdist.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '')
+        )
+      }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -617,11 +632,34 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - name: Validate resume_run_id
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        shell: bash
+        env:
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+        run: |
+          case "$RESUME_RUN_ID" in
+            ""|*[!0-9]*)
+              echo "Invalid resume_run_id: $RESUME_RUN_ID" >&2
+              exit 1
+              ;;
+          esac
+      - name: Download wheels from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.resume_run_id == ''
+        uses: actions/download-artifact@v8
         with:
           pattern: cibw-wheels-${{ matrix.os }}-${{ matrix.libc }}-*
           path: dist
           merge-multiple: true
+      - name: Download wheels from prior run
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-wheels-${{ matrix.os }}-${{ matrix.libc }}-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.12"
@@ -634,17 +672,19 @@ jobs:
         run: |
           set -euo pipefail
           uv venv --managed-python --python 3.12 "$RUNNER_TEMP/wheel-smoke"
-          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
-            py_bin="$RUNNER_TEMP/wheel-smoke/Scripts/python.exe"
-          else
-            py_bin="$RUNNER_TEMP/wheel-smoke/bin/python"
-          fi
-          read -r version pkg_list extras_csv < <(uv run --no-project --python 3.12 python - <<'PY'
+          uv run --no-project --python 3.12 python - <<'PY'
           import os
+          import shutil
+          import subprocess
           import sys
           from pathlib import Path
 
-          wheels = sorted(Path("dist").glob("vertebra_*.whl"))
+          venv_root = Path(os.environ["RUNNER_TEMP"]) / "wheel-smoke"
+          py_bin = venv_root / ("Scripts/python.exe" if os.environ["RUNNER_OS_NAME"] == "Windows" else "bin/python")
+          dist_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "dist"
+          uv_bin = shutil.which("uv") or "uv"
+
+          wheels = sorted(dist_dir.glob("vertebra_*.whl"))
           if not wheels:
               sys.exit("No vertebra wheels found in dist/")
           names = sorted({w.name.split("-", 1)[0].replace("_", "-") for w in wheels})
@@ -659,13 +699,26 @@ jobs:
                   f"Expected {expected_count} wheel packages on {os.environ['MATRIX_OS']}, found {len(names)}: {names}"
               )
           extras = [n.removeprefix("vertebra-") for n in names if n != "vertebra-core"]
-          print(version, ",".join(names), ",".join(extras))
-          PY
+          subprocess.run(
+              [uv_bin, "pip", "install", "--python", str(py_bin), "--no-index", "--no-deps", "--find-links", str(dist_dir), *names],
+              check=True,
           )
-          extras_csv="${extras_csv%$'\r'}"
-          IFS="," read -r -a packages <<< "$pkg_list"
-          uv pip install --python "$py_bin" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist" "${packages[@]}"
-          uv pip install --python "$py_bin" --only-binary :all: --find-links "$GITHUB_WORKSPACE/dist" "vertebra-core[${extras_csv}]==$version"
+          subprocess.run(
+              [
+                  uv_bin,
+                  "pip",
+                  "install",
+                  "--python",
+                  str(py_bin),
+                  "--only-binary",
+                  ":all:",
+                  "--find-links",
+                  str(dist_dir),
+                  f"vertebra-core[{','.join(extras)}]=={version}",
+              ],
+              check=True,
+          )
+          PY
       - name: Verify core/server wheel split and smoke test vtb run
         shell: bash
         run: |
@@ -808,8 +861,18 @@ jobs:
   verify_dists:
     name: Check distribution metadata
     needs: [build_core_canary, build_wheels, build_sdist, test_wheels]
-    runs-on: ubuntu-slim
+    if: >-
+      ${{
+        always() && !cancelled() && needs.test_wheels.result == 'success' && (
+          (needs.build_core_canary.result == 'success' && needs.build_wheels.result == 'success' && needs.build_sdist.result == 'success') ||
+          (github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '')
+        )
+      }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -819,11 +882,94 @@ jobs:
           python-version: "3.12"
           enable-cache: false
           save-cache: false
-      - uses: actions/download-artifact@v8
+      - name: Download distributions from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.resume_run_id == ''
+        uses: actions/download-artifact@v8
         with:
           pattern: cibw-*
           path: dist
           merge-multiple: true
+      - name: Download distributions from prior run
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify resumed distribution versions and completeness
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '' && inputs.publish_release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?", tag):
+              sys.exit(f"Invalid publish_release_tag: {tag!r}")
+          expected = tag.removeprefix("v")
+          dist_dir = Path("dist")
+          wheels = sorted(dist_dir.glob("*.whl"))
+          sdists = sorted(dist_dir.glob("*.tar.gz"))
+          if not wheels or not sdists:
+              sys.exit(f"Incomplete dist/ in resumed run: {len(wheels)} wheels, {len(sdists)} sdists")
+
+          expected_pkgs = {
+              "core",
+              "server",
+              "bigquery",
+              "bundler",
+              "databricks",
+              "db2",
+              "duckdb",
+              "mongodb",
+              "mssql",
+              "mysql",
+              "oracle",
+              "postgres",
+              "redis",
+              "spanner",
+              "sqlite",
+              "storage",
+              "sybase",
+              "valkey",
+          }
+          wheel_pkgs: set[str] = set()
+          sdist_pkgs: set[str] = set()
+          mismatched: list[str] = []
+
+          for whl in wheels:
+              parts = whl.name.split("-")
+              if len(parts) < 5 or not parts[0].startswith("vertebra_"):
+                  mismatched.append(whl.name)
+                  continue
+              wheel_pkgs.add(parts[0].removeprefix("vertebra_"))
+              if parts[1] != expected:
+                  mismatched.append(f"{whl.name} (version {parts[1]} != {expected})")
+
+          for sdist in sdists:
+              match = re.fullmatch(r"vertebra[_-]([a-z0-9]+)-(.+)\.tar\.gz", sdist.name)
+              if match is None:
+                  mismatched.append(sdist.name)
+                  continue
+              pkg, version = match.groups()
+              sdist_pkgs.add(pkg)
+              if version != expected:
+                  mismatched.append(f"{sdist.name} (version {version} != {expected})")
+
+          if mismatched:
+              sys.exit(f"Resumed distribution mismatch for {tag}: {mismatched[:10]}")
+          missing_wheels = sorted(expected_pkgs - wheel_pkgs)
+          missing_sdists = sorted(expected_pkgs - sdist_pkgs)
+          if missing_wheels or missing_sdists:
+              sys.exit(f"Resumed run missing packages: wheels={missing_wheels}, sdists={missing_sdists}")
+          print(f"Verified {len(wheels)} wheels and {len(sdists)} sdists for {tag} ({len(expected_pkgs)} packages).")
+          PY
       - name: Check distribution metadata
         run: uvx --from twine twine check --strict dist/*
 
@@ -834,7 +980,9 @@ jobs:
       ${{
         always() && !cancelled() && (
           (github.event_name == 'release' && needs.verify_dists.result == 'success') ||
-          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '')
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '' && (
+            inputs.resume_run_id == '' || needs.verify_dists.result == 'success'
+          ))
         )
       }}
     runs-on: ubuntu-slim
@@ -849,21 +997,49 @@ jobs:
   upload_release:
     name: Upload distribution bundles to GitHub Release
     needs: [verify_dists, approve_release]
-    if: github.event_name == 'release'
-    runs-on: ubuntu-slim
+    if: >-
+      ${{
+        always() && !cancelled() &&
+        needs.verify_dists.result == 'success' &&
+        needs.approve_release.result == 'success' && (
+          github.event_name == 'release' ||
+          (github.event_name == 'workflow_dispatch' && inputs.resume_run_id != '' && inputs.publish_release_tag != '')
+        )
+      }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v8
+      - name: Verify target GitHub Release exists
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.publish_release_tag }}
+        run: gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+
+      - name: Download distributions from current run
+        if: github.event_name == 'release'
+        uses: actions/download-artifact@v8
         with:
           pattern: cibw-*
           path: dist
           merge-multiple: true
 
+      - name: Download distributions from prior run
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Bundle wheels and sdists by platform
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.publish_release_tag }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -876,7 +1052,8 @@ jobs:
             local archive="$1"
             shift
             if [ "$#" -gt 0 ]; then
-              tar -C dist -czf "release-assets/${archive}" -- "$@"
+              tar -C dist -I 'gzip -1' -cf "release-assets/${archive}" -- "$@"
+              (cd dist && rm -f -- "$@")
             fi
           }
 
@@ -889,24 +1066,25 @@ jobs:
             sdists=(*.tar.gz)
 
             cd ..
-            bundle "vertebra-${tag}-wheels-linux-x86_64.tar.gz" "${linux_x86_64[@]}"
-            bundle "vertebra-${tag}-wheels-linux-aarch64.tar.gz" "${linux_aarch64[@]}"
-            bundle "vertebra-${tag}-wheels-macos.tar.gz" "${macos[@]}"
-            bundle "vertebra-${tag}-wheels-windows.tar.gz" "${windows[@]}"
-            bundle "vertebra-${tag}-sdists.tar.gz" "${sdists[@]}"
-
             bundled=$(( ${#linux_x86_64[@]} + ${#linux_aarch64[@]} + ${#macos[@]} + ${#windows[@]} + ${#sdists[@]} ))
             total=$(find dist -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) | wc -l)
             if [ "$bundled" -ne "$total" ]; then
               echo "Unclassified distribution files: bundled=$bundled total=$total" >&2
               exit 1
             fi
+
+            bundle "vertebra-${tag}-wheels-linux-x86_64.tar.gz" "${linux_x86_64[@]}"
+            bundle "vertebra-${tag}-wheels-linux-aarch64.tar.gz" "${linux_aarch64[@]}"
+            bundle "vertebra-${tag}-wheels-macos.tar.gz" "${macos[@]}"
+            bundle "vertebra-${tag}-wheels-windows.tar.gz" "${windows[@]}"
+            bundle "vertebra-${tag}-sdists.tar.gz" "${sdists[@]}"
           )
           ls -lh release-assets/
 
       - name: Attach distribution bundles to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.publish_release_tag }}
           files: |
             release-assets/*.tar.gz
             release-assets/*-SHA256SUMS.txt
@@ -920,7 +1098,9 @@ jobs:
       ${{
         always() && !cancelled() && needs.approve_release.result == 'success' && (
           (github.event_name == 'release' && needs.verify_dists.result == 'success') ||
-          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '')
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != '' && (
+            inputs.resume_run_id == '' || needs.verify_dists.result == 'success'
+          ))
         )
       }}
     runs-on: ubuntu-latest
@@ -953,6 +1133,7 @@ jobs:
       url: https://pypi.org/p/vertebra-${{ matrix.package }}
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
       - if: github.event_name == 'release'
@@ -968,8 +1149,25 @@ jobs:
           name: cibw-sdist
           path: sdist
 
+      - if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-wheels-*
+          path: wheels
+          merge-multiple: true
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: cibw-sdist
+          path: sdist
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Download and verify GitHub Release assets
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != ''
+        if: github.event_name == 'workflow_dispatch' && inputs.resume_run_id == '' && inputs.publish_release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PACKAGE: ${{ matrix.package }}
