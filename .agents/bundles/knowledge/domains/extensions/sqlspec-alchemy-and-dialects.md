@@ -72,7 +72,7 @@ sources:
   resource: repo:src/py/vertebra/extensions/sqlspec/statement.py::native_statement_config
   title: Shared statement configuration
 - id: sql-projection
-  resource: repo:src/py/vertebra/extensions/sqlspec/proxy/_common.py::_Projection
+  resource: repo:src/py/vertebra/extensions/sqlspec/proxy/_common.py::Projection
   title: Broker result projection
 - id: sql-arrow
   resource: repo:src/py/vertebra/extensions/sqlspec/provider/arrow.py
@@ -352,7 +352,7 @@ Provenance sources: [^src-extensions-sqlspec-init-py], [^src-extensions-sqlspec-
 [^src-storage-arrow-codecs]: `src/py/vertebra/storage/arrow.py` — Bounded codecs, format options, and resource ownership.
 [^src-oracle-driver-py]: `src/py/vertebra/db/adapters/oracle/driver.py::SyncOracleDriver` — Oracle drivers over the standalone `vertebra.db.adapters.oracle._native` module.
 [^config-sql]: `src/py/vertebra/extensions/sqlspec/statement.py::native_statement_config` — Shared statement configuration.
-[^sql-projection]: `src/py/vertebra/extensions/sqlspec/proxy/_common.py::_Projection` — Broker result projection.
+[^sql-projection]: `src/py/vertebra/extensions/sqlspec/proxy/_common.py::Projection` — Broker result projection.
 [^sql-arrow]: `src/py/vertebra/extensions/sqlspec/provider/arrow.py` — Arrow IPC handoff.
 [^alchemy-cache]: `src/py/vertebra/extensions/alchemy/cache.py` — Tagged cache values.
 [^driver-wire]: `src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.

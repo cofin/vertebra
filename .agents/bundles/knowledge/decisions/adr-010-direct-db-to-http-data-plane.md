@@ -33,7 +33,7 @@ sources:
   resource: repo:src/py/tests/unit/extensions/sqlspec/test_driver.py::test_native_projections
   title: Native JSON scalar and status semantics
 - id: response-status
-  resource: repo:src/py/vertebra/server/responses/coercion.py::_direct_submit_status
+  resource: repo:src/py/vertebra/server/responses/coercion.py::direct_submit_status
   title: Status selection on native routes
 - id: db-wire
   resource: repo:src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder
@@ -45,7 +45,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
   title: Immutable JSON and MessagePack response buffers
 - id: raw-types
-  resource: repo:src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES
+  resource: repo:src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES
   title: Directly submitted response classes
 - id: driver-wire
   resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
@@ -74,7 +74,7 @@ A handler returning a query result as JSON or MessagePack otherwise allocates Py
 
 Project native rows directly into a byte vector when the statement and driver support the requested format. SQLSpec retains the normal execution path for results requiring its processing. `ArrowCursor.to_json_buffer()` and `to_msgpack_buffer()` encode record batches. `to_structs()` hydrates a typed result instead [^driver-wire][^arrow-cursor].
 
-The core response owns immutable `bytes::Bytes`, offers `to_fastpath_tuple()` for adapters and belongs to `_DIRECT_SUBMIT_TYPES`. Native dispatch can reuse the encoded body. Crossing a shared-memory boundary still requires writing the frame [^raw-response][^raw-types].
+The core response owns immutable `bytes::Bytes`, offers `to_fastpath_tuple()` for adapters and belongs to `DIRECT_SUBMIT_TYPES`. Native dispatch can reuse the encoded body. Crossing a shared-memory boundary still requires writing the frame [^raw-response][^raw-types].
 
 ## Alternatives Rejected
 
@@ -93,11 +93,11 @@ The [optional wheel boundary](adr-004-optional-driver-wheels-and-shm-ownership.m
 On a wire projection, `response_status` sets the HTTP status. Without a wire format, `execute` leaves `response_status` available as an ordinary SQL bind parameter. When a native handler returns either raw response type with status 200, dispatch uses the route’s default status. Other response statuses take precedence [^driver-wire][^response-status].
 
 [^projection-tests]: `src/py/tests/unit/extensions/sqlspec/test_driver.py::test_native_projections` — Scalar JSON, missing rows and response status.
-[^response-status]: `src/py/vertebra/server/responses/coercion.py::_direct_submit_status` — Effective status of native handler results.
+[^response-status]: `src/py/vertebra/server/responses/coercion.py::direct_submit_status` — Effective status of native handler results.
 [^db-wire]: `src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder` — Native row projection.
 [^capsule-wire]: `src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule` — Buffer ownership transfer between extensions.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
-[^raw-types]: `src/py/vertebra/server/responses/media.py::_DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^raw-types]: `src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
 [^driver-wire]: `src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
 [^arrow-wire]: `src/rs/vertebra-py/src/db/arrow_wire.rs` — Arrow record batch encoding.
 [^arrow-cursor]: `src/rs/vertebra-py/src/db/cursor.rs` — Arrow cursor projection methods.

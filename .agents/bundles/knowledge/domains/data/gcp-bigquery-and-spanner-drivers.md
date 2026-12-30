@@ -131,7 +131,7 @@ sources:
     resource: repo:src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL
     title: Spanner queue DDL statements for GoogleSQL and Spangres dialects
   - id: src-db-spanner-queue-sql-py
-    resource: repo:src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql
+    resource: repo:src/py/vertebra/db/adapters/spanner/_queue_sql.py::render_spanner_sql
     title: Spanner queue SQL builders, dialect template compilation, and row/payload codecs
   - id: src-db-spanner-queue-py
     resource: repo:src/py/vertebra/db/adapters/spanner/queue.py
@@ -245,7 +245,7 @@ sources:
 [^src-db-spanner-transactions-py]: `src/py/vertebra/db/adapters/spanner/transactions.py` — Sync/AsyncSpannerSnapshot and interactive Sync/AsyncSpannerTransaction contexts.
 [^src-db-spanner-farmhash-py]: `src/py/vertebra/db/adapters/spanner/farmhash.py::farm_fingerprint64` — Single pure-Python Google FarmHash Fingerprint64 implementation.
 [^src-db-spanner-queue-schema-py]: `src/py/vertebra/db/adapters/spanner/_queue_schema.py::SPANNER_QUEUE_STORE_DDL_GOOGLESQL` — Spanner queue DDL statements for GoogleSQL and Spangres dialects.
-[^src-db-spanner-queue-sql-py]: `src/py/vertebra/db/adapters/spanner/_queue_sql.py::_render_spanner_sql` — Spanner queue SQL builders, dialect template compilation, and row/payload codecs.
+[^src-db-spanner-queue-sql-py]: `src/py/vertebra/db/adapters/spanner/_queue_sql.py::render_spanner_sql` — Spanner queue SQL builders, dialect template compilation, and row/payload codecs.
 [^src-db-spanner-queue-py]: `src/py/vertebra/db/adapters/spanner/queue.py` — SyncSpannerQueueStore, AsyncSpannerQueueStore, and FarmHash compute_spanner_shard_id.
 [^src-db-spanner-tools-py]: `src/py/vertebra/db/adapters/spanner/tools.py` — SpannerToolProvider operations and staleness snapshot policies.
 [^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral ToolProvider protocol and ToolPolicyError exception.

@@ -38,7 +38,7 @@ sources:
     resource: repo:src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints
     title: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission
   - id: codegen-emitter
-    resource: repo:src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter.generate
+    resource: repo:src/py/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate
     title: Shared validator emitter, recursive ref hoisting, and dependency ordering
   - id: codegen-procedures
     resource: repo:src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry
@@ -267,7 +267,7 @@ This chapter separates verified residual boundaries and open gaps from intention
 - **Browser/SSR WebSocket fallback (`build/codegen`)**: `resolveWsUrl` in `typescript.py` and `channels.ts` in `asyncapi.py` fall back to `"ws://localhost"` when no browser origin is available (for example, under SSR) [^codegen-ts] [^codegen-asyncapi].
 - **Optional native file watcher (`build/codegen`)**: Native filesystem watching depends on the optional `vertebra.build._native` extension; when missing or when OS watcher setup raises `OSError` or `RuntimeError`, `CodegenWatcher` falls back silently to `st_mtime_ns` polling [^codegen-watch].
 - **gRPC specification bounds and optional discovery libraries (`extensions/grpc`)**: `GrpcStatus` covers canonical codes `0..16`, the `4 MiB` default message cap matches standard gRPC defaults, Protobuf JSON encoding requires `google.protobuf.json_format`, `GrpcHealthService` requires `grpcio-health-checking`, and `GrpcReflectionService` requires `grpcio-reflection` and `protobuf` [^grpc-status] [^grpc-framing] [^grpc-discovery].
-- **Asyncio task requirement (`extensions/grpc`)**: Close-watch cancellation in `framework/routing/grpc.py` cancels `asyncio.current_task()`, so gRPC handlers must run inside an active task (which native `_RequestTask` provides automatically on server dispatch) [^grpc-routes].
+- **Asyncio task requirement (`extensions/grpc`)**: Close-watch cancellation in `framework/routing/grpc.py` cancels `asyncio.current_task()`, so gRPC handlers must run inside an active task (which native `RequestTask` provides automatically on server dispatch) [^grpc-routes].
 - **Oracle identifier and end-to-end metric limits (`extensions/apex`)**: `_APEX_ITEM_RE` and `_SAFE_IDENT_RE` cap identifiers at 128 characters to match Oracle naming limits, and `OracleSessionManager.acquire_scoped` truncates `module` to `48`, `action` to `64`, `client_identifier` to `64`, and `ecid` to `64` characters to match Oracle session attribute limits [^apex-bridge] [^apex-session].
 - **Local DataFusion connector boundary (`extensions/apex`)**: Without external catalog connectors, DataFusion in `ApexFederatedQuery` executes only Arrow inputs and local Parquet files (`file://` or bare paths), leaving `vortex`, `postgres`, `oracle`, and remote Parquet URLs logical-only [^apex-bridge].
 - **POSIX UDS and fd-passing transport (`extensions/broker`)**: `BrokerHost` attaches over Unix domain sockets with `shm_fd` file-descriptor passing, limiting attachment to same-host POSIX processes [^broker-host].
@@ -281,7 +281,7 @@ This audit covers only Python source modules under `src/py/vertebra/build/codege
 [^codegen-asyncapi]: `src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate`: AsyncAPI 3.0.0 generator, `components.schemas`, explicit directions, and channels runtime template.
 [^codegen-inertia]: `src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages`: Multi-route Inertia page extraction, hoisted named types, and shared prop inference.
 [^codegen-openapi]: `src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints`: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission.
-[^codegen-emitter]: `src/py/vertebra/build/codegen/_emitter.py::_BaseValidatorEmitter.generate`: Shared validator emitter, recursive ref hoisting, and dependency ordering.
+[^codegen-emitter]: `src/py/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate`: Shared validator emitter, recursive ref hoisting, and dependency ordering.
 [^codegen-procedures]: `src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry`: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator.
 [^codegen-protobuf]: `src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse`: Balanced-brace proto3 parser (`imports`, `reserved`, `map`, `oneof`, streams), IR conversion, and stub generator.
 [^codegen-zod]: `src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints`: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
