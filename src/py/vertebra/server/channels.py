@@ -32,9 +32,9 @@ __all__ = (
     "pubsub_publish",
 )
 
-_NATIVE_PUBSUB_PUBLISH: Callable[[str, Buffer | str, str | None], int | None] = cast(
-    "Callable[[str, Buffer | str, str | None], int | None]",
-    vars(_native)["pubsub_publish"],
+_NATIVE_PUBSUB_PUBLISH: Callable[[str, Buffer | str, str | None], int | None] | None = cast(
+    "Callable[[str, Buffer | str, str | None], int | None] | None",
+    vars(_native).get("pubsub_publish"),
 )
 
 
@@ -44,7 +44,13 @@ def pubsub_publish(
     idempotency_key: str | None = None,
 ) -> int | None:
     """Publish a payload to ``topic`` through the active Rust Pub/Sub bridge."""
-    return _NATIVE_PUBSUB_PUBLISH(topic, payload, idempotency_key)
+    fn = _NATIVE_PUBSUB_PUBLISH
+    if fn is None:
+        fn = cast(
+            "Callable[[str, Buffer | str, str | None], int | None]",
+            vars(_native)["pubsub_publish"],
+        )
+    return fn(topic, payload, idempotency_key)
 
 
 _ENVELOPE_PREFIX = b"vtb:env:"
