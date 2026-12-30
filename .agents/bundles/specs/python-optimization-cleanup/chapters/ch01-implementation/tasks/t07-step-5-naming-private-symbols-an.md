@@ -6,7 +6,7 @@ title: "Step 5: Naming, Private Symbols, and Re-Export Cleanup (Litestar Convent
 description: "Remove `def _make_handler_id` wrapper (`framework/routing/router.py:1629`), remove `\"_make_handler_id\"` from `framework/app/__init__.py` and root `src/py/vertebra/__init__.py:36,258,303`, and remove `make_handler_id as _make_handler_id` (`framework/security/plugin/core.py:90`) and `make_handler_id as _paths_make_handler_id` (`router.py:53`)."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -300,12 +300,13 @@ generated:
   by: agent:bb-planner
   at: 2026-12-30T02:28:31Z
 created_at: 2026-12-30T02:28:31Z
-commit: null
+commit: 060c422cf
 tags: [feature]
 sources:
   - id: plan-artifact
     resource: artifact://implementation_plan.md
     title: "Source implementation plan"
+completed_at: 2026-12-30T05:01:00Z
 ---
 
 # Step 5: Naming, Private Symbols, and Re-Export Cleanup (Litestar Convention)
