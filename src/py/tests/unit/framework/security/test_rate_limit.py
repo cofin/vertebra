@@ -269,14 +269,19 @@ async def test_cache_rate_limit_store_applies_ttl_to_new_and_immortal_buckets() 
 
 
 async def test_cache_rate_limit_store_shm_expires_over_real_time() -> None:
-    """SHM-backed CacheRateLimitStore buckets expire after window_seconds."""
+    """SHM-backed CacheRateLimitStore buckets expire in SharedCache after window_seconds."""
+    now = 1000.0
+    window_seconds = 0.5
     with _shm_segment() as segment:
-        store = CacheRateLimitStore(f"shm://{segment}", key_prefix="rl:exp")
+        store = CacheRateLimitStore(f"shm://{segment}", key_prefix="rl:exp", clock=lambda: now)
         try:
-            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
-            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is False
-            await asyncio.sleep(0.07)
-            assert (await store.hit("client-exp", limit=1, window_seconds=0.05)).allowed is True
+            assert (await store.hit("client-exp", limit=1, window_seconds=window_seconds)).allowed is True
+            assert (await store.hit("client-exp", limit=1, window_seconds=window_seconds)).allowed is False
+            bucket_key = _hashed_bucket_key("rl:exp", int(now // window_seconds), "client-exp")
+            async with asyncio.timeout(5.0):
+                while await store.cache.has(bucket_key):
+                    await asyncio.sleep(0.02)
+            assert (await store.hit("client-exp", limit=1, window_seconds=window_seconds)).allowed is True
         finally:
             await store.aclose()
 
