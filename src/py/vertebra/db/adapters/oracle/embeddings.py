@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import os
 from collections.abc import Awaitable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra._vertebra import (
     AsyncGcpTokenCache,
@@ -15,6 +15,8 @@ from vertebra._vertebra import (
     decode_oracle_vector_f32,
 )
 from vertebra.db.driver import AsyncDatabaseDriver, DataError
+from vertebra.db.driver._async import SyncSelectPort, select_rows
+from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.text import validate_identifier
 
@@ -23,13 +25,16 @@ if TYPE_CHECKING:
 
 __all__ = ("OracleEmbeddingPushdown", "OracleSelectPort", "OracleTokenCachePort")
 
+_ORACLE_DISTANCE_METRICS: dict[str, str] = {"COSINE": "COSINE", "EUCLIDEAN": "EUCLIDEAN", "DOT_PRODUCT": "DOT"}
+_ORACLE_METRIC_TO_DISTANCE: dict[str, Literal["COSINE", "EUCLIDEAN", "DOT_PRODUCT"]] = {
+    "cosine": "COSINE",
+    "euclidean": "EUCLIDEAN",
+    "dot": "DOT_PRODUCT",
+}
 
-class OracleSelectPort(Protocol):
+
+class OracleSelectPort(SyncSelectPort, Protocol):
     """Structural synchronous SQL port accepted by ``OracleEmbeddingPushdown``."""
-
-    def select(self, sql: str, parameters: dict[str, Any], /) -> Sequence[Any]:
-        """Execute ``sql`` and return row records."""
-        ...
 
     def execute(self, sql: str, parameters: dict[str, Any], /) -> Any:
         """Execute ``sql`` without returning rows."""
@@ -44,9 +49,12 @@ class OracleTokenCachePort(Protocol):
         ...
 
 
-class OracleEmbeddingPushdown:
+class OracleEmbeddingPushdown(
+    SQLVectorPushdown["AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort"]
+):
     """In-database SQL pushdown embedder for Oracle 26ai `DBMS_VECTOR.UTL_TO_EMBEDDING(S)`."""
 
+    _ENGINE_NAME = "Oracle"
     ORACLE_URL_MAX_LEN = 128
 
     def __init__(
@@ -65,12 +73,8 @@ class OracleEmbeddingPushdown:
         normalize: bool = True,
     ) -> None:
         """Initialize the Oracle 26ai SQL pushdown embedder with `:predict` and 128-byte URL guards."""
-        if dimensions <= 0:
-            raise ValueError("dimensions must be positive")
-        self._dimensions = dimensions
-        self._normalize = normalize
+        super().__init__(driver, model, dimensions=dimensions, normalize=normalize)
         validate_identifier(credential_name, "credential_name", allow_dots=False)
-        self._driver = driver
         self._provider = provider.lower()
         self._credential_name = credential_name
         self._token_cache: Any = token_cache.to_async() if isinstance(token_cache, SyncGcpTokenCache) else token_cache
@@ -94,11 +98,7 @@ class OracleEmbeddingPushdown:
         else:
             self._resolved_model_parameter = model
             self._endpoint_url = endpoint_url or ""
-
-    @property
-    def driver(self) -> "AsyncOracleDriver | SyncOracleDriver | AsyncDatabaseDriver[Any] | OracleSelectPort":
-        """Return the database driver."""
-        return self._driver
+        self._model_endpoint = self._resolved_model_parameter
 
     @property
     def resolved_model_parameter(self) -> str:
@@ -115,6 +115,28 @@ class OracleEmbeddingPushdown:
         """Return the last token cache generation rotated into `DBMS_VECTOR.CREATE_CREDENTIAL`."""
         return self._applied_token_generation
 
+    def build_generate_embedding_sql(self) -> str:
+        """Build the Oracle 26ai `DBMS_VECTOR.UTL_TO_EMBEDDINGS` SQL statement."""
+        return "SELECT DBMS_VECTOR.UTL_TO_EMBEDDINGS(:texts, JSON(:params)) FROM DUAL"
+
+    def build_vector_search_sql(
+        self,
+        base_table: str,
+        embedding_column: str = "embedding",
+        *,
+        distance_type: Literal["COSINE", "EUCLIDEAN", "DOT_PRODUCT"] = "COSINE",
+    ) -> str:
+        """Build an Oracle 26ai `VECTOR_DISTANCE` similarity search query."""
+        validate_identifier(base_table, "table")
+        validate_identifier(embedding_column, "embedding_column", allow_dots=False)
+        oracle_metric = _ORACLE_DISTANCE_METRICS.get(distance_type.upper())
+        if oracle_metric is None:
+            raise ValueError(f"Unsupported distance_type {distance_type!r}")
+        return (
+            f"SELECT t.*, VECTOR_DISTANCE({embedding_column}, TO_VECTOR(:query_vector), {oracle_metric}) AS distance "
+            f"FROM {base_table} t ORDER BY distance ASC FETCH FIRST :top_k ROWS ONLY"
+        )
+
     async def embed_documents(
         self,
         texts: Sequence[str],
@@ -128,6 +150,7 @@ class OracleEmbeddingPushdown:
         Raises:
             DataError: When Oracle returns fewer or invalid vectors for the requested texts.
         """
+        _ = task
         text_list = list(texts)
         if not text_list:
             raise ValueError("texts must not be empty")
@@ -145,33 +168,13 @@ class OracleEmbeddingPushdown:
             params_dict["url"] = self._endpoint_url
         params_json = encode_json(params_dict)
 
-        sql = "SELECT DBMS_VECTOR.UTL_TO_EMBEDDINGS(:texts, JSON(:params)) FROM DUAL"
-        rows = await self._select(
-            sql,
+        rows = await select_rows(
+            self._driver,
+            self.build_generate_embedding_sql(),
             {"texts": encode_json(text_list), "params": params_json},
         )
         decoded_rows = self._extract_batch_vectors(rows, len(text_list), dims)
         return VectorBatchView.from_f32_rows(decoded_rows, normalize=normalize and self._normalize)
-
-    async def embed_batch(
-        self,
-        texts: Sequence[str],
-        *,
-        task: str = "document",
-        dimensions: int | None = None,
-        normalize: bool = True,
-    ) -> VectorBatchView:
-        """Embed a batch of texts in a single `DBMS_VECTOR.UTL_TO_EMBEDDINGS` round trip."""
-        return await self.embed_documents(
-            texts,
-            task=task,
-            dimensions=dimensions,
-            normalize=normalize,
-        )
-
-    async def embed_query(self, text: str, *, dimensions: int | None = None, normalize: bool = True) -> VectorView:
-        """Generate a query vector."""
-        return (await self.embed_documents([text], task="query", dimensions=dimensions, normalize=normalize))[0]
 
     async def similarity_search(
         self,
@@ -185,14 +188,12 @@ class OracleEmbeddingPushdown:
         """Search an Oracle VECTOR column using bound vectors and limits."""
         if top_k <= 0:
             raise ValueError("top_k must be positive")
-        validate_identifier(table, "table")
-        validate_identifier(embedding_column, "embedding_column", allow_dots=False)
-        metrics = {"cosine": "COSINE", "euclidean": "EUCLIDEAN", "dot": "DOT"}
-        if metric not in metrics:
+        distance_type = _ORACLE_METRIC_TO_DISTANCE.get(metric)
+        if distance_type is None:
             raise ValueError(f"Unsupported metric {metric!r}")
+        sql = self.build_vector_search_sql(table, embedding_column, distance_type=distance_type)
         values = query_vector.to_list() if isinstance(query_vector, VectorView) else list(query_vector)
-        sql = f"SELECT t.*, VECTOR_DISTANCE({embedding_column}, TO_VECTOR(:query_vector), {metrics[metric]}) AS distance FROM {table} t ORDER BY distance ASC FETCH FIRST :top_k ROWS ONLY"
-        return await self._select(sql, {"query_vector": encode_json(values), "top_k": top_k})
+        return await select_rows(self._driver, sql, {"query_vector": encode_json(values), "top_k": top_k})
 
     async def _ensure_oracle_credential_fresh(self) -> None:
         """Rotate `DBMS_VECTOR.CREATE_CREDENTIAL` when an explicit token cache advances to a new generation."""
@@ -213,11 +214,6 @@ class OracleEmbeddingPushdown:
         await self._execute(plsql, {"cred_name": self._credential_name})
         await self._execute(create_plsql, {"cred_name": self._credential_name, "cred_params": cred_json})
         self._applied_token_generation = gen
-
-    async def _select(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        if isinstance(self._driver, AsyncDatabaseDriver):
-            return list(await self._driver.select(sql, params))
-        return list(await asyncio.to_thread(self._driver.select, sql, params))
 
     async def _execute(self, sql: str, params: dict[str, Any]) -> None:
         if isinstance(self._driver, AsyncDatabaseDriver):

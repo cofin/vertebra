@@ -5,12 +5,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol, Self, cast
 
 from vertebra._vertebra import NotFoundError, RawJsonResponse, RawMsgPackResponse
-from vertebra.db.adapters.sqlite.config import SQLiteConfig
-from vertebra.db.adapters.sqlite.core import VALID_SQLITE_SYNCHRONOUS
+from vertebra.db.adapters.sqlite.config import VALID_SQLITE_SYNCHRONOUS, SQLiteConfig
 from vertebra.db.arrow import (
     ARROW_SHM_THRESHOLD_ROWS,
     ArrowCursor,
     is_arrow_bulk_input,
+    prepare_arrow_bulk_payload,
+    validate_arrow_load_target,
 )
 from vertebra.db.driver import (
     SQLITE_DIALECT_TAG,
@@ -23,7 +24,6 @@ from vertebra.db.driver._common import can_fetch_structs_schema, prepare_tabular
 from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, QueuedOp, SyncSQLPipelineBase
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.schema import to_value_type
-from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.sqlite._native import (
@@ -144,23 +144,11 @@ class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteCon
         columns: Sequence[str] | None,
     ) -> tuple[bool, Any, Any]:
         """Validate identifiers and return `(is_native, payload_or_sql, cols_or_rows)` for Arrow bulk load."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = []
-            for col in columns:
-                col_str = str(col)
-                validate_identifier(col_str, "column", allow_dots=False)
-                col_list.append(col_str)
+        col_list = validate_arrow_load_target(table_name, columns)
         if is_arrow_bulk_input(data):
-            schema = getattr(data, "schema", None)
-            if schema is not None and col_list is None:
-                for field_name in getattr(schema, "names", ()):
-                    validate_identifier(str(field_name), "column", allow_dots=False)
-            num_rows = getattr(data, "num_rows", None)
-            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+            is_empty, payload = prepare_arrow_bulk_payload(data, col_list, unwrap_cursor=True)
+            if is_empty:
                 return True, None, None
-            payload = data.buffer_view() if isinstance(data, ArrowCursor) else data
             return True, payload, col_list
         prepared = prepare_tabular_insert(table_name, data, columns, self.dialect)
         if prepared is None:

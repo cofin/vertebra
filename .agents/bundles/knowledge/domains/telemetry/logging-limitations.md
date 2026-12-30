@@ -41,7 +41,7 @@ sources:
   resource: repo:src/py/vertebra/cli/dev.py::dev
   title: vtb dev logging, TTY access-log defaults, and startup failure handling
 - id: vtb-cli-banner
-  resource: repo:src/py/vertebra/cli/banner/renderer.py::render_banner
+  resource: repo:src/py/vertebra/cli/banner.py::render_banner
   title: Startup banner and summary rendering
 - id: vtb-cli-plugin-registry
   resource: repo:src/py/vertebra/supervisor/integration.py::enter_app_server_lifespan
@@ -87,7 +87,7 @@ sources:
 [^vtb-cli-launch]: `src/py/vertebra/cli/launch.py::ServerLaunchEnv` — Launch environment export and pyproject logging overrides.
 [^vtb-cli-run]: `src/py/vertebra/cli/run.py::resolve_logging_options` — vtb run logging resolution, startup summary, and startup failure handling.
 [^vtb-cli-dev]: `src/py/vertebra/cli/dev.py::dev` — vtb dev logging, TTY access-log defaults, and startup failure handling.
-[^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::render_banner` — Startup banner and summary rendering.
+[^vtb-cli-banner]: `src/py/vertebra/cli/banner.py::render_banner` — Startup banner and summary rendering.
 [^vtb-cli-plugin-registry]: `src/py/vertebra/supervisor/integration.py::enter_app_server_lifespan` — Parent-process server lifespan entry in `vertebra.supervisor.integration`.
 [^vtb-framework-app]: `src/py/vertebra/framework/app/core.py::Vertebra` — Vertebra lifespan, routes, and dev welcome route.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker-only CLI execution.

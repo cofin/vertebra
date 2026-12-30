@@ -38,7 +38,7 @@ from sqlspec.exceptions import (
 
 from vertebra.db.adapters.sqlite.config import SQLiteConfig
 from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
-from vertebra.extensions.sqlspec.statement import native_statement_config
+from vertebra.extensions.sqlspec.statement import coerce_declared_json, native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -100,14 +100,6 @@ def driver_profile() -> DriverParameterProfile:
     )
 
 
-def _coerce_declared_json(value: Any, declared_type: str) -> Any:
-    """Serialize non-string declared JSON and JSONB values for SQLite parameter binding."""
-    _ = declared_type
-    if value is None or isinstance(value, str):
-        return value
-    return encode_json(value)
-
-
 def default_statement_config() -> StatementConfig:
     """Return the default SQLite `StatementConfig` accepting `?` and `:name` input and executing as `?`."""
     return native_statement_config(
@@ -115,7 +107,7 @@ def default_statement_config() -> StatementConfig:
         ParameterStyle.QMARK,
         supported_styles=(ParameterStyle.QMARK, ParameterStyle.NAMED_COLON),
         supported_execution_styles=(ParameterStyle.QMARK,),
-        declared_json_coercer=_coerce_declared_json,
+        declared_json_coercer=coerce_declared_json,
     )
 
 

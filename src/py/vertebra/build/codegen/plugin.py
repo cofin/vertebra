@@ -3,7 +3,7 @@
 import inspect
 import types
 import typing
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +11,7 @@ import msgspec
 from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.schema import Tool
+from vertebra.build.codegen._emitter import STREAM_ORIGINS
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen.asyncapi import AsyncAPIGenerator, render_channels_ts
 from vertebra.build.codegen.inertia import (
@@ -552,18 +553,6 @@ def _looks_like_csrf_config(candidate: Any) -> bool:
     )
 
 
-_STREAM_ORIGINS: frozenset[Any] = frozenset(
-    {
-        AsyncIterator,
-        AsyncIterable,
-        AsyncGenerator,
-        typing.AsyncIterator,
-        typing.AsyncIterable,
-        typing.AsyncGenerator,
-    }
-)
-
-
 def _unwrap_annotated_hint(hint: Any) -> Any:
     cursor = hint
     while typing.get_origin(cursor) is typing.Annotated:
@@ -601,7 +590,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         raise ValueError(msg)
 
     req_type = _unwrap_annotated_hint(raw_req)
-    if typing.get_origin(req_type) in _STREAM_ORIGINS or not (isinstance(req_type, type) and is_struct_type(req_type)):
+    if typing.get_origin(req_type) in STREAM_ORIGINS or not (isinstance(req_type, type) and is_struct_type(req_type)):
         msg = f"gRPC procedure {info.name!r} request parameter {param_name!r} must be a msgspec.Struct type"
         raise ValueError(msg)
 
@@ -613,7 +602,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         msg = f"gRPC procedure {info.name!r} cannot be a synchronous generator; use an async generator for server streaming"
         raise ValueError(msg)
 
-    if ret_origin in _STREAM_ORIGINS:
+    if ret_origin in STREAM_ORIGINS:
         ret_args = typing.get_args(ret_type)
         item_type = _unwrap_annotated_hint(ret_args[0]) if ret_args else None
         if not (isinstance(item_type, type) and is_struct_type(item_type)):

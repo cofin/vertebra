@@ -1,12 +1,19 @@
 """Shared no-redirect HTTP retry transport for Decisions API classifiers."""
 
 import asyncio
-import math
 import threading
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any
 
 from vertebra.agent.classifiers.types import ClassifierError
+from vertebra.agent.core.http import (
+    RETRYABLE_STATUS_CODES,
+    close_http_client,
+    json_headers,
+    open_no_redirect_client,
+    parse_retry_after,
+    validate_no_redirect_client,
+)
 from vertebra.agent.core.validation import is_googleapis_https_url, require_positive_finite
 from vertebra.agent.runtime import RetryPolicy
 from vertebra.utils.http_client import (
@@ -27,8 +34,6 @@ __all__ = (
     "is_googleapis_https_url",
 )
 
-RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
-
 
 class ClassifierHttpTransport:
     """Pooled HTTP JSON transport enforcing no redirects, retries, and single-shot 401 refresh."""
@@ -44,12 +49,7 @@ class ClassifierHttpTransport:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
-        if client is not None and (
-            (isinstance(client, AsyncHttpClient) and client.follow_redirects)
-            or getattr(client, "follow_redirects", False)
-        ):
-            msg = "ClassifierHttpTransport requires an HTTP client with follow_redirects=False"
-            raise ValueError(msg)
+        validate_no_redirect_client(client, "ClassifierHttpTransport")
         self._client: AsyncHttpClient | AsyncHttpRequester | None = client
         self._owns_client: bool = client is None
         self._client_lock = threading.Lock()
@@ -69,7 +69,7 @@ class ClassifierHttpTransport:
     ) -> HttpResponse:
         """POST a JSON payload with transient retry handling and single HTTP 401 header refresh."""
         body = encode_json_bytes(payload)
-        request_headers: dict[str, str] = {"Content-Type": "application/json", **headers}
+        request_headers: dict[str, str] = json_headers(headers)
         client = self._ensure_client()
         retry_set = retry_statuses if isinstance(retry_statuses, (set, frozenset)) else frozenset(retry_statuses)
         attempt = 0
@@ -102,7 +102,7 @@ class ClassifierHttpTransport:
                 refreshed_auth = True
                 new_headers = await on_unauthorized()
                 if new_headers is not None:
-                    request_headers = {"Content-Type": "application/json", **new_headers}
+                    request_headers = json_headers(new_headers)
                     continue
                 return response
 
@@ -120,8 +120,7 @@ class ClassifierHttpTransport:
             client = self._client if self._owns_client else None
             if client is not None:
                 self._client = None
-        if isinstance(client, AsyncHttpClient):
-            client.close()
+        close_http_client(client)
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
         client = self._client
@@ -129,19 +128,15 @@ class ClassifierHttpTransport:
             return client
         with self._client_lock:
             if self._client is None:
-                self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
+                self._client = open_no_redirect_client(self._timeout_s)
                 self._owns_client = True
             return self._client
 
     def _retry_delay(self, response: HttpResponse, attempt: int) -> float:
-        retry_after = response.header("retry-after")
-        if retry_after is not None:
-            stripped = retry_after.strip()
-            if stripped:
-                try:
-                    parsed = float(stripped)
-                except ValueError:
-                    parsed = -1.0
-                if math.isfinite(parsed) and parsed >= 0.0:
-                    return min(self._retry_policy.max_delay_seconds, parsed)
+        parsed = parse_retry_after(
+            response.header("retry-after"),
+            max_delay_s=self._retry_policy.max_delay_seconds,
+        )
+        if parsed is not None:
+            return parsed
         return self._retry_policy.compute_delay(attempt)

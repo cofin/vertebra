@@ -344,15 +344,15 @@ def _is_class_var_annotation(annotation: ast.expr) -> bool:
     return extract_simple_name(annotation) == "ClassVar"
 
 
-def _extract_dto_field_mark(annotation: ast.expr) -> tuple[str, str | None]:
-    """Strip ``dto_field(...)`` / ``Mark.*`` metadata from ``Annotated[...]`` when present."""
+def _extract_dto_field_mark(annotation: ast.expr) -> str | None:
+    """Extract ``dto_field(...)`` / ``Mark.*`` metadata from ``Annotated[...]`` when present."""
     if not (
         isinstance(annotation, ast.Subscript)
         and extract_simple_name(annotation.value) == "Annotated"
         and isinstance(annotation.slice, ast.Tuple)
         and len(annotation.slice.elts) >= 2
     ):
-        return "", None
+        return None
     mark: str | None = None
     for meta in annotation.slice.elts[1:]:
         if isinstance(meta, ast.Call) and extract_simple_name(meta.func) == "dto_field":
@@ -365,7 +365,7 @@ def _extract_dto_field_mark(annotation: ast.expr) -> tuple[str, str | None]:
                     mark = kw.value.value
         elif isinstance(meta, ast.Attribute) and isinstance(meta.value, ast.Name) and meta.value.id == "Mark":
             mark = meta.attr.lower().replace("_", "-")
-    return "", mark
+    return mark
 
 
 def extract_class_fields(cls_node: ast.ClassDef, index: SourceIndex) -> tuple[ModelFieldInfo, ...]:
@@ -378,7 +378,7 @@ def extract_class_fields(cls_node: ast.ClassDef, index: SourceIndex) -> tuple[Mo
             continue
         name = stmt.target.id
         ann_text = index.slice_node(stmt.annotation)
-        _, mark = _extract_dto_field_mark(stmt.annotation)
+        mark = _extract_dto_field_mark(stmt.annotation)
         if (
             mark is not None
             and isinstance(stmt.annotation, ast.Subscript)
@@ -419,9 +419,8 @@ def _extract_string_collection(expr: ast.expr) -> tuple[tuple[str, ...], bool]:
     return tuple(items), False
 
 
-def extract_dto_config(call: ast.Call, index: SourceIndex) -> DTOConfigSpec:
+def extract_dto_config(call: ast.Call) -> DTOConfigSpec:
     """Extract static configuration options from a ``DTOConfig(...)`` call."""
-    del index
     exclude: tuple[str, ...] = ()
     include: tuple[str, ...] = ()
     rename_fields: tuple[tuple[str, str], ...] = ()

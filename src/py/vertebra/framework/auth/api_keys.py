@@ -22,21 +22,23 @@ from vertebra.framework.security.policy import (
     InvalidCredentials,
     VerificationUnavailable,
 )
+from vertebra.framework.security.primitives import (
+    ASCII_CONTROL_LIMIT,
+    ASCII_DELETE,
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    is_strict_text,
+    new_event_id,
+    read_entropy,
+    utc_now,
+)
 from vertebra.framework.security.principal import (
     AuthenticationEvidence,
     CredentialRestrictions,
     NoCredentials,
     Principal,
 )
-from vertebra.framework.security.revocation import ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT
-from vertebra.framework.security.revocation import ASCII_DELETE as ASCII_DELETE
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import decode_b64url as decode_b64url
-from vertebra.framework.security.revocation import encode_b64url as encode_b64url
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
-from vertebra.framework.security.revocation import new_event_id as new_event_id
-from vertebra.framework.security.revocation import read_entropy
-from vertebra.framework.security.revocation import utc_now as utc_now
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
 

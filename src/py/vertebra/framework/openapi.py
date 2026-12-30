@@ -52,14 +52,12 @@ from vertebra.framework.plugins import (
 )
 from vertebra.framework.routing.router import (
     WEBSOCKET_METHOD,
-    Controller,
     ParamSpec,
     PathParamConverter,
     ResponseSpec,
     Route,
-    Router,
+    collect_occupied_get_paths,
     compile_path_template,
-    get_path_converter,
     normalize_path,
 )
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
@@ -69,7 +67,7 @@ from vertebra.framework.security.policy import (
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
-from vertebra.server.routing.paths import make_handler_id
+from vertebra.server.routing.paths import make_handler_id, resolve_path_converter
 from vertebra.typing import Empty
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json, format_json, schema_components
@@ -726,7 +724,12 @@ class OpenAPISpecBuilder:
         for seg in combined_segments:
             if not isinstance(seg, ParamSpec):
                 continue
-            conv = _resolve_path_param_converter(seg, route=route, app=self._app)
+            conv = resolve_path_converter(
+                seg.param_type,
+                converter=seg.converter,
+                route_converters=route.path_converters,
+                app_converters=self._app.path_converters if self._app is not None else None,
+            )
             path_fallback_types[seg.name] = _resolve_path_param_type(seg, converter=conv)
             if conv is not None:
                 conv_schema = conv.to_openapi_schema()
@@ -1872,7 +1875,7 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         if self._bind_app not in app_config.on_app_ready:
             app_config.on_app_ready.append(self._bind_app)
 
-        occupied = self._collect_occupied_get_paths(app_config.route_handlers)
+        occupied = collect_occupied_get_paths(app_config.route_handlers)
         schema_path = normalize_path(self._config.schema_path)
         if schema_path not in occupied:
             app_config.route_handlers.append(
@@ -1997,29 +2000,6 @@ class OpenAPIPlugin(InitPlugin, ReceiveRoutePlugin):
             return base
 
     @staticmethod
-    def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
-        """Collect normalized GET/ANY route paths already present in ``route_handlers``."""
-        occupied: set[str] = set()
-        for item in route_handlers:
-            routes: Sequence[Route] = ()
-            if isinstance(item, Route):
-                routes = (item,)
-            elif isinstance(item, Router):
-                routes = item.routes
-            elif isinstance(item, Controller):
-                routes = type(item).get_routes(item)
-            elif isinstance(item, type) and issubclass(item, Controller):
-                routes = item.get_routes(None)
-            elif callable(item):
-                attached = getattr(item, "__vertebra_routes__", None)
-                if attached:
-                    routes = attached
-            for route in routes:
-                if route.method.upper() in {"GET", "ANY"}:
-                    occupied.add(normalize_path(route.path))
-        return occupied
-
-    @staticmethod
     def _make_openapi_schema_handler(
         builder: OpenAPISpecBuilder,
         *,
@@ -2084,25 +2064,6 @@ _PATH_PARAM_TYPES: dict[str, type[Any]] = {
     "string": str,
     "path": str,
 }
-
-
-def _resolve_path_param_converter(
-    seg: ParamSpec,
-    *,
-    route: Route,
-    app: Vertebra | None,
-) -> PathParamConverter | None:
-    """Resolve a custom ``PathParamConverter`` for ``seg`` across segment, route, app, and global scopes."""
-    if seg.converter is not None:
-        return seg.converter
-    conv = route.path_converters.get(seg.param_type)
-    if conv is not None:
-        return conv
-    if app is not None:
-        conv = app.path_converters.get(seg.param_type)
-        if conv is not None:
-            return conv
-    return get_path_converter(seg.param_type)
 
 
 def _resolve_path_param_type(

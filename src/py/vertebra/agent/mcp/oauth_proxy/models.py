@@ -19,6 +19,7 @@ from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.core import stream_host as core_stream_host
 from vertebra.agent.core import validation as core_validation
 from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.cursor import encode_b64url
 from vertebra.agent.core.validation import check_remote_host
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.models import MCPHttpResponse
@@ -102,7 +103,7 @@ def derive_pkce_challenge(code_verifier: str) -> str:
     if not _PKCE_VERIFIER_RE.fullmatch(code_verifier):
         raise MCPAuthError("Invalid PKCE code_verifier")
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
-    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return encode_b64url(digest)
 
 
 def verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
@@ -739,10 +740,6 @@ def method_not_allowed(allowed: str) -> MCPHttpResponse:
 
 def decode_asgi_headers(raw_headers: Any) -> dict[str, str]:
     return dict(core_stream_host.decode_asgi_headers(raw_headers))
-
-
-async def read_asgi_body(receive: Callable[..., Any]) -> bytes:
-    return await core_stream_host.read_asgi_body(receive)
 
 
 async def send_asgi_response(send: Callable[..., Any], response: MCPHttpResponse) -> None:

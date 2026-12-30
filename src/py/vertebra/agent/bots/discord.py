@@ -285,30 +285,30 @@ class DiscordBotAdapter:
     ) -> BotWebhookResponse:
         """Verify, parse, and dispatch an inbound Discord HTTP Interaction payload."""
         if len(body) > self.config.max_body_bytes:
-            return _json_webhook_response(413, {"error": "Request body too large"})
+            return json_webhook_response({"error": "Request body too large"}, status_code=413)
         if not await self.verify_request(headers, body):
-            return _json_webhook_response(401, {"error": "Invalid request signature"})
+            return json_webhook_response({"error": "Invalid request signature"}, status_code=401)
 
         try:
             payload = decode_json(body)
         except (msgspec.DecodeError, TypeError, ValueError):
-            return _json_webhook_response(400, {"error": "Invalid JSON payload"})
+            return json_webhook_response({"error": "Invalid JSON payload"}, status_code=400)
         if not isinstance(payload, Mapping):
-            return _json_webhook_response(400, {"error": "Invalid interaction payload"})
+            return json_webhook_response({"error": "Invalid interaction payload"}, status_code=400)
 
         interaction_type = payload.get("type")
         if interaction_type == 1:
-            return _json_webhook_response(200, {"type": 1})
+            return json_webhook_response({"type": 1}, status_code=200)
 
         data = payload.get("data")
         if not isinstance(data, Mapping):
-            return _json_webhook_response(400, {"error": "Missing interaction data"})
+            return json_webhook_response({"error": "Missing interaction data"}, status_code=400)
 
         guild_id = str(payload.get("guild_id") or "dm")
         channel_id = str(payload.get("channel_id") or "").strip()
         user_id = _extract_discord_user_id(payload)
         if not channel_id or not user_id:
-            return _json_webhook_response(400, {"error": "Missing Discord channel or user identifier"})
+            return json_webhook_response({"error": "Missing Discord channel or user identifier"}, status_code=400)
 
         interaction_token = str(payload.get("token") or "")
         interaction_id = str(payload.get("id") or "") or None
@@ -336,19 +336,22 @@ class DiscordBotAdapter:
                     interaction_token=interaction_token,
                     coro_factory=lambda: router.handle_message(msg),
                 )
-                return _json_webhook_response(200, {"type": 5})
+                return json_webhook_response({"type": 5}, status_code=200)
             bot_response = await router.handle_message(msg)
-            return _json_webhook_response(200, {"type": 4, "data": self._discord_message_payload(bot_response)})
+            return json_webhook_response(
+                {"type": 4, "data": self._discord_message_payload(bot_response)},
+                status_code=200,
+            )
 
         if interaction_type == 3:
             custom_id = str(data.get("custom_id") or "")
             if not custom_id:
-                return _json_webhook_response(400, {"error": "Missing component custom_id"})
+                return json_webhook_response({"error": "Missing component custom_id"}, status_code=400)
             if custom_id.startswith(_MODAL_TRIGGER_PREFIX):
                 modal_data = self._build_modal_for_trigger(custom_id)
                 if modal_data is None:
-                    return _json_webhook_response(400, {"error": "Invalid workflow modal identifier"})
-                return _json_webhook_response(200, {"type": 9, "data": modal_data})
+                    return json_webhook_response({"error": "Invalid workflow modal identifier"}, status_code=400)
+                return json_webhook_response({"type": 9, "data": modal_data}, status_code=200)
 
             interaction = BotInteraction(
                 platform="discord",
@@ -368,14 +371,17 @@ class DiscordBotAdapter:
                     interaction_token=interaction_token,
                     coro_factory=lambda: router.handle_interaction(interaction),
                 )
-                return _json_webhook_response(200, {"type": 6})
+                return json_webhook_response({"type": 6}, status_code=200)
             bot_response = await router.handle_interaction(interaction)
-            return _json_webhook_response(200, {"type": 7, "data": self._discord_message_payload(bot_response)})
+            return json_webhook_response(
+                {"type": 7, "data": self._discord_message_payload(bot_response)},
+                status_code=200,
+            )
 
         if interaction_type == 5:
             custom_id = str(data.get("custom_id") or "")
             if not custom_id:
-                return _json_webhook_response(400, {"error": "Missing modal custom_id"})
+                return json_webhook_response({"error": "Missing modal custom_id"}, status_code=400)
             form_values = _extract_modal_form_values(data)
             interaction = BotInteraction(
                 platform="discord",
@@ -394,11 +400,17 @@ class DiscordBotAdapter:
                     interaction_token=interaction_token,
                     coro_factory=lambda: router.handle_interaction(interaction),
                 )
-                return _json_webhook_response(200, {"type": 5})
+                return json_webhook_response({"type": 5}, status_code=200)
             bot_response = await router.handle_interaction(interaction)
-            return _json_webhook_response(200, {"type": 4, "data": self._discord_message_payload(bot_response)})
+            return json_webhook_response(
+                {"type": 4, "data": self._discord_message_payload(bot_response)},
+                status_code=200,
+            )
 
-        return _json_webhook_response(400, {"error": f"Unsupported Discord interaction type: {interaction_type!r}"})
+        return json_webhook_response(
+            {"error": f"Unsupported Discord interaction type: {interaction_type!r}"},
+            status_code=400,
+        )
 
     async def edit_interaction_response(self, interaction_token: str, response: BotResponse) -> dict[str, Any]:
         """Edit the deferred ``@original`` interaction response via Discord webhook ``PATCH``."""
@@ -723,10 +735,6 @@ def _validate_discord_custom_id(custom_id: str) -> str:
         msg = f"Discord component custom_id exceeds 100 characters ({len(custom_id)})"
         raise ValueError(msg)
     return custom_id
-
-
-def _json_webhook_response(status_code: int, payload: Mapping[str, Any]) -> BotWebhookResponse:
-    return json_webhook_response(payload, status_code=status_code)
 
 
 def _extract_discord_user_id(payload: Mapping[str, Any]) -> str:

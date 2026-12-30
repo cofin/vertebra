@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from vertebra._vertebra import LeaseBroker
-    from vertebra.cache._types import CacheStats
+    from vertebra.cache._memory import CacheStats
     from vertebra.cache.backends import SyncCacheBackend
     from vertebra.db.adapters.redis import SyncRedisDriver
     from vertebra.db.adapters.valkey import SyncValkeyDriver

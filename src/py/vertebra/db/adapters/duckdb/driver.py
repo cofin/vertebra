@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, cast, 
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
 from vertebra.db.adapters.duckdb.core import DUCKDB_DIALECT_TAG, DuckDBCore
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input, table_to_rows_and_cols
+from vertebra.db.arrow import (
+    ARROW_SHM_THRESHOLD_ROWS,
+    ArrowCursor,
+    is_arrow_bulk_input,
+    prepare_arrow_bulk_payload,
+    table_to_rows_and_cols,
+    validate_arrow_load_target,
+)
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin, can_fetch_structs_schema
 from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
@@ -229,15 +236,7 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
     @staticmethod
     def _validate_arrow_target(table_name: str, columns: Sequence[str] | None) -> list[str] | None:
         """Validate destination table and optional column identifiers for Arrow bulk ingestion."""
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        if columns is None:
-            return None
-        col_list: list[str] = []
-        for col in columns:
-            col_str = str(col)
-            validate_identifier(col_str, "column", allow_dots=False)
-            col_list.append(col_str)
-        return col_list
+        return validate_arrow_load_target(table_name, columns)
 
     @staticmethod
     def _prepare_arrow_payload(
@@ -248,10 +247,9 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
         """Prepare an Arrow bulk-load payload and validated column list, or `None` for empty tabular input."""
         schema = getattr(data, "schema", None)
         if is_arrow_bulk_input(data) or schema is not None:
-            if schema is not None and col_list is None:
-                for field_name in getattr(schema, "names", ()):
-                    validate_identifier(str(field_name), "column", allow_dots=False)
-            payload = data.buffer_view() if isinstance(data, ArrowCursor) and data.used_shm else data
+            _, payload = prepare_arrow_bulk_payload(
+                data, col_list, unwrap_cursor=True, shm_only_cursor=True, check_num_rows=False
+            )
             return payload, col_list
 
         rows, cols = table_to_rows_and_cols(data, columns)

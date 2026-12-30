@@ -219,37 +219,19 @@ def _prepare_raw_select_hit(
     raw_state = driver._cache_hit_state
     if raw_executor is None or raw_state is None:
         return None
-    if (
-        not driver._stmt_cache_enabled
-        or (statement_config is not None and statement_config is not driver.statement_config)
-        or type(statement) is not str
-        or bool(kwargs)
-        or driver.statement_config.enable_sqlcommenter
-    ):
-        return None
     if getattr(type(driver), "execute", None) is not expected_execute:
         return None
-    seq_params = _resolve_fast_seq_params(parameters)
-    if seq_params is None:
+    hit = lookup_projection_cache_hit(
+        driver,
+        statement,
+        parameters,
+        statement_config,
+        kwargs,
+        require_returns_rows=True,
+    )
+    if hit is None:
         return None
-    cached = driver._stmt_cache.get(statement)
-    if (
-        cached is None
-        or not cached.simple_wire_fast_path
-        or not cached.operation_profile.returns_rows
-        or cached.param_count != len(seq_params)
-    ):
-        return None
-    if seq_params:
-        passthrough = driver._cache_holder.passthrough_types
-        if (len(seq_params) != 1 or type(seq_params[0]) not in passthrough) and parameter_values_need_processing(
-            seq_params, driver.statement_config.parameter_config.type_coercion_map, passthrough_types=passthrough
-        ):
-            return None
-    if _driver_has_active_observability(driver):
-        return None
-    if driver.connection is _CLOSED_CONNECTION:
-        raise ImproperConfigurationError(_CLOSED_CONNECTION_MESSAGE)
+    _, seq_params, cached = hit
     return (raw_executor, seq_params, cached, raw_state)
 
 

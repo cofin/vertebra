@@ -336,121 +336,56 @@ def build(
         raise click.ClickException("--tauri-sidecar requires --onefile")
 
     if prefetch:
-        try:
-            resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
-            with console.status("Prefetching runtimes and launchers…"):
-                prefetched = OnefileBuilder.download(
-                    resolved_targets,
-                    python_version=python_version,
-                    python_size=python_size,
-                    cache_dir=cache_dir,
-                    runtimes=runtime,
-                )
-        except MissingDependencyError as exc:
-            raise click.ClickException(
-                f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'"
-            ) from exc
-        except (ValueError, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        cache_label = str(cache_dir) if cache_dir is not None else "default cache"
-        console.success(f"Prefetched {len(prefetched)} target(s) -> {cache_label}")
+        _run_prefetch_build(
+            selected_targets,
+            python_version=python_version,
+            python_size=python_size,
+            cache_dir=cache_dir,
+            runtime=runtime,
+        )
         return
 
     if packaging_onefile:
-        try:
-            resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
-            parsed_runtime_paths = _parse_runtime_paths(runtime_path)
-            parsed_asset_mounts = _parse_asset_mounts(assets_mount)
-            require_hashes = _lockfile_has_hashes(requirements_lock)
-        except (ValueError, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        is_single = len(resolved_targets) == 1
-        if not is_single and standalone:
-            raise click.ClickException("Cannot combine multiple --target values with --standalone")
-        if standalone and any(item.is_universal for item in resolved_targets):
-            raise click.ClickException("Cannot combine universal macOS target with --standalone")
-        try:
-            resolved_target = resolved_targets[0]
-            directory_out = (
-                resolved_project / "dist" / f"standalone-{resolved_target.rust_triple}"
-                if standalone and is_single
-                else None
-            )
-            cfg = OnefileConfig(
-                project_dir=resolved_project,
-                target=resolved_target,
-                entrypoint=entrypoint,
-                entry_kind=entry_kind or "auto",
-                server_binary=server_binary,
-                server_sha256=server_sha256,
-                include_agent_skills=include_agent_skills,
-                profile=profile,
-                tauri_sidecar=tauri_sidecar,
-                runtime_archive=runtime_archive,
-                runtime_sha256=runtime_sha256,
-                wheels_dir=tuple(wheels_dir),
-                requirements_lock=requirements_lock,
-                runtimes=tuple(runtime),
-                runtime_paths=parsed_runtime_paths,
-                assets_cmd=tuple(assets_cmd),
-                assets_mount=parsed_asset_mounts,
-                offline=offline,
-                no_pypi=no_pypi,
-                require_hashes=require_hashes,
-                archive=archive,
-                directory=directory_out,
-                sign_mode=sign_mode,
-                sign_identity=sign_identity,
-                compile_bytecode=compile_bytecode,
-                verify_compat=not skip_compat_check,
-                compression=compression,
-                compression_level=compression_level,
-                python_size=python_size,
-                lockfile=lockfile,
-                no_lock=no_lock,
-                extras=tuple(extra),
-                all_extras=all_extras,
-                groups=tuple(group),
-                cache_dir=cache_dir,
-                min_macos_version=min_macos,
-            )
-            results: tuple[OnefileResult, ...]
-            if is_single:
-                output_path = _resolve_onefile_output(
-                    resolved_project,
-                    resolved_target,
-                    output=output,
-                    tauri_sidecar=tauri_sidecar,
-                    onefile=onefile,
-                )
-                builder = OnefileBuilder.from_config(cfg)
-                _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
-                label = "Building native Tauri sidecar…" if tauri_sidecar else "Building onefile distribution…"
-                with console.status(label):
-                    results = (builder.pack(output_path),)
-            else:
-                for unique_target in dict.fromkeys(resolved_targets):
-                    _warn_freethreaded_sdist_packages(resolved_project, unique_target)
-                label = "Building native Tauri sidecars…" if tauri_sidecar else "Building onefile distributions…"
-                with console.status(label):
-                    results = OnefileBuilder.pack_targets(resolved_targets, cfg, output_dir=output)
-        except MissingDependencyError as exc:
-            raise click.ClickException(
-                f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'"
-            ) from exc
-        except (ValueError, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-
-        for result in results:
-            for warning in result.warnings:
-                console.warning(warning)
-            if result.directory_path is not None:
-                console.success(f"Standalone build staged -> {result.directory_path}")
-            if result.archive_path is not None:
-                console.success(f"Archive created -> {result.archive_path}")
-            if result.output_path is not None:
-                prefix = "Native Tauri sidecar created" if tauri_sidecar else "Onefile executable created"
-                console.success(f"{prefix} -> {result.output_path}")
+        _run_onefile_build(
+            resolved_project=resolved_project,
+            selected_targets=selected_targets,
+            python_version=python_version,
+            standalone=standalone,
+            onefile=onefile,
+            tauri_sidecar=tauri_sidecar,
+            output=output,
+            archive=archive,
+            entrypoint=entrypoint,
+            entry_kind=entry_kind,
+            server_binary=server_binary,
+            server_sha256=server_sha256,
+            include_agent_skills=include_agent_skills,
+            profile=profile,
+            runtime_archive=runtime_archive,
+            runtime_sha256=runtime_sha256,
+            wheels_dir=wheels_dir,
+            requirements_lock=requirements_lock,
+            runtime=runtime,
+            runtime_path=runtime_path,
+            assets_cmd=assets_cmd,
+            assets_mount=assets_mount,
+            offline=offline,
+            no_pypi=no_pypi,
+            sign_mode=sign_mode,
+            sign_identity=sign_identity,
+            compile_bytecode=compile_bytecode,
+            skip_compat_check=skip_compat_check,
+            compression=compression,
+            compression_level=compression_level,
+            python_size=python_size,
+            lockfile=lockfile,
+            no_lock=no_lock,
+            extra=extra,
+            all_extras=all_extras,
+            group=group,
+            cache_dir=cache_dir,
+            min_macos=min_macos,
+        )
         return
 
     if target == "tauri":
@@ -529,6 +464,167 @@ def build(
             dist_dir=dist_dir,
         )
         console.success(f"Backend build complete -> {staged}")
+
+
+def _run_prefetch_build(
+    selected_targets: tuple[str, ...],
+    *,
+    python_version: str,
+    python_size: Literal["full", "standard", "minimal"] | None,
+    cache_dir: Path | None,
+    runtime: tuple[str, ...],
+) -> None:
+    try:
+        resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
+        with console.status("Prefetching runtimes and launchers…"):
+            prefetched = OnefileBuilder.download(
+                resolved_targets,
+                python_version=python_version,
+                python_size=python_size,
+                cache_dir=cache_dir,
+                runtimes=runtime,
+            )
+    except MissingDependencyError as exc:
+        raise click.ClickException(f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'") from exc
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    cache_label = str(cache_dir) if cache_dir is not None else "default cache"
+    console.success(f"Prefetched {len(prefetched)} target(s) -> {cache_label}")
+
+
+def _run_onefile_build(
+    *,
+    resolved_project: Path,
+    selected_targets: tuple[str, ...],
+    python_version: str,
+    standalone: bool,
+    onefile: bool,
+    tauri_sidecar: bool,
+    output: Path | None,
+    archive: Path | None,
+    entrypoint: str,
+    entry_kind: Literal["auto", "server", "command"] | None,
+    server_binary: Path | None,
+    server_sha256: str | None,
+    include_agent_skills: bool,
+    profile: str,
+    runtime_archive: Path | None,
+    runtime_sha256: str | None,
+    wheels_dir: tuple[Path, ...],
+    requirements_lock: Path | None,
+    runtime: tuple[str, ...],
+    runtime_path: tuple[str, ...],
+    assets_cmd: tuple[str, ...],
+    assets_mount: tuple[str, ...],
+    offline: bool,
+    no_pypi: bool,
+    sign_mode: Literal["auto", "adhoc", "sign", "none"],
+    sign_identity: str | None,
+    compile_bytecode: Literal["none", "checked-hash", "unchecked-hash"],
+    skip_compat_check: bool,
+    compression: Literal["gzip", "zstd"] | None,
+    compression_level: int | None,
+    python_size: Literal["full", "standard", "minimal"] | None,
+    lockfile: Path | None,
+    no_lock: bool,
+    extra: tuple[str, ...],
+    all_extras: bool,
+    group: tuple[str, ...],
+    cache_dir: Path | None,
+    min_macos: str | None,
+) -> None:
+    try:
+        resolved_targets = _resolve_unique_targets(selected_targets, python_version=python_version)
+        parsed_runtime_paths = _parse_runtime_paths(runtime_path)
+        parsed_asset_mounts = _parse_asset_mounts(assets_mount)
+        require_hashes = _lockfile_has_hashes(requirements_lock)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    is_single = len(resolved_targets) == 1
+    if not is_single and standalone:
+        raise click.ClickException("Cannot combine multiple --target values with --standalone")
+    if standalone and any(item.is_universal for item in resolved_targets):
+        raise click.ClickException("Cannot combine universal macOS target with --standalone")
+    try:
+        resolved_target = resolved_targets[0]
+        directory_out = (
+            resolved_project / "dist" / f"standalone-{resolved_target.rust_triple}"
+            if standalone and is_single
+            else None
+        )
+        cfg = OnefileConfig(
+            project_dir=resolved_project,
+            target=resolved_target,
+            entrypoint=entrypoint,
+            entry_kind=entry_kind or "auto",
+            server_binary=server_binary,
+            server_sha256=server_sha256,
+            include_agent_skills=include_agent_skills,
+            profile=profile,
+            tauri_sidecar=tauri_sidecar,
+            runtime_archive=runtime_archive,
+            runtime_sha256=runtime_sha256,
+            wheels_dir=tuple(wheels_dir),
+            requirements_lock=requirements_lock,
+            runtimes=tuple(runtime),
+            runtime_paths=parsed_runtime_paths,
+            assets_cmd=tuple(assets_cmd),
+            assets_mount=parsed_asset_mounts,
+            offline=offline,
+            no_pypi=no_pypi,
+            require_hashes=require_hashes,
+            archive=archive,
+            directory=directory_out,
+            sign_mode=sign_mode,
+            sign_identity=sign_identity,
+            compile_bytecode=compile_bytecode,
+            verify_compat=not skip_compat_check,
+            compression=compression,
+            compression_level=compression_level,
+            python_size=python_size,
+            lockfile=lockfile,
+            no_lock=no_lock,
+            extras=tuple(extra),
+            all_extras=all_extras,
+            groups=tuple(group),
+            cache_dir=cache_dir,
+            min_macos_version=min_macos,
+        )
+        results: tuple[OnefileResult, ...]
+        if is_single:
+            output_path = _resolve_onefile_output(
+                resolved_project,
+                resolved_target,
+                output=output,
+                tauri_sidecar=tauri_sidecar,
+                onefile=onefile,
+            )
+            builder = OnefileBuilder.from_config(cfg)
+            _warn_freethreaded_sdist_packages(resolved_project, resolved_target)
+            label = "Building native Tauri sidecar…" if tauri_sidecar else "Building onefile distribution…"
+            with console.status(label):
+                results = (builder.pack(output_path),)
+        else:
+            for unique_target in dict.fromkeys(resolved_targets):
+                _warn_freethreaded_sdist_packages(resolved_project, unique_target)
+            label = "Building native Tauri sidecars…" if tauri_sidecar else "Building onefile distributions…"
+            with console.status(label):
+                results = OnefileBuilder.pack_targets(resolved_targets, cfg, output_dir=output)
+    except MissingDependencyError as exc:
+        raise click.ClickException(f"{exc}. Install packaging support with: uv add 'vertebra-server[pack]'") from exc
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    for result in results:
+        for warning in result.warnings:
+            console.warning(warning)
+        if result.directory_path is not None:
+            console.success(f"Standalone build staged -> {result.directory_path}")
+        if result.archive_path is not None:
+            console.success(f"Archive created -> {result.archive_path}")
+        if result.output_path is not None:
+            prefix = "Native Tauri sidecar created" if tauri_sidecar else "Onefile executable created"
+            console.success(f"{prefix} -> {result.output_path}")
 
 
 def _validate_onefile_cli_options(

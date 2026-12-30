@@ -6,8 +6,8 @@ from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
     from vertebra.cache._async import AsyncCacheStore
+    from vertebra.cache._memory import CacheStats
     from vertebra.cache._sync import SyncCacheStore
-    from vertebra.cache._types import CacheStats
 
 __all__ = (
     "AsyncCacheStore",
@@ -17,13 +17,13 @@ __all__ = (
 
 __lazy_modules__ = [
     "vertebra.cache._async",
+    "vertebra.cache._memory",
     "vertebra.cache._sync",
-    "vertebra.cache._types",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncCacheStore": ("vertebra.cache._async", "AsyncCacheStore"),
-    "CacheStats": ("vertebra.cache._types", "CacheStats"),
+    "CacheStats": ("vertebra.cache._memory", "CacheStats"),
     "SyncCacheStore": ("vertebra.cache._sync", "SyncCacheStore"),
 }
 

@@ -1,9 +1,12 @@
 """Zod 4 TypeScript validation schema generator with Litestar v2/v3 marker and JSON Schema support."""
 
-import re
 from collections.abc import Sequence
 
-from vertebra.build.codegen._emitter import BaseValidatorEmitter
+from vertebra.build.codegen._emitter import (
+    DECIMAL_PATTERN,
+    BaseValidatorEmitter,
+    escape_js_regex_slashes,
+)
 from vertebra.build.codegen._ir import LiteralType, PrimitiveType, UnionType
 from vertebra.utils.serializers import encode_json
 
@@ -28,7 +31,7 @@ _ZOD_FORMATS: dict[tuple[str, str], str] = {
     ("string", "date"): "z.iso.date()",
     ("string", "time"): "z.iso.time()",
     ("string", "duration"): "z.iso.duration()",
-    ("string", "decimal"): r"z.string().regex(/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/)",
+    ("string", "decimal"): f"z.string().regex(/{DECIMAL_PATTERN}/)",
 }
 """Zod 4 validators for formatted scalars; aware and naive msgspec datetimes both validate."""
 
@@ -82,7 +85,7 @@ class ZodGenerator(BaseValidatorEmitter):
             if method is not None:
                 result += f".{method}({encode_json(value)})"
             elif key == "pattern":
-                escaped = re.sub(r"\\.|/", lambda m: r"\/" if m.group(0) == "/" else m.group(0), str(value))
+                escaped = escape_js_regex_slashes(str(value))
                 result += f".regex(/{escaped}/)"
             elif key == "unique_items" and value is True:
                 self._needs_unique_helper = True

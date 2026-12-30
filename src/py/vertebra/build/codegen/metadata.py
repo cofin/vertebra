@@ -39,6 +39,9 @@ from vertebra.utils.module_loader import import_optional
 from vertebra.utils.text import slugify
 
 __all__ = (
+    "ANGLE_PARAM_RE",
+    "BRACE_PARAM_RE",
+    "COLON_PARAM_RE",
     "ChannelKeyAllocator",
     "RouteCollector",
     "RouteMetadata",
@@ -699,9 +702,9 @@ class RouteCollector:
 
 
 _NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]+")
-_BRACE_PARAM_RE = re.compile(r"\{(?:\*)?([^}:/]+)(?::[^}]+)?\}")
-_ANGLE_PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
-_COLON_PARAM_RE = re.compile(r"(?:^|/):([A-Za-z_][A-Za-z0-9_]*)")
+BRACE_PARAM_RE = re.compile(r"\{(?:\*)?([^}:/]+)(?::[^}]+)?\}")
+ANGLE_PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
+COLON_PARAM_RE = re.compile(r"(^|/)(:)([A-Za-z_][A-Za-z0-9_]*)")
 _DJANGO_REGEX_GROUP_RE = re.compile(r"\(\?P<([^>]+)>[^)]+\)")
 _EXTERNAL_SEED_TYPE_NAMES: frozenset[str] = frozenset(
     {
@@ -721,16 +724,16 @@ _EXTERNAL_SEED_TYPE_NAMES: frozenset[str] = frozenset(
 def extract_path_param_names(path: str) -> set[str]:
     """Return path parameter names across brace, typed, star, angle, and colon syntaxes."""
     names: set[str] = set()
-    for match in _BRACE_PARAM_RE.finditer(path):
+    for match in BRACE_PARAM_RE.finditer(path):
         name = match.group(1).strip()
         if name:
             names.add(name)
-    for match in _ANGLE_PARAM_RE.finditer(path):
+    for match in ANGLE_PARAM_RE.finditer(path):
         name = match.group(1).strip()
         if name:
             names.add(name)
-    for match in _COLON_PARAM_RE.finditer(path):
-        name = match.group(1).strip()
+    for match in COLON_PARAM_RE.finditer(path):
+        name = match.group(3).strip()
         if name:
             names.add(name)
     return names
@@ -758,9 +761,7 @@ def visible_parameters(route: RouteMetadata) -> tuple[ParameterResolution, ...]:
     return tuple(resolved)
 
 
-def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]:
-    """Disambiguate conflicting named ObjectType origins on copied routes and nodes."""
-    route_list = list(routes)
+def _collect_objects_by_name(route_list: Sequence[RouteMetadata]) -> dict[str, list[ObjectType]]:
     objects_by_name: dict[str, list[ObjectType]] = {}
 
     def collect(node: TypeNode) -> None:
@@ -777,15 +778,19 @@ def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]
             collect(route.receive_schema)
         if route.send_schema is not None:
             collect(route.send_schema)
+    return objects_by_name
 
+
+def _build_component_rename_map(
+    objects_by_name: Mapping[str, list[ObjectType]],
+) -> tuple[dict[tuple[str, str], str], set[str]]:
     rename_map: dict[tuple[str, str], str] = {}
     ambiguous_names: set[str] = set()
     used_names: set[str] = set()
 
     for name in sorted(objects_by_name):
-        candidates = objects_by_name[name]
         by_origin: dict[str | None, list[ObjectType]] = {}
-        for obj in candidates:
+        for obj in objects_by_name[name]:
             by_origin.setdefault(obj.origin, []).append(obj)
 
         for origin, objs in by_origin.items():
@@ -796,12 +801,7 @@ def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]
                     raise ValueError(msg)
 
         distinct_defs: list[tuple[str | None, ObjectType]] = [(origin, objs[0]) for origin, objs in by_origin.items()]
-        if len(distinct_defs) == 1:
-            used_names.add(name)
-            continue
-
-        all_equal = all(obj == distinct_defs[0][1] for _, obj in distinct_defs[1:])
-        if all_equal:
+        if len(distinct_defs) == 1 or all(obj == distinct_defs[0][1] for _, obj in distinct_defs[1:]):
             used_names.add(name)
             continue
 
@@ -821,59 +821,92 @@ def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]
                 raise ValueError(msg)
             rename_map[(name, origin)] = disambiguated
 
-    if not rename_map:
-        return route_list
-
     for disambiguated in rename_map.values():
         if disambiguated in objects_by_name and disambiguated not in ambiguous_names:
             msg = f"Disambiguated component name {disambiguated!r} collides with an existing component"
             raise ValueError(msg)
+    return rename_map, ambiguous_names
 
-    def rewrite(node: TypeNode, enclosing_origins: dict[str, str]) -> TypeNode:
-        if isinstance(node, ObjectType):
-            next_enclosing = dict(enclosing_origins)
-            new_name = node.name
-            if node.name and node.origin is not None:
-                next_enclosing[node.name] = node.origin
-                if (node.name, node.origin) in rename_map:
-                    new_name = rename_map[(node.name, node.origin)]
-            new_fields = {k: rewrite(v, next_enclosing) for k, v in node.fields.items()}
-            return ObjectType(
-                fields=new_fields,
-                name=new_name,
-                optional_fields=set(node.optional_fields),
-                origin=node.origin,
-                defaults=dict(node.defaults),
-                closed=node.closed,
-            )
-        if isinstance(node, NamedTypeRef):
-            if node.name in ambiguous_names:
-                ref_origin = node.origin or enclosing_origins.get(node.name)
-                if ref_origin is None or (node.name, ref_origin) not in rename_map:
-                    msg = f"Ambiguous NamedTypeRef {node.name!r} cannot be disambiguated without an origin"
-                    raise ValueError(msg)
-                return NamedTypeRef(rename_map[(node.name, ref_origin)], origin=ref_origin)
-            return node
-        if isinstance(node, ArrayType):
-            return ArrayType(rewrite(node.item, enclosing_origins))
-        if isinstance(node, UnionType):
-            return UnionType(tuple(rewrite(v, enclosing_origins) for v in node.variants))
-        if isinstance(node, GenericType):
-            return GenericType(node.name, tuple(rewrite(p, enclosing_origins) for p in node.params))
-        if isinstance(node, TupleType):
-            return TupleType(tuple(rewrite(i, enclosing_origins) for i in node.items))
-        if isinstance(node, AnnotatedType):
-            return AnnotatedType(base=rewrite(node.base, enclosing_origins), metadata=node.metadata)
-        if isinstance(node, StreamType):
-            return StreamType(rewrite(node.item, enclosing_origins))
+
+def _rewrite_component_node(
+    node: TypeNode,
+    enclosing_origins: dict[str, str],
+    rename_map: Mapping[tuple[str, str], str],
+    ambiguous_names: set[str],
+) -> TypeNode:
+    if isinstance(node, ObjectType):
+        next_enclosing = dict(enclosing_origins)
+        new_name = node.name
+        if node.name and node.origin is not None:
+            next_enclosing[node.name] = node.origin
+            if (node.name, node.origin) in rename_map:
+                new_name = rename_map[(node.name, node.origin)]
+        new_fields = {
+            k: _rewrite_component_node(v, next_enclosing, rename_map, ambiguous_names) for k, v in node.fields.items()
+        }
+        return ObjectType(
+            fields=new_fields,
+            name=new_name,
+            optional_fields=set(node.optional_fields),
+            origin=node.origin,
+            defaults=dict(node.defaults),
+            closed=node.closed,
+        )
+    if isinstance(node, NamedTypeRef):
+        if node.name in ambiguous_names:
+            ref_origin = node.origin or enclosing_origins.get(node.name)
+            if ref_origin is None or (node.name, ref_origin) not in rename_map:
+                msg = f"Ambiguous NamedTypeRef {node.name!r} cannot be disambiguated without an origin"
+                raise ValueError(msg)
+            return NamedTypeRef(rename_map[(node.name, ref_origin)], origin=ref_origin)
         return node
+    if isinstance(node, ArrayType):
+        return ArrayType(_rewrite_component_node(node.item, enclosing_origins, rename_map, ambiguous_names))
+    if isinstance(node, UnionType):
+        return UnionType(
+            tuple(_rewrite_component_node(v, enclosing_origins, rename_map, ambiguous_names) for v in node.variants)
+        )
+    if isinstance(node, GenericType):
+        return GenericType(
+            node.name,
+            tuple(_rewrite_component_node(p, enclosing_origins, rename_map, ambiguous_names) for p in node.params),
+        )
+    if isinstance(node, TupleType):
+        return TupleType(
+            tuple(_rewrite_component_node(i, enclosing_origins, rename_map, ambiguous_names) for i in node.items)
+        )
+    if isinstance(node, AnnotatedType):
+        return AnnotatedType(
+            base=_rewrite_component_node(node.base, enclosing_origins, rename_map, ambiguous_names),
+            metadata=node.metadata,
+        )
+    if isinstance(node, StreamType):
+        return StreamType(_rewrite_component_node(node.item, enclosing_origins, rename_map, ambiguous_names))
+    return node
+
+
+def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]:
+    """Disambiguate conflicting named ObjectType origins on copied routes and nodes."""
+    route_list = list(routes)
+    objects_by_name = _collect_objects_by_name(route_list)
+    rename_map, ambiguous_names = _build_component_rename_map(objects_by_name)
+    if not rename_map:
+        return route_list
 
     normalized: list[RouteMetadata] = []
     for route in route_list:
-        new_params = {k: rewrite(v, {}) for k, v in route.params.items()}
-        new_return = rewrite(route.return_type, {})
-        new_receive = rewrite(route.receive_schema, {}) if route.receive_schema is not None else None
-        new_send = rewrite(route.send_schema, {}) if route.send_schema is not None else None
+        new_params = {k: _rewrite_component_node(v, {}, rename_map, ambiguous_names) for k, v in route.params.items()}
+        new_return = _rewrite_component_node(route.return_type, {}, rename_map, ambiguous_names)
+        new_receive = (
+            _rewrite_component_node(route.receive_schema, {}, rename_map, ambiguous_names)
+            if route.receive_schema is not None
+            else None
+        )
+        new_send = (
+            _rewrite_component_node(route.send_schema, {}, rename_map, ambiguous_names)
+            if route.send_schema is not None
+            else None
+        )
         normalized.append(
             msgspec.structs.replace(
                 route,

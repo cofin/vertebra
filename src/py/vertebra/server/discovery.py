@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 import msgspec
 
-__all__ = ("DiscoveryDocument", "find_document")
+__all__ = ("DiscoveryDocument", "etag_matches", "find_document")
 
 _MAX_PATH_BYTES = 180
 _METHOD_NOT_ALLOWED_HEADERS = {"Allow": "GET, HEAD"}
@@ -72,28 +72,46 @@ class DiscoveryDocument(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             if self.preflight_headers:
                 return 204, dict(self.preflight_headers), b""
             return 405, dict(_METHOD_NOT_ALLOWED_HEADERS), b""
-        if if_none_match and _etag_matches(if_none_match, self.etag):
+        if if_none_match and etag_matches(if_none_match, self.etag):
             return 304, self.response_headers, b""
         if method == "HEAD":
             return 200, self.response_headers, b""
         return 200, self.response_headers, self.body
 
 
-def _etag_matches(if_none_match: str, etag: str) -> bool:
-    """Compare an `If-None-Match` list against `etag` with weak comparison.
+def _normalize_etag(tag: str) -> str:
+    """Strip whitespace, optional weak indicator, and enclosing double quotes from an ETag."""
+    cleaned = tag.strip()
+    if cleaned.startswith(("W/", "w/")):
+        cleaned = cleaned[2:].strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def etag_matches(if_none_match: str, etag: str) -> bool:
+    """Compare an ``If-None-Match`` header list against ``etag`` using weak comparison.
+
+    Accepts ``*`` wildcard tokens, strips optional ``W/`` or ``w/`` weak indicators and
+    enclosing quotes, and returns ``False`` when ``etag`` normalizes to an empty string.
 
     Args:
-        if_none_match: Comma-separated entity tags, or `*`.
+        if_none_match: Comma-separated entity tags, or ``*``.
         etag: The current entity tag.
 
     Returns:
-        Whether any listed tag matches `etag`, or the list is `*`.
+        Whether any listed tag matches ``etag``, or the list contains ``*``.
     """
-    opaque = etag.removeprefix("W/")
-    return any(
-        candidate in {"*", opaque}
-        for candidate in (item.strip().removeprefix("W/") for item in if_none_match.split(","))
-    )
+    target = _normalize_etag(etag)
+    if not target:
+        return False
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if _normalize_etag(token) == target:
+            return True
+    return False
 
 
 def find_document(documents: Mapping[str, DiscoveryDocument], path: str) -> DiscoveryDocument | None:

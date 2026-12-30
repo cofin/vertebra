@@ -13,7 +13,16 @@ from vertebra.utils.serializers import decode_json, encode_json
 if TYPE_CHECKING:
     from sqlspec.core import DriverParameterProfile
 
-__all__ = ("build_cached_statement_config", "native_statement_config")
+__all__ = ("build_cached_statement_config", "coerce_declared_json", "native_statement_config")
+
+
+def coerce_declared_json(value: Any, declared_type: str) -> Any:
+    """Serialize non-string declared JSON and JSONB values for parameter binding."""
+    _ = declared_type
+    if value is None or isinstance(value, str):
+        return value
+    return encode_json(value)
+
 
 _SUPPORTS_DECLARED_JSON_COERCER: Final[bool] = hasattr(
     ParameterStyleConfig(ParameterStyle.QMARK), "declared_json_coercer"

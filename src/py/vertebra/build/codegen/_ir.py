@@ -23,7 +23,13 @@ __all__ = (
     "TypeNode",
     "UnionType",
     "UnknownType",
+    "format_ts_property_key",
 )
+
+
+def format_ts_property_key(name: str) -> str:
+    """Return ``name`` bare when it is a valid identifier, or JSON-quoted otherwise."""
+    return name if name.isidentifier() else encode_json(name)
 
 
 class TypeNode(msgspec.Struct, frozen=True, tag_field="_type", tag=True):
@@ -84,7 +90,7 @@ class ObjectType(TypeNode, frozen=True, tag="object"):
         parts = ["{"]
         for field_name, field_type in self.fields.items():
             optional = "?" if field_name in self.optional_fields else ""
-            key = field_name if field_name.isidentifier() else encode_json(field_name)
+            key = format_ts_property_key(field_name)
             parts.append(f"{key}{optional}: {field_type.to_typescript()};")
         parts.append("}")
         return " ".join(parts)
@@ -115,14 +121,7 @@ class LiteralType(TypeNode, frozen=True, cache_hash=True, tag="literal"):
 
     def to_typescript(self) -> str:
         """Render a literal TypeScript value expression."""
-        if self.value is None:
-            return "null"
-        if isinstance(self.value, str):
-            escaped = self.value.replace("\\", "\\\\").replace('"', '\\"')
-            return f'"{escaped}"'
-        if isinstance(self.value, bool):
-            return "true" if self.value else "false"
-        return str(self.value)
+        return encode_json(self.value)
 
 
 class GenericType(TypeNode, frozen=True, tag="generic"):

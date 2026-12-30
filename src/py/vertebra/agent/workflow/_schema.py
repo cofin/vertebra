@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-import msgspec
+from vertebra.utils.serializers import schema as json_schema
 
 __all__ = (
     "compile_response_schema",
@@ -61,7 +61,7 @@ def compile_response_schema(response_schema: dict[str, Any] | type[Any] | None) 
     if response_schema is None:
         return None
     compiled: dict[str, Any] = (
-        dict(response_schema) if isinstance(response_schema, Mapping) else msgspec.json.schema(response_schema)
+        dict(response_schema) if isinstance(response_schema, Mapping) else json_schema(response_schema)
     )
     defs: dict[str, Any] = {}
     for defs_key in ("$defs", "definitions"):
@@ -103,40 +103,59 @@ def _validate_schema_node(
         if key not in _SUPPORTED_SCHEMA_KEYS:
             msg = f"Unsupported interrupt response_schema constraint: {key!r}"
             raise ValueError(msg)
-    if "$ref" in schema:
-        ref = schema["$ref"]
-        if not isinstance(ref, str):
-            msg = "Interrupt response_schema $ref must be a string"
-            raise ValueError(msg)
-        if ref.startswith("#/$defs/"):
-            ref_name = ref[len("#/$defs/") :]
-        elif ref.startswith("#/definitions/"):
-            ref_name = ref[len("#/definitions/") :]
-        else:
-            msg = f"Unsupported or external interrupt response_schema $ref: {ref!r}"
-            raise ValueError(msg)
-        if ref_name not in defs:
-            msg = f"Unresolved interrupt response_schema $ref: {ref!r}"
-            raise ValueError(msg)
-        if ref not in seen_refs:
-            _validate_schema_node(defs[ref_name], defs, seen_refs=seen_refs | {ref}, depth=depth + 1)
+    _validate_schema_ref(schema, defs, seen_refs=seen_refs, depth=depth)
+    _validate_schema_type(schema)
+    _validate_schema_scalars(schema)
+    _validate_schema_children(schema, defs, seen_refs=seen_refs, depth=depth)
+
+
+def _validate_schema_ref(
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    *,
+    seen_refs: set[str],
+    depth: int,
+) -> None:
+    if "$ref" not in schema:
+        return
+    ref = schema["$ref"]
+    if not isinstance(ref, str):
+        msg = "Interrupt response_schema $ref must be a string"
+        raise ValueError(msg)
+    if ref.startswith("#/$defs/"):
+        ref_name = ref[len("#/$defs/") :]
+    elif ref.startswith("#/definitions/"):
+        ref_name = ref[len("#/definitions/") :]
+    else:
+        msg = f"Unsupported or external interrupt response_schema $ref: {ref!r}"
+        raise ValueError(msg)
+    if ref_name not in defs:
+        msg = f"Unresolved interrupt response_schema $ref: {ref!r}"
+        raise ValueError(msg)
+    if ref not in seen_refs:
+        _validate_schema_node(defs[ref_name], defs, seen_refs=seen_refs | {ref}, depth=depth + 1)
+
+
+def _validate_schema_type(schema: Mapping[str, Any]) -> None:
     raw_type = schema.get("type")
-    if raw_type is not None:
-        if isinstance(raw_type, str):
-            if raw_type not in _SUPPORTED_JSON_TYPES:
-                msg = f"Unsupported interrupt response_schema type: {raw_type!r}"
-                raise ValueError(msg)
-        elif isinstance(raw_type, list) and all(isinstance(t, str) and t in _SUPPORTED_JSON_TYPES for t in raw_type):
-            pass
-        else:
-            msg = f"Invalid interrupt response_schema type: {raw_type!r}"
+    if raw_type is None:
+        return
+    if isinstance(raw_type, str):
+        if raw_type not in _SUPPORTED_JSON_TYPES:
+            msg = f"Unsupported interrupt response_schema type: {raw_type!r}"
             raise ValueError(msg)
+        return
+    if isinstance(raw_type, list) and all(isinstance(t, str) and t in _SUPPORTED_JSON_TYPES for t in raw_type):
+        return
+    msg = f"Invalid interrupt response_schema type: {raw_type!r}"
+    raise ValueError(msg)
+
+
+def _validate_schema_scalars(schema: Mapping[str, Any]) -> None:
     if "$schema" in schema and not isinstance(schema["$schema"], str):
-        msg = "Interrupt response_schema $schema must be a string"
-        raise ValueError(msg)
+        raise ValueError("Interrupt response_schema $schema must be a string")
     if "format" in schema and not isinstance(schema["format"], str):
-        msg = "Interrupt response_schema format must be a string"
-        raise ValueError(msg)
+        raise ValueError("Interrupt response_schema format must be a string")
     for num_key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
         if num_key in schema:
             bound = schema[num_key]
@@ -152,35 +171,38 @@ def _validate_schema_node(
     if "pattern" in schema:
         pattern = schema["pattern"]
         if not isinstance(pattern, str):
-            msg = "Interrupt response_schema pattern must be a string"
-            raise ValueError(msg)
+            raise ValueError("Interrupt response_schema pattern must be a string")
         try:
             re.compile(pattern)
         except re.error as exc:
             msg = f"Interrupt response_schema pattern is not a valid regular expression: {pattern!r}"
             raise ValueError(msg) from exc
     if "uniqueItems" in schema and not isinstance(schema["uniqueItems"], bool):
-        msg = "Interrupt response_schema uniqueItems must be a boolean"
-        raise ValueError(msg)
+        raise ValueError("Interrupt response_schema uniqueItems must be a boolean")
     if "required" in schema:
         required = schema["required"]
         if not isinstance(required, (list, tuple)) or not all(isinstance(item, str) for item in required):
-            msg = "Interrupt response_schema required must be a sequence of strings"
-            raise ValueError(msg)
+            raise ValueError("Interrupt response_schema required must be a sequence of strings")
     if "enum" in schema:
         enum_values = schema["enum"]
         if not isinstance(enum_values, (list, tuple)) or not enum_values:
-            msg = "Interrupt response_schema enum must be a non-empty sequence"
-            raise ValueError(msg)
+            raise ValueError("Interrupt response_schema enum must be a non-empty sequence")
+
+
+def _validate_schema_children(
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    *,
+    seen_refs: set[str],
+    depth: int,
+) -> None:
     if "properties" in schema:
         props = schema["properties"]
         if not isinstance(props, Mapping):
-            msg = "Interrupt response_schema properties must be a mapping"
-            raise ValueError(msg)
+            raise ValueError("Interrupt response_schema properties must be a mapping")
         for prop_key, prop_schema in props.items():
             if not isinstance(prop_key, str):
-                msg = "Interrupt response_schema property names must be strings"
-                raise ValueError(msg)
+                raise ValueError("Interrupt response_schema property names must be strings")
             _validate_schema_node(prop_schema, defs, seen_refs=seen_refs, depth=depth + 1)
     if "additionalProperties" in schema:
         addl = schema["additionalProperties"]
@@ -245,7 +267,43 @@ def _validate_value_node(
     if depth > _MAX_SCHEMA_VALIDATION_DEPTH:
         msg = f"Maximum JSON schema validation depth ({_MAX_SCHEMA_VALIDATION_DEPTH}) exceeded at {path}"
         raise ValueError(msg)
+    _validate_value_combinators(value, schema, defs, path=path, depth=depth, active_refs=active_refs)
+    if "const" in schema and not _json_equal(value, schema["const"]):
+        msg = f"Value at {path} does not match const {schema['const']!r}"
+        raise ValueError(msg)
+    if "enum" in schema:
+        options = schema["enum"]
+        if not any(_json_equal(value, option) for option in options):
+            msg = f"Value {value!r} at {path} is not in enum {options!r}"
+            raise ValueError(msg)
+    if "type" in schema:
+        raw_type = schema["type"]
+        expected = (raw_type,) if isinstance(raw_type, str) else tuple(raw_type)
+        if not any(_matches_json_type(value, item) for item in expected):
+            msg = f"Value at {path} expected JSON type {raw_type!r}, got {type(value).__name__}"
+            raise ValueError(msg)
+    if isinstance(value, float) and not math.isfinite(value):
+        msg = f"Value at {path} must be a finite JSON number"
+        raise ValueError(msg)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        _validate_number_bounds(value, schema, path=path)
+    if isinstance(value, str):
+        _validate_string_bounds(value, schema, path=path)
+    if isinstance(value, Mapping):
+        _validate_mapping_node(value, schema, defs, path=path, depth=depth, active_refs=active_refs)
+    if isinstance(value, (list, tuple)):
+        _validate_sequence_node(value, schema, defs, path=path, depth=depth, active_refs=active_refs)
 
+
+def _validate_value_combinators(
+    value: Any,
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    *,
+    path: str,
+    depth: int,
+    active_refs: frozenset[tuple[str, int]],
+) -> None:
     if "$ref" in schema:
         ref = schema["$ref"]
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
@@ -270,11 +328,9 @@ def _validate_value_node(
             depth=depth + 1,
             active_refs=active_refs | {ref_key},
         )
-
     if "anyOf" in schema:
-        branches = schema["anyOf"]
         matched_any = False
-        for branch in branches:
+        for branch in schema["anyOf"]:
             try:
                 _validate_value_node(value, branch, defs, path=path, depth=depth + 1, active_refs=active_refs)
             except ValueError:
@@ -284,7 +340,6 @@ def _validate_value_node(
         if not matched_any:
             msg = f"Value at {path} does not match anyOf schema"
             raise ValueError(msg)
-
     if "oneOf" in schema:
         matches = 0
         for branch in schema["oneOf"]:
@@ -297,126 +352,125 @@ def _validate_value_node(
             msg = f"Value at {path} must match exactly one oneOf schema (matched {matches})"
             raise ValueError(msg)
 
-    if "const" in schema and not _json_equal(value, schema["const"]):
-        msg = f"Value at {path} does not match const {schema['const']!r}"
+
+def _validate_number_bounds(value: int | float, schema: Mapping[str, Any], *, path: str) -> None:
+    if "minimum" in schema and value < schema["minimum"]:
+        msg = f"Value at {path} is less than minimum {schema['minimum']}"
+        raise ValueError(msg)
+    if "maximum" in schema and value > schema["maximum"]:
+        msg = f"Value at {path} is greater than maximum {schema['maximum']}"
+        raise ValueError(msg)
+    if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+        msg = f"Value at {path} must be greater than exclusiveMinimum {schema['exclusiveMinimum']}"
+        raise ValueError(msg)
+    if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+        msg = f"Value at {path} must be less than exclusiveMaximum {schema['exclusiveMaximum']}"
         raise ValueError(msg)
 
-    if "enum" in schema:
-        options = schema["enum"]
-        if not any(_json_equal(value, option) for option in options):
-            msg = f"Value {value!r} at {path} is not in enum {options!r}"
-            raise ValueError(msg)
 
-    if "type" in schema:
-        raw_type = schema["type"]
-        expected = (raw_type,) if isinstance(raw_type, str) else tuple(raw_type)
-        if not any(_matches_json_type(value, item) for item in expected):
-            msg = f"Value at {path} expected JSON type {raw_type!r}, got {type(value).__name__}"
-            raise ValueError(msg)
-
-    if isinstance(value, float) and not math.isfinite(value):
-        msg = f"Value at {path} must be a finite JSON number"
+def _validate_string_bounds(value: str, schema: Mapping[str, Any], *, path: str) -> None:
+    if "minLength" in schema and len(value) < schema["minLength"]:
+        msg = f"String at {path} is shorter than minLength {schema['minLength']}"
+        raise ValueError(msg)
+    if "maxLength" in schema and len(value) > schema["maxLength"]:
+        msg = f"String at {path} exceeds maxLength {schema['maxLength']}"
+        raise ValueError(msg)
+    if "pattern" in schema and re.search(schema["pattern"], value) is None:
+        msg = f"String at {path} does not match pattern"
+        raise ValueError(msg)
+    if "format" in schema and not _matches_string_format(value, schema["format"]):
+        msg = f"String at {path} does not match format {schema['format']!r}"
         raise ValueError(msg)
 
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            msg = f"Value at {path} is less than minimum {schema['minimum']}"
-            raise ValueError(msg)
-        if "maximum" in schema and value > schema["maximum"]:
-            msg = f"Value at {path} is greater than maximum {schema['maximum']}"
-            raise ValueError(msg)
-        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
-            msg = f"Value at {path} must be greater than exclusiveMinimum {schema['exclusiveMinimum']}"
-            raise ValueError(msg)
-        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
-            msg = f"Value at {path} must be less than exclusiveMaximum {schema['exclusiveMaximum']}"
-            raise ValueError(msg)
 
-    if isinstance(value, str):
-        if "minLength" in schema and len(value) < schema["minLength"]:
-            msg = f"String at {path} is shorter than minLength {schema['minLength']}"
+def _validate_mapping_node(
+    value: Mapping[Any, Any],
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    *,
+    path: str,
+    depth: int,
+    active_refs: frozenset[tuple[str, int]],
+) -> None:
+    for req_key in schema.get("required", ()):
+        if req_key not in value:
+            msg = f"Missing required property {req_key!r} at {path}"
             raise ValueError(msg)
-        if "maxLength" in schema and len(value) > schema["maxLength"]:
-            msg = f"String at {path} exceeds maxLength {schema['maxLength']}"
-            raise ValueError(msg)
-        if "pattern" in schema and re.search(schema["pattern"], value) is None:
-            msg = f"String at {path} does not match pattern"
-            raise ValueError(msg)
-        if "format" in schema and not _matches_string_format(value, schema["format"]):
-            msg = f"String at {path} does not match format {schema['format']!r}"
-            raise ValueError(msg)
-
-    if isinstance(value, Mapping):
-        for req_key in schema.get("required", ()):
-            if req_key not in value:
-                msg = f"Missing required property {req_key!r} at {path}"
-                raise ValueError(msg)
-        props = schema.get("properties", {})
-        if isinstance(props, Mapping):
-            for prop_name, prop_schema in props.items():
-                if prop_name in value:
+    props = schema.get("properties", {})
+    if isinstance(props, Mapping):
+        for prop_name, prop_schema in props.items():
+            if prop_name in value:
+                _validate_value_node(
+                    value[prop_name],
+                    prop_schema,
+                    defs,
+                    path=f"{path}.{prop_name}",
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
+    if "additionalProperties" in schema:
+        addl = schema["additionalProperties"]
+        known_keys = set(props.keys()) if isinstance(props, Mapping) else set()
+        for key, item_val in value.items():
+            if key not in known_keys:
+                if addl is False:
+                    msg = f"Additional property {key!r} is not allowed at {path}"
+                    raise ValueError(msg)
+                if isinstance(addl, Mapping):
                     _validate_value_node(
-                        value[prop_name],
-                        prop_schema,
+                        item_val,
+                        addl,
                         defs,
-                        path=f"{path}.{prop_name}",
+                        path=f"{path}.{key}",
                         depth=depth + 1,
                         active_refs=active_refs,
                     )
-        if "additionalProperties" in schema:
-            addl = schema["additionalProperties"]
-            known_keys = set(props.keys()) if isinstance(props, Mapping) else set()
-            for key, item_val in value.items():
-                if key not in known_keys:
-                    if addl is False:
-                        msg = f"Additional property {key!r} is not allowed at {path}"
-                        raise ValueError(msg)
-                    if isinstance(addl, Mapping):
-                        _validate_value_node(
-                            item_val,
-                            addl,
-                            defs,
-                            path=f"{path}.{key}",
-                            depth=depth + 1,
-                            active_refs=active_refs,
-                        )
 
-    if isinstance(value, (list, tuple)):
-        if "minItems" in schema and len(value) < schema["minItems"]:
-            msg = f"Array at {path} has fewer than minItems {schema['minItems']}"
-            raise ValueError(msg)
-        if "maxItems" in schema and len(value) > schema["maxItems"]:
-            msg = f"Array at {path} has more than maxItems {schema['maxItems']}"
-            raise ValueError(msg)
-        if schema.get("uniqueItems") is True:
+
+def _validate_sequence_node(
+    value: list[Any] | tuple[Any, ...],
+    schema: Mapping[str, Any],
+    defs: Mapping[str, Any],
+    *,
+    path: str,
+    depth: int,
+    active_refs: frozenset[tuple[str, int]],
+) -> None:
+    if "minItems" in schema and len(value) < schema["minItems"]:
+        msg = f"Array at {path} has fewer than minItems {schema['minItems']}"
+        raise ValueError(msg)
+    if "maxItems" in schema and len(value) > schema["maxItems"]:
+        msg = f"Array at {path} has more than maxItems {schema['maxItems']}"
+        raise ValueError(msg)
+    if schema.get("uniqueItems") is True:
+        for idx, item_val in enumerate(value):
+            for other_val in value[idx + 1 :]:
+                if _json_equal(item_val, other_val):
+                    msg = f"Array at {path} contains duplicate items"
+                    raise ValueError(msg)
+    if "items" in schema:
+        items_schema = schema["items"]
+        if isinstance(items_schema, list):
             for idx, item_val in enumerate(value):
-                for other_val in value[idx + 1 :]:
-                    if _json_equal(item_val, other_val):
-                        msg = f"Array at {path} contains duplicate items"
-                        raise ValueError(msg)
-        if "items" in schema:
-            items_schema = schema["items"]
-            if isinstance(items_schema, list):
-                for idx, item_val in enumerate(value):
-                    if idx < len(items_schema):
-                        _validate_value_node(
-                            item_val,
-                            items_schema[idx],
-                            defs,
-                            path=f"{path}[{idx}]",
-                            depth=depth + 1,
-                            active_refs=active_refs,
-                        )
-            else:
-                for idx, item_val in enumerate(value):
+                if idx < len(items_schema):
                     _validate_value_node(
                         item_val,
-                        items_schema,
+                        items_schema[idx],
                         defs,
                         path=f"{path}[{idx}]",
                         depth=depth + 1,
                         active_refs=active_refs,
                     )
+        else:
+            for idx, item_val in enumerate(value):
+                _validate_value_node(
+                    item_val,
+                    items_schema,
+                    defs,
+                    path=f"{path}[{idx}]",
+                    depth=depth + 1,
+                    active_refs=active_refs,
+                )
 
 
 def _matches_string_format(value: str, fmt: str) -> bool:

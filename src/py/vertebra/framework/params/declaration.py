@@ -28,6 +28,7 @@ from vertebra.framework.params.markers import (
 )
 from vertebra.typing import Empty, EmptyType
 from vertebra.utils.module_loader import import_optional
+from vertebra.utils.type_guards import substitute_type_params
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -388,7 +389,7 @@ def _unwrap_annotated(raw_annotation: Any) -> tuple[Any, tuple[Any, ...]]:
             type_params = origin.__type_params__
             type_args = get_args(cursor)
             if type_params and len(type_params) == len(type_args):
-                cursor = _substitute_type_params(origin.__value__, dict(zip(type_params, type_args, strict=True)))
+                cursor = substitute_type_params(origin.__value__, dict(zip(type_params, type_args, strict=True)))
                 continue
         break
 
@@ -540,35 +541,6 @@ def _resolve_effective_default(
             effective_has_default = True
             effective_default = None
     return effective_has_default, effective_default
-
-
-def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
-    """Substitute PEP 695 TypeVar parameters inside a generic TypeAliasType value."""
-    if isinstance(annotation, list):
-        return [_substitute_type_params(item, mapping) for item in annotation]
-    try:
-        if annotation in mapping:
-            return mapping[annotation]
-    except TypeError:
-        pass
-    origin = get_origin(annotation)
-    if origin is None:
-        return annotation
-    args = get_args(annotation)
-    if not args:
-        return annotation
-    if origin is Annotated:
-        new_base = _substitute_type_params(args[0], mapping)
-        return Annotated[(new_base, *args[1:])]
-    new_args = tuple(_substitute_type_params(arg, mapping) for arg in args)
-    if origin in (Union, types.UnionType):
-        result: Any = new_args[0]
-        for arm in new_args[1:]:
-            result = result | arm
-        return result
-    if len(new_args) == 1:
-        return origin[new_args[0]]
-    return origin[new_args]
 
 
 _multipart_checker: Callable[[Any], bool] | None = None

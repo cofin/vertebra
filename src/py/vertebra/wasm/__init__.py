@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, get_origin, is_typeddict
+from typing import Any, Literal, cast, get_origin, is_typeddict
 
 import msgspec
 
@@ -160,12 +160,7 @@ class WASMModuleConfig(msgspec.Struct, frozen=True, kw_only=True):
 
     def load_and_validate(self) -> bytes:
         """Load the Wasm binary from disk or memory and validate its 8-byte magic header."""
-        if isinstance(self.wasm_source, Path):
-            raw = self.wasm_source.read_bytes()
-        elif isinstance(self.wasm_source, str):
-            raw = Path(self.wasm_source).read_bytes()
-        else:
-            raw = self.wasm_source
+        raw = self.wasm_source.read_bytes() if isinstance(self.wasm_source, Path) else cast("bytes", self.wasm_source)
         if not self.validate_binary(raw):
             msg = f"Invalid WebAssembly binary header for module {self.name!r}"
             raise ValueError(msg)

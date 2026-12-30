@@ -38,7 +38,13 @@ from vertebra.db.adapters.spanner.transactions import (
     SyncSpannerTransaction,
     compute_abort_backoff_seconds,
 )
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input
+from vertebra.db.arrow import (
+    ARROW_SHM_THRESHOLD_ROWS,
+    ArrowCursor,
+    is_arrow_bulk_input,
+    prepare_arrow_bulk_payload,
+    validate_arrow_load_target,
+)
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
@@ -202,13 +208,7 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
 
     @staticmethod
     def _validate_load_args(table_name: str, columns: Sequence[str] | None) -> list[str] | None:
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        if columns is None:
-            return None
-        col_list = [str(col) for col in columns]
-        for col in col_list:
-            validate_identifier(col, "column", allow_dots=False)
-        return col_list
+        return validate_arrow_load_target(table_name, columns)
 
     @staticmethod
     def _build_arrow_mutations(
@@ -1101,12 +1101,13 @@ class SyncSpannerDriver(
         """Bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence into `table_name`."""
         col_list = self._validate_load_args(table_name, columns)
         if self._active_transaction is None and is_arrow_bulk_input(data):
-            if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
+            is_empty, payload = prepare_arrow_bulk_payload(data, col_list, check_empty_bytes=True, check_num_rows=False)
+            if is_empty:
                 return 0
             return int(
                 self._ensure_client().load_from_arrow(
                     table_name,
-                    data,
+                    payload,
                     columns=col_list,
                     mutation_mode="insert_or_update" if upsert else "insert",
                     transaction_tag=transaction_tag,
@@ -2087,11 +2088,12 @@ class AsyncSpannerDriver(
         """Asynchronously bulk-load an Arrow C Data Interface producer, `ArrowCursor`, or row sequence."""
         col_list = self._validate_load_args(table_name, columns)
         if self._active_transaction is None and is_arrow_bulk_input(data):
-            if isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
+            is_empty, payload = prepare_arrow_bulk_payload(data, col_list, check_empty_bytes=True, check_num_rows=False)
+            if is_empty:
                 return 0
             loaded = await self._ensure_client().load_from_arrow(
                 table_name,
-                data,
+                payload,
                 columns=col_list,
                 mutation_mode="insert_or_update" if upsert else "insert",
                 transaction_tag=transaction_tag,

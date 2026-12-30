@@ -57,6 +57,7 @@ from vertebra.framework.routing.router import (
 from vertebra.framework.security import PermissionDeniedError, Principal, SecurityContext, requires_role
 from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import encode_grpc_frame_into, encode_json_bytes
+from vertebra.utils.type_guards import substitute_type_params
 
 
 class Repo:
@@ -1279,7 +1280,7 @@ def test_generic_controller_partial_and_multilevel_specialization() -> None:
 
     leaf_map = _router._resolve_controller_typevar_map(Leaf)
     assert len(leaf_map) == 3
-    substituted_cb = _router._substitute_controller_type_params(
+    substituted_cb = substitute_type_params(
         Callable[[key_t], val_t],
         {key_t: str, val_t: _UserModel},
     )

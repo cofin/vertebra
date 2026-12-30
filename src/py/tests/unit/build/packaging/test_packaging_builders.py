@@ -28,6 +28,7 @@ from vertebra.build.packaging import (
 from vertebra.build.packaging import plugin as plugin_mod
 from vertebra.build.packaging import standalone as standalone_mod
 from vertebra.build.packaging.standalone import detect_freethreaded_sdist_packages
+from vertebra.build.typecheck import sha256_file
 from vertebra.cli import cli
 from vertebra.cli.build import build as build_command
 from vertebra.typing import MissingDependencyError
@@ -2123,7 +2124,7 @@ def test_standalone_hash_and_relocation_helpers(tmp_path: Path) -> None:
 
     sample = tmp_path / "artifact.bin"
     sample.write_bytes(b"payload")
-    good_digest = plugin_mod._file_hash(sample)
+    good_digest = sha256_file(sample)
     plugin_mod._require_digest(sample, f"sha256:{good_digest}", "Artifact")
     with pytest.raises(ValueError, match="SHA-256 digest mismatch"):
         plugin_mod._require_digest(sample, "0" * 64, "Artifact")

@@ -234,7 +234,8 @@ def run(
     app_dir = resolve_cli_app_dir()
 
     if stdio:
-        _validate_stdio_flags(
+        _validate_mode_conflicts(
+            "--stdio",
             worker_only=worker_only,
             oneshot_job=oneshot_job,
             payload_json=payload_json,
@@ -261,7 +262,8 @@ def run(
         return
 
     if bots_only:
-        _validate_bots_only_flags(
+        _validate_mode_conflicts(
+            "--bots-only",
             worker_only=worker_only,
             oneshot_job=oneshot_job,
             payload_json=payload_json,
@@ -609,13 +611,14 @@ def preflight_colocated_workers(app: Any, *, mounts: Sequence[MountSpec] = ()) -
         ) from exc
 
 
-def _validate_stdio_flags(
+def _validate_mode_conflicts(
+    mode_flag: str,
     *,
     worker_only: bool,
     oneshot_job: str | None,
     payload_json: str | None,
-    bots_only: bool,
-    bot_platforms: tuple[str, ...],
+    bots_only: bool = False,
+    bot_platforms: tuple[str, ...] = (),
     tls_cert: str | None,
     tls_key: str | None,
     mount_specs_raw: tuple[str, ...],
@@ -630,7 +633,7 @@ def _validate_stdio_flags(
     lane_concurrency: str | None,
     config_path: str | None,
 ) -> None:
-    """Reject server, TLS, worker, bot, and diagnostic flags that conflict with ``--stdio``."""
+    """Reject flags that conflict with standalone ``mode_flag`` execution modes."""
     conflicts: list[str] = []
     if worker_only:
         conflicts.append("--worker-only")
@@ -671,67 +674,7 @@ def _validate_stdio_flags(
     if config_path is not None:
         conflicts.append("--config")
     if conflicts:
-        msg = f"--stdio cannot be combined with {', '.join(conflicts)}"
-        raise click.UsageError(msg)
-
-
-def _validate_bots_only_flags(
-    *,
-    worker_only: bool,
-    oneshot_job: str | None,
-    payload_json: str | None,
-    tls_cert: str | None,
-    tls_key: str | None,
-    mount_specs_raw: tuple[str, ...],
-    with_workers: bool | None,
-    workers: int | None,
-    zpages: bool,
-    zpages_token: str | None,
-    health_host: str | None,
-    health_port: int | None,
-    concurrency: int | None,
-    worker_queues: str | None,
-    lane_concurrency: str | None,
-    config_path: str | None,
-) -> None:
-    """Reject HTTP server, TLS, worker, and diagnostic flags that conflict with ``--bots-only``."""
-    conflicts: list[str] = []
-    if worker_only:
-        conflicts.append("--worker-only")
-    if oneshot_job:
-        conflicts.append("--oneshot-job")
-    if payload_json is not None:
-        conflicts.append("--payload")
-    if tls_cert:
-        conflicts.append("--tls-cert")
-    if tls_key:
-        conflicts.append("--tls-key")
-    if mount_specs_raw:
-        conflicts.append("--mount")
-    if with_workers is True:
-        conflicts.append("--with-workers")
-    elif with_workers is False:
-        conflicts.append("--no-workers")
-    if workers is not None:
-        conflicts.append("--workers")
-    if zpages:
-        conflicts.append("--zpages")
-    if zpages_token is not None:
-        conflicts.append("--zpages-token")
-    if health_host is not None:
-        conflicts.append("--health-host")
-    if health_port is not None:
-        conflicts.append("--health-port")
-    if concurrency is not None:
-        conflicts.append("--concurrency")
-    if worker_queues is not None:
-        conflicts.append("--queues")
-    if lane_concurrency is not None:
-        conflicts.append("--lane-concurrency")
-    if config_path is not None:
-        conflicts.append("--config")
-    if conflicts:
-        msg = f"--bots-only cannot be combined with {', '.join(conflicts)}"
+        msg = f"{mode_flag} cannot be combined with {', '.join(conflicts)}"
         raise click.UsageError(msg)
 
 

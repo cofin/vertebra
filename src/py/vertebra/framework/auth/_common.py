@@ -7,7 +7,7 @@ from typing import Any
 import msgspec
 
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
-from vertebra.framework.security.revocation import aware_utc
+from vertebra.framework.security.primitives import aware_utc
 from vertebra.utils.validation import FrozenDict
 
 

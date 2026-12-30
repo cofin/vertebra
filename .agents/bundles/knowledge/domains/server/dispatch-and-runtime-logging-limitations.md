@@ -57,7 +57,7 @@ sources:
   resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
   title: Worker CLI import, lifespan, and startup error handling
 - id: vtb-cli-banner
-  resource: repo:src/py/vertebra/cli/banner/renderer.py::inspect_app_summary
+  resource: repo:src/py/vertebra/cli/banner.py::inspect_app_summary
   title: Startup banner route count and plugin inspection
 - id: vtb-middleware-builtin
   resource: repo:src/py/vertebra/framework/middleware/builtin.py
@@ -152,7 +152,7 @@ sources:
 - Streaming responses, `TopicSubscription`, `GrpcResponseStream`, and async `StreamingStorageResponse` pass through app and route middleware (including `BackgroundResponse` unwrapping) without collapsing into unary buffers [^vtb-responses] [^vtb-handler-spec] [^vtb-dispatch].
 - `Response.set_header` and `Response.append_header` validate header names against RFC 9110 `tchar` and reject control characters in header values via shared `validate_header_pair` [^vtb-py-response].
 
-## Worker CLI and banner summary (`cli/workers.py`, `cli/banner/renderer.py`)
+## Worker CLI and banner summary (`cli/workers.py`, `cli/banner.py`)
 
 - `execute_worker_cli` returns `EXIT_STARTUP_FAILURE` (`78`) on `import_app` exceptions, pre-entry `enter_app_server_lifespan` failures, and post-entry `(WorkerStartupError, ImproperConfigurationError)` errors [^vtb-cli-workers]. Invalid `WorkerRunner.parse_lanes` inputs (`ValueError`) and other post-lifespan exceptions (such as `KeyError`/`ValueError` from `WorkerRunner.run_oneshot`) still propagate, and `Worker.startup()` / native `app.startup()` failures inside `_serve_workers` that do not wrap in `WorkerStartupError` or `ImproperConfigurationError` are not converted to `78`.
 - `inspect_app_summary` computes `max(len(routes), len(handlers))` across sized `routes` and `_handlers` attributes so `Vertebra` apps with handler-only routes (such as `ensure_dev_welcome_route`) include them [^vtb-cli-banner].
@@ -170,7 +170,7 @@ sources:
 [^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
 [^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::_compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
-[^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::inspect_app_summary` — Startup banner route count and plugin inspection.
+[^vtb-cli-banner]: `src/py/vertebra/cli/banner.py::inspect_app_summary` — Startup banner route count and plugin inspection.
 [^vtb-dispatch-exceptions]: `src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.
 [^vtb-weak-cache]: `src/py/vertebra/utils/weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
 [^vtb-telemetry-logging-setup]: `src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env` — Zero-dependency root logging setup (`auto`, `plain`, `json`, `pretty`).

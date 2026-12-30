@@ -11,7 +11,7 @@ from typing import Any, Final, Protocol, runtime_checkable
 import msgspec
 
 from vertebra.framework.security.operations import KeyedAsyncLocks
-from vertebra.framework.security.revocation import (
+from vertebra.framework.security.primitives import (
     ExpiryHeap,
     aware_utc,
     is_strict_text,

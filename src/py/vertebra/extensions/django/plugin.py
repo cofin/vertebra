@@ -20,7 +20,6 @@ from vertebra.framework.frontend.vite import (
     get_active_vite_bridge,
     register_vite_bridge,
 )
-from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
@@ -35,8 +34,6 @@ __all__ = (
     "VertebraPlugin",
     "attach_vite",
 )
-
-_UNSUPPORTED_VERTEBRA_BACKENDS: tuple[str, ...] = ()
 
 
 class VertebraConfig(msgspec.Struct, frozen=True):
@@ -342,18 +339,5 @@ class VertebraPlugin:
         return Response(status=404, headers=[("content-type", "text/plain")], body=b"Not Found")
 
     def _validate_settings(self, settings: Any) -> None:
-        """Reject removed Vertebra Django database backends while allowing third-party backends."""
-        databases = getattr(settings, "DATABASES", None)
-        if databases is None and isinstance(settings, dict):
-            databases = settings.get("DATABASES")
-        if isinstance(databases, dict):
-            for db_cfg in databases.values():
-                if isinstance(db_cfg, dict):
-                    raw_engine = db_cfg.get("ENGINE", "")
-                    engine = str(raw_engine).strip().lower()
-                    if not engine.startswith("vertebra."):
-                        continue
-                    for unsup in _UNSUPPORTED_VERTEBRA_BACKENDS:
-                        if unsup in engine:
-                            msg = f"Django database backend '{raw_engine}' is unsupported by Vertebra"
-                            raise ImproperConfigurationError(msg)
+        """Retained validation hook for Django settings objects."""
+        _ = settings

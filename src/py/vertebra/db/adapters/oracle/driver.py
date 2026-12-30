@@ -29,7 +29,9 @@ from vertebra.db.arrow import (
     ArrowCursor,
     hydrate_rows_with_schema,
     is_arrow_bulk_input,
+    prepare_arrow_bulk_payload,
     table_to_rows_and_cols,
+    validate_arrow_load_target,
 )
 from vertebra.db.driver import (
     AsyncDatabaseDriver,
@@ -644,12 +646,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         columns: Sequence[str] | None,
         direct_path: bool | None,
     ) -> tuple[list[str] | None, bool]:
-        validate_identifier(table_name, "table_name", allow_dots=True)
-        col_list: list[str] | None = None
-        if columns is not None:
-            col_list = [str(col) for col in columns]
-            for col in col_list:
-                validate_identifier(col, "column_name", allow_dots=False)
+        col_list = validate_arrow_load_target(table_name, columns, column_field="column_name")
         use_direct_path = (
             self.config.driver_features.enable_direct_path_load if direct_path is None else bool(direct_path)
         )
@@ -657,14 +654,7 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 
     @staticmethod
     def _prepare_arrow_bulk_payload(data: Any, col_list: list[str] | None) -> tuple[bool, Any]:
-        schema = getattr(data, "schema", None)
-        if schema is not None and col_list is None:
-            for field_name in getattr(schema, "names", ()):
-                validate_identifier(str(field_name), "column_name", allow_dots=False)
-        num_rows = getattr(data, "num_rows", None)
-        if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
-            return True, None
-        return False, data.buffer_view() if isinstance(data, ArrowCursor) else data
+        return prepare_arrow_bulk_payload(data, col_list, column_field="column_name", unwrap_cursor=True)
 
     @staticmethod
     def _build_arrow_insert_plan(

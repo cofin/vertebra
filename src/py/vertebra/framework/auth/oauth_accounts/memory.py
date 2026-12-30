@@ -19,8 +19,7 @@ from vertebra.framework.auth.oauth_accounts.models import (
 from vertebra.framework.auth.oauth_accounts.models import provider_account_id as build_provider_account_id
 from vertebra.framework.auth.oauth_accounts.tokens import ProviderTokenReference, StoredProviderTokens
 from vertebra.framework.security.crypto import ProtectedSecret
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
+from vertebra.framework.security.primitives import aware_utc, is_strict_text
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MemoryOAuthAccountStore",)

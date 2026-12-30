@@ -227,7 +227,7 @@ class OnefileBuilder:
         """Assemble a ``VACPCK01`` executable, archive, and/or directory via ``vacpack.Packer``."""
         vacpack_mod = self._load_vacpack()
         cfg = self._config
-        vac_target = _resolve_vacpack_target(vacpack_mod, self.target)
+        vac_target = self.target.to_vacpack_target()
         sign_cfg = vacpack_mod.SignConfig(mode=cfg.sign_mode, identity=cfg.sign_identity)
         resolved_output = output_path.resolve() if output_path is not None else None
         resolved_archive = cfg.archive.resolve() if cfg.archive is not None else None
@@ -313,7 +313,7 @@ class OnefileBuilder:
         """Return Tauri's external binary filename for a safe project basename and canonical target."""
         vacpack_mod = import_optional("vacpack")
         if vacpack_mod is not None:
-            vac_target = _resolve_vacpack_target(vacpack_mod, target)
+            vac_target = target.to_vacpack_target()
             try:
                 return str(vacpack_mod.format_tauri_sidecar_name(project_name, vac_target))
             except vacpack_mod.VacpackError as exc:
@@ -431,7 +431,7 @@ class OnefileBuilder:
     def verify_signature(cls, binary_path: Path, target: BuildTarget | None = None) -> Any:
         """Verify the native or detached signature attached to ``binary_path``."""
         vacpack_mod = cls._load_vacpack()
-        vac_target = _resolve_vacpack_target(vacpack_mod, target) if target is not None else None
+        vac_target = target.to_vacpack_target() if target is not None else None
         try:
             return vacpack_mod.ArtifactSigner.verify(binary_path, target=vac_target)
         except (vacpack_mod.VacpackError, vacpack_mod.VacpackIntegrityError) as exc:
@@ -656,12 +656,6 @@ def _validate_config(cfg: OnefileConfig) -> None:
             raise ValueError(msg)
     for _src, dest in cfg.assets_mount:
         _validate_asset_mount_dest(dest)
-
-
-def _resolve_vacpack_target(vacpack_mod: Any, target: BuildTarget) -> Any:
-    if target.is_universal:
-        return vacpack_mod.TargetSpec.universal_darwin()
-    return vacpack_mod.resolve_target(target.rust_triple)
 
 
 def _validate_universal_config(cfg: OnefileConfig) -> None:

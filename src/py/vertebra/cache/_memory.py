@@ -4,13 +4,25 @@ import collections
 import threading
 from typing import TYPE_CHECKING
 
-from vertebra.cache._types import CacheStats
+import msgspec
+
 from vertebra.cache.keys import parse_int_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-__all__ = ()
+__all__ = ("CacheStats",)
+
+
+class CacheStats(msgspec.Struct, frozen=True, gc=False):
+    """Immutable snapshot of cache hit, miss, eviction, expiration, and capacity counters."""
+
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    expirations: int = 0
+    size: int = 0
+    capacity: int = 0
 
 
 class _CappedLog:

@@ -21,8 +21,7 @@ from vertebra.agent.core.jsonrpc import (
 )
 from vertebra.agent.core.sse import StreamLimitExceededError
 from vertebra.agent.core.validation import cors_allow_origin
-from vertebra.agent.mcp._core.base import CACHEABLE_METHODS, MCP_LOG_LEVEL_INDEX, CoreBase
-from vertebra.agent.mcp.catalog_pages import page_etag
+from vertebra.agent.mcp._core.base import CACHEABLE_METHODS, MCP_LOG_LEVEL_INDEX, CoreBase, page_etag
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,
     MCP_PROTOCOL_VERSION,

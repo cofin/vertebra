@@ -3,7 +3,6 @@
 import functools
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import quote
 
 from vertebra.db.adapters.oracle import OracleConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
@@ -12,7 +11,11 @@ from vertebra.extensions.django.db.backends import (
     NamedFormatCursorWrapper,
     translate_format_placeholders,
 )
-from vertebra.extensions.django.db.backends._common import build_field_info, make_constraint_entry
+from vertebra.extensions.django.db.backends._common import (
+    build_connection_dsn,
+    build_field_info,
+    make_constraint_entry,
+)
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -172,15 +175,14 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         name = str(self.settings_dict.get("NAME") or "FREEPDB1")
         user = str(self.settings_dict.get("USER") or "system")
         password = str(self.settings_dict.get("PASSWORD") or "")
-        explicit_dsn = options.get("dsn")
-        if isinstance(explicit_dsn, str) and explicit_dsn.strip():
-            dsn = explicit_dsn.strip()
-        else:
-            quoted_user = quote(user, safe="")
-            quoted_password = quote(password, safe="")
-            quoted_name = quote(name, safe="")
-            auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
-            dsn = f"oracle://{auth}{host}:{port}/{quoted_name}"
+        dsn = build_connection_dsn(
+            self.settings_dict,
+            options,
+            scheme="oracle",
+            default_port=1521,
+            default_name="FREEPDB1",
+            default_user="system",
+        )
 
         cfg_kwargs: dict[str, Any] = {
             "dsn": dsn,
@@ -210,10 +212,7 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DBAPI cursor translating Django ``%s`` binds to Oracle ``:arg0`` binds."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return OracleCursorWrapper(self.connection.cursor())
+        return OracleCursorWrapper(self._open_cursor())
 
 
 _ORACLE_TRUNC_FORMATS: dict[str, str] = {

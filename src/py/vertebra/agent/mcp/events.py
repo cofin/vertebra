@@ -1,7 +1,6 @@
 """Native polling and push delivery for the pinned MCP Events Beta extension."""
 
 import asyncio
-import base64
 import binascii
 import contextlib
 import hmac
@@ -16,7 +15,7 @@ import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.cursor import decode_b64url, encode_b64url, paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, INVALID_REQUEST, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod
@@ -799,12 +798,12 @@ class EventsBinding:
     @staticmethod
     def _encode_position(position: str, key: bytes) -> str:
         raw = position.encode()
-        return base64.urlsafe_b64encode(hmac.digest(key, raw, "sha256") + raw).decode("ascii").rstrip("=")
+        return encode_b64url(hmac.digest(key, raw, "sha256") + raw)
 
     @staticmethod
     def _decode_position(cursor: str, key: bytes) -> str:
         try:
-            raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+            raw = decode_b64url(cursor, validate=True)
             position = raw[32:].decode()
         except (binascii.Error, UnicodeError, ValueError) as exc:
             raise _event_error(INVALID_PARAMS, _INVALID_CURSOR) from exc

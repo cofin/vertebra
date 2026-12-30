@@ -32,9 +32,10 @@ from vertebra.agent.mcp._core.base import (
     EXTENSION_OWNABLE_METHODS,
     PERMISSION_DENIED,
     RATE_LIMITED,
+    CatalogPage,
     CoreBase,
+    page_etag,
 )
-from vertebra.agent.mcp.catalog_pages import CatalogPage, page_etag
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.models import (
     HEADER_MISMATCH,

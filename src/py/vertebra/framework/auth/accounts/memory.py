@@ -34,9 +34,7 @@ from vertebra.framework.auth.accounts.tokens import (
     TokenIssue,
 )
 from vertebra.framework.security.events import SecurityEvent
-from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import utc_now as utc_now
+from vertebra.framework.security.primitives import MAX_SECURITY_EPOCH, aware_utc, utc_now
 
 __all__ = ("MemoryAccountStore", "MemoryPurposeTokenStore")
 

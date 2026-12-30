@@ -26,13 +26,7 @@ from vertebra.framework.security.policy import (
     InvalidCredentials,
     VerificationUnavailable,
 )
-from vertebra.framework.security.principal import (
-    AssuranceTrait,
-    AuthenticationEvidence,
-    NoCredentials,
-    Principal,
-)
-from vertebra.framework.security.revocation import (
+from vertebra.framework.security.primitives import (
     AMORTIZED_PRUNE_LIMIT,
     ExpiryHeap,
     aware_utc,
@@ -41,6 +35,12 @@ from vertebra.framework.security.revocation import (
     resolve_sqlspec_store,
     utc_now,
     valid_security_epoch,
+)
+from vertebra.framework.security.principal import (
+    AssuranceTrait,
+    AuthenticationEvidence,
+    NoCredentials,
+    Principal,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup

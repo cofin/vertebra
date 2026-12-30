@@ -32,6 +32,7 @@ __all__ = (
     "resolve_tsgo_cache_path",
     "resolve_tsgo_platform",
     "run_typecheck",
+    "sha256_file",
     "tsgo_download_url",
     "verify_sha256",
 )
@@ -173,23 +174,30 @@ def resolve_tsgo_cache_path(
     return root / "tools" / "tsgo" / version / platform_tag / binary_name
 
 
+def sha256_file(file_path: Path) -> str:
+    """Return the lowercase hexadecimal SHA-256 digest of *file_path* via streaming read."""
+    with file_path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def verify_sha256(file_path: Path, expected_sha256: str) -> None:
     """Verify that *file_path* matches *expected_sha256*, raising ValueError on mismatch."""
-    digest = hashlib.sha256()
-    with file_path.open("rb") as handle:
-        while chunk := handle.read(_CHUNK_SIZE):
-            digest.update(chunk)
-    actual = digest.hexdigest().lower()
+    actual = sha256_file(file_path).lower()
     expected = expected_sha256.strip().lower()
     if actual != expected:
         msg = f"SHA-256 verification failed for {file_path.name}: expected {expected}, got {actual}"
         raise ValueError(msg)
 
 
-def resolve_tsconfig_path(project_dir: Path, tsconfig: str | None = None) -> Path:
+def resolve_tsconfig_path(
+    project_dir: Path,
+    tsconfig: str | None = None,
+    *,
+    build_config: BuildConfig | None = None,
+) -> Path:
     """Locate ``tsconfig.json`` for *project_dir*, failing loudly if missing."""
     root = project_dir.resolve()
-    build_cfg = BuildConfig.load(root)
+    build_cfg = build_config if build_config is not None else BuildConfig.load(root)
     frontend_root = build_cfg.resolve_frontend_root(root)
     configured = tsconfig if tsconfig is not None else (build_cfg.js.tsconfig or "tsconfig.json")
     candidate = Path(configured)
@@ -318,7 +326,7 @@ def run_typecheck(
     effective_version = cfg.tsgo_version or build_cfg.js.tsgo_version or DEFAULT_TSGO_VERSION
     effective_cfg = msgspec.structs.replace(cfg, tsgo_version=effective_version)
 
-    tsconfig_path = resolve_tsconfig_path(root, effective_cfg.tsconfig)
+    tsconfig_path = resolve_tsconfig_path(root, effective_cfg.tsconfig, build_config=build_cfg)
     binary_path = resolve_tsgo_binary(effective_cfg, downloader=downloader, checksums=checksums)
     runner_cwd = frontend_root if frontend_root.is_dir() else root
     env = build_node_path_env(frontend_root)

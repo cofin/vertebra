@@ -355,6 +355,152 @@ async def _serve_static(
     )
 
 
+async def _handle_baseline11(method: str, raw_qs: bytes, receive: ASGIReceive, send: ASGISend) -> None:
+    total = 0
+    try:
+        for _, raw_val in _decode_query_pairs(raw_qs):
+            total += int(raw_val)
+        if method == "POST":
+            body = await _receive_body(receive)
+            if body:
+                text = body.decode("utf-8", errors="strict").strip()
+                if text:
+                    total += int(text)
+    except (UnicodeDecodeError, ValueError):
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    await _send_response(send, 200, b"text/plain", str(total).encode("ascii"))
+
+
+async def _handle_delay(path: str, send: ASGISend) -> None:
+    ms_raw = path.removeprefix("/delay/")
+    if not ms_raw or "/" in ms_raw:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    try:
+        ms = int(ms_raw)
+    except ValueError:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    if ms < 0:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    if ms > 0:
+        await asyncio.sleep(ms / 1000.0)
+    await _send_response(send, 200, b"text/plain", str(ms).encode("ascii"))
+
+
+async def _handle_json_catalog(
+    dataset: list[dict[str, Any]],
+    brotli_compress: Callable[[bytes], bytes] | None,
+    path: str,
+    raw_qs: bytes,
+    headers: list[tuple[bytes, bytes]],
+    send: ASGISend,
+) -> None:
+    count_raw = path.removeprefix("/json/")
+    if not count_raw or "/" in count_raw:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    params = _decode_query(raw_qs)
+    try:
+        count = int(count_raw)
+        multiplier = _parse_number_or_default(params.get("m"), 1)
+    except ValueError:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    if count < 0:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    sliced: list[dict[str, Any]] = []
+    for item in dataset[:count]:
+        entry = dict(item)
+        entry["total"] = item["price"] * item["quantity"] * multiplier
+        sliced.append(entry)
+    payload = encode_json_bytes({"items": sliced, "count": len(sliced)})
+    encodings = _accepted_encodings(headers)
+    extra_headers: list[tuple[bytes, bytes]] = []
+    if "br" in encodings and brotli_compress is not None:
+        payload = brotli_compress(payload)
+        extra_headers.extend([(b"content-encoding", b"br"), (b"vary", b"Accept-Encoding")])
+    elif "gzip" in encodings:
+        payload = gzip.compress(payload, compresslevel=6)
+        extra_headers.extend([(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")])
+    await _send_response(send, 200, b"application/json", payload, extra_headers=extra_headers)
+
+
+async def _handle_json_transform(raw_qs: bytes, receive: ASGIReceive, send: ASGISend) -> None:
+    params = _decode_query(raw_qs)
+    try:
+        k = _parse_int_or_default(params.get("k"), 0)
+    except ValueError:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    try:
+        body = await _receive_body(receive, max_bytes=_MAX_POST_JSON_BYTES)
+    except PayloadTooLargeError:
+        await _send_response(send, 413, b"text/plain", b"Payload Too Large")
+        return
+    try:
+        decoded = decode_json(body)
+        transformed = transform_json_value(decoded, k)
+        payload = encode_json_bytes(transformed)
+    except (msgspec.DecodeError, ValueError, UnicodeDecodeError, RecursionError):
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    await _send_response(send, 200, b"application/json", payload)
+
+
+async def _handle_async_db(pool: Any, raw_qs: bytes, send: ASGISend) -> None:
+    params = _decode_query(raw_qs)
+    try:
+        min_price = _parse_int_or_default(_first_non_empty_param(params, "min", "min_price"), 0)
+        max_price = _parse_int_or_default(_first_non_empty_param(params, "max", "max_price"), 10_000)
+        raw_limit = _parse_int_or_default(params.get("limit"), 50)
+    except ValueError:
+        await _send_response(send, 400, b"text/plain", b"Bad Request")
+        return
+    limit = max(1, min(50, raw_limit))
+    if min_price > max_price:
+        await _send_response(send, 200, b"application/json", encode_json_bytes({"items": [], "count": 0}))
+        return
+    if pool is not None:
+        async with pool.acquire() as conn:
+            records = await conn.fetch(_SELECT_ITEMS_SQL, min_price, max_price, limit)
+        items = [_record_to_item(rec) for rec in records]
+    else:
+        items = [item for item in _OFFLINE_ITEMS if min_price <= int(item["price"]) <= max_price][:limit]
+    await _send_response(send, 200, b"application/json", encode_json_bytes({"items": items, "count": len(items)}))
+
+
+async def _handle_fortunes(pool: Any, send: ASGISend) -> None:
+    if pool is not None:
+        async with pool.acquire() as conn:
+            records = await conn.fetch(_SELECT_FORTUNES_SQL)
+        rows = [(int(rec["id"]), str(rec["message"])) for rec in records]
+    else:
+        rows = list(_OFFLINE_FORTUNES)
+    await _send_response(send, 200, b"text/html; charset=utf-8", _render_fortunes_html(rows))
+
+
+async def _open_asyncpg_pool(resolved_dsn: str) -> Any:
+    if not resolved_dsn:
+        return None
+    asyncpg_mod = import_optional("asyncpg")
+    if asyncpg_mod is None:
+        return None
+    pg_err = getattr(asyncpg_mod, "PostgresError", None)
+    pool_errors: tuple[type[BaseException], ...] = (
+        (OSError, RuntimeError, ValueError, pg_err)
+        if isinstance(pg_err, type) and issubclass(pg_err, BaseException)
+        else (OSError, RuntimeError, ValueError)
+    )
+    try:
+        return await asyncpg_mod.create_pool(dsn=resolved_dsn, min_size=1, max_size=_resolve_pool_size())
+    except pool_errors as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
 def create_app(
     *,
     dataset_path: str | None = None,
@@ -375,24 +521,11 @@ def create_app(
             message = await receive()
             msg_type = message.get("type")
             if msg_type == "lifespan.startup":
-                if resolved_dsn:
-                    asyncpg_mod = import_optional("asyncpg")
-                    if asyncpg_mod is not None:
-                        pg_err = getattr(asyncpg_mod, "PostgresError", None)
-                        pool_errors: tuple[type[BaseException], ...] = (
-                            (OSError, RuntimeError, ValueError, pg_err)
-                            if isinstance(pg_err, type) and issubclass(pg_err, BaseException)
-                            else (OSError, RuntimeError, ValueError)
-                        )
-                        try:
-                            pool = await asyncpg_mod.create_pool(
-                                dsn=resolved_dsn,
-                                min_size=1,
-                                max_size=_resolve_pool_size(),
-                            )
-                        except pool_errors as exc:
-                            await send({"type": "lifespan.startup.failed", "message": str(exc)})
-                            return
+                try:
+                    pool = await _open_asyncpg_pool(resolved_dsn)
+                except RuntimeError as exc:
+                    await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                    return
                 await send({"type": "lifespan.startup.complete"})
             elif msg_type == "lifespan.shutdown":
                 if pool is not None:
@@ -415,156 +548,38 @@ def create_app(
         raw_qs = scope.get("query_string", b"")
 
         if path == "/baseline11" and method in {"GET", "POST"}:
-            total = 0
-            try:
-                for _, raw_val in _decode_query_pairs(raw_qs):
-                    total += int(raw_val)
-                if method == "POST":
-                    body = await _receive_body(receive)
-                    if body:
-                        text = body.decode("utf-8", errors="strict").strip()
-                        if text:
-                            total += int(text)
-            except (UnicodeDecodeError, ValueError):
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            await _send_response(send, 200, b"text/plain", str(total).encode("ascii"))
+            await _handle_baseline11(method, raw_qs, receive, send)
             return
-
         if path == "/pipeline" and method == "GET":
             await _send_response(send, 200, b"text/plain", b"ok")
             return
-
         if path.startswith("/delay/") and method == "GET":
-            ms_raw = path.removeprefix("/delay/")
-            if not ms_raw or "/" in ms_raw:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            try:
-                ms = int(ms_raw)
-            except ValueError:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            if ms < 0:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            if ms > 0:
-                await asyncio.sleep(ms / 1000.0)
-            await _send_response(send, 200, b"text/plain", str(ms).encode("ascii"))
+            await _handle_delay(path, send)
             return
-
         if path.startswith("/json/") and method == "GET":
-            count_raw = path.removeprefix("/json/")
-            if not count_raw or "/" in count_raw:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            params = _decode_query(raw_qs)
-            try:
-                count = int(count_raw)
-                multiplier = _parse_number_or_default(params.get("m"), 1)
-            except ValueError:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            if count < 0:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            sliced: list[dict[str, Any]] = []
-            for item in dataset[:count]:
-                entry = dict(item)
-                entry["total"] = item["price"] * item["quantity"] * multiplier
-                sliced.append(entry)
-            payload = encode_json_bytes({"items": sliced, "count": len(sliced)})
-            encodings = _accepted_encodings(headers)
-            extra_headers: list[tuple[bytes, bytes]] = []
-            if "br" in encodings and brotli_compress is not None:
-                payload = brotli_compress(payload)
-                extra_headers.extend([(b"content-encoding", b"br"), (b"vary", b"Accept-Encoding")])
-            elif "gzip" in encodings:
-                payload = gzip.compress(payload, compresslevel=6)
-                extra_headers.extend([(b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")])
-            await _send_response(send, 200, b"application/json", payload, extra_headers=extra_headers)
+            await _handle_json_catalog(dataset, brotli_compress, path, raw_qs, headers, send)
             return
-
         if path == "/json" and method == "POST":
-            params = _decode_query(raw_qs)
-            try:
-                k = _parse_int_or_default(params.get("k"), 0)
-            except ValueError:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            try:
-                body = await _receive_body(receive, max_bytes=_MAX_POST_JSON_BYTES)
-            except PayloadTooLargeError:
-                await _send_response(send, 413, b"text/plain", b"Payload Too Large")
-                return
-            try:
-                decoded = decode_json(body)
-                transformed = transform_json_value(decoded, k)
-                payload = encode_json_bytes(transformed)
-            except (msgspec.DecodeError, ValueError, UnicodeDecodeError, RecursionError):
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            await _send_response(send, 200, b"application/json", payload)
+            await _handle_json_transform(raw_qs, receive, send)
             return
-
         if path == "/echo" and method == "POST":
-            body = await _receive_body(receive)
-            await _send_response(send, 200, b"application/octet-stream", body)
+            await _send_response(send, 200, b"application/octet-stream", await _receive_body(receive))
             return
-
         if path.startswith("/static/") and method in {"GET", "HEAD"}:
-            rel_path = path.removeprefix("/static/")
             await _serve_static(
                 resolved_static_dir,
                 send,
-                rel_path,
+                path.removeprefix("/static/"),
                 _accepted_encodings(headers),
                 head_only=method == "HEAD",
             )
             return
-
         if path == "/async-db" and method == "GET":
-            params = _decode_query(raw_qs)
-            try:
-                min_price = _parse_int_or_default(_first_non_empty_param(params, "min", "min_price"), 0)
-                max_price = _parse_int_or_default(_first_non_empty_param(params, "max", "max_price"), 10_000)
-                raw_limit = _parse_int_or_default(params.get("limit"), 50)
-            except ValueError:
-                await _send_response(send, 400, b"text/plain", b"Bad Request")
-                return
-            limit = max(1, min(50, raw_limit))
-            if min_price > max_price:
-                await _send_response(
-                    send,
-                    200,
-                    b"application/json",
-                    encode_json_bytes({"items": [], "count": 0}),
-                )
-                return
-            if pool is not None:
-                async with pool.acquire() as conn:
-                    records = await conn.fetch(_SELECT_ITEMS_SQL, min_price, max_price, limit)
-                items = [_record_to_item(rec) for rec in records]
-            else:
-                items = [item for item in _OFFLINE_ITEMS if min_price <= int(item["price"]) <= max_price][:limit]
-            await _send_response(
-                send,
-                200,
-                b"application/json",
-                encode_json_bytes({"items": items, "count": len(items)}),
-            )
+            await _handle_async_db(pool, raw_qs, send)
             return
-
         if path == "/fortunes" and method == "GET":
-            if pool is not None:
-                async with pool.acquire() as conn:
-                    records = await conn.fetch(_SELECT_FORTUNES_SQL)
-                rows = [(int(rec["id"]), str(rec["message"])) for rec in records]
-            else:
-                rows = list(_OFFLINE_FORTUNES)
-            await _send_response(send, 200, b"text/html; charset=utf-8", _render_fortunes_html(rows))
+            await _handle_fortunes(pool, send)
             return
-
         await _send_response(send, 404, b"text/plain", b"Not Found")
 
     return _asgi_app

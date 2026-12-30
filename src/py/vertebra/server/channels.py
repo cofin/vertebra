@@ -14,6 +14,7 @@ import msgspec
 
 import vertebra._vertebra as _native
 from vertebra.typing import FrozenBaseStruct
+from vertebra.utils.concurrency import running_loop_or_none
 from vertebra.utils.serializers import (
     decode_json,
     decode_msgpack,
@@ -196,7 +197,7 @@ class ChannelBus:
     async def on_shutdown(self) -> None:
         """Stop streams and detach active subscriber queues."""
         self._running = False
-        running_loop = self._running_loop_or_none()
+        running_loop = running_loop_or_none()
         with self._lock:
             targets = list(self._queues.items())
             for queue, _ in targets:
@@ -277,7 +278,7 @@ class ChannelBus:
                 queues.discard(queue)
             self._evict_closed_subscribers_locked()
         if was_registered:
-            self._deliver_to_owner(queue, owner_loop, None, self._running_loop_or_none())
+            self._deliver_to_owner(queue, owner_loop, None, running_loop_or_none())
 
     async def subscribe_messages(self, channels: Iterable[str]) -> AsyncIterator[ChannelMessage]:
         """Subscribe to ``channels``, yield typed ``ChannelMessage`` items, and clean up on exit."""
@@ -409,7 +410,7 @@ class ChannelBus:
     def _register_stream_queue(self) -> asyncio.Queue[tuple[str, bytes] | None]:
         """Attach a stream queue to all subscribed topics with bounded backpressure."""
         queue: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue(maxsize=self._maxsize)
-        owner_loop = self._running_loop_or_none()
+        owner_loop = running_loop_or_none()
         with self._lock:
             self._queues[queue] = owner_loop
             for channel in self._subscribed_channels:
@@ -439,13 +440,6 @@ class ChannelBus:
         empty_topics = [topic for topic, topic_queues in self._subscribers.items() if not topic_queues]
         for topic in empty_topics:
             self._subscribers.pop(topic, None)
-
-    @staticmethod
-    def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
-        try:
-            return asyncio.get_running_loop()
-        except RuntimeError:
-            return None
 
     @staticmethod
     def _enqueue_or_evict(
@@ -501,7 +495,7 @@ class ChannelBus:
             targets = [(queue, self._queues[queue]) for queue in subscribers if queue in self._queues]
         if not targets:
             return
-        running_loop = self._running_loop_or_none()
+        running_loop = running_loop_or_none()
         item = (channel, payload)
         for queue, owner_loop in targets:
             self._deliver_to_owner(queue, owner_loop, item, running_loop)

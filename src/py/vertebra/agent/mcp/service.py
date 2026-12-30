@@ -57,6 +57,7 @@ from vertebra.agent.mcp._core.base import (
     RATE_LIMITED,
     SUBSCRIPTION_ID_META,
     TASKS_EXTENSION,
+    CatalogPageCache,
     logger,
 )
 from vertebra.agent.mcp._core.http import HttpHandlers
@@ -65,7 +66,6 @@ from vertebra.agent.mcp._core.resources import ResourceHandlers, SkillHandlers
 from vertebra.agent.mcp._core.streams import PendingServerRequest, StreamHandlers, TaskHandlers
 from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration, SubscriptionHandlers
 from vertebra.agent.mcp._core.tools import ToolHandlers
-from vertebra.agent.mcp.catalog_pages import CatalogPageCache
 from vertebra.agent.mcp.controllers import coerce_prompt_messages
 from vertebra.agent.mcp.events import MCP_EVENTS_EXTENSION
 from vertebra.agent.mcp.extensions import ExtensionBinding, MCPExtensionRegistry

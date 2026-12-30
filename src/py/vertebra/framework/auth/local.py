@@ -51,21 +51,23 @@ from vertebra.framework.security.operations import (
     check_rate_limit,
 )
 from vertebra.framework.security.policy import Authenticated, InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.primitives import (
+    MAX_SECURITY_EPOCH,
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    is_strict_claim_text,
+    new_event_id,
+    utc_now,
+    valid_security_epoch,
+)
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.refresh_tokens import resolve_amr, resolve_auth_time
-from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
     SecurityEpochStore,
 )
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import decode_b64url as decode_b64url
-from vertebra.framework.security.revocation import encode_b64url as encode_b64url
-from vertebra.framework.security.revocation import is_strict_claim_text as is_strict_claim_text
-from vertebra.framework.security.revocation import new_event_id as new_event_id
-from vertebra.framework.security.revocation import utc_now as utc_now
-from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import CapacityLimiter, run_sync

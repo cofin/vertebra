@@ -4,7 +4,12 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from vertebra import _vertebra
-from vertebra.db.arrow import ArrowCursor, is_arrow_bulk_input, table_to_rows_and_cols
+from vertebra.db.arrow import (
+    ArrowCursor,
+    is_arrow_bulk_input,
+    prepare_arrow_bulk_payload,
+    table_to_rows_and_cols,
+)
 from vertebra.db.driver._common import MSSQL_DIALECT_TAG, normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.text import validate_identifier
@@ -135,14 +140,8 @@ class MSSQLCore:
         if hasattr(data, "shm_name") or hasattr(data, "to_ipc_bytes"):
             return data, col_list
         if is_arrow_bulk_input(data):
-            schema = getattr(data, "schema", None)
-            if schema is not None and col_list is None:
-                for field_name in getattr(schema, "names", ()):
-                    validate_identifier(str(field_name), "column", allow_dots=False)
-            num_rows = getattr(data, "num_rows", None)
-            if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
-                return None, col_list
-            return data, col_list
+            is_empty, payload = prepare_arrow_bulk_payload(data, col_list)
+            return (None if is_empty else payload), col_list
 
         rows, inferred_cols = table_to_rows_and_cols(data, columns)
         for col in inferred_cols:

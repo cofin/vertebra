@@ -379,6 +379,96 @@ class RequestLoggingMiddleware:
             self._logger.log(self._config.log_level, message)
         return response
 
+    def _populate_request_field(
+        self,
+        record: dict[str, Any],
+        field: str,
+        request: Request,
+        *,
+        req_path: str,
+        get_resp_headers: Callable[[], list[tuple[str, str]]],
+        get_trace_context: Callable[[], TraceContext | None],
+    ) -> None:
+        if field == "method":
+            record["method"] = request.method
+        elif field == "path":
+            record["path"] = req_path
+        elif field == "query":
+            record["query"] = request.query or ""
+        elif field in {"client_ip", "remote_addr", "client"}:
+            proxy_client = request.state.get("proxy_client")
+            if isinstance(proxy_client, tuple) and proxy_client:
+                record["client_ip"] = str(proxy_client[0])
+            elif request.client is not None:
+                record["client_ip"] = request.client[0]
+            else:
+                record["client_ip"] = ""
+        elif field == "scheme":
+            record["scheme"] = str(request.state.get("proxy_scheme") or request.scheme)
+        elif field == "host":
+            record["host"] = str(request.state.get("proxy_host") or request.host)
+        elif field in {"protocol", "http_version"}:
+            record["protocol"] = request.http_version
+        elif field == "referer":
+            record["referer"] = request.headers.get("referer") or ""
+        elif field == "user_agent":
+            record["user_agent"] = request.headers.get("user-agent") or ""
+        elif field == "request_id":
+            req_id_hdr = request.headers.get("x-request-id")
+            if req_id_hdr is None:
+                for name, val in get_resp_headers():
+                    if name.lower() == "x-request-id":
+                        req_id_hdr = val
+                        break
+            if req_id_hdr is not None:
+                record["request_id"] = req_id_hdr
+        elif field == "trace_id":
+            ctx = get_trace_context()
+            if ctx is not None:
+                record["trace_id"] = ctx.trace_id
+        elif field == "span_id":
+            ctx = get_trace_context()
+            if ctx is not None:
+                record["span_id"] = ctx.span_id
+        elif field in {"headers", "request_headers"}:
+            record["headers"] = self._redact_headers_map(request.headers.items())
+        elif field in {"cookies", "request_cookies"}:
+            record["cookies"] = _redact_request_cookies(
+                request.headers.get_all("cookie"),
+                obfuscate_cookies=self._obfuscate_cookies,
+                redacted_value=self._config.redacted_value,
+            )
+        elif field in {"body", "request_body"}:
+            record["body"] = self._redact_body_value(request.body)
+        elif field == "response_headers":
+            record["response_headers"] = self._redact_headers_map(get_resp_headers())
+        elif field == "response_cookies":
+            record["response_cookies"] = self._redact_response_cookies_map(get_resp_headers())
+
+    def _populate_response_field(
+        self,
+        record: dict[str, Any],
+        field: str,
+        response: Response,
+        *,
+        duration_ns: int,
+        get_resp_headers: Callable[[], list[tuple[str, str]]],
+    ) -> None:
+        if field in {"status", "status_code"}:
+            record["status"] = response.status
+        elif field in {"body_size", "bytes", "content_length"}:
+            record["body_size"] = len(response.body)
+        elif field in {"duration_ms", "duration"}:
+            record["duration_ms"] = round(duration_ns / 1_000_000.0, 3)
+        elif field == "duration_us":
+            record["duration_us"] = duration_ns // 1_000
+        elif field in {"headers", "response_headers"}:
+            record["response_headers"] = self._redact_headers_map(get_resp_headers())
+        elif field in {"cookies", "response_cookies"}:
+            record["response_cookies"] = self._redact_response_cookies_map(get_resp_headers())
+        elif field in {"body", "response_body"}:
+            record["response_body"] = self._redact_body_value(response.body)
+
     def _build_record(
         self,
         request: Request,
@@ -420,77 +510,23 @@ class RequestLoggingMiddleware:
             return None
 
         for field in self._request_fields:
-            if field == "method":
-                record["method"] = request.method
-            elif field == "path":
-                record["path"] = req_path
-            elif field == "query":
-                record["query"] = request.query or ""
-            elif field in {"client_ip", "remote_addr", "client"}:
-                proxy_client = request.state.get("proxy_client")
-                if isinstance(proxy_client, tuple) and proxy_client:
-                    record["client_ip"] = str(proxy_client[0])
-                elif request.client is not None:
-                    record["client_ip"] = request.client[0]
-                else:
-                    record["client_ip"] = ""
-            elif field == "scheme":
-                record["scheme"] = str(request.state.get("proxy_scheme") or request.scheme)
-            elif field == "host":
-                record["host"] = str(request.state.get("proxy_host") or request.host)
-            elif field in {"protocol", "http_version"}:
-                record["protocol"] = request.http_version
-            elif field == "referer":
-                record["referer"] = request.headers.get("referer") or ""
-            elif field == "user_agent":
-                record["user_agent"] = request.headers.get("user-agent") or ""
-            elif field == "request_id":
-                req_id_hdr = request.headers.get("x-request-id")
-                if req_id_hdr is None:
-                    for name, val in _get_resp_headers():
-                        if name.lower() == "x-request-id":
-                            req_id_hdr = val
-                            break
-                if req_id_hdr is not None:
-                    record["request_id"] = req_id_hdr
-            elif field == "trace_id":
-                ctx = _get_trace_context()
-                if ctx is not None:
-                    record["trace_id"] = ctx.trace_id
-            elif field == "span_id":
-                ctx = _get_trace_context()
-                if ctx is not None:
-                    record["span_id"] = ctx.span_id
-            elif field in {"headers", "request_headers"}:
-                record["headers"] = self._redact_headers_map(request.headers.items())
-            elif field in {"cookies", "request_cookies"}:
-                record["cookies"] = _redact_request_cookies(
-                    request.headers.get_all("cookie"),
-                    obfuscate_cookies=self._obfuscate_cookies,
-                    redacted_value=self._config.redacted_value,
-                )
-            elif field in {"body", "request_body"}:
-                record["body"] = self._redact_body_value(request.body)
-            elif field == "response_headers":
-                record["response_headers"] = self._redact_headers_map(_get_resp_headers())
-            elif field == "response_cookies":
-                record["response_cookies"] = self._redact_response_cookies_map(_get_resp_headers())
+            self._populate_request_field(
+                record,
+                field,
+                request,
+                req_path=req_path,
+                get_resp_headers=_get_resp_headers,
+                get_trace_context=_get_trace_context,
+            )
 
         for field in self._response_fields:
-            if field in {"status", "status_code"}:
-                record["status"] = response.status
-            elif field in {"body_size", "bytes", "content_length"}:
-                record["body_size"] = len(response.body)
-            elif field in {"duration_ms", "duration"}:
-                record["duration_ms"] = round(duration_ns / 1_000_000.0, 3)
-            elif field == "duration_us":
-                record["duration_us"] = duration_ns // 1_000
-            elif field in {"headers", "response_headers"}:
-                record["response_headers"] = self._redact_headers_map(_get_resp_headers())
-            elif field in {"cookies", "response_cookies"}:
-                record["response_cookies"] = self._redact_response_cookies_map(_get_resp_headers())
-            elif field in {"body", "response_body"}:
-                record["response_body"] = self._redact_body_value(response.body)
+            self._populate_response_field(
+                record,
+                field,
+                response,
+                duration_ns=duration_ns,
+                get_resp_headers=_get_resp_headers,
+            )
 
         return record
 

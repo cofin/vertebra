@@ -3,7 +3,6 @@
 import re
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Final, cast
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from vertebra.db.adapters.postgres import PoolerMode, PostgreSQLConfig
 from vertebra.db.dbapi import SyncDBAPIModule
@@ -19,6 +18,7 @@ from vertebra.extensions.django.db.backends._common import (
     BaseDatabaseWrapper,
     FieldInfo,
     TableInfo,
+    build_connection_dsn,
     build_field_info,
     make_constraint_entry,
     quote_double,
@@ -123,30 +123,15 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
     def get_connection_params(self) -> dict[str, Any]:
         """Build ``PostgreSQLConfig`` from Django ``DATABASES`` settings with escaped credentials and options."""
         options = dict(self.settings_dict.get("OPTIONS") or {})
-        explicit_dsn = options.get("dsn")
-        if isinstance(explicit_dsn, str) and explicit_dsn.strip():
-            dsn = explicit_dsn.strip()
-        else:
-            host = str(self.settings_dict.get("HOST") or "localhost")
-            port = int(self.settings_dict.get("PORT") or 5432)
-            name = str(self.settings_dict.get("NAME") or "postgres")
-            user = str(self.settings_dict.get("USER") or "")
-            password = str(self.settings_dict.get("PASSWORD") or "")
-            quoted_user = quote(user, safe="")
-            quoted_password = quote(password, safe="")
-            quoted_name = quote(name, safe="")
-            auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
-            dsn = (
-                f"postgresql://{auth}/{quoted_name}?{urlencode({'host': host, 'port': str(port)})}"
-                if host.startswith("/")
-                else f"postgresql://{auth}{host}:{port}/{quoted_name}"
-            )
-
-        extra_query = {
-            key: str(val) for key in _DSN_OPTION_KEYS if (val := options.get(key)) is not None and str(val) != ""
-        }
-        if extra_query:
-            dsn = _merge_dsn_query_params(dsn, extra_query)
+        dsn = build_connection_dsn(
+            self.settings_dict,
+            options,
+            scheme="postgresql",
+            default_port=5432,
+            default_name="postgres",
+            unix_socket_query=True,
+            extra_query_keys=_DSN_OPTION_KEYS,
+        )
 
         cfg_kwargs: dict[str, Any] = {
             "dsn": dsn,
@@ -536,18 +521,6 @@ def _get_decimal_column(data: "Mapping[str, Any]") -> str:
     if data.get("max_digits") is None and data.get("decimal_places") is None:
         return "numeric"
     return f"numeric({data['max_digits']}, {data['decimal_places']})"
-
-
-def _merge_dsn_query_params(dsn: str, extra: "Mapping[str, str]") -> str:
-    if not extra or "://" not in dsn:
-        return dsn
-    parts = urlsplit(dsn)
-    merged = list(parse_qsl(parts.query, keep_blank_values=True))
-    existing = dict(merged)
-    for key, value in extra.items():
-        if key not in existing:
-            merged.append((key, value))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(merged), parts.fragment))
 
 
 DatabaseWrapper.SchemaEditorClass = _PostgreSQLSchemaEditor

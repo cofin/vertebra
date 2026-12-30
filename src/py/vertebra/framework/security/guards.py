@@ -95,12 +95,6 @@ class GuardPlan(msgspec.Struct, frozen=True):
         return self.guard(*values[:split], **kwargs)
 
 
-def _unwrap_optional_type(annotation: Any) -> tuple[Any, bool]:
-    """Unwrap a single-member Optional union into ``(inner_type, allows_none)``."""
-    inner = unwrap_optional_type(annotation)
-    return inner, inner is not annotation or annotation is type(None)
-
-
 def compile_guard_plans(
     guards: Sequence[Callable[..., Any]],
     *,
@@ -226,7 +220,8 @@ def compile_callable_guard_plan(
                     )
                     raise DIScopeError(msg)
                 plan = route_registry.get_plan(dep_key)
-                _, di_allows_none = _unwrap_optional_type(binding.annotation)
+                di_inner = unwrap_optional_type(binding.annotation)
+                di_allows_none = di_inner is not binding.annotation or binding.annotation is type(None)
                 is_async = is_async or plan.is_subgraph_async or plan.requires_thread
                 if dep_key not in di_keys:
                     di_keys.append(dep_key)
@@ -257,7 +252,8 @@ def compile_callable_guard_plan(
                 known_keys=route_registry.providers if route_registry is not None else (),
             )
 
-        inner, allows_none = _unwrap_optional_type(binding.annotation)
+        inner = unwrap_optional_type(binding.annotation)
+        allows_none = inner is not binding.annotation or binding.annotation is type(None)
         seed_kind = _guard_seed_kind(inner)
         if seed_kind is not None:
             if route_registry is not None and seed_kind in (

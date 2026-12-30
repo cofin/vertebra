@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.realtime.channels import create_channels_backend
 from vertebra.server.channels import ChannelBus
+from vertebra.utils.concurrency import running_loop_or_none
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
@@ -105,7 +106,7 @@ class ChannelLayer:
 
     async def receive(self, channel: str) -> dict[str, Any]:
         """Receive the next unexpired message queued on ``channel``."""
-        current_loop = _running_loop_or_none()
+        current_loop = running_loop_or_none()
         with self._lock:
             slot = self._get_or_create_slot_locked(channel, current_loop, time.monotonic())
             slot.waiters += 1
@@ -244,7 +245,7 @@ class ChannelLayer:
 
     def _get_or_create_slot(self, channel: str) -> "_ChannelSlot":
         """Return or allocate the bounded queue slot for ``channel`` under lock."""
-        current_loop = _running_loop_or_none()
+        current_loop = running_loop_or_none()
         with self._lock:
             return self._get_or_create_slot_locked(channel, current_loop, time.monotonic())
 
@@ -263,7 +264,7 @@ class ChannelLayer:
 
     def _deliver_to_channel(self, channel: str, message: dict[str, Any]) -> None:
         """Atomically enforce capacity and deliver ``message`` to ``channel``."""
-        caller_loop = _running_loop_or_none()
+        caller_loop = running_loop_or_none()
         copied_message = dict(message)
         owner_loop: asyncio.AbstractEventLoop | None = None
         with self._lock:
@@ -365,11 +366,3 @@ class _ChannelSlot:
         self.pending = 0
         self.waiters = 0
         self.last_active = time.monotonic() if last_active is None else last_active
-
-
-def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
-    """Return the active asyncio event loop for the current thread, or ``None``."""
-    try:
-        return asyncio.get_running_loop()
-    except RuntimeError:
-        return None

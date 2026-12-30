@@ -19,6 +19,7 @@ from vertebra.db.driver.resp_queue import (
     RESPQueueStoreBase,
     SyncRESPQueueStore,
 )
+from vertebra.framework.queues.backends.core import NackMixin
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -273,7 +274,7 @@ class _CommandResultsPipeline(Protocol):
     async def results(self) -> Any: ...
 
 
-class RESPStreamQueueBackend:
+class RESPStreamQueueBackend(NackMixin):
     """Shared distributed task queue backend powered by RESP3 Streams and Sorted Sets."""
 
     __slots__ = (
@@ -769,23 +770,6 @@ class RESPStreamQueueBackend:
         ttl_seconds = max(60.0, float(getattr(self._config, "visibility_timeout_seconds", 60.0)) * 2.0)
         await self._client.set(self._cancel_key(task_id), "1", px=max(1, int(ttl_seconds * 1000)))
         return True
-
-    async def nack(
-        self,
-        envelope: TaskEnvelope,
-        *,
-        error: Exception | str,
-        delay_seconds: float | None = None,
-        send_to_dlq: bool = False,
-    ) -> DeadLetterEntry | None:
-        """Nack task envelope, routing to DLQ stream or re-scheduling in ZSET."""
-        _, entry = await self.nack_with_status(
-            envelope,
-            error=error,
-            delay_seconds=delay_seconds,
-            send_to_dlq=send_to_dlq,
-        )
-        return entry
 
     async def nack_with_status(
         self,

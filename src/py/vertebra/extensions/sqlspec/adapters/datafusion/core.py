@@ -25,7 +25,7 @@ from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegist
 from vertebra.db.adapters.datafusion.core import DataFusionCore
 from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
 from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config
+from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -100,14 +100,6 @@ def driver_profile() -> DriverParameterProfile:
     )
 
 
-def _coerce_declared_json(value: Any, declared_type: str) -> Any:
-    """Serialize non-string declared JSON and JSONB values for DataFusion parameter binding."""
-    _ = declared_type
-    if value is None or isinstance(value, str):
-        return value
-    return encode_json(value)
-
-
 def build_statement_config(
     *,
     json_serializer: Callable[[Any], str] | None = None,
@@ -115,7 +107,7 @@ def build_statement_config(
 ) -> StatementConfig:
     """Construct an isolated DataFusion `StatementConfig` targeting SQLGlot dialect `'postgres'`."""
     coercer = (
-        _coerce_declared_json
+        coerce_declared_json
         if json_serializer is None
         else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
     )

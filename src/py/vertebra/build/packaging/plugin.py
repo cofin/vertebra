@@ -1,7 +1,6 @@
 """Vacpack plugin integrating Vertebra application staging, server relocation, and bootstrap generation."""
 
 import dataclasses
-import hashlib
 import os
 import re
 import shutil
@@ -17,6 +16,7 @@ from vertebra.build.packaging.standalone import (
     stage_app_tree,
 )
 from vertebra.build.packaging.targets import SUPPORTED_PYTHON_VERSIONS, BuildTarget
+from vertebra.build.typecheck import sha256_file
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import format_json
 
@@ -525,13 +525,8 @@ def _expected_hash(value: str, label: str) -> str:
     return digest
 
 
-def _file_hash(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def _require_digest(path: Path, expected: str, label: str) -> None:
-    if _file_hash(path) != _expected_hash(expected, label):
+    if sha256_file(path) != _expected_hash(expected, label):
         raise ValueError(f"{label} SHA-256 digest mismatch")
 
 

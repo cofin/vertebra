@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import click
 import msgspec
 
+from vertebra.build.typecheck import sha256_file
 from vertebra.embeddings import ModelSpec, get_model_spec, list_model_specs
 from vertebra.storage import SyncObjectStore
 from vertebra.utils.serializers import decode_json, encode_json_bytes, format_json
@@ -382,9 +383,9 @@ def _verify_local_bundle(local_dir: Path) -> ModelBundleManifest:
         if not file_path.is_file():
             msg = f"Missing model artifact {entry.path!r} in {local_dir}"
             raise click.ClickException(msg)
-        data = file_path.read_bytes()
-        actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != entry.sha256 or len(data) != entry.size:
+        actual_sha = sha256_file(file_path)
+        actual_size = file_path.stat().st_size
+        if actual_sha != entry.sha256 or actual_size != entry.size:
             msg = f"SHA-256 digest mismatch for local artifact {entry.path!r}"
             raise click.ClickException(msg)
     return manifest

@@ -33,6 +33,7 @@ from vertebra.utils.serializers._schema import (
     FrozenCamelizedStruct,
     normalize_fallback_value,
     resolve_uuid_utils_type,
+    schema,
     schema_components,
 )
 
@@ -87,6 +88,7 @@ __all__ = (
     "get_pydantic_type_adapter",
     "normalize_fallback_value",
     "resolve_uuid_utils_type",
+    "schema",
     "schema_components",
     "to_json_builtins",
 )

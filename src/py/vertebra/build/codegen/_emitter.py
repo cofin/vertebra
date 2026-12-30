@@ -2,7 +2,8 @@
 
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import typing
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.build.codegen._ir import (
@@ -19,6 +20,7 @@ from vertebra.build.codegen._ir import (
     TypeNode,
     UnionType,
     UnknownType,
+    format_ts_property_key,
 )
 from vertebra.build.codegen._json_schema import (
     json_schema_to_type_node,
@@ -32,8 +34,12 @@ if TYPE_CHECKING:
 
 __all__ = (
     "CHANNEL_PATH_PARAM_RE",
+    "DECIMAL_PATTERN",
+    "DECIMAL_RE",
+    "STREAM_ORIGINS",
     "SchemaEmitter",
     "allocate_safe_ts_identifier",
+    "escape_js_regex_slashes",
     "extract_path_params",
     "format_ts_property_key",
     "render_path_params_ts",
@@ -42,6 +48,26 @@ __all__ = (
     "sanitize_ts_identifier",
     "unwrap_annotated",
 )
+
+STREAM_ORIGINS: frozenset[Any] = frozenset(
+    {
+        AsyncIterator,
+        AsyncIterable,
+        AsyncGenerator,
+        typing.AsyncIterator,
+        typing.AsyncIterable,
+        typing.AsyncGenerator,
+    }
+)
+DECIMAL_PATTERN: str = r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$"
+DECIMAL_RE: re.Pattern[str] = re.compile(DECIMAL_PATTERN)
+_JS_REGEX_SLASH_RE: re.Pattern[str] = re.compile(r"\\.|/")
+
+
+def escape_js_regex_slashes(pattern: str) -> str:
+    """Escape unescaped ``/`` characters in a pattern embedded inside a JS regex literal."""
+    return _JS_REGEX_SLASH_RE.sub(lambda m: r"\/" if m.group(0) == "/" else m.group(0), pattern)
+
 
 _BASE_PATH_PARAM_SOURCE = (
     r"\{(\*?)([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z0-9_]+))?\}"
@@ -315,12 +341,16 @@ def render_type_node_ts(
             return " ".join(parts)
         if isinstance(cur, ArrayType):
             inner = _render(cur.item)
-            if (paren_union_str and " | " in inner) or (paren_union_in_array and isinstance(cur.item, UnionType)):
+            if (paren_union_str and (" | " in inner or " & " in inner)) or (
+                paren_union_in_array and isinstance(cur.item, UnionType)
+            ):
                 return f"({inner})[]"
             return f"{inner}[]"
         if isinstance(cur, TupleType):
             return f"[{', '.join(_render(item) for item in cur.items)}]"
         if isinstance(cur, UnionType):
+            if not cur.variants:
+                return fallback_type
             return " | ".join(_render(variant) for variant in cur.variants)
         if isinstance(cur, GenericType):
             if generic_override is not None:
@@ -333,11 +363,6 @@ def render_type_node_ts(
         return cur.to_typescript()
 
     return _render(node)
-
-
-def format_ts_property_key(name: str) -> str:
-    """Return ``name`` bare when it is a valid identifier, or JSON-quoted otherwise."""
-    return name if name.isidentifier() else encode_json(name)
 
 
 def unwrap_annotated(node: TypeNode) -> TypeNode:
@@ -872,8 +897,6 @@ class BaseValidatorEmitter(SchemaEmitter):
         raise NotImplementedError
 
 
-_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
-
 _UNIQUE_ITEMS_HELPER_LINES: tuple[str, ...] = (
     "function __vtbStableStringify(value: unknown): string {",
     '  if (value === null || typeof value !== "object") {',
@@ -900,6 +923,64 @@ _UNIQUE_ITEMS_HELPER_LINES: tuple[str, ...] = (
 )
 
 
+def _validate_primitive_default(value: object, node: PrimitiveType) -> None:
+    if node.kind == "null":
+        if value is not None:
+            raise ValueError(f"Invalid default {value!r} for null type")
+        return
+    if node.kind == "boolean":
+        if not isinstance(value, bool):
+            raise ValueError(f"Invalid default {value!r} for boolean type")
+        return
+    if node.kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"Invalid default {value!r} for number type")
+        if node.format == "integer" and not isinstance(value, int):
+            raise ValueError(f"Invalid default {value!r} for integer type")
+        return
+    if node.kind == "string":
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid default {value!r} for string type")
+        if node.format == "decimal" and not DECIMAL_RE.fullmatch(value):
+            raise ValueError(f"Invalid decimal default {value!r}")
+
+
+def _validate_object_default(
+    value: object,
+    node: ObjectType,
+    declared: dict[str, ObjectType],
+    *,
+    seen_refs: frozenset[str],
+) -> None:
+    if not isinstance(value, dict):
+        raise ValueError(f"Invalid default {value!r} for object type")
+    if node.closed:
+        extra = set(value) - set(node.fields)
+        if extra:
+            raise ValueError(f"Invalid default {value!r}: unexpected keys {sorted(extra)!r} for closed object")
+    for field_name, field_node in node.fields.items():
+        if field_name in value:
+            _validate_default_value(value[field_name], field_node, declared, _seen_refs=seen_refs)
+        elif field_name not in node.optional_fields and field_name not in node.defaults:
+            raise ValueError(f"Invalid default {value!r}: missing required field {field_name!r}")
+
+
+def _validate_union_default(
+    value: object,
+    node: UnionType,
+    declared: dict[str, ObjectType],
+    *,
+    seen_refs: frozenset[str],
+) -> None:
+    for variant in node.variants:
+        try:
+            _validate_default_value(value, variant, declared, _seen_refs=seen_refs)
+        except ValueError:
+            continue
+        return
+    raise ValueError(f"Invalid default {value!r} for union type")
+
+
 def _validate_default_value(
     value: object,
     node: TypeNode,
@@ -919,82 +1000,33 @@ def _validate_default_value(
             _validate_default_value(value, target, declared, _seen_refs=_seen_refs | {node.name})
         return
     if isinstance(node, PrimitiveType):
-        if node.kind == "null":
-            if value is not None:
-                msg = f"Invalid default {value!r} for null type"
-                raise ValueError(msg)
-            return
-        if node.kind == "boolean":
-            if not isinstance(value, bool):
-                msg = f"Invalid default {value!r} for boolean type"
-                raise ValueError(msg)
-            return
-        if node.kind == "number":
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-                msg = f"Invalid default {value!r} for number type"
-                raise ValueError(msg)
-            if node.format == "integer" and not isinstance(value, int):
-                msg = f"Invalid default {value!r} for integer type"
-                raise ValueError(msg)
-            return
-        if node.kind == "string":
-            if not isinstance(value, str):
-                msg = f"Invalid default {value!r} for string type"
-                raise ValueError(msg)
-            if node.format == "decimal" and not _DECIMAL_RE.fullmatch(value):
-                msg = f"Invalid decimal default {value!r}"
-                raise ValueError(msg)
-            return
+        _validate_primitive_default(value, node)
         return
     if isinstance(node, LiteralType):
         if value != node.value or type(value) is not type(node.value):
-            msg = f"Invalid default {value!r} for literal {node.value!r}"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid default {value!r} for literal {node.value!r}")
         return
     if isinstance(node, UnionType):
-        for variant in node.variants:
-            try:
-                _validate_default_value(value, variant, declared, _seen_refs=_seen_refs)
-            except ValueError:
-                continue
-            else:
-                return
-        msg = f"Invalid default {value!r} for union type"
-        raise ValueError(msg)
+        _validate_union_default(value, node, declared, seen_refs=_seen_refs)
+        return
     if isinstance(node, ArrayType):
         if not isinstance(value, list):
-            msg = f"Invalid default {value!r} for array type"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid default {value!r} for array type")
         for item in value:
             _validate_default_value(item, node.item, declared, _seen_refs=_seen_refs)
         return
     if isinstance(node, TupleType):
         if not isinstance(value, (list, tuple)) or len(value) != len(node.items):
-            msg = f"Invalid default {value!r} for tuple type"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid default {value!r} for tuple type")
         for item, item_node in zip(value, node.items, strict=True):
             _validate_default_value(item, item_node, declared, _seen_refs=_seen_refs)
         return
     if isinstance(node, ObjectType):
-        if not isinstance(value, dict):
-            msg = f"Invalid default {value!r} for object type"
-            raise ValueError(msg)
-        if node.closed:
-            extra = set(value) - set(node.fields)
-            if extra:
-                msg = f"Invalid default {value!r}: unexpected keys {sorted(extra)!r} for closed object"
-                raise ValueError(msg)
-        for field_name, field_node in node.fields.items():
-            if field_name in value:
-                _validate_default_value(value[field_name], field_node, declared, _seen_refs=_seen_refs)
-            elif field_name not in node.optional_fields and field_name not in node.defaults:
-                msg = f"Invalid default {value!r}: missing required field {field_name!r}"
-                raise ValueError(msg)
+        _validate_object_default(value, node, declared, seen_refs=_seen_refs)
         return
     if isinstance(node, GenericType) and node.name == "Record" and len(node.params) == 2:
         if not isinstance(value, dict):
-            msg = f"Invalid default {value!r} for Record type"
-            raise ValueError(msg)
+            raise ValueError(f"Invalid default {value!r} for Record type")
         for k, v in value.items():
             _validate_default_value(k, node.params[0], declared, _seen_refs=_seen_refs)
             _validate_default_value(v, node.params[1], declared, _seen_refs=_seen_refs)

@@ -53,6 +53,246 @@ __all__ = (
 _logger = logging.getLogger(__name__)
 
 
+async def _record_dead_letter_failure(
+    service: "QueueService",
+    envelope: TaskEnvelope,
+    task_ctx: Any,
+    exc: Exception,
+    *,
+    effective_attempt: int,
+    sanitized_error: str,
+    sanitizer: Any,
+    log_message: str,
+    event_extra: dict[str, Any],
+    outcome: EnvelopeOutcome | None,
+) -> None:
+    """Log, persist, release identity, and emit event for a dead-lettered task failure."""
+    _logger.log(
+        logging.ERROR,
+        log_message,
+        envelope.task_name,
+        effective_attempt,
+        max(1, envelope.max_retries),
+        sanitized_error,
+        exc_info=None if (sanitizer is not None or isinstance(exc, NonRetryableError)) else exc,
+        extra=_failure_log_extra(
+            envelope,
+            task_ctx,
+            effective_attempt=effective_attempt,
+            error_type=type(exc).__name__,
+            sanitized_error=sanitized_error,
+            dead_lettered=True,
+        ),
+    )
+    await persist_result(
+        service,
+        TaskResultRecord(
+            task_id=envelope.task_id,
+            status="dead_letter",
+            error=f"{type(exc).__name__}: {sanitized_error}",
+            completed_at=time.time(),
+        ),
+    )
+    await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
+    await service._event_log.emit(
+        envelope.task_id,
+        "dead_lettered",
+        {"error_type": type(exc).__name__, "error": sanitized_error, **event_extra},
+        task_name=envelope.task_name,
+        queue=envelope.queue,
+        lane=envelope.lane,
+        worker_id=task_ctx.worker_id,
+        attempt=effective_attempt,
+    )
+    if outcome is not None:
+        outcome.status = "failed"
+        outcome.dead_lettered = True
+
+
+async def _handle_non_retryable_error(
+    service: "QueueService",
+    envelope: TaskEnvelope,
+    exec_envelope: TaskEnvelope,
+    task_ctx: Any,
+    exc: NonRetryableError,
+    *,
+    effective_attempt: int,
+    outcome: EnvelopeOutcome | None,
+) -> None:
+    """Settle a ``NonRetryableError`` directly to DLQ unless the claim was lost."""
+    if task_ctx.is_claim_lost:
+        if outcome is not None:
+            outcome.status = "fenced"
+            outcome.dead_lettered = False
+        return
+    sanitizer = getattr(service._config, "error_sanitizer", None)
+    sanitized_error = _sanitize_error(service, exc, exec_envelope)
+    nack_error: Exception | str = exc if sanitizer is None else NonRetryableError(sanitized_error)
+    dlq_entry = await service._backend.nack(
+        envelope,
+        error=nack_error,
+        delay_seconds=None,
+        send_to_dlq=True,
+    )
+    if dlq_entry is not None:
+        await _record_dead_letter_failure(
+            service,
+            envelope,
+            task_ctx,
+            exc,
+            effective_attempt=effective_attempt,
+            sanitized_error=sanitized_error,
+            sanitizer=sanitizer,
+            log_message="Task %s failed permanently (non-retryable) on attempt %d/%d: %s",
+            event_extra={"non_retryable": True},
+            outcome=outcome,
+        )
+    elif outcome is not None:
+        outcome.status = "fenced"
+        outcome.dead_lettered = False
+
+
+async def _handle_cancelled_error(
+    service: "QueueService",
+    envelope: TaskEnvelope,
+    task_ctx: Any,
+    *,
+    effective_attempt: int,
+    outcome: EnvelopeOutcome | None,
+) -> None:
+    """Settle cooperative or task-level cancellation while shielding backend release."""
+    if task_ctx.is_claim_lost:
+        if outcome is not None:
+            outcome.status = "fenced"
+        return
+    if task_ctx.is_backend_cancelled:
+        if outcome is not None:
+            outcome.status = "cancelled"
+        return
+    if task_ctx.is_cancelled:
+        settled = await settle_job_cancelled(
+            service,
+            envelope,
+            task_ctx,
+            JobCancelledError(task_ctx.cancel_reason or "Task cancelled", task_id=envelope.task_id),
+        )
+        if outcome is not None:
+            outcome.status = "cancelled" if settled else "fenced"
+        return
+    released = True
+    release_fn = getattr(service._backend, "release", None)
+    if callable(release_fn):
+        released = False
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            rel_res = release_fn(envelope)
+            if inspect.isawaitable(rel_res):
+                rel_res = await asyncio.shield(rel_res)
+            released = rel_res is not False
+    if not released:
+        if outcome is not None:
+            outcome.status = "fenced"
+        return
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await asyncio.shield(
+            service._event_log.emit(
+                envelope.task_id,
+                "cancelled",
+                {"released": True},
+                task_name=envelope.task_name,
+                queue=envelope.queue,
+                lane=envelope.lane,
+                worker_id=task_ctx.worker_id,
+                attempt=effective_attempt,
+            )
+        )
+    if outcome is not None:
+        outcome.status = "cancelled"
+
+
+async def _handle_retryable_exception(
+    service: "QueueService",
+    tdef: Any,
+    envelope: TaskEnvelope,
+    exec_envelope: TaskEnvelope,
+    task_ctx: Any,
+    exc: Exception,
+    *,
+    effective_attempt: int,
+    nack_on_retry: bool,
+    outcome: EnvelopeOutcome | None,
+) -> None:
+    """Retry or dead-letter a generic exception raised by a task body."""
+    if task_ctx.is_claim_lost:
+        if outcome is not None:
+            outcome.status = "fenced"
+            outcome.dead_lettered = False
+        return
+    retry_policy = _resolve_retry_policy(service, tdef, exec_envelope)
+    delay = retry_policy.compute_delay(effective_attempt)
+    send_dlq = effective_attempt >= max(1, envelope.max_retries)
+    sanitizer = getattr(service._config, "error_sanitizer", None)
+    sanitized_error = _sanitize_error(service, exc, exec_envelope)
+    nack_error: Exception | str = exc if sanitizer is None else sanitized_error
+    nack_settled = True
+    retry_dlq_entry: DeadLetterEntry | None = None
+    if send_dlq or nack_on_retry:
+        nack_settled, retry_dlq_entry = await _nack_envelope(
+            service._backend,
+            envelope,
+            error=nack_error,
+            delay_seconds=delay,
+            send_to_dlq=send_dlq,
+        )
+    if retry_dlq_entry is not None:
+        await _record_dead_letter_failure(
+            service,
+            envelope,
+            task_ctx,
+            exc,
+            effective_attempt=effective_attempt,
+            sanitized_error=sanitized_error,
+            sanitizer=sanitizer,
+            log_message="Task %s failed permanently on attempt %d/%d: %s",
+            event_extra={},
+            outcome=outcome,
+        )
+    elif not nack_settled:
+        if outcome is not None:
+            outcome.status = "fenced"
+            outcome.dead_lettered = False
+    else:
+        _logger.warning(
+            "Task %s failed on attempt %d/%d; retrying in %.3fs: %s",
+            envelope.task_name,
+            effective_attempt,
+            max(1, envelope.max_retries),
+            delay,
+            sanitized_error,
+            exc_info=None if sanitizer is not None else exc,
+            extra=_failure_log_extra(
+                envelope,
+                task_ctx,
+                effective_attempt=effective_attempt,
+                error_type=type(exc).__name__,
+                sanitized_error=sanitized_error,
+                retry_delay_seconds=delay,
+            ),
+        )
+        await service._event_log.emit(
+            envelope.task_id,
+            "failed",
+            {"error_type": type(exc).__name__, "error": sanitized_error, "retry_delay_seconds": delay},
+            task_name=envelope.task_name,
+            queue=envelope.queue,
+            lane=envelope.lane,
+            worker_id=task_ctx.worker_id,
+            attempt=effective_attempt,
+        )
+        if outcome is not None:
+            outcome.status = "failed"
+            outcome.dead_lettered = False
+
+
 async def process_envelope_with_outcome(
     service: "QueueService",
     envelope: TaskEnvelope,
@@ -148,210 +388,37 @@ async def process_envelope_with_outcome(
             outcome.status = "cancelled" if settled else "fenced"
         raise
     except NonRetryableError as exc:
-        if task_ctx.is_claim_lost:
-            if outcome is not None:
-                outcome.status = "fenced"
-                outcome.dead_lettered = False
-            raise
-        sanitizer = getattr(service._config, "error_sanitizer", None)
-        sanitized_error = _sanitize_error(service, exc, exec_envelope)
-        nack_error: Exception | str = exc if sanitizer is None else NonRetryableError(sanitized_error)
-        dlq_entry = await service._backend.nack(
+        await _handle_non_retryable_error(
+            service,
             envelope,
-            error=nack_error,
-            delay_seconds=None,
-            send_to_dlq=True,
+            exec_envelope,
+            task_ctx,
+            exc,
+            effective_attempt=effective_attempt,
+            outcome=outcome,
         )
-        if dlq_entry is not None:
-            _logger.log(
-                logging.ERROR,
-                "Task %s failed permanently (non-retryable) on attempt %d/%d: %s",
-                envelope.task_name,
-                effective_attempt,
-                max(1, envelope.max_retries),
-                sanitized_error,
-                extra=_failure_log_extra(
-                    envelope,
-                    task_ctx,
-                    effective_attempt=effective_attempt,
-                    error_type=type(exc).__name__,
-                    sanitized_error=sanitized_error,
-                    dead_lettered=True,
-                ),
-            )
-            await persist_result(
-                service,
-                TaskResultRecord(
-                    task_id=envelope.task_id,
-                    status="dead_letter",
-                    error=f"{type(exc).__name__}: {sanitized_error}",
-                    completed_at=time.time(),
-                ),
-            )
-            await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
-            await service._event_log.emit(
-                envelope.task_id,
-                "dead_lettered",
-                {"error_type": type(exc).__name__, "error": sanitized_error, "non_retryable": True},
-                task_name=envelope.task_name,
-                queue=envelope.queue,
-                lane=envelope.lane,
-                worker_id=task_ctx.worker_id,
-                attempt=effective_attempt,
-            )
-            if outcome is not None:
-                outcome.status = "failed"
-                outcome.dead_lettered = True
-        elif outcome is not None:
-            outcome.status = "fenced"
-            outcome.dead_lettered = False
         raise
     except asyncio.CancelledError:
-        if task_ctx.is_claim_lost:
-            if outcome is not None:
-                outcome.status = "fenced"
-            raise
-        if task_ctx.is_backend_cancelled:
-            if outcome is not None:
-                outcome.status = "cancelled"
-            raise
-        if task_ctx.is_cancelled:
-            settled = await settle_job_cancelled(
-                service,
-                envelope,
-                task_ctx,
-                JobCancelledError(task_ctx.cancel_reason or "Task cancelled", task_id=envelope.task_id),
-            )
-            if outcome is not None:
-                outcome.status = "cancelled" if settled else "fenced"
-            raise
-        released = True
-        release_fn = getattr(service._backend, "release", None)
-        if callable(release_fn):
-            released = False
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                rel_res = release_fn(envelope)
-                if inspect.isawaitable(rel_res):
-                    rel_res = await asyncio.shield(rel_res)
-                released = rel_res is not False
-        if not released:
-            if outcome is not None:
-                outcome.status = "fenced"
-            raise
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            await asyncio.shield(
-                service._event_log.emit(
-                    envelope.task_id,
-                    "cancelled",
-                    {"released": True},
-                    task_name=envelope.task_name,
-                    queue=envelope.queue,
-                    lane=envelope.lane,
-                    worker_id=task_ctx.worker_id,
-                    attempt=effective_attempt,
-                )
-            )
-        if outcome is not None:
-            outcome.status = "cancelled"
+        await _handle_cancelled_error(
+            service,
+            envelope,
+            task_ctx,
+            effective_attempt=effective_attempt,
+            outcome=outcome,
+        )
         raise
     except Exception as exc:
-        if task_ctx.is_claim_lost:
-            if outcome is not None:
-                outcome.status = "fenced"
-                outcome.dead_lettered = False
-            raise
-        retry_policy = _resolve_retry_policy(service, tdef, exec_envelope)
-        delay = retry_policy.compute_delay(effective_attempt)
-        send_dlq = effective_attempt >= max(1, envelope.max_retries)
-        sanitizer = getattr(service._config, "error_sanitizer", None)
-        sanitized_error = _sanitize_error(service, exc, exec_envelope)
-        nack_error = exc if sanitizer is None else sanitized_error
-        nack_settled = True
-        retry_dlq_entry: DeadLetterEntry | None = None
-        if send_dlq or _nack_on_retry:
-            nack_settled, retry_dlq_entry = await _nack_envelope(
-                service._backend,
-                envelope,
-                error=nack_error,
-                delay_seconds=delay,
-                send_to_dlq=send_dlq,
-            )
-        if retry_dlq_entry is not None:
-            _logger.log(
-                logging.ERROR,
-                "Task %s failed permanently on attempt %d/%d: %s",
-                envelope.task_name,
-                effective_attempt,
-                max(1, envelope.max_retries),
-                sanitized_error,
-                exc_info=None if (sanitizer is not None or isinstance(exc, NonRetryableError)) else exc,
-                extra=_failure_log_extra(
-                    envelope,
-                    task_ctx,
-                    effective_attempt=effective_attempt,
-                    error_type=type(exc).__name__,
-                    sanitized_error=sanitized_error,
-                    dead_lettered=True,
-                ),
-            )
-            await persist_result(
-                service,
-                TaskResultRecord(
-                    task_id=envelope.task_id,
-                    status="dead_letter",
-                    error=f"{type(exc).__name__}: {sanitized_error}",
-                    completed_at=time.time(),
-                ),
-            )
-            await identity.release_terminal_identity(service, envelope.task_id, envelope=envelope)
-            await service._event_log.emit(
-                envelope.task_id,
-                "dead_lettered",
-                {"error_type": type(exc).__name__, "error": sanitized_error},
-                task_name=envelope.task_name,
-                queue=envelope.queue,
-                lane=envelope.lane,
-                worker_id=task_ctx.worker_id,
-                attempt=effective_attempt,
-            )
-            if outcome is not None:
-                outcome.status = "failed"
-                outcome.dead_lettered = True
-        elif not nack_settled:
-            if outcome is not None:
-                outcome.status = "fenced"
-                outcome.dead_lettered = False
-        else:
-            _logger.warning(
-                "Task %s failed on attempt %d/%d; retrying in %.3fs: %s",
-                envelope.task_name,
-                effective_attempt,
-                max(1, envelope.max_retries),
-                delay,
-                sanitized_error,
-                exc_info=None if sanitizer is not None else exc,
-                extra=_failure_log_extra(
-                    envelope,
-                    task_ctx,
-                    effective_attempt=effective_attempt,
-                    error_type=type(exc).__name__,
-                    sanitized_error=sanitized_error,
-                    retry_delay_seconds=delay,
-                ),
-            )
-            await service._event_log.emit(
-                envelope.task_id,
-                "failed",
-                {"error_type": type(exc).__name__, "error": sanitized_error, "retry_delay_seconds": delay},
-                task_name=envelope.task_name,
-                queue=envelope.queue,
-                lane=envelope.lane,
-                worker_id=task_ctx.worker_id,
-                attempt=effective_attempt,
-            )
-            if outcome is not None:
-                outcome.status = "failed"
-                outcome.dead_lettered = False
+        await _handle_retryable_exception(
+            service,
+            tdef,
+            envelope,
+            exec_envelope,
+            task_ctx,
+            exc,
+            effective_attempt=effective_attempt,
+            nack_on_retry=_nack_on_retry,
+            outcome=outcome,
+        )
         raise
     else:
         return result

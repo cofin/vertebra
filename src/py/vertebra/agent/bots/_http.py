@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from vertebra.agent.bots.types import BotWebhookResponse
+from vertebra.agent.core.http import close_http_client, validate_no_redirect_client
 from vertebra.utils.concurrency import shield_cleanup
-from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.serializers import encode_json_bytes
 
 __all__ = (
@@ -40,16 +40,6 @@ def json_webhook_response(payload: Mapping[str, Any], *, status_code: int = 200)
     )
 
 
-def validate_no_redirect_client(client: AsyncHttpClient | AsyncHttpRequester | None, adapter_name: str) -> None:
-    """Reject HTTP clients configured to follow redirects."""
-    if client is not None and (
-        (isinstance(client, AsyncHttpClient) and client.follow_redirects)
-        or getattr(client, "follow_redirects", False) is True
-    ):
-        msg = f"{adapter_name} requires an HTTP client with follow_redirects=False"
-        raise ValueError(msg)
-
-
 def check_replay_timestamp(timestamp_raw: str | None, *, now: float, tolerance_s: float) -> bool:
     """Validate an ASCII integer UNIX timestamp against a replay tolerance window."""
     if not timestamp_raw or len(timestamp_raw) > 20 or not timestamp_raw.isascii() or not timestamp_raw.isdigit():
@@ -77,18 +67,6 @@ async def cancel_background_tasks(tasks: set[asyncio.Task[None]]) -> None:
     if pending:
         await shield_cleanup(asyncio.gather(*pending, return_exceptions=True))
     tasks.clear()
-
-
-def close_http_client(client: AsyncHttpClient | AsyncHttpRequester | None) -> None:
-    """Close an owned HTTP client when it exposes ``close()``."""
-    if client is None:
-        return
-    if isinstance(client, AsyncHttpClient):
-        client.close()
-        return
-    close_fn = getattr(client, "close", None)
-    if callable(close_fn):
-        close_fn()
 
 
 async def close_websocket(ws: Any) -> None:

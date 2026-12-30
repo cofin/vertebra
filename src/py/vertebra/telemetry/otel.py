@@ -16,6 +16,7 @@ from vertebra._vertebra import SpanBuffer, format_traceparent, new_span_id, new_
 from vertebra.utils.module_loader import import_optional
 
 __all__ = (
+    "UNKNOWN_PROVIDER",
     "CostTable",
     "DbPoolMetricSample",
     "DbPoolRecorder",
@@ -31,7 +32,21 @@ __all__ = (
     "SpanExporter",
     "TraceContext",
     "calculate_percentile",
+    "tracer_provider_ready",
 )
+
+UNKNOWN_PROVIDER = object()
+
+
+def tracer_provider_ready(trace_module: Any, placeholder_providers: tuple[type, ...]) -> bool:
+    """Return True when OpenTelemetry's global tracer provider slot holds a real provider."""
+    provider = trace_module.__dict__.get("_TRACER_PROVIDER", UNKNOWN_PROVIDER)
+    if provider is None:
+        return False
+    if provider is UNKNOWN_PROVIDER:
+        provider = trace_module.get_tracer_provider()
+    return not isinstance(provider, placeholder_providers)
+
 
 ACTIVE_TRACE_CTX: "ContextVar[TraceContext | None]" = ContextVar(
     "_ACTIVE_TRACE_CTX",

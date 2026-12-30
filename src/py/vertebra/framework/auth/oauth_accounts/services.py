@@ -32,10 +32,8 @@ from vertebra.framework.auth.oauth_accounts.tokens import (
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
 from vertebra.framework.security.events import SecurityEventSink
 from vertebra.framework.security.operations import KeyedAsyncLocks
+from vertebra.framework.security.primitives import aware_utc, new_event_id, utc_now
 from vertebra.framework.security.revocation import SecurityEpochStore
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import new_event_id as new_event_id
-from vertebra.framework.security.revocation import utc_now as utc_now
 
 __all__ = ("OAuthAccountService",)
 

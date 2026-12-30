@@ -29,7 +29,7 @@ from vertebra.server.dispatch.exceptions import (
     handle_exception_async,
     prepare_response_coercer,
 )
-from vertebra.server.dispatch.handlers import compile_handler_table
+from vertebra.server.dispatch.handlers import clone_request_for_path, compile_handler_table
 from vertebra.server.dispatch.websocket import wrap_websocket_app
 from vertebra.server.mounts.middleware import (
     drive_asgi_mount,
@@ -64,7 +64,6 @@ __all__ = ("MountedAppRunner", "build_mount_runners", "enter_mount_lifespans", "
 
 _logger = logging.getLogger(__name__)
 _DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 
 
 class MountedAppRunner:
@@ -187,27 +186,16 @@ class MountedAppRunner:
         handler_id = match.handler_id if not match.is_mount and match.handler_id is not None else 0
         path_params = request.path_params
         path_params.update(match.params)
-        raw_query = request.raw_query
-        nested = Request.from_parts(
-            request.method,
-            f"{stripped}?{raw_query.decode('latin-1')}" if raw_query else stripped,
-            body=request.body,
-            request_id=request.request_id,
-            handler_id=handler_id,
-            headers=request.headers.asgi_items(),
-            tls=request.scheme == "https",
-            path_params=path_params or None,
-            app=self._app,
-            client=request.client,
-            http_version=request.http_version,
-        )
-        if self._inherit_state and request.state:
-            for key, value in request.state.items():
-                if key not in _EXCLUDED_STATE_KEYS:
-                    nested.state[key] = value
         root_path = request.state.get("root_path", "") + concrete
-        if root_path:
-            nested.state["root_path"] = root_path
+        nested = clone_request_for_path(
+            request,
+            stripped,
+            handler_id=handler_id,
+            app=self._app,
+            path_params=path_params or None,
+            inherit_state=self._inherit_state,
+            root_path=root_path,
+        )
         pending = PendingStream.current()
         checkpoint = pending.checkpoint() if pending is not None else 0
         try:
@@ -299,27 +287,16 @@ class MountedAppRunner:
         inherit_before_send = (
             child_opts.inherit_before_send if child_opts is not None else getattr(runner, "_inherit_before_send", True)
         )
-        raw_query = request.raw_query
         root_path = request.state.get("root_path", self._joined_prefix)
         full_path = f"{root_path}{request.raw_path.decode()}"
-        child_request = Request.from_parts(
-            request.method,
-            f"{full_path}?{raw_query.decode('latin-1')}" if raw_query else full_path,
-            body=request.body,
-            request_id=request.request_id,
+        child_request = clone_request_for_path(
+            request,
+            full_path,
             handler_id=0,
             path_params=request.path_params or None,
-            headers=request.headers.asgi_items(),
-            tls=request.scheme == "https",
-            client=request.client,
-            http_version=request.http_version,
+            inherit_state=inherit_state,
+            root_path=root_path,
         )
-        if inherit_state and request.state:
-            for key, value in request.state.items():
-                if key not in _EXCLUDED_STATE_KEYS:
-                    child_request.state[key] = value
-        if root_path:
-            child_request.state["root_path"] = root_path
         try:
             if protocol == "asgi":
                 asgi_runner = runner._runner if isinstance(runner, AsgiMountRunner) else runner

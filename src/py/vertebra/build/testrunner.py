@@ -70,7 +70,12 @@ class JsTestSuiteOutcome(msgspec.Struct, frozen=True):
     """Underlying ``JsTestReport`` object when executed by the embedded native runner."""
 
 
-def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) -> list[Path]:
+def discover_js_test_files(
+    project_dir: Path,
+    paths: Sequence[Path | str] = (),
+    *,
+    frontend_root: Path | None = None,
+) -> list[Path]:
     """Discover ``*.test.ts(x)`` and ``*.spec.ts(x)`` test files within *project_dir* or *paths*.
 
     Skips ``node_modules``, ``dist``, ``.vertebra``, ``.git``, and ``.venv`` directories.
@@ -78,6 +83,7 @@ def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) 
     Args:
         project_dir: Project root directory.
         paths: Optional explicit files or subdirectories to search instead of the full project.
+        frontend_root: Optional pre-resolved frontend root directory avoiding a second config load.
 
     Returns:
         Sorted list of unique resolved test file paths.
@@ -86,7 +92,9 @@ def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) 
         FileNotFoundError: If an explicit entry in *paths* does not exist.
     """
     root = project_dir.resolve()
-    frontend_root = BuildConfig.load(root).resolve_frontend_root(root)
+    resolved_frontend = (
+        frontend_root if frontend_root is not None else BuildConfig.load(root).resolve_frontend_root(root)
+    )
     found: set[Path] = set()
 
     if paths:
@@ -96,10 +104,10 @@ def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) 
                 resolved = candidate.resolve()
                 missing_target = candidate
             else:
-                fe_candidate = frontend_root / candidate
+                fe_candidate = resolved_frontend / candidate
                 resolved = fe_candidate.resolve()
                 missing_target = fe_candidate
-                if not resolved.exists() and frontend_root != root:
+                if not resolved.exists() and resolved_frontend != root:
                     root_candidate = root / candidate
                     root_resolved = root_candidate.resolve()
                     if root_resolved.exists():
@@ -111,8 +119,8 @@ def discover_js_test_files(project_dir: Path, paths: Sequence[Path | str] = ()) 
                 found.add(resolved)
             elif resolved.is_dir():
                 _walk_test_files(resolved, found)
-    elif frontend_root.is_dir():
-        _walk_test_files(frontend_root, found)
+    elif resolved_frontend.is_dir():
+        _walk_test_files(resolved_frontend, found)
 
     return sorted(found)
 
@@ -153,7 +161,7 @@ def run_js_test_suite(
     root = project_dir.resolve()
     frontend_root = BuildConfig.load(root).resolve_frontend_root(root)
     runner_cwd = frontend_root if frontend_root.is_dir() else root
-    test_files = discover_js_test_files(root, paths)
+    test_files = discover_js_test_files(root, paths, frontend_root=frontend_root)
     resolved_runner, backend = _resolve_runner_backend(runner)
 
     file_strs = tuple(str(path) for path in test_files)

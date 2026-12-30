@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 
     from vertebra._vertebra import LeaseBroker
-    from vertebra.cache._types import CacheStats
+    from vertebra.cache._memory import CacheStats
     from vertebra.db.adapters.redis import AsyncRedisDriver
     from vertebra.db.adapters.valkey import AsyncValkeyDriver
     from vertebra.storage import AsyncObjectStore

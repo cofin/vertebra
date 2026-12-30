@@ -195,6 +195,15 @@ def _has_queue_service_dependency(target: Any) -> bool:
     return get_provider(queue_service_cls) is not None or get_provider("queue_service") is not None
 
 
+class _StateHost:
+    """Slotted state container passed to ``WorkerRunner.resolve_queue_service``."""
+
+    __slots__ = ("state",)
+
+    def __init__(self, state: Mapping[str, Any]) -> None:
+        self.state = state
+
+
 def resolve_colocated_queue_service(
     worker: "Worker",
     *,
@@ -207,7 +216,7 @@ def resolve_colocated_queue_service(
 
     for state in lifespan_states.values():
         if QUEUE_SERVICE_STATE_KEY in state:
-            return WorkerRunner.resolve_queue_service(type("_StateHost", (), {"state": state})())
+            return WorkerRunner.resolve_queue_service(_StateHost(state))
 
     mounts = worker._mounts if resolved_mounts is None else resolved_mounts
     first_stateful_target: Any = None

@@ -4,6 +4,7 @@ import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
+from vertebra.extensions.litestar._bindings import LazyHostBinder
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -22,7 +23,6 @@ __all__ = (
 )
 
 _BIND_LOCK = threading.Lock()
-_HOST_BINDER: "tuple[Any, Any] | None" = None
 
 
 class _HttpClientResponse:
@@ -313,30 +313,19 @@ def _parse_retry_after(value: str | None) -> int | None:
     return max(0, int((parsed_dt - datetime.now(UTC)).total_seconds()))
 
 
-def _get_host_binder() -> tuple[Any, Any]:
-    global _HOST_BINDER
-    binder = _HOST_BINDER
-    if binder is not None:
-        return binder
-    with _BIND_LOCK:
-        binder = _HOST_BINDER
-        if binder is None:
-            host_bind = ensure_module("vertebra.extensions.web.host_bind")
-            binder = host_bind.make_host_binder(
-                __name__,
-                {
-                    "SESEmailBackend": host_bind.HostBindingSpec(
-                        impl_cls=_SESEmailBackendImpl,
-                        host_module="litestar_email.backends.base",
-                        host_attr="BaseEmailBackend",
-                        package="litestar-email",
-                        slots=(),
-                    ),
-                },
-                exports=__all__,
-            )
-            _HOST_BINDER = binder
-        return binder
+_HOST_BINDER = LazyHostBinder(
+    __name__,
+    lambda host_bind: {
+        "SESEmailBackend": host_bind.HostBindingSpec(
+            impl_cls=_SESEmailBackendImpl,
+            host_module="litestar_email.backends.base",
+            host_attr="BaseEmailBackend",
+            package="litestar-email",
+            slots=(),
+        ),
+    },
+    exports=__all__,
+)
 
 
 if TYPE_CHECKING:
@@ -390,8 +379,7 @@ else:
         if name == "SESEmailConfig":
             return _get_ses_email_config_cls()
         if name == "SESEmailBackend":
-            binder_getattr, _ = _get_host_binder()
-            return binder_getattr(name)
+            return _HOST_BINDER.getattr(name)
         msg = f"module {__name__!r} has no attribute {name!r}"
         raise AttributeError(msg)
 

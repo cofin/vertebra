@@ -646,6 +646,109 @@ def _get_handler_after_response(handler: Any) -> Any:
     return None
 
 
+def _classify_direct_signature_params(
+    sig: inspect.Signature,
+    hints: dict[str, Any],
+    entry: "ExtractedRoute",
+    typevar_map: dict[Any, Any],
+    controller_cls: type[Any] | None,
+    *,
+    is_v3: bool,
+) -> tuple[list[str], list[QueryParamSpec], str | None, Any] | None:
+    path_param_names: list[str] = []
+    query_specs: list[QueryParamSpec] = []
+    body_param: str | None = None
+    body_type: Any = Any
+
+    for index, param in enumerate(sig.parameters.values()):
+        if (
+            index == 0
+            and param.name == "self"
+            and controller_cls is not None
+            and param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+        ):
+            continue
+        if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            return None
+        if param.name in _RESERVED_CONNECTION_KWARGS:
+            return None
+        raw_ann = hints.get(param.name, param.annotation)
+        if typevar_map:
+            raw_ann = substitute_controller_type_params(raw_ann, typevar_map)
+        if contains_unresolved_typevar(raw_ann) or _is_disqualified_direct_annotation(raw_ann):
+            return None
+
+        if param.name in entry.param_types:
+            ok, _ = _unwrap_direct_param_annotation(raw_ann, "PathParameter", require_marker=is_v3)
+            if not ok:
+                return None
+            path_param_names.append(param.name)
+            continue
+
+        if not is_v3 and param.name == "data":
+            if body_param is not None:
+                return None
+            is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
+            if is_json_body:
+                ann = json_inner
+            else:
+                ok, ann = _unwrap_direct_param_annotation(raw_ann, "BodyKwarg")
+                if not ok:
+                    return None
+            body_param = "data"
+            body_type = Any if ann is inspect.Parameter.empty else ann
+            if contains_unresolved_typevar(body_type):
+                return None
+            continue
+
+        is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
+        if is_json_body:
+            if body_param is not None:
+                return None
+            body_param = param.name
+            body_type = Any if json_inner is inspect.Parameter.empty else json_inner
+            if contains_unresolved_typevar(body_type):
+                return None
+            continue
+
+        ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter")
+        if not ok:
+            return None
+        converter = resolve_scalar_query_converter(ann)
+        if converter is None:
+            return None
+        default_val = UNSET_DEFAULT if param.default is inspect.Parameter.empty else param.default
+        query_specs.append(QueryParamSpec(name=param.name, converter=converter, default=default_val))
+
+    return path_param_names, query_specs, body_param, body_type
+
+
+def _resolve_route_status_and_media(handler: Any, entry: "ExtractedRoute", ret_hint: Any) -> tuple[int, str]:
+    raw_status = getattr(handler, "status_code", None)
+    if isinstance(raw_status, enum.IntEnum):
+        status_code = int(raw_status.value)
+    elif isinstance(raw_status, int):
+        status_code = raw_status
+    elif entry.method == "POST":
+        status_code = 201
+    elif entry.method == "DELETE":
+        status_code = 204
+    else:
+        status_code = 200
+
+    raw_media = getattr(handler, "media_type", None)
+    if isinstance(raw_media, enum.Enum):
+        media_type = str(raw_media.value)
+    elif isinstance(raw_media, str) and raw_media:
+        media_type = raw_media
+    elif ret_hint is str:
+        media_type = "text/plain; charset=utf-8"
+    else:
+        media_type = "application/json"
+
+    return status_code, media_type
+
+
 def compile_direct_signature_plan(
     entry: "ExtractedRoute",
     compiled: "CompiledRoute",
@@ -689,96 +792,15 @@ def compile_direct_signature_plan(
         ret_hint = substitute_controller_type_params(ret_hint, typevar_map)
     if contains_unresolved_typevar(ret_hint):
         return None
-    ret_name = getattr(ret_hint, "__name__", "")
-    if ret_name in _CUSTOM_RESPONSE_RETURN_NAMES:
+    if getattr(ret_hint, "__name__", "") in _CUSTOM_RESPONSE_RETURN_NAMES:
         return None
 
     is_v3 = compiled.is_litestar_v3 or getattr(handler, "_injection_setup", None) is not None
-
-    path_param_names: list[str] = []
-    query_specs: list[QueryParamSpec] = []
-    body_param: str | None = None
-    body_type: Any = Any
-
-    for index, param in enumerate(sig.parameters.values()):
-        if (
-            index == 0
-            and param.name == "self"
-            and controller_cls is not None
-            and param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
-        ):
-            continue
-        if param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
-            return None
-        if param.name in _RESERVED_CONNECTION_KWARGS:
-            return None
-        raw_ann = hints.get(param.name, param.annotation)
-        if typevar_map:
-            raw_ann = substitute_controller_type_params(raw_ann, typevar_map)
-        if contains_unresolved_typevar(raw_ann):
-            return None
-        if _is_disqualified_direct_annotation(raw_ann):
-            return None
-
-        if param.name in entry.param_types:
-            ok, _ = _unwrap_direct_param_annotation(raw_ann, "PathParameter", require_marker=is_v3)
-            if not ok:
-                return None
-            path_param_names.append(param.name)
-        elif not is_v3 and param.name == "data":
-            if body_param is not None:
-                return None
-            is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
-            if is_json_body:
-                ann = json_inner
-            else:
-                ok, ann = _unwrap_direct_param_annotation(raw_ann, "BodyKwarg")
-                if not ok:
-                    return None
-            body_param = "data"
-            body_type = Any if ann is inspect.Parameter.empty else ann
-            if contains_unresolved_typevar(body_type):
-                return None
-        else:
-            is_json_body, json_inner = _extract_json_body_annotation(raw_ann)
-            if is_json_body:
-                if body_param is not None:
-                    return None
-                body_param = param.name
-                body_type = Any if json_inner is inspect.Parameter.empty else json_inner
-                if contains_unresolved_typevar(body_type):
-                    return None
-                continue
-            ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter")
-            if not ok:
-                return None
-            converter = resolve_scalar_query_converter(ann)
-            if converter is None:
-                return None
-            default_val = UNSET_DEFAULT if param.default is inspect.Parameter.empty else param.default
-            query_specs.append(QueryParamSpec(name=param.name, converter=converter, default=default_val))
-
-    raw_status = getattr(handler, "status_code", None)
-    if isinstance(raw_status, enum.IntEnum):
-        status_code = int(raw_status.value)
-    elif isinstance(raw_status, int):
-        status_code = raw_status
-    elif entry.method == "POST":
-        status_code = 201
-    elif entry.method == "DELETE":
-        status_code = 204
-    else:
-        status_code = 200
-
-    raw_media = getattr(handler, "media_type", None)
-    if isinstance(raw_media, enum.Enum):
-        media_type = str(raw_media.value)
-    elif isinstance(raw_media, str) and raw_media:
-        media_type = raw_media
-    elif ret_hint is str:
-        media_type = "text/plain; charset=utf-8"
-    else:
-        media_type = "application/json"
+    classified = _classify_direct_signature_params(sig, hints, entry, typevar_map, controller_cls, is_v3=is_v3)
+    if classified is None:
+        return None
+    path_param_names, query_specs, body_param, body_type = classified
+    status_code, media_type = _resolve_route_status_and_media(handler, entry, ret_hint)
 
     media_bytes = media_type.encode("latin-1")
     body_decoder = _build_body_decoder(body_type) if body_param is not None else None

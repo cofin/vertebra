@@ -227,7 +227,7 @@ def launch(
     """Stub the server launch seams of ``vtb run`` and ``vtb dev`` inside an empty project directory."""
     captured = fake_supervisor("vertebra.cli.run", "vertebra.cli.dev")
     captured["banners"] = []
-    real_render_banner = importlib.import_module("vertebra.cli.banner.renderer").render_banner
+    real_render_banner = importlib.import_module("vertebra.cli.banner").render_banner
 
     def recording_render_banner(**kwargs: Any) -> None:
         captured["banners"].append(kwargs)

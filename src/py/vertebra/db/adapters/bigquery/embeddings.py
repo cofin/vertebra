@@ -1,9 +1,9 @@
 """BigQuery SQL embedding generation and vector similarity pushdown."""
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
+from vertebra.db.driver._async import SyncSelectPort
 from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
@@ -15,12 +15,7 @@ __all__ = ("BigQueryEmbeddingPushdown", "BigQuerySelectPort")
 _DISTANCE_TYPES: frozenset[str] = frozenset({"COSINE", "EUCLIDEAN", "DOT_PRODUCT"})
 
 
-class BigQuerySelectPort(Protocol):
-    """Structural synchronous SQL selection port accepted by ``BigQueryEmbeddingPushdown``."""
-
-    def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:
-        """Execute ``sql`` and return row records."""
-        ...
+BigQuerySelectPort = SyncSelectPort
 
 
 class BigQueryEmbeddingPushdown(SQLVectorPushdown["AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort"]):

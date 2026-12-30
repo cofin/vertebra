@@ -14,19 +14,19 @@ from urllib.parse import parse_qsl, urlsplit
 
 import msgspec
 
-from vertebra.framework.security.principal import (
-    AuthenticatedPrincipal,
-    CredentialRestrictions,
-    Principal,
-    SecurityContext,
-)
-from vertebra.framework.security.revocation import (
+from vertebra.framework.security.primitives import (
     aware_utc,
     decode_b64url,
     encode_b64url,
     is_strict_text,
     read_entropy,
     utc_now,
+)
+from vertebra.framework.security.principal import (
+    AuthenticatedPrincipal,
+    CredentialRestrictions,
+    Principal,
+    SecurityContext,
 )
 from vertebra.utils.validation import FrozenDict
 

@@ -21,6 +21,7 @@ from vertebra._vertebra import (
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.dispatch.batch import run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_async
+from vertebra.server.dispatch.handlers import EXCLUDED_STATE_KEYS
 from vertebra.server.loops import get_loop_task_set, spawn_loop_task
 from vertebra.server.mounts.spec import AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import (
@@ -53,7 +54,6 @@ _CURRENT_HOLDER: contextvars.ContextVar["_StreamHolder | None"] = contextvars.Co
     "_vertebra_mount_stream_holder",
     default=None,
 )
-_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 _WRAPPED_PROTOCOLS = frozenset({"asgi", "rsgi", "wsgi"})
 
 type _BodyStream = _AsgiBodyStream | _MountBodyStream
@@ -264,7 +264,7 @@ async def drive_wsgi_mount(adapter: WsgiAdapter, request: Request) -> Response:
     environ = request.wsgi_environ()
     adapter._apply_mount_prefix(environ)
     if adapter._inherit_state and request.state:
-        inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+        inherited = {key: value for key, value in request.state.items() if key not in EXCLUDED_STATE_KEYS}
         if inherited:
             environ["vertebra.state"] = inherited
     loop = asyncio.get_running_loop()
@@ -318,7 +318,7 @@ async def drive_rsgi_mount(adapter: RsgiAdapter, request: Request) -> Response:
         root_path=adapter._mount_prefix,
     )
     if adapter._inherit_state and request.state:
-        inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+        inherited = {key: value for key, value in request.state.items() if key not in EXCLUDED_STATE_KEYS}
         if inherited:
             scope = _RsgiScopeProxy(scope, inherited)
     task = _start_eager_task(_drive_rsgi(adapter._target, scope, protocol))

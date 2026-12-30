@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "MemoryQueueBackend",
+    "NackMixin",
     "OracleQueueBackend",
     "PostgreSQLQueueBackend",
     "QueueBackend",
@@ -114,7 +115,41 @@ def cas_delete_fenced_record(
     return ring.cas_record(rec_key, raw, None)
 
 
-class SharedQueueBackend:
+class NackMixin:
+    """Shared ``nack`` wrapper delegating to ``nack_with_status``."""
+
+    __slots__ = ()
+
+    if TYPE_CHECKING:
+
+        async def nack_with_status(
+            self,
+            envelope: TaskEnvelope,
+            *,
+            error: Exception | str,
+            delay_seconds: float | None = None,
+            send_to_dlq: bool = False,
+        ) -> tuple[bool, DeadLetterEntry | None]: ...
+
+    async def nack(
+        self,
+        envelope: TaskEnvelope,
+        *,
+        error: Exception | str,
+        delay_seconds: float | None = None,
+        send_to_dlq: bool = False,
+    ) -> DeadLetterEntry | None:
+        """Negatively acknowledge a task envelope and return any dead-letter entry."""
+        _, entry = await self.nack_with_status(
+            envelope,
+            error=error,
+            delay_seconds=delay_seconds,
+            send_to_dlq=send_to_dlq,
+        )
+        return entry
+
+
+class SharedQueueBackend(NackMixin):
     """First-party shared-memory queue backend backed by Rust SharedQueue."""
 
     __slots__ = (
@@ -526,23 +561,6 @@ class SharedQueueBackend:
         if not has_delay:
             self._emit_wakeup()
         return True
-
-    async def nack(
-        self,
-        envelope: TaskEnvelope,
-        *,
-        error: Exception | str,
-        delay_seconds: float | None = None,
-        send_to_dlq: bool = False,
-    ) -> DeadLetterEntry | None:
-        """Negatively acknowledge task with fenced CAS, routing to DLQ or retry."""
-        _, entry = await self.nack_with_status(
-            envelope,
-            error=error,
-            delay_seconds=delay_seconds,
-            send_to_dlq=send_to_dlq,
-        )
-        return entry
 
     async def nack_with_status(
         self,

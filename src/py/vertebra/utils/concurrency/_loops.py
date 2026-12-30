@@ -25,6 +25,7 @@ __all__ = (
     "register_loop_backend",
     "resolve_loop_backend",
     "run_async",
+    "running_loop_or_none",
     "should_start_eagerly",
     "unregister_loop_backend",
 )
@@ -202,6 +203,14 @@ def run_async[T](
         debug=debug,
         loop_factory=lambda: create_event_loop(backend, quarantined_modules=quarantined_modules),
     )
+
+
+def running_loop_or_none() -> asyncio.AbstractEventLoop | None:
+    """Return the active thread's running event loop, or ``None`` if no loop is running."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 def should_start_eagerly(coro: Any, eager_start: bool | None) -> bool:

@@ -11,7 +11,7 @@ import click
 import msgspec
 
 from vertebra.build import BuildConfig, BuildOrchestrator
-from vertebra.cli.banner.renderer import render_banner
+from vertebra.cli.banner import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.launch import (
     ServerLaunchEnv,

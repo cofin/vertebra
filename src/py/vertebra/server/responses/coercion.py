@@ -35,13 +35,13 @@ from vertebra.server.dispatch.exceptions import (
     prepare_response_coercer,
 )
 from vertebra.server.responses.background import (
+    DirectSubmitFromBoxCallback,
     apply_background_overrides,
     await_stream_then_background,
     await_with_completion,
     invoke_on_complete,
     is_queued_background_task,
     notify_direct_submit_async,
-    notify_direct_submit_from_box,
     run_after_special_dispatch,
     run_background_tasks_async,
     run_background_tasks_sync,
@@ -261,9 +261,7 @@ def dispatch_sync_native_result(
             raw_batch.clear()
         if effective_ctx.before_send:
             status_box = [direct_submit_status(raw, status)]
-            direct_complete: Callable[[], None] | None = functools.partial(
-                notify_direct_submit_from_box, effective_ctx, request, status_box
-            )
+            direct_complete: Callable[[], None] | None = DirectSubmitFromBoxCallback(effective_ctx, request, status_box)
             on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
             before_send_ctx: ExceptionDispatchContext | None = effective_ctx
             hook_request: Request | None = request

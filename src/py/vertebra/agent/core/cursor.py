@@ -15,12 +15,27 @@ from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCExc
 
 __all__ = [
     "CursorPage",
+    "decode_b64url",
     "decode_cursor",
+    "encode_b64url",
     "encode_cursor",
     "paginate_sequence",
 ]
 
 MAX_CURSOR_LENGTH: int = 64
+
+
+def encode_b64url(data: bytes) -> str:
+    """Encode ``data`` using unpadded URL-safe Base64 ASCII."""
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def decode_b64url(value: str, *, validate: bool = True) -> bytes:
+    """Decode a URL-safe Base64 string with optional stripped ``=`` padding."""
+    padded = value + "=" * (-len(value) % 4)
+    if validate:
+        return base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
 class CursorPage[T](msgspec.Struct, frozen=True, kw_only=True):
@@ -40,7 +55,7 @@ def encode_cursor(offset: int) -> str:
         msg = f"Offset must be an integer between 0 and {sys.maxsize}: {offset!r}"
         raise ValueError(msg)
     raw = f"offset:{offset}".encode("ascii")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return encode_b64url(raw)
 
 
 def decode_cursor(cursor: object) -> int:
@@ -62,9 +77,8 @@ def decode_cursor(cursor: object) -> int:
         error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor encoding")
         raise JSONRPCException(error)
 
-    padded = cursor + "=" * (-len(cursor) % 4)
     try:
-        raw_bytes = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+        raw_bytes = decode_b64url(cursor, validate=True)
         raw = raw_bytes.decode("ascii")
     except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
         error = JSONRPCError(code=INVALID_PARAMS, message="Invalid cursor encoding")

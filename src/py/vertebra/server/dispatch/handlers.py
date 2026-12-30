@@ -97,10 +97,89 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
 __all__ = (
+    "EXCLUDED_STATE_KEYS",
     "HandlerSpec",
+    "build_request_from_scope",
+    "clone_request_for_path",
     "compile_handler_spec",
     "compile_handler_table",
+    "copy_request_state",
 )
+
+EXCLUDED_STATE_KEYS: Final[frozenset[str]] = frozenset({"_vertebra_mount_matched", "root_path"})
+
+
+def copy_request_state(
+    source: Mapping[str, Any] | None,
+    target: dict[str, Any],
+    *,
+    excluded: frozenset[str] = EXCLUDED_STATE_KEYS,
+) -> None:
+    """Copy request state entries into ``target``, omitting keys listed in ``excluded``."""
+    if not source:
+        return
+    target.update({key: value for key, value in source.items() if key not in excluded})
+
+
+def clone_request_for_path(
+    request: Request,
+    path: str,
+    *,
+    handler_id: int,
+    app: Any = None,
+    path_params: dict[str, Any] | None = None,
+    inherit_state: bool = True,
+    root_path: str = "",
+) -> Request:
+    """Build a child ``Request`` carrying ``path`` and inherited headers, client, and state."""
+    raw_query = request.raw_query
+    target = f"{path}?{raw_query.decode('latin-1')}" if raw_query else path
+    child = Request.from_parts(
+        request.method,
+        target,
+        body=request.body,
+        request_id=request.request_id,
+        handler_id=handler_id,
+        headers=request.headers.asgi_items(),
+        tls=request.scheme == "https",
+        path_params=path_params,
+        app=app,
+        client=request.client,
+        http_version=request.http_version,
+    )
+    if inherit_state:
+        copy_request_state(request.state, child.state)
+    if root_path:
+        child.state["root_path"] = root_path
+    return child
+
+
+def build_request_from_scope(
+    scope: Mapping[str, Any],
+    path: str,
+    *,
+    handler_id: int = 0,
+    path_params: dict[str, Any] | None = None,
+    app: Any = None,
+    excluded_state_keys: frozenset[str] = EXCLUDED_STATE_KEYS,
+) -> Request:
+    """Build a handshake ``Request`` from an ASGI scope and copy allowed scope state."""
+    query = bytes(scope.get("query_string") or b"").decode("latin-1")
+    client = scope.get("client")
+    request = Request.from_parts(
+        "GET",
+        f"{path}?{query}" if query else path,
+        headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
+        handler_id=handler_id,
+        tls=scope.get("scheme") == "wss",
+        path_params=path_params,
+        app=app,
+        client=(str(client[0]), int(client[1])) if client else None,
+    )
+    scope_state = scope.get("state")
+    if isinstance(scope_state, Mapping) and scope_state:
+        copy_request_state(scope_state, request.state, excluded=excluded_state_keys)
+    return request
 
 
 class HandlerSpec(msgspec.Struct, frozen=True):
@@ -1803,6 +1882,230 @@ async def _execute_guarded_miss_async(
     return await _call_handler_for_cached_async(plan, args, offload_to_thread=plan.resolved_sync_to_thread)
 
 
+def _build_guarded_cached_sync_spec(
+    plan: CompiledHandlerPlan,
+    memory_backend: Any,
+    memory_state: Any,
+    *,
+    content_type: ResponseContentType,
+    exception_context: ExceptionDispatchContext | None,
+    type_encoders: Any,
+    build_seeds: SeedBuilder,
+    pre_guard: Any,
+    post_guard: Any,
+    inertia_cls: Any,
+    inertia_sync_mw: Any,
+    key_builder: Any,
+    response_filter: Any,
+    expiration: Any,
+    default_expiration: Any,
+) -> HandlerSpec:
+    guards = plan.guard_plans
+    registry = plan.route_registry
+    app_ctx = plan.bound_app_ctx
+    req_idx = plan.req_scope_index
+    has_req_scope = plan.has_req_scope
+    capture = plan.capture_response_status
+    status_code = plan.status_code
+    guard_fallback_ctx = app_ctx if registry is not None else None
+
+    def _lookup_and_run_sync(
+        request: Request,
+        validated: Any,
+        cached_path: Any,
+        req_ctx: DIContext | None,
+    ) -> tuple[Any, str | None, bytes | None, int | timedelta | None]:
+        key = key_builder(request)
+        raw_cached = memory_backend._get_sync(key)
+        if raw_cached is not None:
+            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+            if cached_resp is not None:
+                if capture and req_ctx is not None:
+                    req_ctx.response_status = cached_resp.status
+                return cached_resp, None, None, None
+            try:
+                memory_state.delete(key)
+            except Exception:
+                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        post_validated = post_guard(request, validated, cached_path, req_ctx)
+        raw = _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
+        if inertia_cls is not None and isinstance(raw, inertia_cls):
+            raw = inertia_sync_mw.process(request, raw)
+        result, payload, ttl = _prepare_cache_write(
+            raw,
+            request,
+            status_code=status_code,
+            content_type=content_type,
+            type_encoders=type_encoders,
+            response_filter=response_filter,
+            expiration=expiration,
+            default_expiration=default_expiration,
+        )
+        if capture and req_ctx is not None:
+            req_ctx.response_status = direct_submit_status(result, status_code)
+        return result, key, payload, ttl
+
+    def _invoke_cached_sync(request: Request) -> Any:
+        validated, cached_path = pre_guard(request)
+        if has_req_scope and registry is not None and req_idx is not None:
+            with DIContext._create_fast(
+                registry,
+                "request",
+                req_idx,
+                parent=app_ctx,
+                seeds=build_seeds(request),
+                request_params=validated,
+            ) as req_ctx:
+                enforce_guards_sync(guards, request, req_ctx, validated, app_ctx)
+                result, key, payload, ttl = _lookup_and_run_sync(request, validated, cached_path, req_ctx)
+        else:
+            enforce_guards_sync(guards, request, guard_fallback_ctx, validated, app_ctx)
+            result, key, payload, ttl = _lookup_and_run_sync(request, validated, cached_path, None)
+        if key is not None and payload is not None:
+            memory_state.set(key, payload, ttl_seconds(ttl) if ttl is not None else None)
+        return result
+
+    return HandlerSpec(
+        has_params=plan.has_params,
+        is_async=False,
+        param_names=plan.params,
+        invoker=name_invoker(_invoke_cached_sync, "_invoke_cached_sync"),
+        sync_to_thread=plan.resolved_sync_to_thread,
+        status_code=status_code,
+        exception_context=exception_context,
+        content_type=content_type,
+    )
+
+
+def _build_guarded_cached_threaded_spec(
+    plan: CompiledHandlerPlan,
+    route_cache: CompiledRouteCache,
+    *,
+    content_type: ResponseContentType,
+    exception_context: ExceptionDispatchContext | None,
+    type_encoders: Any,
+    build_seeds: SeedBuilder,
+    pre_guard: Any,
+    post_guard: Any,
+    inertia_cls: Any,
+    inertia_sync_mw: Any,
+    inertia_async_mw: Any,
+    inertia_is_async: bool,
+) -> HandlerSpec:
+    guards = plan.guard_plans
+    registry = plan.route_registry
+    app_ctx = plan.bound_app_ctx
+    req_idx = plan.req_scope_index
+    has_req_scope = plan.has_req_scope
+    capture = plan.capture_response_status
+    status_code = plan.status_code
+    guard_fallback_ctx = app_ctx if registry is not None else None
+    config = route_cache.config
+    store = route_cache.store
+    expiration = route_cache.expiration
+    key_builder = route_cache.key_builder
+    response_filter = config.cache_response_filter
+    default_expiration = config.default_expiration
+
+    def _run_threaded_guards(request: Request) -> tuple[Any, Any]:
+        validated, cached_path = pre_guard(request)
+        enforce_guards_sync(guards, request, guard_fallback_ctx, validated, app_ctx)
+        return validated, cached_path
+
+    def _execute_miss(
+        request: Request,
+        validated: Any,
+        cached_path: Any,
+        req_ctx: DIContext | None,
+    ) -> tuple[Any, bytes | None, int | timedelta | None]:
+        post_validated = post_guard(request, validated, cached_path, req_ctx)
+        raw = _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
+        if inertia_cls is not None and not inertia_is_async and isinstance(raw, inertia_cls):
+            raw = inertia_sync_mw.process(request, raw)
+        if inertia_is_async and inertia_cls is not None and isinstance(raw, inertia_cls):
+            if capture and req_ctx is not None:
+                req_ctx.response_status = direct_submit_status(raw, status_code)
+            return raw, None, None
+        result, payload, ttl = _prepare_cache_write(
+            raw,
+            request,
+            status_code=status_code,
+            content_type=content_type,
+            type_encoders=type_encoders,
+            response_filter=response_filter,
+            expiration=expiration,
+            default_expiration=default_expiration,
+        )
+        if capture and req_ctx is not None:
+            req_ctx.response_status = direct_submit_status(result, status_code)
+        return result, payload, ttl
+
+    def _run_threaded_miss(
+        request: Request,
+        validated: Any,
+        cached_path: Any,
+    ) -> tuple[Any, bytes | None, int | timedelta | None]:
+        if has_req_scope and registry is not None and req_idx is not None:
+            with DIContext._create_fast(
+                registry,
+                "request",
+                req_idx,
+                parent=app_ctx,
+                seeds=build_seeds(request),
+                request_params=validated,
+            ) as req_ctx:
+                return _execute_miss(request, validated, cached_path, req_ctx)
+        return _execute_miss(request, validated, cached_path, None)
+
+    async def _invoke_cached_threaded(request: Request) -> Any:
+        loop = asyncio.get_running_loop()
+        executor = get_worker_executor()
+        validated, cached_path = await loop.run_in_executor(
+            executor,
+            _bind_context_call(_run_threaded_guards, request),
+        )
+        key = key_builder(request)
+        raw_cached = await store.get(key)
+        if raw_cached is not None:
+            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
+            if cached_resp is not None:
+                return cached_resp
+            try:
+                await store.delete(key)
+            except Exception:
+                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        result, payload, ttl = await loop.run_in_executor(
+            executor,
+            _bind_context_call(_run_threaded_miss, request, validated, cached_path),
+        )
+        if inertia_is_async and inertia_cls is not None and isinstance(result, inertia_cls):
+            raw = await inertia_async_mw.process(request, result)
+            result, payload, ttl = _prepare_cache_write(
+                raw,
+                request,
+                status_code=status_code,
+                content_type=content_type,
+                type_encoders=type_encoders,
+                response_filter=response_filter,
+                expiration=expiration,
+                default_expiration=default_expiration,
+            )
+        if payload is not None:
+            await store.set(key, payload, expires_in=ttl)
+        return result
+
+    return HandlerSpec(
+        has_params=plan.has_params,
+        is_async=True,
+        param_names=plan.params,
+        invoker=name_invoker(_invoke_cached_threaded, "_invoke_cached_async"),
+        sync_to_thread=False,
+        status_code=status_code,
+        exception_context=exception_context,
+        content_type=content_type,
+    )
+
+
 def _compile_guarded_cached_spec(
     plan: CompiledHandlerPlan,
     route_cache: CompiledRouteCache,
@@ -1818,7 +2121,6 @@ def _compile_guarded_cached_spec(
     app_ctx = plan.bound_app_ctx
     req_idx = plan.req_scope_index
     has_req_scope = plan.has_req_scope
-    guards_need_req_scope = plan.guards_need_req_scope
     capture = plan.capture_response_status
     status_code = plan.status_code
     type_encoders = exception_context.type_encoders if exception_context is not None else None
@@ -1843,179 +2145,38 @@ def _compile_guarded_cached_spec(
     sync_memory = None if (plan.effective_is_async or inertia_is_async) else _resolve_sync_memory_store(store)
     if sync_memory is not None:
         memory_backend, memory_state = sync_memory
-
-        def _lookup_and_run_sync(
-            request: Request,
-            validated: Any,
-            cached_path: Any,
-            req_ctx: DIContext | None,
-        ) -> tuple[Any, str | None, bytes | None, int | timedelta | None]:
-            key = key_builder(request)
-            raw_cached = memory_backend._get_sync(key)
-            if raw_cached is not None:
-                cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-                if cached_resp is not None:
-                    if capture and req_ctx is not None:
-                        req_ctx.response_status = cached_resp.status
-                    return cached_resp, None, None, None
-                try:
-                    memory_state.delete(key)
-                except Exception:
-                    _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
-            post_validated = post_guard(request, validated, cached_path, req_ctx)
-            raw = _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
-            if inertia_cls is not None and isinstance(raw, inertia_cls):
-                raw = inertia_sync_mw.process(request, raw)
-            result, payload, ttl = _prepare_cache_write(
-                raw,
-                request,
-                status_code=status_code,
-                content_type=content_type,
-                type_encoders=type_encoders,
-                response_filter=response_filter,
-                expiration=expiration,
-                default_expiration=default_expiration,
-            )
-            if capture and req_ctx is not None:
-                req_ctx.response_status = direct_submit_status(result, status_code)
-            return result, key, payload, ttl
-
-        def _invoke_cached_sync(request: Request) -> Any:
-            validated, cached_path = pre_guard(request)
-            if has_req_scope and registry is not None and req_idx is not None:
-                with DIContext._create_fast(
-                    registry,
-                    "request",
-                    req_idx,
-                    parent=app_ctx,
-                    seeds=build_seeds(request),
-                    request_params=validated,
-                ) as req_ctx:
-                    enforce_guards_sync(guards, request, req_ctx, validated, app_ctx)
-                    result, key, payload, ttl = _lookup_and_run_sync(request, validated, cached_path, req_ctx)
-            else:
-                enforce_guards_sync(guards, request, guard_fallback_ctx, validated, app_ctx)
-                result, key, payload, ttl = _lookup_and_run_sync(request, validated, cached_path, None)
-            if key is not None and payload is not None:
-                memory_state.set(key, payload, ttl_seconds(ttl) if ttl is not None else None)
-            return result
-
-        return HandlerSpec(
-            has_params=plan.has_params,
-            is_async=False,
-            param_names=plan.params,
-            invoker=name_invoker(_invoke_cached_sync, "_invoke_cached_sync"),
-            sync_to_thread=plan.resolved_sync_to_thread,
-            status_code=status_code,
-            exception_context=exception_context,
+        return _build_guarded_cached_sync_spec(
+            plan,
+            memory_backend,
+            memory_state,
             content_type=content_type,
+            exception_context=exception_context,
+            type_encoders=type_encoders,
+            build_seeds=build_seeds,
+            pre_guard=pre_guard,
+            post_guard=post_guard,
+            inertia_cls=inertia_cls,
+            inertia_sync_mw=inertia_sync_mw,
+            key_builder=key_builder,
+            response_filter=response_filter,
+            expiration=expiration,
+            default_expiration=default_expiration,
         )
 
-    if plan.resolved_sync_to_thread and not guards_need_req_scope:
-
-        def _run_threaded_guards(request: Request) -> tuple[Any, Any]:
-            validated, cached_path = pre_guard(request)
-            enforce_guards_sync(guards, request, guard_fallback_ctx, validated, app_ctx)
-            return validated, cached_path
-
-        def _run_threaded_miss(
-            request: Request,
-            validated: Any,
-            cached_path: Any,
-        ) -> tuple[Any, bytes | None, int | timedelta | None]:
-            if has_req_scope and registry is not None and req_idx is not None:
-                with DIContext._create_fast(
-                    registry,
-                    "request",
-                    req_idx,
-                    parent=app_ctx,
-                    seeds=build_seeds(request),
-                    request_params=validated,
-                ) as req_ctx:
-                    post_validated = post_guard(request, validated, cached_path, req_ctx)
-                    raw = _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
-                    if inertia_cls is not None and not inertia_is_async and isinstance(raw, inertia_cls):
-                        raw = inertia_sync_mw.process(request, raw)
-                    if inertia_is_async and inertia_cls is not None and isinstance(raw, inertia_cls):
-                        if capture:
-                            req_ctx.response_status = direct_submit_status(raw, status_code)
-                        return raw, None, None
-                    result, payload, ttl = _prepare_cache_write(
-                        raw,
-                        request,
-                        status_code=status_code,
-                        content_type=content_type,
-                        type_encoders=type_encoders,
-                        response_filter=response_filter,
-                        expiration=expiration,
-                        default_expiration=default_expiration,
-                    )
-                    if capture:
-                        req_ctx.response_status = direct_submit_status(result, status_code)
-                    return result, payload, ttl
-            post_validated = post_guard(request, validated, cached_path, None)
-            raw = _execute_guarded_miss_sync(plan, request, post_validated, None, build_seeds)
-            if inertia_cls is not None and not inertia_is_async and isinstance(raw, inertia_cls):
-                raw = inertia_sync_mw.process(request, raw)
-            if inertia_is_async and inertia_cls is not None and isinstance(raw, inertia_cls):
-                return raw, None, None
-            return _prepare_cache_write(
-                raw,
-                request,
-                status_code=status_code,
-                content_type=content_type,
-                type_encoders=type_encoders,
-                response_filter=response_filter,
-                expiration=expiration,
-                default_expiration=default_expiration,
-            )
-
-        async def _invoke_cached_threaded(request: Request) -> Any:
-            loop = asyncio.get_running_loop()
-            executor = get_worker_executor()
-            validated, cached_path = await loop.run_in_executor(
-                executor,
-                _bind_context_call(_run_threaded_guards, request),
-            )
-            key = key_builder(request)
-            raw_cached = await store.get(key)
-            if raw_cached is not None:
-                cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-                if cached_resp is not None:
-                    return cached_resp
-                try:
-                    await store.delete(key)
-                except Exception:
-                    _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
-            result, payload, ttl = await loop.run_in_executor(
-                executor,
-                _bind_context_call(_run_threaded_miss, request, validated, cached_path),
-            )
-            if inertia_is_async and inertia_cls is not None and isinstance(result, inertia_cls):
-                raw = await inertia_async_mw.process(request, result)
-                result, payload, ttl = _prepare_cache_write(
-                    raw,
-                    request,
-                    status_code=status_code,
-                    content_type=content_type,
-                    type_encoders=type_encoders,
-                    response_filter=response_filter,
-                    expiration=expiration,
-                    default_expiration=default_expiration,
-                )
-            if payload is not None:
-                await store.set(key, payload, expires_in=ttl)
-            return result
-
-        return HandlerSpec(
-            has_params=plan.has_params,
-            is_async=True,
-            param_names=plan.params,
-            invoker=name_invoker(_invoke_cached_threaded, "_invoke_cached_async"),
-            sync_to_thread=False,
-            status_code=status_code,
-            exception_context=exception_context,
+    if plan.resolved_sync_to_thread and not plan.guards_need_req_scope:
+        return _build_guarded_cached_threaded_spec(
+            plan,
+            route_cache,
             content_type=content_type,
+            exception_context=exception_context,
+            type_encoders=type_encoders,
+            build_seeds=build_seeds,
+            pre_guard=pre_guard,
+            post_guard=post_guard,
+            inertia_cls=inertia_cls,
+            inertia_sync_mw=inertia_sync_mw,
+            inertia_async_mw=inertia_async_mw,
+            inertia_is_async=inertia_is_async,
         )
 
     async def _lookup_and_run_async(

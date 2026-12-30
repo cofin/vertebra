@@ -118,6 +118,165 @@ class ReviewSetupValidator:
                 issues.append(ReviewIssue("bundles", rel_file, line_no, f"relative link '{target}' does not resolve"))
         return issues
 
+    def _check_bundle_markdown_hygiene(
+        self,
+        bundle_md: Path,
+        index_file: Path,
+        reserved_names: set[str],
+    ) -> list[ReviewIssue]:
+        issues: list[ReviewIssue] = []
+        rel_bundle_md = str(bundle_md.relative_to(self.repo_root))
+        if bundle_md.name == "index.md":
+            doc = MarkdownDocument.parse(bundle_md)
+            issues.extend(self._check_relative_links(bundle_md, doc))
+            if bundle_md == index_file and doc.frontmatter.get("okf_version") != "0.3":
+                issues.append(
+                    ReviewIssue("bundles", rel_bundle_md, 1, "bundles root index.md missing 'okf_version: \"0.3\"'")
+                )
+        raw_lines = bundle_md.read_text(encoding="utf-8").splitlines()
+        has_frontmatter = bool(raw_lines and raw_lines[0].strip() == "---")
+        if bundle_md != index_file and bundle_md.name in reserved_names and has_frontmatter:
+            issues.append(
+                ReviewIssue(
+                    "bundles",
+                    rel_bundle_md,
+                    1,
+                    f"reserved file '{bundle_md.name}' must not carry YAML frontmatter",
+                )
+            )
+        body_start_idx = 0
+        if has_frontmatter:
+            for line_idx in range(1, len(raw_lines)):
+                if raw_lines[line_idx].strip() == "---":
+                    body_start_idx = line_idx + 1
+                    break
+        in_fence = False
+        fence_marker = ""
+        for offset, line in enumerate(raw_lines[body_start_idx:], start=body_start_idx + 1):
+            stripped = line.strip()
+            if stripped.startswith(("```", "~~~")):
+                marker = stripped[:3]
+                if not in_fence:
+                    in_fence = True
+                    fence_marker = marker
+                elif marker == fence_marker:
+                    in_fence = False
+                continue
+            if not in_fence and stripped == "---":
+                issues.append(
+                    ReviewIssue(
+                        "bundles",
+                        rel_bundle_md,
+                        offset,
+                        "standalone '---' horizontal rule is forbidden in bundle markdown body",
+                    )
+                )
+        return issues
+
+    def _check_bundle_specs(self, specs_dir: Path, reserved_names: set[str]) -> list[ReviewIssue]:
+        issues: list[ReviewIssue] = []
+        if not specs_dir.exists():
+            return issues
+        for md_file in sorted(specs_dir.rglob("*.md")):
+            if md_file.name in reserved_names:
+                continue
+            rel_spec = str(md_file.relative_to(self.repo_root))
+            doc = MarkdownDocument.parse(md_file)
+            if md_file.name == "spec.md" and md_file.parent.parent == specs_dir:
+                state_val = doc.frontmatter.get("state") or doc.frontmatter.get("status")
+                if state_val == "completed":
+                    issues.append(
+                        ReviewIssue(
+                            "bundles",
+                            rel_spec,
+                            1,
+                            "resident spec has 'state: completed' (specs must be archived on completion)",
+                        )
+                    )
+            for commit_key in ("plan_commit", "baseline_commit", "last_verified_commit"):
+                if commit_key in doc.frontmatter:
+                    sha_issue = self._validate_commit_sha(
+                        doc.frontmatter.get(commit_key),
+                        rel_spec,
+                        commit_key,
+                    )
+                    if sha_issue is not None:
+                        issues.append(sha_issue)
+        return issues
+
+    def _check_bundle_content_doc(
+        self,
+        bundles_root: Path,
+        md_path: Path,
+        max_truth: int,
+        tag_slug_re: re.Pattern[str],
+    ) -> list[ReviewIssue]:
+        issues: list[ReviewIssue] = []
+        rel_file = str(md_path.relative_to(self.repo_root))
+        doc = MarkdownDocument.parse(md_path)
+
+        if len(doc.truth_lines) > max_truth:
+            truth_line_no = doc.truth_span[0] if doc.truth_span else 1
+            issues.append(
+                ReviewIssue(
+                    "bundles",
+                    rel_file,
+                    truth_line_no,
+                    f"truth block line count ({len(doc.truth_lines)}) exceeds max_truth_lines ({max_truth})",
+                )
+            )
+        for field_name in ("type", "title", "description"):
+            val = doc.frontmatter.get(field_name)
+            if not val or not str(val).strip():
+                issues.append(ReviewIssue("bundles", rel_file, 1, f"missing frontmatter '{field_name}'"))
+
+        status = doc.frontmatter.get("status")
+        if status not in ("draft", "stable", "deprecated"):
+            issues.append(
+                ReviewIssue(
+                    "bundles",
+                    rel_file,
+                    1,
+                    f"invalid status '{status}', must be draft, stable, or deprecated",
+                )
+            )
+
+        tags = doc.frontmatter.get("tags")
+        if isinstance(tags, list):
+            issues.extend(
+                ReviewIssue("bundles", rel_file, 1, f"tag '{tag}' must be a lowercase slug")
+                for tag in tags
+                if not tag_slug_re.match(str(tag))
+            )
+
+        verified = doc.frontmatter.get("verified")
+        if isinstance(verified, list):
+            for ver_entry in verified:
+                if isinstance(ver_entry, dict) and "commit" in ver_entry:
+                    sha_issue = self._validate_commit_sha(ver_entry.get("commit"), rel_file, "verified.commit")
+                    if sha_issue is not None:
+                        issues.append(sha_issue)
+
+        sources = doc.frontmatter.get("sources")
+        if isinstance(sources, list):
+            for src_entry in sources:
+                res_val: str | None = None
+                if isinstance(src_entry, dict):
+                    raw_res = src_entry.get("resource")
+                    if isinstance(raw_res, str):
+                        res_val = raw_res
+                elif isinstance(src_entry, str) and src_entry.startswith("resource:"):
+                    res_val = src_entry.split(":", 1)[1].strip()
+                if res_val:
+                    resolved_source = self._resolve_source_path(bundles_root, md_path, res_val)
+                    if resolved_source is not None and not resolved_source.exists():
+                        issues.append(
+                            ReviewIssue("bundles", rel_file, 1, f"source resource '{res_val}' does not exist")
+                        )
+
+        issues.extend(self._check_relative_links(md_path, doc))
+        return issues
+
     def _check_bundles(self) -> list[ReviewIssue]:
         """Validate OKF v0.3 frontmatter, truth budgets, commit SHAs, and absence of completed top-level specs."""
         issues: list[ReviewIssue] = []
@@ -128,86 +287,13 @@ class ReviewSetupValidator:
         policy = self._manifest.policy if self._manifest else ValidationPolicy()
         max_truth = policy.max_truth_lines
         reserved_names = set(policy.okf_reserved) if policy.okf_reserved else {"index.md", "log.md"}
-
         index_file = bundles_root / "index.md"
         for bundle_md in sorted(bundles_root.rglob("*.md")):
-            rel_bundle_md = str(bundle_md.relative_to(self.repo_root))
-            if bundle_md.name == "index.md":
-                doc = MarkdownDocument.parse(bundle_md)
-                issues.extend(self._check_relative_links(bundle_md, doc))
-                if bundle_md == index_file and doc.frontmatter.get("okf_version") != "0.3":
-                    issues.append(
-                        ReviewIssue("bundles", rel_bundle_md, 1, "bundles root index.md missing 'okf_version: \"0.3\"'")
-                    )
-            raw_lines = bundle_md.read_text(encoding="utf-8").splitlines()
-            has_frontmatter = bool(raw_lines and raw_lines[0].strip() == "---")
-            if bundle_md != index_file and bundle_md.name in reserved_names and has_frontmatter:
-                issues.append(
-                    ReviewIssue(
-                        "bundles",
-                        rel_bundle_md,
-                        1,
-                        f"reserved file '{bundle_md.name}' must not carry YAML frontmatter",
-                    )
-                )
-            body_start_idx = 0
-            if has_frontmatter:
-                for line_idx in range(1, len(raw_lines)):
-                    if raw_lines[line_idx].strip() == "---":
-                        body_start_idx = line_idx + 1
-                        break
-            in_fence = False
-            fence_marker = ""
-            for offset, line in enumerate(raw_lines[body_start_idx:], start=body_start_idx + 1):
-                stripped = line.strip()
-                if stripped.startswith(("```", "~~~")):
-                    marker = stripped[:3]
-                    if not in_fence:
-                        in_fence = True
-                        fence_marker = marker
-                    elif marker == fence_marker:
-                        in_fence = False
-                    continue
-                if not in_fence and stripped == "---":
-                    issues.append(
-                        ReviewIssue(
-                            "bundles",
-                            rel_bundle_md,
-                            offset,
-                            "standalone '---' horizontal rule is forbidden in bundle markdown body",
-                        )
-                    )
+            issues.extend(self._check_bundle_markdown_hygiene(bundle_md, index_file, reserved_names))
 
-        specs_dir = bundles_root / "specs"
-        if specs_dir.exists():
-            for md_file in sorted(specs_dir.rglob("*.md")):
-                if md_file.name in reserved_names:
-                    continue
-                rel_spec = str(md_file.relative_to(self.repo_root))
-                doc = MarkdownDocument.parse(md_file)
-                if md_file.name == "spec.md" and md_file.parent.parent == specs_dir:
-                    state_val = doc.frontmatter.get("state") or doc.frontmatter.get("status")
-                    if state_val == "completed":
-                        issues.append(
-                            ReviewIssue(
-                                "bundles",
-                                rel_spec,
-                                1,
-                                "resident spec has 'state: completed' (specs must be archived on completion)",
-                            )
-                        )
-                for commit_key in ("plan_commit", "baseline_commit", "last_verified_commit"):
-                    if commit_key in doc.frontmatter:
-                        sha_issue = self._validate_commit_sha(
-                            doc.frontmatter.get(commit_key),
-                            rel_spec,
-                            commit_key,
-                        )
-                        if sha_issue is not None:
-                            issues.append(sha_issue)
+        issues.extend(self._check_bundle_specs(bundles_root / "specs", reserved_names))
 
         tag_slug_re = re.compile(r"^[a-z0-9-]+$")
-
         for subdir_name in ("knowledge", "product"):
             target_dir = bundles_root / subdir_name
             if not target_dir.exists():
@@ -215,91 +301,7 @@ class ReviewSetupValidator:
             for md_path in sorted(target_dir.rglob("*.md")):
                 if md_path.name in reserved_names:
                     continue
-                rel_file = str(md_path.relative_to(self.repo_root))
-                doc = MarkdownDocument.parse(md_path)
-
-                if len(doc.truth_lines) > max_truth:
-                    truth_line_no = doc.truth_span[0] if doc.truth_span else 1
-                    issues.append(
-                        ReviewIssue(
-                            "bundles",
-                            rel_file,
-                            truth_line_no,
-                            f"truth block line count ({len(doc.truth_lines)}) exceeds max_truth_lines ({max_truth})",
-                        )
-                    )
-
-                doc_type = doc.frontmatter.get("type")
-                if not doc_type or not str(doc_type).strip():
-                    issues.append(ReviewIssue("bundles", rel_file, 1, "missing frontmatter 'type'"))
-
-                title = doc.frontmatter.get("title")
-                if not title or not str(title).strip():
-                    issues.append(ReviewIssue("bundles", rel_file, 1, "missing frontmatter 'title'"))
-
-                desc = doc.frontmatter.get("description")
-                if not desc or not str(desc).strip():
-                    issues.append(ReviewIssue("bundles", rel_file, 1, "missing frontmatter 'description'"))
-
-                status = doc.frontmatter.get("status")
-                if status not in ("draft", "stable", "deprecated"):
-                    issues.append(
-                        ReviewIssue(
-                            "bundles",
-                            rel_file,
-                            1,
-                            f"invalid status '{status}', must be draft, stable, or deprecated",
-                        )
-                    )
-
-                tags = doc.frontmatter.get("tags")
-                if isinstance(tags, list):
-                    issues.extend(
-                        ReviewIssue(
-                            "bundles",
-                            rel_file,
-                            1,
-                            f"tag '{tag}' must be a lowercase slug",
-                        )
-                        for tag in tags
-                        if not tag_slug_re.match(str(tag))
-                    )
-
-                verified = doc.frontmatter.get("verified")
-                if isinstance(verified, list):
-                    for ver_entry in verified:
-                        if isinstance(ver_entry, dict) and "commit" in ver_entry:
-                            sha_issue = self._validate_commit_sha(
-                                ver_entry.get("commit"),
-                                rel_file,
-                                "verified.commit",
-                            )
-                            if sha_issue is not None:
-                                issues.append(sha_issue)
-
-                sources = doc.frontmatter.get("sources")
-                if isinstance(sources, list):
-                    for src_entry in sources:
-                        res_val: str | None = None
-                        if isinstance(src_entry, dict):
-                            raw_res = src_entry.get("resource")
-                            if isinstance(raw_res, str):
-                                res_val = raw_res
-                        elif isinstance(src_entry, str) and src_entry.startswith("resource:"):
-                            res_val = src_entry.split(":", 1)[1].strip()
-                        if res_val:
-                            resolved_source = self._resolve_source_path(bundles_root, md_path, res_val)
-                            if resolved_source is not None and not resolved_source.exists():
-                                issues.append(
-                                    ReviewIssue(
-                                        "bundles",
-                                        rel_file,
-                                        1,
-                                        f"source resource '{res_val}' does not exist",
-                                    )
-                                )
-
-                issues.extend(self._check_relative_links(md_path, doc))
+                issues.extend(self._check_bundle_content_doc(bundles_root, md_path, max_truth, tag_slug_re))
 
         return issues
 

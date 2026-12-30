@@ -6,12 +6,12 @@ import hashlib
 import inspect
 import threading
 import typing
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from typing import Any, ClassVar, Self, cast, overload
 
 import msgspec
 
-from vertebra.build.codegen._emitter import SchemaEmitter, format_ts_property_key, unwrap_annotated
+from vertebra.build.codegen._emitter import STREAM_ORIGINS, SchemaEmitter, format_ts_property_key, unwrap_annotated
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -394,18 +394,6 @@ class ProcedureClientGenerator(SchemaEmitter):
         return self._ts_gen._type_ref(node)
 
 
-_STREAM_RETURN_ORIGINS: frozenset[Any] = frozenset(
-    {
-        AsyncIterator,
-        AsyncIterable,
-        AsyncGenerator,
-        typing.AsyncIterator,
-        typing.AsyncIterable,
-        typing.AsyncGenerator,
-    }
-)
-
-
 def _resolve_procedure_return_node(
     fn: Callable[..., Any],
     extracted: TypeNode,
@@ -425,7 +413,7 @@ def _resolve_procedure_return_node(
     while typing.get_origin(cursor) is typing.Annotated:
         args = typing.get_args(cursor)
         cursor = args[0] if args else None
-    if typing.get_origin(cursor) in _STREAM_RETURN_ORIGINS:
+    if typing.get_origin(cursor) in STREAM_ORIGINS:
         args = typing.get_args(cursor)
         item_ann = args[0] if args else Any
         return StreamType(item=extractor.from_hint(item_ann))

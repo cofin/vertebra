@@ -167,6 +167,146 @@ class SubscriptionHandlers(CoreBase):
                 )
             )
 
+    def _validate_listen_id_list(
+        self,
+        raw_values: Any,
+        *,
+        invalid_status: int,
+        invalid_message: str,
+        limit_message: str,
+        frame_id: str | int | None,
+        allow_none: bool = True,
+    ) -> MCPHttpResponse | None:
+        if allow_none and raw_values is None:
+            return None
+        if not isinstance(raw_values, list) or any(not isinstance(item, str) or not item for item in raw_values):
+            return self._jsonrpc_http_error(
+                status=invalid_status,
+                code=INVALID_PARAMS,
+                message=invalid_message,
+                req_id=frame_id,
+            )
+        if len(raw_values) > self.config.max_subscriptions_per_session:
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message=limit_message,
+                req_id=frame_id,
+            )
+        return None
+
+    async def _resolve_listen_task_ids(
+        self,
+        task_ids: list[str] | None,
+        task_binding: Any,
+        context: AgentContext,
+        frame_id: str | int | None,
+    ) -> list[str] | MCPHttpResponse:
+        if not task_ids:
+            return []
+        if task_binding is not None and not task_binding.accepts(
+            MCP_PROTOCOL_VERSION, self._client_capabilities(context)
+        ):
+            return self._jsonrpc_http_error(
+                status=400,
+                code=-32021,
+                message="Missing required client capability",
+                req_id=frame_id,
+                data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
+            )
+        caller_owner = self.caller_owner(context)
+        validated_task_ids: list[str] = []
+        for task_id in dict.fromkeys(task_ids):
+            try:
+                await self.task_store.get(task_id, caller_owner)
+            except TaskLookupError:
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=INVALID_PARAMS,
+                    message="Task not found",
+                    req_id=frame_id,
+                )
+            validated_task_ids.append(task_id)
+        return validated_task_ids
+
+    async def _filter_authorized_listen_uris(
+        self,
+        raw_uris: list[str],
+        *,
+        scopes: Any,
+        context: AgentContext,
+        seen_uris: set[str],
+        max_subs: int,
+    ) -> list[str]:
+        accepted: list[str] = []
+        for uri in dict.fromkeys(raw_uris):
+            if any(uri not in scope.resources for scope in scopes):
+                continue
+            if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
+                continue
+            try:
+                await self._authorize_subscription(uri, context)
+            except JSONRPCException:
+                continue
+            if len(seen_uris) >= max_subs and uri not in seen_uris:
+                break
+            seen_uris.add(uri)
+            accepted.append(uri)
+        return accepted
+
+    def _claim_listen_event_subscriptions(
+        self,
+        raw_event_subs: list[str] | None,
+        *,
+        owner_id: str | None,
+        stream_id: str,
+        frame_id: str | int | None,
+    ) -> "list[EventPushRegistration] | MCPHttpResponse":
+        if raw_event_subs is None:
+            return []
+        event_sub_regs: list[EventPushRegistration] = []
+        with self._event_subscriptions_lock:
+            for sub_id in dict.fromkeys(raw_event_subs):
+                reg = self._event_subscriptions.get(sub_id)
+                if reg is None or reg.owner_id != owner_id or reg.stream_id is not None or reg.closed:
+                    for claimed in event_sub_regs:
+                        if claimed.stream_id == stream_id:
+                            claimed.stream_id = None
+                    return self._jsonrpc_http_error(
+                        status=400,
+                        code=INVALID_PARAMS,
+                        message="Unknown or unavailable event subscription",
+                        req_id=frame_id,
+                    )
+                reg.stream_id = stream_id
+                event_sub_regs.append(reg)
+        return event_sub_regs
+
+    def _confirm_listen_event_subscriptions(
+        self,
+        event_sub_regs: "list[EventPushRegistration]",
+        *,
+        stream_id: str,
+        frame_id: str | int | None,
+    ) -> bool:
+        with self._event_subscriptions_lock:
+            still_active = all(
+                self._event_subscriptions.get(reg.subscription_id) is reg
+                and not reg.closed
+                and reg.stream_id == stream_id
+                for reg in event_sub_regs
+            )
+            if still_active:
+                for reg in event_sub_regs:
+                    reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
+                    reg.stateless = True
+                    reg.terminate_on_stream = False
+            else:
+                for reg in event_sub_regs:
+                    if reg.stream_id == stream_id:
+                        reg.stream_id = None
+        return still_active
+
     async def _handle_subscriptions_listen(
         self,
         *,
@@ -184,81 +324,57 @@ class SubscriptionHandlers(CoreBase):
             )
         max_subs = self.config.max_subscriptions_per_session
         task_ids = notifications.get("taskIds")
-        if task_ids is not None and (
-            not isinstance(task_ids, list) or any(not isinstance(task_id, str) or not task_id for task_id in task_ids)
-        ):
-            return self._jsonrpc_http_error(
-                status=200, code=INVALID_PARAMS, message="taskIds must be a list of task identifiers", req_id=frame_id
-            )
-        if task_ids is not None and len(task_ids) > max_subs:
-            return self._jsonrpc_http_error(
-                status=400,
-                code=INVALID_PARAMS,
-                message=f"taskIds exceeds max_subscriptions_per_session ({max_subs})",
-                req_id=frame_id,
-            )
-        validated_task_ids: list[str] = []
+        task_error = self._validate_listen_id_list(
+            task_ids,
+            invalid_status=200,
+            invalid_message="taskIds must be a list of task identifiers",
+            limit_message=f"taskIds exceeds max_subscriptions_per_session ({max_subs})",
+            frame_id=frame_id,
+        )
+        if task_error is not None:
+            return task_error
         task_binding = self._bindings.binding_for_method("tasks/get", MCP_PROTOCOL_VERSION)
-        if task_ids:
-            if task_binding is not None and not task_binding.accepts(
-                MCP_PROTOCOL_VERSION, self._client_capabilities(context)
-            ):
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=-32021,
-                    message="Missing required client capability",
-                    req_id=frame_id,
-                    data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
-                )
-            caller_owner = self.caller_owner(context)
-            for task_id in dict.fromkeys(task_ids):
-                try:
-                    await self.task_store.get(task_id, caller_owner)
-                except TaskLookupError:
-                    return self._jsonrpc_http_error(
-                        status=400,
-                        code=INVALID_PARAMS,
-                        message="Task not found",
-                        req_id=frame_id,
-                    )
-                validated_task_ids.append(task_id)
+        task_result = await self._resolve_listen_task_ids(task_ids, task_binding, context, frame_id)
+        if isinstance(task_result, MCPHttpResponse):
+            return task_result
+        validated_task_ids = task_result
+
         if any(key in notifications and not isinstance(notifications[key], bool) for key in _LISTEN_FILTERS):
             return self._jsonrpc_http_error(
                 status=200, code=INVALID_PARAMS, message="Invalid list change notification filter", req_id=frame_id
             )
         raw_resource_uris = notifications.get("resourceUris")
-        if raw_resource_uris is not None:
-            if not isinstance(raw_resource_uris, list) or any(
-                not isinstance(uri, str) or not uri for uri in raw_resource_uris
-            ):
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message="resourceUris must be a list of URI strings",
-                    req_id=frame_id,
-                )
-            if len(raw_resource_uris) > max_subs:
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message=f"resourceUris exceeds max_subscriptions_per_session ({max_subs})",
-                    req_id=frame_id,
-                )
+        resource_uri_error = self._validate_listen_id_list(
+            raw_resource_uris,
+            invalid_status=400,
+            invalid_message="resourceUris must be a list of URI strings",
+            limit_message=f"resourceUris exceeds max_subscriptions_per_session ({max_subs})",
+            frame_id=frame_id,
+        )
+        if resource_uri_error is not None:
+            return resource_uri_error
         raw_uris = notifications.get("resourceSubscriptions", [])
-        if not isinstance(raw_uris, list) or any(not isinstance(uri, str) or not uri for uri in raw_uris):
-            return self._jsonrpc_http_error(
-                status=200,
-                code=INVALID_PARAMS,
-                message="resourceSubscriptions must be a list of URI strings",
-                req_id=frame_id,
-            )
-        if len(raw_uris) > max_subs:
-            return self._jsonrpc_http_error(
-                status=400,
-                code=INVALID_PARAMS,
-                message=f"resourceSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
-                req_id=frame_id,
-            )
+        raw_uri_error = self._validate_listen_id_list(
+            raw_uris,
+            invalid_status=200,
+            invalid_message="resourceSubscriptions must be a list of URI strings",
+            limit_message=f"resourceSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
+            frame_id=frame_id,
+            allow_none=False,
+        )
+        if raw_uri_error is not None:
+            return raw_uri_error
+        raw_event_subs = notifications.get("eventSubscriptions")
+        event_sub_error = self._validate_listen_id_list(
+            raw_event_subs,
+            invalid_status=400,
+            invalid_message="eventSubscriptions must be a list of subscription identifiers",
+            limit_message=f"eventSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
+            frame_id=frame_id,
+        )
+        if event_sub_error is not None:
+            return event_sub_error
+
         try:
             scopes = self._catalog_scopes(params, context)
         except JSONRPCException as exc:
@@ -270,87 +386,42 @@ class SubscriptionHandlers(CoreBase):
                 req_id=frame_id,
             )
 
-        acknowledged: dict[str, Any] = {}
-        for key, kind in _LISTEN_FILTERS.items():
-            if notifications.get(key) and self._is_family_enabled(kind):
-                acknowledged[key] = True
+        acknowledged: dict[str, Any] = {
+            key: True
+            for key, kind in _LISTEN_FILTERS.items()
+            if notifications.get(key) and self._is_family_enabled(kind)
+        }
         subscribed_task_ids: list[str] = []
         if validated_task_ids and task_binding is None:
             subscribed_task_ids = validated_task_ids
             acknowledged["taskIds"] = subscribed_task_ids
+
         resource_uris: list[str] = []
         explicit_resource_uris: list[str] = []
         if self.config.resources_enabled and self.config.resource_subscriptions:
-            for uri in dict.fromkeys(raw_uris):
-                if any(uri not in scope.resources for scope in scopes):
-                    continue
-                if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
-                    continue
-                try:
-                    await self._authorize_subscription(uri, context)
-                except JSONRPCException:
-                    continue
-                if len(resource_uris) >= max_subs:
-                    break
-                resource_uris.append(uri)
+            seen_uris: set[str] = set()
+            resource_uris = await self._filter_authorized_listen_uris(
+                raw_uris, scopes=scopes, context=context, seen_uris=seen_uris, max_subs=max_subs
+            )
             if resource_uris:
                 acknowledged["resourceSubscriptions"] = resource_uris
             if raw_resource_uris is not None:
-                seen_uris = set(resource_uris)
-                for uri in dict.fromkeys(raw_resource_uris):
-                    if any(uri not in scope.resources for scope in scopes):
-                        continue
-                    if not uri.startswith("skill://") and not self._is_resolvable_resource_uri(uri):
-                        continue
-                    try:
-                        await self._authorize_subscription(uri, context)
-                    except JSONRPCException:
-                        continue
-                    if len(seen_uris) >= max_subs and uri not in seen_uris:
-                        break
-                    seen_uris.add(uri)
-                    explicit_resource_uris.append(uri)
+                explicit_resource_uris = await self._filter_authorized_listen_uris(
+                    raw_resource_uris, scopes=scopes, context=context, seen_uris=seen_uris, max_subs=max_subs
+                )
                 if explicit_resource_uris:
                     acknowledged["resourceUris"] = explicit_resource_uris
 
         stream_id = f"listen-{secrets.token_hex(12)}"
         owner_id = self.caller_owner(context)
-        raw_event_subs = notifications.get("eventSubscriptions")
-        event_sub_regs: list[EventPushRegistration] = []
-        if raw_event_subs is not None:
-            if not isinstance(raw_event_subs, list) or any(
-                not isinstance(sub_id, str) or not sub_id for sub_id in raw_event_subs
-            ):
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message="eventSubscriptions must be a list of subscription identifiers",
-                    req_id=frame_id,
-                )
-            if len(raw_event_subs) > max_subs:
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message=f"eventSubscriptions exceeds max_subscriptions_per_session ({max_subs})",
-                    req_id=frame_id,
-                )
-            with self._event_subscriptions_lock:
-                for sub_id in dict.fromkeys(raw_event_subs):
-                    reg = self._event_subscriptions.get(sub_id)
-                    if reg is None or reg.owner_id != owner_id or reg.stream_id is not None or reg.closed:
-                        for claimed in event_sub_regs:
-                            if claimed.stream_id == stream_id:
-                                claimed.stream_id = None
-                        return self._jsonrpc_http_error(
-                            status=400,
-                            code=INVALID_PARAMS,
-                            message="Unknown or unavailable event subscription",
-                            req_id=frame_id,
-                        )
-                    reg.stream_id = stream_id
-                    event_sub_regs.append(reg)
-            if event_sub_regs:
-                acknowledged["eventSubscriptions"] = [reg.subscription_id for reg in event_sub_regs]
+        claimed_result = self._claim_listen_event_subscriptions(
+            raw_event_subs, owner_id=owner_id, stream_id=stream_id, frame_id=frame_id
+        )
+        if isinstance(claimed_result, MCPHttpResponse):
+            return claimed_result
+        event_sub_regs = claimed_result
+        if event_sub_regs:
+            acknowledged["eventSubscriptions"] = [reg.subscription_id for reg in event_sub_regs]
 
         try:
             first = self._make_sse_frame(
@@ -379,31 +450,16 @@ class SubscriptionHandlers(CoreBase):
         except BaseException:
             self._release_event_stream_claims(event_sub_regs, stream_id)
             raise
-        if event_sub_regs:
-            with self._event_subscriptions_lock:
-                still_active = all(
-                    self._event_subscriptions.get(reg.subscription_id) is reg
-                    and not reg.closed
-                    and reg.stream_id == stream_id
-                    for reg in event_sub_regs
-                )
-                if still_active:
-                    for reg in event_sub_regs:
-                        reg.sse_meta_id = frame_id if frame_id is not None else reg.subscription_id
-                        reg.stateless = True
-                        reg.terminate_on_stream = False
-                else:
-                    for reg in event_sub_regs:
-                        if reg.stream_id == stream_id:
-                            reg.stream_id = None
-            if not still_active:
-                await self._discard_attached_stream(stream_id, stream)
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_PARAMS,
-                    message="Unknown or unavailable event subscription",
-                    req_id=frame_id,
-                )
+        if event_sub_regs and not self._confirm_listen_event_subscriptions(
+            event_sub_regs, stream_id=stream_id, frame_id=frame_id
+        ):
+            await self._discard_attached_stream(stream_id, stream)
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_PARAMS,
+                message="Unknown or unavailable event subscription",
+                req_id=frame_id,
+            )
         listen_reg = ListenRegistration(
             subscription_id=frame_id,
             stream_id=stream_id,

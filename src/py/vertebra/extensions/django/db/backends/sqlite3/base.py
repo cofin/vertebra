@@ -61,7 +61,4 @@ class DatabaseWrapper(DatabaseWrapperMixin, DjangoSQLiteDatabaseWrapper):
     def create_cursor(self, name: str | None = None) -> Any:
         """Create and return a DBAPI cursor from the active connection."""
         _ = name
-        if self.connection is None:
-            msg = "Database connection is not open"
-            raise self.Database.InterfaceError(msg)
-        return self.connection.cursor()
+        return self._open_cursor()

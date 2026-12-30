@@ -12,12 +12,14 @@ import msgspec
 
 from vertebra.framework.auth.accounts.models import DEFAULT_TOKEN_ATTEMPTS, PurposeTokenGenerationError, TokenPurpose
 from vertebra.framework.email.base import EmailMessage
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import decode_b64url as decode_b64url
-from vertebra.framework.security.revocation import encode_b64url as encode_b64url
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
-from vertebra.framework.security.revocation import read_entropy
-from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
+from vertebra.framework.security.primitives import (
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    is_strict_text,
+    read_entropy,
+    valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (

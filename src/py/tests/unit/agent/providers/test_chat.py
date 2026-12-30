@@ -15,7 +15,7 @@ from vertebra._vertebra import AsyncHttpClient, ProviderHttpError
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool, ToolCall, ToolResult
-from vertebra.agent.providers._history import WireHistoryMemo
+from vertebra.agent.providers._http import WireHistoryMemo
 from vertebra.agent.providers.anthropic import AnthropicProvider
 from vertebra.agent.providers.chat import ChatProfile, OpenAICompatibleProvider, OpenRouterProvider
 from vertebra.agent.providers.ollama import OllamaProvider

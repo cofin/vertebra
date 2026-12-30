@@ -1,19 +1,20 @@
 """Native Vertebra AlchemyPlugin implementing InitPlugin, CLIPlugin, and OpenAPISchemaPlugin."""
 
 import copy
-import inspect
 import logging
 import threading
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin
 
-from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
+from vertebra.di import DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.extensions.alchemy.config import (
     AlchemyConfig,
     AsyncAlchemyConfig,
     SyncAlchemyConfig,
 )
 from vertebra.extensions.alchemy.exceptions import create_repository_exception_handler
+from vertebra.extensions.session_helpers import make_type_alias
+from vertebra.extensions.session_helpers import route_requires_session_teardown as check_route_requires_session_teardown
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_string
@@ -182,7 +183,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                 engine_type: type[Any] = AsyncEngine if is_async else Engine
                 app_config.dependencies.setdefault(
                     engine_type,
-                    _make_type_alias(cfg.engine_dependency_key, engine_type, scope="app"),
+                    make_type_alias(cfg.engine_dependency_key, engine_type, scope="app"),
                 )
 
             _register_session(cfg.session_dependency_key, _make_session_provider(cfg))
@@ -190,7 +191,7 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
                 session_type: type[Any] = AsyncSession if is_async else Session
                 _register_session(
                     session_type,
-                    _make_type_alias(cfg.session_dependency_key, session_type, scope="request"),
+                    make_type_alias(cfg.session_dependency_key, session_type, scope="request"),
                 )
 
         self._session_dependency_keys = frozenset(session_keys)
@@ -215,25 +216,12 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
         has_di_context: bool = False,
     ) -> bool:
         """Check at startup whether a route can acquire an Alchemy session directly or through DI."""
-        if has_di_context:
-            return True
-        if registry is None:
-            return False
-        plans = registry.plans
-        pending = list(direct_keys)
-        visited: set[DependencyKey] = set()
-        while pending:
-            key = pending.pop()
-            if key in visited:
-                continue
-            visited.add(key)
-            plan = plans.get(key)
-            if plan is None:
-                continue
-            if key in self._session_dependency_keys or plan.is_subgraph_context_aware:
-                return True
-            pending.extend(dep_key for _, dep_key in plan.dep_params)
-        return False
+        return check_route_requires_session_teardown(
+            registry,
+            direct_keys,
+            self._session_dependency_keys,
+            has_di_context=has_di_context,
+        )
 
     def is_plugin_supported_field(self, field_definition: Any) -> bool:
         """Return True when ``field_definition`` resolves to ``FileObject``."""
@@ -379,40 +367,6 @@ def _make_engine_provider(cfg: AlchemyConfig) -> Provider:
         scope="app",
         sync_to_thread=False,
         return_type=engine_type,
-    )
-
-
-def _make_type_alias(
-    dependency_key: str,
-    target_type: type[Any],
-    *,
-    scope: Literal["app", "request"],
-) -> Provider:
-    """Create a type-keyed DI provider delegating to ``dependency_key`` at ``scope``."""
-    annotation: Any = Annotated[target_type, Dependency(key=dependency_key)]
-
-    def _provide_by_type(value: Any) -> Any:
-        return value
-
-    sig = inspect.Signature(
-        parameters=[
-            inspect.Parameter(
-                name="value",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-        ],
-        return_annotation=target_type,
-    )
-    _provide_by_type.__name__ = f"provide_{target_type.__name__}"
-    _provide_by_type.__annotations__ = {"value": annotation, "return": target_type}
-    return Provider(
-        fn=_provide_by_type,
-        key=target_type,
-        scope=scope,
-        sync_to_thread=False,
-        signature=sig,
-        return_type=target_type,
     )
 
 

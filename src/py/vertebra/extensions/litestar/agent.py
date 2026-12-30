@@ -166,255 +166,275 @@ def _mount_litestar_routes(plugin: AgentPlugin, route_handlers: list[Any], *, ap
     occupied = route_paths(route_handlers)
     litestar_mcp_plugins = _litestar_plugins(app_config, "LitestarMCP")
 
-    srv = plugin.mcp_service
-    handler = plugin.mcp_http_handler
-    if srv is not None and handler is not None:
-        endpoint_path = normalized_path(srv.config.path)
-        delegated = [
-            mcp_plugin
-            for mcp_plugin in litestar_mcp_plugins
-            if normalized_path(mcp_plugin.config.base_path) == endpoint_path
-        ]
-        if len(delegated) > 1:
-            raise ValueError(f"Multiple LitestarMCP plugins claim {endpoint_path}")
-        upstream = delegated[0] if delegated else None
-        if upstream is None and endpoint_path in occupied:
-            raise ValueError(f"AgentPlugin MCP route conflicts with an existing Litestar route at {endpoint_path}")
-        if upstream is not None:
-            if handler.bindings.authorization is not None or handler.bindings.server_card is not None:
-                raise ValueError(
-                    "AgentPlugin MCP authorization and Server Card require ownership of the configured MCP route"
-                )
-            bind_skill_sources(upstream)
-
-        def _litestar_document_response(
-            document: "DiscoveryDocument", request: "LitestarRequest[Any, Any, Any]"
-        ) -> "LitestarResponse[bytes]":
-            status, headers, body = document.response(request.method, request.headers.get("if-none-match", ""))
-            return cast(
-                "LitestarResponse[bytes]",
-                litestar_mod.Response(content=body, status_code=status, headers=headers),
-            )
-
-        def _litestar_mcp_metadata(
-            request: "LitestarRequest[Any, Any, Any]",
-        ) -> "LitestarResponse[bytes]":
-            response = handler.metadata_response(
-                request.method, request.url.path.rstrip("/"), request.headers.get("if-none-match", "")
-            )
-            return cast(
-                "LitestarResponse[bytes]",
-                litestar_mod.Response(content=response.body, status_code=response.status, headers=response.headers),
-            )
-
-        for path in handler.metadata_paths():
-            if normalized_path(path) in occupied:
-                raise ValueError("MCP metadata requires a distinct Litestar route")
-            route_handlers.append(
-                litestar_mod.route(
-                    path,
-                    http_method=["GET", "HEAD", "OPTIONS"],
-                    include_in_schema=False,
-                    opt={"exclude_from_auth": True},
-                    sync_to_thread=False,
-                    signature_namespace={
-                        "LitestarRequest": litestar_mod.Request,
-                        "LitestarResponse": litestar_mod.Response,
-                    },
-                )(_litestar_mcp_metadata)
-            )
-        descriptors = set(occupied)
-        for mcp_plugin in litestar_mcp_plugins:
-            descriptors.update(route_paths(getattr(mcp_plugin, "_dynamic_handlers", ())))
-        well_known_already_mounted = normalized_path(srv.config.well_known_path) in descriptors
-        if srv.config.expose_well_known and not well_known_already_mounted:
-
-            def _litestar_mcp_well_known(
-                request: "LitestarRequest[Any, Any, Any]",
-            ) -> "LitestarResponse[bytes]":
-                return _litestar_document_response(handler.well_known_document(), request)
-
-            route_handlers.append(
-                mcp_descriptor_handler(upstream, srv.config.well_known_path)
-                if upstream is not None
-                else get_fn(
-                    srv.config.well_known_path,
-                    include_in_schema=False,
-                    opt={"exclude_from_auth": True},
-                    sync_to_thread=False,
-                    signature_namespace={
-                        "LitestarRequest": litestar_mod.Request,
-                        "LitestarResponse": litestar_mod.Response,
-                    },
-                )(_litestar_mcp_well_known)
-            )
-
-        if upstream is None:
-            srv.require_python_streams()
-
-            async def _litestar_mcp_endpoint(
-                request: "LitestarRequest[Any, Any, Any]",
-            ) -> "LitestarResponse[bytes] | Any":
-                raw_headers = LoweredHeaders.from_pairs(request.headers.items())
-                headers: dict[str, str] = dict(raw_headers)
-                context = None
-                if (
-                    request.method != "OPTIONS"
-                    and "host" not in raw_headers.duplicates
-                    and match_allowed_host(raw_headers.get("host"), srv.config.allowed_hosts)
-                    and "origin" not in raw_headers.duplicates
-                    and origin_allowed(raw_headers.get("origin"), raw_headers.get("host"), srv.config.allowed_origins)
-                ):
-                    context = await handler.request_context(
-                        _scope_with_path(request), headers, srv.config.identity_source or plugin.config.identity_source
-                    )
-                    if (
-                        handler.bindings.authorization is not None
-                        and len(request.headers.getall("authorization", [])) > 1
-                    ):
-                        raw_headers = LoweredHeaders.from_pairs(
-                            (k, v) for k, v in request.headers.items() if k.lower() != "authorization"
-                        )
-                mcp_resp = await handler.dispatch(
-                    request.method,
-                    request.scope.get("path", srv.config.path),
-                    raw_headers,
-                    await request.body(),
-                    context,
-                )
-                if mcp_resp.stream is not None:
-                    response_mod = getattr(litestar_mod, "response", None) or import_optional("litestar.response")
-                    stream_cls = getattr(response_mod, "Stream", None) if response_mod is not None else None
-                    if stream_cls is not None:
-                        stream = cast("AsyncIterator[bytes]", mcp_resp.stream)
-
-                        async def _litestar_stream() -> AsyncIterator[bytes]:
-                            try:
-                                async for chunk in stream:
-                                    yield chunk
-                            finally:
-                                await aclose_quietly(stream)
-
-                        return stream_cls(
-                            _litestar_stream(),
-                            status_code=mcp_resp.status,
-                            headers=mcp_resp.headers,
-                            media_type=mcp_resp.headers.get("Content-Type")
-                            or mcp_resp.headers.get("content-type", "text/event-stream"),
-                        )
-                return cast(
-                    "LitestarResponse[bytes]",
-                    litestar_mod.Response(
-                        content=mcp_resp.body,
-                        status_code=mcp_resp.status,
-                        headers=mcp_resp.headers,
-                        media_type=mcp_resp.headers.get("Content-Type")
-                        or mcp_resp.headers.get("content-type", "application/json"),
-                    ),
-                )
-
-            route_handlers.append(
-                litestar_mod.route(
-                    srv.config.path,
-                    http_method=["POST", "GET", "DELETE", "OPTIONS"],
-                    include_in_schema=False,
-                    signature_namespace={
-                        "LitestarRequest": litestar_mod.Request,
-                        "LitestarResponse": litestar_mod.Response,
-                    },
-                )(_litestar_mcp_endpoint)
-            )
-
-        if (
-            srv.config.webmcp is not None
-            and srv.config.webmcp.enabled
-            and normalized_path(srv.config.webmcp.manifest_path) not in occupied
-        ):
-            webmcp_cfg = srv.config.webmcp
-
-            def _litestar_webmcp_well_known(
-                request: "LitestarRequest[Any, Any, Any]",
-            ) -> "LitestarResponse[bytes]":
-                return _litestar_document_response(handler.webmcp_document(), request)
-
-            route_handlers.append(
-                get_fn(
-                    webmcp_cfg.manifest_path,
-                    include_in_schema=False,
-                    opt={"exclude_from_auth": True},
-                    sync_to_thread=False,
-                    signature_namespace={
-                        "LitestarRequest": litestar_mod.Request,
-                        "LitestarResponse": litestar_mod.Response,
-                    },
-                )(_litestar_webmcp_well_known)
-            )
+    if plugin.mcp_service is not None and plugin.mcp_http_handler is not None:
+        _mount_litestar_mcp_routes(plugin, litestar_mod, get_fn, route_handlers, occupied, litestar_mcp_plugins)
 
     if plugin.a2a_service is not None:
         _mount_litestar_a2a(plugin, litestar_mod, app_config)
 
     if plugin.acp_service is not None and plugin.acp_mount is not None:
-        asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
-        if asgi_decorator is not None and callable(asgi_decorator):
-            acp_path = normalized_path(plugin.acp_service.config.path)
-            if acp_path not in occupied:
-                mount_callable = plugin.acp_mount
-
-                async def _litestar_acp_asgi(scope: Any, receive: Any, send: Any) -> None:
-                    await mount_callable(scope, receive, send)
-
-                route_handlers.append(
-                    cast("Any", asgi_decorator)(
-                        acp_path,
-                        is_mount=True,
-                        copy_scope=True,
-                        opt={"exclude_from_auth": True},
-                    )(_litestar_acp_asgi)
-                )
-                shutdown = getattr(app_config, "on_shutdown", None)
-                if isinstance(shutdown, list):
-                    shutdown.append(plugin.acp_service.aclose)
+        mounted = _mount_litestar_asgi_mount(
+            litestar_mod, route_handlers, occupied, plugin.acp_service.config.path, plugin.acp_mount
+        )
+        if mounted:
+            shutdown = getattr(app_config, "on_shutdown", None)
+            if isinstance(shutdown, list):
+                shutdown.append(plugin.acp_service.aclose)
 
     if plugin.live_bridge is not None:
-        live_asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
-        if live_asgi_decorator is not None and callable(live_asgi_decorator):
-            live_path = normalized_path(plugin.live_bridge.config.path)
-            if live_path not in occupied:
-                live_callable = plugin.live_bridge
-
-                async def _litestar_live_asgi(scope: Any, receive: Any, send: Any) -> None:
-                    await live_callable(scope, receive, send)
-
-                route_handlers.append(
-                    cast("Any", live_asgi_decorator)(
-                        live_path,
-                        is_mount=True,
-                        copy_scope=True,
-                        opt={"exclude_from_auth": True},
-                    )(_litestar_live_asgi)
-                )
+        _mount_litestar_asgi_mount(
+            litestar_mod, route_handlers, occupied, plugin.live_bridge.config.path, plugin.live_bridge
+        )
 
     if plugin.bots and plugin.bot_router is not None:
-        post_fn = getattr(litestar_mod, "post", None)
-        if post_fn is not None:
-            bot_router = plugin.bot_router
-            for adapter in plugin.bots:
-                bot_path = normalized_path(adapter.webhook_path)
-                if bot_path in occupied:
-                    raise ValueError(f"AgentPlugin bot route conflicts with an existing Litestar route at {bot_path}")
-                occupied.add(bot_path)
-                route_handlers.append(
-                    post_fn(
-                        adapter.webhook_path,
-                        status_code=200,
-                        include_in_schema=False,
-                        opt={"exclude_from_auth": True},
-                        signature_namespace={
-                            "LitestarRequest": litestar_mod.Request,
-                            "LitestarResponse": litestar_mod.Response,
-                        },
-                    )(_make_litestar_bot_handler(litestar_mod, adapter, bot_router))
+        _mount_litestar_bot_routes(plugin, litestar_mod, route_handlers, occupied)
+
+
+def _litestar_document_response(
+    litestar_mod: Any, document: "DiscoveryDocument", request: "LitestarRequest[Any, Any, Any]"
+) -> "LitestarResponse[bytes]":
+    status, headers, body = document.response(request.method, request.headers.get("if-none-match", ""))
+    return cast(
+        "LitestarResponse[bytes]",
+        litestar_mod.Response(content=body, status_code=status, headers=headers),
+    )
+
+
+def _make_litestar_mcp_endpoint(
+    plugin: AgentPlugin,
+    litestar_mod: Any,
+    srv: Any,
+    handler: Any,
+) -> Callable[["LitestarRequest[Any, Any, Any]"], Awaitable["LitestarResponse[bytes] | Any"]]:
+    async def _litestar_mcp_endpoint(
+        request: "LitestarRequest[Any, Any, Any]",
+    ) -> "LitestarResponse[bytes] | Any":
+        raw_headers = LoweredHeaders.from_pairs(request.headers.items())
+        headers: dict[str, str] = dict(raw_headers)
+        context = None
+        if (
+            request.method != "OPTIONS"
+            and "host" not in raw_headers.duplicates
+            and match_allowed_host(raw_headers.get("host"), srv.config.allowed_hosts)
+            and "origin" not in raw_headers.duplicates
+            and origin_allowed(raw_headers.get("origin"), raw_headers.get("host"), srv.config.allowed_origins)
+        ):
+            context = await handler.request_context(
+                _scope_with_path(request), headers, srv.config.identity_source or plugin.config.identity_source
+            )
+            if handler.bindings.authorization is not None and len(request.headers.getall("authorization", [])) > 1:
+                raw_headers = LoweredHeaders.from_pairs(
+                    (k, v) for k, v in request.headers.items() if k.lower() != "authorization"
                 )
+        mcp_resp = await handler.dispatch(
+            request.method,
+            request.scope.get("path", srv.config.path),
+            raw_headers,
+            await request.body(),
+            context,
+        )
+        if mcp_resp.stream is not None:
+            response_mod = getattr(litestar_mod, "response", None) or import_optional("litestar.response")
+            stream_cls = getattr(response_mod, "Stream", None) if response_mod is not None else None
+            if stream_cls is not None:
+                stream = cast("AsyncIterator[bytes]", mcp_resp.stream)
+
+                async def _litestar_stream() -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in stream:
+                            yield chunk
+                    finally:
+                        await aclose_quietly(stream)
+
+                return stream_cls(
+                    _litestar_stream(),
+                    status_code=mcp_resp.status,
+                    headers=mcp_resp.headers,
+                    media_type=mcp_resp.headers.get("Content-Type")
+                    or mcp_resp.headers.get("content-type", "text/event-stream"),
+                )
+        return cast(
+            "LitestarResponse[bytes]",
+            litestar_mod.Response(
+                content=mcp_resp.body,
+                status_code=mcp_resp.status,
+                headers=mcp_resp.headers,
+                media_type=mcp_resp.headers.get("Content-Type")
+                or mcp_resp.headers.get("content-type", "application/json"),
+            ),
+        )
+
+    return _litestar_mcp_endpoint
+
+
+def _mount_litestar_mcp_routes(
+    plugin: AgentPlugin,
+    litestar_mod: Any,
+    get_fn: Any,
+    route_handlers: list[Any],
+    occupied: set[str],
+    litestar_mcp_plugins: list[Any],
+) -> None:
+    srv = plugin.mcp_service
+    handler = plugin.mcp_http_handler
+    if srv is None or handler is None:
+        return
+    endpoint_path = normalized_path(srv.config.path)
+    delegated = [
+        mcp_plugin
+        for mcp_plugin in litestar_mcp_plugins
+        if normalized_path(mcp_plugin.config.base_path) == endpoint_path
+    ]
+    if len(delegated) > 1:
+        raise ValueError(f"Multiple LitestarMCP plugins claim {endpoint_path}")
+    upstream = delegated[0] if delegated else None
+    if upstream is None and endpoint_path in occupied:
+        raise ValueError(f"AgentPlugin MCP route conflicts with an existing Litestar route at {endpoint_path}")
+    if upstream is not None:
+        if handler.bindings.authorization is not None or handler.bindings.server_card is not None:
+            raise ValueError(
+                "AgentPlugin MCP authorization and Server Card require ownership of the configured MCP route"
+            )
+        bind_skill_sources(upstream)
+
+    sig_ns = {"LitestarRequest": litestar_mod.Request, "LitestarResponse": litestar_mod.Response}
+
+    def _litestar_mcp_metadata(
+        request: "LitestarRequest[Any, Any, Any]",
+    ) -> "LitestarResponse[bytes]":
+        response = handler.metadata_response(
+            request.method, request.url.path.rstrip("/"), request.headers.get("if-none-match", "")
+        )
+        return cast(
+            "LitestarResponse[bytes]",
+            litestar_mod.Response(content=response.body, status_code=response.status, headers=response.headers),
+        )
+
+    for path in handler.metadata_paths():
+        if normalized_path(path) in occupied:
+            raise ValueError("MCP metadata requires a distinct Litestar route")
+        route_handlers.append(
+            litestar_mod.route(
+                path,
+                http_method=["GET", "HEAD", "OPTIONS"],
+                include_in_schema=False,
+                opt={"exclude_from_auth": True},
+                sync_to_thread=False,
+                signature_namespace=sig_ns,
+            )(_litestar_mcp_metadata)
+        )
+
+    descriptors = set(occupied)
+    for mcp_plugin in litestar_mcp_plugins:
+        descriptors.update(route_paths(getattr(mcp_plugin, "_dynamic_handlers", ())))
+    well_known_already_mounted = normalized_path(srv.config.well_known_path) in descriptors
+    if srv.config.expose_well_known and not well_known_already_mounted:
+
+        def _litestar_mcp_well_known(
+            request: "LitestarRequest[Any, Any, Any]",
+        ) -> "LitestarResponse[bytes]":
+            return _litestar_document_response(litestar_mod, handler.well_known_document(), request)
+
+        route_handlers.append(
+            mcp_descriptor_handler(upstream, srv.config.well_known_path)
+            if upstream is not None
+            else get_fn(
+                srv.config.well_known_path,
+                include_in_schema=False,
+                opt={"exclude_from_auth": True},
+                sync_to_thread=False,
+                signature_namespace=sig_ns,
+            )(_litestar_mcp_well_known)
+        )
+
+    if upstream is None:
+        srv.require_python_streams()
+        route_handlers.append(
+            litestar_mod.route(
+                srv.config.path,
+                http_method=["POST", "GET", "DELETE", "OPTIONS"],
+                include_in_schema=False,
+                signature_namespace=sig_ns,
+            )(_make_litestar_mcp_endpoint(plugin, litestar_mod, srv, handler))
+        )
+
+    if (
+        srv.config.webmcp is not None
+        and srv.config.webmcp.enabled
+        and normalized_path(srv.config.webmcp.manifest_path) not in occupied
+    ):
+
+        def _litestar_webmcp_well_known(
+            request: "LitestarRequest[Any, Any, Any]",
+        ) -> "LitestarResponse[bytes]":
+            return _litestar_document_response(litestar_mod, handler.webmcp_document(), request)
+
+        route_handlers.append(
+            get_fn(
+                srv.config.webmcp.manifest_path,
+                include_in_schema=False,
+                opt={"exclude_from_auth": True},
+                sync_to_thread=False,
+                signature_namespace=sig_ns,
+            )(_litestar_webmcp_well_known)
+        )
+
+
+def _mount_litestar_asgi_mount(
+    litestar_mod: Any,
+    route_handlers: list[Any],
+    occupied: set[str],
+    raw_path: str,
+    target_callable: Callable[..., Awaitable[Any]],
+) -> bool:
+    asgi_decorator: Any = getattr(litestar_mod, "asgi", None)
+    if asgi_decorator is None or not callable(asgi_decorator):
+        return False
+    mount_path = normalized_path(raw_path)
+    if mount_path in occupied:
+        return False
+
+    async def _litestar_asgi_mount(scope: Any, receive: Any, send: Any) -> None:
+        await target_callable(scope, receive, send)
+
+    route_handlers.append(
+        cast("Any", asgi_decorator)(
+            mount_path,
+            is_mount=True,
+            copy_scope=True,
+            opt={"exclude_from_auth": True},
+        )(_litestar_asgi_mount)
+    )
+    return True
+
+
+def _mount_litestar_bot_routes(
+    plugin: AgentPlugin,
+    litestar_mod: Any,
+    route_handlers: list[Any],
+    occupied: set[str],
+) -> None:
+    post_fn = getattr(litestar_mod, "post", None)
+    if post_fn is None or plugin.bot_router is None:
+        return
+    bot_router = plugin.bot_router
+    for adapter in plugin.bots:
+        bot_path = normalized_path(adapter.webhook_path)
+        if bot_path in occupied:
+            raise ValueError(f"AgentPlugin bot route conflicts with an existing Litestar route at {bot_path}")
+        occupied.add(bot_path)
+        route_handlers.append(
+            post_fn(
+                adapter.webhook_path,
+                status_code=200,
+                include_in_schema=False,
+                opt={"exclude_from_auth": True},
+                signature_namespace={
+                    "LitestarRequest": litestar_mod.Request,
+                    "LitestarResponse": litestar_mod.Response,
+                },
+            )(_make_litestar_bot_handler(litestar_mod, adapter, bot_router))
+        )
 
 
 def _make_litestar_bot_handler(

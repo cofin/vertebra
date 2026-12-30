@@ -195,10 +195,6 @@ class DIRegistry:
                     self._seeds[key] = provider
 
         for provider in providers:
-            raw_provider: Any = provider
-            if not isinstance(raw_provider, Provider):
-                msg = f"Registry {name!r} providers entries must be Provider instances, got {raw_provider!r}"
-                raise DIRegistrationError(msg)
             self.register(provider)
 
     def __repr__(self) -> str:
@@ -343,14 +339,6 @@ class DIRegistry:
         """Validate the dependency graph, compute predecessors and plans, and freeze the registry."""
         if self._frozen:
             return self
-
-        for key, provider in self._providers.items():
-            if provider.key != key:
-                msg = (
-                    f"Provider key mismatch. Provider {describe_provider(provider)} with key "
-                    f"{format_key(provider.key)} registered for {format_key(key)} in registry {self.name!r}."
-                )
-                raise DIRegistrationError(msg)
 
         bindings_by_key: dict[DependencyKey, tuple[DependencyBinding, ...]] = {}
         dep_params_by_key: dict[DependencyKey, tuple[tuple[str, DependencyKey], ...]] = {}

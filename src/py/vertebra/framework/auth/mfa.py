@@ -34,13 +34,15 @@ from vertebra.framework.security.operations import (
     MFA_TOTP_VERIFY,
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
+from vertebra.framework.security.primitives import (
+    ASCII_CONTROL_LIMIT,
+    ExpiryHeap,
+    aware_utc,
+    encode_b64url,
+    new_event_id,
+    utc_now,
+)
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence
-from vertebra.framework.security.revocation import ASCII_CONTROL_LIMIT as ASCII_CONTROL_LIMIT
-from vertebra.framework.security.revocation import ExpiryHeap
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import encode_b64url as encode_b64url
-from vertebra.framework.security.revocation import new_event_id as new_event_id
-from vertebra.framework.security.revocation import utc_now as utc_now
 from vertebra.framework.store_utils import maybe_await
 from vertebra.typing import ImproperConfigurationError
 

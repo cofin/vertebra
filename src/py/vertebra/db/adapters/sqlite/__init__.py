@@ -5,8 +5,7 @@ from typing import TYPE_CHECKING
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.sqlite.config import SQLiteConfig
-    from vertebra.db.adapters.sqlite.core import SQLiteCore
+    from vertebra.db.adapters.sqlite.config import SQLiteConfig, SQLiteCore
     from vertebra.db.adapters.sqlite.driver import (
         AsyncSQLiteDriver,
         AsyncSQLitePipeline,
@@ -27,7 +26,6 @@ __all__ = (
 
 __lazy_modules__ = [
     "vertebra.db.adapters.sqlite.config",
-    "vertebra.db.adapters.sqlite.core",
     "vertebra.db.adapters.sqlite.driver",
     "vertebra.db.arrow",
 ]
@@ -37,7 +35,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AsyncSQLiteDriver": ("vertebra.db.adapters.sqlite.driver", "AsyncSQLiteDriver"),
     "AsyncSQLitePipeline": ("vertebra.db.adapters.sqlite.driver", "AsyncSQLitePipeline"),
     "SQLiteConfig": ("vertebra.db.adapters.sqlite.config", "SQLiteConfig"),
-    "SQLiteCore": ("vertebra.db.adapters.sqlite.core", "SQLiteCore"),
+    "SQLiteCore": ("vertebra.db.adapters.sqlite.config", "SQLiteCore"),
     "SyncSQLiteDriver": ("vertebra.db.adapters.sqlite.driver", "SyncSQLiteDriver"),
     "SyncSQLitePipeline": ("vertebra.db.adapters.sqlite.driver", "SyncSQLitePipeline"),
 }

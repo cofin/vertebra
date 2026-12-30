@@ -27,17 +27,17 @@ from vertebra.agent.core.validation import (
     require_positive_finite,
     validate_resource_segment,
 )
-from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import (
     DEFAULT_MAX_BUFFERED_BYTES,
     DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_HOPS,
+    BatchStreamMixin,
     ProviderHttpError,
     ProviderTransport,
+    WireHistoryMemo,
     require_tool_call_id,
     stream_batches,
 )
-from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import BinaryPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, ModelDelta
 from vertebra.telemetry.genai import GenAiUsage

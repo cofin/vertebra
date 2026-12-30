@@ -37,6 +37,7 @@ from vertebra.framework.routing.router import (
     Route,
     Router,
     TypeEncodersInput,
+    bind_route_path_converters,
     coerce_responses,
     compile_path_template,
     is_servable_websocket_handler,
@@ -260,6 +261,19 @@ def _route_reaches_mount(route_path: str, mount_prefix: str) -> bool:
 def add_route(app: "Vertebra", route: Route) -> None:
     """Append a single Route definition, bind its DI registry, index its handler, and notify plugins."""
     check_route_collisions(app, (route,))
+    _add_route_unchecked(app, route)
+
+
+def _add_routes_checked(app: "Vertebra", routes: Sequence[Route]) -> None:
+    """Validate collisions once for ``routes``, then bind path converters and register each route."""
+    check_route_collisions(app, routes)
+    converters = app._router._path_converters
+    for route in routes:
+        _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
+
+
+def _add_route_unchecked(app: "Vertebra", route: Route) -> None:
+    """Register a single route after collision checking has already succeeded."""
     is_websocket = route.method == WEBSOCKET_METHOD
     if is_websocket and "request" not in app._dependency_scopes:
         msg = (
@@ -558,9 +572,7 @@ def build_route(
             )
             for method in methods
         ]
-        check_route_collisions(app, routes)
-        for route in routes:
-            app.add_route(route)
+        _add_routes_checked(app, routes)
         return handler
 
     return decorator
@@ -820,8 +832,9 @@ def register_target(app: "Vertebra", target: Any) -> Any:
     if isinstance(target, Router):
         check_route_collisions(app, target.routes)
         app._routers.append(target)
+        converters = app._router._path_converters
         for route in target.routes:
-            app.add_route(route)
+            _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in target.procedures:
             register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
         return target
@@ -840,8 +853,9 @@ def register_target(app: "Vertebra", target: Any) -> Any:
         ctrl_routes = ctrl_cls.get_routes(target)
         check_route_collisions(app, ctrl_routes)
         app._controllers.append(target)
+        converters = app._router._path_converters
         for route in ctrl_routes:
-            app.add_route(route)
+            _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in ctrl_cls.get_procedures(target):
             register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
         return target
@@ -851,8 +865,9 @@ def register_target(app: "Vertebra", target: Any) -> Any:
         ctrl_routes = ctrl_type.get_routes(None)
         check_route_collisions(app, ctrl_routes)
         app._controllers.append(target)
+        converters = app._router._path_converters
         for route in ctrl_routes:
-            app.add_route(route)
+            _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in ctrl_type.get_procedures(None):
             register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
         return target
@@ -860,9 +875,7 @@ def register_target(app: "Vertebra", target: Any) -> Any:
     if callable(target):
         routes = getattr(target, "__vertebra_routes__", None)
         if routes:
-            check_route_collisions(app, routes)
-            for route in routes:
-                app.add_route(route)
+            _add_routes_checked(app, routes)
             return target
 
     provide_session = getattr(target, "provide_session", None)

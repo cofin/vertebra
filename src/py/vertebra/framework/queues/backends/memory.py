@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import msgspec
 
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
+from vertebra.framework.queues.backends.core import NackMixin
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 __all__ = ("MemoryQueueBackend",)
 
 
-class MemoryQueueBackend:
+class MemoryQueueBackend(NackMixin):
     """In-memory reference QueueBackend implementation supporting visibility timeout, introspection, and DLQ."""
 
     __slots__ = (
@@ -320,23 +321,6 @@ class MemoryQueueBackend:
                 metadata=dict(released_env.metadata),
             )
             return True
-
-    async def nack(
-        self,
-        envelope: TaskEnvelope,
-        *,
-        error: Exception | str,
-        delay_seconds: float | None = None,
-        send_to_dlq: bool = False,
-    ) -> DeadLetterEntry | None:
-        """Negatively acknowledge task, routing to DLQ when exhausted or re-enqueuing for retry."""
-        _, entry = await self.nack_with_status(
-            envelope,
-            error=error,
-            delay_seconds=delay_seconds,
-            send_to_dlq=send_to_dlq,
-        )
-        return entry
 
     async def nack_with_status(
         self,

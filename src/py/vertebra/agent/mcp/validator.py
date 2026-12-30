@@ -649,44 +649,15 @@ def _validate_tool_annotations(spec: ToolSpec, findings: list[MCPValidationFindi
         )
 
 
-def _validate_json_schema_2020_12(
-    node: Any,
+def _validate_schema_header_keywords(
+    node: Mapping[str, Any],
     *,
     root: Any,
     subject: str,
     pointer: str,
     require_root_object: bool,
     findings: list[MCPValidationFinding],
-    visited_ids: set[int],
 ) -> None:
-    if isinstance(node, bool):
-        if require_root_object:
-            findings.append(
-                MCPValidationFinding(
-                    code="schema.root_not_object",
-                    severity="error",
-                    subject=subject,
-                    message=f"Tool {subject!r} {pointer} root must be a JSON Schema object with type='object'.",
-                )
-            )
-        return
-
-    if not isinstance(node, Mapping):
-        findings.append(
-            MCPValidationFinding(
-                code="schema.invalid_type",
-                severity="error",
-                subject=subject,
-                message=f"Tool {subject!r} {pointer} must be a JSON Schema mapping, got {type(node).__name__}.",
-            )
-        )
-        return
-
-    node_id = id(node)
-    if node_id in visited_ids:
-        return
-    visited_ids.add(node_id)
-
     if "$schema" in node:
         dialect = node["$schema"]
         if not isinstance(dialect, str) or not dialect.strip():
@@ -799,8 +770,16 @@ def _validate_json_schema_2020_12(
                 )
             )
 
-    _validate_schema_bounds(node, subject=subject, pointer=pointer, findings=findings)
 
+def _validate_schema_subnodes(
+    node: Mapping[str, Any],
+    *,
+    root: Any,
+    subject: str,
+    pointer: str,
+    findings: list[MCPValidationFinding],
+    visited_ids: set[int],
+) -> None:
     properties = node.get("properties")
     if "properties" in node:
         if not isinstance(properties, Mapping):
@@ -962,6 +941,63 @@ def _validate_json_schema_2020_12(
                     findings=findings,
                     visited_ids=visited_ids,
                 )
+
+
+def _validate_json_schema_2020_12(
+    node: Any,
+    *,
+    root: Any,
+    subject: str,
+    pointer: str,
+    require_root_object: bool,
+    findings: list[MCPValidationFinding],
+    visited_ids: set[int],
+) -> None:
+    if isinstance(node, bool):
+        if require_root_object:
+            findings.append(
+                MCPValidationFinding(
+                    code="schema.root_not_object",
+                    severity="error",
+                    subject=subject,
+                    message=f"Tool {subject!r} {pointer} root must be a JSON Schema object with type='object'.",
+                )
+            )
+        return
+
+    if not isinstance(node, Mapping):
+        findings.append(
+            MCPValidationFinding(
+                code="schema.invalid_type",
+                severity="error",
+                subject=subject,
+                message=f"Tool {subject!r} {pointer} must be a JSON Schema mapping, got {type(node).__name__}.",
+            )
+        )
+        return
+
+    node_id = id(node)
+    if node_id in visited_ids:
+        return
+    visited_ids.add(node_id)
+
+    _validate_schema_header_keywords(
+        node,
+        root=root,
+        subject=subject,
+        pointer=pointer,
+        require_root_object=require_root_object,
+        findings=findings,
+    )
+    _validate_schema_bounds(node, subject=subject, pointer=pointer, findings=findings)
+    _validate_schema_subnodes(
+        node,
+        root=root,
+        subject=subject,
+        pointer=pointer,
+        findings=findings,
+        visited_ids=visited_ids,
+    )
 
 
 def _validate_schema_bounds(

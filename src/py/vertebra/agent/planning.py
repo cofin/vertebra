@@ -24,7 +24,7 @@ from vertebra.agent.workflow import (
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
 )
-from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes, schema
 
 __all__ = (
     "WORKFLOW_PLAN_OUTPUT_SCHEMA",
@@ -259,7 +259,7 @@ class WorkflowPlanDraft(msgspec.Struct, frozen=True, kw_only=True, forbid_unknow
     steps: tuple[WorkflowPlanStep, ...]
 
 
-WORKFLOW_PLAN_OUTPUT_SCHEMA: dict[str, Any] = msgspec.json.schema(WorkflowPlanDraft)
+WORKFLOW_PLAN_OUTPUT_SCHEMA: dict[str, Any] = schema(WorkflowPlanDraft)
 
 
 class WorkflowPlanner:

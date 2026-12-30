@@ -733,8 +733,8 @@ class _LitestarConverter:
                 and isinstance(val, ast.Call)
                 and self._is_bound_symbol(val.func, {"DTOConfig"}, ("litestar.dto",))
             ):
-                return extract_dto_config(val, self._index), stmt
-        return extract_dto_config(ast.Call(func=ast.Name(id="DTOConfig"), args=[], keywords=[]), self._index), None
+                return extract_dto_config(val), stmt
+        return extract_dto_config(ast.Call(func=ast.Name(id="DTOConfig"), args=[], keywords=[])), None
 
     def _find_controller_dto_attr(self, node: ast.ClassDef) -> str | None:
         for stmt in node.body:

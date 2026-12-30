@@ -592,6 +592,6 @@ async def select_rows(
 class SyncSelectPort(Protocol):
     """Structural synchronous SQL selection port accepted by `select_rows`."""
 
-    def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:
+    def select(self, sql: str, parameters: Any, /) -> Sequence[Any]:
         """Execute `sql` and return row records."""
         ...
