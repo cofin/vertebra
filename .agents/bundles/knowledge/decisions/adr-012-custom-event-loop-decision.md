@@ -28,7 +28,7 @@ sources:
   resource: repo:src/py/vertebra/utils/concurrency/_loops.py::create_event_loop
   title: Event loop backend discovery and selection
 - id: py-async-bridge
-  resource: repo:src/rs/vertebra-core/src/py_async.rs::TaskAwaitable
+  resource: repo:src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable
   title: Future-free Rust TaskAwaitable and asyncio completion bridge
 - id: blocking-lane
   resource: repo:src/rs/vertebra-core/src/blocking_lane.rs::submit
@@ -72,7 +72,7 @@ The initial release probe measured only one `Future` and one `call_soon` callbac
 Keep external `asyncio` event loops and do not build `proto_loop.rs`, a `proto-loop` Cargo feature, or a `vertebra-loop` PyPI package [^research-dossier]. Instead, remove the measured per-request costs around the loop inside Vertebra's existing crates:
 
 1. **Native request task (`_RequestTask`)**: Drive every native, ASGI, and RSGI request inside a native Rust `_RequestTask` (`RequestTaskScope`) from step one, removing Python task-factory hooks and fixing `asyncio.current_task()` for middleware and cancellation scopes [^request-task].
-2. **Future-free `TaskAwaitable`**: Implement the `asyncio` Future duck-type protocol directly on `TaskAwaitable` in `vertebra-core/src/py_async.rs`, holding outcomes in Rust and resuming `_RequestTask` directly inside `CompletionDrainer` without allocating an `asyncio.Future` per await [^py-async-bridge].
+2. **Future-free `TaskAwaitable`**: Implement the `asyncio` Future duck-type protocol directly on `TaskAwaitable` in `vertebra-core/src/py_async/awaitable.rs`, holding outcomes in Rust and resuming `_RequestTask` directly inside `CompletionDrainer` without allocating an `asyncio.Future` per await [^py-async-bridge].
 3. **Shared `blocking_lane`**: Route SQLite, DuckDB, and Oracle blocking calls through `vertebra-core/src/blocking_lane.rs` (a bounded worker lane respecting `max_blocking_threads` with a short spin-before-park handoff and pre-start cancellation skip) and replace global cancel maps with per-operation atomics [^blocking-lane].
 
 Interleaved release benchmarks against `6c2bf6a16` (concurrency 64, 0 errors) confirm double-digit gains across Python builds without a custom loop [^data-native-bench]:
@@ -109,7 +109,7 @@ Release loop baselines on 2026-12-28 (Python 3.12.16 and 3.15.3t at concurrency 
 
 [^research-dossier]: `.agents/bundles/research/custom_event_loop_20261223.md` — Custom Rust Event Loop vs Runtime Bridge Unification.
 [^concurrency-loops]: `src/py/vertebra/utils/concurrency/_loops.py::create_event_loop` — Event loop backend discovery and selection.
-[^py-async-bridge]: `src/rs/vertebra-core/src/py_async.rs::TaskAwaitable` — Future-free Rust `TaskAwaitable` and asyncio completion bridge.
+[^py-async-bridge]: `src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable` — Future-free Rust `TaskAwaitable` and asyncio completion bridge.
 [^blocking-lane]: `src/rs/vertebra-core/src/blocking_lane.rs::submit` — Shared spin-then-park blocking worker lane for SQLite, DuckDB, and Oracle.
 [^request-task]: `src/rs/vertebra-py/src/asgi/request_task.rs::RequestTask` — Native Rust request task driving batched HTTP requests from step one.
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Optional Driver Wheels and Shared-Memory Ownership.

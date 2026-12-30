@@ -87,8 +87,8 @@ sources:
     resource: repo:src/rs/vertebra-http/src/response/mod.rs
     title: "Rust implementation module (src/rs/vertebra-http/src/response/mod.rs)"
   - id: src-vertebra-core-py-async-rs
-    resource: repo:src/rs/vertebra-core/src/py_async.rs
-    title: "Per-extension Tokio runtime configuration and Future-free TaskAwaitable bridge (src/rs/vertebra-core/src/py_async.rs)"
+    resource: repo:src/rs/vertebra-core/src/py_async/mod.rs
+    title: "Per-extension Tokio runtime configuration and Future-free TaskAwaitable bridge (src/rs/vertebra-core/src/py_async/mod.rs)"
   - id: src-vertebra-core-blocking-lane-rs
     resource: repo:src/rs/vertebra-core/src/blocking_lane.rs::submit
     title: "Shared spin-then-park blocking worker lane (src/rs/vertebra-core/src/blocking_lane.rs)"
@@ -174,7 +174,7 @@ Provenance sources: [^src-cli-run-py], [^src-cli-launch-py], [^src-cli-dev-py], 
 [^src-utils-concurrency-py]: `src/py/vertebra/utils/concurrency/__init__.py` — Python implementation package (src/py/vertebra/utils/concurrency).
 [^src-vertebra-http-src-health-rs]: `src/rs/vertebra-http/src/health.rs` — Rust implementation module (src/rs/vertebra-http/src/health.rs).
 [^src-vertebra-http-src-response-rs]: `src/rs/vertebra-http/src/response/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/response/mod.rs).
-[^src-vertebra-core-py-async-rs]: `src/rs/vertebra-core/src/py_async.rs` — Per-extension Tokio runtime configuration and Future-free `TaskAwaitable` bridge.
+[^src-vertebra-core-py-async-rs]: `src/rs/vertebra-core/src/py_async/mod.rs` — Per-extension Tokio runtime configuration and Future-free `TaskAwaitable` bridge.
 [^src-vertebra-core-blocking-lane-rs]: `src/rs/vertebra-core/src/blocking_lane.rs::submit` — Shared spin-then-park blocking worker lane.
 [^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Embedded `vertebra-server` startup and runtime handle sharing.
 [^src-vertebra-duckdb-src-client-rs]: `src/rs/vertebra-duckdb/src/client.rs` — DuckDB client async context manager.

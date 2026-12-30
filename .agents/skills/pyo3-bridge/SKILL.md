@@ -15,7 +15,7 @@ description: Use when implementing or debugging PyO3 native extension modules, G
 
 # PyO3 Native Bridge & Free-Threaded Runtime (`pyo3-bridge`)
 
-Implementation guide for all 17 PyO3 native extensions (`vertebra._vertebra`, `vertebra.build._native`, `vertebra.storage._native`, and 14 `vertebra.db.adapters.<engine>._native` modules), zero-copy batch dispatch (`AsgiProtocol`, `RsgiScope`, `WsgiInput`), C-API `msgspec` struct hydration (`msgspec_bridge.rs`), and free-threaded Python 3.14t/3.15t concurrency.
+Implementation guide for all 17 PyO3 native extensions (`vertebra._vertebra`, `vertebra.build._native`, `vertebra.storage._native`, and 14 `vertebra.db.adapters.<engine>._native` modules), zero-copy batch dispatch (`AsgiProtocol`, `RsgiScope`, `WsgiInput`), C-API `msgspec` struct hydration (`msgspec_bridge/`), and free-threaded Python 3.14t/3.15t concurrency.
 
 ## Architecture & Domain References
 

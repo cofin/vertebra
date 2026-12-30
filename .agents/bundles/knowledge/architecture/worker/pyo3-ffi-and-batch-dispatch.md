@@ -69,7 +69,7 @@ sources:
   resource: repo:src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink
   title: Native test sink
 - id: cache-dto
-  resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
+  resource: repo:src/rs/vertebra-py/src/msgspec_bridge/dispatch.rs::ColumnPermutationPlan
   title: Decoder lookup and DTO projection
 - id: src-vertebra-py-src-lib-rs
   resource: repo:src/rs/vertebra-py/src/lib.rs
@@ -87,8 +87,8 @@ sources:
   resource: repo:src/rs/vertebra-py/src/response.rs
   title: Rust implementation module (src/rs/vertebra-py/src/response.rs)
 - id: src-vertebra-py-src-msgspec-bridge-rs
-  resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs
-  title: Rust implementation module (src/rs/vertebra-py/src/msgspec_bridge.rs)
+  resource: repo:src/rs/vertebra-py/src/msgspec_bridge/mod.rs
+  title: Rust implementation module (src/rs/vertebra-py/src/msgspec_bridge/mod.rs)
 - id: src-vertebra-py-src-async-bridge-rs
   resource: repo:src/rs/vertebra-py/src/lib.rs
   title: Core ReadyAwaitable, TaskAwaitable, and TaskPanicError bridge
@@ -212,7 +212,7 @@ The native `Router` exposes the same route matcher used at ingress [^router-ffi]
 - `init_transport(mode)` selects the embedded `BatchBridge` (`"inprocess"`) or inherited SHM ring descriptors (`"shm"` on Unix). Use `submit_batch_raw` for unary replies and `submit_stream_frame` for ordered chunks [^wire-submit][^wire-streams].
 - **Async bridge, broker, GCP auth/identity, vectors & text**: [`lib.rs`](../../../../../src/rs/vertebra-py/src/lib.rs)[^src-vertebra-py-src-async-bridge-rs] exports `ReadyAwaitable`, `TaskAwaitable` (implementing the `asyncio` Future duck-type protocol directly in Rust and resuming `RequestTask` without allocating an `asyncio.Future`), and `TaskPanicError`; [`broker.rs`](../../../../../src/rs/vertebra-py/src/broker.rs)[^src-vertebra-py-src-broker-rs] exports `LeaseBroker` (including `wake_seq`, `partition_count`, `record_timeout`, `wait_for_wake_async`), `BrokerAttachServer`, `BrokerAttachClient`, `BrokerEngineRegistry`, `StatementCache`, `SharedCache` (`try_get_inline_with` borrows inline hits without yielding; arena hits and contended entries fall back to detached `get`), `stable_hash64`, and `pubsub_publish`; [`gcp_auth.rs`](../../../../../src/rs/vertebra-py/src/gcp_auth.rs)[^src-vertebra-py-src-gcp-auth-rs] & [`gcp_identity.rs`](../../../../../src/rs/vertebra-py/src/gcp_identity.rs)[^src-vertebra-py-src-gcp-identity-rs] export `SyncGcpTokenCache`, `AsyncGcpTokenCache`, `GcpTokenSnapshot`, `SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, `GcpIdTokenSnapshot`, and `gcp_http2_post_{sync,async}`; [`db/mod.rs`](../../../../../src/rs/vertebra-py/src/db/mod.rs)[^src-py-arrow-cursor] & [`errors.rs`](../../../../../src/rs/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs] export canonical `DatabaseError`/`GoogleCloudError` subclasses, dialers ([`db/dialers.rs`](../../../../../src/rs/vertebra-py/src/db/dialers.rs)), and `ArrowCursor` ([`db/cursor.rs`](../../../../../src/rs/vertebra-py/src/db/cursor.rs) with column-dispatched CPython `PyDateTime` hydration in [`db/arrow_py.rs`](../../../../../src/rs/vertebra-py/src/db/arrow_py.rs)[^src-py-arrow-py]); [`vector.rs`](../../../../../src/rs/vertebra-py/src/vector.rs)[^src-vertebra-py-src-vector-rs] & [`text.rs`](../../../../../src/rs/vertebra-py/src/text.rs)[^src-vertebra-py-src-text-rs] export `VectorView`/`VectorBatchView`/`VectorCache`/`StaticTextEmbedder`, `encode_gemini_embed_grpc_frame`, `encode_gemini_embed_contents_grpc_frame`, `encode_gemini_embed_grpc_response_frame`, `decode_gemini_embed_grpc_frame_to_batch`, and fail-loud `getrandom` UUID/NanoID primitives.
 
-## Snapshot types & C-API zero-copy bridge (`request.rs`, `msgspec_bridge.rs`)
+## Snapshot types & C-API zero-copy bridge (`request.rs`, `msgspec_bridge/`)
 
 - [`RequestBatch`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] and `Request` share `Arc<BatchSnapshot>` without copying payloads; `RequestBatch::has_reserved()` lets workers skip reserved-handler scans in O(1), and `Request.__getbuffer__` pins `slf.as_ptr()` in `PyBuffer_FillInfo` so `memoryview(req)` and `req.body_view` stay valid past `del req`.
 - `Request.decode_with` and `WsgiInput.decode_with` pass a read-only view to the decoder. WSGI advances to EOF before calling Python. A retained slice keeps the original bytes alive, including for gRPC frame payloads. Vectorcall DTO hydration uses `SmallPyArgs` (stack-allocated up to 32 arguments, heap fallback above) and requires distinct string keywords and writable scratch space when using the offset flag.
@@ -239,7 +239,7 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Zero-copy `RequestBatch` and `Request`.
 [^src-vertebra-py-src-headers-rs]: `src/rs/vertebra-py/src/headers.rs` — `Headers` native wrapper.
 [^src-vertebra-py-src-response-rs]: `src/rs/vertebra-py/src/response.rs` — `Response` native wrapper.
-[^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge.rs` — C-API decode, vectorcall & LPM codecs.
+[^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge/mod.rs` — C-API decode, vectorcall & LPM codecs.
 [^src-vertebra-py-src-async-bridge-rs]: `src/rs/vertebra-py/src/lib.rs` — Core `ReadyAwaitable`, `TaskAwaitable`, and `TaskPanicError` bridge.
 [^src-vertebra-py-src-broker-rs]: `src/rs/vertebra-py/src/broker.rs` — Native `LeaseBroker`, `StatementCache`, `SharedCache`, and `pubsub_publish` bindings.
 [^src-vertebra-py-src-gcp-auth-rs]: `src/rs/vertebra-py/src/gcp_auth.rs` — Native GCP token cache & HTTP/2 post.
@@ -283,4 +283,4 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^wsgi-mount]: `src/rs/vertebra-py/src/wsgi/runner/mount.rs::WsgiMountCapture` — WSGI capture and iterator cleanup.
 [^rsgi-mount]: `src/rs/vertebra-py/src/rsgi/mount.rs::RsgiMountProtocol` — RSGI mount response adapter.
 [^sink-capture]: `src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink` — Native test sink.
-[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.
+[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge/dispatch.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.

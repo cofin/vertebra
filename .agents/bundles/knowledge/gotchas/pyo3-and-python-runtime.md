@@ -55,7 +55,7 @@ sources:
     resource: repo:Makefile
     title: Companion extension inventory, build commands and wheel checks
   - id: cache-dto
-    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge/dispatch.rs::ColumnPermutationPlan
     title: Decoder lookup and DTO projection
   - id: raw-types
     resource: repo:src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES
@@ -82,7 +82,7 @@ sources:
     resource: repo:src/rs/vertebra-py/src/asgi/request_task.rs
     title: "RequestTask cyclic GC slots and RequestTaskScope without freelist"
   - id: src-vertebra-py-src-msgspec-bridge-rs
-    resource: repo:src/rs/vertebra-py/src/msgspec_bridge.rs
+    resource: repo:src/rs/vertebra-py/src/msgspec_bridge/mod.rs
     title: "Weakref-keyed decoder caches and CachedCallableBox GC traversal"
   - id: src-vertebra-py-src-rsgi-http-rs
     resource: repo:src/rs/vertebra-py/src/rsgi/http.rs
@@ -148,7 +148,7 @@ sources:
     resource: repo:src/py/vertebra/server/channels.py
     title: "Non-null shared-feed identity and independent output channels"
   - id: src-core-py-async
-    resource: repo:src/rs/vertebra-core/src/py_async.rs
+    resource: repo:src/rs/vertebra-core/src/py_async/mod.rs
     title: "Shared PyO3 Tokio completion bridge with per-extension drainer_attr"
   - id: src-db-arrow-shm
     resource: repo:src/rs/vertebra-db/src/arrow_shm.rs
@@ -192,7 +192,7 @@ sources:
 - Pure-Rust PyO3 integration tests (`cargo nextest` in CI) run without a built `vertebra._vertebra` binary: synthesize `PyModule::new(py, "vertebra.<subpkg>")` in `sys.modules` instead of `py.import("vertebra.<subpkg>")` whenever `<subpkg>/__init__.py` imports `vertebra._vertebra` [^src-storage-it-engine].
 - Pass borrowed `slf.as_ptr()` (never `into_ptr()`) to `PyBuffer_FillInfo`, copy writable (`!readonly()`) or non-contiguous `PyBuffer<u8>` views via `to_vec(py)` before `py.detach`, run `ArrowCursor::read_ipc_from_shm` inside `py.detach`, serialize multi-thread SHM response writes via `ShmResponseLock`, wrap background-thread `Py<PyAny>` handles in `GilSafePyObject`, shut down the worker-scoped `ThreadPoolExecutor` and Rust `WsgiExecutor` (detaching the GIL across joins) on worker exit, keep `_vertebra.pyi` constructors/`Buffer` types synchronized (`stubtest` + `pyright`), run `maturin develop` for `vertebra-py` from repository root without `-m`, and keep `tools/docs/generate_cli_docs.py` `fallback_none_attrs` synchronized with `--only-group doc` builds.
 - Transfer cross-extension Arrow buffers through unregistered `ShmRegion` writers, `vertebra.ShmCapsule` single-claim adoption, and per-extension `vertebra-core::py_async` drainer attributes; gate ordered stream commits with `spawn_rust_db_task_with_attr_and_future` (`ReplicationInFlightGuard` / `ReplicationEventDelivery`) and listener delivery with `spawn_rust_db_task_with_attr_and_cancel` (`PendingDeliveryGuard`) so cancelled futures retire without advancing stream state.
-- `msgspec_bridge.rs` probes a 128-slot thread-local L1 and a shared L2 with 16 `RwLock` shards. Non-weak-referenceable targets use a bounded 256-entry LRU [^cache-dto].
+- `msgspec_bridge/` probes a 128-slot thread-local L1 and a shared L2 with 16 `RwLock` shards. Non-weak-referenceable targets use a bounded 256-entry LRU [^cache-dto].
 - `DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
 <!-- truth: end -->
 
@@ -241,7 +241,7 @@ Each registered route freezes its own route-local `DIRegistry` (`self._di_regist
 ## Cross-extension Arrow capsules and release
 
 - **Unregistered SHM Writers, `ArrowCursor` GIL Detachment & Single Ownership Claim**: Optional extensions have private static maps and must materialize capsule buffers via `write_shm_arrow_region_unregistered` or `ShmArrowStreamWriter::finish_unregistered` ([`arrow_shm.rs`](../../../../src/rs/vertebra-db/src/arrow_shm.rs)[^src-db-arrow-shm]). `ArrowCursor._from_shm_capsule` ([`db/cursor.rs`](../../../../src/rs/vertebra-py/src/db/cursor.rs)[^src-py-arrow-cursor]) validates the `vertebra.ShmCapsule` name, pointer, and length before atomically claiming `ctx` once (`ValueError` on second claim), leaving unconsumed cleanup in the producer's destructor ([`py_async.rs`](../../../../src/rs/vertebra-db/src/py_async.rs)[^src-db-py-async]). When reading IPC payloads directly by name, `ArrowCursor::read_ipc_from_shm` (and `ArrowCursor::read_bytes` fallback) calls `read_shm_arrow_frame` inside `py.detach(|| ...)` so `shm_open`, `mmap`, and payload copies never hold the GIL.
-- **Unlink vs Unmap & Distinct Completion Drainers**: `release()` and `close()` unlink the Unix SHM name while retained cursor views keep the mapping readable until the producer's `drop_fn` runs ([`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-core-shm-capsule]). All extensions share the canonical completion bridge in [`vertebra-core/src/py_async.rs`](../../../../src/rs/vertebra-core/src/py_async.rs)[^src-core-py-async] (`spawn_rust_task_with_attr`), used via `vertebra-db::py_async` or directly in `vertebra-py`, and each separately linked `.so` must pass a unique drainer attribute name (`_vertebra_core_completion_drainer`, `_vertebra_storage_drainer`, `_vertebra_postgres_completion_drainer`, etc.; see [architecture](../architecture/worker/pyo3-ffi-and-batch-dispatch.md#database--storage-extension-boundaries) and [ADR-004](../decisions/adr-004-optional-driver-wheels-and-shm-ownership.md)). `LoopCloseHook` attaches on both Unix `add_reader` loops and fallback loops without `add_reader` (including Windows `ProactorEventLoop`), removing the drainer attribute and discarding queued `CompletedTask` items on close or failed `call_soon_threadsafe` so cancelled futures cannot keep a closed loop alive. Loops that reject `setattr("close", ...)` fall back to `weakref.finalize`, so a `CompletedTask` already queued before `loop.close()` (where `call_soon_threadsafe` succeeded before close dropped pending callbacks) can retain that loop until interpreter exit because `CompletionDrainer` does not implement cyclic-GC traversal.
+- **Unlink vs Unmap & Distinct Completion Drainers**: `release()` and `close()` unlink the Unix SHM name while retained cursor views keep the mapping readable until the producer's `drop_fn` runs ([`shm.rs`](../../../../src/rs/vertebra-core/src/shm.rs)[^src-core-shm-capsule]). All extensions share the canonical completion bridge in [`vertebra-core/src/py_async/mod.rs`](../../../../src/rs/vertebra-core/src/py_async/mod.rs)[^src-core-py-async] (`spawn_rust_task_with_attr`), used via `vertebra-db::py_async` or directly in `vertebra-py`, and each separately linked `.so` must pass a unique drainer attribute name (`_vertebra_core_completion_drainer`, `_vertebra_storage_drainer`, `_vertebra_postgres_completion_drainer`, etc.; see [architecture](../architecture/worker/pyo3-ffi-and-batch-dispatch.md#database--storage-extension-boundaries) and [ADR-004](../decisions/adr-004-optional-driver-wheels-and-shm-ownership.md)). `LoopCloseHook` attaches on both Unix `add_reader` loops and fallback loops without `add_reader` (including Windows `ProactorEventLoop`), removing the drainer attribute and discarding queued `CompletedTask` items on close or failed `call_soon_threadsafe` so cancelled futures cannot keep a closed loop alive. Loops that reject `setattr("close", ...)` fall back to `weakref.finalize`, so a `CompletedTask` already queued before `loop.close()` (where `call_soon_threadsafe` succeeded before close dropped pending callbacks) can retain that loop until interpreter exit because `CompletionDrainer` does not implement cyclic-GC traversal.
 - **Cancelled Stream Futures & Ordered Delivery Leases**: Cancelling an `asyncio.Future` after a Tokio delivery resolves but before or during drainer execution skips delivery unless the outcome producer re-checks cancellation. Pair `spawn_rust_db_task_with_attr_and_future` (`py_fut.cancelled()`) with RAII `ReplicationInFlightGuard` ([`replication/mod.rs`](../../../../src/rs/vertebra-postgres/src/replication/mod.rs)[^src-vertebra-postgres-src-replication-mod-rs]) and `ReplicationEventDelivery` ([`supervisor.rs`](../../../../src/rs/vertebra-postgres/src/replication/supervisor.rs)[^src-vertebra-postgres-src-replication-supervisor-rs]), and pair `PyAsyncPostgresListener::next` (`spawn_rust_db_task_with_attr_and_cancel`) with `PendingDeliveryGuard` ([`async_client.rs`](../../../../src/rs/vertebra-postgres/src/async_client.rs)[^src-vertebra-postgres-src-async-client-rs]) so cancelled or dropped futures retire cleanly without losing ordered records or advancing generation state.
 
 ## Portable sidecar extraction
@@ -253,7 +253,7 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Zero-copy Request buffer protocol and PyBuffer_FillInfo refcounting.
 [^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Writable and non-contiguous PyBuffer copying before py.detach and ShmResponseLock.
 [^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/request_task.rs` — RequestTask cyclic GC slots and RequestTaskScope without freelist.
-[^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge.rs` — Weakref-keyed decoder caches and CachedCallableBox GC traversal.
+[^src-vertebra-py-src-msgspec-bridge-rs]: `src/rs/vertebra-py/src/msgspec_bridge/mod.rs` — Weakref-keyed decoder caches and CachedCallableBox GC traversal.
 [^src-vertebra-py-src-rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs` — Frozen RsgiReadyAwaitable singleton and PyIter_Send stepping.
 [^src-vertebra-py-src-wsgi-runner-rs]: `src/rs/vertebra-py/src/wsgi/runner.rs` — PEP 3333 WsgiStartResponse called vs headers_sent state machine.
 [^src-vertebra-py-src-wsgi-pool-rs]: `src/rs/vertebra-py/src/wsgi/pool.rs` — WsgiExecutor GilSafePyObject drop safety and GIL-detached shutdown.
@@ -275,7 +275,7 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-provider-bridge]: `src/py/vertebra/agent/tools/__init__.py` — Owned tool invocation snapshots and recursive type-sensitive approval.
 [^src-stack-implementation]: `src/py/vertebra/extensions/sqlspec/driver/base.py` — Prepared SQLSpec result metadata and native bind placeholders.
 [^src-channel-implementation]: `src/py/vertebra/server/channels.py` — Non-null shared-feed identity and independent output channels.
-[^src-core-py-async]: `src/rs/vertebra-core/src/py_async.rs` — Shared PyO3 Tokio completion bridge with per-extension drainer_attr.
+[^src-core-py-async]: `src/rs/vertebra-core/src/py_async/mod.rs` — Shared PyO3 Tokio completion bridge with per-extension drainer_attr.
 [^src-db-arrow-shm]: `src/rs/vertebra-db/src/arrow_shm.rs` — Unregistered Arrow SHM writers for cross-extension transfer.
 [^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Per-extension completion drainers and capsule destructors.
 [^src-core-shm-capsule]: `src/rs/vertebra-core/src/shm.rs` — Named vertebra.ShmCapsule ABI and unlink vs mapping lifetime.
@@ -284,7 +284,7 @@ A target-built executable embeds a digest-verified Python runtime and wheel set.
 [^src-vertebra-postgres-src-replication-mod-rs]: `src/rs/vertebra-postgres/src/replication/mod.rs` — Replication future cancellation and RAII delivery drop ordering.
 [^src-vertebra-postgres-src-replication-supervisor-rs]: `src/rs/vertebra-postgres/src/replication/supervisor.rs` — PostgreSQL replication supervisor and ReplicationEventDelivery leases.
 [^src-vertebra-postgres-src-async-client-rs]: `src/rs/vertebra-postgres/src/async_client.rs` — PostgreSQL async listener PendingDeliveryGuard cancellation bridge.
-[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.
+[^cache-dto]: `src/rs/vertebra-py/src/msgspec_bridge/dispatch.rs::ColumnPermutationPlan` — Decoder lookup and DTO projection.
 [^raw-types]: `src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
 [^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
 [^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.

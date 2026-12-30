@@ -31,7 +31,7 @@ sources:
     resource: repo:src/rs/vertebra-resp/src/config.rs::RespConfig
     title: Shared RespConfig validation, TLS profiles, Sentinel options, and shared_pubsub_socket
   - id: resp-client-rs
-    resource: repo:src/rs/vertebra-resp/src/client.rs::RespEngine
+    resource: repo:src/rs/vertebra-resp/src/client/engine.rs::RespEngine
     title: RespEngine checkout semaphore, Sentinel probing, and RESP2 CLIENT TRACKING redirect
   - id: valkey-client-rs
     resource: repo:src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient
@@ -74,7 +74,7 @@ sources:
 [^resp-driver-py]: `src/py/vertebra/db/driver/resp.py::BaseRESPConfig` — Shared `BaseRESPConfig`, Sentinel credential forwarding, and `discover_sentinel_master`.
 [^resp-py]: `src/py/vertebra/db/driver/resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
 [^resp-config-rs]: `src/rs/vertebra-resp/src/config.rs::RespConfig` — Shared `RespConfig` validation, TLS profiles, Sentinel options, and `shared_pubsub_socket`.
-[^resp-client-rs]: `src/rs/vertebra-resp/src/client.rs::RespEngine` — `RespEngine` checkout semaphore, Sentinel probing, and RESP2 `CLIENT TRACKING` redirect.
+[^resp-client-rs]: `src/rs/vertebra-resp/src/client/engine.rs::RespEngine` — `RespEngine` checkout semaphore, Sentinel probing, and RESP2 `CLIENT TRACKING` redirect.
 [^valkey-client-rs]: `src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient` — Pure-Rust RESP3 client engine, cluster `slot_map`, Valkey 9.0 hash expiration, and CLIENT CAPA.
 [^valkey-config-rs]: `src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig` — `ValkeyClientConfig` PyO3 forwarding into `RespConfig`.
 [^valkey-pubsub-rs]: `src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener` — Dedicated or shared-socket pub/sub listener and multiplexed push streaming.

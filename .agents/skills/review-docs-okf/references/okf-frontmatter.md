@@ -15,7 +15,7 @@ Every non-reserved `.md` chapter declares:
 5. **`tags`**: List of lowercase alphanumeric slugs separated by hyphens (`[rust, shm]`).
 6. **`generated`**: Producer metadata (`by: flow/0.26.0`, `at: "YYYY-MM-DDTHH:MM:SSZ"`).
 7. **`verified`**: Verification list (`- by: <actor>`, `at: "YYYY-MM-DDTHH:MM:SSZ"`, `commit: <git_sha>`).
-8. **`sources`**: Structured provenance list (`- id: <slug>`, `resource: <path[::Symbol]>`, `title: "<summary>"`) paired with matching `[^<slug>]:` body footnotes whose local repository paths exist on disk. Under OKF v0.3, repository files use the `repo:` scheme (`repo:src/rs/vertebra-core/src/lib.rs::SpscRing`, optionally `:start-end` for lines) and resolve from the repository root; bundle files use a leading `/` (bundle root) or a path relative to the containing file. Bare repo-root paths such as `src/...` do not resolve and fail `make review-check`.
+8. **`sources`**: Structured provenance list (`- id: <slug>`, `resource: <path[::Symbol]>`, `title: "<summary>"`) paired with matching `[^<slug>]:` body footnotes whose local repository paths exist on disk. Under OKF v0.3, repository files use the `repo:` scheme (`repo:src/rs/vertebra-core/src/channel/spsc.rs::SpscRing`, optionally `:start-end` for lines) and resolve from the repository root; bundle files use a leading `/` (bundle root) or a path relative to the containing file. Bare repo-root paths such as `src/...` do not resolve and fail `make review-check`.
 
 ## 2. Bounded Truth Blocks & Reserved Files
 
