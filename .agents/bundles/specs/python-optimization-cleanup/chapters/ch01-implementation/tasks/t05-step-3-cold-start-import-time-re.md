@@ -6,7 +6,7 @@ title: "Step 3: Cold-Start Import-Time Reduction (Target: >= 40% Cut on CLI and 
 description: "Move `cli/ai/__init__.py` command bodies into `cli/ai/commands.py` and switch `cli/ai/__init__.py` to `lazy_exports`; point `cli/{run,doctor,inspect_cmd}.py` at `cli/ai/_helpers.py`. Because Python executes `cli/ai/__init__.py` before loading submodules, this removes the 424 ms / 546-module hit from `vtb run`, `vtb doctor`, `vtb routes`, `vtb schema`, and `vtb shell`."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -74,12 +74,13 @@ generated:
   by: agent:bb-planner
   at: 2026-12-30T02:28:31Z
 created_at: 2026-12-30T02:28:31Z
-commit: null
+commit: 4adb13c80
 tags: [feature]
 sources:
   - id: plan-artifact
     resource: artifact://implementation_plan.md
     title: "Source implementation plan"
+completed_at: 2026-12-30T04:04:30Z
 ---
 
 # Step 3: Cold-Start Import-Time Reduction (Target: >= 40% Cut on CLI and App Imports)
