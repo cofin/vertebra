@@ -539,3 +539,50 @@ def test_vtb_run_stdio_isolates_protocol_stdout_from_stray_prints(tmp_path: Path
     assert decode_json(stdout_lines[0].encode("utf-8"))["result"]["agentInfo"]["name"] == "noisy"
     assert "stray-import-print" not in proc.stdout
     assert "stray-import-print" in proc.stderr
+
+
+async def test_run_acp_stdio_server_shields_cleanup_on_cancellation() -> None:
+    """Cancelling run_acp_stdio_server still awaits _cleanup_connection_sessions to completion."""
+    cleaned = False
+    started = asyncio.Event()
+
+    class _TrackingStdioService(ACPService):
+        def build_connection(
+            self,
+            transport: Any,
+            *,
+            context: Any = None,
+            initial_state: Any = None,
+            on_state_change: Any = None,
+        ) -> Any:
+            started.set()
+            return super().build_connection(
+                transport,
+                context=context,
+                initial_state=initial_state,
+                on_state_change=on_state_change,
+            )
+
+        async def _cleanup_connection_sessions(self, connection: Any) -> None:
+            nonlocal cleaned
+            loop = asyncio.get_running_loop()
+            tick: asyncio.Future[None] = loop.create_future()
+            loop.call_soon(tick.set_result, None)
+            await tick
+            cleaned = True
+            await super()._cleanup_connection_sessions(connection)
+
+    async def _waiting_stdin() -> AsyncIterator[bytes]:
+        await asyncio.Event().wait()
+        yield b""
+
+    service = _TrackingStdioService(
+        runtime=AgentRuntime(agent=Agent(name="stdio-cancel"), model_provider=_EchoProvider()),
+        config=ACPConfig(agent_name="stdio-cancel"),
+    )
+    task = asyncio.create_task(run_acp_stdio_server(service, stdin=_waiting_stdin()))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleaned is True

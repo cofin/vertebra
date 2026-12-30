@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlspec.core import SQL, ArrowResult, SQLResult, StackResult
 from sqlspec.core.stack import StatementStack
@@ -33,6 +33,7 @@ from vertebra.extensions.sqlspec.proxy._common import (
     _TUPLE_ROWS,
     _BaseProxyDriverMixin,
     _BaseProxySessionContext,
+    _detect_transport_mode,
     _Projection,
     _unwrap_typed_value,
 )
@@ -89,6 +90,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
         statement_config: Any = None,
         dialect: str | None = None,
         driver_features: dict[str, Any] | None = None,
+        transport_mode: Literal["rpc", "raw"] | None = None,
     ) -> None:
         """Initialize ProxySyncDriver with a SQLSpecSyncProvider or RPC transport callable."""
         resolved_stmt_cfg, resolved_feats, resolved_broker, upstream_cfg = self._prepare_proxy_init(
@@ -99,6 +101,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             pool_name=pool_name,
             statement_config=statement_config,
             driver_features=driver_features,
+            transport_mode=transport_mode,
         )
         super().__init__(connection=self, statement_config=resolved_stmt_cfg, driver_features=resolved_feats)
         self._finalize_proxy_init(
@@ -498,19 +501,11 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
 
     def _send_rpc(self, request: BrokerRPCRequest, *, record_last: bool = True) -> BrokerRPCResponse:
         """Dispatch a BrokerRPCRequest over the configured provider or raw transport."""
-        if self._transport_mode == "raw":
-            res = self._transport_fn(encode_msgpack_bytes(request))
-        elif self._transport_mode == "rpc":
-            res = self._transport_fn(request)
-        else:
-            try:
-                res = self._transport_fn(request)
-                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
-                    self._transport_mode = "rpc"
-            except TypeError:
-                res = self._transport_fn(encode_msgpack_bytes(request))
-                if isinstance(res, (BrokerRPCResponse, bytes, bytearray, memoryview)):
-                    self._transport_mode = "raw"
+        mode = self._transport_mode
+        if mode is None:
+            mode = _detect_transport_mode(self._transport_fn)
+            self._transport_mode = mode
+        res = self._transport_fn(encode_msgpack_bytes(request)) if mode == "raw" else self._transport_fn(request)
         return self._decode_rpc_frame(res, record_last=record_last)
 
     def _send_tx_rpc(self, op: str, *, next_in_tx: bool) -> None:

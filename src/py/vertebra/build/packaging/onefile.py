@@ -204,7 +204,9 @@ class OnefileBuilder:
             )
             default_dir = project_root / "src-tauri" / "binaries" if config.tauri_sidecar else project_root / "dist"
         else:
-            assert config.dist_dir is not None
+            if config.dist_dir is None:
+                msg = "OnefileConfig requires either project_dir or dist_dir"
+                raise ValueError(msg)
             dist_root = config.dist_dir.resolve()
             app_name = _sanitize_app_name(dist_root.name)
             default_dir = dist_root.parent
@@ -272,7 +274,9 @@ class OnefileBuilder:
                 assets_root = dist_root if pack_cfg.assets is not None and pack_cfg.project is None else None
                 result = _run_packer(vacpack_mod.Packer(pack_cfg), chdir_root=assets_root)
             else:
-                assert self.project_dir is not None
+                if self.project_dir is None:
+                    msg = "OnefileBuilder requires either project_dir or dist_dir"
+                    raise ValueError(msg)
                 project_root = self.project_dir.resolve()
                 pack_cfg, plugin = self._build_project_pack_config(vacpack_mod, vac_target, output_path)
                 assets_root = project_root if pack_cfg.assets is not None and pack_cfg.project is None else None
@@ -443,7 +447,9 @@ class OnefileBuilder:
         vac_target: Any,
         output_path: Path | None,
     ) -> tuple[Any, PackagingPlugin]:
-        assert self.project_dir is not None
+        if self.project_dir is None:
+            msg = "OnefileBuilder requires project_dir to build a project pack config"
+            raise ValueError(msg)
         project_root = self.project_dir.resolve()
         cfg = self._config
         pyproject_data = _read_pyproject(project_root)

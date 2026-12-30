@@ -498,7 +498,9 @@ async def _dispatch_custom_route_handler(
     send: Any,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     handler = compiled.custom_route_handler
-    assert handler is not None
+    if handler is None:
+        msg = "CompiledRoute.custom_route_handler must be set before custom dispatch"
+        raise RuntimeError(msg)
     added_keys: list[str] = []
     async with contextlib.AsyncExitStack() as root_stack:
         for stack_key in ("fastapi_middleware_astack", "fastapi_inner_astack", "fastapi_function_astack"):

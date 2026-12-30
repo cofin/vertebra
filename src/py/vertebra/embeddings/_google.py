@@ -132,8 +132,8 @@ class _GoogleEmbedder(Embedder):
         make_text: Callable[[str], P],
         make_uri: Callable[[str, str], P],
         make_data: Callable[[str, bytes], P],
-    ) -> list[list[P]]:
-        """Validate and convert multimodal inputs into provider-specific part lists while recording usage."""
+    ) -> tuple[list[list[P]], list[str]]:
+        """Validate and convert multimodal inputs into provider-specific part lists and usage texts."""
         if not items:
             raise ValueError("items must not be empty")
         converted: list[list[P]] = []
@@ -153,8 +153,7 @@ class _GoogleEmbedder(Embedder):
                 parts.append(make_text(item.text))
                 usage_texts.append(item.text)
             converted.append(parts)
-        self._record_usage(usage_texts)
-        return converted
+        return converted, usage_texts
 
     @staticmethod
     def _cancel_pending_items(items: Iterable["_PendingMicroBatchItem"]) -> None:
@@ -170,9 +169,10 @@ class _GoogleEmbedder(Embedder):
     async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         """Coalesce concurrent singular embedding calls per running event loop."""
         self._validate_single_request(text, task=task, title=title)
-        self._record_usage((text,))
         if self._coalesce_window_ms <= 0.0:
-            return (await self._embed_batch_impl([text], task=task, titles=[title]))[0]
+            batch = await self._embed_batch_impl([text], task=task, titles=[title])
+            self._record_usage((text,))
+            return batch[0]
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[VectorView] = loop.create_future()
@@ -195,7 +195,9 @@ class _GoogleEmbedder(Embedder):
             start_drain = queue.flush_task is None or queue.flush_task.done()
         if start_drain:
             queue.flush_task = loop.create_task(self._drain_micro_batches(loop, queue))
-        return await fut
+        result = await fut
+        self._record_usage((text,))
+        return result
 
     def _pop_pending_chunk(self, queue: "_LoopMicroBatchQueue") -> "tuple[str, list[_PendingMicroBatchItem]] | None":
         """Pop one task-consistent, token-budgeted chunk from `queue.by_task` in O(chunk) time."""
@@ -414,7 +416,8 @@ class VertexEmbedder(_GoogleEmbedder):
             raise ValueError("items must not be empty")
         api_task = self._resolve_task_type(task)
         _ = self._require_project()
-        item_parts: list[list[dict[str, Any]]] = self._prepare_multimodal_items(
+        item_parts: list[list[dict[str, Any]]]
+        item_parts, usage_texts = self._prepare_multimodal_items(
             items,
             allow_gcs=True,
             make_text=lambda text: {"text": text},
@@ -424,7 +427,9 @@ class VertexEmbedder(_GoogleEmbedder):
             },
         )
         rows = await self._run_embed_content_batch(item_parts, api_task=api_task)
-        return self._require_rows(VectorBatchView.from_f32_rows(rows, normalize=True), len(items), "VertexEmbedder")
+        batch = self._require_rows(VectorBatchView.from_f32_rows(rows, normalize=True), len(items), "VertexEmbedder")
+        self._record_usage(usage_texts)
+        return batch
 
     def _require_project(self) -> str:
         """Return configured GCP project ID or raise `ImproperConfigurationError`."""
@@ -671,19 +676,20 @@ class GeminiEmbedder(_GoogleEmbedder):
         task: str = "document",
     ) -> VectorBatchView:
         """Embed multimodal parts (`inline_data` raw bytes, `file_data` HTTPS URI, text) via Gemini protobuf."""
-        contents: list[list[tuple[Literal["text", "inline_data", "file_data"], str, str | bytes]]] = (
-            self._prepare_multimodal_items(
-                items,
-                allow_gcs=False,
-                make_text=lambda text: ("text", "", text),
-                make_uri=lambda mime, uri: ("file_data", mime, uri),
-                make_data=lambda mime, data: ("inline_data", mime, data),
-            )
+        contents: Sequence[Sequence[tuple[Literal["text", "inline_data", "file_data"], str, str | bytes]]]
+        contents, usage_texts = self._prepare_multimodal_items(
+            items,
+            allow_gcs=False,
+            make_text=lambda text: ("text", "", text),
+            make_uri=lambda mime, uri: ("file_data", mime, uri),
+            make_data=lambda mime, data: ("inline_data", mime, data),
         )
         grpc_frame = encode_gemini_embed_contents_grpc_frame(
             self.resource_model_name, contents, task=task, output_dimensionality=self._dimensions
         )
-        return self._require_rows(await self._dispatch_gemini(grpc_frame), len(items), "GeminiEmbedder")
+        batch = self._require_rows(await self._dispatch_gemini(grpc_frame), len(items), "GeminiEmbedder")
+        self._record_usage(usage_texts)
+        return batch
 
     async def _dispatch_gemini(self, frame: bytes) -> VectorBatchView:
         """Send a gRPC `BatchEmbedContents` frame via API key or ADC retry and decode results."""

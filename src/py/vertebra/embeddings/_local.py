@@ -61,8 +61,9 @@ class _BrokeredEmbedder(Embedder):
 
     async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         """Format and submit a singular text to the `EmbeddingBroker`."""
+        vector = await self._broker.submit_single(self._format_text(text, task=task, title=title))
         self._record_usage((text,))
-        return await self._broker.submit_single(self._format_text(text, task=task, title=title))
+        return vector
 
     async def _embed_batch_impl(
         self,
@@ -260,8 +261,9 @@ class StaticEmbedder(Embedder):
 
     async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         """Compute a static embedding in pure Rust with GIL released."""
+        vector = self._core.embed_text(text, dimensions=self._dimensions)
         self._record_usage((text,))
-        return self._core.embed_text(text, dimensions=self._dimensions)
+        return vector
 
     async def _embed_batch_impl(
         self, texts: list[str], *, task: str = "document", titles: list[str | None] | None = None

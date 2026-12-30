@@ -35,12 +35,18 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_CORS_METHODS: tuple[str, ...] = ("DELETE", "GET", "OPTIONS", "PATCH", "POST", "PUT")
 _VALID_COMPRESSION_BACKENDS: dict[str, str] = {"zstd": "zstd", "br": "brotli", "brotli": "brotli", "gzip": "gzip"}
-_COMPRESSION_MIDDLEWARE_TAGS: tuple[str, ...] = (
-    "GZipMiddleware",
-    "BrotliMiddleware",
-    "ZstdMiddleware",
-    "CompressionMiddleware",
+_GZIP_MIDDLEWARES: frozenset[str] = frozenset({"django.middleware.gzip.GZipMiddleware"})
+_BROTLI_MIDDLEWARES: frozenset[str] = frozenset({"django_brotli.middleware.BrotliMiddleware"})
+_ZSTD_MIDDLEWARES: frozenset[str] = frozenset(
+    {
+        "compression_middleware.middleware.CompressionMiddleware",
+        "django_compression_middleware.middleware.CompressionMiddleware",
+        "django_zstd.middleware.ZstdMiddleware",
+    }
 )
+_COMPRESSION_MIDDLEWARE_QUALNAMES: frozenset[str] = _GZIP_MIDDLEWARES | _BROTLI_MIDDLEWARES | _ZSTD_MIDDLEWARES
+_CORS_MIDDLEWARES: frozenset[str] = frozenset({"corsheaders.middleware.CorsMiddleware"})
+_WHITENOISE_MIDDLEWARES: frozenset[str] = frozenset({"whitenoise.middleware.WhiteNoiseMiddleware"})
 
 
 def offload_middlewares(
@@ -78,7 +84,7 @@ def offload_middlewares(
     allow_all = bool(
         getattr(settings, "CORS_ALLOW_ALL_ORIGINS", False) or getattr(settings, "CORS_ORIGIN_ALLOW_ALL", False)
     )
-    if any("CorsMiddleware" in m for m in middlewares) or raw_origins or raw_regexes or allow_all:
+    if any(m in _CORS_MIDDLEWARES for m in middlewares) or raw_origins or raw_regexes or allow_all:
         allow_credentials = bool(getattr(settings, "CORS_ALLOW_CREDENTIALS", False))
         origins = ("*",) if allow_all else tuple(str(o) for o in raw_origins)
         raw_methods = getattr(settings, "CORS_ALLOW_METHODS", None)
@@ -120,16 +126,16 @@ def offload_middlewares(
 
     offload_enabled = is_rust_offload_active() if rust_offload_active is None else rust_offload_active
     if offload_enabled and settings is not None and hasattr(settings, "MIDDLEWARE"):
-        strip_tags: list[str] = []
+        strip_names: set[str] = set()
         if compression_spec is not None:
-            strip_tags.extend(_COMPRESSION_MIDDLEWARE_TAGS)
+            strip_names.update(_COMPRESSION_MIDDLEWARE_QUALNAMES)
         if cors_spec is not None:
-            strip_tags.append("CorsMiddleware")
+            strip_names.update(_CORS_MIDDLEWARES)
         if static_mounts:
-            strip_tags.append("WhiteNoiseMiddleware")
-        if strip_tags:
+            strip_names.update(_WHITENOISE_MIDDLEWARES)
+        if strip_names:
             target: Any = settings
-            target.MIDDLEWARE = [m for m in middlewares if not any(tag in m for tag in strip_tags)]
+            target.MIDDLEWARE = [m for m in middlewares if m not in strip_names]
 
     return plan
 
@@ -141,12 +147,12 @@ def _resolve_compression_backend(settings: Any, middlewares: tuple[str, ...]) ->
         normalized = _VALID_COMPRESSION_BACKENDS.get(str(explicit).strip().lower())
         if normalized is not None:
             return normalized
-    if any("ZstdMiddleware" in m or "CompressionMiddleware" in m for m in middlewares):
+    if any(m in _ZSTD_MIDDLEWARES for m in middlewares):
         return "zstd"
-    if any("BrotliMiddleware" in m for m in middlewares):
+    if any(m in _BROTLI_MIDDLEWARES for m in middlewares):
         return "brotli"
-    has_gzip = any("GZipMiddleware" in m for m in middlewares)
-    if any("WhiteNoiseMiddleware" in m for m in middlewares) and not has_gzip:
+    has_gzip = any(m in _GZIP_MIDDLEWARES for m in middlewares)
+    if any(m in _WHITENOISE_MIDDLEWARES for m in middlewares) and not has_gzip:
         return "brotli"
     return "gzip" if has_gzip else None
 

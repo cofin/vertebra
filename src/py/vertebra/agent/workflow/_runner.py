@@ -593,7 +593,9 @@ async def _execute_node_with_retries(
                     async with _release_temporarily(held_tokens):
                         await asyncio.sleep(delay)
 
-    assert last_exc is not None
+    if last_exc is None:
+        msg = "Workflow retry loop exited without result or captured exception"
+        raise RuntimeError(msg)
     raise last_exc
 
 

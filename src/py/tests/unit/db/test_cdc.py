@@ -223,6 +223,9 @@ class _FakeSyncSqlCursor:
         self._idx = len(self._rows)
         return remaining
 
+    def close(self) -> None:
+        """Close the cursor double."""
+
 
 class _FakeAsyncSqlCursor:
     """Minimal async DB-API cursor double backing MSSQL and MySQL open_change_stream tests."""
@@ -257,6 +260,9 @@ class _FakeAsyncSqlCursor:
         remaining = self._rows[self._idx :]
         self._idx = len(self._rows)
         return remaining
+
+    async def close(self) -> None:
+        """Close the async cursor double."""
 
 
 class _FakeSyncSqlClient:

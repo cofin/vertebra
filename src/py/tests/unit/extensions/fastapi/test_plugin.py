@@ -2960,3 +2960,31 @@ def test_fastapi_vite_extension_skips_global_bridge_registration_by_default(
     assert registered == []
     assert ext.init_app(app, bridge_name="custom", register_bridge=True) is app
     assert registered == ["custom"]
+
+
+def test_fastapi_plugin_ensure_finalized_sets_app_only_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FastAPI VertebraPlugin leaves _finalized_app unset when _finalize raises so a retry runs."""
+    import vertebra.extensions.fastapi.plugin as fastapi_plugin_mod
+
+    app = FastAPI()
+    plugin = VertebraPlugin()
+    attempts = 0
+    original_offload = cast("Any", fastapi_plugin_mod).offload_fastapi_middlewares
+
+    def _flaky_offload(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "finalize boom"
+            raise RuntimeError(msg)
+        return original_offload(*args, **kwargs)
+
+    monkeypatch.setattr(fastapi_plugin_mod, "offload_fastapi_middlewares", _flaky_offload)
+    with pytest.raises(RuntimeError, match="finalize boom"):
+        plugin.ensure_finalized(app)
+    first_app: Any = plugin._finalized_app
+    assert first_app is None
+    plugin.ensure_finalized(app)
+    second_app: Any = plugin._finalized_app
+    assert second_app is app
+    assert attempts == 2

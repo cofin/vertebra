@@ -990,3 +990,35 @@ def test_litestar_mcp_and_a2a_forward_raw_path_for_iap_audience(empty_raw_path: 
         bad_get = client.post("/rpc", json=get_payload, headers=bad_a2a_headers)
         assert bad_get.status_code == 200
         assert "error" in bad_get.json()
+
+
+def test_route_paths_supports_litestar_v3_controller_and_router_without_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """route_paths instantiates owner-free Controllers and walks Router.route_handlers when .routes is absent."""
+    from vertebra.extensions.litestar.mcp import route_paths
+
+    class _FakeHandler:
+        def __init__(self, paths: tuple[str, ...]) -> None:
+            self.paths = paths
+
+    class _FakeRouter:
+        def __init__(self, path: str, route_handlers: list[Any]) -> None:
+            self.path = path
+            self.route_handlers = route_handlers
+
+    class _FakeController:
+        path = "/ctrl"
+        route_handlers = [_FakeHandler(("/items",))]
+
+        def __init__(self) -> None:
+            pass
+
+        def as_router(self) -> _FakeRouter:
+            return _FakeRouter(self.path, list(self.route_handlers))
+
+    fake_litestar = SimpleNamespace(Router=_FakeRouter, Controller=_FakeController)
+    monkeypatch.setattr("vertebra.extensions.litestar.mcp.ensure_module", lambda *_args, **_kwargs: fake_litestar)
+
+    nested = _FakeRouter("/api", [_FakeRouter("/v1", [_FakeHandler(("/health",))]), _FakeController])
+    assert route_paths([nested]) == {"/api/v1/health", "/api/ctrl/items"}

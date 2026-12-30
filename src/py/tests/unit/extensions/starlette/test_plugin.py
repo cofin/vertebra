@@ -31,6 +31,7 @@ from starlette.authentication import AuthCredentials, AuthenticationBackend, Aut
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse as StarletteJSONResponse
 from starlette.responses import Response
 from starlette.routing import Mount, Route
@@ -147,12 +148,12 @@ def _make_mock_starlette_app() -> Any:
     ]
     user_middleware = [
         SimpleNamespace(
-            cls=type("GZipMiddleware", (), {}),
+            cls=GZipMiddleware,
             args=(),
             kwargs={"minimum_size": 1024, "compresslevel": 6},
         ),
         SimpleNamespace(
-            cls=type("CORSMiddleware", (), {}),
+            cls=CORSMiddleware,
             args=(),
             kwargs={
                 "allow_origins": ["https://example.com"],
@@ -1240,3 +1241,40 @@ def test_starlette_plugin_initializes_vite_config() -> None:
         assert app.state.vite_bridge is app.state.vite.bridge
     finally:
         clear_vite_bridges()
+
+
+def test_starlette_offload_ignores_custom_module_middleware_and_retries_finalize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom middleware named GZipMiddleware is ignored and _finalized_app stays unset on finalize failure."""
+    custom_gzip = type("GZipMiddleware", (), {})
+    app = SimpleNamespace(
+        routes=[],
+        user_middleware=[SimpleNamespace(cls=custom_gzip, args=(), kwargs={"minimum_size": 10})],
+        state=SimpleNamespace(),
+    )
+    plan = offload_middlewares(app)
+    assert plan.compression is None
+
+    starlette_app = Starlette()
+    plugin = VertebraPlugin()
+    attempts = 0
+    original_offload = cast("Any", starlette_plugin_mod).offload_starlette_middlewares
+
+    def _flaky(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "starlette finalize boom"
+            raise RuntimeError(msg)
+        return original_offload(*args, **kwargs)
+
+    monkeypatch.setattr(starlette_plugin_mod, "offload_starlette_middlewares", _flaky)
+    with pytest.raises(RuntimeError, match="starlette finalize boom"):
+        plugin.ensure_finalized(starlette_app)
+    first_app: Any = plugin._finalized_app
+    assert first_app is None
+    plugin.ensure_finalized(starlette_app)
+    second_app: Any = plugin._finalized_app
+    assert second_app is starlette_app
+    assert attempts == 2

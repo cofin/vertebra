@@ -364,6 +364,37 @@ class _MySQLIntrospection(BaseDatabaseIntrospection):
             )
             if col is not None and col not in entry["columns"]:
                 entry["columns"].append(col)
+        cursor.execute(
+            "SELECT index_name, non_unique, column_name, collation, index_type "
+            "FROM information_schema.statistics "
+            "WHERE table_schema = DATABASE() AND table_name = %s "
+            "ORDER BY index_name, seq_in_index",
+            [table_name],
+        )
+        idx_orders: dict[str, dict[str, str]] = {}
+        for idx_name, non_unique, col, collation, idx_type in cursor.fetchall():
+            idx_type_str = str(idx_type or "BTREE")
+            constraint_type = "idx" if idx_type_str.upper() == "BTREE" else idx_type_str.lower()
+            idx_entry = constraints.get(idx_name)
+            if idx_entry is None:
+                idx_entry = make_constraint_entry(
+                    unique=not bool(non_unique),
+                    index=True,
+                    constraint_type=constraint_type,
+                    include_orders=True,
+                )
+                constraints[idx_name] = idx_entry
+            else:
+                idx_entry["index"] = True
+                idx_entry.setdefault("type", constraint_type)
+                idx_entry.setdefault("orders", [])
+            if col is not None:
+                idx_orders.setdefault(idx_name, {})[col] = "DESC" if collation == "D" else "ASC"
+                if col not in idx_entry["columns"]:
+                    idx_entry["columns"].append(col)
+        for idx_name, col_order_map in idx_orders.items():
+            entry = constraints[idx_name]
+            entry["orders"] = [col_order_map.get(col, "ASC") for col in entry["columns"]]
         return constraints
 
     def get_storage_engine(self, cursor: Any, table_name: str) -> str:

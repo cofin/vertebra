@@ -754,7 +754,9 @@ class WorkerRunner:
         self,
     ) -> "tuple[Callable[..., Any] | None, Callable[..., Any] | None, str]":
         """Resolve the preferred store or backend heartbeat callable and worker claim ID."""
-        assert self._queue_service is not None
+        if self._queue_service is None:
+            msg = "WorkerRunner requires an active QueueService before resolving heartbeat target"
+            raise RuntimeError(msg)
         backend = self._queue_service.backend
         store = getattr(backend, "store", None) or getattr(backend, "_store", None)
         store_renew: Callable[..., Any] | None = getattr(store, "renew_claims", None) if store is not None else None
@@ -833,7 +835,9 @@ class WorkerRunner:
         lease_seconds = self._heartbeat_interval_seconds * 3
         task_ids = sorted(task_id for task_id, _ in snapshot)
         heartbeat = store_hb if store_hb is not None else backend_hb
-        assert heartbeat is not None
+        if heartbeat is None:
+            msg = "WorkerRunner heartbeat target must not be None"
+            raise RuntimeError(msg)
         if store_hb is not None or _resolve_heartbeat_mode(heartbeat) == "task_ids":
             try:
                 res = heartbeat(task_ids, worker_id=worker_id, lease_seconds=lease_seconds)
@@ -858,7 +862,9 @@ class WorkerRunner:
                         continue
                 self._apply_heartbeat_result(outcome, task_id, exec_task)
             return
-        assert backend_hb is not None
+        if backend_hb is None:
+            msg = "WorkerRunner backend heartbeat callable must not be None"
+            raise RuntimeError(msg)
         for task_id, (env, exec_task) in snapshot:
             active = self._active_heartbeats.get(task_id)
             if exec_task.done() or active is None or active[1] is not exec_task:
@@ -997,6 +1003,10 @@ class WorkerRunner:
         track_metric: bool = True,
     ) -> int:
         """Execute single task envelope with lease heartbeats, scoped DI, and OpenTelemetry spans."""
+        if self._queue_service is None:
+            msg = "WorkerRunner requires an active QueueService before processing envelopes"
+            raise RuntimeError(msg)
+        queue_service = self._queue_service
         resolved_key = lane_key or self._resolve_lane_key(env.lane)
         if track_metric:
             self._adjust_in_flight_metric(resolved_key, 1)
@@ -1008,8 +1018,6 @@ class WorkerRunner:
 
         status = "ok"
         err_str: str | None = None
-        assert self._queue_service is not None
-        queue_service = self._queue_service
         store_hb, backend_hb, _ = self._resolve_heartbeat_target()
         outcome_holder = queue_service.new_envelope_outcome()
         current_task = asyncio.current_task()

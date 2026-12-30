@@ -1703,3 +1703,27 @@ async def test_asgi_mcp_sse_disconnect_watcher_ignores_http_request_events() -> 
         assert any(m.get("body") == b"data: hello\n\n" for m in sent)
     finally:
         await core.aclose()
+
+
+@pytest.mark.parametrize(
+    ("public_url", "expected_match"),
+    [
+        ("https://[::invalid/mcp", "absolute HTTP URLs"),
+        ("https://user:pass@mcp.example.test/mcp", "absolute HTTP URLs"),
+        ("https://mcp.example.test/mcp?x=1", "absolute HTTP URLs"),
+        ("https://mcp.example.test/mcp#frag", "absolute HTTP URLs"),
+        ("https://mcp.example.test:0/mcp", "valid port"),
+        ("https://mcp.example.test:99999/mcp", "valid port"),
+        ("https://mcp.example.test:abc/mcp", "valid port"),
+    ],
+    ids=["malformed-ipv6", "userinfo", "query", "fragment", "port-zero", "port-overflow", "port-non-numeric"],
+)
+def test_mcp_server_card_rejects_invalid_public_urls(public_url: str, expected_match: str) -> None:
+    """MCPServerCard rejects malformed IPv6, credentials, queries, fragments, and invalid ports."""
+    with pytest.raises(ValueError, match=expected_match):
+        MCPServerCard(
+            name="example.test/bound-mcp",
+            version="1.0.0",
+            description="Test MCP server",
+            public_url=public_url,
+        )

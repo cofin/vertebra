@@ -548,7 +548,12 @@ class ChangeFeedSyncEventsBackend(_ChangeFeedEventsBase, _SyncNotifyPumpMixin):
                 events, self._notify_ceiling_bytes, has_table_queue=self._table_queue is not None
             )
             if spilled:
-                assert self._table_queue is not None
+                if self._table_queue is None:
+                    msg = (
+                        "Notification payload exceeds notify_ceiling_bytes and requires "
+                        "a configured BaseEventQueueStore for durable spill"
+                    )
+                    raise ImproperConfigurationError(msg)
                 self._ensure_queue_schema()
                 _apply_spilled_ids(
                     event_ids,
@@ -782,7 +787,7 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin)
 
         wire_envelope, event = self._feed.publish_event(operation="publish", payload=payload)
         self._queues.setdefault(channel, collections.deque()).append(wire_envelope)
-        self._queue_events.setdefault(channel, asyncio.Event()).set()
+        self._wake_channel(channel)
         event_id_str = str(event.event_id)
         self._event_channels[event_id_str] = channel
         return event_id_str
@@ -796,7 +801,12 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin)
                 events, self._notify_ceiling_bytes, has_table_queue=self._table_queue is not None
             )
             if spilled:
-                assert self._table_queue is not None
+                if self._table_queue is None:
+                    msg = (
+                        "Notification payload exceeds notify_ceiling_bytes and requires "
+                        "a configured BaseEventQueueStore for durable spill"
+                    )
+                    raise ImproperConfigurationError(msg)
                 await self._ensure_queue_schema()
                 _apply_spilled_ids(
                     event_ids,
@@ -817,7 +827,7 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin)
         for ch, payload, _ in events:
             wire_envelope, event = self._feed.publish_event(operation="publish", payload=payload)
             self._queues.setdefault(ch, collections.deque()).append(wire_envelope)
-            self._queue_events.setdefault(ch, asyncio.Event()).set()
+            self._wake_channel(ch)
             event_id_str = str(event.event_id)
             self._event_channels[event_id_str] = ch
             event_ids.append(event_id_str)
@@ -846,17 +856,20 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin)
                 leased=True,
             )
 
-        q_mem = self._queues.get(channel)
-        if not q_mem and poll_interval > 0:
-            ev = self._queue_events.setdefault(channel, asyncio.Event())
-            ev.clear()
-            if not self._queues.get(channel):
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(ev.wait(), timeout=poll_interval)
+        deadline = time.monotonic() + float(poll_interval) if poll_interval > 0 else 0.0
+        while True:
             q_mem = self._queues.get(channel)
-        if not q_mem:
-            return None
-        wire_envelope = q_mem.popleft()
+            if q_mem:
+                wire_envelope = q_mem.popleft()
+                break
+            if poll_interval <= 0:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ev = self._queue_events.setdefault(channel, asyncio.Event())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
         event_id_str, message = self._hydrate_feed_event(channel, wire_envelope)
         self._unacked[event_id_str] = (channel, wire_envelope)
         self._event_channels[event_id_str] = channel
@@ -883,7 +896,12 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin)
         if entry is not None:
             channel, wire_envelope = entry
             self._queues.setdefault(channel, collections.deque()).appendleft(wire_envelope)
-            self._queue_events.setdefault(channel, asyncio.Event()).set()
+            self._wake_channel(channel)
+
+    def _wake_channel(self, channel: str) -> None:
+        ev = self._queue_events.pop(channel, None)
+        if ev is not None:
+            ev.set()
 
     async def shutdown(self) -> None:
         """Release transient buffers while leaving durable checkpoints and queue rows intact."""

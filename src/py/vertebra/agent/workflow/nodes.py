@@ -270,7 +270,9 @@ class ClassifierNode:
             if inspect.isawaitable(dynamic_raw):
                 dynamic_raw = await dynamic_raw
             return self._normalize_questions(dynamic_raw)
-        assert self._static_questions is not None
+        if self._static_questions is None:
+            msg = "ClassifierNode has neither dynamic questions_fn nor static questions configured"
+            raise RuntimeError(msg)
         return dict(self._static_questions)
 
     def _normalize_questions(self, raw_questions: Question | Mapping[str, Question]) -> dict[str, Question]:

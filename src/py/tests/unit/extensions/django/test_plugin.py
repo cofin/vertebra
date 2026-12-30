@@ -500,9 +500,7 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
         headers=[(b"content-type", b"application/json")],
         body=b'{"sku":"ASYNC-CBV","qty":4}',
     )
-    post_cbv_resp = fastpath.dispatch(post_cbv_req)
-    assert post_cbv_resp is not None
-    assert decode_json(bytes(post_cbv_resp.body)) == {"id": 30, "sku": "ASYNC-CBV", "qty": 4}
+    assert fastpath.dispatch(post_cbv_req) is None
     assert CachedAsyncItemView.init_count == 1
 
     raw_wsgi_calls: list[tuple[int, Any, bytes]] = []
@@ -515,17 +513,21 @@ async def test_django_fastpath_async_views_cached_msgspec_view_wrap_asgi_and_sen
             raw_wsgi_calls.append((status, headers, body))
             return [body]
 
-    wsgi_env = WsgiEnviron.from_parts(
+    async_wsgi_env = WsgiEnviron.from_parts(
         method="POST",
         path="/items/40/",
         headers=[(b"content-type", b"application/json")],
         body=b'{"sku":"WSGI-RAW","qty":6}',
     )
-    wsgi_chunks = fastpath.dispatch_wsgi(wsgi_env, _RawWsgiStartResponse())
+    assert fastpath.dispatch_wsgi(async_wsgi_env, _RawWsgiStartResponse()) is None
+    assert raw_wsgi_calls == []
+
+    sync_wsgi_env = WsgiEnviron.from_parts(method="GET", path="/items/40/")
+    wsgi_chunks = fastpath.dispatch_wsgi(sync_wsgi_env, _RawWsgiStartResponse())
     assert wsgi_chunks is not None
     assert len(raw_wsgi_calls) == 1
     assert raw_wsgi_calls[0][0] == 200
-    assert decode_json(raw_wsgi_calls[0][2]) == {"id": 40, "sku": "WSGI-RAW", "qty": 6}
+    assert decode_json(raw_wsgi_calls[0][2]) == {"id": 40, "sku": "SYNC-CBV", "qty": 1}
 
     asgi_app = fastpath.wrap_asgi()
     proto = AsgiProtocol(b'{"sku":"ASGI-DJ","qty":9}')
@@ -1755,3 +1757,40 @@ def test_django_fastpath_plain_wsgi_dict_with_wsgi_input_populates_request_and_b
         "name": "widget",
         "count": 3,
     }
+
+
+def test_django_fastpath_skips_async_view_before_side_effects() -> None:
+    """Direct synchronous dispatch returns None for async views without invoking pre-await side effects."""
+    calls = 0
+
+    async def _suspending_view(request: Request) -> dict[str, str]:
+        nonlocal calls
+        _ = request
+        calls += 1
+        await asyncio.sleep(0)
+        return {"ok": "yes"}
+
+    vertebra_view(_suspending_view, methods=("GET",))
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("side-effect/", _suspending_view, name="side_effect")])
+    )
+    assert dispatcher is not None
+    assert dispatcher.dispatch(Request.from_parts(method="GET", path="/side-effect/")) is None
+    assert calls == 0
+
+
+def test_django_offload_ignores_substring_matching_custom_middleware(tmp_path: "Path") -> None:
+    """Custom Django middleware sharing substrings with built-in names is never offloaded or stripped."""
+    static_root = tmp_path / "static"
+    static_root.mkdir()
+    custom_mw = [
+        "myapp.middleware.MyGZipMiddleware",
+        "myapp.middleware.CustomCorsMiddleware",
+        "myapp.middleware.CustomWhiteNoiseMiddleware",
+        "myapp.middleware.MyCompressionMiddleware",
+    ]
+    cfg = SimpleNamespace(MIDDLEWARE=list(custom_mw), STATIC_URL="/static/", STATIC_ROOT=str(static_root))
+    plan = offload_middlewares(cfg, rust_offload_active=True)
+    assert plan.compression is None
+    assert plan.cors is None
+    assert custom_mw == cfg.MIDDLEWARE

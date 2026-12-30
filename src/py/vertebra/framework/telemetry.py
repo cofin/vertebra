@@ -87,6 +87,7 @@ class TelemetryPlugin(InitPlugin):
         "_genai_recorder",
         "_log_handler",
         "_logging_apps",
+        "_logging_lock",
         "_on_open_span_evicted_cb",
         "_open_spans",
         "_open_spans_lock",
@@ -135,6 +136,7 @@ class TelemetryPlugin(InitPlugin):
         self._open_spans_lock = threading.Lock()
         self._log_handler: LogHandler | None = None
         self._logging_apps: set[object] = set()
+        self._logging_lock = threading.Lock()
         otel_enabled = bool(
             emit_otel or self._config.emit_otel or tracer_provider is not None or meter_provider is not None
         )
@@ -165,7 +167,8 @@ class TelemetryPlugin(InitPlugin):
     @property
     def log_handler(self) -> LogHandler | None:
         """Return the root-logger handler while an application using this plugin is started."""
-        return self._log_handler
+        with self._logging_lock:
+            return self._log_handler
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register telemetry exporters, recorders, request TraceContext DI, and span hooks."""
@@ -247,16 +250,18 @@ class TelemetryPlugin(InitPlugin):
 
     def _install_log_handler(self, started_app: object) -> None:
         """Attach one LogHandler to the root logger when the first application using this plugin starts."""
-        self._logging_apps.add(started_app)
-        if self._log_handler is None:
-            self._log_handler = (self._config.logging_config or LoggingConfig()).configure_stdlib()
+        with self._logging_lock:
+            self._logging_apps.add(started_app)
+            if self._log_handler is None:
+                self._log_handler = (self._config.logging_config or LoggingConfig()).configure_stdlib()
 
     def _remove_log_handler(self, started_app: object) -> None:
         """Detach and close the LogHandler once the last started application using this plugin shuts down."""
-        self._logging_apps.discard(started_app)
-        if self._logging_apps:
-            return
-        handler, self._log_handler = self._log_handler, None
+        with self._logging_lock:
+            self._logging_apps.discard(started_app)
+            if self._logging_apps:
+                return
+            handler, self._log_handler = self._log_handler, None
         if handler is not None:
             logging.getLogger().removeHandler(handler)
             handler.close()

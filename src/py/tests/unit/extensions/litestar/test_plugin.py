@@ -1673,3 +1673,68 @@ async def test_object_store_fs_adapter_lazy_base_filesystem_binding(monkeypatch:
     assert isinstance(adapter, FakeBaseFileSystem)
     assert getattr(type(adapter), "__abstractmethods__", frozenset()) == frozenset()
     assert await adapter.read_bytes("/a.txt") == b"hello"
+
+
+def test_litestar_plugin_missing_click_degrades_gracefully(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing click (Litestar 3 split extra) disables CLI builder lookup without raising ImportError."""
+    import vertebra.extensions.litestar.plugin as plugin_mod
+
+    monkeypatch.setattr(plugin_mod, "_LITESTAR_CLI_BUILDER", None)
+    monkeypatch.setitem(sys.modules, "click", None)
+    monkeypatch.delitem(sys.modules, "vertebra.cli.litestar", raising=False)
+
+    plugin = VertebraPlugin()
+    assert plugin_mod._resolve_litestar_cli_builder() is None
+    registered: list[tuple[Any, str]] = []
+    fake_cli = SimpleNamespace(name="litestar", add_command=lambda cmd, name: registered.append((cmd, name)))
+    plugin.on_cli_init(fake_cli)
+    assert registered == []
+
+
+def test_litestar_plugin_finalized_app_retries_after_failure_and_omits_slots_for_unslotted_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VertebraPlugin exposes finalized_app only after success and omits __slots__ for unslotted bases."""
+    import vertebra.extensions.litestar.plugin as plugin_mod
+
+    plugin = VertebraPlugin()
+    initial_app: Any = plugin.finalized_app
+    assert initial_app is None
+    attempts = 0
+    plugin_mod_any: Any = plugin_mod
+    original_offload = plugin_mod_any.offload_middlewares
+
+    def _flaky_offload(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            msg = "transient failure"
+            raise RuntimeError(msg)
+        return original_offload(*args, **kwargs)
+
+    monkeypatch.setattr(plugin_mod, "offload_middlewares", _flaky_offload)
+    target = SimpleNamespace(state={}, routes=[])
+    with pytest.raises(RuntimeError, match="transient failure"):
+        plugin.ensure_finalized(target)
+    first_app: Any = plugin.finalized_app
+    assert first_app is None
+    plugin.ensure_finalized(target)
+    second_app: Any = plugin.finalized_app
+    assert second_app is target
+    assert attempts == 2
+
+    class _UnslottedInit:
+        pass
+
+    class _UnslottedCLI:
+        pass
+
+    fake_plugins_mod = SimpleNamespace(InitPlugin=_UnslottedInit, CLIPlugin=_UnslottedCLI)
+    monkeypatch.setitem(sys.modules, "litestar.plugins", fake_plugins_mod)
+    monkeypatch.setattr(plugin_mod, "_PLUGIN_SUBCLASS_CACHE", {})
+
+    class _DummyBase:
+        __slots__ = ()
+
+    subcls = plugin_mod._resolve_plugin_subclass(_DummyBase)
+    assert "__slots__" not in subcls.__dict__

@@ -18,9 +18,11 @@ from vertebra.cli.launch import (
     resolve_server_command,
     resolve_worker_lanes,
 )
+from vertebra.cli.run import preflight_colocated_workers
 from vertebra.extensions.litestar.plugin import register_litestar_cli_builder
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
+from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     import contextlib
@@ -29,6 +31,28 @@ if TYPE_CHECKING:
     from vertebra.extensions.litestar.plugin import VertebraPlugin
 
 __all__ = ("build_litestar_run_command",)
+
+
+def _get_litestar_cli_helper(name: str) -> "Callable[..., object] | None":
+    """Return a public callable exported from ``litestar.cli``, or ``None`` when unavailable."""
+    cli_mod = sys.modules.get("litestar.cli") or import_optional("litestar.cli")
+    if cli_mod is None:
+        return None
+    candidate = getattr(cli_mod, name, None)
+    return candidate if callable(candidate) else None
+
+
+def _warn_if_readonly_debug_disabled(app: object) -> None:
+    """Warn when a pre-created Litestar app exposes a read-only ``debug`` property stuck at ``False``."""
+    if app is None or getattr(app, "debug", None) is not False:
+        return
+    descriptor = getattr(type(app), "debug", None)
+    if isinstance(descriptor, property) and descriptor.fset is None:
+        click.echo(
+            "Warning: Litestar app was created with debug=False and exposes a read-only debug property; "
+            "pass debug=True when constructing the app or export LITESTAR_FORCE_DEBUG=1 before import.",
+            err=True,
+        )
 
 
 def build_litestar_run_command(
@@ -172,7 +196,9 @@ def build_litestar_run_command(
         active_ctx = ctx or click.get_current_context(silent=True)
         _env_keys = (
             "LITESTAR_DEBUG",
+            "LITESTAR_FORCE_DEBUG",
             "LITESTAR_PDB",
+            "LITESTAR_FORCE_PDB",
             "LITESTAR_PORT",
             "LITESTAR_HOST",
             "LITESTAR_APP",
@@ -183,8 +209,10 @@ def build_litestar_run_command(
         try:
             if debug:
                 os.environ["LITESTAR_DEBUG"] = "1"
+                os.environ["LITESTAR_FORCE_DEBUG"] = "1"
             if pdb:
                 os.environ["LITESTAR_PDB"] = "1"
+                os.environ["LITESTAR_FORCE_PDB"] = "1"
 
             raw_env = active_ctx.obj if active_ctx is not None else None
             if callable(raw_env):
@@ -192,7 +220,7 @@ def build_litestar_run_command(
                 if active_ctx is not None:
                     active_ctx.obj = raw_env
 
-            app = getattr(raw_env, "app", None) or plugin._finalized_app
+            app = getattr(raw_env, "app", None) or plugin.finalized_app
             app_path = (
                 getattr(raw_env, "app_path", None)
                 or os.environ.get("LITESTAR_APP")
@@ -200,10 +228,16 @@ def build_litestar_run_command(
                 or "app:app"
             )
 
-            if getattr(raw_env, "debug", False):
+            env_debug = bool(getattr(raw_env, "debug", False))
+            env_pdb = bool(getattr(raw_env, "pdb", False))
+            if env_debug:
                 os.environ["LITESTAR_DEBUG"] = "1"
-            if getattr(raw_env, "pdb", False):
+                os.environ["LITESTAR_FORCE_DEBUG"] = "1"
+            if env_pdb:
                 os.environ["LITESTAR_PDB"] = "1"
+                os.environ["LITESTAR_FORCE_PDB"] = "1"
+            if debug or env_debug:
+                _warn_if_readonly_debug_disabled(app)
 
             os.environ["LITESTAR_PORT"] = str(port)
             os.environ["LITESTAR_HOST"] = host
@@ -216,8 +250,10 @@ def build_litestar_run_command(
                 lane_concurrency=lane_concurrency,
                 project_dir=Path.cwd(),
             )
+            if effective_with_workers and app is not None:
+                preflight_colocated_workers(app)
 
-            is_dev = bool(reload or debug or getattr(raw_env, "debug", False))
+            is_dev = bool(reload or debug or env_debug)
             launch_env = ServerLaunchEnv(
                 app_path=str(app_path),
                 host=host,
@@ -246,16 +282,40 @@ def build_litestar_run_command(
                 env["VERTEBRA_FD"] = str(fd)
             if uds is not None:
                 env["VERTEBRA_UDS"] = str(uds)
+            resolved_cert = ssl_certfile
+            resolved_key = ssl_keyfile
+            created_ssl = False
+            if create_self_signed_cert and (resolved_cert or resolved_key):
+                create_ssl_fn = _get_litestar_cli_helper("create_ssl_files")
+                if create_ssl_fn is not None:
+                    try:
+                        ssl_pair = create_ssl_fn(resolved_cert, resolved_key)
+                    except (click.ClickException, OSError, RuntimeError, ValueError) as exc:
+                        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+                    if isinstance(ssl_pair, tuple) and len(ssl_pair) == 2:
+                        resolved_cert, resolved_key = str(ssl_pair[0]), str(ssl_pair[1])
+                        created_ssl = True
+            elif resolved_cert or resolved_key:
+                validate_ssl_fn = _get_litestar_cli_helper("validate_ssl_file_paths")
+                if validate_ssl_fn is not None:
+                    try:
+                        ssl_pair = validate_ssl_fn(resolved_cert, resolved_key)
+                    except (click.ClickException, OSError, RuntimeError, ValueError) as exc:
+                        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
+                    if isinstance(ssl_pair, tuple) and len(ssl_pair) == 2:
+                        cert_item, key_item = ssl_pair
+                        resolved_cert = None if cert_item is None else str(cert_item)
+                        resolved_key = None if key_item is None else str(key_item)
             export_tls_files(
                 env,
-                ssl_certfile,
-                ssl_keyfile,
+                resolved_cert,
+                resolved_key,
                 cert_option="--ssl-certfile",
                 key_option="--ssl-keyfile",
-                require_existing=not create_self_signed_cert,
+                require_existing=created_ssl or not create_self_signed_cert,
             )
             export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
-            if create_self_signed_cert:
+            if create_self_signed_cert and not created_ssl:
                 env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
 
             server_cmd = resolve_server_command(build_server_command)
@@ -266,7 +326,13 @@ def build_litestar_run_command(
                     host=host,
                     port=port,
                     workers=wc or 1,
+                    log_level=log_level,
                 )
+                isatty_fn = _get_litestar_cli_helper("isatty")
+                is_tty = bool(isatty_fn()) if isatty_fn is not None else sys.stdout.isatty()
+                show_app_info_fn = _get_litestar_cli_helper("show_app_info")
+                if is_tty and app is not None and show_app_info_fn is not None:
+                    show_app_info_fn(app)
 
             with enter_lifespan(app, app_path=str(app_path)):
                 state = getattr(app, "state", None)

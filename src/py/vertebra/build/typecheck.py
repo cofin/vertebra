@@ -332,6 +332,7 @@ def run_typecheck(
         capture_output=True,
         text=True,
         check=False,
+        timeout=300,
     )
     duration_ms = (time.perf_counter() - start) * 1000.0
     return TypecheckResult(

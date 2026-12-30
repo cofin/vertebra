@@ -282,9 +282,10 @@ class _OracleOperations(BaseDatabaseOperations):
 
     def quote_name(self, name: str) -> str:
         """Quote and uppercase an Oracle identifier truncated to ``max_name_length``."""
-        if not name.startswith('"') and not name.endswith('"'):
-            name = f'"{truncate_name(name, self.max_name_length())}"'
-        return name.replace("%", "%%").upper()
+        if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+            return name.replace("%", "%%")
+        escaped = name.replace('"', '""')
+        return f'"{truncate_name(escaped, self.max_name_length())}"'.replace("%", "%%").upper()
 
     def pk_default_value(self) -> str:
         """Return the SQL placeholder for Oracle identity primary key defaults."""
@@ -299,7 +300,7 @@ class _OracleOperations(BaseDatabaseOperations):
         if lookup_type == "week_day":
             return f"TO_NUMBER(TO_CHAR({sql}, 'D'))", tuple(params)
         if lookup_type == "iso_week_day":
-            return f"TO_NUMBER(TO_CHAR({sql}, 'D'))", tuple(params)
+            return f"(TRUNC({sql}) - TRUNC({sql}, 'IW') + 1)", (*params, *params)
         if lookup_type == "week":
             return f"TO_NUMBER(TO_CHAR({sql}, 'IW'))", tuple(params)
         if lookup_type == "quarter":
@@ -487,6 +488,29 @@ class _OracleIntrospection(BaseDatabaseIntrospection):
                 norm_col = self.identifier_converter(col)
                 if norm_col not in entry["columns"]:
                     entry["columns"].append(norm_col)
+        cursor.execute(
+            "SELECT ind.index_name, LOWER(ind.index_type), LOWER(ind.uniqueness), col.column_name, col.descend "
+            "FROM user_indexes ind "
+            "JOIN user_ind_columns col ON ind.index_name = col.index_name "
+            "WHERE ind.table_name = %s "
+            "AND NOT EXISTS (SELECT 1 FROM user_constraints cons WHERE cons.index_name = ind.index_name) "
+            "ORDER BY ind.index_name, col.column_position",
+            [table_name.upper()],
+        )
+        for idx_name, idx_type, uniqueness, col, descend in cursor.fetchall():
+            norm_name = self.identifier_converter(idx_name)
+            entry = constraints.setdefault(
+                norm_name,
+                make_constraint_entry(
+                    unique=uniqueness == "unique",
+                    index=True,
+                    constraint_type="idx" if idx_type == "normal" else idx_type,
+                    include_orders=True,
+                ),
+            )
+            if col is not None:
+                entry["columns"].append(self.identifier_converter(col))
+                entry["orders"].append(str(descend or "ASC").upper())
         return constraints
 
 

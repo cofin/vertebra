@@ -455,6 +455,7 @@ class LiveStateRoom:
 
     __slots__ = (
         "_history",
+        "_history_lock",
         "_project_delta",
         "_project_snapshot",
         "_publish_fn",
@@ -492,6 +493,7 @@ class LiveStateRoom:
         self.state = state
         self._publish_fn = publish_fn
         self._history: deque[bytes] = deque(maxlen=max_history_size)
+        self._history_lock = threading.Lock()
         self._sequence = 0
         self._project_snapshot = project_snapshot
         self._project_delta = project_delta
@@ -524,12 +526,14 @@ class LiveStateRoom:
     @property
     def published_frames(self) -> list[bytes]:
         """Retained canonical MessagePack delta frames, oldest first, at most ``max_history_size``."""
-        return list(self._history)
+        with self._history_lock:
+            return list(self._history)
 
     @property
     def history_sequence(self) -> int:
         """Sequence number of the latest canonical frame, counting every frame the room has recorded."""
-        return self._sequence
+        with self._history_lock:
+            return self._sequence
 
     @property
     def max_history_size(self) -> int:
@@ -635,12 +639,18 @@ class LiveStateRoom:
         Returns:
             ``(sequence, frame)`` pairs in order, or a single ``(history_sequence, snapshot)`` pair.
         """
-        missing = self._sequence - last_sequence
-        if missing < 0 or missing > len(self._history):
-            return [(self._sequence, self.encode_sync_response(principal=principal))]
-        if missing == 0:
-            return []
-        frames = enumerate(list(self._history)[-missing:], start=self._sequence - missing + 1)
+        with self._history_lock:
+            current_sequence = self._sequence
+            missing = current_sequence - last_sequence
+            if missing < 0 or missing > len(self._history):
+                snapshot_frames: list[bytes] | None = None
+            elif missing == 0:
+                return []
+            else:
+                snapshot_frames = list(self._history)[-missing:]
+        if snapshot_frames is None:
+            return [(current_sequence, self.encode_sync_response(principal=principal))]
+        frames = enumerate(snapshot_frames, start=current_sequence - missing + 1)
         if not self.is_projected:
             return list(frames)
         replayed: list[tuple[int, bytes]] = []
@@ -771,15 +781,18 @@ class LiveStateRoom:
         if not self.is_projected:
             frames = self.state.drain_encoded_deltas()
             for payload in frames:
-                self._history.append(payload)
-                self._sequence += 1
+                with self._history_lock:
+                    self._history.append(payload)
+                    self._sequence += 1
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, payload)
             return frames
         pairs = [(frame, frame.encode()) for frame in self.state.drain_deltas()]
         canonical = [payload for _, payload in pairs]
-        self._history.extend(canonical)
-        self._sequence += len(canonical)
+        if canonical:
+            with self._history_lock:
+                self._history.extend(canonical)
+                self._sequence += len(canonical)
         if pairs and effective_publish_fn is not None:
             await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=True)
         return canonical
@@ -813,8 +826,10 @@ class LiveStateRoom:
                 outbound.append(result_frame.encode())
                 return outbound
             pairs = [(delta, delta.encode()) for delta in self.state.drain_deltas()]
-            self._history.extend(payload for _, payload in pairs)
-            self._sequence += len(pairs)
+            if pairs:
+                with self._history_lock:
+                    self._history.extend(payload for _, payload in pairs)
+                    self._sequence += len(pairs)
             if pairs and effective_publish_fn is not None:
                 await self._publish_projected_frames(pairs, effective_publish_fn, raise_projection_errors=False)
             caller_outbound: list[bytes] = []
@@ -826,8 +841,9 @@ class LiveStateRoom:
             return caller_outbound
         if self.state.apply_delta(frame):
             encoded = frame.encode()
-            self._history.append(encoded)
-            self._sequence += 1
+            with self._history_lock:
+                self._history.append(encoded)
+                self._sequence += 1
             if not self.is_projected:
                 if effective_publish_fn is not None:
                     await effective_publish_fn(self.channel, encoded)

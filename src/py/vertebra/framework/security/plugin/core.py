@@ -6,6 +6,7 @@ import itertools
 import logging
 import math
 import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, cast
 
@@ -379,7 +380,9 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         self._resolved_binding_cookie: str | None = self._config.binding_cookie
         self._session_cookies_by_app: dict[int, str] = {}
         self._base_security_cookies, self._base_session_cookie_prefixes = self._collect_base_security_cookies()
-        self._security_cookies_by_app: dict[int, tuple[frozenset[str], tuple[str, ...]]] = {}
+        self._security_cookies_by_app: weakref.WeakKeyDictionary[Vertebra, tuple[frozenset[str], tuple[str, ...]]] = (
+            weakref.WeakKeyDictionary()
+        )
         self._default_security_cookies: tuple[frozenset[str], tuple[str, ...]] = self._combine_security_cookies(
             self._resolved_session_cookie
         )
@@ -787,20 +790,25 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             _make_handler_id(route.method, route.path): route for route in (*app.routes, *app.websocket_routes)
         }
         if self._config.session_cookie is not None:
+            combined = self._combine_security_cookies(self._config.session_cookie)
             self._session_cookies_by_app[app_id] = self._config.session_cookie
-            self._security_cookies_by_app[app_id] = self._combine_security_cookies(self._config.session_cookie)
+            with self._resource_lock:
+                self._security_cookies_by_app[app] = combined
             return
         session_cfg = app.state.get("session_config")
         eff_cookie = getattr(session_cfg, "effective_cookie_name", None)
         if isinstance(eff_cookie, str) and eff_cookie:
+            combined = self._combine_security_cookies(eff_cookie)
             self._session_cookies_by_app[app_id] = eff_cookie
-            self._security_cookies_by_app[app_id] = self._combine_security_cookies(eff_cookie)
+            with self._resource_lock:
+                self._security_cookies_by_app[app] = combined
             if self._resolved_session_cookie is None:
                 self._resolved_session_cookie = eff_cookie
-                self._default_security_cookies = self._combine_security_cookies(eff_cookie)
+                self._default_security_cookies = combined
         else:
             self._session_cookies_by_app.pop(app_id, None)
-            self._security_cookies_by_app[app_id] = (self._base_security_cookies, self._base_session_cookie_prefixes)
+            with self._resource_lock:
+                self._security_cookies_by_app[app] = (self._base_security_cookies, self._base_session_cookie_prefixes)
 
     def _session_cookie_for(self, app: "Vertebra | None") -> str | None:
         if self._config.session_cookie is not None:
@@ -1289,7 +1297,8 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def _security_cookies_for(self, app: "Vertebra | None" = None) -> tuple[frozenset[str], tuple[str, ...]]:
         if app is not None:
-            cached = self._security_cookies_by_app.get(id(app))
+            with self._resource_lock:
+                cached = self._security_cookies_by_app.get(app)
             if cached is not None:
                 return cached
             return self._combine_security_cookies(self._session_cookie_for(app))

@@ -686,16 +686,23 @@ class KVSessionStore:
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Update ``last_seen_at`` for an active session in the backing store."""
         now_utc = _aware_utc(now)
-        record = await self.get(session_id)
-        if record is None or record.expires_at <= now_utc:
-            return None
-        updated = msgspec.structs.replace(record, last_seen_at=max(record.last_seen_at, now_utc))
-        ttl = self._remaining_ttl(updated.expires_at, now=now_utc)
-        if ttl <= 0:
-            await self._store.delete(self._session_key(session_id))
-            return None
-        await self._store.set(self._session_key(session_id), _encode_auth_session(updated), expires_in=ttl)
-        return updated
+        while True:
+            record = await self.get(session_id)
+            if record is None or record.expires_at <= now_utc:
+                return None
+            async with self._account_mutation_lock(record.account_id):
+                current = await self.get(session_id)
+                if current is None or current.expires_at <= now_utc:
+                    return None
+                if current.account_id != record.account_id:
+                    continue
+                updated = msgspec.structs.replace(current, last_seen_at=max(current.last_seen_at, now_utc))
+                ttl = self._remaining_ttl(updated.expires_at, now=now_utc)
+                if ttl <= 0:
+                    await self._store.delete(self._session_key(session_id))
+                    return None
+                await self._store.set(self._session_key(session_id), _encode_auth_session(updated), expires_in=ttl)
+                return updated
 
     async def revoke(self, session_id: str, *, account_id: str | None = None) -> bool:
         """Revoke one session if present and matching ``account_id`` when provided."""
@@ -1461,7 +1468,7 @@ def _decode_auth_session(raw: bytes) -> AuthSession | None:
         if not isinstance(data, Mapping):
             return None
         raw_digest = data.get("binding_digest")
-        digest_bytes = base64.b64decode(raw_digest) if isinstance(raw_digest, str) else None
+        digest_bytes = base64.b64decode(raw_digest, validate=True) if isinstance(raw_digest, str) else None
         return AuthSession(
             session_id=str(data["session_id"]),
             account_id=str(data["account_id"]),

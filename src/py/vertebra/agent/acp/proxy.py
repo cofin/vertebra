@@ -240,7 +240,10 @@ class ACPProxyMount:
         backend: ACPTransport,
         context: AgentContext,
     ) -> bool:
-        assert self.config.permission_policy is not None
+        policy = self.config.permission_policy
+        if policy is None:
+            msg = "ACPProxy permission_policy must be configured before intercepting permissions"
+            raise RuntimeError(msg)
         if b"\\" not in raw_frame and b"session/request_permission" not in raw_frame:
             return False
         try:
@@ -252,7 +255,7 @@ class ACPProxyMount:
         params = decoded.get("params")
         if not isinstance(params, Mapping):
             return False
-        override = await self.config.permission_policy(context, params)
+        override = await policy(context, params)
         if override is None:
             return False
         response = {

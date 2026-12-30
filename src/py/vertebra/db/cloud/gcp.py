@@ -203,7 +203,7 @@ class _BaseAlloyDBDialer(_BaseGCPDialer):
                 elif field_num == 3:
                     oauth2_token = str_bytes.decode("utf-8", errors="replace")
             else:
-                break
+                idx = _BaseAlloyDBDialer._skip_unknown_field(body, idx, wire_type)
         return {
             "user_agent": user_agent,
             "auth_type": auth_type,
@@ -254,7 +254,7 @@ class _BaseAlloyDBDialer(_BaseGCPDialer):
                 if field_num == 2:
                     error_msg = str_bytes.decode("utf-8", errors="replace")
             else:
-                break
+                idx = _BaseAlloyDBDialer._skip_unknown_field(body, idx, wire_type)
 
         if code != 1:
             msg = f"AlloyDB MetadataExchange failed (code={code}): {error_msg}"
@@ -294,6 +294,20 @@ class _BaseAlloyDBDialer(_BaseGCPDialer):
             server_ip="127.0.0.1",
             expiration_ts=time.time() + 3600,
         )
+
+    @staticmethod
+    def _skip_unknown_field(body: bytes, idx: int, wire_type: int) -> int:
+        if wire_type == 1:
+            end = idx + 8
+        elif wire_type == 5:
+            end = idx + 4
+        else:
+            msg = f"Unsupported protobuf wire type {wire_type}"
+            raise ValueError(msg)
+        if end > len(body):
+            msg = f"Truncated protobuf field for wire type {wire_type}"
+            raise ValueError(msg)
+        return end
 
     @staticmethod
     def _encode_varint(value: int) -> bytes:
@@ -355,14 +369,15 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
         timeout: float = 10.0,
     ) -> ssl.SSLSocket:
         """Establish a synchronous TLS 1.3 mTLS connection to AlloyDB and perform MetadataExchange with retry backoff."""
-        resolved_token = self._resolve_sync_token(
-            oauth2_token,
-            use_cache=self._config.enable_iam_auth,
-        )
         ctx = self._resolve_ssl_context(ssl_context)
 
         def _dial() -> ssl.SSLSocket:
+            resolved_token = self._resolve_sync_token(
+                oauth2_token,
+                use_cache=self._config.enable_iam_auth,
+            )
             raw_sock = socket.create_connection((host, self.port), timeout=timeout)
+            tls_sock: ssl.SSLSocket | None = None
             try:
                 tls_sock = ctx.wrap_socket(raw_sock)
                 req_frame = self.build_handshake_frame(resolved_token)
@@ -381,7 +396,11 @@ class SyncAlloyDBDialer(_BaseAlloyDBDialer):
                 )
                 self.decode_metadata_exchange_response(header + body)
             except BaseException:
-                raw_sock.close()
+                if tls_sock is not None:
+                    with contextlib.suppress(OSError):
+                        tls_sock.close()
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
                 raise
             else:
                 return tls_sock
@@ -440,13 +459,13 @@ class AsyncAlloyDBDialer(_BaseAlloyDBDialer):
         timeout: float = 10.0,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Establish an asynchronous TLS 1.3 mTLS connection to AlloyDB and perform MetadataExchange with retry backoff."""
-        resolved_token = await self._resolve_async_token(
-            oauth2_token,
-            use_cache=self._config.enable_iam_auth,
-        )
         ctx = self._resolve_ssl_context(ssl_context)
 
         async def _dial() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            resolved_token = await self._resolve_async_token(
+                oauth2_token,
+                use_cache=self._config.enable_iam_auth,
+            )
             async with asyncio.timeout(timeout):
                 reader, writer = await asyncio.open_connection(host, self.port, ssl=ctx)
                 try:

@@ -3,10 +3,10 @@
 import re
 from collections.abc import Mapping
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 import msgspec
 
+from vertebra.agent.core.validation import parse_http_authority
 from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.serializers import encode_json_bytes
@@ -120,15 +120,13 @@ def discovery_document(path: str, document: Mapping[str, Any], media_type: str, 
 
 
 def _validate_public_url(value: str) -> None:
-    parsed = urlsplit(value)
-    if (
-        any(ord(char) <= 32 or char in {'"', "\\"} for char in value)
-        or parsed.scheme not in {"https", "http"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or "?" in value
-        or "#" in value
-    ):
+    if any(ord(char) <= 32 or char in {'"', "\\", "?", "#"} for char in value):
         raise ValueError("MCP Server Card URLs must be absolute HTTP URLs without credentials, query, or fragment")
-    if parsed.port is not None and parsed.port == 0:
-        raise ValueError("MCP Server Card URLs must use a valid port")
+    try:
+        parse_http_authority(value, allow_userinfo=False, label="MCP Server Card URL")
+    except ValueError as exc:
+        if "MCP Server Card URL port" in str(exc):
+            raise ValueError("MCP Server Card URLs must use a valid port") from exc
+        raise ValueError(
+            "MCP Server Card URLs must be absolute HTTP URLs without credentials, query, or fragment"
+        ) from exc

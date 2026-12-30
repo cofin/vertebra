@@ -103,7 +103,12 @@ class _BrokerChunkSyncRowSource(_BaseBrokerChunkRowSource[Any]):
         if not self._driver._leased:
             self._driver.acquire_lease()
             self._auto_acquired = True
-        self._consume_open_response(self._driver._send_rpc(self._build_open_request()))
+        try:
+            self._consume_open_response(self._driver._send_rpc(self._build_open_request()))
+        except BaseException:
+            if self._should_release_auto_lease():
+                self._driver.release_lease()
+            raise
 
     def fetch_chunk(self) -> list[dict[str, Any]]:
         """Yield the buffered initial chunk or fetch the next chunk via stream_fetch."""
@@ -141,7 +146,12 @@ class _BrokerChunkAsyncRowSource(_BaseBrokerChunkRowSource[Any]):
         if not self._driver._leased:
             await self._driver.acquire_lease()
             self._auto_acquired = True
-        self._consume_open_response(await self._driver._send_rpc(self._build_open_request()))
+        try:
+            self._consume_open_response(await self._driver._send_rpc(self._build_open_request()))
+        except BaseException:
+            if self._should_release_auto_lease():
+                await self._driver.release_lease()
+            raise
 
     async def fetch_chunk(self) -> list[dict[str, Any]]:
         """Yield the buffered initial chunk or fetch the next chunk asynchronously via stream_fetch."""

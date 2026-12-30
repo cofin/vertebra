@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import threading
 import types
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -85,9 +86,9 @@ class _BaseSessionBroker:
         self.bind_key = bind_key
         self._capacity = resolved_capacity
         self._active_leases: dict[int | str, object] = {}
-        self._conn_leases: dict[int, int | str] = {}
+        self._conn_leases: dict[int, tuple[object, int | str, bool]] = {}
         self._lease_stack: list[int | str] = []
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def capacity(self) -> int:
@@ -123,17 +124,56 @@ class _BaseSessionBroker:
         conn_id = id(dbapi_connection)
         lease = self._acquire_transport_sync(pool_name=self.bind_key, worker_pid=cached_pid())
         key = self._lease_key(lease)
-        with self._lock:
-            self._active_leases[key] = lease
-            self._conn_leases[conn_id] = key
+        conn_leases = self._conn_leases
+        active_leases = self._active_leases
+        lock = self._lock
+        release_fn = self._release_sync_target
+
+        def _drop_dead_conn(dead_ref: weakref.ReferenceType[object]) -> None:
+            stale_lease: object = None
+            with lock:
+                existing = conn_leases.get(conn_id)
+                if existing is not None and existing[0] is dead_ref:
+                    conn_leases.pop(conn_id, None)
+                    stale_lease = active_leases.pop(existing[1], None)
+            if stale_lease is not None:
+                with contextlib.suppress(Exception):
+                    release_fn(stale_lease)
+
+        try:
+            stored_target: object = weakref.ref(dbapi_connection, _drop_dead_conn)
+            is_weak = True
+        except TypeError:
+            stored_target = dbapi_connection
+            is_weak = False
+        replaced_lease: object = None
+        with lock:
+            previous = conn_leases.get(conn_id)
+            if previous is not None and previous[1] != key:
+                replaced_lease = active_leases.pop(previous[1], None)
+            active_leases[key] = lease
+            conn_leases[conn_id] = (stored_target, key, is_weak)
+        if replaced_lease is not None:
+            with contextlib.suppress(Exception):
+                release_fn(replaced_lease)
 
     def on_checkin(self, dbapi_connection: object, connection_record: object = None) -> None:
         """SQLAlchemy PoolEvents.checkin hook releasing the lease."""
         _ = connection_record
         conn_id = id(dbapi_connection)
+        lease: object = None
         with self._lock:
-            key = self._conn_leases.pop(conn_id, None)
-            lease = self._active_leases.pop(key, None) if key is not None else None
+            entry = self._conn_leases.get(conn_id)
+            if entry is not None:
+                stored_target, key, is_weak = entry
+                if is_weak:
+                    resolved = cast("weakref.ReferenceType[object]", stored_target)()
+                    if resolved is None or resolved is dbapi_connection:
+                        self._conn_leases.pop(conn_id, None)
+                        lease = self._active_leases.pop(key, None)
+                elif stored_target is dbapi_connection:
+                    self._conn_leases.pop(conn_id, None)
+                    lease = self._active_leases.pop(key, None)
         if lease is not None:
             self._release_sync_target(lease)
 
@@ -291,18 +331,19 @@ class SyncSessionBroker(_BaseSessionBroker):
     ) -> Generator[Any]:
         """Acquire a lease, yield a synchronous session, roll back on error, and release in finally."""
         lease = self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
-        session = self._resolve_session(session_factory)
+        session: Any = None
         released = False
         try:
+            session = self._resolve_session(session_factory)
             yield session
         except BaseException:
-            if callable(rollback_fn := getattr(session, "rollback", None)):
+            if session is not None and callable(rollback_fn := getattr(session, "rollback", None)):
                 rollback_fn()
             self.release_lease(lease, in_tx=False, pool_name=pool_name)
             released = True
             raise
         finally:
-            if callable(close_fn := getattr(session, "close", None)):
+            if session is not None and callable(close_fn := getattr(session, "close", None)):
                 with contextlib.suppress(Exception):
                     close_fn()
             if not released:
@@ -390,19 +431,20 @@ class AsyncSessionBroker(_BaseSessionBroker):
     ) -> AsyncGenerator[Any]:
         """Acquire a lease asynchronously, yield an async session, roll back on error, and release in finally."""
         lease = await self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
-        raw_session = self._resolve_session(session_factory)
-        session = await raw_session if isinstance(raw_session, Awaitable) else raw_session
+        session: Any = None
         released = False
         try:
+            raw_session = self._resolve_session(session_factory)
+            session = await raw_session if isinstance(raw_session, Awaitable) else raw_session
             yield session
         except BaseException:
-            if callable(rollback_fn := getattr(session, "rollback", None)):
+            if session is not None and callable(rollback_fn := getattr(session, "rollback", None)):
                 await _call_session_method_async(rollback_fn)
             await self.release_lease(lease, in_tx=False, pool_name=pool_name)
             released = True
             raise
         finally:
-            if callable(close_fn := getattr(session, "close", None)):
+            if session is not None and callable(close_fn := getattr(session, "close", None)):
                 with contextlib.suppress(Exception):
                     await _call_session_method_async(close_fn)
             if not released:
@@ -447,7 +489,7 @@ class AsyncSessionBroker(_BaseSessionBroker):
             await target_lease.release()
             return True
         if isinstance(target_lease, SyncConnectionLease):
-            target_lease.release()
+            await run_sync(target_lease.release)
             return True
         if callable(release_fn := getattr(target_lease, "release", None)):
             await _call_session_method_async(release_fn, on_loop=self._transport_is_async)

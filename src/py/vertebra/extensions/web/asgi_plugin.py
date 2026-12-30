@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import hashlib
 import inspect
+import threading
 import weakref
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -395,6 +396,7 @@ class BaseAsgiVertebraPlugin:
         "_compiled_routes",
         "_config",
         "_fastpath",
+        "_finalize_lock",
         "_finalized_app",
         "_offload_plan",
         "_router_table",
@@ -407,6 +409,7 @@ class BaseAsgiVertebraPlugin:
         self._router_table: AsgiRouterTable | None = None
         self._fastpath: Any = None
         self._finalized_app: Any = None
+        self._finalize_lock = threading.RLock()
 
     @property
     def config(self) -> Any:
@@ -723,21 +726,25 @@ class VertebraPlugin(BaseAsgiVertebraPlugin):
             set_lifespan_active_state=True,
         )
         self._attach_middleware(app, state)
-        self._finalized_app = None
-        self._finalize(app, state, strip_python_middleware=self._python_middleware_stripped)
+        with self._finalize_lock:
+            self._finalized_app = None
+            self._finalize(app, state, strip_python_middleware=self._python_middleware_stripped)
         if not already_initialized:
             set_state_item(state, "_vertebra_initialized", True)
         return app
 
     def ensure_finalized(self, app: Any) -> None:
         """Idempotently finalize route compilation, fastpath binding, and offload JSON on ``app``."""
-        if app is None or self._finalized_app is app:
+        if app is None:
             return
-        self._finalized_app = app
-        state = ensure_app_state(app)
-        rust_active = is_rust_offload_active()
-        self._finalize(app, state, strip_python_middleware=rust_active)
-        self._python_middleware_stripped = rust_active
+        with self._finalize_lock:
+            if self._finalized_app is app:
+                return
+            state = ensure_app_state(app)
+            rust_active = is_rust_offload_active()
+            self._finalize(app, state, strip_python_middleware=rust_active)
+            self._python_middleware_stripped = rust_active
+            self._finalized_app = app
 
     def release_handles(self, app: Any = None) -> None:
         """Release transient runtime handles when the application lifespan exits."""

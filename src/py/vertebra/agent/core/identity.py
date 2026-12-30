@@ -618,7 +618,9 @@ class JwksIdentitySource:
         if verifier is not None:
             self.verifier = verifier
         else:
-            assert config is not None
+            if config is None:
+                msg = "JwksIdentitySource requires either verifier or config"
+                raise ValueError(msg)
             self.verifier = JWKSVerifier(
                 config,
                 async_client=async_client,

@@ -136,8 +136,9 @@ class Embedder:
         if len(title_list) != len(text_list):
             raise ValueError("titles length must match texts length")
         if self._cache is None:
+            batch = await self._embed_batch_impl(text_list, task=task, titles=title_list)
             self._record_usage(text_list)
-            return await self._embed_batch_impl(text_list, task=task, titles=title_list)
+            return batch
 
         lookup_keys = [f"{title_list[i]}|{t}" if title_list[i] else t for i, t in enumerate(text_list)]
         cached_hits: dict[int, VectorView] = {}
@@ -155,17 +156,19 @@ class Embedder:
                 miss_texts.append(item_text)
                 miss_titles.append(title_list[idx])
 
-        self._record_usage(miss_texts, cached_texts=cached_texts)
         if not miss_indices:
+            self._record_usage(miss_texts, cached_texts=cached_texts)
             return self._assemble_vector_batch([cached_hits[idx] for idx in range(len(text_list))])
         if not cached_hits:
             batch = await self._embed_batch_impl(text_list, task=task, titles=title_list)
+            self._record_usage(miss_texts, cached_texts=cached_texts)
             if batch.dimensions == self._cache.dimensions:
                 for idx in range(len(text_list)):
                     self._cache.insert(self._model, task, lookup_keys[idx], batch[idx])
             return batch
 
         miss_batch = await self._embed_batch_impl(miss_texts, task=task, titles=miss_titles)
+        self._record_usage(miss_texts, cached_texts=cached_texts)
         if miss_batch.dimensions == self._cache.dimensions:
             for offset, orig_idx in enumerate(miss_indices):
                 self._cache.insert(self._model, task, lookup_keys[orig_idx], miss_batch[offset])
@@ -247,8 +250,8 @@ class Embedder:
         title: str | None = None,
     ) -> VectorView:
         """Embed a single text item, defaulting to a 1-row `_embed_batch_impl` call."""
-        self._record_usage((text,))
         batch = await self._embed_batch_impl([text], task=task, titles=[title])
+        self._record_usage((text,))
         return batch[0]
 
     async def _embed_batch_impl(

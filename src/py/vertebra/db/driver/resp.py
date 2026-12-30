@@ -348,6 +348,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             and not self.shared_pubsub_socket
             and not read_from_replicas
             and not enable_capa_redirect
+            and self.tls_profile == "compatible"
             and db_provider is None
         ):
             return (self.dialect, self.url)
@@ -372,6 +373,8 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
             base_key = (*base_key, self.shared_pubsub_socket)
         if read_from_replicas or enable_capa_redirect:
             base_key = (*base_key, ("redis_routing", read_from_replicas, enable_capa_redirect))
+        if self.tls_profile != "compatible":
+            base_key = (*base_key, ("tls_profile", self.tls_profile))
         if db_provider is None:
             return base_key
         try:

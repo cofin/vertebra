@@ -815,7 +815,9 @@ class _BaseValidatorEmitter(SchemaEmitter):
             node, NamedTypeRef
         ):
             ref_name = node.name
-            assert ref_name is not None
+            if ref_name is None:
+                msg = f"Type reference node {node!r} is missing a name"
+                raise RuntimeError(msg)
             base = self._reference(ref_name, recursive=self._is_recursive_reference(ref_name))
         elif isinstance(node, ObjectType):
             base = self._render_inline_object(node)

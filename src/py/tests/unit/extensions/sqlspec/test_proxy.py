@@ -2335,3 +2335,62 @@ def test_proxy_projection_normalizes_mixed_tuple_and_list_rows() -> None:
     assert cols == ["id", "name"]
     assert rows == [(1, "alpha"), (2, "beta"), (3, "gamma")]
     assert all(type(row) is tuple for row in rows)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_proxy_stream_start_failure_and_send_rpc_type_error_no_retry(mode: Literal["sync", "async"]) -> None:
+    """Stream start() releases auto-acquired leases on failure and _send_rpc does not retry TypeError."""
+    calls: list[str] = []
+
+    def _sync_fail_stream(req: BrokerRPCRequest) -> BrokerRPCResponse:
+        calls.append(req.op)
+        if req.op == "stream_open":
+            return BrokerRPCResponse(
+                request_id=req.request_id,
+                ok=False,
+                slot_idx=1,
+                generation=1,
+                error_type="RuntimeError",
+                error_message="stream boom",
+            )
+        return BrokerRPCResponse(request_id=req.request_id, ok=True, slot_idx=1, generation=1)
+
+    async def _async_fail_stream(req: BrokerRPCRequest) -> BrokerRPCResponse:
+        return _sync_fail_stream(req)
+
+    proxy_cls: Any = ProxySyncDriver if mode == "sync" else ProxyAsyncDriver
+    proxy: Any = proxy_cls(_sync_fail_stream if mode == "sync" else _async_fail_stream)
+    try:
+        stream = proxy.dispatch_select_stream(SQL("SELECT 1"), chunk_size=2)
+        with pytest.raises(Exception, match="stream boom"):
+            async with enter_context(mode, stream) as open_stream:
+                if mode == "sync":
+                    list(open_stream)
+                else:
+                    _ = [row async for row in open_stream]
+        assert proxy.is_leased is False
+        assert calls == ["acquire", "stream_open", "release"]
+    finally:
+        await settle(mode, proxy.close())
+
+    type_err_calls = 0
+
+    def _sync_type_error(req: BrokerRPCRequest) -> BrokerRPCResponse:
+        nonlocal type_err_calls
+        _ = req
+        type_err_calls += 1
+        raise TypeError("internal transport bug")
+
+    async def _async_type_error(req: BrokerRPCRequest) -> BrokerRPCResponse:
+        nonlocal type_err_calls
+        _ = req
+        type_err_calls += 1
+        raise TypeError("internal transport bug")
+
+    err_proxy: Any = proxy_cls(_sync_type_error if mode == "sync" else _async_type_error)
+    try:
+        with pytest.raises(TypeError, match="internal transport bug"):
+            await settle(mode, err_proxy.acquire_lease())
+        assert type_err_calls == 1
+    finally:
+        await settle(mode, err_proxy.close())

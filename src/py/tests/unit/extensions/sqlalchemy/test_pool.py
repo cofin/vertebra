@@ -40,7 +40,12 @@ from vertebra.extensions.sqlalchemy.async_adapter import (
 from vertebra.extensions.sqlalchemy.dialects import (
     AsyncPostgreSQLDialect,
 )
-from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool, broker_creator
+from vertebra.extensions.sqlalchemy.pool import (
+    AsyncBrokerPool,
+    SyncBrokerPool,
+    _resolve_pool_broker_target,
+    broker_creator,
+)
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConfig,
 )
@@ -1053,3 +1058,19 @@ def test_sync_broker_pool_idle_do_get_acquires_lease_lock_once(tmp_path: Path) -
     finally:
         pool.dispose()
         transport.close()
+
+
+def test_resolve_pool_broker_target_accepts_async_broker_lease_source() -> None:
+    """_resolve_pool_broker_target accepts AsyncBrokerLeaseSource implementations directly."""
+
+    class _AsyncOnlyLeaseSource:
+        async def acquire(self, *, bind_key: str | None = "default", worker_id: int | None = None) -> object:
+            _ = (bind_key, worker_id)
+            return object()
+
+        async def quarantine(self, lease: object) -> None:
+            _ = lease
+
+    source = _AsyncOnlyLeaseSource()
+    assert isinstance(source, AsyncBrokerLeaseSource)
+    assert _resolve_pool_broker_target(source) is source

@@ -424,7 +424,9 @@ async def run_message(
 
 async def execute_message(service: "A2AService", task: Task) -> tuple[TaskStatus, tuple[Artifact, ...]]:
     message = task.status.message
-    assert message is not None
+    if message is None:
+        msg = f"A2A task '{task.task_id}' has no status message to execute"
+        raise RuntimeError(msg)
     if service.executor is not None:
         result = await service.executor(message, task.context_id, task.task_id)
         if isinstance(result, Task):

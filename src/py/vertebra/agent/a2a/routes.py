@@ -154,7 +154,9 @@ class A2AHttpHandler:
                     headers["x-forwarded-proto"] = "https"
             if discovery or current is not None:
                 return current
-            assert scope is not None
+            if scope is None:
+                msg = "ASGI scope is required to resolve request context"
+                raise RuntimeError(msg)
             return await self.request_context(scope, headers, identity_source)
 
         def _extract_headers(request: Request) -> dict[str, str]:
@@ -379,8 +381,17 @@ class A2AHttpHandler:
 
     @property
     def _sdk(self) -> "_HttpSdk":
-        assert self._http_sdk is not None
+        if self._http_sdk is None:
+            msg = "A2A HTTP SDK bindings are not initialized"
+            raise RuntimeError(msg)
         return self._http_sdk
+
+    @property
+    def _compat(self) -> "V03CompatDispatcher":
+        if self._v03_compat is None:
+            msg = "A2A 0.3 compatibility handler is not configured"
+            raise RuntimeError(msg)
+        return self._v03_compat
 
     def _interfaces(self, headers: Mapping[str, str]) -> tuple["pb.AgentInterface", ...]:
         proto = self._sdk.proto
@@ -516,7 +527,9 @@ class A2AHttpHandler:
 
     def _rest_v03_resolver(self, method: str, template: str) -> Callable[[Mapping[str, str]], "_RestRoute | None"]:
         """Return a resolver reading A2A 0.3 ``/v1/...`` path parameters from router matches."""
-        assert self._rest_lead is not None
+        if self._rest_lead is None:
+            msg = "A2A REST route prefix is not initialized"
+            raise RuntimeError(msg)
         segments = template[len(self._rest_lead) :].split("/")[1:]
         count = len(segments)
         if count == 1:
@@ -560,7 +573,9 @@ class A2AHttpHandler:
         in the request path, so the resolver only splits the task verb and unquotes the values. A
         request without the template's parameters resolves to `None`.
         """
-        assert self._rest_lead is not None
+        if self._rest_lead is None:
+            msg = "A2A REST route prefix is not initialized"
+            raise RuntimeError(msg)
         segments = template[len(self._rest_lead) :].split("/")
         has_tenant = segments[0] == "{tenant}"
         tenant_key = "tenant" if has_tenant else ""
@@ -834,7 +849,9 @@ class A2AHttpHandler:
     def _invoke(self, name: str, params: Any, call: "A2ACall") -> Awaitable[Any]:
         """Start one model operation of `A2ARequestHandler` with decoded params; the caller awaits it."""
         handler = self.request_handler
-        assert handler is not None
+        if handler is None:
+            msg = "A2A request handler is not configured"
+            raise RuntimeError(msg)
         match name:
             case "SendMessage" | "SendStreamingMessage":
                 message = wire.message_from_wire(params.message)
@@ -1035,7 +1052,9 @@ class A2AHttpHandler:
         A direct message reply or a task that already ended keeps the Python stream.
         """
         stream_id = wire_request.stream_id
-        assert stream_id is not None
+        if stream_id is None:
+            msg = "Wire request stream_id is required to attach hub stream"
+            raise RuntimeError(msg)
         first = stream.first_event
         if not isinstance(first, models.Task) or first.status.state in models.TERMINAL_A2A_STATES:
             self.service.close_wire_stream(stream_id)
@@ -1119,7 +1138,7 @@ class A2AHttpHandler:
         body: bytes,
         context: AgentContext | None,
     ) -> HttpResponse:
-        assert self._v03_compat is not None
+        compat = self._compat
         sdk = self._sdk
         errors = sdk.errors
         request_id: str | int | None = None
@@ -1133,7 +1152,7 @@ class A2AHttpHandler:
             self._assert_rpc_content_type(headers)
             self._assert_v03_version_header(headers)
             raw_body = self._decode_rpc_object(body)
-            return await self._v03_compat.handle_rpc(
+            return await compat.handle_rpc(
                 request_id,
                 notification,
                 name,
@@ -1166,7 +1185,7 @@ class A2AHttpHandler:
         fields: Mapping[str, str],
         context: AgentContext | None,
     ) -> HttpResponse:
-        assert self._v03_compat is not None
+        compat = self._compat
         requested = self._requested_extensions(headers)
         ext_headers = self._extension_response_headers(requested)
         try:
@@ -1178,7 +1197,7 @@ class A2AHttpHandler:
         query_params = (
             {key: values[-1] for key, values in parse_qs(query, keep_blank_values=True).items()} if query else {}
         )
-        return await self._v03_compat.handle_rest(
+        return await compat.handle_rest(
             name,
             headers,
             body,
@@ -1209,9 +1228,8 @@ class A2AHttpHandler:
             self._assert_rpc_content_type(headers)
             dialect = self._negotiate_rpc_dialect(headers, name)
             if dialect == "0.3":
-                assert self._v03_compat is not None
                 raw_body = self._decode_rpc_object(body)
-                return await self._v03_compat.handle_rpc(
+                return await self._compat.handle_rpc(
                     request_id,
                     notification,
                     name,

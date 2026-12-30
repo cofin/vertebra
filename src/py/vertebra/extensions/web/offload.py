@@ -34,11 +34,38 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
-_STATIC_BLOCKING_MIDDLEWARE_NAMES: frozenset[str] = frozenset(
-    {"SessionMiddleware", "AuthenticationMiddleware", "TrustedHostMiddleware"}
+_GZIP_MIDDLEWARE_QUALNAMES: frozenset[str] = frozenset({"starlette.middleware.gzip.GZipMiddleware"})
+_CORS_MIDDLEWARE_QUALNAMES: frozenset[str] = frozenset({"starlette.middleware.cors.CORSMiddleware"})
+_STATIC_BLOCKING_MIDDLEWARE_QUALNAMES: frozenset[str] = frozenset(
+    {
+        "starlette.middleware.sessions.SessionMiddleware",
+        "starlette.middleware.authentication.AuthenticationMiddleware",
+        "starlette.middleware.trustedhost.TrustedHostMiddleware",
+    }
 )
+_STARLETTE_MOUNT_QUALNAMES: frozenset[str] = frozenset({"starlette.routing.Mount"})
+_STARLETTE_STATIC_FILES_QUALNAMES: frozenset[str] = frozenset({"starlette.staticfiles.StaticFiles"})
+_INTERNAL_QUALNAME_MAP: dict[str, str] = {
+    "StarletteOffloadMiddleware": "vertebra.extensions.web.asgi_plugin.StarletteOffloadMiddleware",
+    "FastAPIOffloadMiddleware": "vertebra.extensions.fastapi.plugin.FastAPIOffloadMiddleware",
+}
 STARLETTE_INTERNAL_MIDDLEWARE_NAMES: frozenset[str] = frozenset({"StarletteOffloadMiddleware"})
 FASTAPI_INTERNAL_MIDDLEWARE_NAMES: frozenset[str] = frozenset({"FastAPIOffloadMiddleware"})
+
+
+def _class_qualname(cls: Any) -> str:
+    if cls is None:
+        return ""
+    module = getattr(cls, "__module__", "") or ""
+    qualname = getattr(cls, "__qualname__", getattr(cls, "__name__", "")) or ""
+    return f"{module}.{qualname}" if module and qualname else qualname
+
+
+def _resolve_internal_qualnames(internal_middleware_names: frozenset[str]) -> frozenset[str]:
+    resolved: set[str] = set()
+    for name in internal_middleware_names:
+        resolved.add(_INTERNAL_QUALNAME_MAP.get(name, name))
+    return frozenset(resolved)
 
 
 class OffloadToggles(Protocol):
@@ -159,16 +186,17 @@ def offload_asgi_middlewares(
     retained_middleware: list[Any] = []
     removed_any = False
     rust_active = is_rust_offload_active()
+    internal_qualnames = _resolve_internal_qualnames(internal_middleware_names)
 
     for mw in list(getattr(app, "user_middleware", None) or ()):
-        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
-        if cls_name in internal_middleware_names:
+        cls_qualname = _class_qualname(getattr(mw, "cls", None))
+        if cls_qualname in internal_qualnames:
             retained_middleware.append(mw)
             continue
         kwargs = dict(getattr(mw, "kwargs", None) or {})
         args = tuple(getattr(mw, "args", None) or ())
 
-        if cls_name == "GZipMiddleware" and enable_compression and compression_spec is None:
+        if cls_qualname in _GZIP_MIDDLEWARE_QUALNAMES and enable_compression and compression_spec is None:
             min_size = int(kwargs.get("minimum_size", args[0] if args else 500))
             compresslevel = int(kwargs.get("compresslevel", args[1] if len(args) > 1 else 9))
             compression_spec = CompressionOffloadSpec(
@@ -184,7 +212,7 @@ def offload_asgi_middlewares(
             if strip_python_middleware and rust_active:
                 removed_any = True
                 continue
-        elif cls_name == "CORSMiddleware" and enable_cors and cors_spec is None:
+        elif cls_qualname in _CORS_MIDDLEWARE_QUALNAMES and enable_cors and cors_spec is None:
             allow_origins = tuple(str(o) for o in kwargs.get("allow_origins", ()))
             allow_credentials = bool(kwargs.get("allow_credentials", False))
             if not (allow_credentials and "*" in allow_origins):
@@ -251,15 +279,16 @@ def has_non_offloadable_asgi_middleware(
     )
     offloadable: set[str] = set()
     if allow_gzip:
-        offloadable.add("GZipMiddleware")
+        offloadable.update(_GZIP_MIDDLEWARE_QUALNAMES)
     if allow_cors:
-        offloadable.add("CORSMiddleware")
+        offloadable.update(_CORS_MIDDLEWARE_QUALNAMES)
+    internal_qualnames = _resolve_internal_qualnames(internal_middleware_names)
 
     for mw in getattr(app, "user_middleware", None) or ():
-        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
-        if cls_name in internal_middleware_names:
+        cls_qualname = _class_qualname(getattr(mw, "cls", None))
+        if cls_qualname in internal_qualnames:
             continue
-        if not (rust_active and cls_name in offloadable):
+        if not (rust_active and cls_qualname in offloadable):
             return True
     return False
 
@@ -316,22 +345,21 @@ def has_non_offloadable_fastapi_middleware(app: Any, *, config: OffloadToggles |
 
 def _has_static_blocking_middleware(middlewares: Any) -> bool:
     for mw in middlewares or ():
-        cls_name = getattr(getattr(mw, "cls", None), "__name__", "")
-        if cls_name in _STATIC_BLOCKING_MIDDLEWARE_NAMES:
+        if _class_qualname(getattr(mw, "cls", None)) in _STATIC_BLOCKING_MIDDLEWARE_QUALNAMES:
             return True
     return False
 
 
 def _walk_asgi_static_mounts(routes: Any, *, prefix: str, out: list[StaticMountOffloadSpec]) -> None:
     for route in routes or ():
-        if type(route).__name__ != "Mount":
+        if _class_qualname(type(route)) not in _STARLETTE_MOUNT_QUALNAMES:
             continue
         if mount_has_wrapped_middleware(route):
             continue
         route_path = str(getattr(route, "path", "") or "/")
         full_prefix = join_mount_path(prefix, route_path)
         mounted_app = getattr(route, "app", None)
-        if mounted_app is not None and type(mounted_app).__name__ == "StaticFiles":
+        if mounted_app is not None and _class_qualname(type(mounted_app)) in _STARLETTE_STATIC_FILES_QUALNAMES:
             directories: list[str] = []
             raw_dir = getattr(mounted_app, "directory", None)
             if raw_dir is not None:

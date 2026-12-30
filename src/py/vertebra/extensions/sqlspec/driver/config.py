@@ -79,7 +79,7 @@ class _AdapterLifecycleMixin:
 
     __slots__ = ()
 
-    _SHARED_POOL_LOCK: ClassVar[threading.Lock] = threading.Lock()
+    _SHARED_POOL_LOCK: ClassVar[contextlib.AbstractContextManager[Any]] = threading.RLock()
     _SHARED_POOL_REFS: ClassVar[dict[int, tuple[Any, int]]] = {}
     _PENDING_FINALIZER_CLOSES: ClassVar[set[asyncio.Task[None]]] = set()
     _ADAPTER_META_KEYS: ClassVar[frozenset[str]] = frozenset(
@@ -777,6 +777,40 @@ class _AdapterLifecycleMixin:
                     cache.pop(cache_key, None)
 
     @classmethod
+    def _claim_driver_close(cls, driver: Any) -> tuple[bool, bool]:
+        """Atomically mark `driver` closed, detach any finalizer, and decrement its shared refcount."""
+        with cls._SHARED_POOL_LOCK:
+            if driver._driver_closed:
+                return False, False
+            driver._driver_closed = True
+            fin = getattr(driver, "_driver_finalizer", None)
+            if fin is not None:
+                driver._driver_finalizer = None
+                fin.detach()
+            native = driver.connection
+            if native is None:
+                return False, False
+            key = id(native)
+            entry = cls._SHARED_POOL_REFS.get(key)
+            if entry is not None:
+                next_count = entry[1] - 1
+                if next_count > 0:
+                    cls._SHARED_POOL_REFS[key] = (native, next_count)
+                    return False, True
+                cls._SHARED_POOL_REFS.pop(key, None)
+                return True, True
+            return True, bool(driver._shared_pool)
+
+    @classmethod
+    def _attach_driver_finalizer(cls, driver: Any, native: Any, *, is_async: bool) -> None:
+        """Attach a GC finalizer to release a shared driver refcount if `close()` is skipped."""
+        if not hasattr(driver, "_driver_finalizer"):
+            return
+        callback = cls._finalize_shared_async_driver if is_async else cls._finalize_shared_sync_driver
+        with contextlib.suppress(TypeError):
+            driver._driver_finalizer = weakref.finalize(driver, callback, native)
+
+    @classmethod
     def _acquire_shared_native_driver(
         cls,
         driver_config: Any,
@@ -1114,7 +1148,18 @@ class SyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: SyncDriverAdapterB
     def create_driver(self) -> DriverT:
         """Construct a fresh synchronous adapter driver over the active pool."""
         native = self.provide_pool()
-        return self._prepare_driver(self._build_adapter_driver(native, shared_pool=self._pool_is_shared))
+        shared_pool = self._pool_is_shared
+        if shared_pool:
+            self._retain_shared_native_driver(native)
+        try:
+            driver = self._prepare_driver(self._build_adapter_driver(native, shared_pool=shared_pool))
+        except BaseException:
+            if shared_pool:
+                self._release_shared_native_driver(native, close_when_unshared=True)
+            raise
+        if shared_pool:
+            self._attach_driver_finalizer(driver, native, is_async=False)
+        return driver
 
     def create_connection(self) -> Any:
         """Construct and return a fresh standalone native synchronous Vertebra driver."""
@@ -1321,7 +1366,18 @@ class AsyncAdapterConfig[ConfigT, ConnectionT, PoolT, DriverT: AsyncDriverAdapte
     def create_driver(self) -> DriverT:
         """Construct a fresh asynchronous adapter driver over the active pool."""
         native = self._acquire_pool_sync()
-        return self._prepare_driver(self._build_adapter_driver(native, shared_pool=self._pool_is_shared))
+        shared_pool = self._pool_is_shared
+        if shared_pool:
+            self._retain_shared_native_driver(native)
+        try:
+            driver = self._prepare_driver(self._build_adapter_driver(native, shared_pool=shared_pool))
+        except BaseException:
+            if shared_pool:
+                self._finalize_shared_async_driver(native)
+            raise
+        if shared_pool:
+            self._attach_driver_finalizer(driver, native, is_async=True)
+        return driver
 
     async def create_connection(self) -> Any:
         """Construct and return a fresh standalone native asynchronous Vertebra driver."""

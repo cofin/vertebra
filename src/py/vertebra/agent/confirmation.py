@@ -319,9 +319,8 @@ class SyncConfirmationGate:
                 payload=payload,
                 now_ms=now_ms,
             )
-            if record is None:
+            if record is None or token is None:
                 return False
-            assert token is not None
             if self._store is not None and not self._store.claim_consumed(
                 token,
                 self._remaining_ttl_locked(record.ticket, now_ms),
@@ -368,9 +367,8 @@ class SyncConfirmationGate:
                 scope,
                 now_ms=now_ms,
             )
-            if record is None:
+            if record is None or token is None:
                 return False
-            assert token is not None
             if self._store is not None and not self._store.claim_consumed(
                 token,
                 self._remaining_ttl_locked(record.ticket, now_ms),

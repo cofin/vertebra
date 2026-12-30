@@ -811,7 +811,9 @@ def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]
 
         ambiguous_names.add(name)
         for origin, _ in distinct_defs:
-            assert origin is not None
+            if origin is None:
+                msg = f"Ambiguous component {name!r} is missing an origin"
+                raise ValueError(msg)
             digest = hashlib.sha256(origin.encode("utf-8")).hexdigest()[:8]
             disambiguated = f"{name}_{digest}"
             if disambiguated in used_names or disambiguated in rename_map.values():

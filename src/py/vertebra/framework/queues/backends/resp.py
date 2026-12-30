@@ -416,14 +416,14 @@ class RESPStreamQueueBackend:
         """Synchronously persist task execution result."""
         key = f"{self._prefix}:result:{record.task_id}"
         payload = encode_json_bytes(record).decode("utf-8")
-        px = int(ttl_seconds * 1000) if ttl_seconds is not None else None
+        px = max(1, int(ttl_seconds * 1000)) if ttl_seconds is not None else None
         self._get_sync_client().set(key, payload, px=px)
 
     async def astore_result(self, record: TaskResultRecord, *, ttl_seconds: float | None = 86400.0) -> None:
         """Asynchronously persist task execution result."""
         key = f"{self._prefix}:result:{record.task_id}"
         payload = encode_json_bytes(record).decode("utf-8")
-        px = int(ttl_seconds * 1000) if ttl_seconds is not None else None
+        px = max(1, int(ttl_seconds * 1000)) if ttl_seconds is not None else None
         await self._client.set(key, payload, px=px)
 
     def get_result(self, task_id: str) -> TaskResultRecord | None:
@@ -576,15 +576,6 @@ class RESPStreamQueueBackend:
             return False
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
-        acked = await self._client.xack(
-            stream_key,
-            consumer_group,
-            envelope.receipt_handle,
-        )
-        if int(acked or 0) <= 0:
-            return False
-        await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
-        self._forget_entry(envelope.task_id)
         now = time.time()
         has_delay = delay_seconds is not None and delay_seconds > 0.0
         sched_at = now + delay_seconds if has_delay and delay_seconds is not None else None
@@ -593,7 +584,51 @@ class RESPStreamQueueBackend:
             scheduled_at=sched_at,
             receipt_handle=None,
         )
-        await self.enqueue(released_env)
+        released_payload = encode_json_bytes(released_env).decode("utf-8")
+        scheduled_key = f"{self._prefix}:scheduled"
+        dest_stream_key = f"{self._prefix}:lane:{released_env.lane}"
+        cancel_key = self._cancel_key(envelope.task_id)
+        dest_entry_id: str | None = None
+        if has_delay and sched_at is not None:
+            moved = await self._eval_lua(
+                _ACK_AND_ZADD_LUA,
+                3,
+                stream_key,
+                scheduled_key,
+                cancel_key,
+                consumer_group,
+                envelope.receipt_handle,
+                sched_at,
+                released_payload,
+            )
+            if int(moved or 0) <= 0:
+                return False
+        else:
+            raw_dest_id = await self._eval_lua(
+                _ACK_AND_XADD_LUA,
+                3,
+                stream_key,
+                dest_stream_key,
+                cancel_key,
+                consumer_group,
+                envelope.receipt_handle,
+                0,
+                "payload",
+                released_payload,
+                "lane",
+                released_env.lane,
+                "task_name",
+                released_env.task_name,
+            )
+            dest_entry_id = _decode_str(raw_dest_id) if raw_dest_id else None
+            if not dest_entry_id:
+                return False
+        self._forget_entry(envelope.task_id)
+        if has_delay and sched_at is not None:
+            self._record_scheduled_due(sched_at)
+        elif dest_entry_id is not None:
+            self._remember_entry(released_env.task_id, dest_stream_key, dest_entry_id)
+            await self._publish_wakeup(released_env.lane)
         return True
 
     async def heartbeat(
@@ -712,23 +747,19 @@ class RESPStreamQueueBackend:
     ) -> tuple[bool, DeadLetterEntry | None]:
         """Nack task envelope and report whether the claim settlement succeeded."""
         consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
-        if envelope.receipt_handle:
-            stream_key = f"{self._prefix}:lane:{envelope.lane}"
-            acked = await self._client.xack(
-                stream_key,
-                consumer_group,
-                envelope.receipt_handle,
-            )
-            if int(acked or 0) <= 0:
-                return False, None
-            await self._cleanup_acked_entry(stream_key, envelope.receipt_handle, envelope.task_id)
-        else:
-            await self._clear_cancel_marker(envelope.task_id)
-        self._forget_entry(envelope.task_id)
-
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
         result: DeadLetterEntry | None = None
+        dlq_key = f"{self._prefix}:dlq"
+        scheduled_key = f"{self._prefix}:scheduled"
+        retry_stream_key: str | None = None
+        retry_entry_id: str | None = None
+        retry_payload: str | None = None
+        retry_lane: str | None = None
+        due_at: float | None = None
+        dest_key: str
+        dest_maxlen = 0
+        dest_fields: tuple[str, ...] = ()
 
         if send_to_dlq or envelope.attempt >= envelope.max_retries:
             dlq_id = uuid.uuid4().hex
@@ -740,13 +771,9 @@ class RESPStreamQueueBackend:
                 failed_at=time.time(),
             )
             dlq_payload = encode_json_bytes(dlq_entry).decode("utf-8")
-            dlq_key = f"{self._prefix}:dlq"
-            dlq_max_len = getattr(self._config, "dlq_max_len", 10_000)
-            await self._client.xadd(
-                dlq_key,
-                {"payload": dlq_payload, "dlq_id": dlq_id},
-                maxlen=dlq_max_len,
-            )
+            dest_key = dlq_key
+            dest_maxlen = int(getattr(self._config, "dlq_max_len", 10_000) or 0)
+            dest_fields = ("payload", dlq_payload, "dlq_id", dlq_id)
             result = dlq_entry
         else:
             now = time.time()
@@ -758,19 +785,81 @@ class RESPStreamQueueBackend:
                     scheduled_at=None,
                     receipt_handle=None,
                 )
-                await self.enqueue(retry_env)
+                retry_lane = retry_env.lane
+                retry_stream_key = f"{self._prefix}:lane:{retry_env.lane}"
+                dest_key = retry_stream_key
+                dest_fields = (
+                    "payload",
+                    encode_json_bytes(retry_env).decode("utf-8"),
+                    "lane",
+                    retry_env.lane,
+                    "task_name",
+                    retry_env.task_name,
+                )
             else:
+                due_at = now + delay
                 retry_env = msgspec.structs.replace(
                     envelope,
                     attempt=envelope.attempt + 1,
-                    scheduled_at=now + delay,
+                    scheduled_at=due_at,
                     receipt_handle=None,
                 )
                 retry_payload = encode_json_bytes(retry_env).decode("utf-8")
-                scheduled_key = f"{self._prefix}:scheduled"
-                due_at = now + delay
+                dest_key = scheduled_key
+
+        if envelope.receipt_handle:
+            stream_key = f"{self._prefix}:lane:{envelope.lane}"
+            cancel_key = self._cancel_key(envelope.task_id)
+            if retry_payload is not None and due_at is not None:
+                moved = await self._eval_lua(
+                    _ACK_AND_ZADD_LUA,
+                    3,
+                    stream_key,
+                    scheduled_key,
+                    cancel_key,
+                    consumer_group,
+                    envelope.receipt_handle,
+                    due_at,
+                    retry_payload,
+                )
+                if int(moved or 0) <= 0:
+                    return False, None
+            else:
+                raw_dest_id = await self._eval_lua(
+                    _ACK_AND_XADD_LUA,
+                    3,
+                    stream_key,
+                    dest_key,
+                    cancel_key,
+                    consumer_group,
+                    envelope.receipt_handle,
+                    dest_maxlen,
+                    *dest_fields,
+                )
+                dest_id = _decode_str(raw_dest_id) if raw_dest_id else None
+                if not dest_id:
+                    return False, None
+                if retry_stream_key is not None:
+                    retry_entry_id = dest_id
+        else:
+            if retry_payload is not None and due_at is not None:
                 await self._client.zadd(scheduled_key, {retry_payload: due_at})
-                self._record_scheduled_due(due_at)
+            else:
+                fields_map = {dest_fields[idx]: dest_fields[idx + 1] for idx in range(0, len(dest_fields), 2)}
+                if dest_maxlen > 0:
+                    await self._client.xadd(dest_key, fields_map, maxlen=dest_maxlen)
+                else:
+                    added_id = await self._client.xadd(dest_key, fields_map)
+                    if retry_stream_key is not None:
+                        retry_entry_id = added_id
+            await self._clear_cancel_marker(envelope.task_id)
+        self._forget_entry(envelope.task_id)
+
+        if retry_stream_key is not None and retry_entry_id is not None and retry_lane is not None:
+            self._remember_entry(envelope.task_id, retry_stream_key, retry_entry_id)
+            await self._publish_wakeup(retry_lane)
+        elif due_at is not None:
+            self._record_scheduled_due(due_at)
 
         return True, result
 
@@ -792,22 +881,24 @@ class RESPStreamQueueBackend:
 
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Fetch dead-letter entries from the DLQ stream."""
+        if limit <= 0:
+            return []
         dlq_key = f"{self._prefix}:dlq"
-        raw_entries = await self._client.xrange(dlq_key, count=limit)
         results: list[DeadLetterEntry] = []
-        for _, fields in raw_entries:
+        for _, fields in await self._collect_stream_entries(dlq_key, limit=limit):
             norm_fields = _normalize_stream_fields(fields)
             payload = norm_fields.get("payload")
             if payload:
                 entry = decode_json(payload, type=DeadLetterEntry)
                 results.append(entry)
+                if len(results) >= limit:
+                    break
         return results
 
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
-        """Locate entry in DLQ stream, delete it, and re-enqueue into its lane stream."""
+        """Locate entry in DLQ stream, re-enqueue into its lane stream, then delete it."""
         dlq_key = f"{self._prefix}:dlq"
-        raw_entries = await self._client.xrange(dlq_key)
-        for entry_id, fields in raw_entries:
+        for entry_id, fields in await self._collect_stream_entries(dlq_key):
             norm_fields = _normalize_stream_fields(fields)
             if norm_fields.get("dlq_id") == dlq_id:
                 payload = norm_fields.get("payload")
@@ -819,8 +910,9 @@ class RESPStreamQueueBackend:
                         scheduled_at=None,
                         receipt_handle=None,
                     )
+                    enqueued = await self.enqueue(replayed_env)
                     await self._client.xdel(dlq_key, entry_id)
-                    return await self.enqueue(replayed_env)
+                    return enqueued
         return None
 
     async def acquire_lease(
@@ -832,7 +924,7 @@ class RESPStreamQueueBackend:
         slot: str | None = None,
     ) -> CronLease | None:
         """Acquire lease key with owner_id and optional slot."""
-        ttl_ms = int(ttl_seconds * 1000)
+        ttl_ms = max(1, int(ttl_seconds * 1000))
         full_key = f"{self._prefix}:lease:{lease_key}"
         payload = f"{owner_id}:{slot}" if slot else owner_id
         acquired = await self._client.set(full_key, payload, nx=True, px=ttl_ms)
@@ -854,7 +946,7 @@ class RESPStreamQueueBackend:
         slot: str | None = None,
     ) -> CronLease | None:
         """Renew lease via atomic Lua script verifying ownership."""
-        ttl_ms = int(ttl_seconds * 1000)
+        ttl_ms = max(1, int(ttl_seconds * 1000))
         full_key = f"{self._prefix}:lease:{lease_key}"
         result = await self._eval_lua(
             _RENEW_LEASE_LUA,
@@ -895,13 +987,12 @@ class RESPStreamQueueBackend:
                     return self._envelope_to_record(env)
             else:
                 self._forget_entry(task_id)
-        for entry in await self.list_dlq(limit=10_000):
+        for entry in await self._list_all_dlq():
             if entry.envelope.task_id == task_id:
                 return self._dlq_entry_to_record(entry)
         for lane in ("cpu", "io", "agent"):
             stream_key = f"{self._prefix}:lane:{lane}"
-            raw_entries = await self._client.xrange(stream_key, count=10_000)
-            for entry_id, fields in raw_entries:
+            for entry_id, fields in await self._collect_stream_entries(stream_key):
                 env = self._decode_envelope(fields, entry_id)
                 if env.task_id == task_id:
                     self._remember_entry(env.task_id, stream_key, entry_id)
@@ -933,10 +1024,10 @@ class RESPStreamQueueBackend:
         if status in (None, "ready", "pending"):
             for lane_name in target_lanes:
                 stream_key = f"{self._prefix}:lane:{lane_name}"
-                for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+                for entry_id, fields in await self._collect_stream_entries(stream_key):
                     records.append(self._envelope_to_record(self._decode_envelope(fields, entry_id)))
         if status in (None, "dead_letter"):
-            records.extend(self._dlq_entry_to_record(dlq_entry) for dlq_entry in await self.list_dlq(limit=10_000))
+            records.extend(self._dlq_entry_to_record(dlq_entry) for dlq_entry in await self._list_all_dlq())
         filtered: list[TaskRecord] = []
         for rec in records:
             if status is not None and rec.status != status:
@@ -970,7 +1061,7 @@ class RESPStreamQueueBackend:
         default_lane = str(getattr(self._config, "default_lane", "io"))
         for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
             stream_key = f"{self._prefix}:lane:{lane}"
-            for entry_id, fields in await self._client.xrange(stream_key, count=10_000):
+            for entry_id, fields in await self._collect_stream_entries(stream_key):
                 env = self._decode_envelope(fields, entry_id)
                 if env.task_id == task_id:
                     if include_running:
@@ -1033,7 +1124,7 @@ class RESPStreamQueueBackend:
         direct = await self.replay_dlq(task_id)
         if direct is not None:
             return direct
-        for entry in await self.list_dlq(limit=10_000):
+        for entry in await self._list_all_dlq():
             if entry.envelope.task_id == task_id:
                 return await self.replay_dlq(entry.dlq_id)
         return None
@@ -1047,9 +1138,8 @@ class RESPStreamQueueBackend:
         now = time.time()
         cutoff = (now - older_than_seconds) if older_than_seconds is not None else (now + 1.0)
         dlq_key = f"{self._prefix}:dlq"
-        raw_entries = await self._client.xrange(dlq_key)
         purged = 0
-        for entry_id, fields in raw_entries:
+        for entry_id, fields in await self._collect_stream_entries(dlq_key):
             if limit is not None and purged >= limit:
                 break
             norm_fields = _normalize_stream_fields(fields)
@@ -1071,7 +1161,7 @@ class RESPStreamQueueBackend:
     ) -> bool:
         """Atomically reserve an identity key via SET NX."""
         ident_key = f"{self._prefix}:ident:{key}"
-        px = int(ttl_seconds * 1000) if ttl_seconds is not None else None
+        px = max(1, int(ttl_seconds * 1000)) if ttl_seconds is not None else None
         acquired = await self._client.set(ident_key, task_id, nx=True, px=px)
         return bool(acquired)
 
@@ -1301,6 +1391,50 @@ class RESPStreamQueueBackend:
     def _cancel_key(self, task_id: str) -> str:
         return f"{self._prefix}:cancel:{task_id}"
 
+    async def _collect_stream_entries(
+        self,
+        stream_key: str,
+        *,
+        limit: int | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        collected: list[tuple[str, dict[str, Any]]] = []
+        cursor = "-"
+        prev_last_id: str | None = None
+        while limit is None or len(collected) < limit:
+            fetch = _XRANGE_SCAN_CHUNK if limit is None else min(_XRANGE_SCAN_CHUNK, limit - len(collected))
+            batch = await self._client.xrange(stream_key, min=cursor, count=fetch)
+            if not batch:
+                break
+            collected.extend(batch)
+            last_id = batch[-1][0]
+            if len(batch) < fetch or last_id == prev_last_id:
+                break
+            prev_last_id = last_id
+            cursor = f"({last_id}"
+        return collected
+
+    async def _list_all_dlq(self) -> list[DeadLetterEntry]:
+        dlq_key = f"{self._prefix}:dlq"
+        results: list[DeadLetterEntry] = []
+        for _, fields in await self._collect_stream_entries(dlq_key):
+            norm_fields = _normalize_stream_fields(fields)
+            payload = norm_fields.get("payload")
+            if payload:
+                results.append(decode_json(payload, type=DeadLetterEntry))
+        return results
+
+    async def _publish_wakeup(self, lane: str) -> None:
+        if self._notification_source is None:
+            return
+        try:
+            await self._notification_source.publish("vertebra_queue_wakeup", lane)
+        except DatabaseError as exc:
+            logger.warning(
+                "Failed to publish queue wakeup notification for lane %s: %s",
+                lane,
+                exc,
+            )
+
     async def _clear_cancel_marker(self, task_id: str) -> None:
         cancel_key = self._cancel_key(task_id)
         delete_fn: Callable[..., Any] | None = getattr(self._client, "delete", None)
@@ -1407,12 +1541,18 @@ local promoted = 0
 for _, raw in ipairs(items) do
     local ok, data = pcall(cjson.decode, raw)
     local lane = ok and type(data) == 'table' and (data.lane or data[3]) or nil
+    if type(lane) ~= 'string' or lane == '' then
+        lane = nil
+    end
     local task_name = ok and type(data) == 'table' and (data.task_name or data[2] or '') or ''
     if ok and data and lane then
         local stream_key = prefix .. ':lane:' .. lane
         redis.call('XADD', stream_key, '*', 'payload', raw, 'lane', lane, 'task_name', task_name)
         redis.call('ZREM', scheduled_key, raw)
         promoted = promoted + 1
+    else
+        redis.call('XADD', prefix .. ':scheduled:quarantine', 'MAXLEN', '~', 10000, '*', 'payload', raw)
+        redis.call('ZREM', scheduled_key, raw)
     end
 end
 return promoted
@@ -1447,6 +1587,44 @@ return 0
 
 _DEL_KEY_LUA = "return redis.call('DEL', KEYS[1])"
 _XCLAIM_JUSTID_LUA = "return redis.call('XCLAIM', KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], 'JUSTID')"
+_ACK_AND_XADD_LUA = """
+local stream_key = KEYS[1]
+local dest_key = KEYS[2]
+local cancel_key = KEYS[3]
+local group = ARGV[1]
+local entry_id = ARGV[2]
+local maxlen = tonumber(ARGV[3] or '0')
+local acked = redis.call('XACK', stream_key, group, entry_id)
+if tonumber(acked or 0) <= 0 then
+    return false
+end
+local dest_id
+if maxlen and maxlen > 0 then
+    dest_id = redis.call('XADD', dest_key, 'MAXLEN', '~', maxlen, '*', unpack(ARGV, 4))
+else
+    dest_id = redis.call('XADD', dest_key, '*', unpack(ARGV, 4))
+end
+redis.call('XDEL', stream_key, entry_id)
+redis.call('DEL', cancel_key)
+return dest_id
+"""
+_ACK_AND_ZADD_LUA = """
+local stream_key = KEYS[1]
+local scheduled_key = KEYS[2]
+local cancel_key = KEYS[3]
+local group = ARGV[1]
+local entry_id = ARGV[2]
+local score = tonumber(ARGV[3])
+local payload = ARGV[4]
+local acked = redis.call('XACK', stream_key, group, entry_id)
+if tonumber(acked or 0) <= 0 then
+    return 0
+end
+redis.call('ZADD', scheduled_key, score, payload)
+redis.call('XDEL', stream_key, entry_id)
+redis.call('DEL', cancel_key)
+return 1
+"""
 _CANCEL_CLAIMED_STREAM_LUA = """
 local stream_key = KEYS[1]
 local cancel_key = KEYS[2]

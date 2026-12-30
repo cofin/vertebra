@@ -293,19 +293,62 @@ def normalized_path(path: str) -> str:
     return "/" + path.strip("/")
 
 
-def route_paths(handlers: "Iterable[Any]") -> set[str]:
-    """Resolve effective paths using Litestar's router without changing original ownership."""
-    litestar = ensure_module("litestar", package="litestar")
+def _join_route_path(prefix: str, path: str) -> str:
+    base = "" if prefix in {"", "/"} else "/" + prefix.strip("/")
+    leaf = "" if path in {"", "/"} else "/" + path.strip("/")
+    return base + leaf or "/"
+
+
+def _controller_accepts_owner(controller_cls: type[Any]) -> bool:
+    inspect_mod = _module_loader.ensure_module("inspect")
+    try:
+        params = inspect_mod.signature(controller_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    return "owner" in params
+
+
+def _collect_route_paths(handlers: "Iterable[Any]", *, litestar: Any, prefix: str = "") -> set[str]:
     paths: set[str] = set()
     for handler in handlers:
         if isinstance(handler, litestar.Router):
-            paths.update(normalized_path(route.path) for route in handler.routes)
+            router_routes = getattr(handler, "routes", None)
+            if router_routes is not None:
+                paths.update(_join_route_path(prefix, route.path) for route in router_routes)
+            else:
+                next_prefix = _join_route_path(prefix, getattr(handler, "path", "/") or "/")
+                paths.update(
+                    _collect_route_paths(
+                        getattr(handler, "route_handlers", ()) or (), litestar=litestar, prefix=next_prefix
+                    )
+                )
         elif isinstance(handler, type) and issubclass(handler, litestar.Controller):
-            owner = litestar.Router(path="/", route_handlers=[])
-            paths.update(normalized_path(route.path) for route in handler(owner=owner).as_router().routes)
+            if _controller_accepts_owner(handler):
+                owner = litestar.Router(path="/", route_handlers=[])
+                controller = handler(owner=owner)
+            else:
+                controller = handler()
+            as_router = getattr(controller, "as_router", None)
+            if callable(as_router):
+                paths.update(_collect_route_paths((as_router(),), litestar=litestar, prefix=prefix))
+            else:
+                next_prefix = _join_route_path(prefix, getattr(controller, "path", "/") or "/")
+                paths.update(
+                    _collect_route_paths(
+                        getattr(controller, "route_handlers", ()) or (),
+                        litestar=litestar,
+                        prefix=next_prefix,
+                    )
+                )
         else:
-            paths.update(normalized_path(path) for path in getattr(handler, "paths", ()) or ())
+            paths.update(_join_route_path(prefix, path) for path in getattr(handler, "paths", ()) or ())
     return paths
+
+
+def route_paths(handlers: "Iterable[Any]") -> set[str]:
+    """Resolve effective paths using Litestar's router without changing original ownership."""
+    litestar = ensure_module("litestar", package="litestar")
+    return _collect_route_paths(handlers, litestar=litestar)
 
 
 def configure_app_mcp(app_config: Any, config: "MCPConfig") -> "LitestarMCP":

@@ -225,8 +225,9 @@ class SubprocessACPTransport:
         if self._is_closed():
             return
         await self.start()
-        assert self._proc is not None
-        assert self._proc.stdout is not None
+        if self._proc is None or self._proc.stdout is None:
+            msg = "ACP subprocess stdout pipe is not available"
+            raise RuntimeError(msg)
         while not self._is_closed():
             line = await self._proc.stdout.readline()
             if not line:

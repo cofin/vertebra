@@ -113,7 +113,8 @@ class PushNotificationDispatcher:
     @property
     def dropped(self) -> int:
         """Count of queued webhook events dropped by a full queue or by `aclose`."""
-        return self._dropped
+        with self._delivery_lock:
+            return self._dropped
 
     def validate_webhook_url(
         self,
@@ -165,7 +166,8 @@ class PushNotificationDispatcher:
             payload = {"config": config, "owner_id": owner_id}
             self._store.set(self._config_key(task_id), encode_json_bytes(payload), ttl=self.ttl_seconds)
             return
-        self._configs[task_id] = (config, owner_id)
+        with self._config_lock:
+            self._configs[task_id] = (config, owner_id)
 
     def get_config(self, task_id: str, owner_id: str) -> PushNotificationConfig:
         """Retrieve push notification config for a task."""
@@ -185,21 +187,25 @@ class PushNotificationDispatcher:
 
     def delete_config(self, task_id: str, owner_id: str) -> bool:
         """Delete push notification config for a task."""
+        if self._store is None:
+            with self._config_lock:
+                entry = self._configs.get(task_id)
+                if entry is None or entry[1] != owner_id:
+                    return False
+                self._configs.pop(task_id, None)
+                return True
         entry = self._load_config_entry(task_id)
         if entry is None or entry[1] != owner_id:
             return False
-        if self._store is not None:
-            return bool(self._store.delete(self._config_key(task_id)))
-        self._configs.pop(task_id, None)
-        return True
+        return bool(self._store.delete(self._config_key(task_id)))
 
     def add_config(self, task_id: str, config: PushNotificationConfig, owner_id: str) -> PushNotificationConfig:
         """Assign an identifier and save a validated owner-scoped webhook config."""
-        resolved = msgspec.structs.replace(config, id=config.id or f"push-{secrets.token_hex(12)}")
-        assert resolved.id is not None
+        config_id = config.id or f"push-{secrets.token_hex(12)}"
+        resolved = msgspec.structs.replace(config, id=config_id)
         with self._config_lock:
             configs = self._load_named_configs(task_id, owner_id)
-            configs[resolved.id] = resolved
+            configs[config_id] = resolved
             self._save_named_configs(task_id, owner_id, configs)
         return resolved
 
@@ -239,6 +245,7 @@ class PushNotificationDispatcher:
         """
         loop = asyncio.get_running_loop()
         warn = False
+        dropped_count = 0
         queued = start = False
         index = 0
         with self._delivery_lock:
@@ -250,6 +257,7 @@ class PushNotificationDispatcher:
                 now = self._clock()
                 if now - self._last_drop_warning >= 1.0:
                     self._last_drop_warning = now
+                    dropped_count = self._dropped
                     warn = True
             else:
                 index = hash(task_id) % len(state.shards)
@@ -265,7 +273,7 @@ class PushNotificationDispatcher:
                     state.drainers[index] = drainer
             return True
         if warn:
-            _LOGGER.warning("A2A webhook queue is full; dropped %d events so far", self._dropped)
+            _LOGGER.warning("A2A webhook queue is full; dropped %d events so far", dropped_count)
         return queued
 
     async def drain(self) -> None:
@@ -336,7 +344,8 @@ class PushNotificationDispatcher:
 
     def _load_config_entry(self, task_id: str) -> tuple[PushNotificationConfig, str] | None:
         if self._store is None:
-            return self._configs.get(task_id)
+            with self._config_lock:
+                return self._configs.get(task_id)
         raw = self._store.get(self._config_key(task_id))
         if raw is None:
             return None
@@ -505,6 +514,9 @@ class PushNotificationDispatcher:
         )
         headers: dict[str, str] = {"Content-Type": media_type}
         if v1 and config.authentication is not None and config.authentication.credentials:
+            if not config.authentication.schemes or not config.authentication.schemes[0]:
+                msg = "Push notification authentication requires at least one scheme"
+                raise ValueError(msg)
             headers["Authorization"] = f"{config.authentication.schemes[0]} {config.authentication.credentials}"
         elif config.token:
             headers["Authorization"] = f"Bearer {config.token}"

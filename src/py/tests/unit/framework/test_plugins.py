@@ -1,9 +1,11 @@
 """Unit tests for core plugin protocols, PluginRegistry, MsgspecDIPlugin, and AppConfig."""
 
+import gc
 import inspect
 import sys
 import threading
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -49,6 +51,7 @@ from vertebra.framework.plugins import (
     TypePlugin,
 )
 from vertebra.framework.queues import QueueConfig, QueuePlugin, QueueService
+from vertebra.framework.routing.response_cache import ResponseCacheConfig
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import (
     CsrfConfig,
@@ -62,6 +65,7 @@ from vertebra.framework.security import (
 from vertebra.framework.security.headers import ContentSecurityPolicy, SecurityHeadersConfig
 from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
 from vertebra.framework.stores import MemoryStore
+from vertebra.server.offload import JwksOffloadSpec, StaticMountOffloadSpec
 from vertebra.testing import SyncTestClient
 from vertebra.typing import Empty, ImproperConfigurationError
 
@@ -1123,3 +1127,38 @@ def test_type_plugin_on_app_init_validates_custom_type(bad_type: Any) -> None:
 
     with pytest.raises(ImproperConfigurationError, match="msgspec decodes and encodes without it"):
         _BadTypePlugin().on_app_init(config)
+
+
+def test_security_cookies_weakref_and_register_plugin_preserves_app_config_fields() -> None:
+    """SecurityPlugin releases cookie cache entries with apps and register_plugin forwards offload/cache configs."""
+    plugin = SecurityPlugin(SecurityConfig(session_cookie="sid_weak"))
+    assert isinstance(plugin._security_cookies_by_app, weakref.WeakKeyDictionary)
+    ephemeral_app = Vertebra(plugins=[plugin])
+    plugin._resolve_session_cookie_on_ready(ephemeral_app)
+    assert ephemeral_app in plugin._security_cookies_by_app
+    del ephemeral_app
+    gc.collect()
+    assert len(plugin._security_cookies_by_app) == 0
+
+    jwks = JwksOffloadSpec(static_jwks_json='{"keys":[]}', issuers=("https://issuer.example",))
+    cache_cfg = ResponseCacheConfig(store="rcache")
+    static_mount = StaticMountOffloadSpec(
+        path_prefix="/assets",
+        directories=("/tmp",),
+        html_mode=False,
+        send_as_attachment=False,
+        headers={},
+    )
+    app = Vertebra(jwks_config=jwks, response_cache_config=cache_cfg, static_mounts=(static_mount,))
+    seen: list[tuple[Any, Any, tuple[Any, ...]]] = []
+
+    class _InspectorPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            seen.append((app_config.jwks_config, app_config.response_cache_config, tuple(app_config.static_mounts)))
+            return app_config
+
+    app.register(_InspectorPlugin())
+    assert seen == [(jwks, cache_cfg, (static_mount,))]
+    assert app.jwks_config == jwks
+    assert app.response_cache_config == cache_cfg
+    assert app.static_mounts == (static_mount,)

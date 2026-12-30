@@ -505,8 +505,9 @@ def _probe_entry_kind(
             check=False,
             capture_output=True,
             text=True,
+            timeout=30,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"Unable to classify the sidecar entrypoint {spec}: {exc}. {hint}") from exc
     lines = result.stdout.strip().splitlines()
     kind = lines[-1] if lines else ""
@@ -536,8 +537,8 @@ def _require_digest(path: Path, expected: str, label: str) -> None:
 
 def _run_checked(command: list[str], label: str) -> str:
     try:
-        result = subprocess.run(command, check=False, capture_output=True, text=True)
-    except OSError as exc:
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"{label}: {exc}") from exc
     if result.returncode:
         raise ValueError(f"{label}: {result.stderr.strip() or result.stdout.strip() or result.returncode}")

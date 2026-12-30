@@ -226,7 +226,13 @@ def dispatch_django_direct(
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
 ) -> Response | None:
-    """Execute a synchronous or non-suspending async Django view directly using zero-copy body decoding."""
+    """Execute a synchronous Django view directly using zero-copy body decoding.
+
+    Returns ``None`` before invoking ``compiled.callback`` when ``compiled.is_async`` is
+    true so suspending async views with pre-await side effects never run twice.
+    """
+    if compiled.is_async:
+        return None
     invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
     if not invoked:
         return early_response

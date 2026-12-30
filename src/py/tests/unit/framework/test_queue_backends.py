@@ -4321,3 +4321,209 @@ async def test_shared_queue_backend_branches(monkeypatch: pytest.MonkeyPatch) ->
     assert (await backend.get_statistics())["total"] >= 1
     assert await backend.purge_terminal(limit=5) >= 1
     await backend.close()
+
+
+async def test_memory_and_shared_reclaim_enforces_expiry_and_max_retries_and_evicts_idempotency() -> None:
+    """MemoryQueueBackend and SharedQueueBackend DLQ/expire overdue in-flight tasks and evict memory idempotency."""
+    now = time.time()
+    mem = MemoryQueueBackend(QueueConfig(visibility_timeout_seconds=0.01))
+    await mem.enqueue(
+        TaskEnvelope(
+            task_id="mem-exp-inflight",
+            task_name="work",
+            lane="io",
+            expires_at=now - 1.0,
+            idempotency_key="idem-exp",
+        )
+    )
+    mem._lanes["io"].clear()
+    expired_env = TaskEnvelope(
+        task_id="mem-exp-inflight",
+        task_name="work",
+        lane="io",
+        expires_at=now - 1.0,
+        idempotency_key="idem-exp",
+        receipt_handle="h-exp",
+    )
+    mem._in_flight["h-exp"] = (expired_env, now - 0.5)
+    await mem.enqueue(
+        TaskEnvelope(
+            task_id="mem-exhaust",
+            task_name="work",
+            lane="io",
+            attempt=2,
+            max_retries=2,
+            idempotency_key="idem-exhaust",
+        )
+    )
+    claimed_ex = await mem.dequeue(["io"], batch_size=1)
+    assert [env.task_id for env in claimed_ex] == ["mem-exhaust"]
+    assert claimed_ex[0].receipt_handle is not None
+    mem._in_flight[claimed_ex[0].receipt_handle] = (claimed_ex[0], now - 0.5)
+    assert await mem.dequeue(["io"], batch_size=2) == []
+    assert (await mem.get_task("mem-exp-inflight")) is not None
+    exp_task = await mem.get_task("mem-exp-inflight")
+    assert exp_task is not None and exp_task.status == "expired"
+    assert "idem-exp" not in mem._idempotency_keys
+    assert "idem-exp" not in mem._idempotency_envelopes
+    dlq_entries = await mem.list_dlq()
+    assert len(dlq_entries) == 1 and dlq_entries[0].envelope.task_id == "mem-exhaust"
+    assert dlq_entries[0].error_type == "VisibilityTimeoutExpired"
+
+    await mem.enqueue(TaskEnvelope(task_id="mem-done", task_name="work", lane="io", idempotency_key="idem-done"))
+    done_claimed = await mem.dequeue(["io"], batch_size=1)
+    assert await mem.ack(done_claimed[0]) is True
+    assert "idem-done" not in mem._idempotency_keys
+    assert "idem-done" not in mem._idempotency_envelopes
+    await mem.close()
+
+    ring_name = f"vtb-test-shm-dlq-{uuid.uuid4().hex[:8]}"
+    shm = SharedQueueBackend(QueueConfig(backend_url=f"shm://{ring_name}", visibility_timeout_seconds=1.0))
+    try:
+        shm.ring.put_record(
+            "task:shm-exp-inflight",
+            encode_json_bytes(
+                shm._envelope_to_dict(
+                    TaskEnvelope(
+                        task_id="shm-exp-inflight",
+                        task_name="work",
+                        lane="io",
+                        expires_at=now - 1.0,
+                        receipt_handle="sh-1",
+                    ),
+                    status="in_flight",
+                    seq=1,
+                    locked_until=now - 0.5,
+                )
+            ),
+        )
+        shm.ring.put_record(
+            "task:shm-exhaust",
+            encode_json_bytes(
+                shm._envelope_to_dict(
+                    TaskEnvelope(
+                        task_id="shm-exhaust",
+                        task_name="work",
+                        lane="io",
+                        attempt=3,
+                        max_retries=3,
+                        receipt_handle="sh-2",
+                    ),
+                    status="in_flight",
+                    seq=2,
+                    locked_until=now - 0.5,
+                )
+            ),
+        )
+        assert await shm.dequeue(["io"], batch_size=2) == []
+        assert shm.ring.get_record("task:shm-exp-inflight") is None
+        shm_dlq = await shm.list_dlq()
+        assert len(shm_dlq) == 1 and shm_dlq[0].envelope.task_id == "shm-exhaust"
+        assert shm_dlq[0].error_type == "VisibilityTimeoutExpired"
+    finally:
+        shm._ring = None
+        SharedQueue.unlink(ring_name)
+
+
+async def test_resp_append_before_ack_rollback_ttl_clamp_quarantine_and_chunked_scan() -> None:
+    """RESPStreamQueueBackend appends before ack/del, rolls back stale claims, clamps TTLs, and paginates scans."""
+
+    class _TrackingRespClient(FakeRedisStreamClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ops: list[str] = []
+            self.px_values: list[int | None] = []
+            self.xrange_counts: list[int | None] = []
+
+        async def xadd(
+            self,
+            stream: str,
+            fields: Any,
+            id: str = "*",
+            maxlen: int | None = None,
+            approximate: bool = True,
+        ) -> str:
+            self.ops.append(f"xadd:{stream}")
+            return await super().xadd(stream, fields, id=id, maxlen=maxlen, approximate=approximate)
+
+        async def zadd(self, key: str, mapping: Any) -> int:
+            self.ops.append(f"zadd:{key}")
+            return await super().zadd(key, mapping)
+
+        async def xack(self, stream: str, group: str, *ids: str) -> int:
+            self.ops.append(f"xack:{stream}")
+            return await super().xack(stream, group, *ids)
+
+        async def xdel(self, stream: str, *ids: str) -> int:
+            self.ops.append(f"xdel:{stream}")
+            return await super().xdel(stream, *ids)
+
+        async def set(self, key: str, value: str, nx: bool = False, px: int | None = None) -> bool:
+            self.px_values.append(px)
+            return await super().set(key, value, nx=nx, px=px)
+
+        async def xrange(
+            self,
+            stream: str,
+            min: str = "-",
+            max: str = "+",
+            count: int | None = None,
+        ) -> list[tuple[str, dict[str, Any]]]:
+            self.xrange_counts.append(count)
+            return await super().xrange(stream, min=min, max=max, count=count)
+
+        async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+            if "XACK" in script and "XADD" in script:
+                self.ops.append(f"lua_ack_xadd:{keys_and_args[1]}")
+            elif "XACK" in script and "ZADD" in script:
+                self.ops.append(f"lua_ack_zadd:{keys_and_args[1]}")
+            return await super().eval(script, numkeys, *keys_and_args)
+
+    client = _TrackingRespClient()
+    backend = RedisQueueBackend(QueueConfig(backend_url="redis://127.0.0.1:6379/0"), client=client)
+
+    await backend.astore_result(TaskResultRecord(task_id="ttl-1", status="completed"), ttl_seconds=0.0)
+    await backend.reserve_identity("id-ttl", "ttl-1", ttl_seconds=0.0)
+    await backend.acquire_lease("lease-ttl", "owner-1", ttl_seconds=0.0)
+    assert client.px_values[:3] == [1, 1, 1]
+
+    await backend.enqueue(_make_envelope(task_id="ord-1", lane="io", max_retries=2))
+    claimed = await backend.dequeue(["io"], batch_size=1)
+    client.ops.clear()
+    assert await backend.release(claimed[0]) is True
+    assert "lua_ack_xadd:vtb:queue:lane:io" in client.ops
+    assert client.ops.index("lua_ack_xadd:vtb:queue:lane:io") < client.ops.index("xadd:vtb:queue:lane:io")
+    assert client.ops.index("xack:vtb:queue:lane:io") < client.ops.index("xadd:vtb:queue:lane:io")
+
+    reclaimed = await backend.dequeue(["io"], batch_size=1)
+    client.ops.clear()
+    assert await backend.nack(reclaimed[0], error="boom", send_to_dlq=True) is not None
+    assert "lua_ack_xadd:vtb:queue:dlq" in client.ops
+    assert client.ops.index("xack:vtb:queue:lane:io") < client.ops.index("xadd:vtb:queue:dlq")
+
+    dlq_entries = await backend.list_dlq()
+    client.ops.clear()
+    assert await backend.replay_dlq(dlq_entries[0].dlq_id) is not None
+    assert client.ops.index("xadd:vtb:queue:lane:io") < client.ops.index("xdel:vtb:queue:dlq")
+
+    stale = msgspec.structs.replace(reclaimed[0], receipt_handle="stale-id")
+    client.ops.clear()
+    assert await backend.release(stale, delay_seconds=5.0) is False
+    assert "lua_ack_zadd:vtb:queue:scheduled" in client.ops
+    assert "zadd:vtb:queue:scheduled" not in client.ops
+    assert client._zsets["vtb:queue:scheduled"] == {}
+
+    assert ":scheduled:quarantine" in resp_queue_mod._PROMOTE_SCHEDULED_LUA
+    assert "type(lane) ~= 'string' or lane == ''" in resp_queue_mod._PROMOTE_SCHEDULED_LUA
+
+    for idx in range(520):
+        await client.xadd(
+            "vtb:queue:lane:cpu",
+            {"payload": encode_json_bytes(_make_envelope(task_id=f"c-{idx}", lane="cpu")).decode("utf-8")},
+        )
+    client.xrange_counts.clear()
+    tasks, total = await backend.list_tasks(lane="cpu", status="ready", limit=10)
+    assert total == 520 and len(tasks) == 10
+    assert all(count is not None and count <= resp_queue_mod._XRANGE_SCAN_CHUNK for count in client.xrange_counts)
+    assert len(client.xrange_counts) >= 2
+    await backend.close()

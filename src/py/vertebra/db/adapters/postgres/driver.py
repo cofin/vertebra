@@ -1124,7 +1124,10 @@ class SyncPostgreSQLDriver(
             if exec_kwargs:
                 native_cursor = self._native_cursor_if_available()
                 if native_cursor is not None:
-                    native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    try:
+                        native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    finally:
+                        native_cursor.close()
                 else:
                     _validate_empty_execute_many_options(
                         annotated_sql,
@@ -1140,7 +1143,11 @@ class SyncPostgreSQLDriver(
             self._active_client = client
             try:
                 cursor: SyncPostgresCursor = client.cursor()
-                cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                try:
+                    cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    rowcount = max(cursor.rowcount, 0)
+                finally:
+                    cursor.close()
             finally:
                 self._active_client = prev_active
         except BaseException:
@@ -1151,7 +1158,7 @@ class SyncPostgreSQLDriver(
         else:
             if owns_client:
                 self._release_pooled_client(client, evict=False)
-            return max(cursor.rowcount, 0)
+            return rowcount
 
     def pipeline(self) -> SyncPostgresPipeline:
         """Open a synchronous pipeline bound to the active transaction or a single pooled lease."""
@@ -2212,7 +2219,10 @@ class AsyncPostgreSQLDriver(
             if exec_kwargs:
                 native_cursor = self._native_cursor_if_available()
                 if native_cursor is not None:
-                    await native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    try:
+                        await native_cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    finally:
+                        await shield_cleanup(native_cursor.close())
                 else:
                     _validate_empty_execute_many_options(
                         annotated_sql,
@@ -2228,7 +2238,11 @@ class AsyncPostgreSQLDriver(
             self._active_client = client
             try:
                 cursor: AsyncPostgresCursor = client.cursor()
-                await cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                try:
+                    await cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                    rowcount = max(cursor.rowcount, 0)
+                finally:
+                    await shield_cleanup(cursor.close())
             finally:
                 self._active_client = prev_active
         except BaseException:
@@ -2239,7 +2253,7 @@ class AsyncPostgreSQLDriver(
         else:
             if owns_client:
                 await shield_cleanup(self._release_pooled_client(client, evict=False))
-            return max(cursor.rowcount, 0)
+            return rowcount
 
     def pipeline(self) -> AsyncPostgresPipeline:
         """Open an asynchronous pipeline bound to the active transaction or a single pooled lease."""

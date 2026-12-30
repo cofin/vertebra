@@ -611,7 +611,7 @@ async def test_acp_service_blocks_dns_rebinding_to_private_addresses(
 ) -> None:
     """MCP server URL validation resolves DNS and rejects hostnames resolving to blocked IPs."""
 
-    def fake_getaddrinfo(host: str, port: int) -> list[tuple[Any, ...]]:
+    def fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any) -> list[tuple[Any, ...]]:
         assert host == hostname
         sockaddr = (resolved_ip, port, 0, 0) if family == socket.AF_INET6 else (resolved_ip, port)
         return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
@@ -1245,3 +1245,38 @@ async def test_kv_acp_session_index_bounds_prune_probes_and_stops_early() -> Non
     assert len(ids_after) == 200
     assert ids_after[0] == "s002"
     assert ids_after[-1] == "s201"
+
+
+def test_acp_service_public_readonly_properties_match_payload_helpers() -> None:
+    """ACPService exposes read-only capabilities, available_modes, and available_commands properties."""
+    service = ACPService(
+        runtime=AgentRuntime(
+            agent=Agent(name="prop-agent", description="Prop agent"), model_provider=_ScriptedProvider([])
+        ),
+        config=ACPConfig(agent_name="prop-agent"),
+    )
+    assert service.capabilities == service._capabilities_payload()
+    assert service.available_modes == service._available_modes()
+    assert service.available_commands == service._available_commands()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://[::invalid/mcp",
+        "https://user:pass@mcp.example.com/mcp",
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8080/mcp",
+        "ftp://mcp.example.com/mcp",
+    ],
+    ids=["malformed-ipv6", "userinfo", "metadata-ip", "loopback-ip", "bad-scheme"],
+)
+async def test_validate_mcp_server_url_rejects_invalid_and_blocked_urls(bad_url: str) -> None:
+    """_validate_mcp_server_url routes checks through core validation and raises ACPProtocolError(-32602)."""
+    with pytest.raises(ACPProtocolError) as exc_info:
+        await acp_service_mod._validate_mcp_server_url(
+            bad_url,
+            allowed_hosts=(),
+            allow_private_addresses=False,
+        )
+    assert exc_info.value.code == -32602

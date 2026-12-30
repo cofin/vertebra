@@ -116,17 +116,35 @@ def test_registry_projection_is_reused_until_the_tool_is_registered_again() -> N
         ("data://t29/z", ("data://t29/{item}", {"item": "z"})),
         ("data://pair/a/b", ("data://pair/{left}/{right}", {"left": "a", "right": "b"})),
         ("data://none/a/b", None),
+        ("data://v1.0/items+all/abc", ("data://v1.0/items+all/{item}", {"item": "abc"})),
+        ("data://v1X0/items+all/abc", None),
+        ("data://v1.0/itemssall/abc", None),
+        ("data://a[0]/b(1)?c/id42", ("data://a[0]/b(1)?c/{id}", {"id": "id42"})),
+        ("data://a0/b1c/id42", None),
     ],
-    ids=["first", "middle", "last", "two-variables", "no-match"],
+    ids=[
+        "first",
+        "middle",
+        "last",
+        "two-variables",
+        "no-match",
+        "literal-dot-plus-match",
+        "literal-dot-rejects-wildcard",
+        "literal-plus-rejects-quantifier",
+        "literal-brackets-parens-question-match",
+        "literal-metachars-reject-unmatched",
+    ],
 )
 def test_registry_matches_precompiled_resource_templates(uri: str, expected: tuple[str, dict[str, str]] | None) -> None:
-    """Templates compiled at registration match in registration order and extract every variable."""
+    """Templates compiled at registration match in registration order and escape literal regex characters."""
     reg = ToolRegistry()
     for index in range(30):
         reg.register_resource_template(
             ResourceTemplateEntry(uriTemplate=f"data://t{index:02}/{{item}}", name=f"t{index}")
         )
     reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://pair/{left}/{right}", name="pair"))
+    reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://v1.0/items+all/{item}", name="escaped-dp"))
+    reg.register_resource_template(ResourceTemplateEntry(uriTemplate="data://a[0]/b(1)?c/{id}", name="escaped-meta"))
     matched = reg.match_resource_template(uri)
     assert (None if matched is None else (matched[0].uriTemplate, matched[1])) == expected
 

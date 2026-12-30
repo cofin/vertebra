@@ -6,6 +6,7 @@ import inspect
 import time as _time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import Any, ClassVar, Literal, Protocol, Self, cast, overload
 
 import msgspec
@@ -89,7 +90,7 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
 
     dialect_tag: ClassVar[int] = SPANNER_GOOGLESQL_DIALECT_TAG
 
-    _active_transaction: Any
+    _active_tx_var: ContextVar[Any]
     _client: ClientT | None
     _last_commit_stats: dict[str, Any]
     _propagator: SqlTracePropagator
@@ -123,7 +124,15 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
         object.__setattr__(self, "_propagator", propagator or SqlTracePropagator())
         object.__setattr__(self, "_client", client)
         object.__setattr__(self, "_last_commit_stats", {})
-        object.__setattr__(self, "_active_transaction", None)
+        object.__setattr__(self, "_active_tx_var", ContextVar(f"_spanner_active_tx_{id(self)}", default=None))
+
+    @property
+    def _active_transaction(self) -> Any:
+        return self._active_tx_var.get()
+
+    @_active_transaction.setter
+    def _active_transaction(self, value: Any) -> None:
+        self._active_tx_var.set(value)
 
     @property
     def active_transaction[TxT: _SpannerTransactionShape](
@@ -505,14 +514,21 @@ class SyncSpannerDriver(
     """Synchronous pure-Rust Google Cloud Spanner v1 driver."""
 
     __slots__ = (
-        "_active_transaction",
+        "_active_tx_var",
         "_client",
         "_last_commit_stats",
         "_propagator",
         "dialect",
     )
 
-    _active_transaction: SyncSpannerTransaction | None
+    @property
+    def _active_transaction(self) -> SyncSpannerTransaction | None:
+        tx: SyncSpannerTransaction | None = self._active_tx_var.get()
+        return tx
+
+    @_active_transaction.setter
+    def _active_transaction(self, value: SyncSpannerTransaction | None) -> None:
+        self._active_tx_var.set(value)
 
     def connect(self) -> Self:
         """Initialize the underlying Rust `SyncSpannerClient` channel pool."""
@@ -1457,14 +1473,21 @@ class AsyncSpannerDriver(
     """Asynchronous pure-Rust Google Cloud Spanner v1 driver."""
 
     __slots__ = (
-        "_active_transaction",
+        "_active_tx_var",
         "_client",
         "_last_commit_stats",
         "_propagator",
         "dialect",
     )
 
-    _active_transaction: AsyncSpannerTransaction | None
+    @property
+    def _active_transaction(self) -> AsyncSpannerTransaction | None:
+        tx: AsyncSpannerTransaction | None = self._active_tx_var.get()
+        return tx
+
+    @_active_transaction.setter
+    def _active_transaction(self, value: AsyncSpannerTransaction | None) -> None:
+        self._active_tx_var.set(value)
 
     async def connect(self) -> Self:
         """Initialize the underlying Rust `AsyncSpannerClient` channel pool."""

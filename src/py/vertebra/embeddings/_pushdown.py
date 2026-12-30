@@ -222,11 +222,12 @@ class DatabaseEmbedder(Embedder):
     async def _embed_single_impl(self, text: str, *, task: str = "query", title: str | None = None) -> VectorView:
         if task != "query" or title is not None:
             return await super()._embed_single_impl(text, task=task, title=title)
-        self._record_usage((text,))
         try:
-            return await self._pushdown.embed_query(text, dimensions=self._dimensions, normalize=self._normalize)
+            vector = await self._pushdown.embed_query(text, dimensions=self._dimensions, normalize=self._normalize)
         except DataError as exc:
             raise EmbeddingError(str(exc)) from exc
+        self._record_usage((text,))
+        return vector
 
     async def _embed_batch_impl(
         self, texts: list[str], *, task: str = "document", titles: list[str | None] | None = None

@@ -115,7 +115,7 @@ async def run_acp_stdio_server(
     try:
         await connection.run()
     finally:
-        await service._cleanup_connection_sessions(connection)
+        await shield_cleanup(service._cleanup_connection_sessions(connection))
     return 0
 
 
@@ -291,12 +291,12 @@ async def _run_acp_bridge_async(
             stdin_eof = True
             close_send = getattr(remote, "close_send", None)
             if callable(close_send):
-                await maybe_await(close_send())
+                await shield_cleanup(maybe_await(close_send()))
             else:
                 if pending_ids and not tg.cancel_called:
                     async with move_on_after(drain_timeout_s):
                         await drained_event.wait()
-                await remote.aclose()
+                await shield_cleanup(remote.aclose())
                 tg.cancel()
 
     async def pump_remote(tg: TaskGroup) -> None:

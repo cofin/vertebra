@@ -351,7 +351,9 @@ class _CodecBridge:
 
     async def _invoke_io[T](self, fn: Callable[..., Awaitable[T]], args: tuple[Any, ...]) -> T:
         task = asyncio.current_task()
-        assert task is not None
+        if task is None:
+            msg = "Async I/O invocation requires a running asyncio task"
+            raise RuntimeError(msg)
         with self._lock:
             if self._stopped:
                 raise asyncio.CancelledError

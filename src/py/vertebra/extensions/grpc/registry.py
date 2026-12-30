@@ -323,9 +323,16 @@ class GrpcServiceRegistry:
                 unary_task = asyncio.current_task()
 
             if spec.kind is GrpcMethodKind.UNARY and unary_task is not None:
-                assert unary_payload is not None
                 await self._execute_unary_direct(
-                    spec, unary_payload, codec, ctx, responder, compress_response, receive, deadline_at, unary_task
+                    spec,
+                    _require_value(unary_payload, "Unary gRPC dispatch requires a request payload"),
+                    codec,
+                    ctx,
+                    responder,
+                    compress_response,
+                    receive,
+                    deadline_at,
+                    unary_task,
                 )
             else:
                 await self._execute_streaming_lifecycle(
@@ -462,13 +469,25 @@ class GrpcServiceRegistry:
 
         async def _terminal() -> None:
             if is_input_stream:
-                assert chunk_queue is not None
                 await self._dispatch_input_stream(
-                    spec, chunk_queue, envelope, codec, ctx, responder, inbound_encoding, compress_response
+                    spec,
+                    _require_value(chunk_queue, "Streaming gRPC input requires a chunk queue"),
+                    envelope,
+                    codec,
+                    ctx,
+                    responder,
+                    inbound_encoding,
+                    compress_response,
                 )
             else:
-                assert unary_payload is not None
-                await self._dispatch_single_input(spec, unary_payload, codec, ctx, responder, compress_response)
+                await self._dispatch_single_input(
+                    spec,
+                    _require_value(unary_payload, "Single-input gRPC dispatch requires a request payload"),
+                    codec,
+                    ctx,
+                    responder,
+                    compress_response,
+                )
 
         async def _work() -> None:
             run_coro = self._run_interceptors(spec, ctx, _terminal) if self._interceptors else _terminal()
@@ -479,7 +498,7 @@ class GrpcServiceRegistry:
         async def _receive_loop() -> None:
             try:
                 if is_input_stream:
-                    assert chunk_queue is not None
+                    active_queue = _require_value(chunk_queue, "Streaming gRPC receive loop requires a chunk queue")
                     while not work_task.done():
                         message = await receive()
                         if message.get("type") == "http.disconnect":
@@ -488,7 +507,7 @@ class GrpcServiceRegistry:
                         raw_chunk = message.get("body", b"")
                         chunk_bytes = raw_chunk if isinstance(raw_chunk, bytes) else bytes(raw_chunk)
                         more_body = bool(message.get("more_body", False))
-                        await chunk_queue.put((chunk_bytes, more_body))
+                        await active_queue.put((chunk_bytes, more_body))
                         if not more_body:
                             break
                 if not work_task.done():
@@ -1225,3 +1244,10 @@ class GrpcPlugin(InitPlugin):
         if self._jwks_verifier is not None:
             self._jwks_verifier.close()
             await self._jwks_verifier.aclose()
+
+
+def _require_value[T](value: T | None, message: str) -> T:
+    """Return ``value`` or raise ``RuntimeError`` when an internal invariant is violated."""
+    if value is None:
+        raise RuntimeError(message)
+    return value

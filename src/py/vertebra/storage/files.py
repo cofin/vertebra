@@ -329,7 +329,9 @@ class SyncReadableFile(_ReadableFileMixin["SyncObjectStore", "SyncStreamReader"]
     @property
     def size(self) -> int:
         """Return total object byte size."""
-        assert self._size is not None
+        if self._size is None:
+            msg = "Readable object size is not initialized"
+            raise RuntimeError(msg)
         return self._size
 
     def __enter__(self) -> Self:

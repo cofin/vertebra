@@ -2,13 +2,13 @@
 
 import fnmatch
 import os
-import tempfile
 import tokenize
 from collections.abc import Sequence
 from pathlib import Path
 
 from vertebra.cli._convert.models import DEFAULT_EXCLUDED_DIRS, ConversionMode, ConversionReport, FileConversionResult
 from vertebra.cli._convert.rewriter import convert_source
+from vertebra.cli.launch import write_text_atomic
 
 __all__ = ("convert_path",)
 
@@ -51,13 +51,13 @@ def convert_path(
         resolved_output: str | None = None
 
         if mode == "in-place" and base_result.changed:
-            _write_text_atomic(file_path, new_source, encoding=encoding)
+            write_text_atomic(file_path, new_source, encoding=encoding)
             written = True
             resolved_output = str(file_path)
         elif mode == "output" and output_dir is not None:
             dest = _resolve_output_destination(target, file_path, output_dir)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            _write_text_atomic(dest, new_source, encoding=encoding)
+            write_text_atomic(dest, new_source, encoding=encoding)
             written = True
             resolved_output = str(dest)
 
@@ -77,20 +77,6 @@ def convert_path(
             results.append(base_result)
 
     return _summarize_report(target=target, mode=mode, results=results)
-
-
-def _write_text_atomic(path: Path, content: str, *, encoding: str) -> None:
-    """Write ``content`` to a sibling temporary file and replace ``path`` atomically."""
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding=encoding) as handle:
-            handle.write(content)
-        tmp_path.replace(path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
 
 
 def _matches_exclude(rel_posix: str, name: str, parts: tuple[str, ...], patterns: tuple[str, ...]) -> bool:

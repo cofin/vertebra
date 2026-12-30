@@ -30,7 +30,7 @@ from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
-from vertebra.framework.stores import acquire_shared_stores
+from vertebra.framework.stores import MemoryStore, acquire_shared_stores
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
@@ -154,38 +154,7 @@ def refresh_bound_route_metadata(app: "Vertebra") -> None:
 def register_plugin(app: "Vertebra", target: Any) -> None:
     """Imperatively register a plugin after init, expanding children and replaying hooks."""
     existing_plugin_ids = {id(plugin) for plugin in app._plugins}
-    live_config = AppConfig(
-        route_handlers=[],
-        dependencies=dict(app._dependencies),
-        dependency_scopes=app._dependency_scopes,
-        di_check_graph_divergence=app._di_check_graph_divergence,
-        di_check_graph_divergence_ignore=list(app._di_check_graph_divergence_ignore),
-        guards=list(app._guards),
-        middleware=list(app._middleware),
-        cors_config=app._cors_config,
-        compression_config=app._compression_config,
-        proxy_headers_config=app._proxy_headers_config,
-        allowed_hosts_config=app._allowed_hosts_config,
-        request_logging_config=app._request_logging_config,
-        exception_handlers=dict(app._exception_handlers),
-        after_exception=list(app._after_exception),
-        before_send=list(app._before_send),
-        on_startup=list(app._startup_hooks),
-        on_shutdown=list(app._shutdown_hooks),
-        plugins=[*app._plugins.plugins, target],
-        state=dict(app._state),
-        stores=dict(app._stores),
-        openapi_config=app._openapi_config,
-        type_encoders=dict(app._type_encoders),
-        opt=dict(app._opt),
-        parameters=list(app._parameters),
-        debug=app._debug,
-        cross_origin_isolation=app._cross_origin_isolation,
-        tags=list(app._tags),
-        on_app_init=[],
-        discovery_documents=[],
-        on_app_ready=[],
-    )
+    live_config = _snapshot_app_config(app, extra_plugins=(target,))
 
     live_config = run_dynamic_plugin_init(live_config, seen=set(existing_plugin_ids))
 
@@ -233,18 +202,23 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
     app._proxy_headers_config = live_config.proxy_headers_config
     app._allowed_hosts_config = live_config.allowed_hosts_config
     app._request_logging_config = live_config.request_logging_config
+    app._jwks_config = live_config.jwks_config
+    app._response_cache_config = live_config.response_cache_config
     app._exception_handlers = dict(live_config.exception_handlers)
     app._after_exception = tuple(live_config.after_exception)
     app._before_send = tuple(live_config.before_send)
     app._startup_hooks = list(live_config.on_startup)
     app._shutdown_hooks = list(live_config.on_shutdown)
     app._stores.update(live_config.stores)
-    acquire_shared_stores(id(app), live_config.stores.values())
+    if app._response_cache_config is not None and app._response_cache_config.store not in app._stores:
+        app._stores[app._response_cache_config.store] = MemoryStore()
+    acquire_shared_stores(id(app), app._stores.values())
     app._type_encoders = dict(live_config.type_encoders)
     app._opt = dict(live_config.opt)
     app._parameters = coerce_layer_parameters(live_config.parameters)
     app._tags = tuple(live_config.tags)
     app._openapi_config = live_config.openapi_config
+    app._static_mounts = tuple(live_config.static_mounts)
     app._debug = bool(live_config.debug)
     app._cross_origin_isolation = (
         live_config.cross_origin_isolation
@@ -320,3 +294,42 @@ def _collect_app_and_mounted_routes(app: "Vertebra") -> list[Any]:
 
     _visit(app)
     return routes
+
+
+def _snapshot_app_config(app: "Vertebra", *, extra_plugins: Sequence[Any] = ()) -> AppConfig:
+    """Build a mutable ``AppConfig`` snapshot from an initialized ``Vertebra`` instance."""
+    return AppConfig(
+        route_handlers=[],
+        dependencies=dict(app._dependencies),
+        dependency_scopes=app._dependency_scopes,
+        di_check_graph_divergence=app._di_check_graph_divergence,
+        di_check_graph_divergence_ignore=list(app._di_check_graph_divergence_ignore),
+        guards=list(app._guards),
+        middleware=list(app._middleware),
+        cors_config=app._cors_config,
+        compression_config=app._compression_config,
+        proxy_headers_config=app._proxy_headers_config,
+        allowed_hosts_config=app._allowed_hosts_config,
+        request_logging_config=app._request_logging_config,
+        jwks_config=app._jwks_config,
+        response_cache_config=app._response_cache_config,
+        exception_handlers=dict(app._exception_handlers),
+        after_exception=list(app._after_exception),
+        before_send=list(app._before_send),
+        on_startup=list(app._startup_hooks),
+        on_shutdown=list(app._shutdown_hooks),
+        plugins=[*app._plugins.plugins, *extra_plugins],
+        state=dict(app._state),
+        stores=dict(app._stores),
+        openapi_config=app._openapi_config,
+        type_encoders=dict(app._type_encoders),
+        opt=dict(app._opt),
+        parameters=list(app._parameters),
+        debug=app._debug,
+        cross_origin_isolation=app._cross_origin_isolation,
+        tags=list(app._tags),
+        on_app_init=[],
+        discovery_documents=[],
+        on_app_ready=[],
+        static_mounts=list(app._static_mounts),
+    )

@@ -73,16 +73,14 @@ def _resolve_plugin_subclass[T](cls: type[T]) -> type[T]:
         cached = _PLUGIN_SUBCLASS_CACHE.get(key)
         if cached is not None:
             return cast("type[T]", cached)
-        subcls = type(
-            cls.__name__,
-            (cls, *missing_bases),
-            {
-                "__slots__": (),
-                "__class__": _OBJECT_CLASS,
-                "__module__": cls.__module__,
-                "__qualname__": cls.__qualname__,
-            },
-        )
+        namespace: dict[str, Any] = {
+            "__class__": _OBJECT_CLASS,
+            "__module__": cls.__module__,
+            "__qualname__": cls.__qualname__,
+        }
+        if all("__slots__" in base.__dict__ for base in missing_bases):
+            namespace["__slots__"] = ()
+        subcls = type(cls.__name__, (cls, *missing_bases), namespace)
         _PLUGIN_SUBCLASS_CACHE[key] = subcls
         return cast("type[T]", subcls)
 
@@ -114,7 +112,7 @@ def _resolve_litestar_cli_builder() -> "LitestarCliBuilder | None":
 class VertebraPlugin:
     """Litestar plugin enabling zero-GIL Rust offload, direct handler dispatch, and CLI lifespans."""
 
-    __slots__ = ("_compiled_routes", "_config", "_finalized_app", "_offload_plan", "_router_table")
+    __slots__ = ("_compiled_routes", "_config", "_finalize_lock", "_finalized_app", "_offload_plan", "_router_table")
 
     def __new__(cls, *args: Any, **kwargs: Any) -> Self:
         """Lazily bind Litestar InitPlugin and CLIPlugin bases without eager module imports."""
@@ -128,6 +126,7 @@ class VertebraPlugin:
         self._compiled_routes: dict[int, CompiledRoute] = {}
         self._router_table: Any = None
         self._finalized_app: Any = None
+        self._finalize_lock = threading.RLock()
 
     if not TYPE_CHECKING:
 
@@ -160,6 +159,11 @@ class VertebraPlugin:
     def router_table(self) -> Any:
         """Extracted router table if fastpath bypass is enabled."""
         return self._router_table
+
+    @property
+    def finalized_app(self) -> Any:
+        """Finalized Litestar application instance, or ``None`` before finalization."""
+        return self._finalized_app
 
     def on_app_init(self, app_config: Any) -> Any:
         """Intercept CompressionConfig and CORSConfig before Litestar builds its routing trie."""
@@ -267,10 +271,13 @@ class VertebraPlugin:
 
     def ensure_finalized(self, app: Any) -> None:
         """Idempotently finalize route compilation, fastpath binding, and offload JSON on ``app``."""
-        if app is None or self._finalized_app is app:
+        if app is None:
             return
-        self._finalized_app = app
-        self._finalize_app_acceleration(app)
+        with self._finalize_lock:
+            if self._finalized_app is app:
+                return
+            self._finalize_app_acceleration(app)
+            self._finalized_app = app
 
     def on_cli_init(self, cli: Any) -> None:
         """Override Litestar's default ``run`` command so ``litestar run`` launches the Vertebra supervisor."""

@@ -152,7 +152,9 @@ class AsyncRedisNotificationSource(
                         yield self._build_notification_event(kind, ch, payload, pattern)
                     if self._is_stopped(listener):
                         break
-                    assert self._message_event is not None
+                    if self._message_event is None:
+                        msg = "Notification listener message event is not initialized"
+                        raise RuntimeError(msg)
                     self._message_event.clear()
                     self._drain_listener_queues()
                     if self._message_queue or self._is_stopped(listener):

@@ -412,7 +412,8 @@ class GeminiLiveBridge:
         inflight_tools: dict[str, CancelScope] = {}
 
         try:
-            upstream = await self._open_upstream(context)
+            active_upstream = await self._open_upstream(context)
+            upstream = active_upstream
             raw_meta_handle = context.metadata.get("live_resumption_handle")
             meta_handle = raw_meta_handle if isinstance(raw_meta_handle, str) and raw_meta_handle else None
             effective_handle = meta_handle or self.config.session_resumption_handle
@@ -435,7 +436,6 @@ class GeminiLiveBridge:
 
             async def relay_client_to_upstream(tg: TaskGroup) -> None:
                 nonlocal client_disconnected, close_code, close_reason
-                assert upstream is not None
                 try:
                     while True:
                         event = await receive()
@@ -454,7 +454,7 @@ class GeminiLiveBridge:
                             if self._is_client_setup_frame(text):
                                 continue
                             async with upstream_write_lock:
-                                await upstream.send(text)
+                                await active_upstream.send(text)
                         else:
                             raw_bytes = event.get("bytes")
                             if isinstance(raw_bytes, (bytes, bytearray)):
@@ -466,7 +466,7 @@ class GeminiLiveBridge:
                                 if self._is_client_setup_frame(payload_bytes):
                                     continue
                                 async with upstream_write_lock:
-                                    await upstream.send(payload_bytes)
+                                    await active_upstream.send(payload_bytes)
                 except Exception:
                     logger.debug("Gemini Live browser reader exited with error", exc_info=True)
                 finally:
@@ -474,18 +474,17 @@ class GeminiLiveBridge:
 
             async def relay_upstream_to_client(tg: TaskGroup) -> None:
                 nonlocal close_code, close_reason
-                assert upstream is not None
                 try:
                     async with TaskGroup() as tool_tg:
                         try:
-                            async for raw_frame in upstream:
+                            async for raw_frame in active_upstream:
                                 decoded = self._decode_upstream_frame(raw_frame)
                                 if decoded is not None:
                                     if self._dispatch_decoded_tool_calls(
                                         decoded,
                                         tg=tool_tg,
                                         session=session,
-                                        upstream=upstream,
+                                        upstream=active_upstream,
                                         upstream_write_lock=upstream_write_lock,
                                         tool_limiter=tool_limiter,
                                         inflight_tools=inflight_tools,

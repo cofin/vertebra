@@ -1413,3 +1413,31 @@ async def test_oracle_and_postgres_notify_close_races_and_reopen() -> None:
     await pg_src.subscribe(["orders"])
     assert reopened == [("orders",)]
     assert pg_src._listener is not None and not pg_src._listener.closed
+
+
+async def test_changefeed_async_dequeue_concurrent_waiters_and_spilled_guard() -> None:
+    """Concurrent ChangeFeedAsyncEventsBackend waiters do not lose wakeups and spilled batches require a queue."""
+    backend = ChangeFeedAsyncEventsBackend()
+    try:
+        waiter_a = asyncio.create_task(backend.dequeue("orders", poll_interval=1.0))
+        waiter_b = asyncio.create_task(backend.dequeue("orders", poll_interval=1.0))
+        await asyncio.sleep(0)
+        await backend.publish("orders", {"seq": 1})
+        await asyncio.sleep(0)
+        await backend.publish("orders", {"seq": 2})
+        msg_a, msg_b = await asyncio.gather(waiter_a, waiter_b)
+        assert msg_a is not None
+        assert msg_b is not None
+        assert sorted([msg_a.payload["seq"], msg_b.payload["seq"]]) == [1, 2]
+    finally:
+        await backend.shutdown()
+
+    sync_spilled = ChangeFeedSyncEventsBackend(notify_source=_LoopbackSyncNotify(), notify_ceiling_bytes=16)
+    async_spilled = ChangeFeedAsyncEventsBackend(notify_source=_LoopbackAsyncNotify(), notify_ceiling_bytes=16)
+    oversized = [("orders", {"data": "x" * 128}, None)]
+    with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
+        sync_spilled.publish_many(oversized)
+    with pytest.raises(ImproperConfigurationError, match="BaseEventQueueStore"):
+        await async_spilled.publish_many(oversized)
+    sync_spilled.shutdown()
+    await async_spilled.shutdown()

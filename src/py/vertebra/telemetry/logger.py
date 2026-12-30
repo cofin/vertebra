@@ -1,6 +1,8 @@
 """Non-blocking GIL-releasing structured logger and Litestar LoggingConfig bridge."""
 
+import io
 import logging
+import logging.config
 import time
 import tomllib
 import traceback
@@ -136,13 +138,22 @@ class LoggingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def extract_litestar_formatter(
         logging_config: Any,
     ) -> Callable[[dict[str, Any]], str] | None:
-        """Reconstruct the active formatter from a Litestar LoggingConfig."""
+        """Reconstruct the active formatter from a Litestar LoggingConfig or the ``litestar`` logger."""
         if logging_config is None:
+            for handler in logging.getLogger("litestar").handlers:
+                if not _is_user_handler(handler):
+                    continue
+                fmt_obj = handler.formatter
+                if isinstance(fmt_obj, logging.Formatter):
+                    raw_fmt = getattr(fmt_obj, "_fmt", None)
+                    if isinstance(raw_fmt, str) and raw_fmt:
+                        return _CallableLogFormatter(fmt=raw_fmt, datefmt=fmt_obj.datefmt)
             return None
         formatter_fn = getattr(logging_config, "formatter", None)
         if callable(formatter_fn):
             return cast("Callable[[dict[str, Any]], str]", formatter_fn)
-        formatters = getattr(logging_config, "formatters", None)
+        raw_formatters = getattr(logging_config, "formatters", None)
+        formatters = _detach_logging_value(raw_formatters) if raw_formatters is not None else None
         if isinstance(formatters, dict):
             std_cfg = formatters.get("standard") or next(iter(formatters.values()), None)
             if isinstance(std_cfg, dict):
@@ -528,9 +539,24 @@ def _resolve_log_level(level: str) -> int:
     return int(logging.getLevelNamesMapping()[normalized.upper()])
 
 
+def _detach_logging_value(value: Any) -> Any:
+    """Copy ``logging.config`` converting containers into plain builtins and drop stdio ``TextIOWrapper`` refs."""
+    if isinstance(value, io.TextIOWrapper):
+        return None
+    if isinstance(value, (logging.config.ConvertingDict, dict)):
+        return {key: _detach_logging_value(item) for key, item in value.items()}
+    if isinstance(value, (logging.config.ConvertingList, list)):
+        return [_detach_logging_value(item) for item in value]
+    if isinstance(value, (logging.config.ConvertingTuple, tuple)):
+        return tuple(_detach_logging_value(item) for item in value)
+    return value
+
+
 def _is_user_handler(handler: logging.Handler) -> bool:
-    """Return True for non-null handlers not owned by pytest capture machinery."""
-    return not isinstance(handler, logging.NullHandler) and not type(handler).__module__.startswith("_pytest")
+    """Return True for non-null handlers not owned by pytest or unittest capture machinery."""
+    return not isinstance(handler, logging.NullHandler) and not type(handler).__module__.startswith(
+        ("_pytest", "unittest._log")
+    )
 
 
 def _has_user_handlers(root: logging.Logger) -> bool:

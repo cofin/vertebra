@@ -224,6 +224,7 @@ def _prepare_raw_select_hit(
         or (statement_config is not None and statement_config is not driver.statement_config)
         or type(statement) is not str
         or bool(kwargs)
+        or driver.statement_config.enable_sqlcommenter
     ):
         return None
     if getattr(type(driver), "execute", None) is not expected_execute:

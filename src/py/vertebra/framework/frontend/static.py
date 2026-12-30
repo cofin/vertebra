@@ -493,8 +493,8 @@ _PRELOAD_ERROR_RECOVERY_SCRIPT: Final[str] = (
     "window.addEventListener('vite:preloadError',function(e){"
     "var k='__vertebra_preload_reload_at',n=Date.now(),l=0;"
     "try{l=Number(sessionStorage.getItem(k)||'0');}catch(_){}"
-    "if(!l||n-l>10000){"
-    "try{sessionStorage.setItem(k,String(n));}catch(_){}"
+    "if(!l||Math.abs(n-l)>10000){"
+    "try{sessionStorage.setItem(k,String(n));}catch(_){return;}"
     "e.preventDefault();window.location.reload();"
     "}});"
 )
