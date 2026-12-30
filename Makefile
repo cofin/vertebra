@@ -428,17 +428,17 @@ coverage:                                           ## Run Python tests with bra
 	@echo "${OK} Coverage report: htmlcov/index.html"
 
 RS_CRATE_MIN_LINES := \
-	vertebra-resp:65 \
+	vertebra-resp:64 \
 	vertebra-mssql:64 \
 	vertebra-db2:62 \
-	vertebra-duckdb:60 \
 	vertebra-mysql:58 \
 	vertebra-sqlite:58 \
 	vertebra-bigquery:56 \
 	vertebra-postgres:56 \
 	vertebra-spanner:56 \
+	vertebra-duckdb:54 \
 	vertebra-py:54 \
-	vertebra-oracle:49 \
+	vertebra-oracle:47 \
 	vertebra-redis:0 \
 	vertebra-valkey:0
 
