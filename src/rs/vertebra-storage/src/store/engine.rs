@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +24,7 @@ use url::Url;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
+use vertebra_core::util::percent_decode_strict;
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
 
@@ -127,18 +129,25 @@ impl Drop for CreatedFilesGuard {
 pub struct ObjectStoreEngine {
     pub(super) inner: Arc<dyn ObjectStore>,
     pub(super) local_fs: Option<Arc<LocalFileSystem>>,
-    scheme: String,
+    scheme: Cow<'static, str>,
+    memory_backed: bool,
     supports_atomic_rename: bool,
     local_metadata: Option<LocalMetadataRegistry>,
     gcs_compose: Option<Arc<GcsComposeContext>>,
 }
 
 impl ObjectStoreEngine {
-    fn from_store(inner: Arc<dyn ObjectStore>, scheme: &str, supports_atomic_rename: bool) -> Self {
+    fn from_store(
+        inner: Arc<dyn ObjectStore>,
+        scheme: &'static str,
+        supports_atomic_rename: bool,
+        memory_backed: bool,
+    ) -> Self {
         Self {
             inner,
             local_fs: None,
-            scheme: scheme.to_string(),
+            scheme: Cow::Borrowed(scheme),
+            memory_backed,
             supports_atomic_rename,
             local_metadata: None,
             gcs_compose: None,
@@ -152,6 +161,7 @@ impl ObjectStoreEngine {
                 Arc::new(InMemory::new()),
                 "memory",
                 supports_atomic_rename,
+                true,
             )),
             BackendConfig::Local { root } => {
                 std::fs::create_dir_all(&root).map_err(|e| {
@@ -164,7 +174,8 @@ impl ObjectStoreEngine {
                 Ok(Self {
                     inner: Arc::clone(&local) as Arc<dyn ObjectStore>,
                     local_fs: Some(local),
-                    scheme: "file".to_string(),
+                    scheme: Cow::Borrowed("file"),
+                    memory_backed: false,
                     supports_atomic_rename,
                     local_metadata: Some(Arc::new(RwLock::new(HashMap::new()))),
                     gcs_compose: None,
@@ -228,6 +239,7 @@ impl ObjectStoreEngine {
                     Arc::new(builder.build()?),
                     "s3",
                     supports_atomic_rename,
+                    false,
                 ))
             }
             BackendConfig::Gcs {
@@ -355,7 +367,8 @@ impl ObjectStoreEngine {
                 Ok(Self {
                     inner: Arc::new(store),
                     local_fs: None,
-                    scheme: "gs".to_string(),
+                    scheme: Cow::Borrowed("gs"),
+                    memory_backed: false,
                     supports_atomic_rename,
                     local_metadata: None,
                     gcs_compose: Some(Arc::new(compose)),
@@ -427,6 +440,7 @@ impl ObjectStoreEngine {
                     Arc::new(builder.build()?),
                     "az",
                     supports_atomic_rename,
+                    false,
                 ))
             }
             BackendConfig::Oci {
@@ -451,6 +465,7 @@ impl ObjectStoreEngine {
                     Arc::new(store),
                     "oci",
                     supports_atomic_rename,
+                    false,
                 ))
             }
             BackendConfig::R2 {
@@ -509,6 +524,7 @@ impl ObjectStoreEngine {
                     Arc::new(builder.build()?),
                     "r2",
                     supports_atomic_rename,
+                    false,
                 ))
             }
             BackendConfig::Http {
@@ -551,6 +567,7 @@ impl ObjectStoreEngine {
                     Arc::new(store),
                     "http",
                     supports_atomic_rename,
+                    false,
                 ))
             }
         }
@@ -651,7 +668,8 @@ impl ObjectStoreEngine {
             "r2" => {
                 let raw_host = parsed.host_str().unwrap_or_default();
                 let (bucket, host_account) = if !parsed.username().is_empty() {
-                    let decoded_bucket = crate::signing::percent_decode_utf8(parsed.username())
+                    let decoded_bucket = percent_decode_strict(parsed.username())
+                        .map(Cow::into_owned)
                         .unwrap_or_else(|_| parsed.username().to_string());
                     (
                         decoded_bucket,
@@ -792,7 +810,8 @@ impl ObjectStoreEngine {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let cnt = if !parsed.username().is_empty() {
-                        crate::signing::percent_decode_utf8(parsed.username())
+                        percent_decode_strict(parsed.username())
+                            .map(Cow::into_owned)
                             .unwrap_or_else(|_| parsed.username().to_string())
                     } else {
                         let first_segment = parsed
@@ -806,12 +825,14 @@ impl ObjectStoreEngine {
                                         .to_string(),
                                 )
                             })?;
-                        crate::signing::percent_decode_utf8(first_segment)
+                        percent_decode_strict(first_segment)
+                            .map(Cow::into_owned)
                             .unwrap_or_else(|_| first_segment.to_string())
                     };
                     (cnt, acct)
                 } else if !parsed.username().is_empty() {
-                    let decoded_container = crate::signing::percent_decode_utf8(parsed.username())
+                    let decoded_container = percent_decode_strict(parsed.username())
+                        .map(Cow::into_owned)
                         .unwrap_or_else(|_| parsed.username().to_string());
                     let acct = raw_host
                         .split('.')
@@ -867,7 +888,8 @@ impl ObjectStoreEngine {
         Self {
             inner,
             local_fs: None,
-            scheme,
+            scheme: Cow::Owned(scheme),
+            memory_backed: false,
             supports_atomic_rename,
             local_metadata,
             gcs_compose: None,
@@ -875,7 +897,7 @@ impl ObjectStoreEngine {
     }
 
     pub fn scheme(&self) -> &str {
-        &self.scheme
+        self.scheme.as_ref()
     }
 
     /// Return `true` when the active backend executes `rename` atomically.
@@ -888,8 +910,8 @@ impl ObjectStoreEngine {
             .await
     }
 
-    pub fn is_memory(&self) -> bool {
-        self.scheme == "memory"
+    pub const fn is_memory(&self) -> bool {
+        self.memory_backed
     }
 
     /// Write a default memory object, returning `None` only for other backends.
@@ -933,6 +955,32 @@ impl ObjectStoreEngine {
     /// Read a memory object without entering Tokio.
     pub fn try_get_memory_sync(&self, path: &str) -> Option<Result<Bytes, StorageError>> {
         self.is_memory().then(|| poll_inline(self.get(path)))
+    }
+
+    /// Read memory object metadata without entering Tokio.
+    pub fn try_head_memory_sync(
+        &self,
+        path: &str,
+    ) -> Option<Result<StoredObjectMeta, StorageError>> {
+        self.is_memory().then(|| poll_inline(self.head(path)))
+    }
+
+    /// Check memory object existence without entering Tokio.
+    pub fn try_exists_memory_sync(&self, path: &str) -> Option<Result<bool, StorageError>> {
+        self.is_memory().then(|| poll_inline(self.exists(path)))
+    }
+
+    /// Delete a memory object without entering Tokio.
+    pub fn try_delete_memory_sync(&self, path: &str) -> Option<Result<(), StorageError>> {
+        self.is_memory().then(|| poll_inline(self.delete(path)))
+    }
+
+    /// List memory objects matching `prefix` without entering Tokio.
+    pub fn try_list_memory_sync(
+        &self,
+        prefix: Option<&str>,
+    ) -> Option<Result<Vec<StoredObjectMeta>, StorageError>> {
+        self.is_memory().then(|| poll_inline(self.list(prefix)))
     }
 
     /// Validate an object path using the engine's normalization rules.
@@ -1534,11 +1582,11 @@ impl ObjectStoreEngine {
         let end = offset.checked_add(length).ok_or_else(|| {
             StorageError::InvalidInput("byte range offset + length overflow".to_string())
         })?;
+        let location = validate_object_path(path)?;
         if length == 0 {
-            let _ = self.head(path).await?;
+            let _ = self.inner.head(&location).await?;
             return Ok(Bytes::new());
         }
-        let location = validate_object_path(path)?;
         Ok(self.inner.get_range(&location, offset..end).await?)
     }
 
@@ -1969,6 +2017,9 @@ impl ObjectStoreEngine {
     }
 
     fn merge_local_metadata(&self, location: &StorePath, meta: &mut StoredObjectMeta) {
+        if meta.content_type.is_some() && !meta.attributes.is_empty() {
+            return;
+        }
         if let Some(ref registry) = self.local_metadata
             && let Some((ct, attrs)) = registry
                 .read()
@@ -2338,7 +2389,8 @@ mod tests {
         let engine = ObjectStoreEngine {
             inner: Arc::new(PartialDeleteStore),
             local_fs: None,
-            scheme: "file".to_string(),
+            scheme: Cow::Borrowed("file"),
+            memory_backed: false,
             supports_atomic_rename: true,
             local_metadata: Some(Arc::clone(&registry)),
             gcs_compose: None,

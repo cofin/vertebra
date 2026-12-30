@@ -218,7 +218,7 @@ impl AsyncValkeyClient {
         T: Send + 'static,
         MapOk: FnOnce(Python<'_>, T) -> PyResult<Py<PyAny>> + Send + 'static,
     {
-        spawn_valkey_cmd_task(py, &self.engine.config, fut, map_ok)
+        spawn_valkey_cmd_task(py, &self.engine.effective_config(), fut, map_ok)
     }
 }
 

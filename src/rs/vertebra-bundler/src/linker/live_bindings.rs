@@ -12,13 +12,14 @@ use oxc_ast::ast::{
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{VisitMut, walk_mut};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 #[derive(Clone)]
-pub(super) enum LiveBinding {
+pub(super) enum LiveBinding<'a> {
     Named {
         dep_var: String,
-        imported_name: String,
+        imported_name: &'a str,
     },
     Default {
         dep_var: String,
@@ -28,35 +29,35 @@ pub(super) enum LiveBinding {
 
 pub(super) struct LiveBindingRewriter<'a, 'b> {
     builder: &'b AstBuilder<'a>,
-    bindings: &'b HashMap<String, LiveBinding>,
-    shadows: HashMap<String, usize>,
-    frames: Vec<Vec<String>>,
+    bindings: &'b FxHashMap<&'a str, LiveBinding<'a>>,
+    shadows: FxHashMap<&'a str, usize>,
+    frames: Vec<SmallVec<[&'a str; 8]>>,
 }
 
 impl<'a, 'b> LiveBindingRewriter<'a, 'b> {
     pub(super) fn new(
         builder: &'b AstBuilder<'a>,
-        bindings: &'b HashMap<String, LiveBinding>,
+        bindings: &'b FxHashMap<&'a str, LiveBinding<'a>>,
     ) -> Self {
         Self {
             builder,
             bindings,
-            shadows: HashMap::new(),
+            shadows: FxHashMap::default(),
             frames: Vec::new(),
         }
     }
 
     pub(super) fn push_scope(&mut self) {
-        self.frames.push(Vec::new());
+        self.frames.push(SmallVec::new());
     }
 
     pub(super) fn pop_scope(&mut self) {
         if let Some(frame) = self.frames.pop() {
             for name in frame {
-                if let Some(count) = self.shadows.get_mut(&name) {
+                if let Some(count) = self.shadows.get_mut(name) {
                     *count -= 1;
                     if *count == 0 {
-                        self.shadows.remove(&name);
+                        self.shadows.remove(name);
                     }
                 }
             }
@@ -64,20 +65,20 @@ impl<'a, 'b> LiveBindingRewriter<'a, 'b> {
     }
 
     fn add_shadow(&mut self, name: &str) {
-        if !self.bindings.contains_key(name) {
+        let Some((&key, _)) = self.bindings.get_key_value(name) else {
             return;
-        }
+        };
         if let Some(frame) = self.frames.last_mut() {
-            *self.shadows.entry(name.to_string()).or_insert(0) += 1;
-            frame.push(name.to_string());
+            *self.shadows.entry(key).or_insert(0) += 1;
+            frame.push(key);
         }
     }
 
     fn add_pattern_shadows(&mut self, pattern: &BindingPattern<'_>) {
-        let mut names = Vec::new();
+        let mut names: SmallVec<[&str; 8]> = SmallVec::new();
         collect_binding_names(pattern, &mut names);
         for name in names {
-            self.add_shadow(&name);
+            self.add_shadow(name);
         }
     }
 
@@ -186,7 +187,7 @@ impl<'a, 'b> LiveBindingRewriter<'a, 'b> {
         }
     }
 
-    fn make_live_expr(&self, binding: &LiveBinding) -> Expression<'a> {
+    fn make_live_expr(&self, binding: &LiveBinding<'a>) -> Expression<'a> {
         match binding {
             LiveBinding::Named {
                 dep_var,

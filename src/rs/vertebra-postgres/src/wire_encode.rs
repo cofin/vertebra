@@ -1,13 +1,12 @@
 //! Encode decoded PostgreSQL results without projecting cells through Python.
-use std::fmt::Write;
 
 use serde_json::json;
+use vertebra_db::civil::{format_iso_date, format_iso_time_us, format_iso_timestamp_us};
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, encode_rows, validate_json,
     write_json_cell,
 };
 
-use crate::codecs::temporal::pg_days_to_ymd;
 use crate::python_values::{
     MICROS_PER_DAY, PY_DATE_MAX_PG_DAYS, PY_DATE_MIN_PG_DAYS, PY_TS_MAX_PG_MICROS,
     PY_TS_MIN_PG_MICROS,
@@ -16,6 +15,8 @@ use crate::result::{
     PG_DATE_NEG_INF, PG_DATE_POS_INF, PG_TIME_MAX_MICROS, PG_TS_NEG_INF, PG_TS_POS_INF, PgValue,
     QueryResult, TemporalKind, VectorKind,
 };
+
+const PG_EPOCH_UNIX_DAY_OFFSET: i64 = 10_957;
 
 struct PgResultWireEncoder<'a> {
     result: &'a QueryResult,
@@ -102,6 +103,10 @@ fn emit(
     write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     let text;
+    let date_stack;
+    let time_stack;
+    let ts_stack;
+    let mut ts_tz_buf = [0u8; 37];
     let object;
     let cell = match value {
         PgValue::Null => WireCell::Null,
@@ -120,25 +125,24 @@ fn emit(
             WireCell::DecimalStr(&text)
         }
         PgValue::Date(days) if (PY_DATE_MIN_PG_DAYS..=PY_DATE_MAX_PG_DAYS).contains(days) => {
-            text = date(*days);
-            WireCell::DateIso(&text)
+            date_stack = format_iso_date(i64::from(*days) + PG_EPOCH_UNIX_DAY_OFFSET);
+            WireCell::DateIso(date_stack.as_str())
         }
         PgValue::Time(us) if (0..PG_TIME_MAX_MICROS).contains(us) => {
-            text = clock(*us);
-            WireCell::DateIso(&text)
+            time_stack = format_iso_time_us(*us);
+            WireCell::DateIso(time_stack.as_str())
         }
-        PgValue::Timestamp(us) | PgValue::TimestampTz(us)
-            if (PY_TS_MIN_PG_MICROS..PY_TS_MAX_PG_MICROS).contains(us) =>
-        {
-            let day = date(us.div_euclid(MICROS_PER_DAY) as i32);
-            let time = clock(us.rem_euclid(MICROS_PER_DAY));
-            let zone = if matches!(value, PgValue::TimestampTz(_)) {
-                "Z"
-            } else {
-                ""
-            };
-            text = format!("{day}T{time}{zone}");
-            WireCell::DateIso(&text)
+        PgValue::Timestamp(us) if (PY_TS_MIN_PG_MICROS..PY_TS_MAX_PG_MICROS).contains(us) => {
+            ts_stack = format_iso_timestamp_us(*us + PG_EPOCH_UNIX_DAY_OFFSET * MICROS_PER_DAY);
+            WireCell::DateIso(ts_stack.as_str())
+        }
+        PgValue::TimestampTz(us) if (PY_TS_MIN_PG_MICROS..PY_TS_MAX_PG_MICROS).contains(us) => {
+            let ts = format_iso_timestamp_us(*us + PG_EPOCH_UNIX_DAY_OFFSET * MICROS_PER_DAY);
+            let len = ts.len();
+            ts_tz_buf[..len].copy_from_slice(ts.as_bytes());
+            ts_tz_buf[len] = b'Z';
+            let iso = std::str::from_utf8(&ts_tz_buf[..=len]).map_err(|e| e.to_string())?;
+            WireCell::DateIso(iso)
         }
         _ => {
             object = wrapper_json(value)?;
@@ -146,25 +150,6 @@ fn emit(
         }
     };
     write(cell)
-}
-
-fn date(days: i32) -> String {
-    let (year, month, day) = pg_days_to_ymd(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-fn clock(us: i64) -> String {
-    let seconds = us / 1_000_000;
-    let mut text = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        seconds / 60 % 60,
-        seconds % 60
-    );
-    if us % 1_000_000 != 0 {
-        write!(text, ".{:06}", us % 1_000_000).expect("write to String");
-    }
-    text
 }
 
 fn special_time(kind: &str, value: i64, special: &str) -> serde_json::Value {

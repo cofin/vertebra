@@ -71,26 +71,6 @@ fn extract_header_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     }
 }
 
-#[inline]
-fn extract_header_entry(item: &Bound<'_, PyAny>) -> PyResult<(Vec<u8>, Vec<u8>)> {
-    if item.len()? != 2 {
-        return Err(PyValueError::new_err(
-            "expected a header name and value pair",
-        ));
-    }
-    let (k_obj, v_obj) = if let Ok(t) = item.cast::<PyTuple>() {
-        (t.get_item(0)?, t.get_item(1)?)
-    } else if let Ok(l) = item.cast::<PyList>() {
-        (l.get_item(0)?, l.get_item(1)?)
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "header entry must be a tuple or list, got {}",
-            item.get_type().name()?
-        )));
-    };
-    Ok((extract_header_bytes(&k_obj)?, extract_header_bytes(&v_obj)?))
-}
-
 pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(py_bytes) = obj.cast_exact::<PyBytes>() {
         return Ok(crate::transport::extract_pybytes_into_bytes(py_bytes));
@@ -224,31 +204,6 @@ fn snapshot_or_share(
     }
     // A read-only view can still wrap mutable storage.
     Ok(Bytes::from(copy_pybuffer_to_vec(py, obj, buffer)?))
-}
-
-pub(crate) fn extract_headers_list(
-    headers: Option<Bound<'_, PyAny>>,
-) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut header_vec: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    if let Some(h) = headers {
-        if let Ok(dict) = h.cast::<PyDict>() {
-            header_vec.reserve(dict.len());
-            for (k, v) in dict.iter() {
-                header_vec.push((extract_header_bytes(&k)?, extract_header_bytes(&v)?));
-            }
-        } else if let Ok(list) = h.cast::<PyList>() {
-            header_vec.reserve(list.len());
-            for item in list.iter() {
-                header_vec.push(extract_header_entry(&item)?);
-            }
-        } else if let Ok(tuple) = h.cast::<PyTuple>() {
-            header_vec.reserve(tuple.len());
-            for item in tuple.iter() {
-                header_vec.push(extract_header_entry(&item)?);
-            }
-        }
-    }
-    Ok(header_vec)
 }
 
 #[cfg_attr(
@@ -402,18 +357,14 @@ impl Response {
 
     #[getter]
     pub fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.headers.len());
-        for (name, value) in &self.headers {
-            let t = PyTuple::new(
+        crate::headers::build_pylist_exact(py, self.headers.len(), |idx| {
+            let (name, value) = &self.headers[idx];
+            crate::headers::build_pytuple2(
                 py,
-                [
-                    PyBytes::new(py, name).into_any(),
-                    PyBytes::new(py, value).into_any(),
-                ],
-            )?;
-            tuples.push(t.into_any());
-        }
-        PyList::new(py, &tuples)
+                PyBytes::new(py, name).into_any(),
+                PyBytes::new(py, value).into_any(),
+            )
+        })
     }
 
     /// Append a header unless one with the same name is already present.
@@ -459,14 +410,62 @@ impl Response {
 
     /// Format this response as HTTP/1.1 wire bytes directly into a `PyBytes` buffer.
     pub fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let status_str = self.status.to_string();
-        let status_bytes = status_str.as_bytes();
         let headers_wire_len: usize = self
             .headers
             .iter()
             .map(|(k, v)| k.len() + 2 + v.len() + 2)
             .sum();
-        let total_len = 9 + status_bytes.len() + 5 + headers_wire_len + 2 + self.body.len();
+        if let Some(status_line) = static_status_line(self.status) {
+            let total_len = status_line.len() + headers_wire_len + 2 + self.body.len();
+            return PyBytes::new_with(py, total_len, |buf| {
+                let mut pos = 0;
+                buf[..status_line.len()].copy_from_slice(status_line);
+                pos += status_line.len();
+                for (k, v) in &self.headers {
+                    buf[pos..pos + k.len()].copy_from_slice(k);
+                    pos += k.len();
+                    buf[pos..pos + 2].copy_from_slice(b": ");
+                    pos += 2;
+                    buf[pos..pos + v.len()].copy_from_slice(v);
+                    pos += v.len();
+                    buf[pos..pos + 2].copy_from_slice(b"\r\n");
+                    pos += 2;
+                }
+                buf[pos..pos + 2].copy_from_slice(b"\r\n");
+                pos += 2;
+                buf[pos..pos + self.body.len()].copy_from_slice(&self.body);
+                pos += self.body.len();
+                debug_assert_eq!(pos, total_len);
+                Ok(())
+            });
+        }
+        let mut status_buf = [0u8; 20];
+        let mut pos_num = status_buf.len();
+        let mut val = u64::from(self.status);
+        if val == 0 {
+            pos_num -= 1;
+            status_buf[pos_num] = b'0';
+        } else {
+            while val > 0 {
+                pos_num -= 1;
+                status_buf[pos_num] = b'0' + (val % 10) as u8;
+                val /= 10;
+            }
+        }
+        let status_bytes = &status_buf[pos_num..];
+        let reason_bytes = http::StatusCode::from_u16(self.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("")
+            .as_bytes();
+        let total_len = 9
+            + status_bytes.len()
+            + 1
+            + reason_bytes.len()
+            + 2
+            + headers_wire_len
+            + 2
+            + self.body.len();
         PyBytes::new_with(py, total_len, |buf| {
             let mut pos = 0;
             let mut put = |slice: &[u8]| {
@@ -475,7 +474,9 @@ impl Response {
             };
             put(b"HTTP/1.1 ");
             put(status_bytes);
-            put(b" OK\r\n");
+            put(b" ");
+            put(reason_bytes);
+            put(b"\r\n");
             for (k, v) in &self.headers {
                 put(k);
                 put(b": ");
@@ -497,6 +498,35 @@ impl Response {
             self.request_id,
         )
     }
+}
+
+#[inline]
+fn static_status_line(status: u16) -> Option<&'static [u8]> {
+    Some(match status {
+        200 => b"HTTP/1.1 200 OK\r\n",
+        201 => b"HTTP/1.1 201 Created\r\n",
+        202 => b"HTTP/1.1 202 Accepted\r\n",
+        204 => b"HTTP/1.1 204 No Content\r\n",
+        301 => b"HTTP/1.1 301 Moved Permanently\r\n",
+        302 => b"HTTP/1.1 302 Found\r\n",
+        304 => b"HTTP/1.1 304 Not Modified\r\n",
+        307 => b"HTTP/1.1 307 Temporary Redirect\r\n",
+        308 => b"HTTP/1.1 308 Permanent Redirect\r\n",
+        400 => b"HTTP/1.1 400 Bad Request\r\n",
+        401 => b"HTTP/1.1 401 Unauthorized\r\n",
+        403 => b"HTTP/1.1 403 Forbidden\r\n",
+        404 => b"HTTP/1.1 404 Not Found\r\n",
+        405 => b"HTTP/1.1 405 Method Not Allowed\r\n",
+        409 => b"HTTP/1.1 409 Conflict\r\n",
+        413 => b"HTTP/1.1 413 Payload Too Large\r\n",
+        422 => b"HTTP/1.1 422 Unprocessable Entity\r\n",
+        429 => b"HTTP/1.1 429 Too Many Requests\r\n",
+        500 => b"HTTP/1.1 500 Internal Server Error\r\n",
+        502 => b"HTTP/1.1 502 Bad Gateway\r\n",
+        503 => b"HTTP/1.1 503 Service Unavailable\r\n",
+        504 => b"HTTP/1.1 504 Gateway Timeout\r\n",
+        _ => return None,
+    })
 }
 
 #[inline]
@@ -572,34 +602,124 @@ fn take_raw_payload(capsule: &Bound<'_, PyCapsule>) -> PyResult<Bytes> {
 
 type Header = (Vec<u8>, Vec<u8>);
 
+#[inline]
+fn push_validated_header(
+    out: &mut Vec<Header>,
+    has_type: &mut bool,
+    k_obj: &Bound<'_, PyAny>,
+    v_obj: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let push_checked =
+        |out: &mut Vec<Header>, has_type: &mut bool, kb: &[u8], vb: &[u8]| -> PyResult<()> {
+            validate_header_bytes(kb, vb)?;
+            if kb.eq_ignore_ascii_case(b"content-type") {
+                if *has_type {
+                    return Err(PyValueError::new_err("duplicate content-type header"));
+                }
+                *has_type = true;
+            }
+            out.push((kb.to_vec(), vb.to_vec()));
+            Ok(())
+        };
+    if let Ok(kb) = k_obj.cast::<PyBytes>() {
+        if let Ok(vb) = v_obj.cast::<PyBytes>() {
+            return push_checked(out, has_type, kb.as_bytes(), vb.as_bytes());
+        }
+        if let Ok(vs) = v_obj.cast::<PyString>() {
+            return push_checked(out, has_type, kb.as_bytes(), vs.to_str()?.as_bytes());
+        }
+    } else if let Ok(ks) = k_obj.cast::<PyString>() {
+        let k_bytes = ks.to_str()?.as_bytes();
+        if let Ok(vs) = v_obj.cast::<PyString>() {
+            return push_checked(out, has_type, k_bytes, vs.to_str()?.as_bytes());
+        }
+        if let Ok(vb) = v_obj.cast::<PyBytes>() {
+            return push_checked(out, has_type, k_bytes, vb.as_bytes());
+        }
+    }
+    let name = extract_header_bytes(k_obj)?;
+    let value = extract_header_bytes(v_obj)?;
+    validate_header_bytes(&name, &value)?;
+    if name.eq_ignore_ascii_case(b"content-type") {
+        if *has_type {
+            return Err(PyValueError::new_err("duplicate content-type header"));
+        }
+        *has_type = true;
+    }
+    out.push((name, value));
+    Ok(())
+}
+
+#[inline]
+fn push_validated_header_entry(
+    out: &mut Vec<Header>,
+    has_type: &mut bool,
+    item: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    if let Ok(t) = item.cast::<PyTuple>() {
+        if t.len() != 2 {
+            return Err(PyValueError::new_err(
+                "expected a header name and value pair",
+            ));
+        }
+        let k_obj = t.get_borrowed_item(0)?;
+        let v_obj = t.get_borrowed_item(1)?;
+        return push_validated_header(out, has_type, &k_obj, &v_obj);
+    }
+    if let Ok(l) = item.cast::<PyList>() {
+        if l.len() != 2 {
+            return Err(PyValueError::new_err(
+                "expected a header name and value pair",
+            ));
+        }
+        let k_obj = l.get_item(0)?;
+        let v_obj = l.get_item(1)?;
+        return push_validated_header(out, has_type, &k_obj, &v_obj);
+    }
+    if item.len()? != 2 {
+        return Err(PyValueError::new_err(
+            "expected a header name and value pair",
+        ));
+    }
+    Err(PyTypeError::new_err(format!(
+        "header entry must be a tuple or list, got {}",
+        item.get_type().name()?
+    )))
+}
+
 fn response_headers(headers: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Header>> {
     let Some(headers) = headers else {
         return Ok(Vec::new());
     };
-    let pairs = if headers.is_instance_of::<PyDict>()
-        || headers.is_instance_of::<PyList>()
-        || headers.is_instance_of::<PyTuple>()
-    {
-        extract_headers_list(Some(headers.clone()))?
+    let mut pairs = Vec::new();
+    let mut has_type = false;
+    if let Ok(list) = headers.cast::<PyList>() {
+        let len = list.len();
+        pairs.reserve(len);
+        for i in 0..len {
+            let item = list.get_item(i)?;
+            push_validated_header_entry(&mut pairs, &mut has_type, &item)?;
+        }
+    } else if let Ok(tuple) = headers.cast::<PyTuple>() {
+        let len = tuple.len();
+        pairs.reserve(len);
+        for i in 0..len {
+            let item = tuple.get_borrowed_item(i)?;
+            push_validated_header_entry(&mut pairs, &mut has_type, &item)?;
+        }
+    } else if let Ok(dict) = headers.cast::<PyDict>() {
+        pairs.reserve(dict.len());
+        for (k, v) in dict.iter() {
+            push_validated_header(&mut pairs, &mut has_type, &k, &v)?;
+        }
     } else {
         let items = if let Ok(mapping) = headers.cast::<PyMapping>() {
             mapping.items()?.into_any()
         } else {
             headers.clone()
         };
-        items
-            .try_iter()?
-            .map(|item| extract_header_entry(&item?))
-            .collect::<PyResult<_>>()?
-    };
-    let mut has_type = false;
-    for (name, value) in &pairs {
-        validate_header_bytes(name, value)?;
-        if name.eq_ignore_ascii_case(b"content-type") {
-            if has_type {
-                return Err(PyValueError::new_err("duplicate content-type header"));
-            }
-            has_type = true;
+        for item in items.try_iter()? {
+            push_validated_header_entry(&mut pairs, &mut has_type, &item?)?;
         }
     }
     Ok(pairs)
@@ -1203,5 +1323,43 @@ f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
             read_file_range_sync(path, Some(12), Some(u64::MAX)).unwrap(),
             &data[12..]
         );
+    }
+
+    #[test]
+    fn response_to_bytes_emits_canonical_reason_phrases() {
+        Python::attach(|py| {
+            let ok = Response {
+                status: 200,
+                body: Bytes::from_static(b"hi"),
+                headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
+                request_id: 1,
+            };
+            assert_eq!(
+                ok.to_bytes(py).unwrap().as_bytes(),
+                b"HTTP/1.1 200 OK\r\nx-a: 1\r\n\r\nhi"
+            );
+
+            let not_found = Response {
+                status: 404,
+                body: Bytes::from_static(b"missing"),
+                headers: Vec::new(),
+                request_id: 2,
+            };
+            assert_eq!(
+                not_found.to_bytes(py).unwrap().as_bytes(),
+                b"HTTP/1.1 404 Not Found\r\n\r\nmissing"
+            );
+
+            let custom = Response {
+                status: 599,
+                body: Bytes::new(),
+                headers: Vec::new(),
+                request_id: 3,
+            };
+            assert_eq!(
+                custom.to_bytes(py).unwrap().as_bytes(),
+                b"HTTP/1.1 599 \r\n\r\n"
+            );
+        });
     }
 }

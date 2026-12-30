@@ -25,7 +25,7 @@ use crate::cursor_common::{display_column_name, materialize_rows, prepare_sql_an
 use crate::cursor_sync::SyncSybaseCursor;
 use crate::errors::{SybaseError, sybase_error_to_py};
 use crate::py_params::prepare_many_sql_and_params;
-use crate::runtime::run_sync_with_completion_queue;
+use crate::run_sync_with_completion_queue;
 
 fn extract_optional_pem(
     field_name: &str,
@@ -608,7 +608,7 @@ macro_rules! impl_sybase_client_pymethods {
 
             fn attach_lease(&self, py: pyo3::Python<'_>, release: pyo3::Py<pyo3::PyAny>) {
                 self.inner
-                    .attach_lease(py, crate::runtime::LeaseGuard::new(release));
+                    .attach_lease(py, crate::LeaseGuard::new(release));
             }
 
             fn release_lease(&self, py: pyo3::Python<'_>) {

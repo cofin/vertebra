@@ -2,7 +2,7 @@
 //! AlloyDB (`:5433`) mTLS handshakes, and the [`Connection`] / [`CancelHandle`] traits.
 
 use std::future::Future;
-use std::io::{self, BufReader, ErrorKind};
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -800,58 +800,29 @@ fn parse_server_name(host: &str) -> Result<ServerName<'static>, TransportError> 
 }
 
 fn load_root_store(ca_pem: Option<&[u8]>) -> Result<RootCertStore, TransportError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(pem) = ca_pem {
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TransportError::InvalidConfig(format!("invalid CA PEM bundle: {e}")))?;
-        if certs.is_empty() {
-            return Err(TransportError::InvalidConfig(
-                "CA PEM bundle contained zero certificates".to_string(),
-            ));
-        }
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(TransportError::InvalidConfig(
-                "failed to parse any valid X.509 CA certificate from bundle".to_string(),
-            ));
-        }
-    } else {
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    }
-    Ok(roots)
+    vertebra_core::tls::build_root_cert_store(
+        ca_pem,
+        vertebra_core::tls::CaRootMode::Replace,
+        false,
+        &[],
+    )
+    .map_err(|e| TransportError::InvalidConfig(e.to_string()))
 }
 
 fn parse_client_identity(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_pem))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TransportError::InvalidConfig(format!("invalid client cert PEM: {e}")))?;
-    if certs.is_empty() {
-        return Err(TransportError::InvalidConfig(
-            "client certificate PEM contained zero certificates".to_string(),
-        ));
-    }
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-        .map_err(|e| TransportError::InvalidConfig(format!("invalid client key PEM: {e}")))?
-        .ok_or_else(|| {
-            TransportError::InvalidConfig("no private key found in client key PEM".to_string())
-        })?;
-    Ok((certs, key))
+    vertebra_core::tls::parse_client_identity(cert_pem, key_pem)
+        .map_err(|e| TransportError::InvalidConfig(e.to_string()))
 }
 
 fn apply_client_identity(
     want_auth: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
     client_identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<ClientConfig, TransportError> {
-    match client_identity {
-        Some((certs, key)) => want_auth
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| TransportError::InvalidConfig(format!("invalid mTLS key: {e}"))),
-        None => Ok(want_auth.with_no_client_auth()),
-    }
+    vertebra_core::tls::apply_client_identity(want_auth, client_identity)
+        .map_err(|e| TransportError::InvalidConfig(e.to_string()))
 }
 
 fn build_standard_tls_config(

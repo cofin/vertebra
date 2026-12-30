@@ -437,8 +437,14 @@ mod signal_hook {
                 core::ptr::addr_of_mut!(PREV_SIGTERM).cast(),
             ) != 0
             {
+                let err = std::io::Error::last_os_error();
+                let _ = libc::sigaction(
+                    libc::SIGINT,
+                    core::ptr::addr_of!(PREV_SIGINT).cast(),
+                    core::ptr::null_mut(),
+                );
                 INSTALLED.store(false, Ordering::Release);
-                return Err(std::io::Error::last_os_error());
+                return Err(err);
             }
         }
         Ok(())

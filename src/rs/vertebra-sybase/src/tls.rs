@@ -1,7 +1,6 @@
 //! Direct `rustls` client configuration built from `vertebra_core::tls::TlsProfile`
 //! using the `aws-lc-rs` crypto provider without pulling `vertebra-db/transport`.
 
-use std::io::BufReader;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -13,60 +12,33 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 
+use vertebra_core::tls::{
+    CaRootMode, apply_client_identity as core_apply_client_identity, build_root_cert_store,
+    parse_client_identity as core_parse_client_identity,
+};
+
 use crate::config::{SybaseClientConfig, SybaseTlsMode};
 use crate::errors::SybaseError;
 
 fn load_root_store(ca_pem: Option<&[u8]>) -> Result<RootCertStore, SybaseError> {
-    let mut roots = RootCertStore::empty();
-    if let Some(pem) = ca_pem {
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| SybaseError::config(format!("invalid Sybase CA PEM bundle: {e}")))?;
-        if certs.is_empty() {
-            return Err(SybaseError::config(
-                "Sybase CA PEM bundle contained zero certificates",
-            ));
-        }
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(SybaseError::config(
-                "failed to parse any valid X.509 CA certificate from Sybase CA bundle",
-            ));
-        }
-    } else {
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    }
-    Ok(roots)
+    build_root_cert_store(ca_pem, CaRootMode::Replace, false, &[])
+        .map_err(|e| SybaseError::config(format!("invalid Sybase CA PEM bundle: {e}")))
 }
 
 fn parse_client_identity(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), SybaseError> {
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_pem))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| SybaseError::config(format!("invalid Sybase client cert PEM: {e}")))?;
-    if certs.is_empty() {
-        return Err(SybaseError::config(
-            "Sybase client certificate PEM contained zero certificates",
-        ));
-    }
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-        .map_err(|e| SybaseError::config(format!("invalid Sybase client key PEM: {e}")))?
-        .ok_or_else(|| SybaseError::config("no private key found in Sybase client key PEM"))?;
-    Ok((certs, key))
+    core_parse_client_identity(cert_pem, key_pem)
+        .map_err(|e| SybaseError::config(format!("invalid Sybase client TLS identity: {e}")))
 }
 
 fn apply_client_identity(
     want_auth: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
     identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<ClientConfig, SybaseError> {
-    match identity {
-        Some((certs, key)) => want_auth
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| SybaseError::config(format!("invalid Sybase mTLS identity: {e}"))),
-        None => Ok(want_auth.with_no_client_auth()),
-    }
+    core_apply_client_identity(want_auth, identity)
+        .map_err(|e| SybaseError::config(format!("invalid Sybase mTLS identity: {e}")))
 }
 
 /// Build an optional `rustls::ClientConfig` for a Sybase connection.

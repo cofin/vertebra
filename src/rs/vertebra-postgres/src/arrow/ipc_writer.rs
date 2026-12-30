@@ -103,12 +103,13 @@ impl PostgresArrowIpcWriter {
             StreamWriter::try_new(Vec::new(), schema.as_ref()).map_err(|e| {
                 PostgresError::Data(format!("failed to initialize Arrow IPC StreamWriter: {e}"))
             })?;
-        let mut schema_frame = std::mem::take(stream_writer.get_mut());
+        let schema_frame = stream_writer.get_mut();
         let padded_schema = checked_align8(schema_frame.len())?;
         let min_stream_bytes = padded_schema
             .checked_add(ARROW_IPC_EOS_MARKER.len())
             .ok_or_else(|| PostgresError::Data("Arrow IPC stream size overflow".to_string()))?;
         if min_stream_bytes > max_result_bytes {
+            schema_frame.clear();
             return Err(PostgresError::Data(format!(
                 "Arrow IPC minimum stream size {min_stream_bytes} bytes exceeds max_result_bytes ({max_result_bytes})"
             )));
@@ -116,18 +117,22 @@ impl PostgresArrowIpcWriter {
 
         let sink = match mode {
             ArrowStorageMode::Adaptive { threshold_rows } => {
-                if padded_schema > schema_frame.len() {
-                    schema_frame.resize(padded_schema, 0);
+                let mut buf = Vec::with_capacity(padded_schema);
+                buf.extend_from_slice(schema_frame);
+                if padded_schema > buf.len() {
+                    buf.resize(padded_schema, 0);
                 }
+                schema_frame.clear();
                 ArrowIpcSink::Inline {
-                    buf: schema_frame,
+                    buf,
                     threshold_rows,
                 }
             }
             ArrowStorageMode::AlwaysShm => {
                 let shm_name = next_postgres_arrow_shm_name();
-                let shm_writer = ShmArrowStreamWriter::create(&shm_name, 0, &schema_frame)
+                let shm_writer = ShmArrowStreamWriter::create(&shm_name, 0, schema_frame)
                     .map_err(PostgresError::Operational)?;
+                schema_frame.clear();
                 ArrowIpcSink::Shm(shm_writer)
             }
         };
@@ -170,7 +175,7 @@ impl PostgresArrowIpcWriter {
                 "failed to encode Arrow RecordBatch into IPC stream: {e}"
             ))
         })?;
-        let mut frame = std::mem::take(self.stream_writer.get_mut());
+        let frame = self.stream_writer.get_mut();
         let padded_len = checked_align8(frame.len())?;
         let next_committed = self
             .committed_ipc_bytes
@@ -196,30 +201,31 @@ impl PostgresArrowIpcWriter {
                 threshold_rows,
             } => {
                 if next_rows <= *threshold_rows {
+                    buf.extend_from_slice(frame);
                     if padded_len > frame.len() {
-                        frame.resize(padded_len, 0);
+                        buf.resize(buf.len() + (padded_len - frame.len()), 0);
                     }
-                    buf.extend_from_slice(&frame);
                 } else {
                     let shm_name = next_postgres_arrow_shm_name();
                     let init_capacity = ShmArrowFrameHeader::SIZE.saturating_add(total_with_eos);
-                    let prior_inline = std::mem::take(buf);
                     let mut shm_writer =
-                        ShmArrowStreamWriter::create(&shm_name, init_capacity, &prior_inline)
+                        ShmArrowStreamWriter::create(&shm_name, init_capacity, buf)
                             .map_err(PostgresError::Operational)?;
+                    buf.clear();
                     shm_writer
-                        .append_ipc_frame(&frame, batch_rows)
+                        .append_ipc_frame(frame, batch_rows)
                         .map_err(PostgresError::Operational)?;
                     self.sink = ArrowIpcSink::Shm(shm_writer);
                 }
             }
             ArrowIpcSink::Shm(shm_writer) => {
                 shm_writer
-                    .append_ipc_frame(&frame, batch_rows)
+                    .append_ipc_frame(frame, batch_rows)
                     .map_err(PostgresError::Operational)?;
             }
             ArrowIpcSink::Poisoned => unreachable!("checked before write_batch_inner"),
         }
+        frame.clear();
 
         self.committed_ipc_bytes = next_committed;
         self.row_count = next_rows;
@@ -238,19 +244,19 @@ impl PostgresArrowIpcWriter {
                 self.stream_writer.finish().map_err(|e| {
                     PostgresError::Data(format!("failed to finalize Arrow IPC StreamWriter: {e}"))
                 })?;
-                let eos_tail = self.stream_writer.into_inner().map_err(|e| {
-                    PostgresError::Data(format!("failed to drain Arrow IPC tail buffer: {e}"))
-                })?;
+                let eos_tail = self.stream_writer.get_mut();
                 let final_len = buf.len().checked_add(eos_tail.len()).ok_or_else(|| {
                     PostgresError::Data("Arrow IPC inline length overflow".to_string())
                 })?;
                 if final_len > self.max_result_bytes {
+                    eos_tail.clear();
                     return Err(PostgresError::Data(format!(
                         "Arrow IPC result size {final_len} bytes exceeds max_result_bytes ({})",
                         self.max_result_bytes
                     )));
                 }
-                buf.extend_from_slice(&eos_tail);
+                buf.extend_from_slice(eos_tail);
+                eos_tail.clear();
                 Ok(ArrowOutput::Inline {
                     ipc_bytes: buf,
                     row_count: self.row_count,
@@ -261,17 +267,16 @@ impl PostgresArrowIpcWriter {
                 self.stream_writer.finish().map_err(|e| {
                     PostgresError::Data(format!("failed to finalize Arrow IPC StreamWriter: {e}"))
                 })?;
-                let eos_tail = self.stream_writer.into_inner().map_err(|e| {
-                    PostgresError::Data(format!("failed to drain Arrow IPC tail buffer: {e}"))
-                })?;
+                let eos_tail = self.stream_writer.get_mut();
                 let pre_eos = eos_tail
                     .strip_suffix(&ARROW_IPC_EOS_MARKER)
-                    .unwrap_or(&eos_tail);
+                    .unwrap_or(eos_tail.as_slice());
                 if !pre_eos.is_empty() {
                     shm_writer
                         .append_ipc_frame(pre_eos, 0)
                         .map_err(PostgresError::Operational)?;
                 }
+                eos_tail.clear();
                 let (shm_name, byte_len, region) = shm_writer
                     .finish_unregistered()
                     .map_err(PostgresError::Operational)?;

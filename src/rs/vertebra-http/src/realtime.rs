@@ -32,7 +32,7 @@ use crate::body::{HttpResponse, full_body};
 use crate::config::RealtimeMountConfig;
 use crate::dispatcher::DispatchBackend;
 use crate::pubsub::is_private_topic;
-use crate::response::{CorrelationCancelGuard, encode_header_map_compact};
+use crate::response::CorrelationCancelGuard;
 use crate::routing::REALTIME_HANDLER_ID;
 use crate::server::ServerState;
 use crate::ws_mount::{
@@ -463,8 +463,23 @@ pub enum OpError {
 
 /// Home worker of a topic: every socket of `{prefix}/{topic}` reaches the same SHM worker.
 pub fn home_worker(prefix: &str, topic: &str, worker_count: usize) -> usize {
-    let key = format!("{prefix}/{topic}");
-    (vertebra_core::broker::stable_hash64(key.as_bytes()) % worker_count.max(1) as u64) as usize
+    let pb = prefix.as_bytes();
+    let tb = topic.as_bytes();
+    let needed = pb.len() + 1 + tb.len();
+    let hash = if needed <= 256 {
+        let mut stack = [0u8; 256];
+        stack[..pb.len()].copy_from_slice(pb);
+        stack[pb.len()] = b'/';
+        stack[pb.len() + 1..needed].copy_from_slice(tb);
+        vertebra_core::broker::stable_hash64(&stack[..needed])
+    } else {
+        let mut heap = Vec::with_capacity(needed);
+        heap.extend_from_slice(pb);
+        heap.push(b'/');
+        heap.extend_from_slice(tb);
+        vertebra_core::broker::stable_hash64(&heap)
+    };
+    (hash % worker_count.max(1) as u64) as usize
 }
 
 /// Send one realtime operation to Python and await its reply.
@@ -559,16 +574,14 @@ fn has_bearer_authorization(headers: &HeaderMap) -> bool {
 /// `Authorization` and `Cookie`; the socket-credential path keeps `Cookie` only when the mount
 /// accepts cookie credentials and the request carries an `Origin`.
 fn open_headers(headers: &HeaderMap, ticket: bool, keep_cookie: bool) -> Bytes {
-    let mut forwarded = HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers {
-        let dropped = *name == header::SEC_WEBSOCKET_PROTOCOL
-            || (ticket && *name == header::AUTHORIZATION)
-            || (*name == header::COOKIE && (ticket || !keep_cookie));
-        if !dropped {
-            forwarded.append(name.clone(), value.clone());
-        }
-    }
-    encode_header_map_compact(&forwarded)
+    Bytes::from(vertebra_core::transport::encode_headers_compact_iter(
+        headers.iter().filter_map(|(name, value)| {
+            let dropped = *name == header::SEC_WEBSOCKET_PROTOCOL
+                || (ticket && *name == header::AUTHORIZATION)
+                || (*name == header::COOKIE && (ticket || !keep_cookie));
+            (!dropped).then(|| (name.as_str().as_bytes(), value.as_bytes()))
+        }),
+    ))
 }
 
 /// Where realtime operations for one connection go.

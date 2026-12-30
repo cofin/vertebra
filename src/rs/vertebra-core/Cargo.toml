@@ -14,7 +14,7 @@ crate-type = ["lib"]
 [dependencies]
 crossbeam-channel = { workspace = true }
 crossbeam-utils = { workspace = true }
-fnv = "1.0"
+fnv = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
@@ -23,7 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1.54", default-features = false, features = ["sync"] }
+tokio = { workspace = true, default-features = false, features = ["sync"] }
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
@@ -51,11 +51,10 @@ gcp-auth = ["dep:http-body-util", "dep:jsonwebtoken", "dep:reqwest", "dep:url", 
 multipart = ["dep:multer"]
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
 rustls-provider = ["dep:rustls"]
+tls-client = ["rustls-provider", "dep:rustls-pemfile", "dep:webpki-root-certs"]
 outbound-http = [
-    "rustls-provider",
+    "tls-client",
     "dep:reqwest",
-    "dep:rustls-pemfile",
-    "dep:webpki-root-certs",
     "dep:url",
     "dep:chrono",
     "dep:base64",
@@ -84,7 +83,7 @@ proptest = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 tokio-rustls = { workspace = true }
 

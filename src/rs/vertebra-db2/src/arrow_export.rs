@@ -14,11 +14,10 @@ use arrow_array::builder::{
     TimestampMicrosecondBuilder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowStreamWriter, write_batches_to_shm_ipc};
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{Db2ColumnMeta, Db2SqlType, parse_db2_date, parse_db2_timestamp};
@@ -466,22 +465,6 @@ fn reset_builders(builders: &mut [Db2ColumnBuilder]) {
     }
 }
 
-fn open_ipc_and_shm(
-    schema: &Arc<Schema>,
-) -> Result<(StreamWriter<Vec<u8>>, ShmArrowStreamWriter), Db2Error> {
-    let mut ipc_writer = StreamWriter::try_new(Vec::new(), schema.as_ref()).map_err(|err| {
-        Db2Error::data(format!(
-            "failed to initialize Arrow IPC StreamWriter: {err}"
-        ))
-    })?;
-    let schema_frame = std::mem::take(ipc_writer.get_mut());
-    let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
-    let shm_writer =
-        ShmArrowStreamWriter::create(&shm_name, DEFAULT_DB2_ARROW_SHM_CAPACITY, &schema_frame)
-            .map_err(Db2Error::internal)?;
-    Ok((ipc_writer, shm_writer))
-}
-
 /// Stream every row from `stream` in bounded `chunk_rows` `RecordBatch` chunks into a single
 /// unregistered `VTBARROW` POSIX shared-memory region.
 pub async fn stream_to_shm_region<S: Db2RowStream>(
@@ -491,7 +474,10 @@ pub async fn stream_to_shm_region<S: Db2RowStream>(
     let eff_chunk = chunk_rows.max(1);
     let schema = build_arrow_schema(stream.columns());
     let mut builders = new_column_builders(stream.columns(), eff_chunk);
-    let (mut ipc_writer, mut shm_writer) = open_ipc_and_shm(&schema)?;
+    let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
+    let mut writer =
+        ShmArrowBatchWriter::create(&shm_name, DEFAULT_DB2_ARROW_SHM_CAPACITY, schema.as_ref())
+            .map_err(Db2Error::internal)?;
 
     loop {
         let mut rows_in_chunk = 0usize;
@@ -507,13 +493,7 @@ pub async fn stream_to_shm_region<S: Db2RowStream>(
 
         if rows_in_chunk > 0 {
             let batch = finish_record_batch(&schema, &mut builders)?;
-            ipc_writer.write(&batch).map_err(|err| {
-                Db2Error::data(format!("failed to encode Arrow RecordBatch frame: {err}"))
-            })?;
-            let frame = std::mem::take(ipc_writer.get_mut());
-            shm_writer
-                .append_ipc_frame(&frame, rows_in_chunk)
-                .map_err(Db2Error::internal)?;
+            writer.write(&batch).map_err(Db2Error::internal)?;
         }
 
         if eof {
@@ -521,11 +501,7 @@ pub async fn stream_to_shm_region<S: Db2RowStream>(
         }
     }
 
-    let total_rows = shm_writer.row_count();
-    let (shm_name, byte_len, region) = shm_writer
-        .finish_unregistered()
-        .map_err(Db2Error::internal)?;
-    Ok((shm_name, byte_len, total_rows, region))
+    writer.finish_unregistered().map_err(Db2Error::internal)
 }
 
 /// Pull at most `chunk_rows` rows from `stream` into reusable `builders` and write a single

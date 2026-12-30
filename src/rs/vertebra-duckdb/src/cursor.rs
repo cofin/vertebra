@@ -19,14 +19,19 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_cursor::{lock_state, names_to_py_list, rows_to_structs_or_raw};
+pub(crate) use vertebra_db::py_cursor::names_to_py_tuple;
+use vertebra_db::py_cursor::{
+    build_description_7tuple, lock_state, names_to_py_list, rows_to_structs_or_raw,
+};
+use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 use vertebra_db::wire_encode::validate_json;
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::errors::DuckDBClientError;
 use crate::inner::{CancelFlag, ColumnHint, DuckDBInner, StatementOutcome};
 use crate::values::{
-    duck_value_to_py, duck_value_to_py_with_hint, extract_bound_params, extract_parameter_sets,
+    DuckPyTypes, duck_py_types, duck_value_to_py_with_hint_and_types, duck_value_to_py_with_types,
+    extract_bound_params, extract_parameter_sets,
 };
 
 /// Reason a cursor rejects a call because of its own state.
@@ -37,11 +42,13 @@ pub(crate) enum CursorStateError {
     NegativeFetchSize,
 }
 
+type SharedColumnHints = Option<Arc<[ColumnHint]>>;
+
 /// Buffered result and PEP 249 attributes of one cursor.
 pub(crate) struct CursorState {
     closed: bool,
     columns: Option<Vec<String>>,
-    column_hints: Vec<ColumnHint>,
+    column_hints: SharedColumnHints,
     description: Option<Py<PyTuple>>,
     rows: VecDeque<Vec<DuckValue>>,
     rowcount: i64,
@@ -53,7 +60,7 @@ impl CursorState {
         Self {
             closed: false,
             columns: None,
-            column_hints: Vec::new(),
+            column_hints: None,
             description: None,
             rows: VecDeque::new(),
             rowcount: -1,
@@ -72,7 +79,11 @@ impl CursorState {
     /// Replace the buffered result with `outcome` and drop the cached description.
     pub(crate) fn install(&mut self, outcome: StatementOutcome) {
         self.columns = outcome.columns;
-        self.column_hints = outcome.column_hints;
+        self.column_hints = if outcome.column_hints.is_empty() {
+            None
+        } else {
+            Some(Arc::from(outcome.column_hints))
+        };
         self.description = None;
         self.rows = VecDeque::from(outcome.rows);
         self.rowcount = outcome.rowcount;
@@ -81,7 +92,7 @@ impl CursorState {
     /// Drop the buffered result and reset the statement attributes.
     pub(crate) fn clear_result(&mut self) {
         self.columns = None;
-        self.column_hints = Vec::new();
+        self.column_hints = None;
         self.description = None;
         self.rows = VecDeque::new();
         self.rowcount = -1;
@@ -89,7 +100,7 @@ impl CursorState {
 
     pub(crate) fn take_one(
         &mut self,
-    ) -> Result<(Option<Vec<DuckValue>>, Vec<ColumnHint>), CursorStateError> {
+    ) -> Result<(Option<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
         self.require_open()?;
         Ok((self.rows.pop_front(), self.column_hints.clone()))
     }
@@ -97,7 +108,7 @@ impl CursorState {
     pub(crate) fn take_many(
         &mut self,
         size: Option<i64>,
-    ) -> Result<(Vec<Vec<DuckValue>>, Vec<ColumnHint>), CursorStateError> {
+    ) -> Result<(Vec<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
         self.require_open()?;
         let wanted = match size {
             None => self.arraysize,
@@ -112,7 +123,7 @@ impl CursorState {
 
     pub(crate) fn take_all(
         &mut self,
-    ) -> Result<(Vec<Vec<DuckValue>>, Vec<ColumnHint>), CursorStateError> {
+    ) -> Result<(Vec<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
         self.require_open()?;
         Ok((
             std::mem::take(&mut self.rows).into(),
@@ -138,16 +149,15 @@ impl CursorState {
 }
 
 pub(crate) fn cursor_state_err(py: Python<'_>, err: CursorStateError) -> PyErr {
-    let client_err = match err {
-        CursorStateError::Closed => DuckDBClientError::InvalidInput("cursor is closed".to_string()),
+    match err {
+        CursorStateError::Closed => cursor_interface_err(py, "cursor is closed"),
         CursorStateError::InvalidArraysize => {
-            DuckDBClientError::Programming("arraysize must be at least 1".to_string())
+            cursor_programming_err(py, "arraysize must be at least 1")
         }
         CursorStateError::NegativeFetchSize => {
-            DuckDBClientError::Programming("fetchmany size must not be negative".to_string())
+            cursor_programming_err(py, "fetchmany size must not be negative")
         }
-    };
-    client_err.into_py_err(py)
+    }
 }
 
 pub(crate) fn cell_to_py(
@@ -155,6 +165,17 @@ pub(crate) fn cell_to_py(
     column_hints: &[ColumnHint],
     idx: usize,
     value: &DuckValue,
+) -> PyResult<Py<PyAny>> {
+    let types = duck_py_types(py)?;
+    cell_to_py_with_types(py, column_hints, idx, value, types)
+}
+
+fn cell_to_py_with_types(
+    py: Python<'_>,
+    column_hints: &[ColumnHint],
+    idx: usize,
+    value: &DuckValue,
+    types: &DuckPyTypes,
 ) -> PyResult<Py<PyAny>> {
     static UUID_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     match column_hints.get(idx).unwrap_or(&ColumnHint::Plain) {
@@ -169,9 +190,9 @@ pub(crate) fn cell_to_py(
                 kwargs.set_item("bytes", PyBytes::new(py, bytes))?;
                 Ok(uuid_cls.call((), Some(&kwargs))?.unbind())
             }
-            _ => duck_value_to_py(py, value, false),
+            _ => duck_value_to_py_with_types(py, value, false, types),
         },
-        hint => duck_value_to_py_with_hint(py, value, hint),
+        hint => duck_value_to_py_with_hint_and_types(py, value, hint, types),
     }
 }
 
@@ -180,10 +201,20 @@ pub(crate) fn row_to_py_tuple<'py>(
     row: Vec<DuckValue>,
     column_hints: &[ColumnHint],
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let types = duck_py_types(py)?;
+    row_to_py_tuple_with_types(py, row, column_hints, types)
+}
+
+fn row_to_py_tuple_with_types<'py>(
+    py: Python<'py>,
+    row: Vec<DuckValue>,
+    column_hints: &[ColumnHint],
+    types: &DuckPyTypes,
+) -> PyResult<Bound<'py, PyTuple>> {
     let values = row
         .iter()
         .enumerate()
-        .map(|(idx, value)| cell_to_py(py, column_hints, idx, value))
+        .map(|(idx, value)| cell_to_py_with_types(py, column_hints, idx, value, types))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, values)
 }
@@ -193,21 +224,12 @@ pub(crate) fn rows_to_py_list<'py>(
     rows: Vec<Vec<DuckValue>>,
     column_hints: &[ColumnHint],
 ) -> PyResult<Bound<'py, PyList>> {
+    let types = duck_py_types(py)?;
     let tuples = rows
         .into_iter()
-        .map(|row| row_to_py_tuple(py, row, column_hints))
+        .map(|row| row_to_py_tuple_with_types(py, row, column_hints, types))
         .collect::<PyResult<Vec<_>>>()?;
     PyList::new(py, tuples)
-}
-
-pub(crate) fn names_to_py_tuple<'py>(
-    py: Python<'py>,
-    columns: &[String],
-) -> PyResult<Bound<'py, PyTuple>> {
-    let names = columns
-        .iter()
-        .map(|name| PyString::intern(py, name.as_str()));
-    PyTuple::new(py, names)
 }
 
 #[derive(Clone, Copy)]
@@ -234,6 +256,18 @@ impl JsonDecodeMode {
         idx: usize,
         value: &DuckValue,
     ) -> PyResult<Py<PyAny>> {
+        let types = duck_py_types(py)?;
+        self.cell_with_types(py, column_hints, idx, value, types)
+    }
+
+    fn cell_with_types(
+        self,
+        py: Python<'_>,
+        column_hints: &[ColumnHint],
+        idx: usize,
+        value: &DuckValue,
+        types: &DuckPyTypes,
+    ) -> PyResult<Py<PyAny>> {
         static RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         static DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         if let DuckValue::Text(text) = value
@@ -248,7 +282,7 @@ impl JsonDecodeMode {
             };
             return Ok(convert.call1((text.as_bytes(),))?.unbind());
         }
-        cell_to_py(py, column_hints, idx, value)
+        cell_to_py_with_types(py, column_hints, idx, value, types)
     }
 }
 
@@ -259,13 +293,14 @@ pub(crate) fn outcome_to_structs<'py>(
     mode: JsonDecodeMode,
     return_raw_on_mismatch: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let types = duck_py_types(py)?;
     rows_to_structs_or_raw(
         py,
         outcome.columns.as_deref().unwrap_or_default(),
         &outcome.rows,
         schema_type,
         return_raw_on_mismatch,
-        |py, idx, value| mode.cell(py, &outcome.column_hints, idx, value),
+        |py, idx, value| mode.cell_with_types(py, &outcome.column_hints, idx, value, types),
     )
 }
 
@@ -279,11 +314,12 @@ fn outcome_rows_to_py_list<'py>(
     if column_hints.is_empty() {
         return rows_to_py_list(py, rows, &[]);
     }
+    let types = duck_py_types(py)?;
     let out = PyList::empty(py);
     let mut cells = Vec::with_capacity(column_count);
     for row in rows {
         for (idx, value) in row.iter().enumerate() {
-            cells.push(mode.cell(py, column_hints, idx, value)?);
+            cells.push(mode.cell_with_types(py, column_hints, idx, value, types)?);
         }
         out.append(PyTuple::new(py, cells.drain(..))?)?;
     }
@@ -328,6 +364,7 @@ pub(crate) fn outcome_to_dicts<'py>(
     if outcome.rows.is_empty() {
         return Ok(PyList::empty(py));
     }
+    let types = duck_py_types(py)?;
     let keys: Vec<Bound<'py, PyString>> = columns
         .iter()
         .map(|name| PyString::intern(py, name.as_str()))
@@ -336,7 +373,10 @@ pub(crate) fn outcome_to_dicts<'py>(
     for row in &outcome.rows {
         let dict = PyDict::new(py);
         for (idx, (key, value)) in keys.iter().zip(row.iter()).enumerate() {
-            dict.set_item(key, cell_to_py(py, &outcome.column_hints, idx, value)?)?;
+            dict.set_item(
+                key,
+                cell_to_py_with_types(py, &outcome.column_hints, idx, value, types)?,
+            )?;
         }
         dicts.push(dict);
     }
@@ -369,29 +409,8 @@ pub(crate) const fn outcome_to_dml(outcome: &StatementOutcome) -> (i64, Option<i
     (rowcount, None)
 }
 
-pub(crate) fn description_tuple<'py>(
-    py: Python<'py>,
-    columns: &[String],
-) -> PyResult<Bound<'py, PyTuple>> {
-    let entries = columns
-        .iter()
-        .map(|name| {
-            let name_obj = name.as_str().into_pyobject(py)?.into_any().unbind();
-            PyTuple::new(
-                py,
-                [
-                    name_obj,
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                ],
-            )
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    PyTuple::new(py, entries)
+pub(crate) fn description_tuple(py: Python<'_>, columns: &[String]) -> PyResult<Py<PyTuple>> {
+    build_description_7tuple(py, columns.iter().map(|name| (name.as_str(), None, None)))
 }
 
 /// Synchronous PEP 249 cursor over a native DuckDB worker pool.
@@ -491,7 +510,7 @@ macro_rules! impl_duckdb_cursor_methods {
                         None => return Ok(None),
                     }
                 };
-                let built = description_tuple(py, &columns)?.unbind();
+                let built = description_tuple(py, &columns)?;
                 let mut state = self.state();
                 if let Some(cached) = &state.description {
                     return Ok(Some(cached.clone_ref(py)));
@@ -577,7 +596,8 @@ impl_duckdb_cursor_methods!(SyncDuckDBCursor, {
             .state()
             .take_one()
             .map_err(|e| cursor_state_err(py, e))?;
-        row.map(|values| row_to_py_tuple(py, values, &column_hints))
+        let hints = column_hints.as_deref().unwrap_or(&[]);
+        row.map(|values| row_to_py_tuple(py, values, hints))
             .transpose()
     }
 
@@ -591,7 +611,8 @@ impl_duckdb_cursor_methods!(SyncDuckDBCursor, {
             .state()
             .take_many(size)
             .map_err(|e| cursor_state_err(py, e))?;
-        rows_to_py_list(py, rows, &column_hints)
+        let hints = column_hints.as_deref().unwrap_or(&[]);
+        rows_to_py_list(py, rows, hints)
     }
 
     pub fn fetchall<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -599,7 +620,8 @@ impl_duckdb_cursor_methods!(SyncDuckDBCursor, {
             .state()
             .take_all()
             .map_err(|e| cursor_state_err(py, e))?;
-        rows_to_py_list(py, rows, &column_hints)
+        let hints = column_hints.as_deref().unwrap_or(&[]);
+        rows_to_py_list(py, rows, hints)
     }
 
     pub fn close(&self) {
@@ -687,10 +709,7 @@ impl AsyncDuckDBCursor {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(
-                DuckDBClientError::InvalidInput("cursor is already executing".to_string())
-                    .into_py_err(py),
-            );
+            return Err(cursor_interface_err(py, "cursor is already executing"));
         }
         Ok(ExecutingGuard {
             state: Arc::clone(&self.state),
@@ -803,10 +822,9 @@ impl_duckdb_cursor_methods!(AsyncDuckDBCursor, {
             .state()
             .take_one()
             .map_err(|e| cursor_state_err(py, e))?;
+        let hints = column_hints.as_deref().unwrap_or(&[]);
         let value = match row {
-            Some(values) => row_to_py_tuple(py, values, &column_hints)?
-                .into_any()
-                .unbind(),
+            Some(values) => row_to_py_tuple(py, values, hints)?.into_any().unbind(),
             None => py.None(),
         };
         ready_ok(py, value)
@@ -818,9 +836,8 @@ impl_duckdb_cursor_methods!(AsyncDuckDBCursor, {
             .state()
             .take_many(size)
             .map_err(|e| cursor_state_err(py, e))?;
-        let value = rows_to_py_list(py, rows, &column_hints)?
-            .into_any()
-            .unbind();
+        let hints = column_hints.as_deref().unwrap_or(&[]);
+        let value = rows_to_py_list(py, rows, hints)?.into_any().unbind();
         ready_ok(py, value)
     }
 
@@ -829,9 +846,8 @@ impl_duckdb_cursor_methods!(AsyncDuckDBCursor, {
             .state()
             .take_all()
             .map_err(|e| cursor_state_err(py, e))?;
-        let value = rows_to_py_list(py, rows, &column_hints)?
-            .into_any()
-            .unbind();
+        let hints = column_hints.as_deref().unwrap_or(&[]);
+        let value = rows_to_py_list(py, rows, hints)?.into_any().unbind();
         ready_ok(py, value)
     }
 

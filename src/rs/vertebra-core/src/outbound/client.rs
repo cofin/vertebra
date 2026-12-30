@@ -14,7 +14,9 @@ use tokio::task::AbortHandle;
 
 use super::resolve::{AddressDenied, PolicyResolver, is_non_link_local, is_public};
 use crate::sigv4::{SigV4Credentials, sign_headers};
-use crate::tls::TlsProfile;
+use crate::tls::{
+    CaRootMode, TlsClientConfigOptions, TlsProfile, build_rustls_client_config as build_shared_tls,
+};
 
 /// Which resolved addresses a client may connect to.
 ///
@@ -333,42 +335,19 @@ fn build_rustls_client_config(
     http2: bool,
     http2_prior_knowledge: bool,
 ) -> Result<rustls::ClientConfig, OutboundError> {
-    let mut roots = rustls::RootCertStore::empty();
-    let _ =
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(pem) = ca_certificates {
-        let mut reader = std::io::Cursor::new(pem);
-        let custom_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut reader)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
-                })?;
-        if custom_certs.is_empty() {
-            return Err(OutboundError::InvalidRequest(
-                "invalid CA certificate: no PEM certificate blocks found".into(),
-            ));
-        }
-        for cert in custom_certs {
-            roots.add(cert).map_err(|e| {
-                OutboundError::InvalidRequest(format!("invalid CA certificate: {e}"))
-            })?;
-        }
-    }
-    let mut rustls_cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::new(tls_profile.crypto_provider()))
-            .with_protocol_versions(tls_profile.protocol_versions())
-            .map_err(|e| OutboundError::InvalidRequest(format!("invalid TLS configuration: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    rustls_cfg.alpn_protocols = if !http2 {
+    let alpn_protocols = if !http2 {
         vec![b"http/1.1".to_vec()]
     } else if http2_prior_knowledge {
         vec![b"h2".to_vec()]
     } else {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     };
-    Ok(rustls_cfg)
+    let mut opts = TlsClientConfigOptions::new(tls_profile);
+    opts.ca_pem = ca_certificates;
+    opts.ca_root_mode = CaRootMode::Extend;
+    opts.strict_ca_pem = true;
+    opts.alpn_protocols = alpn_protocols;
+    build_shared_tls(&opts).map_err(|e| OutboundError::InvalidRequest(e.to_string()))
 }
 
 impl OutboundClient {
@@ -549,28 +528,33 @@ impl OutboundClient {
             return Err(OutboundError::AddressDenied(denied));
         }
         let mut headers = self.default_headers.clone();
-        for (name, value) in header_map(&request.headers)? {
-            if let Some(name) = name {
-                headers.insert(name, value);
-            }
+        for (name, value) in &request.headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                OutboundError::InvalidRequest(format!("invalid header name {name:?}"))
+            })?;
+            let value = HeaderValue::from_str(value).map_err(|_| {
+                OutboundError::InvalidRequest(format!("invalid value for header {name}"))
+            })?;
+            headers.insert(name, value);
         }
         let mut body = request.body.unwrap_or_default();
         if let Some(credentials) = &request.sigv4 {
-            let content_type = headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json")
-                .to_owned();
-            let now = chrono::Utc::now().timestamp();
-            let signed = sign_headers(
-                credentials,
-                request.method.as_str(),
-                url.as_str(),
-                &body,
-                &content_type,
-                now,
-            )
-            .map_err(OutboundError::InvalidRequest)?;
+            let signed = {
+                let content_type = headers
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json");
+                let now = chrono::Utc::now().timestamp();
+                sign_headers(
+                    credentials,
+                    request.method.as_str(),
+                    url.as_str(),
+                    &body,
+                    content_type,
+                    now,
+                )
+                .map_err(OutboundError::InvalidRequest)?
+            };
             for (name, value) in signed {
                 if name == "host" {
                     continue;
@@ -594,16 +578,10 @@ impl OutboundClient {
         };
         let timeout = request.timeout.or(self.timeout);
         let started = Instant::now();
-        let mut current_method = request.method;
-        let mut current_url = url;
-        let mut hops = 0usize;
-        let response = loop {
-            let mut builder = self
-                .http
-                .request(current_method.clone(), current_url.clone())
-                .headers(headers.clone());
+        let response = if !self.follow_redirects {
+            let mut builder = self.http.request(request.method, url).headers(headers);
             if !body.is_empty() {
-                builder = builder.body(body.clone());
+                builder = builder.body(body);
             }
             if let Some(limit) = timeout {
                 let Some(remaining) = limit.checked_sub(started.elapsed()) else {
@@ -614,59 +592,85 @@ impl OutboundClient {
                 }
                 builder = builder.timeout(remaining);
             }
-            let response = builder
+            builder
                 .send()
                 .await
-                .map_err(|err| classify(err, started, timeout))?;
+                .map_err(|err| classify(err, started, timeout))?
+        } else {
+            let mut current_method = request.method;
+            let mut current_url = url;
+            let mut hops = 0usize;
+            loop {
+                let mut builder = self
+                    .http
+                    .request(current_method.clone(), current_url.clone())
+                    .headers(headers.clone());
+                if !body.is_empty() {
+                    builder = builder.body(body.clone());
+                }
+                if let Some(limit) = timeout {
+                    let Some(remaining) = limit.checked_sub(started.elapsed()) else {
+                        return Err(OutboundError::Timeout(TimeoutPhase::Total));
+                    };
+                    if remaining.is_zero() {
+                        return Err(OutboundError::Timeout(TimeoutPhase::Total));
+                    }
+                    builder = builder.timeout(remaining);
+                }
+                let response = builder
+                    .send()
+                    .await
+                    .map_err(|err| classify(err, started, timeout))?;
 
-            if !self.follow_redirects || !is_redirect_status(response.status().as_u16()) {
-                break response;
+                if !is_redirect_status(response.status().as_u16()) {
+                    break response;
+                }
+                let Some(raw_location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    break response;
+                };
+                if hops >= self.max_redirects {
+                    return Err(OutboundError::Protocol("too many redirects".into()));
+                }
+                let next_url = current_url.join(raw_location.trim()).map_err(|e| {
+                    OutboundError::Protocol(format!("invalid redirect location: {e}"))
+                })?;
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Err(OutboundError::Protocol(format!(
+                        "unsupported redirect scheme {:?}",
+                        next_url.scheme()
+                    )));
+                }
+                if (current_url.scheme() == "https" || self.tls_profile == TlsProfile::Strict)
+                    && next_url.scheme() == "http"
+                {
+                    return Err(OutboundError::Protocol(
+                        "refusing https to http redirect downgrade".into(),
+                    ));
+                }
+                if let Some(denied) = literal_host_denied(self.address_policy, &next_url) {
+                    return Err(OutboundError::AddressDenied(denied));
+                }
+                if current_url.origin() != next_url.origin() {
+                    strip_cross_origin_headers(&mut headers);
+                }
+                let status_code = response.status().as_u16();
+                if status_code == 303
+                    && !matches!(current_method, http::Method::GET | http::Method::HEAD)
+                    || matches!(status_code, 301 | 302) && current_method == http::Method::POST
+                {
+                    current_method = http::Method::GET;
+                    body = Bytes::new();
+                    headers.remove(reqwest::header::CONTENT_LENGTH);
+                    headers.remove(reqwest::header::CONTENT_TYPE);
+                    headers.remove(reqwest::header::TRANSFER_ENCODING);
+                }
+                current_url = next_url;
+                hops += 1;
             }
-            let Some(raw_location) = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            else {
-                break response;
-            };
-            if hops >= self.max_redirects {
-                return Err(OutboundError::Protocol("too many redirects".into()));
-            }
-            let next_url = current_url
-                .join(raw_location.trim())
-                .map_err(|e| OutboundError::Protocol(format!("invalid redirect location: {e}")))?;
-            if !matches!(next_url.scheme(), "http" | "https") {
-                return Err(OutboundError::Protocol(format!(
-                    "unsupported redirect scheme {:?}",
-                    next_url.scheme()
-                )));
-            }
-            if (current_url.scheme() == "https" || self.tls_profile == TlsProfile::Strict)
-                && next_url.scheme() == "http"
-            {
-                return Err(OutboundError::Protocol(
-                    "refusing https to http redirect downgrade".into(),
-                ));
-            }
-            if let Some(denied) = literal_host_denied(self.address_policy, &next_url) {
-                return Err(OutboundError::AddressDenied(denied));
-            }
-            if current_url.origin() != next_url.origin() {
-                strip_cross_origin_headers(&mut headers);
-            }
-            let status_code = response.status().as_u16();
-            if status_code == 303
-                && !matches!(current_method, http::Method::GET | http::Method::HEAD)
-                || matches!(status_code, 301 | 302) && current_method == http::Method::POST
-            {
-                current_method = http::Method::GET;
-                body = Bytes::new();
-                headers.remove(reqwest::header::CONTENT_LENGTH);
-                headers.remove(reqwest::header::CONTENT_TYPE);
-                headers.remove(reqwest::header::TRANSFER_ENCODING);
-            }
-            current_url = next_url;
-            hops += 1;
         };
         let headers = response
             .headers()

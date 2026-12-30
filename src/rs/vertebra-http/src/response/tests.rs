@@ -1,4 +1,3 @@
-use super::encode::encode_header_map_compact_vec;
 use super::zpages::handle_zpages_request_with_timeout;
 use super::*;
 use crate::access_log::AccessLogger;
@@ -898,8 +897,6 @@ fn encode_header_map_compact_roundtrips_duplicates_and_long_values() {
         HeaderValue::from_str(&long_val).unwrap(),
     );
 
-    let buf = encode_header_map_compact_vec(&headers);
-    assert_eq!(buf.len(), buf.capacity());
     let encoded = encode_header_map_compact(&headers);
     let decoded: Vec<(&[u8], &[u8])> = iter_raw_headers(&encoded).collect();
     assert_eq!(decoded.len(), 4);

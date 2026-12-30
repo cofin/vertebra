@@ -9,6 +9,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_span::{SPAN, Span};
+use smallvec::SmallVec;
 
 pub(super) fn into_expression<'a>(
     kind: ExportDefaultDeclarationKind<'a>,
@@ -21,10 +22,13 @@ pub(super) fn into_expression<'a>(
     }
 }
 
-pub(super) fn collect_binding_names(pattern: &BindingPattern<'_>, out: &mut Vec<String>) {
+pub(super) fn collect_binding_names<'p, 'a>(
+    pattern: &'p BindingPattern<'a>,
+    out: &mut SmallVec<[&'p str; 8]>,
+) {
     match pattern {
         BindingPattern::BindingIdentifier(ident) => {
-            out.push(ident.name.as_str().to_string());
+            out.push(ident.name.as_str());
         }
         BindingPattern::ObjectPattern(obj) => {
             for prop in &obj.properties {

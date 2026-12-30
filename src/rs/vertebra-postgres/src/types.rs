@@ -1,7 +1,9 @@
 //! Session-local PostgreSQL `pg_catalog` type registry (`TypeCatalog`, `TypeInfo`, `TypeKind`, `CompositeField`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::codecs::{
     BOOL_OID, BPCHAR_OID, BYTEA_OID, CID_OID, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID,
@@ -138,8 +140,8 @@ pub struct TypeInfo {
 /// Per-session PostgreSQL type catalog seeded with built-in OIDs and populated via `pg_catalog` discovery.
 #[derive(Clone, Debug)]
 pub struct TypeCatalog {
-    types: HashMap<u32, TypeInfo>,
-    builtin_oids: HashSet<u32>,
+    types: FxHashMap<u32, TypeInfo>,
+    builtin_oids: FxHashSet<u32>,
     extension_oids: HashMap<String, u32>,
     generation: u64,
     has_domains: bool,
@@ -154,8 +156,8 @@ impl Default for TypeCatalog {
 impl TypeCatalog {
     /// Construct a new [`TypeCatalog`] pre-seeded with all built-in scalar, temporal, JSON, bit, record, and array OIDs.
     pub fn new_with_builtins() -> Self {
-        let mut types = HashMap::with_capacity(64);
-        let mut builtin_oids = HashSet::with_capacity(64);
+        let mut types = FxHashMap::with_capacity_and_hasher(64, Default::default());
+        let mut builtin_oids = FxHashSet::with_capacity_and_hasher(64, Default::default());
 
         let mut add_scalar = |oid: u32, name: &str, delim: u8| {
             builtin_oids.insert(oid);
@@ -486,7 +488,7 @@ impl TypeCatalog {
         }
 
         let mut pending_oids: Vec<u32> = Vec::new();
-        let mut queried_oids: HashSet<u32> = HashSet::new();
+        let mut queried_oids: FxHashSet<u32> = FxHashSet::default();
         for &oid in missing_oids {
             if oid == 0 {
                 continue;
@@ -681,8 +683,8 @@ fn parse_catalog_result(
     let idx_attnum = col_index("attnum", 11);
     let idx_attdropped = col_index("attisdropped", 12);
 
-    let mut composite_fields: HashMap<u32, Vec<(i32, CompositeField)>> = HashMap::new();
-    let mut composite_headers: HashMap<u32, (String, String, u8)> = HashMap::new();
+    let mut composite_fields: FxHashMap<u32, Vec<(i32, CompositeField)>> = FxHashMap::default();
+    let mut composite_headers: FxHashMap<u32, (String, String, u8)> = FxHashMap::default();
 
     for row in &result.rows {
         let oid = cell_as_u32(idx_oid.and_then(|i| row.get(i)))?;

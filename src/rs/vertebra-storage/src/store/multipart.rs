@@ -431,15 +431,28 @@ impl MultipartUpload for LocalCreateOnlyUpload {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                use std::io::{Seek, SeekFrom, Write};
-
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(file) = guard.as_mut() else {
                     return Err(local_fs_err("local create-only upload already closed"));
                 };
-                file.seek(SeekFrom::Start(offset)).map_err(local_fs_err)?;
-                for chunk in data.iter() {
-                    file.write_all(chunk).map_err(local_fs_err)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+
+                    let mut pos = offset;
+                    for chunk in data.iter() {
+                        file.write_all_at(chunk, pos).map_err(local_fs_err)?;
+                        pos += chunk.len() as u64;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Seek, SeekFrom, Write};
+
+                    file.seek(SeekFrom::Start(offset)).map_err(local_fs_err)?;
+                    for chunk in data.iter() {
+                        file.write_all(chunk).map_err(local_fs_err)?;
+                    }
                 }
                 Ok(())
             })

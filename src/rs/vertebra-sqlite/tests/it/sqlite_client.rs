@@ -726,7 +726,7 @@ fn test_statement_facts_cache_reuses_and_clears() {
     for i in 0..257 {
         fresh.statement_facts(&format!("SELECT {i}"));
     }
-    assert_eq!(fresh.statement_facts_len(), 1);
+    assert_eq!(fresh.statement_facts_len(), 256);
 }
 
 #[test]

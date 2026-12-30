@@ -6,7 +6,6 @@ use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, NullArray, RecordBatch,
     StringArray, UInt64Array,
 };
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::InterruptHandle;
 use duckdb::types::Value as DuckValue;
@@ -14,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ShmArrowStreamWriter, require_named_arrow_region};
+use vertebra_db::arrow_shm::{ShmArrowBatchWriter, require_named_arrow_region};
 use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
@@ -506,31 +505,19 @@ fn encode_rows_to_arrow_shm(
     let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)
         .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
 
-    let mut ipc_buf = Vec::new();
-    {
-        let mut writer = StreamWriter::try_new(&mut ipc_buf, &schema)
-            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-        let chunk_size = 1024usize;
-        let mut offset = 0usize;
-        while offset < row_count {
-            let len = (row_count - offset).min(chunk_size);
-            writer
-                .write(&batch.slice(offset, len))
-                .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-            offset += len;
-        }
-        writer
-            .finish()
-            .map_err(|e| DuckDBClientError::ShmArrow(e.to_string()))?;
-    }
-
     let seg_name = next_shm_name("/vtb-dd", '-');
-    let mut shm_writer = ShmArrowStreamWriter::create_named(&seg_name, ipc_buf.len() + 64, &[])
+    let mut writer = ShmArrowBatchWriter::create_named(&seg_name, 64 * 1024, schema.as_ref())
         .map_err(DuckDBClientError::ShmArrow)?;
-    shm_writer
-        .append_raw_stream_chunk(&ipc_buf, row_count)
-        .map_err(DuckDBClientError::ShmArrow)?;
-    let (shm_name, _byte_len, region) = shm_writer
+    let chunk_size = 1024usize;
+    let mut offset = 0usize;
+    while offset < row_count {
+        let len = (row_count - offset).min(chunk_size);
+        writer
+            .write(&batch.slice(offset, len))
+            .map_err(DuckDBClientError::ShmArrow)?;
+        offset += len;
+    }
+    let (shm_name, _byte_len, _row_count, region) = writer
         .finish_unregistered()
         .map_err(DuckDBClientError::ShmArrow)?;
     Ok((shm_name, region))

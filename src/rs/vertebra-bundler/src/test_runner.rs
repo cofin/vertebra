@@ -7,13 +7,13 @@
 //! async Promises with per-test interrupt timeouts, and executes test files
 //! in parallel across isolated QuickJS runtimes inside `py.detach(...)`.
 
+use crate::bundler::{parse_source, transform_program};
 use crate::errors::{BundlerError, Result};
+use crate::resolver::ModuleResolver;
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
-use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
-use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
+use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions};
 use pyo3::prelude::*;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -878,22 +878,7 @@ fn transpile_for_test_runner(path: &Path, source: &str) -> Result<String> {
 
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
-
-    let mut ret = Parser::new(&allocator, source, source_type).parse();
-    if !ret.diagnostics.is_empty() {
-        return Err(BundlerError::Parse {
-            path: path.to_string_lossy().into_owned(),
-            message: ret
-                .diagnostics
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; "),
-        });
-    }
-
-    let semantic_ret = SemanticBuilder::new().build(&ret.program);
-    let scoping = semantic_ret.semantic.into_scoping();
+    let mut program = parse_source(&allocator, path, source, source_type)?;
 
     let mut transform_options =
         TransformOptions::from_target("es2022").map_err(BundlerError::Transform)?;
@@ -905,175 +890,15 @@ fn transpile_for_test_runner(path: &Path, source: &str) -> Result<String> {
         ..JsxOptions::default()
     };
 
-    let transform_result = Transformer::new(&allocator, path, &transform_options)
-        .build_with_scoping(scoping, &mut ret.program);
-    if !transform_result.diagnostics.is_empty() {
-        let msgs: Vec<String> = transform_result
-            .diagnostics
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        return Err(BundlerError::Transform(msgs.join("; ")));
-    }
+    transform_program(&allocator, path, &mut program, &transform_options)?;
 
-    let codegen = Codegen::new().build(&ret.program);
+    let codegen = Codegen::new().build(&program);
     Ok(codegen.code)
 }
 
-fn probe_module_path(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_file() {
-        return Some(
-            candidate
-                .canonicalize()
-                .unwrap_or_else(|_| candidate.to_path_buf()),
-        );
-    }
+struct QuickJsModuleResolver(ModuleResolver);
 
-    // TypeScript ESM convention: `import "./foo.js"` resolves to `foo.ts` / `foo.tsx`.
-    if let Some(ext) = candidate.extension().and_then(|e| e.to_str())
-        && matches!(ext, "js" | "mjs" | "jsx")
-    {
-        for ts_ext in ["ts", "tsx", "mts"] {
-            let swapped = candidate.with_extension(ts_ext);
-            if swapped.is_file() {
-                return Some(swapped.canonicalize().unwrap_or(swapped));
-            }
-        }
-    }
-
-    let base_os = candidate.as_os_str().to_string_lossy();
-    for ext in [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".json"] {
-        let with_ext = PathBuf::from(format!("{base_os}{ext}"));
-        if with_ext.is_file() {
-            return Some(with_ext.canonicalize().unwrap_or(with_ext));
-        }
-    }
-
-    if candidate.is_dir() {
-        for idx in [
-            "index.ts",
-            "index.tsx",
-            "index.mts",
-            "index.js",
-            "index.jsx",
-            "index.mjs",
-        ] {
-            let joined = candidate.join(idx);
-            if joined.is_file() {
-                return Some(joined.canonicalize().unwrap_or(joined));
-            }
-        }
-    }
-
-    None
-}
-
-fn resolve_package_entry(pkg_dir: &Path, subpath: Option<&str>) -> Option<PathBuf> {
-    if let Some(sub) = subpath
-        && !sub.is_empty()
-        && let Some(found) = probe_module_path(&pkg_dir.join(sub))
-    {
-        return Some(found);
-    }
-
-    let pkg_json_path = pkg_dir.join("package.json");
-    if let Ok(raw) = fs::read_to_string(&pkg_json_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        if let Some(exports) = val.get("exports") {
-            let key = match subpath {
-                Some(s) if !s.is_empty() => format!("./{s}"),
-                _ => ".".to_string(),
-            };
-            let entry_val = match exports {
-                serde_json::Value::String(_) if key == "." => Some(exports),
-                serde_json::Value::Object(map) => map
-                    .get(&key)
-                    .or_else(|| if key == "." { Some(exports) } else { None }),
-                _ => None,
-            };
-            if let Some(target_val) = entry_val {
-                let target_str = target_val
-                    .as_str()
-                    .or_else(|| target_val.get("import").and_then(|v| v.as_str()))
-                    .or_else(|| target_val.get("default").and_then(|v| v.as_str()))
-                    .or_else(|| target_val.get("browser").and_then(|v| v.as_str()));
-                if let Some(rel) = target_str
-                    && let Some(found) = probe_module_path(&pkg_dir.join(rel))
-                {
-                    return Some(found);
-                }
-            }
-        }
-
-        if subpath.is_none() {
-            for field in ["module", "main"] {
-                if let Some(rel) = val.get(field).and_then(|v| v.as_str())
-                    && let Some(found) = probe_module_path(&pkg_dir.join(rel))
-                {
-                    return Some(found);
-                }
-            }
-        }
-    }
-
-    if subpath.is_none() {
-        return probe_module_path(pkg_dir);
-    }
-    None
-}
-
-fn split_bare_specifier(spec: &str) -> (String, Option<String>) {
-    if spec.starts_with('@') {
-        let mut parts = spec.splitn(3, '/');
-        let scope = parts.next().unwrap_or("");
-        let pkg = parts.next().unwrap_or("");
-        let rest = parts.next();
-        (
-            format!("{scope}/{pkg}"),
-            rest.filter(|s| !s.is_empty()).map(ToString::to_string),
-        )
-    } else {
-        let mut parts = spec.splitn(2, '/');
-        let pkg = parts.next().unwrap_or("");
-        let rest = parts.next();
-        (
-            pkg.to_string(),
-            rest.filter(|s| !s.is_empty()).map(ToString::to_string),
-        )
-    }
-}
-
-struct TestModuleResolver {
-    project_root: PathBuf,
-    aliases: Vec<(String, String)>,
-}
-
-impl TestModuleResolver {
-    fn new(project_root: PathBuf, aliases: &BTreeMap<String, String>) -> Self {
-        let mut pairs: Vec<(String, String)> = aliases
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        // Sort longest prefix first so more specific aliases take precedence.
-        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        Self {
-            project_root,
-            aliases: pairs,
-        }
-    }
-
-    fn resolve_alias_target(&self, raw_target: &str) -> PathBuf {
-        let target_path = PathBuf::from(raw_target);
-        if target_path.is_absolute() {
-            target_path
-        } else {
-            self.project_root.join(target_path)
-        }
-    }
-}
-
-impl Resolver for TestModuleResolver {
+impl Resolver for QuickJsModuleResolver {
     fn resolve<'js>(
         &mut self,
         _ctx: &Ctx<'js>,
@@ -1081,91 +906,15 @@ impl Resolver for TestModuleResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        // 1. Exact or prefix alias match
-        for (alias_key, alias_val) in &self.aliases {
-            if name == alias_key {
-                let candidate = self.resolve_alias_target(alias_val);
-                if let Some(found) = probe_module_path(&candidate) {
-                    return Ok(found.to_string_lossy().into_owned());
-                }
-            } else if let Some(rest) = name.strip_prefix(alias_key) {
-                if alias_key.ends_with('/') {
-                    let candidate = self.resolve_alias_target(alias_val).join(rest);
-                    if let Some(found) = probe_module_path(&candidate) {
-                        return Ok(found.to_string_lossy().into_owned());
-                    }
-                } else if let Some(sub) = rest.strip_prefix('/') {
-                    let candidate = self.resolve_alias_target(alias_val).join(sub);
-                    if let Some(found) = probe_module_path(&candidate) {
-                        return Ok(found.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-
-        // 2. Relative path import
-        if name.starts_with("./") || name.starts_with("../") || name == "." || name == ".." {
-            let base_dir = Path::new(base)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(&self.project_root);
-            let candidate = base_dir.join(name);
-            if let Some(found) = probe_module_path(&candidate) {
-                return Ok(found.to_string_lossy().into_owned());
-            }
-            return Err(QjsError::new_resolving_message(
+        match self.0.resolve_specifier(Path::new(base), name) {
+            Ok(Some(found)) => Ok(found.to_string_lossy().into_owned()),
+            Ok(None) => Err(QjsError::new_resolving_message(
                 base,
                 name,
-                format!("Cannot resolve relative module '{name}' from '{base}'"),
-            ));
+                format!("External module '{name}' cannot be loaded in the test runner"),
+            )),
+            Err(err) => Err(QjsError::new_resolving_message(base, name, err.to_string())),
         }
-
-        // 3. Absolute path import
-        let as_path = Path::new(name);
-        if as_path.is_absolute() {
-            if let Some(found) = probe_module_path(as_path) {
-                return Ok(found.to_string_lossy().into_owned());
-            }
-            return Err(QjsError::new_resolving_message(
-                base,
-                name,
-                format!("Cannot resolve absolute module '{name}'"),
-            ));
-        }
-
-        // 4. Bare specifier lookup in `node_modules` walking up toward `project_root`
-        let (pkg_name, subpath) = split_bare_specifier(name);
-        let start_dir = Path::new(base)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&self.project_root);
-
-        let mut cursor = Some(start_dir);
-        while let Some(dir) = cursor {
-            let pkg_dir = dir.join("node_modules").join(&pkg_name);
-            if pkg_dir.is_dir()
-                && let Some(found) = resolve_package_entry(&pkg_dir, subpath.as_deref())
-            {
-                return Ok(found.to_string_lossy().into_owned());
-            }
-            if dir == self.project_root {
-                break;
-            }
-            cursor = dir.parent();
-        }
-
-        let root_pkg_dir = self.project_root.join("node_modules").join(&pkg_name);
-        if root_pkg_dir.is_dir()
-            && let Some(found) = resolve_package_entry(&root_pkg_dir, subpath.as_deref())
-        {
-            return Ok(found.to_string_lossy().into_owned());
-        }
-
-        Err(QjsError::new_resolving_message(
-            base,
-            name,
-            format!("Cannot resolve module '{name}' from '{base}'"),
-        ))
     }
 }
 
@@ -1288,7 +1037,7 @@ fn run_single_test_file(
                 Runtime::new().map_err(|e| format!("Failed to create QuickJS runtime: {e}"))?;
             rt.set_memory_limit(256 * 1024 * 1024);
             rt.set_loader(
-                TestModuleResolver::new(project_root.to_path_buf(), aliases),
+                QuickJsModuleResolver(ModuleResolver::new(Some(project_root), aliases, &[])),
                 TestModuleLoader,
             );
             let c =

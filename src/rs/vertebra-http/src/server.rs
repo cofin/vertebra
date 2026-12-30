@@ -531,16 +531,6 @@ impl ServerState {
         }
     }
 
-    /// Return the collector shard sender for a preselected shard index.
-    #[inline]
-    pub fn collector_for_shard(
-        &self,
-        shard_idx: usize,
-    ) -> &tokio::sync::mpsc::Sender<PendingRequest> {
-        let len = self.collector_shards.len();
-        &self.collector_shards[shard_idx % len]
-    }
-
     /// Get a collector shard sender (round-robin).
     #[inline]
     pub fn get_collector(&self) -> &tokio::sync::mpsc::Sender<PendingRequest> {
@@ -1196,9 +1186,8 @@ mod tests {
         let s3 = state.next_collector_shard();
         assert_eq!([s0, s1, s2, s3], [0, 1, 2, 0]);
         assert!(
-            state
-                .collector_for_shard(1)
-                .same_channel(state.collector_for_shard(4))
+            state.collector_shards[1 % state.collector_shards.len()]
+                .same_channel(&state.collector_shards[4 % state.collector_shards.len()])
         );
     }
 

@@ -218,10 +218,65 @@ pub unsafe fn invoke_capsule_refresh_on_runtime(
     out_ctx: *mut c_void,
     complete_cb: GcpRefreshCompleteFn,
 ) {
-    struct SendPtr(*mut c_void);
+    struct CompletionGuard {
+        out_ctx: *mut c_void,
+        complete_cb: GcpRefreshCompleteFn,
+        completed: bool,
+    }
     // SAFETY: `out_ctx` points to a heap-allocated `tokio::sync::oneshot::Sender` owned exclusively
     // by this single callback invocation (`Send`).
-    unsafe impl Send for SendPtr {}
+    unsafe impl Send for CompletionGuard {}
+
+    impl CompletionGuard {
+        fn complete(
+            mut self,
+            ok: bool,
+            token_ptr: *const u8,
+            token_len: usize,
+            expires_at_unix_ms: u64,
+            generation: u64,
+            quota_project_ptr: *const u8,
+            quota_project_len: usize,
+        ) {
+            self.completed = true;
+            // SAFETY: Caller guarantees borrowed pointers stay live across `complete_cb`, and
+            // `self.out_ctx` is consumed once because `self.completed` disables `Drop`.
+            unsafe {
+                (self.complete_cb)(
+                    self.out_ctx,
+                    ok,
+                    token_ptr,
+                    token_len,
+                    expires_at_unix_ms,
+                    generation,
+                    quota_project_ptr,
+                    quota_project_len,
+                );
+            }
+        }
+    }
+
+    impl Drop for CompletionGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                let msg = b"GCP token refresh task terminated before completion";
+                // SAFETY: `self.out_ctx` was never completed, so invoking `complete_cb` once on
+                // panic or runtime shutdown avoids leaking the sender and hanging `rx.await`.
+                unsafe {
+                    (self.complete_cb)(
+                        self.out_ctx,
+                        false,
+                        msg.as_ptr(),
+                        msg.len(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        0,
+                    );
+                }
+            }
+        }
+    }
 
     if ctx.is_null() {
         let msg = b"null GcpTokenCacheCapsule context";
@@ -247,40 +302,28 @@ pub unsafe fn invoke_capsule_refresh_on_runtime(
         Arc::increment_strong_count(ctx.cast::<GcpTokenCache>());
         Arc::from_raw(ctx.cast::<GcpTokenCache>())
     };
-    let send_out = SendPtr(out_ctx);
+    let guard = CompletionGuard {
+        out_ctx,
+        complete_cb,
+        completed: false,
+    };
     runtime.spawn(async move {
-        let out_ptr = send_out;
+        let guard = guard;
         match cache.get_or_refresh_with_force(force_refresh).await {
             Ok(snap) => {
                 let (qp_ptr, qp_len) = opt_str_ptr_len(snap.quota_project_id.as_deref());
-                // SAFETY: `snap` stays alive across `complete_cb`, and `out_ptr.0` is consumed once.
-                unsafe {
-                    complete_cb(
-                        out_ptr.0,
-                        true,
-                        snap.access_token.as_ptr(),
-                        snap.access_token.len(),
-                        snap.expires_at_unix_ms,
-                        snap.generation,
-                        qp_ptr,
-                        qp_len,
-                    );
-                }
+                guard.complete(
+                    true,
+                    snap.access_token.as_ptr(),
+                    snap.access_token.len(),
+                    snap.expires_at_unix_ms,
+                    snap.generation,
+                    qp_ptr,
+                    qp_len,
+                );
             }
             Err(err) => {
-                // SAFETY: `err` stays alive across `complete_cb`, and `out_ptr.0` is consumed once.
-                unsafe {
-                    complete_cb(
-                        out_ptr.0,
-                        false,
-                        err.as_ptr(),
-                        err.len(),
-                        0,
-                        0,
-                        std::ptr::null(),
-                        0,
-                    );
-                }
+                guard.complete(false, err.as_ptr(), err.len(), 0, 0, std::ptr::null(), 0);
             }
         }
     });

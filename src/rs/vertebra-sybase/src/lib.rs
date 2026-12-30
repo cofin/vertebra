@@ -20,16 +20,21 @@ pub mod params;
 pub mod py_async;
 pub mod py_params;
 pub mod py_sync;
-pub mod runtime;
 pub mod session;
 pub mod stmt_cache;
 pub mod tds;
 pub mod tls;
 pub mod transport;
 
+/// Event-loop attribute name used by `vertebra.db.adapters.sybase._native` to attach its independent
+/// `AsyncCompletionQueue` drainer without colliding with sibling extensions.
+pub const SYBASE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sybase_completion_drainer";
+
 pub use py_async::AsyncSybaseClient;
 pub use py_sync::SyncSybaseClient;
+pub use vertebra_db::py_async::run_sync_with_completion_queue;
 pub use vertebra_db::py_broker::FREE_THREADED;
+pub use vertebra_db::{LeaseGuard, LeaseSlot};
 
 use crate::broker::SybaseBrokerBackend;
 use crate::params::rewrite_sybase_placeholders;

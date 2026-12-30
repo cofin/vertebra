@@ -370,7 +370,10 @@ async fn dispatch_routed_request(
         .path_and_query()
         .cloned()
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
-    let offload_path = state.compression.as_ref().map(|_| path_and_query.clone());
+    let req_path = state.compression.as_ref().map(|_| {
+        let path = parts.uri.path();
+        if path.is_empty() { "/" } else { path }
+    });
 
     let peer_addr = routed.peer_addr;
     let pending = PendingRequest {
@@ -391,9 +394,10 @@ async fn dispatch_routed_request(
         reply: reply_tx,
     };
 
-    let collector = routed
-        .collector_shard
-        .map_or_else(|| state.get_collector(), |s| state.collector_for_shard(s));
+    let collector = routed.collector_shard.map_or_else(
+        || state.get_collector(),
+        |s| &state.collector_shards[s % state.collector_shards.len()],
+    );
     if collector.send(pending).await.is_err() {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
     }
@@ -404,7 +408,7 @@ async fn dispatch_routed_request(
             state.cors.as_ref(),
             cors_origin.as_ref(),
             state.compression.as_ref(),
-            offload_path.as_ref().map(PathAndQuery::path),
+            req_path,
             accept_encoding.as_ref(),
         ),
         Err(_) => {

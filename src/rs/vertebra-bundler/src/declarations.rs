@@ -152,8 +152,8 @@ impl TypeDeclarationGenerator {
 
     /// Emit `.d.ts` text for `source_text`.
     #[pyo3(name = "emit_dts")]
-    fn py_emit_dts(&self, filename: &str, source_text: &str) -> PyResult<String> {
-        self.emit_dts(filename, source_text)
+    fn py_emit_dts(&self, py: Python<'_>, filename: &str, source_text: &str) -> PyResult<String> {
+        py.detach(|| self.emit_dts(filename, source_text))
             .map_err(PyValueError::new_err)
     }
 }

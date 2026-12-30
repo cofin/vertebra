@@ -20,7 +20,7 @@ use vertebra_db::civil::format_iso_date_ymd;
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};
 
-/// Normalize an Arrow 59 [`Schema`] by lowercasing field names when `lowercase_column_names` is `true`.
+/// Normalize an Arrow 60 [`Schema`] by lowercasing field names when `lowercase_column_names` is `true`.
 #[must_use]
 pub fn normalize_arrow59_schema(schema: &Arc<Schema>, lowercase_column_names: bool) -> Arc<Schema> {
     if !lowercase_column_names {
@@ -41,7 +41,7 @@ pub fn normalize_arrow59_schema(schema: &Arc<Schema>, lowercase_column_names: bo
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-/// Serialize a slice of Arrow 59 [`RecordBatch`] values into an Arrow IPC stream `(ipc_bytes, row_count)`.
+/// Serialize a slice of Arrow 60 [`RecordBatch`] values into an Arrow IPC stream `(ipc_bytes, row_count)`.
 pub fn batches_to_arrow_ipc(
     batches: &[RecordBatch],
     lowercase_column_names: bool,
@@ -51,29 +51,29 @@ pub fn batches_to_arrow_ipc(
         |first| normalize_arrow59_schema(&first.schema(), lowercase_column_names),
     );
     let mut writer = StreamWriter::try_new(Vec::new(), &norm_schema)
-        .map_err(|e| OracleError::data_error(format!("Arrow 59 StreamWriter init error: {e}")))?;
+        .map_err(|e| OracleError::data_error(format!("Arrow 60 StreamWriter init error: {e}")))?;
     let mut total_rows = 0usize;
 
     for batch in batches {
         let rebound = if lowercase_column_names {
             RecordBatch::try_new(Arc::clone(&norm_schema), batch.columns().to_vec()).map_err(
-                |e| OracleError::data_error(format!("Arrow 59 RecordBatch schema error: {e}")),
+                |e| OracleError::data_error(format!("Arrow 60 RecordBatch schema error: {e}")),
             )?
         } else {
             batch.clone()
         };
         total_rows = total_rows.saturating_add(rebound.num_rows());
         writer.write(&rebound).map_err(|e| {
-            OracleError::data_error(format!("Arrow 59 StreamWriter write error: {e}"))
+            OracleError::data_error(format!("Arrow 60 StreamWriter write error: {e}"))
         })?;
     }
 
     writer
         .finish()
-        .map_err(|e| OracleError::data_error(format!("Arrow 59 StreamWriter finish error: {e}")))?;
+        .map_err(|e| OracleError::data_error(format!("Arrow 60 StreamWriter finish error: {e}")))?;
     let ipc_bytes = writer
         .into_inner()
-        .map_err(|e| OracleError::data_error(format!("Arrow 59 StreamWriter buffer error: {e}")))?;
+        .map_err(|e| OracleError::data_error(format!("Arrow 60 StreamWriter buffer error: {e}")))?;
     Ok((ipc_bytes, total_rows))
 }
 

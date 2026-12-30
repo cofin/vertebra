@@ -225,7 +225,7 @@ impl BridgeCorrelation {
         }
         inproc_req.node.request_flags = node_request_flags(req.flags);
 
-        if let Err(e) = bridge.submit_inprocess_batch(vec![inproc_req]) {
+        if let Err(e) = bridge.submit_inprocess_single(inproc_req) {
             error!(error = %e, "in-process single request submit failed");
             if !is_fnf {
                 let _ = self.cancel_correlation(correlation_id);

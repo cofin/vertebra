@@ -150,9 +150,6 @@ impl MpmcRing {
         header_ref.ring_offset = layout.ring_offset() as u64;
         header_ref.ring_size = layout.ring_size as u64;
         header_ref.generation.store(1, Ordering::Relaxed);
-        header_ref
-            .state
-            .store(RegionState::Ready as u32, Ordering::Release);
         header_ref.creator_pid = creator_pid;
         header_ref.creator_epoch = creator_epoch;
         header_ref.read_head.0.store(0, Ordering::Relaxed);
@@ -165,7 +162,7 @@ impl MpmcRing {
         header_ref.active_flags.0.store(0, Ordering::Relaxed);
 
         // SAFETY: Caller guarantees exclusive initialization and valid region bounds for `layout`;
-        // `sequences` covers `layout.slots` cache-line-aligned entries before `Self::from_region`.
+        // `sequences` covers `layout.slots` cache-line-aligned entries before publishing `Ready`.
         unsafe {
             let sequences = region
                 .as_ptr()
@@ -174,6 +171,9 @@ impl MpmcRing {
             for i in 0..layout.slots {
                 (*sequences.add(i)).0.store(i as u64, Ordering::Relaxed);
             }
+            header_ref
+                .state
+                .store(RegionState::Ready as u32, Ordering::Release);
             Self::from_region(region, layout)
         }
     }
@@ -283,7 +283,7 @@ impl MpmcRing {
         let tail = self.tail().load(Ordering::Relaxed);
         let index = (tail & self.mask) as usize;
         let seq = self.sequence(index).load(Ordering::Acquire);
-        (seq as i64 - tail as i64) >= 0
+        (seq.wrapping_sub(tail) as i64) >= 0
     }
 
     fn head(&self) -> &AtomicU64 {
@@ -322,7 +322,7 @@ impl MpmcRing {
         let head = self.head().load(Ordering::Acquire);
         let index = (head & self.mask) as usize;
         let seq = self.sequence(index).load(Ordering::Acquire);
-        (seq as i64 - (head + 1) as i64) >= 0
+        (seq.wrapping_sub(head.wrapping_add(1)) as i64) >= 0
     }
 
     /// Arm the Dekker `consumer_sleeping` flag (`1`) and re-verify no committed slot is ready.
@@ -377,12 +377,13 @@ impl MpmcRing {
         loop {
             let index = (tail & self.mask) as usize;
             let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - tail as i64;
+            let diff = seq.wrapping_sub(tail) as i64;
 
             if diff == 0 {
+                let next_tail = tail.wrapping_add(1);
                 match self.tail().compare_exchange(
                     tail,
-                    tail + 1,
+                    next_tail,
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
@@ -392,7 +393,7 @@ impl MpmcRing {
                         unsafe {
                             self.write_slot(index, payload, flags);
                         }
-                        self.sequence(index).store(tail + 1, Ordering::Release);
+                        self.sequence(index).store(next_tail, Ordering::Release);
                         return Ok(());
                     }
                     Err(actual) => {
@@ -422,12 +423,13 @@ impl MpmcRing {
         loop {
             let index = (tail & self.mask) as usize;
             let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - tail as i64;
+            let diff = seq.wrapping_sub(tail) as i64;
 
             if diff == 0 {
+                let next_tail = tail.wrapping_add(1);
                 match self.tail().compare_exchange(
                     tail,
-                    tail + 1,
+                    next_tail,
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
@@ -458,7 +460,7 @@ impl MpmcRing {
                         let mut guard = MpmcSendGuard {
                             header,
                             seq: self.sequence(index),
-                            release_seq: tail + 1,
+                            release_seq: next_tail,
                             armed: true,
                         };
 
@@ -483,7 +485,7 @@ impl MpmcRing {
                             (*header).flags = flags;
                         }
                         guard.armed = false;
-                        self.sequence(index).store(tail + 1, Ordering::Release);
+                        self.sequence(index).store(next_tail, Ordering::Release);
                         return Ok(());
                     }
                     Err(actual) => {
@@ -522,17 +524,18 @@ impl MpmcRing {
         loop {
             let index = (head & self.mask) as usize;
             let seq = self.sequence(index).load(Ordering::Acquire);
-            let diff = seq as i64 - (head + 1) as i64;
+            let next_head = head.wrapping_add(1);
+            let diff = seq.wrapping_sub(next_head) as i64;
 
             if diff == 0 {
                 match self.head().compare_exchange(
                     head,
-                    head + 1,
+                    next_head,
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
-                        let release_sequence = head + self.mask + 1;
+                        let release_sequence = head.wrapping_add(self.mask).wrapping_add(1);
                         // SAFETY: `index` is masked by `self.mask` inside the validated ring region.
                         // Acquire load of `sequence` synchronized producer writes and CAS granted
                         // exclusive consumer ownership of slot `index` until `release_sequence`.
@@ -674,6 +677,27 @@ impl MpmcRing {
 
     fn try_recv_vec_with_flags(&self) -> Result<(Vec<u8>, u32), ChannelError> {
         self.try_recv_slot(|payload, flags| Ok((payload.to_vec(), flags)))
+    }
+
+    /// Drain up to `max` messages without blocking, surfacing slot corruption errors.
+    pub fn try_recv_batch_checked(&self, max: usize) -> Result<Vec<(Vec<u8>, u32)>, ChannelError> {
+        if max == 0 || !self.has_data() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        for _ in 0..max {
+            match self.try_recv_vec_with_flags() {
+                Ok(item) => {
+                    if results.is_empty() {
+                        results.reserve(max.min(self.layout.slots));
+                    }
+                    results.push(item);
+                }
+                Err(ChannelError::Empty) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(results)
     }
 
     /// Drain up to `max` messages without blocking.

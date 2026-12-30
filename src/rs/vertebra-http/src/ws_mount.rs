@@ -13,6 +13,7 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::Full;
 use hyper::body::Incoming;
+use rustc_hash::FxBuildHasher;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
@@ -129,7 +130,7 @@ pub struct WsConnectionHandle {
 #[derive(Debug, Default)]
 pub struct WsConnectionRegistry {
     next_id: AtomicU64,
-    connections: DashMap<u64, WsConnectionHandle>,
+    connections: DashMap<u64, WsConnectionHandle, FxBuildHasher>,
 }
 
 impl WsConnectionRegistry {
@@ -137,7 +138,7 @@ impl WsConnectionRegistry {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            connections: DashMap::new(),
+            connections: DashMap::with_hasher(FxBuildHasher),
         }
     }
 

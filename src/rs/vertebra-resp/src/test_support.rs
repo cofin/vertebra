@@ -666,7 +666,7 @@ pub async fn assert_shared_pubsub_socket_interleaved(
         .unwrap();
     assert_eq!(cmd_msg.0, "message");
     assert_eq!(cmd_msg.1, "cmd_ch");
-    assert_eq!(cmd_msg.2, b"cmd-1");
+    assert_eq!(cmd_msg.2.as_ref(), b"cmd-1");
 
     l1.unsubscribe(&["shared".to_string()]).await.unwrap();
     assert_eq!(

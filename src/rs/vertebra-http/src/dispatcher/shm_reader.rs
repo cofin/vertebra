@@ -7,8 +7,10 @@
 //! On each wakeup, drains all available responses from the tiered response rings
 //! and completes the corresponding correlations in the dispatcher.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use rustc_hash::FxHashMap;
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -171,7 +173,7 @@ struct ReaderHandle {
 /// Manages per-worker SHM response reader lifecycles for safe ring reclamation and respawn.
 #[derive(Default)]
 pub struct ResponseReaderRegistry {
-    readers: Mutex<HashMap<usize, ReaderHandle>>,
+    readers: Mutex<FxHashMap<usize, ReaderHandle>>,
 }
 
 impl ResponseReaderRegistry {
@@ -481,8 +483,7 @@ fn spawn_shm_stream_pump(
 
             issue_credits(&mut credited, received, queued_data, saw_terminal);
 
-            if let Some(front_peek) = pending.front() {
-                let _ = front_peek;
+            if !pending.is_empty() {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
@@ -580,7 +581,7 @@ fn spawn_shm_stream_pump(
 
 #[derive(Default)]
 pub(super) struct StreamPumpTable {
-    streams: HashMap<u64, Option<StreamPump>>,
+    streams: FxHashMap<u64, Option<StreamPump>>,
     finishing: Vec<JoinHandle<()>>,
 }
 
@@ -876,8 +877,8 @@ async fn run_worker_reader_async(
     }
 }
 
-/// Windows: Event-driven loop waiting on the worker's `response_notifier` Win32 Event via
-/// `spawn_blocking` with Dekker `consumer_sleeping` and cancellation wakeup.
+/// Windows: Event-driven loop using a single dedicated waiter thread per worker reader
+/// signaling a `Notify` with Dekker `consumer_sleeping` and cancellation wakeup.
 #[cfg(windows)]
 async fn run_worker_reader_windows(
     worker_id: usize,
@@ -886,6 +887,42 @@ async fn run_worker_reader_windows(
     shutdown: CancellationToken,
     mut ready: Option<Arc<Notify>>,
 ) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let notify = Arc::new(Notify::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_worker = Arc::clone(&worker);
+    let thread_notify = Arc::clone(&notify);
+    let thread_stop = Arc::clone(&stop);
+    let waiter = match std::thread::Builder::new()
+        .name(format!("vtb-resp-wait-{worker_id}"))
+        .spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                match thread_worker.response_notifier.wait(50) {
+                    Ok(true) => thread_notify.notify_one(),
+                    Ok(false) => {}
+                    Err(e) => {
+                        error!(worker_id, error = %e, "Windows response notifier wait error; stopping worker reader");
+                        thread_stop.store(true, Ordering::Release);
+                        thread_notify.notify_one();
+                        break;
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            error!(worker_id, error = %e, "failed to spawn Windows response notifier waiter thread");
+            if let Some(signal) = ready.take() {
+                signal.notify_one();
+            }
+            if let Some(shm) = dispatcher.shm_dispatcher() {
+                shm.sweep_worker(worker_id as u32);
+            }
+            return;
+        }
+    };
+
     let mut streams = StreamPumpTable::default();
     let mut publications = PubSubAssembler::default();
     let mut scratch = DrainScratch::default();
@@ -929,6 +966,10 @@ async fn run_worker_reader_windows(
             }
         }
 
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         if !worker.prepare_response_sleep() {
             if shutdown.is_cancelled() {
                 break;
@@ -947,32 +988,29 @@ async fn run_worker_reader_windows(
             signal.notify_one();
         }
 
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || stop.load(Ordering::Acquire) {
             worker.cancel_response_sleep();
             break;
         }
-
-        let wait_worker = Arc::clone(&worker);
-        let mut wait_handle =
-            tokio::task::spawn_blocking(move || wait_worker.response_notifier.wait(50));
 
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
                 worker.cancel_response_sleep();
-                let _ = worker.response_notifier.notify();
-                let _ = wait_handle.await;
                 break;
             }
-            wait_res = &mut wait_handle => {
+            _ = &mut notified => {
                 worker.cancel_response_sleep();
-                if let Ok(Err(e)) = wait_res {
-                    error!(worker_id, error = %e, "Windows response notifier wait error; stopping worker reader");
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
             }
         }
     }
+
+    stop.store(true, Ordering::Release);
+    let _ = worker.response_notifier.notify();
+    let _ = waiter.join();
 
     if let Some(signal) = ready.take() {
         signal.notify_one();

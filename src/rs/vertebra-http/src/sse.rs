@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -26,6 +26,8 @@ const SSE_KEEPALIVE_PING: &[u8] = b": ping\r\n\r\n";
 
 /// Default per-topic broadcast channel capacity.
 const DEFAULT_TOPIC_CHANNEL_CAPACITY: usize = 256;
+const EVICTION_TOTAL_SCAN_LIMIT: usize = 512;
+const EVICTION_IDLE_SAMPLE: usize = 64;
 
 pub type SseStreamingResponse = Response<FrameReceiver>;
 
@@ -338,11 +340,18 @@ impl SseHub {
         ))
     }
 
+    /// Return `true` when `topic` already has an active or replay-capable channel in the hub.
+    pub fn has_topic(&self, topic: &str) -> bool {
+        self.topics.contains_key(topic)
+    }
+
     fn evict_one_idle_public(&self) -> bool {
         let victim = self
             .topics
             .iter()
+            .take(EVICTION_TOTAL_SCAN_LIMIT)
             .filter(|entry| entry.value().tx.receiver_count() == 0)
+            .take(EVICTION_IDLE_SAMPLE)
             .min_by_key(|entry| entry.value().last_activity_ms.load(Ordering::Relaxed))
             .map(|entry| entry.key().clone());
         let Some(name) = victim else {
@@ -649,7 +658,7 @@ struct PublishState {
 }
 
 struct ScopedTopic {
-    owner: Mutex<Box<str>>,
+    owner: OnceLock<Box<str>>,
     /// Serializes publishers ahead of `ring.write()` (lock order: `publish` -> `ring`).
     publish: Mutex<PublishState>,
     ring: RwLock<ScopedRing>,
@@ -676,8 +685,12 @@ impl ScopedTopic {
         configured: bool,
     ) -> Self {
         let (tx, _) = broadcast::channel(queue.max(16));
+        let owner_cell = OnceLock::new();
+        if !owner.is_empty() {
+            let _ = owner_cell.set(owner.into());
+        }
         Self {
-            owner: Mutex::new(owner.into()),
+            owner: owner_cell,
             publish: Mutex::new(PublishState::default()),
             ring: RwLock::new(ScopedRing {
                 entries: VecDeque::with_capacity(capacity.min(64)),
@@ -698,9 +711,8 @@ impl ScopedTopic {
     /// Apply a `Configure` to an existing topic: claim it for `owner` when it has none,
     /// resize its ring when `capacity` is non-zero, and mark it configured.
     fn configure(&self, owner: &str, capacity: u32) {
-        let mut current = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.is_empty() && !owner.is_empty() {
-            *current = owner.into();
+        if !owner.is_empty() {
+            let _ = self.owner.get_or_init(|| owner.into());
         }
         if capacity != 0 {
             self.capacity.store(capacity as usize, Ordering::Relaxed);
@@ -830,15 +842,16 @@ impl ScopedState {
                 if !topic.configured.load(Ordering::Acquire) {
                     return Acquired::NotFound;
                 }
-                let mut current = topic.owner.lock().unwrap_or_else(PoisonError::into_inner);
-                if current.is_empty() {
-                    if !owner.is_empty() {
-                        *current = owner.into();
+                if let Some(current) = topic.owner.get() {
+                    if **current != *owner {
+                        return Acquired::NotFound;
                     }
-                } else if **current != *owner {
-                    return Acquired::NotFound;
+                } else if !owner.is_empty() {
+                    let current = topic.owner.get_or_init(|| owner.into());
+                    if **current != *owner {
+                        return Acquired::NotFound;
+                    }
                 }
-                drop(current);
                 topic.subscribers.fetch_add(1, Ordering::AcqRel);
                 return Acquired::Topic(Arc::clone(topic));
             }
@@ -852,7 +865,9 @@ impl ScopedState {
         let victim = self
             .topics
             .iter()
+            .take(EVICTION_TOTAL_SCAN_LIMIT)
             .filter(|entry| entry.subscribers.load(Ordering::Acquire) == 0)
+            .take(EVICTION_IDLE_SAMPLE)
             .min_by_key(|entry| entry.last_activity_ms.load(Ordering::Relaxed))
             .map(|entry| entry.key().clone());
         let Some(name) = victim else {
@@ -914,6 +929,14 @@ impl ScopedState {
     }
 
     fn release_owner(&self, key: &str) {
+        if let Some(mut count) = self.owners.get_mut(key) {
+            if *count > 1 {
+                *count -= 1;
+                return;
+            }
+        } else {
+            return;
+        }
         if let dashmap::Entry::Occupied(mut slot) = self.owners.entry(key.into()) {
             if *slot.get() <= 1 {
                 slot.remove();

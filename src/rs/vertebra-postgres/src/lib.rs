@@ -1,12 +1,12 @@
 //! Native Rust PostgreSQL Protocol 3.0 client and pool extension (`vertebra.db.adapters.postgres._native`).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
+use rustc_hash::FxHashMap;
 use url::Url;
 use vertebra_core::broker::DIALECT_TAG_POSTGRES;
 use vertebra_db::broker_state::{
@@ -14,6 +14,7 @@ use vertebra_db::broker_state::{
     GenericBrokerEngine,
 };
 use vertebra_db::py_async::block_on_db;
+use vertebra_db::py_errors::{SqlStateCategory, classify_sqlstate};
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
     new_broker_engine_pycapsule, normalize_placeholders,
@@ -227,19 +228,22 @@ fn scalar_to_pg_param(scalar: &DbRpcScalar) -> Parameter {
     }
 }
 
-fn pg_value_to_scalar(val: &PgValue) -> DbRpcScalar {
+fn pg_value_to_scalar(val: PgValue) -> DbRpcScalar {
     match val {
         PgValue::Null => DbRpcScalar::Null,
-        PgValue::Bool(b) => DbRpcScalar::Bool(*b),
-        PgValue::Int2(v) => DbRpcScalar::Int(i64::from(*v)),
-        PgValue::Int4(v) => DbRpcScalar::Int(i64::from(*v)),
-        PgValue::Int8(v) => DbRpcScalar::Int(*v),
-        PgValue::Float4(v) => DbRpcScalar::Float(f64::from(*v)),
-        PgValue::Float8(v) => DbRpcScalar::Float(*v),
-        PgValue::Text(s) => DbRpcScalar::Str(s.clone()),
-        PgValue::Bytes(b) => DbRpcScalar::Bytes(b.clone()),
+        PgValue::Bool(b) => DbRpcScalar::Bool(b),
+        PgValue::Int2(v) => DbRpcScalar::Int(i64::from(v)),
+        PgValue::Int4(v) => DbRpcScalar::Int(i64::from(v)),
+        PgValue::Int8(v) => DbRpcScalar::Int(v),
+        PgValue::Float4(v) => DbRpcScalar::Float(f64::from(v)),
+        PgValue::Float8(v) => DbRpcScalar::Float(v),
+        PgValue::Text(s) => DbRpcScalar::Str(s),
+        PgValue::Bytes(b) => DbRpcScalar::Bytes(b),
         PgValue::Numeric(num) => DbRpcScalar::Str(num.to_canonical_string()),
-        PgValue::Json(raw) => DbRpcScalar::Str(String::from_utf8_lossy(raw).into_owned()),
+        PgValue::Json(raw) => DbRpcScalar::Str(
+            String::from_utf8(raw)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
+        ),
         other => DbRpcScalar::Str(format!("{other:?}")),
     }
 }
@@ -254,17 +258,16 @@ fn postgres_error_class(err: &PostgresError) -> &'static str {
             "NotSupportedError"
         }
         PostgresError::Transport(_) | PostgresError::Protocol(_) => "ConnectionFailure",
-        PostgresError::Server(srv) => match srv.sqlstate.as_str() {
-            "40001" | "40P01" => "SerializationFailure",
-            "57014" => "QueryCancelledError",
-            "08P01" | "26000" => "ProgrammingError",
-            c if c.starts_with("0A") => "NotSupportedError",
-            c if c.starts_with("08") => "ConnectionFailure",
-            c if c.starts_with("22") => "DataError",
-            c if c.starts_with("23") => "IntegrityError",
-            c if c.starts_with("42") => "ProgrammingError",
-            c if c.starts_with("53") || c.starts_with("57P") => "OperationalError",
-            _ => "DatabaseError",
+        PostgresError::Server(srv) => match classify_sqlstate(srv.sqlstate.as_str()) {
+            SqlStateCategory::SerializationFailure => "SerializationFailure",
+            SqlStateCategory::QueryCancelled => "QueryCancelledError",
+            SqlStateCategory::NotSupported => "NotSupportedError",
+            SqlStateCategory::ConnectionFailure => "ConnectionFailure",
+            SqlStateCategory::Data => "DataError",
+            SqlStateCategory::Integrity => "IntegrityError",
+            SqlStateCategory::Programming => "ProgrammingError",
+            SqlStateCategory::Operational => "OperationalError",
+            SqlStateCategory::Database => "DatabaseError",
         },
         PostgresError::AfterCompletion { source, .. }
         | PostgresError::PipelineValidation { source, .. } => postgres_error_class(source),
@@ -283,8 +286,8 @@ fn pg_query_result_to_outcome(qr: QueryResult) -> BrokerExecOutcome {
         let cols: Vec<String> = qr.columns.into_iter().map(|c| c.name).collect();
         let all_rows: Vec<Vec<DbRpcScalar>> = qr
             .rows
-            .iter()
-            .map(|row| row.iter().map(pg_value_to_scalar).collect())
+            .into_iter()
+            .map(|row| row.into_iter().map(pg_value_to_scalar).collect())
             .collect();
         let rowcount = if all_rows.is_empty() {
             i64::try_from(qr.affected_rows).unwrap_or(i64::MAX)
@@ -299,7 +302,7 @@ fn pg_query_result_to_outcome(qr: QueryResult) -> BrokerExecOutcome {
     }
 }
 
-type UnpinnedPgCancels = HashMap<u64, (u32, u64, u64, PostgresCancelHandle)>;
+type UnpinnedPgCancels = FxHashMap<u64, (u32, u64, u64, PostgresCancelHandle)>;
 
 struct PgBrokerPool {
     pool: Arc<PostgresPool>,
@@ -416,7 +419,7 @@ impl BrokerDialect for PostgresBrokerDialect {
         Ok(Arc::new(PgBrokerPool {
             pool,
             next_cancel_id: AtomicU64::new(1),
-            unpinned_cancels: Mutex::new(HashMap::new()),
+            unpinned_cancels: Mutex::new(FxHashMap::default()),
         }))
     }
 

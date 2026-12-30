@@ -978,17 +978,17 @@ where
         .cloned()
         .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
     let path = path_and_query.as_str().to_string();
-    let headers: Vec<(Vec<u8>, Vec<u8>)> = req
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
-        .collect();
 
     let (close_tx, mut close_rx) = oneshot::channel::<CloseCommand>();
     let mut shm_bridge_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     match dispatch {
         WebTransportDispatch::Embedded { on_session, .. } => {
+            let headers: Vec<(Vec<u8>, Vec<u8>)> = req
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect();
             let resp = Response::builder()
                 .status(StatusCode::OK)
                 .body(())
@@ -1010,6 +1010,11 @@ where
             (on_session)(session);
         }
         WebTransportDispatch::Shm { shm } => {
+            let headers_mp = Bytes::from(vertebra_core::transport::encode_headers_compact_iter(
+                req.headers()
+                    .iter()
+                    .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes())),
+            ));
             let open_outcome: Result<(usize, u64, crate::body::FrameReceiver), StatusCode> =
                 async {
                     let home_worker = crate::wt_shm::select_wt_home_worker(&shm)
@@ -1018,7 +1023,7 @@ where
                         &shm,
                         home_worker,
                         &path_and_query,
-                        &headers,
+                        headers_mp,
                         session_id,
                         peer_addr,
                     )
@@ -1062,7 +1067,7 @@ where
             let session = Arc::new(WebTransportSession::new(
                 session_id,
                 path,
-                headers,
+                Vec::new(),
                 registration,
                 quic_conn,
                 opener,

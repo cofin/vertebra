@@ -383,12 +383,11 @@ jobs:
   build-native-canary:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [changes, build-ts, lint-python, lint-ts]
+    needs: [changes, build-ts, lint-ts]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
       needs.build-ts.result == 'success' &&
-      (needs.lint-python.result == 'success' || needs.lint-python.result == 'skipped') &&
       (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
@@ -415,7 +414,7 @@ jobs:
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
-          shared-key: "vertebra-dev"
+          shared-key: "vertebra-dev-3.14"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: ${{ github.ref == 'refs/heads/main' }}
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
@@ -557,9 +556,9 @@ jobs:
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
-          shared-key: ${{ matrix.python-version == '3.14t' && 'vertebra-dev-3.14t' || 'vertebra-dev' }}
-          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.python-version == '3.14t' }}
-          cache-on-failure: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.python-version == '3.14t' }}
+          shared-key: "vertebra-dev-${{ matrix.python-version }}"
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-on-failure: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}
           sccache-endpoint: ${{ vars.SCCACHE_ENDPOINT }}
@@ -719,12 +718,11 @@ jobs:
   test-rust:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: [changes, lint-rust, canary-python]
+    needs: [changes, lint-rust]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
       needs.lint-rust.result == 'success' &&
-      needs.canary-python.result == 'success' &&
       (
         needs.changes.outputs.run_full == 'true' ||
         needs.changes.outputs.rust == 'true' ||
@@ -741,7 +739,7 @@ jobs:
         with:
           components: "llvm-tools-preview"
           targets: "x86_64-pc-windows-msvc"
-          shared-key: "vertebra-dev"
+          shared-key: "vertebra-dev-3.14"
           save-cache: false
           sccache-backend: ${{ vars.SCCACHE_BACKEND }}
           sccache-bucket: ${{ vars.SCCACHE_BUCKET }}

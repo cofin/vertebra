@@ -5,6 +5,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use notify::{RecommendedWatcher, WatchMode};
 use notify_debouncer_mini::{DebouncedEvent, Debouncer, new_debouncer};
 use pyo3::prelude::*;
+use rustc_hash::FxHashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -60,6 +61,12 @@ impl SourceWatcher {
         let (event_tx, event_rx) = bounded(256);
         let event_tx_clone = event_tx.clone();
 
+        let normalized_exts: Vec<String> = extensions
+            .into_iter()
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
         let debouncer = new_debouncer(
             Duration::from_millis(debounce_ms),
             move |result: std::result::Result<Vec<DebouncedEvent>, _>| {
@@ -70,7 +77,10 @@ impl SourceWatcher {
                         // Check extension filter
                         if let Some(ext) = path.extension() {
                             let ext_str = ext.to_string_lossy();
-                            if extensions.iter().any(|e| e == ext_str.as_ref()) {
+                            if normalized_exts
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(ext_str.as_ref()))
+                            {
                                 let path_str = path.to_string_lossy().to_string();
                                 let _ = event_tx_clone.try_send(HmrEvent::update(path_str));
                             }
@@ -123,29 +133,134 @@ impl SourceWatcher {
     }
 }
 
-/// Drain updated file paths from `rx`, optionally blocking up to `timeout_ms` for the first event.
+/// Drain deduplicated updated file paths from `rx`, optionally blocking up to `timeout_ms` for the first event.
 pub(crate) fn drain_hmr_events(rx: &Receiver<HmrEvent>, timeout_ms: Option<u64>) -> Vec<String> {
     let mut paths = Vec::new();
+    let mut seen = FxHashSet::default();
     if let Some(ms) = timeout_ms
         && ms > 0
         && let Ok(HmrEvent::Update { path, .. }) = rx.recv_timeout(Duration::from_millis(ms))
+        && seen.insert(path.clone())
     {
         paths.push(path);
     }
     while let Ok(evt) = rx.try_recv() {
-        if let HmrEvent::Update { path, .. } = evt {
+        if let HmrEvent::Update { path, .. } = evt
+            && seen.insert(path.clone())
+        {
             paths.push(path);
         }
     }
     paths
 }
 
-struct WatcherState {
+#[derive(Default)]
+pub(crate) struct WatcherState {
     watcher: Option<SourceWatcher>,
     rx: Option<Receiver<HmrEvent>>,
     watch_dirs: Vec<PathBuf>,
     extensions: Vec<String>,
     debounce_ms: u64,
+    hmr_port: Option<u16>,
+    is_dev_mode: bool,
+}
+
+impl WatcherState {
+    pub(crate) fn new(
+        watch_dirs: Vec<PathBuf>,
+        extensions: Vec<String>,
+        debounce_ms: u64,
+    ) -> Result<Self> {
+        let (watcher, rx) =
+            SourceWatcher::new(watch_dirs.clone(), extensions.clone(), debounce_ms)?;
+        Ok(Self {
+            watcher: Some(watcher),
+            rx: Some(rx),
+            watch_dirs,
+            extensions,
+            debounce_ms,
+            hmr_port: None,
+            is_dev_mode: false,
+        })
+    }
+
+    pub(crate) fn start_saved(&mut self) -> Result<()> {
+        if self.watcher.is_none() {
+            let (watcher, rx) = SourceWatcher::new(
+                self.watch_dirs.clone(),
+                self.extensions.clone(),
+                self.debounce_ms,
+            )?;
+            self.watcher = Some(watcher);
+            self.rx = Some(rx);
+        }
+        if let Some(ref mut w) = self.watcher {
+            self.rx = Some(w.start()?);
+        }
+        self.is_dev_mode = true;
+        Ok(())
+    }
+
+    pub(crate) fn start_dev(
+        &mut self,
+        watch_dirs: Vec<PathBuf>,
+        extensions: Vec<String>,
+        debounce_ms: u64,
+        hmr_port: u16,
+    ) -> Result<()> {
+        if self.is_dev_mode {
+            return Err(BundlerError::Watcher(
+                "Dev mode already started".to_string(),
+            ));
+        }
+        let (mut watcher, rx) =
+            SourceWatcher::new(watch_dirs.clone(), extensions.clone(), debounce_ms)?;
+        watcher.start()?;
+        self.watcher = Some(watcher);
+        self.rx = Some(rx);
+        self.watch_dirs = watch_dirs;
+        self.extensions = extensions;
+        self.debounce_ms = debounce_ms;
+        self.hmr_port = Some(hmr_port);
+        self.is_dev_mode = true;
+        Ok(())
+    }
+
+    pub(crate) fn stop(&mut self) -> Result<()> {
+        if let Some(ref mut w) = self.watcher {
+            w.stop()?;
+        }
+        self.watcher = None;
+        self.rx = None;
+        self.hmr_port = None;
+        self.is_dev_mode = false;
+        Ok(())
+    }
+
+    pub(crate) fn receiver(&self) -> Option<Receiver<HmrEvent>> {
+        self.rx.clone()
+    }
+
+    pub(crate) fn notify_type_change(&self, version: &str) {
+        if let Some(ref w) = self.watcher {
+            w.notify_type_change(version);
+        }
+    }
+
+    pub(crate) fn notify_reload(&self) {
+        if let Some(ref w) = self.watcher {
+            w.notify_reload();
+        }
+    }
+
+    pub(crate) fn hmr_url(&self) -> Option<String> {
+        self.hmr_port
+            .map(|port| format!("ws://localhost:{port}/hmr"))
+    }
+
+    pub(crate) const fn is_dev_mode(&self) -> bool {
+        self.is_dev_mode
+    }
 }
 
 /// Python-visible wrapper around `SourceWatcher` with non-blocking event polling.
@@ -165,15 +280,9 @@ impl SourceWatcherHandle {
     ) -> PyResult<Self> {
         let paths: Vec<PathBuf> = watch_dirs.into_iter().map(PathBuf::from).collect();
         let exts = extensions.unwrap_or_else(|| vec!["py".to_string(), "ts".to_string()]);
-        let (watcher, rx) = SourceWatcher::new(paths.clone(), exts.clone(), debounce_ms)?;
+        let state = WatcherState::new(paths, exts, debounce_ms)?;
         Ok(Self {
-            state: Mutex::new(WatcherState {
-                watcher: Some(watcher),
-                rx: Some(rx),
-                watch_dirs: paths,
-                extensions: exts,
-                debounce_ms,
-            }),
+            state: Mutex::new(state),
         })
     }
 
@@ -182,19 +291,7 @@ impl SourceWatcherHandle {
             .state
             .lock()
             .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        if state.watcher.is_none() {
-            let (watcher, rx) = SourceWatcher::new(
-                state.watch_dirs.clone(),
-                state.extensions.clone(),
-                state.debounce_ms,
-            )?;
-            state.watcher = Some(watcher);
-            state.rx = Some(rx);
-        }
-        if let Some(ref mut w) = state.watcher {
-            let rx = w.start()?;
-            state.rx = Some(rx);
-        }
+        state.start_saved()?;
         Ok(())
     }
 
@@ -203,11 +300,7 @@ impl SourceWatcherHandle {
             .state
             .lock()
             .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        if let Some(ref mut w) = state.watcher {
-            w.stop()?;
-        }
-        state.watcher = None;
-        state.rx = None;
+        state.stop()?;
         Ok(())
     }
 
@@ -219,8 +312,8 @@ impl SourceWatcherHandle {
                 .state
                 .lock()
                 .map_err(|_| BundlerError::Poisoned("watcher"))?;
-            match &state.rx {
-                Some(rx) => rx.clone(),
+            match state.receiver() {
+                Some(rx) => rx,
                 None => return Ok(Vec::new()),
             }
         };
@@ -233,9 +326,7 @@ impl SourceWatcherHandle {
             .state
             .lock()
             .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        if let Some(ref w) = state.watcher {
-            w.notify_type_change(version);
-        }
+        state.notify_type_change(version);
         Ok(())
     }
 
@@ -244,9 +335,7 @@ impl SourceWatcherHandle {
             .state
             .lock()
             .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        if let Some(ref w) = state.watcher {
-            w.notify_reload();
-        }
+        state.notify_reload();
         Ok(())
     }
 }
@@ -282,5 +371,38 @@ mod tests {
 
         let result = SourceWatcher::new(watch_dirs, extensions, 100);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_drain_hmr_events_deduplicates_burst_paths() {
+        let (tx, rx) = bounded(16);
+        tx.send(HmrEvent::update("/src/app.ts")).unwrap();
+        tx.send(HmrEvent::update("/src/mod.wasm")).unwrap();
+        tx.send(HmrEvent::update("/src/app.ts")).unwrap();
+        tx.send(HmrEvent::reload()).unwrap();
+        tx.send(HmrEvent::update("/src/mod.wasm")).unwrap();
+
+        let paths = drain_hmr_events(&rx, None);
+        assert_eq!(paths, vec!["/src/app.ts", "/src/mod.wasm"]);
+    }
+
+    #[test]
+    fn test_hmr_watcher_matches_wasm_extension_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm_file = dir.path().join("module.WASM");
+        let (mut watcher, rx) = SourceWatcher::new(
+            vec![dir.path().to_path_buf()],
+            vec![".wasm".to_string()],
+            25,
+        )
+        .unwrap();
+        watcher.start().unwrap();
+        std::fs::write(&wasm_file, b"\0asm\x01\0\0\0").unwrap();
+        let events = drain_hmr_events(&rx, Some(2000));
+        watcher.stop().unwrap();
+        assert!(
+            events.iter().any(|p| p.ends_with("module.WASM")),
+            "expected case-insensitive .WASM event, got {events:?}"
+        );
     }
 }

@@ -138,9 +138,14 @@ pub(crate) fn derive_shm_digest(name: &str) -> PyResult<u64> {
     Ok(vertebra_core::broker::stable_hash64(name.as_bytes()))
 }
 
+pub(crate) fn derive_shm_path_from_digest(digest: u64) -> String {
+    format!("/vtbq_{digest:016x}")
+}
+
+#[cfg(test)]
 pub(crate) fn derive_shm_path(name: &str) -> PyResult<String> {
     let digest = derive_shm_digest(name)?;
-    Ok(format!("/vtbq_{digest:016x}"))
+    Ok(derive_shm_path_from_digest(digest))
 }
 
 #[cfg(windows)]
@@ -355,6 +360,15 @@ impl MappedRing {
         (0..self.layout.capacity).find(|&idx| self.record_meta(idx).occupied == 0)
     }
 
+    pub(super) fn shrink_record_hwm(&self) {
+        let hdr = self.header();
+        let mut hwm = (hdr.record_hwm.load(Ordering::Acquire) as usize).min(self.layout.capacity);
+        while hwm > 0 && self.record_meta(hwm - 1).occupied == 0 {
+            hwm -= 1;
+        }
+        hdr.record_hwm.store(hwm as u64, Ordering::Release);
+    }
+
     pub(super) fn write_record_slot(
         &self,
         idx: usize,
@@ -534,6 +548,16 @@ pub(super) fn open_or_create_ring(
             if hdr.magic.load(Ordering::Acquire) == RING_MAGIC
                 && hdr.init_state.load(Ordering::Acquire) == INIT_READY
             {
+                if hdr.version != RING_VERSION {
+                    let found_version = hdr.version;
+                    // SAFETY: `ptr` was mapped with `file_len`.
+                    unsafe {
+                        libc::munmap(ptr.as_ptr().cast(), file_len);
+                    }
+                    return Err(PyValueError::new_err(format!(
+                        "Unsupported SharedQueue version {found_version}; expected {RING_VERSION}"
+                    )));
+                }
                 let seg_cap = usize::try_from(hdr.capacity).unwrap_or(0);
                 let seg_slot = usize::try_from(hdr.slot_bytes).unwrap_or(0);
                 let seg_layout = match RingLayout::compute(seg_cap, seg_slot) {
@@ -796,6 +820,12 @@ pub(super) fn open_or_create_ring(
             if hdr.magic.load(Ordering::Acquire) == RING_MAGIC
                 && hdr.init_state.load(Ordering::Acquire) == INIT_READY
             {
+                if hdr.version != RING_VERSION {
+                    return Err(PyValueError::new_err(format!(
+                        "Unsupported SharedQueue version {}; expected {RING_VERSION}",
+                        hdr.version
+                    )));
+                }
                 let seg_cap = usize::try_from(hdr.capacity).unwrap_or(0);
                 let seg_slot = usize::try_from(hdr.slot_bytes).unwrap_or(0);
                 let seg_layout = RingLayout::compute(seg_cap, seg_slot)?;

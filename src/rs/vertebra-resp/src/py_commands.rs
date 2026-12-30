@@ -917,7 +917,7 @@ macro_rules! define_redis_pipeline {
             module = $module,
             pub struct $name {
                 pub(crate) engine: ::std::sync::Arc<$crate::client::RespEngine>,
-                pub(crate) commands: ::parking_lot::Mutex<Vec<Vec<Vec<u8>>>>,
+                pub(crate) commands: $crate::parking_lot::Mutex<Vec<Vec<Vec<u8>>>>,
                 pub(crate) atomic: bool,
             }
         }
@@ -1097,7 +1097,7 @@ macro_rules! __define_redis_client_impl {
             }
             #[pyo3(signature = (atomic = false))]
             pub fn pipeline(&self, atomic: bool) -> $pipeline {
-                $pipeline { engine: ::std::sync::Arc::clone(&self.engine), commands: ::parking_lot::Mutex::new(Vec::new()), atomic }
+                $pipeline { engine: ::std::sync::Arc::clone(&self.engine), commands: $crate::parking_lot::Mutex::new(Vec::new()), atomic }
             }
             pub fn eval_script(&self, py: ::pyo3::Python<'_>, script: &str, keys: ::pyo3::Bound<'_, ::pyo3::PyAny>, args: ::pyo3::Bound<'_, ::pyo3::PyAny>) -> $rp {
                 let (ks, av) = ($crate::client::py_helpers::py_seq_to_redis_args(&keys)?, $crate::client::py_helpers::py_seq_to_redis_args(&args)?);

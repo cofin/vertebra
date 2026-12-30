@@ -5,10 +5,25 @@
 //! - `[8..16]`: `u64` little-endian payload byte length
 //! - `[16..16 + byte_len]`: Arrow IPC stream bytes (`Schema` + `RecordBatch*` + `EOS`)
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dashmap::DashMap;
 use vertebra_core::shm::{ShmError, ShmRegion, os_page_size};
+
+static SHM_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a process-unique POSIX shared-memory name `<prefix><separator><pid><separator><seq>`.
+///
+/// The process id and sequence render as lowercase hex so names stay inside the macOS
+/// 31-byte `PSHMNAMLEN` limit for long-lived processes.
+pub fn next_shm_name(prefix: &str, separator: char) -> String {
+    let seq = SHM_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{prefix}{separator}{:x}{separator}{seq:x}",
+        std::process::id()
+    )
+}
 
 /// 8-byte magic header prefixing every `VTBARROW` shared-memory frame.
 pub const SHM_ARROW_MAGIC: &[u8; 8] = b"VTBARROW";
@@ -745,6 +760,150 @@ impl ShmArrowBatchWriter {
         let (shm_name, byte_len, region) = self.shm_writer.finish_unregistered()?;
         Ok((shm_name, byte_len, row_count, region))
     }
+}
+
+/// Kind of non-schema message encountered in an Arrow IPC stream.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcDataFrameKind {
+    RecordBatch { rows: usize },
+    DictionaryBatch,
+}
+
+/// One validated Arrow IPC message frame located by byte offset range in the source buffer.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedIpcDataFrame {
+    pub range: std::ops::Range<usize>,
+    pub kind: IpcDataFrameKind,
+}
+
+/// Validated byte ranges for an Arrow IPC stream's Schema message and subsequent data frames.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedIpcStream {
+    pub schema_range: std::ops::Range<usize>,
+    pub schema_fb_range: std::ops::Range<usize>,
+    pub data_frames: Vec<ParsedIpcDataFrame>,
+    pub saw_record_batch: bool,
+}
+
+/// Parse and bounds-check an Arrow IPC stream into its Schema frame and data frames using
+/// `arrow_ipc::root_as_message`, returning byte ranges so callers can slice `&[u8]` or `Bytes`
+/// without copying.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub fn parse_ipc_stream_frames(raw: &[u8]) -> Result<ParsedIpcStream, String> {
+    use arrow_ipc::{MessageHeader, root_as_message};
+
+    let mut pos = 0usize;
+    let mut schema_range: Option<std::ops::Range<usize>> = None;
+    let mut schema_fb_range: Option<std::ops::Range<usize>> = None;
+    let mut data_frames = Vec::new();
+    let mut saw_record_batch = false;
+
+    while pos < raw.len() {
+        if raw[pos..].starts_with(&ARROW_IPC_EOS_MARKER) {
+            break;
+        }
+        if raw.len() - pos < 8 {
+            return Err(format!("truncated Arrow IPC message header at byte {pos}"));
+        }
+        if raw[pos..pos + 4] != [0xFF, 0xFF, 0xFF, 0xFF] {
+            return Err(format!(
+                "Arrow IPC message at byte {pos} missing 0xFFFFFFFF continuation marker"
+            ));
+        }
+        let meta_size =
+            u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
+        if meta_size == 0 {
+            break;
+        }
+        let padded_meta = meta_size
+            .checked_add(7)
+            .map(|n| n & !7)
+            .ok_or_else(|| "Arrow IPC metadata length overflow".to_string())?;
+        let meta_start = pos + 8;
+        let meta_end = meta_start
+            .checked_add(padded_meta)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| format!("truncated Arrow IPC metadata at byte {pos}"))?;
+
+        let fb_end = meta_start + meta_size;
+        let msg = root_as_message(&raw[meta_start..fb_end])
+            .map_err(|err| format!("malformed Arrow IPC flatbuffer at byte {pos}: {err}"))?;
+        let body_len_i64 = msg.bodyLength();
+        if body_len_i64 < 0 {
+            return Err(format!(
+                "negative Arrow IPC bodyLength {body_len_i64} at byte {pos}"
+            ));
+        }
+        let body_len = usize::try_from(body_len_i64)
+            .map_err(|_| "Arrow IPC bodyLength overflows usize".to_string())?;
+        let padded_body = body_len
+            .checked_add(7)
+            .map(|n| n & !7)
+            .ok_or_else(|| "Arrow IPC body length overflow".to_string())?;
+        let frame_end = meta_end
+            .checked_add(padded_body)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| format!("truncated Arrow IPC body at byte {pos}"))?;
+
+        let frame_range = pos..frame_end;
+        match msg.header_type() {
+            MessageHeader::Schema => {
+                if schema_range.is_some() {
+                    return Err("Arrow IPC stream contains multiple Schema messages".to_string());
+                }
+                schema_range = Some(frame_range);
+                schema_fb_range = Some(meta_start..fb_end);
+            }
+            MessageHeader::RecordBatch => {
+                if schema_range.is_none() {
+                    return Err("Arrow IPC stream has RecordBatch before Schema".to_string());
+                }
+                let rb = msg
+                    .header_as_record_batch()
+                    .ok_or_else(|| "malformed RecordBatch header in Arrow IPC".to_string())?;
+                let rows_i64 = rb.length();
+                if rows_i64 < 0 {
+                    return Err(format!("negative RecordBatch row count {rows_i64}"));
+                }
+                let rows = usize::try_from(rows_i64)
+                    .map_err(|_| "RecordBatch row count overflows usize".to_string())?;
+                saw_record_batch = true;
+                data_frames.push(ParsedIpcDataFrame {
+                    range: frame_range,
+                    kind: IpcDataFrameKind::RecordBatch { rows },
+                });
+            }
+            MessageHeader::DictionaryBatch => {
+                if schema_range.is_none() {
+                    return Err("Arrow IPC stream has DictionaryBatch before Schema".to_string());
+                }
+                data_frames.push(ParsedIpcDataFrame {
+                    range: frame_range,
+                    kind: IpcDataFrameKind::DictionaryBatch,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unsupported Arrow IPC message header type: {other:?}"
+                ));
+            }
+        }
+        pos = frame_end;
+    }
+
+    let (Some(schema_range), Some(schema_fb_range)) = (schema_range, schema_fb_range) else {
+        return Err("Arrow IPC stream missing Schema message".to_string());
+    };
+
+    Ok(ParsedIpcStream {
+        schema_range,
+        schema_fb_range,
+        data_frames,
+        saw_record_batch,
+    })
 }
 
 #[cfg(test)]

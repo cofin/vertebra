@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use pyo3::exceptions::{PyKeyError, PyValueError};
@@ -10,10 +10,14 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use smallvec::SmallVec;
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact};
 
-use crate::headers::{decode_asgi_headers, path_params_dict, percent_decode_utf8, strip_root_path};
+use crate::headers::{
+    build_pylist_exact, build_pytuple2, decode_asgi_headers, format_ip_py, path_params_dict,
+    percent_decode_utf8, strip_root_path, wire_str,
+};
 use crate::request::Request;
 use crate::request::SyntheticRequest;
 
@@ -115,11 +119,85 @@ fn intern_known_key<'py>(py: Python<'py>, idx: usize) -> &'py Bound<'py, PyStrin
     }
 }
 
+static EMPTY_ROOT_PATH: OnceLock<Arc<str>> = OnceLock::new();
 static ASGI_VERSION_DICT: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
+static DEFAULT_SERVER_TUPLE: pyo3::sync::PyOnceLock<Py<PyTuple>> = pyo3::sync::PyOnceLock::new();
+static DEFAULT_CLIENT_TUPLE: pyo3::sync::PyOnceLock<Py<PyTuple>> = pyo3::sync::PyOnceLock::new();
+static EMPTY_BYTES: pyo3::sync::PyOnceLock<Py<PyBytes>> = pyo3::sync::PyOnceLock::new();
+static DEFAULT_KNOWN_KEYS_PY: pyo3::sync::PyOnceLock<[Py<PyString>; 14]> =
+    pyo3::sync::PyOnceLock::new();
+#[cfg(not(Py_3_15))]
+static EXTENSION_KEYS_PY: pyo3::sync::PyOnceLock<[Py<PyString>; 5]> = pyo3::sync::PyOnceLock::new();
 #[cfg(Py_3_15)]
 static PLAINTEXT_EXTENSIONS: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
 #[cfg(Py_3_15)]
 static TLS_EXTENSIONS: pyo3::sync::PyOnceLock<Py<PyDict>> = pyo3::sync::PyOnceLock::new();
+
+#[inline]
+pub(crate) fn empty_root_path() -> Arc<str> {
+    Arc::clone(EMPTY_ROOT_PATH.get_or_init(|| Arc::from("")))
+}
+
+#[inline]
+fn default_known_keys_py(py: Python<'_>) -> &[Py<PyString>; 14] {
+    DEFAULT_KNOWN_KEYS_PY.get_or_init(py, || {
+        std::array::from_fn(|idx| intern_known_key(py, idx).clone().unbind())
+    })
+}
+
+#[inline]
+pub(crate) fn default_server_tuple(py: Python<'_>) -> PyResult<Py<PyTuple>> {
+    DEFAULT_SERVER_TUPLE
+        .get_or_try_init(py, || -> PyResult<Py<PyTuple>> {
+            let t = PyTuple::new(
+                py,
+                [
+                    pyo3::intern!(py, "127.0.0.1").clone().into_any(),
+                    8000i32.into_pyobject(py)?.into_any(),
+                ],
+            )?;
+            mark_immortal_if_supported(t.as_any());
+            Ok(t.unbind())
+        })
+        .map(|t| t.clone_ref(py))
+}
+
+#[inline]
+fn default_client_tuple(py: Python<'_>) -> PyResult<Py<PyTuple>> {
+    DEFAULT_CLIENT_TUPLE
+        .get_or_try_init(py, || -> PyResult<Py<PyTuple>> {
+            let t = PyTuple::new(
+                py,
+                [
+                    pyo3::intern!(py, "127.0.0.1").clone().into_any(),
+                    0i32.into_pyobject(py)?.into_any(),
+                ],
+            )?;
+            mark_immortal_if_supported(t.as_any());
+            Ok(t.unbind())
+        })
+        .map(|t| t.clone_ref(py))
+}
+
+#[inline]
+fn empty_pybytes(py: Python<'_>) -> Py<PyBytes> {
+    EMPTY_BYTES
+        .get_or_init(py, || {
+            let b = PyBytes::new(py, b"");
+            mark_immortal_if_supported(b.as_any());
+            b.unbind()
+        })
+        .clone_ref(py)
+}
+
+#[inline]
+fn intern_or_wire_path<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyString>> {
+    match s {
+        "" => Ok(pyo3::intern!(py, "").clone()),
+        "/" => Ok(pyo3::intern!(py, "/").clone()),
+        _ => wire_str(py, s.as_bytes()),
+    }
+}
 
 #[inline]
 pub(crate) fn mark_immortal_if_supported(obj: &Bound<'_, PyAny>) {
@@ -144,17 +222,11 @@ fn build_asgi_version_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>>
     dict_ref.bind(py).copy()
 }
 
+#[cfg(Py_3_15)]
 fn build_empty_capability_entry<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    #[cfg(Py_3_15)]
-    {
-        let fd = pyo3::types::PyFrozenDict::empty(py)?;
-        mark_immortal_if_supported(fd.as_any());
-        Ok(fd.into_any())
-    }
-    #[cfg(not(Py_3_15))]
-    {
-        Ok(PyDict::new(py).into_any())
-    }
+    let fd = pyo3::types::PyFrozenDict::empty(py)?;
+    mark_immortal_if_supported(fd.as_any());
+    Ok(fd.into_any())
 }
 
 fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'py, PyDict>> {
@@ -182,27 +254,34 @@ fn build_extensions_dict<'py>(py: Python<'py>, is_tls: bool) -> PyResult<Bound<'
     }
     #[cfg(not(Py_3_15))]
     {
-        let ext = PyDict::new(py);
-        ext.set_item(
-            pyo3::intern!(py, "http.response.pathsend"),
-            build_empty_capability_entry(py)?,
-        )?;
-        ext.set_item(
-            pyo3::intern!(py, "http.response.zerocopysend"),
-            build_empty_capability_entry(py)?,
-        )?;
-        ext.set_item(
-            pyo3::intern!(py, "http.response.trailers"),
-            build_empty_capability_entry(py)?,
-        )?;
-        ext.set_item(
-            pyo3::intern!(py, "http.response.sse"),
-            build_empty_capability_entry(py)?,
-        )?;
-        if is_tls {
-            ext.set_item(pyo3::intern!(py, "tls"), build_empty_capability_entry(py)?)?;
+        let keys = EXTENSION_KEYS_PY.get_or_init(py, || {
+            [
+                pyo3::intern!(py, "http.response.pathsend").clone().unbind(),
+                pyo3::intern!(py, "http.response.zerocopysend")
+                    .clone()
+                    .unbind(),
+                pyo3::intern!(py, "http.response.trailers").clone().unbind(),
+                pyo3::intern!(py, "http.response.sse").clone().unbind(),
+                pyo3::intern!(py, "tls").clone().unbind(),
+            ]
+        });
+        let count = if is_tls { 5 } else { 4 };
+        // SAFETY: `py` witnesses the attached GIL. `PyDict_New` allocates fresh empty dicts or
+        // returns NULL with an exception set. `Bound::from_owned_ptr_or_err` takes immediate
+        // ownership so any early return decrefs cleanly. `PyDict_SetItem` borrows both pointers
+        // and increments their refcounts; dropping `entry` releases our temporary reference.
+        unsafe {
+            let ext_ptr = ffi::PyDict_New();
+            let ext = Bound::from_owned_ptr_or_err(py, ext_ptr)?.cast_into_unchecked::<PyDict>();
+            for key in &keys[..count] {
+                let entry_ptr = ffi::PyDict_New();
+                let entry = Bound::from_owned_ptr_or_err(py, entry_ptr)?;
+                if ffi::PyDict_SetItem(ext.as_ptr(), key.as_ptr(), entry.as_ptr()) < 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
+            Ok(ext)
         }
-        Ok(ext)
     }
 }
 
@@ -244,7 +323,12 @@ impl Drop for AsgiScope {
 impl AsgiScope {
     /// Build a fresh `AsgiScope` over a `BatchSnapshot` entry with an owned `root_path`.
     pub fn new(batch: Arc<BatchSnapshot>, index: usize, root_path: String) -> Self {
-        Self::new_with_shared_root(batch, index, Arc::from(root_path))
+        let shared = if root_path.is_empty() {
+            empty_root_path()
+        } else {
+            Arc::from(root_path)
+        };
+        Self::new_with_shared_root(batch, index, shared)
     }
 
     /// Build a fresh `AsgiScope` sharing a batch-level `Arc<str>` `root_path`.
@@ -383,59 +467,40 @@ impl AsgiScope {
                 let full_path = self.batch.path(self.index);
                 let stripped = strip_root_path(full_path, self.root_path.as_ref());
                 let decoded = percent_decode_utf8(stripped);
-                PyString::new(py, decoded.as_ref()).into_any().unbind()
+                intern_or_wire_path(py, decoded.as_ref())?
+                    .into_any()
+                    .unbind()
             }
             6 => {
                 let full_path = self.batch.path(self.index);
                 let stripped = strip_root_path(full_path, self.root_path.as_ref());
-                PyBytes::new(py, stripped.as_bytes()).into_any().unbind()
+                if stripped.is_empty() {
+                    empty_pybytes(py).into_any()
+                } else {
+                    PyBytes::new(py, stripped.as_bytes()).into_any().unbind()
+                }
             }
-            7 => {
-                let q = self.batch.query(self.index).unwrap_or("");
-                PyBytes::new(py, q.as_bytes()).into_any().unbind()
-            }
-            8 => PyString::new(py, self.root_path.as_ref())
+            7 => match self.batch.query(self.index) {
+                None | Some("") => empty_pybytes(py).into_any(),
+                Some(q) => PyBytes::new(py, q.as_bytes()).into_any().unbind(),
+            },
+            8 => intern_or_wire_path(py, self.root_path.as_ref())?
                 .into_any()
                 .unbind(),
             9 => {
                 let raw = self.batch.headers_raw(self.index);
                 decode_asgi_headers(py, raw)?.into_any().unbind()
             }
-            10 => {
-                let t = PyTuple::new(
+            10 => default_server_tuple(py)?.into_any(),
+            11 => match self.batch.peer_addr(self.index) {
+                Some(addr) => build_pytuple2(
                     py,
-                    [
-                        pyo3::intern!(py, "127.0.0.1").clone().into_any(),
-                        8000i32.into_pyobject(py)?.into_any(),
-                    ],
-                )?;
-                t.into_any().unbind()
-            }
-            11 => {
-                let (ip_obj, port_val): (Py<PyAny>, i32) = match self.batch.peer_addr(self.index) {
-                    Some(addr) => {
-                        let ip = addr.ip();
-                        let ip_py = if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-                            pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind()
-                        } else {
-                            PyString::new(py, &ip.to_string()).into_any().unbind()
-                        };
-                        (ip_py, i32::from(addr.port()))
-                    }
-                    None => (
-                        pyo3::intern!(py, "127.0.0.1").clone().into_any().unbind(),
-                        0,
-                    ),
-                };
-                let t = PyTuple::new(
-                    py,
-                    [
-                        ip_obj.bind(py).clone(),
-                        port_val.into_pyobject(py)?.into_any(),
-                    ],
-                )?;
-                t.into_any().unbind()
-            }
+                    format_ip_py(py, addr.ip())?.into_any(),
+                    i32::from(addr.port()).into_pyobject(py)?.into_any(),
+                )?
+                .unbind(),
+                None => default_client_tuple(py)?.into_any(),
+            },
             12 => match self.lifespan_state {
                 Some(ref shared) => shared.bind(py).copy()?.into_any().unbind(),
                 None => PyDict::new(py).into_any().unbind(),
@@ -502,10 +567,12 @@ impl AsgiScope {
         );
         let mut scope = Self::new(snapshot, 0, root_path.to_string());
         let decoded_path = percent_decode_utf8(path);
-        scope.set_cached(4, PyString::new(py, scheme).into_any().unbind());
+        scope.set_cached(4, wire_str(py, scheme.as_bytes())?.into_any().unbind());
         scope.set_cached(
             5,
-            PyString::new(py, decoded_path.as_ref()).into_any().unbind(),
+            intern_or_wire_path(py, decoded_path.as_ref())?
+                .into_any()
+                .unbind(),
         );
         scope.set_cached(6, PyBytes::new(py, path.as_bytes()).into_any().unbind());
         crate::request::new_gc_tracked(py, scope)
@@ -712,55 +779,111 @@ impl AsgiScope {
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
-        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(KNOWN_KEYS.len() + extra_len);
+        if self.deleted_known == INITIAL_UNSET_MASK && self.extras.is_none() {
+            let table = default_known_keys_py(py);
+            // SAFETY: `py` witnesses the attached GIL. `PyList_New(14)` allocates 14 NULL slots
+            // owned by `list`; each slot receives an incremented pointer from `table`.
+            return unsafe {
+                let list_ptr = ffi::PyList_New(14);
+                let list =
+                    Bound::from_owned_ptr_or_err(py, list_ptr)?.cast_into_unchecked::<PyList>();
+                for (idx, key) in table.iter().enumerate() {
+                    let ptr = key.as_ptr();
+                    ffi::Py_INCREF(ptr);
+                    ffi::PyList_SET_ITEM(list.as_ptr(), idx as ffi::Py_ssize_t, ptr);
+                }
+                Ok(list)
+            };
+        }
+        let mut live_known: SmallVec<[usize; 24]> = SmallVec::new();
         for idx in 0..KNOWN_KEYS.len() {
             if !self.is_known_deleted(idx) {
-                items.push(intern_known_key(py, idx).clone().into_any());
+                live_known.push(idx);
             }
         }
-        if let Some(ref extras) = self.extras {
-            for k in extras.keys() {
-                items.push(PyString::new(py, k).into_any());
+        let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
+        let total = live_known.len() + extra_len;
+        let known_len = live_known.len();
+        let mut extra_iter = self.extras.as_ref().map(|e| e.keys());
+        build_pylist_exact(py, total, |pos| {
+            if pos < known_len {
+                Ok(intern_known_key(py, live_known[pos]).clone().into_any())
+            } else {
+                let k = extra_iter
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("extra key count matches extras.len()");
+                Ok(PyString::new(py, k).into_any())
             }
-        }
-        PyList::new(py, &items)
+        })
     }
 
     fn values<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut items: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.__len__());
+        let mut live_known: SmallVec<[usize; 24]> = SmallVec::new();
         for idx in 0..KNOWN_KEYS.len() {
             if !self.is_known_deleted(idx) {
-                let v = self.get_known_value(py, idx)?;
-                items.push(v.into_bound(py));
+                live_known.push(idx);
             }
+        }
+        let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
+        let known_len = live_known.len();
+        let total = known_len + extra_len;
+        let mut vals: SmallVec<[Py<PyAny>; 24]> = SmallVec::with_capacity(total);
+        for &idx in &live_known {
+            vals.push(self.get_known_value(py, idx)?);
         }
         if let Some(ref extras) = self.extras {
             for v in extras.values() {
-                items.push(v.clone_ref(py).into_bound(py));
+                vals.push(v.clone_ref(py));
             }
         }
-        PyList::new(py, &items)
+        let mut drain = vals.into_iter();
+        build_pylist_exact(py, total, |_| {
+            Ok(drain
+                .next()
+                .expect("value count matches total")
+                .into_bound(py))
+        })
     }
 
     fn items<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let mut tuples: Vec<Bound<'py, PyAny>> = Vec::with_capacity(self.__len__());
+        let mut live_known: SmallVec<[usize; 24]> = SmallVec::new();
         for idx in 0..KNOWN_KEYS.len() {
             if !self.is_known_deleted(idx) {
-                let v = self.get_known_value(py, idx)?;
-                let key_obj = intern_known_key(py, idx).clone().into_any();
-                let t = PyTuple::new(py, [key_obj, v.into_bound(py)])?;
-                tuples.push(t.into_any());
+                live_known.push(idx);
             }
         }
-        if let Some(ref extras) = self.extras {
-            for (k, v) in extras {
-                let key_obj = PyString::new(py, k).into_any();
-                let t = PyTuple::new(py, [key_obj, v.clone_ref(py).into_bound(py)])?;
-                tuples.push(t.into_any());
-            }
+        let extra_len = self.extras.as_ref().map_or(0, HashMap::len);
+        let known_len = live_known.len();
+        let total = known_len + extra_len;
+        let mut known_vals: SmallVec<[Py<PyAny>; 24]> = SmallVec::with_capacity(known_len);
+        for &idx in &live_known {
+            known_vals.push(self.get_known_value(py, idx)?);
         }
-        PyList::new(py, &tuples)
+        let mut known_drain = known_vals.into_iter();
+        let mut extra_iter = self.extras.as_ref().map(|e| e.iter());
+        let table = default_known_keys_py(py);
+        build_pylist_exact(py, total, |pos| {
+            if pos < known_len {
+                let idx = live_known[pos];
+                let key_obj = if idx < table.len() {
+                    table[idx].bind(py).clone().into_any()
+                } else {
+                    intern_known_key(py, idx).clone().into_any()
+                };
+                let val_obj = known_drain
+                    .next()
+                    .expect("known value count matches live_known")
+                    .into_bound(py);
+                build_pytuple2(py, key_obj, val_obj)
+            } else {
+                let (k, v) = extra_iter
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("extra pair count matches extras.len()");
+                build_pytuple2(py, PyString::new(py, k).into_any(), v.bind(py).clone())
+            }
+        })
     }
 
     #[pyo3(signature = (other=None, /, **kwargs))]
@@ -808,15 +931,32 @@ impl AsgiScope {
 
     fn copy<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
+        let table = default_known_keys_py(py);
         for idx in 0..KNOWN_KEYS.len() {
             if !self.is_known_deleted(idx) {
                 let v = self.get_known_value(py, idx)?;
-                d.set_item(intern_known_key(py, idx), v)?;
+                let key_ptr = if idx < table.len() {
+                    table[idx].as_ptr()
+                } else {
+                    intern_known_key(py, idx).as_ptr()
+                };
+                // SAFETY: `py` witnesses the attached GIL; `d`, `key_ptr`, and `v` are valid
+                // non-null `PyObject*` pointers kept alive across `PyDict_SetItem`.
+                let rc = unsafe { ffi::PyDict_SetItem(d.as_ptr(), key_ptr, v.as_ptr()) };
+                if rc < 0 {
+                    return Err(PyErr::fetch(py));
+                }
             }
         }
         if let Some(ref extras) = self.extras {
             for (k, v) in extras {
-                d.set_item(PyString::new(py, k), v.clone_ref(py))?;
+                let key_obj = PyString::new(py, k);
+                // SAFETY: `py` witnesses the attached GIL; `d`, `key_obj`, and `v` are valid
+                // non-null `PyObject*` pointers kept alive across `PyDict_SetItem`.
+                let rc = unsafe { ffi::PyDict_SetItem(d.as_ptr(), key_obj.as_ptr(), v.as_ptr()) };
+                if rc < 0 {
+                    return Err(PyErr::fetch(py));
+                }
             }
         }
         Ok(d)
@@ -905,7 +1045,7 @@ impl AsgiScopeIterator {
     }
 }
 
-fn unpack_update_pair(item: &Bound<'_, PyAny>) -> PyResult<(String, Py<PyAny>)> {
+pub(crate) fn unpack_update_pair(item: &Bound<'_, PyAny>) -> PyResult<(String, Py<PyAny>)> {
     if let Ok(t) = item.cast::<PyTuple>() {
         if t.len() != 2 {
             return Err(PyValueError::new_err(format!(

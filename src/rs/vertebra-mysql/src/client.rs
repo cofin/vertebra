@@ -12,7 +12,10 @@ use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOp
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyList, PyString};
+use pyo3::types::{
+    PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyList, PyString, PyTime,
+    PyTimeAccess, PyTzInfoAccess,
+};
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::lease_guard::LeaseGuard;
@@ -57,7 +60,7 @@ pub enum DecodedCell {
     Time(bool, u32, u32, u32, u32, u32),
 }
 
-struct MysqlPyTypes {
+pub(crate) struct MysqlPyTypes {
     decimal: Py<PyAny>,
     date: Py<PyAny>,
     datetime: Py<PyAny>,
@@ -70,7 +73,7 @@ struct MysqlPyTypes {
 
 static MYSQL_PY_TYPES: PyOnceLock<MysqlPyTypes> = PyOnceLock::new();
 
-fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> {
+pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> {
     MYSQL_PY_TYPES.get_or_try_init(py, || {
         let dec_cls = py.import("decimal")?.getattr("Decimal")?.unbind();
         let dt_mod = py.import("datetime")?;
@@ -101,6 +104,15 @@ fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> {
 
 impl DecodedCell {
     pub fn into_py_any(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let types = mysql_py_types(py)?;
+        self.into_py_any_with_types(py, types)
+    }
+
+    pub(crate) fn into_py_any_with_types(
+        self,
+        py: Python<'_>,
+        types: &MysqlPyTypes,
+    ) -> PyResult<Py<PyAny>> {
         match self {
             Self::Null => Ok(py.None()),
             Self::Bool(b) => Ok(PyBool::new(py, b).to_owned().into_any().unbind()),
@@ -109,32 +121,22 @@ impl DecodedCell {
             Self::Float(f) => Ok(PyFloat::new(py, f).into_any().unbind()),
             Self::Text(s) => Ok(PyString::new(py, &s).into_any().unbind()),
             Self::Bytes(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
-            Self::Decimal(s) => {
-                let types = mysql_py_types(py)?;
-                Ok(types.decimal.bind(py).call1((s.as_str(),))?.unbind())
-            }
+            Self::Decimal(s) => Ok(types.decimal.bind(py).call1((s.as_str(),))?.unbind()),
             Self::Json(s) => {
-                if let Some(ref decoder) = mysql_py_types(py)?.decode_json
+                if let Some(ref decoder) = types.decode_json
                     && let Ok(val) = decoder.bind(py).call1((s.as_str(),))
                 {
                     return Ok(val.unbind());
                 }
                 Ok(PyString::new(py, &s).into_any().unbind())
             }
-            Self::Date(y, m, d) => {
-                let types = mysql_py_types(py)?;
-                Ok(types.date.bind(py).call1((y, m, d))?.unbind())
-            }
-            Self::DateTime(y, m, d, hh, mm, ss, us) => {
-                let types = mysql_py_types(py)?;
-                Ok(types
-                    .datetime
-                    .bind(py)
-                    .call1((y, m, d, hh, mm, ss, us, types.timezone_utc.bind(py)))?
-                    .unbind())
-            }
+            Self::Date(y, m, d) => Ok(types.date.bind(py).call1((y, m, d))?.unbind()),
+            Self::DateTime(y, m, d, hh, mm, ss, us) => Ok(types
+                .datetime
+                .bind(py)
+                .call1((y, m, d, hh, mm, ss, us, types.timezone_utc.bind(py)))?
+                .unbind()),
             Self::Time(is_neg, days, hours, minutes, seconds, micros) => {
-                let types = mysql_py_types(py)?;
                 if is_neg || days > 0 || hours >= 24 {
                     let total_secs = (days as i64) * 86_400
                         + (hours as i64) * 3_600
@@ -169,6 +171,7 @@ pub struct DecodedResultSet {
 
 impl DecodedResultSet {
     pub fn rows_to_py_dicts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let types = mysql_py_types(py)?;
         let keys: Vec<Bound<'_, PyString>> = self
             .columns
             .iter()
@@ -178,7 +181,7 @@ impl DecodedResultSet {
         for row in &self.rows {
             let dict = PyDict::new(py);
             for (key, cell) in keys.iter().zip(row.iter()) {
-                dict.set_item(key, cell.clone().into_py_any(py)?)?;
+                dict.set_item(key, cell.clone().into_py_any_with_types(py, types)?)?;
             }
             dicts.push(dict);
         }
@@ -329,6 +332,50 @@ pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLErr
     }
     if let Ok(b) = val.extract::<Vec<u8>>() {
         return Ok(Value::Bytes(b));
+    }
+    if let Ok(dt) = val.cast::<PyDateTime>() {
+        let dt_bound = if dt.get_tzinfo().is_some()
+            && let Ok(types) = mysql_py_types(val.py())
+            && let Ok(converted) = val.call_method1(
+                pyo3::intern!(val.py(), "astimezone"),
+                (types.timezone_utc.bind(val.py()),),
+            ) {
+            converted
+        } else {
+            val.clone()
+        };
+        if let Ok(dt_c) = dt_bound.cast::<PyDateTime>() {
+            return Ok(Value::Date(
+                u16::try_from(dt_c.get_year()).unwrap_or(1970),
+                dt_c.get_month(),
+                dt_c.get_day(),
+                dt_c.get_hour(),
+                dt_c.get_minute(),
+                dt_c.get_second(),
+                dt_c.get_microsecond(),
+            ));
+        }
+    }
+    if let Ok(d) = val.cast::<PyDate>() {
+        return Ok(Value::Date(
+            u16::try_from(d.get_year()).unwrap_or(1970),
+            d.get_month(),
+            d.get_day(),
+            0,
+            0,
+            0,
+            0,
+        ));
+    }
+    if let Ok(t) = val.cast::<PyTime>() {
+        return Ok(Value::Time(
+            false,
+            0,
+            t.get_hour(),
+            t.get_minute(),
+            t.get_second(),
+            t.get_microsecond(),
+        ));
     }
     if type_name == "datetime" {
         let dt_val = if let Ok(tz) = val.getattr("tzinfo")
@@ -1400,16 +1447,7 @@ fn extract_mysql_bulk_input(
             columns,
         });
     }
-    if let Ok(b) = source.cast::<PyBytes>() {
-        let input = decode_arrow_ipc_to_ffi_input(b.as_bytes())?;
-        return Ok(MysqlBulkInput::Arrow { input, columns });
-    }
-    if let Ok(ba) = source.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = vertebra_db::py_bytes::copy_bytes_like(source) {
         let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
         return Ok(MysqlBulkInput::Arrow { input, columns });
     }

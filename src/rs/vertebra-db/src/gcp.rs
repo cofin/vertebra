@@ -45,33 +45,17 @@ pub enum StrictTlsConfigError {
 pub fn build_strict_tls_config(
     ca_pem: Option<&[u8]>,
 ) -> Result<rustls::ClientConfig, StrictTlsConfigError> {
-    install_rustls_provider();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(pem) = ca_pem {
-        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut std::io::BufReader::new(pem))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| StrictTlsConfigError::InvalidCaPem(e.to_string()))?;
-        if certs.is_empty() {
-            return Err(StrictTlsConfigError::InvalidCaPem(
-                "no PEM certificate blocks found".to_owned(),
-            ));
+    let mut opts =
+        vertebra_core::tls::TlsClientConfigOptions::new(vertebra_core::TlsProfile::Strict);
+    opts.ca_pem = ca_pem;
+    opts.ca_root_mode = vertebra_core::tls::CaRootMode::Extend;
+    opts.strict_ca_pem = false;
+    vertebra_core::tls::build_rustls_client_config(&opts).map_err(|err| match err {
+        vertebra_core::tls::TlsClientConfigError::InvalidCaPem(msg) => {
+            StrictTlsConfigError::InvalidCaPem(msg)
         }
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(StrictTlsConfigError::InvalidCaPem(
-                "no valid X.509 certificates found".to_owned(),
-            ));
-        }
-    }
-    let provider = std::sync::Arc::new(vertebra_core::TlsProfile::Strict.crypto_provider());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(vertebra_core::TlsProfile::Strict.protocol_versions())
-        .map_err(|e| StrictTlsConfigError::Profile(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(tls_config)
+        other => StrictTlsConfigError::Profile(other.to_string()),
+    })
 }
 
 /// Return the canonical uppercase gRPC status name for `code` (`0..=16`), or `"UNKNOWN"`.

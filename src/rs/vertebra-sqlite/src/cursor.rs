@@ -10,6 +10,8 @@ use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
+use vertebra_db::py_cursor::build_description_7tuple;
+use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
 use crate::client::{SQLITE_COMPLETION_DRAINER_ATTR, extract_params_sequence};
 use crate::errors::SqliteClientError;
@@ -112,13 +114,15 @@ impl CursorState {
 }
 
 fn cursor_state_err(py: Python<'_>, err: CursorStateError) -> PyErr {
-    let programming = |message: &str| SqliteClientError::programming_with_state(message, None);
-    let client_err = match err {
-        CursorStateError::Closed => SqliteClientError::InvalidInput("cursor is closed".to_string()),
-        CursorStateError::InvalidArraysize => programming("arraysize must be at least 1"),
-        CursorStateError::NegativeFetchSize => programming("fetchmany size must not be negative"),
-    };
-    client_err.into_py_err(py)
+    match err {
+        CursorStateError::Closed => cursor_interface_err(py, "cursor is closed"),
+        CursorStateError::InvalidArraysize => {
+            cursor_programming_err(py, "arraysize must be at least 1")
+        }
+        CursorStateError::NegativeFetchSize => {
+            cursor_programming_err(py, "fetchmany size must not be negative")
+        }
+    }
 }
 
 fn row_to_py_tuple<'py>(py: Python<'py>, row: Vec<SqliteValue>) -> PyResult<Bound<'py, PyTuple>> {
@@ -136,26 +140,8 @@ pub(crate) fn rows_to_py_list<'py>(
     PyList::new(py, tuples)
 }
 
-fn description_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound<'py, PyTuple>> {
-    let entries = columns
-        .iter()
-        .map(|name| {
-            let name_obj = name.as_str().into_pyobject(py)?.into_any().unbind();
-            PyTuple::new(
-                py,
-                [
-                    name_obj,
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                    py.None(),
-                ],
-            )
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    PyTuple::new(py, entries)
+fn description_tuple(py: Python<'_>, columns: &[String]) -> PyResult<Py<PyTuple>> {
+    build_description_7tuple(py, columns.iter().map(|name| (name.as_str(), None, None)))
 }
 
 /// Execution gate lock whose guard can cross the `py.detach` boundary without `unsafe`.
@@ -287,7 +273,7 @@ macro_rules! impl_sqlite_cursor_methods {
                         None => return Ok(None),
                     }
                 };
-                let built = description_tuple(py, &columns)?.unbind();
+                let built = description_tuple(py, &columns)?;
                 let mut state = self.state.lock();
                 if let Some(cached) = &state.description {
                     return Ok(Some(cached.clone_ref(py)));
@@ -471,10 +457,7 @@ impl AsyncSQLiteCursor {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(
-                SqliteClientError::InvalidInput("cursor is already executing".to_string())
-                    .into_py_err(py),
-            );
+            return Err(cursor_interface_err(py, "cursor is already executing"));
         }
         Ok(ExecutingGuard {
             state: Arc::clone(&self.state),

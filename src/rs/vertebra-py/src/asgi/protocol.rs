@@ -102,9 +102,7 @@ pub(crate) fn create_loop_future<'py>(
     if let Some(lp) = cached_loop {
         lp.bind(py).call_method0(pyo3::intern!(py, "create_future"))
     } else {
-        py.import(pyo3::intern!(py, "asyncio"))?
-            .call_method0(pyo3::intern!(py, "get_running_loop"))?
-            .call_method0(pyo3::intern!(py, "create_future"))
+        super::batch::asyncio_get_running_loop(py)?.call_method0(pyo3::intern!(py, "create_future"))
     }
 }
 

@@ -123,6 +123,8 @@ impl Supervisor {
         )]
         let mut respawned_workers = Vec::new();
 
+        #[cfg(any(unix, windows))]
+        let mut to_respawn = Vec::new();
         {
             let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
             let lifecycles = factory_lock.lifecycles_mut();
@@ -143,25 +145,43 @@ impl Supervisor {
                     if !lifecycle.circuit_breaker_tripped() {
                         info!(worker_id = lifecycle.worker_id, "respawning worker");
                         #[cfg(any(unix, windows))]
-                        match lifecycle.respawn() {
-                            Ok(()) => {
-                                respawned_workers
-                                    .push((lifecycle.worker_id, Arc::clone(&lifecycle.ring_pair)));
-                            }
-                            Err(e) => {
-                                error!(
-                                    worker_id = lifecycle.worker_id,
-                                    error = %e,
-                                    "failed to respawn worker"
-                                );
-                            }
-                        }
+                        to_respawn.push((lifecycle.worker_id, lifecycle.prepare_respawn()));
                     } else {
                         error!(
                             worker_id = lifecycle.worker_id,
                             "circuit breaker tripped for worker, marking dead"
                         );
                         lifecycle.state = WorkerHealth::Dead;
+                    }
+                }
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        if !to_respawn.is_empty() {
+            let mut spawned = Vec::with_capacity(to_respawn.len());
+            for (worker_id, mut cmd) in to_respawn {
+                match cmd.spawn() {
+                    Ok(child) => spawned.push((worker_id, child)),
+                    Err(e) => {
+                        error!(
+                            worker_id,
+                            error = %e,
+                            "failed to respawn worker"
+                        );
+                    }
+                }
+            }
+            if !spawned.is_empty() {
+                let mut factory_lock = factory.lock().unwrap_or_else(PoisonError::into_inner);
+                let lifecycles = factory_lock.lifecycles_mut();
+                for (worker_id, child) in spawned {
+                    if let Some(lifecycle) =
+                        lifecycles.iter_mut().find(|l| l.worker_id == worker_id)
+                    {
+                        lifecycle.finish_respawn(child);
+                        respawned_workers
+                            .push((lifecycle.worker_id, Arc::clone(&lifecycle.ring_pair)));
                     }
                 }
             }

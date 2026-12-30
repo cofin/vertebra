@@ -447,7 +447,10 @@ fn check_mp_integers(mut raw: &[u8]) -> Result<(), String> {
             continue;
         }
         let mut tokens = serde_json::Deserializer::from_slice(raw).into_iter::<&RawValue>();
-        let token = tokens.next().unwrap().map_err(|e| e.to_string())?.get();
+        let Some(next) = tokens.next() else {
+            break;
+        };
+        let token = next.map_err(|e| e.to_string())?.get();
         if byte != b'"'
             && token.len() >= 20
             && !token.contains(['.', 'e', 'E'])

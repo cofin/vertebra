@@ -91,9 +91,7 @@ fn resolve_running_loop_opt<'py>(
     if let Some(lp) = cached {
         Some(lp.into_bound(py))
     } else {
-        py.import(pyo3::intern!(py, "asyncio"))
-            .and_then(|m| m.call_method0(pyo3::intern!(py, "get_running_loop")))
-            .ok()
+        crate::asgi::batch::asyncio_get_running_loop(py).ok()
     }
 }
 
@@ -1057,16 +1055,24 @@ impl RsgiHttpProtocol {
     }
 }
 
-#[pyclass(name = "_RsgiBatchLoopCallback", frozen, immutable_type)]
-struct RsgiBatchLoopCallback {
+struct RsgiBatchLoopState {
     app: Py<PyAny>,
-    targets: BatchTargets,
     loop_obj: Py<PyAny>,
-    root_path: String,
-    scheme: String,
-    server: String,
-    client: String,
     done: Option<Py<PyAny>>,
+}
+
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(name = "_RsgiBatchLoopCallback", frozen, freelist = 64, immutable_type)
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(name = "_RsgiBatchLoopCallback", frozen, immutable_type)
+)]
+struct RsgiBatchLoopCallback {
+    targets: BatchTargets,
+    meta: Arc<RsgiServerMeta>,
+    state: Mutex<Option<RsgiBatchLoopState>>,
     pending_count: AtomicBool,
 }
 
@@ -1082,40 +1088,58 @@ impl Drop for RsgiBatchLoopCallback {
 impl RsgiBatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
         let _release = QueuedBatchRelease(&self.pending_count);
-        let collect_spawned = self.done.is_some();
+        let Some(st) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(());
+        };
+        let collect_spawned = st.done.is_some();
         let res = drive_rsgi_targets_inline(
             py,
-            self.app.bind(py),
+            st.app.bind(py),
             &self.targets,
-            Some(self.loop_obj.bind(py)),
+            Some(st.loop_obj.bind(py)),
             collect_spawned,
-            &self.root_path,
-            &self.scheme,
-            &self.server,
-            &self.client,
+            Arc::clone(&self.meta),
         );
-        if let Some(ref done) = self.done {
+        if let Some(ref done) = st.done {
             return complete_batch_future(py, done.bind(py), res);
         }
         let _ = res?;
         Ok(())
     }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.state.try_lock()
+            && let Some(ref st) = *guard
+        {
+            visit.call(&st.app)?;
+            visit.call(&st.loop_obj)?;
+            visit.call(&st.done)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(st);
+    }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Flat internal batch driver mirrors drive_rsgi_batch arguments without wrapper allocation"
-)]
 fn drive_rsgi_targets_inline<'py>(
     py: Python<'py>,
     app: &Bound<'py, PyAny>,
     targets: &BatchTargets,
     active_loop: Option<&Bound<'py, PyAny>>,
     collect_spawned: bool,
-    root_path: &str,
-    scheme: &str,
-    server: &str,
-    client: &str,
+    shared_meta: Arc<RsgiServerMeta>,
 ) -> PyResult<(usize, Vec<Bound<'py, PyAny>>)> {
     if targets.is_empty() {
         return Ok((0, Vec::new()));
@@ -1125,14 +1149,6 @@ fn drive_rsgi_targets_inline<'py>(
         Ok(rsgi_fn) => rsgi_fn,
         Err(_) => app.clone(),
     };
-    let normalized_root = root_path.trim_end_matches('/');
-    let shared_meta = Arc::new(RsgiServerMeta::new(
-        "http",
-        scheme,
-        server,
-        client,
-        normalized_root,
-    ));
     let loop_py_opt = active_loop.map(|l| l.clone().unbind());
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(targets.len());
     let mut spawned_tasks: Vec<Bound<'py, PyAny>> = Vec::new();
@@ -1264,23 +1280,29 @@ pub fn drive_rsgi_batch(
         return Ok(0);
     }
 
+    let shared_meta = Arc::new(RsgiServerMeta::new(
+        "http",
+        scheme,
+        server,
+        client,
+        root_path.trim_end_matches('/'),
+    ));
     match classify_loop_mode(py, loop_obj)? {
         LoopExecutionMode::Inline {
             active_loop: Some(lp),
             drive_until_complete: true,
         } => {
             let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
-            let cb = Bound::new(
+            let cb = crate::request::new_gc_tracked(
                 py,
                 RsgiBatchLoopCallback {
-                    app: app.clone().unbind(),
                     targets,
-                    loop_obj: lp.clone().unbind(),
-                    root_path: root_path.to_string(),
-                    scheme: scheme.to_string(),
-                    server: server.to_string(),
-                    client: client.to_string(),
-                    done: Some(done.clone().unbind()),
+                    meta: shared_meta,
+                    state: Mutex::new(Some(RsgiBatchLoopState {
+                        app: app.clone().unbind(),
+                        loop_obj: lp.clone().unbind(),
+                        done: Some(done.clone().unbind()),
+                    })),
                     pending_count: AtomicBool::new(false),
                 },
             )?;
@@ -1293,29 +1315,26 @@ pub fn drive_rsgi_batch(
                 &targets,
                 active_loop.as_ref(),
                 false,
-                root_path,
-                scheme,
-                server,
-                client,
+                shared_meta,
             )?;
             Ok(completed)
         }
         LoopExecutionMode::CrossThread(lp) => {
             increment_active_request_tasks();
-            let cb = Py::new(
+            let cb = crate::request::new_gc_tracked(
                 py,
                 RsgiBatchLoopCallback {
-                    app: app.clone().unbind(),
                     targets,
-                    loop_obj: lp.clone().unbind(),
-                    root_path: root_path.to_string(),
-                    scheme: scheme.to_string(),
-                    server: server.to_string(),
-                    client: client.to_string(),
-                    done: None,
+                    meta: shared_meta,
+                    state: Mutex::new(Some(RsgiBatchLoopState {
+                        app: app.clone().unbind(),
+                        loop_obj: lp.clone().unbind(),
+                        done: None,
+                    })),
                     pending_count: AtomicBool::new(true),
                 },
-            )?;
+            )?
+            .unbind();
             lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
             Ok(0)
         }
@@ -1418,9 +1437,12 @@ mod tests {
             );
             let scope = RsgiScope::from_batch_with_meta(&plain_snap, 0, Arc::clone(&meta));
             assert_eq!(scope.server(py).to_str().unwrap(), "api.internal:9000");
-            assert_eq!(scope.client(py).to_str().unwrap(), "10.0.0.5:41234");
-            assert_eq!(scope.root_path(py).to_str().unwrap(), "/v2");
-            assert_eq!(scope.path(py).to_str().unwrap(), "/items");
+            assert_eq!(
+                scope.client(py).unwrap().to_str().unwrap(),
+                "10.0.0.5:41234"
+            );
+            assert_eq!(scope.root_path(py).unwrap().to_str().unwrap(), "/v2");
+            assert_eq!(scope.path(py).unwrap().to_str().unwrap(), "/items");
             assert_eq!(scope.scheme(py).to_str().unwrap(), "http");
 
             let mut writer = vertebra_core::transport::ShmBatchWriter {
@@ -1451,7 +1473,81 @@ mod tests {
             let tls_snap = BatchSnapshot::deserialize_from(&raw).expect("tls snap");
             let tls_scope = RsgiScope::from_batch_with_meta(&tls_snap, 0, meta);
             assert_eq!(tls_scope.scheme(py).to_str().unwrap(), "https");
-            assert_eq!(tls_scope.path(py).to_str().unwrap(), "/secure");
+            assert_eq!(tls_scope.path(py).unwrap().to_str().unwrap(), "/secure");
+        });
+    }
+
+    #[test]
+    fn rsgi_batch_loop_callback_freelist_tracks_and_collects_cycles() {
+        Python::attach(|py| {
+            let gc = py.import("gc").unwrap();
+            let weakref = py.import("weakref").unwrap();
+            let snap =
+                crate::request::SyntheticRequest::build("GET", "/", None, b"", b"", 1, 1, "1.1");
+            let meta = Arc::new(RsgiServerMeta::new(
+                "http",
+                "http",
+                "127.0.0.1:8000",
+                "127.0.0.1:0",
+                "",
+            ));
+
+            for _ in 0..72 {
+                let d = pyo3::types::PyDict::new(py).into_any().unbind();
+                let cb = crate::request::new_gc_tracked(
+                    py,
+                    RsgiBatchLoopCallback {
+                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                        meta: Arc::clone(&meta),
+                        state: Mutex::new(Some(RsgiBatchLoopState {
+                            app: d.clone_ref(py),
+                            loop_obj: d,
+                            done: None,
+                        })),
+                        pending_count: AtomicBool::new(false),
+                    },
+                )
+                .unwrap();
+                drop(cb);
+            }
+
+            let mut refs = Vec::new();
+            let holder_cls = py.eval(c"type('Holder', (), {})", None, None).unwrap();
+            for _ in 0..72 {
+                let holder = holder_cls.call0().unwrap();
+                let cb = crate::request::new_gc_tracked(
+                    py,
+                    RsgiBatchLoopCallback {
+                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                        meta: Arc::clone(&meta),
+                        state: Mutex::new(Some(RsgiBatchLoopState {
+                            app: holder.clone().unbind(),
+                            loop_obj: holder.clone().unbind(),
+                            done: None,
+                        })),
+                        pending_count: AtomicBool::new(false),
+                    },
+                )
+                .unwrap();
+                assert!(
+                    gc.call_method1("is_tracked", (&cb,))
+                        .unwrap()
+                        .is_truthy()
+                        .unwrap()
+                );
+                holder.setattr("cb", &cb).unwrap();
+                refs.push(weakref.call_method1("ref", (&holder,)).unwrap().unbind());
+                drop(cb);
+                drop(holder);
+            }
+
+            gc.call_method0("collect").unwrap();
+            for wr in refs {
+                assert!(
+                    wr.bind(py).call0().unwrap().is_none(),
+                    "RSGI callback cycle leaked"
+                );
+            }
         });
     }
 

@@ -1,7 +1,9 @@
 //! Protocol-level prepared statement cache and pooler capability negotiation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::str::FromStr;
+
+use rustc_hash::FxHashMap;
 
 use crate::errors::PostgresError;
 use crate::extended::PreparedDescription;
@@ -200,7 +202,7 @@ pub struct StatementCache {
     schema_generation: u64,
     next_statement_id: u64,
     slots: Vec<LruSlot>,
-    index: HashMap<StatementKey, usize>,
+    index: FxHashMap<StatementKey, usize>,
     head: Option<usize>,
     tail: Option<usize>,
     free: Option<usize>,
@@ -215,7 +217,7 @@ impl StatementCache {
             schema_generation: 1,
             next_statement_id: 1,
             slots: Vec::new(),
-            index: HashMap::new(),
+            index: FxHashMap::default(),
             head: None,
             tail: None,
             free: None,

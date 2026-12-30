@@ -60,24 +60,24 @@ fn scalar_to_mysql_value(scalar: &DbRpcScalar) -> Value {
     }
 }
 
-fn mysql_cell_to_scalar(cell: &DecodedCell) -> DbRpcScalar {
+fn mysql_cell_to_scalar(cell: DecodedCell) -> DbRpcScalar {
     match cell {
         DecodedCell::Null => DbRpcScalar::Null,
-        DecodedCell::Bool(b) => DbRpcScalar::Bool(*b),
-        DecodedCell::Int(v) => DbRpcScalar::Int(*v),
-        DecodedCell::UInt(v) => DbRpcScalar::UInt(*v),
-        DecodedCell::Float(v) => DbRpcScalar::Float(*v),
+        DecodedCell::Bool(b) => DbRpcScalar::Bool(b),
+        DecodedCell::Int(v) => DbRpcScalar::Int(v),
+        DecodedCell::UInt(v) => DbRpcScalar::UInt(v),
+        DecodedCell::Float(v) => DbRpcScalar::Float(v),
         DecodedCell::Text(s) | DecodedCell::Decimal(s) | DecodedCell::Json(s) => {
-            DbRpcScalar::Str(s.clone())
+            DbRpcScalar::Str(s)
         }
-        DecodedCell::Bytes(b) => DbRpcScalar::Bytes(b.clone()),
+        DecodedCell::Bytes(b) => DbRpcScalar::Bytes(b),
         DecodedCell::Date(y, m, d) => DbRpcScalar::Str(format!("{y:04}-{m:02}-{d:02}")),
         DecodedCell::DateTime(y, m, d, hh, mm, ss, us) => DbRpcScalar::Str(format!(
             "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{us:06}Z"
         )),
         DecodedCell::Time(is_neg, days, hh, mm, ss, us) => {
-            let sign = if *is_neg { "-" } else { "" };
-            let total_hours = u64::from(*days) * 24 + u64::from(*hh);
+            let sign = if is_neg { "-" } else { "" };
+            let total_hours = u64::from(days) * 24 + u64::from(hh);
             DbRpcScalar::Str(format!("{sign}{total_hours:02}:{mm:02}:{ss:02}.{us:06}"))
         }
     }
@@ -113,8 +113,8 @@ fn mysql_result_set_to_outcome(rs: DecodedResultSet) -> BrokerExecOutcome {
         let columns = rs.columns.into_iter().map(|(n, _)| n).collect();
         let rows = rs
             .rows
-            .iter()
-            .map(|row| row.iter().map(mysql_cell_to_scalar).collect())
+            .into_iter()
+            .map(|row| row.into_iter().map(mysql_cell_to_scalar).collect())
             .collect();
         BrokerExecOutcome::Rows {
             rowcount: i64::try_from(rs.affected_rows).unwrap_or(i64::MAX),

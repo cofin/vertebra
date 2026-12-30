@@ -1,11 +1,12 @@
 //! TypeScript `tsconfig.json` JSONC parsing and `paths`/`baseUrl` resolution.
 
 use super::{
-    anchor_target, is_relative_specifier, is_safe_relative_subpath, is_within_root,
-    match_single_wildcard, probe_module_path, substitute_wildcard,
+    anchor_target, is_relative_specifier, is_safe_relative_subpath, match_single_wildcard,
+    probe_canonical_within_root, probe_module_path, substitute_wildcard,
 };
+use crate::npm::strip_jsonc;
+use rustc_hash::FxHashMap;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,7 +25,7 @@ pub(super) enum CachedTsConfig {
 
 pub(super) fn load_cached_tsconfig(
     dir: &Path,
-    cache: &mut HashMap<PathBuf, CachedTsConfig>,
+    cache: &mut FxHashMap<PathBuf, CachedTsConfig>,
 ) -> Option<Option<Rc<ParsedTsConfig>>> {
     if let Some(entry) = cache.get(dir) {
         return match entry {
@@ -119,7 +120,7 @@ pub(super) fn resolve_from_parsed_tsconfig(
                 };
                 let candidate = anchor_target(&config.base_dir, &substituted);
                 if let Some(found) = probe_module_path(&candidate)
-                    && project_root.is_none_or(|root| is_within_root(&found, root))
+                    && project_root.is_none_or(|root| probe_canonical_within_root(&found, root))
                 {
                     return Some(found);
                 }
@@ -132,114 +133,10 @@ pub(super) fn resolve_from_parsed_tsconfig(
         && !Path::new(specifier).is_absolute()
         && is_safe_relative_subpath(specifier)
         && let Some(found) = probe_module_path(&config.base_dir.join(specifier))
-        && project_root.is_none_or(|root| is_within_root(&found, root))
+        && project_root.is_none_or(|root| probe_canonical_within_root(&found, root))
     {
         return Some(found);
     }
 
     None
-}
-
-fn strip_jsonc(input: &str) -> String {
-    let mut without_comments = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if in_string {
-            let ch = input[i..].chars().next().expect("valid utf8 boundary");
-            without_comments.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && i < len {
-                let escaped = input[i..].chars().next().expect("valid utf8 boundary");
-                without_comments.push(escaped);
-                i += escaped.len_utf8();
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            without_comments.push('"');
-            i += 1;
-        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    without_comments.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(len);
-        } else {
-            let ch = input[i..].chars().next().expect("valid utf8 boundary");
-            without_comments.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-
-    let mut result = String::with_capacity(without_comments.len());
-    let clean_bytes = without_comments.as_bytes();
-    let clean_len = clean_bytes.len();
-    let mut j = 0usize;
-    in_string = false;
-
-    while j < clean_len {
-        let b = clean_bytes[j];
-        if in_string {
-            let ch = without_comments[j..]
-                .chars()
-                .next()
-                .expect("valid utf8 boundary");
-            result.push(ch);
-            j += ch.len_utf8();
-            if b == b'\\' && j < clean_len {
-                let escaped = without_comments[j..]
-                    .chars()
-                    .next()
-                    .expect("valid utf8 boundary");
-                result.push(escaped);
-                j += escaped.len_utf8();
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            result.push('"');
-            j += 1;
-        } else if b == b',' {
-            let mut k = j + 1;
-            while k < clean_len && clean_bytes[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k < clean_len && matches!(clean_bytes[k], b'}' | b']') {
-                j += 1;
-            } else {
-                result.push(',');
-                j += 1;
-            }
-        } else {
-            let ch = without_comments[j..]
-                .chars()
-                .next()
-                .expect("valid utf8 boundary");
-            result.push(ch);
-            j += ch.len_utf8();
-        }
-    }
-
-    result
 }

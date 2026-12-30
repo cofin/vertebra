@@ -64,6 +64,29 @@ pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     buf.extend_from_slice(&value[..value_len]);
 }
 
+/// Encode headers from an arbitrary iterator into the compact binary format without an
+/// intermediate `Vec` of owned header pairs.
+///
+/// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
+pub fn encode_headers_compact_iter<I, K, V>(headers: I) -> Vec<u8>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<[u8]>,
+    V: AsRef<[u8]>,
+{
+    let iter = headers.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut buf = if lower == 0 {
+        Vec::new()
+    } else {
+        Vec::with_capacity(lower.saturating_mul(32))
+    };
+    for (name, value) in iter {
+        push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
+    }
+    buf
+}
+
 /// Encode headers into the compact binary format.
 ///
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`

@@ -107,7 +107,10 @@ pub fn standard_method_tag(method: &str) -> u8 {
 #[inline]
 pub fn handler_id(method: &str, path: &str) -> HandlerId {
     let mut h = FnvHasher::default();
-    method.to_ascii_uppercase().hash(&mut h);
+    for b in method.bytes() {
+        h.write_u8(b.to_ascii_uppercase());
+    }
+    h.write_u8(0xff);
     b' '.hash(&mut h);
     path.hash(&mut h);
     h.finish()
@@ -1605,6 +1608,23 @@ mod tests {
                 assert_eq!(allowed, vec!["GET", "QUERY"]);
             }
             other => panic!("expected MethodNotAllowed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_handler_id_matches_uppercase_fnv1a_framing() {
+        for (method, path) in [
+            ("get", "/items/{id}"),
+            ("GET", "/items/{id}"),
+            ("post", "/"),
+            ("pAtCh", "/v1/users"),
+            ("custom-verb", "/dav/{item}"),
+        ] {
+            let mut expected = FnvHasher::default();
+            method.to_ascii_uppercase().hash(&mut expected);
+            b' '.hash(&mut expected);
+            path.hash(&mut expected);
+            assert_eq!(handler_id(method, path), expected.finish());
         }
     }
 }

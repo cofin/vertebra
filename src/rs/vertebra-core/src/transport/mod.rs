@@ -4,8 +4,8 @@ pub mod ring_pair;
 mod snapshot;
 
 pub use headers::{
-    compact_pair_len, decode_headers_raw, encode_headers_compact, encode_path_params,
-    fast_utf8_str, iter_raw_headers, push_compact_pair,
+    compact_pair_len, decode_headers_raw, encode_headers_compact, encode_headers_compact_iter,
+    encode_path_params, fast_utf8_str, iter_raw_headers, push_compact_pair,
 };
 pub use node::{
     InProcessRequest, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, NODE_FLAG_TLS, PEER_ADDR_V4_LEN,

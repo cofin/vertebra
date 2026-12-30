@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use arrow_schema::DataType;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 
 use vertebra_db::arrow_ffi::ArrowFfiInput;
+use vertebra_db::py_cursor::PlanLruCache;
 
 use crate::arrow_bridge::{
     ArrowResultPayload, execute_load_from_arrow, execute_load_from_arrow_input,
@@ -908,7 +909,7 @@ pub struct SqlitePool {
     interrupt_slots: Arc<[SlotInterrupt]>,
     next_op_id: AtomicU64,
     last_rowid: Arc<AtomicI64>,
-    statement_facts: RwLock<HashMap<Box<str>, StatementFacts>>,
+    statement_facts: Mutex<PlanLruCache<StatementFacts>>,
 }
 
 impl SqlitePool {
@@ -963,28 +964,23 @@ impl SqlitePool {
             interrupt_slots: Arc::from(slots),
             next_op_id: AtomicU64::new(1),
             last_rowid,
-            statement_facts: RwLock::new(HashMap::new()),
+            statement_facts: Mutex::new(PlanLruCache::new(STATEMENT_CACHE_CAPACITY)),
         }))
     }
 
     /// Return the cached facts for `sql`, computing and caching them on a miss.
     pub fn statement_facts(&self, sql: &str) -> StatementFacts {
-        if let Some(facts) = self.statement_facts.read().get(sql) {
-            return *facts;
+        if let Some(facts) = self.statement_facts.lock().get(sql) {
+            return facts;
         }
         let facts = analyze_statement_facts(sql);
-        let mut cache = self.statement_facts.write();
-        if cache.len() == STATEMENT_CACHE_CAPACITY {
-            cache.clear();
-        }
-        cache.insert(sql.into(), facts);
-        facts
+        self.statement_facts.lock().insert(sql.into(), facts)
     }
 
     /// Return the number of SQL texts held in the statement facts cache.
     #[must_use]
     pub fn statement_facts_len(&self) -> usize {
-        self.statement_facts.read().len()
+        self.statement_facts.lock().len()
     }
 
     /// Return the most recent inserted rowid on the writer connection.

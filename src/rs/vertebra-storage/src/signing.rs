@@ -1,7 +1,8 @@
 //! Presigned URL signing and verification for HMAC-SHA256, S3 SigV4, Azure SAS, and GCS V4 (local RSA + IAM signBlob).
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::hash::Hash;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use vertebra_core::gcp_auth::{
 };
 use vertebra_core::outbound::sign_headers;
 use vertebra_core::sigv4::{self, SigV4Credentials};
-use vertebra_core::util::{constant_time_eq, hmac_sha256, sha256_hex};
+use vertebra_core::util::{constant_time_eq, hmac_sha256, percent_decode_strict, sha256_hex};
 
 use crate::store::{HttpTimeoutConfig, StorageError, select_http_client};
 
@@ -99,35 +100,6 @@ pub(crate) fn rfc3986_encode(input: &str, encode_slash: bool) -> String {
     out
 }
 
-pub(crate) fn percent_decode_utf8(input: &str) -> Result<String, SigningError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            if idx + 2 >= bytes.len() {
-                return Err(SigningError::InvalidInput(format!(
-                    "incomplete percent-encoding in `{input}`"
-                )));
-            }
-            let hex_pair = std::str::from_utf8(&bytes[idx + 1..idx + 3]).map_err(|_| {
-                SigningError::InvalidInput(format!("invalid percent-encoding in `{input}`"))
-            })?;
-            let decoded = u8::from_str_radix(hex_pair, 16).map_err(|_| {
-                SigningError::InvalidInput(format!("invalid hex escape `%{hex_pair}` in `{input}`"))
-            })?;
-            out.push(decoded);
-            idx += 3;
-        } else {
-            out.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|e| {
-        SigningError::InvalidInput(format!("decoded URI path is not valid UTF-8: {e}"))
-    })
-}
-
 const RSA_KEY_CACHE_CAPACITY: usize = 64;
 const RSA_KEY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const IAM_SIGN_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
@@ -137,14 +109,17 @@ struct CachedKey<T> {
     inserted_at: Instant,
 }
 
-struct BoundedKeyCache<T> {
-    entries: HashMap<[u8; 32], CachedKey<T>>,
-    order: VecDeque<[u8; 32]>,
+struct BoundedKeyCache<T, K = [u8; 32]> {
+    entries: HashMap<K, CachedKey<T>>,
+    order: VecDeque<K>,
     capacity: usize,
     ttl: Duration,
 }
 
-impl<T> BoundedKeyCache<T> {
+impl<T, K> BoundedKeyCache<T, K>
+where
+    K: Eq + Hash + Clone,
+{
     fn new() -> Self {
         Self::with_limits(RSA_KEY_CACHE_CAPACITY, RSA_KEY_CACHE_TTL)
     }
@@ -158,12 +133,12 @@ impl<T> BoundedKeyCache<T> {
         }
     }
 
-    fn get(&self, digest: &[u8; 32]) -> Option<Arc<T>> {
-        self.get_at(digest, Instant::now())
+    fn get(&self, key: &K) -> Option<Arc<T>> {
+        self.get_at(key, Instant::now())
     }
 
-    fn get_at(&self, digest: &[u8; 32], now: Instant) -> Option<Arc<T>> {
-        let entry = self.entries.get(digest)?;
+    fn get_at(&self, key: &K, now: Instant) -> Option<Arc<T>> {
+        let entry = self.entries.get(key)?;
         if now.saturating_duration_since(entry.inserted_at) < self.ttl {
             Some(Arc::clone(&entry.value))
         } else {
@@ -175,20 +150,19 @@ impl<T> BoundedKeyCache<T> {
         let ttl = self.ttl;
         self.entries
             .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
-        self.order
-            .retain(|digest| self.entries.contains_key(digest));
+        self.order.retain(|key| self.entries.contains_key(key));
     }
 
-    fn insert(&mut self, digest: [u8; 32], value: Arc<T>) -> Arc<T> {
-        self.insert_at(digest, value, Instant::now())
+    fn insert(&mut self, key: K, value: Arc<T>) -> Arc<T> {
+        self.insert_at(key, value, Instant::now())
     }
 
-    fn insert_at(&mut self, digest: [u8; 32], value: Arc<T>, now: Instant) -> Arc<T> {
+    fn insert_at(&mut self, key: K, value: Arc<T>, now: Instant) -> Arc<T> {
         if self.capacity == 0 || self.ttl.is_zero() {
             return value;
         }
         self.prune_expired(now);
-        if let Some(existing) = self.entries.get(&digest) {
+        if let Some(existing) = self.entries.get(&key) {
             return Arc::clone(&existing.value);
         }
         while self.entries.len() >= self.capacity {
@@ -198,13 +172,13 @@ impl<T> BoundedKeyCache<T> {
             self.entries.remove(&oldest);
         }
         self.entries.insert(
-            digest,
+            key.clone(),
             CachedKey {
                 value: Arc::clone(&value),
                 inserted_at: now,
             },
         );
-        self.order.push_back(digest);
+        self.order.push_back(key);
         value
     }
 
@@ -610,7 +584,8 @@ impl S3SignConfig {
         if raw_encoded_key.is_empty() {
             return Ok(false);
         }
-        let decoded_key = percent_decode_utf8(raw_encoded_key)?;
+        let decoded_key = percent_decode_strict(raw_encoded_key)
+            .map_err(|e| SigningError::InvalidInput(format!("{e} in `{raw_encoded_key}`")))?;
 
         let regenerated = self.sign_v4_url(method, &decoded_key, expires_secs, signed_unix)?;
         let regen_parsed = Url::parse(&regenerated).map_err(|e| {
@@ -1104,7 +1079,7 @@ pub fn verify_gcs_v4_url(
     if raw_encoded_key.is_empty() {
         return Ok(false);
     }
-    let Ok(decoded_object) = percent_decode_utf8(raw_encoded_key) else {
+    let Ok(decoded_object) = percent_decode_strict(raw_encoded_key) else {
         return Ok(false);
     };
     let trimmed_object = decoded_object.trim_start_matches('/');
@@ -1197,13 +1172,13 @@ struct IamSignBlobResponse {
     signed_blob: String,
 }
 
-fn select_iam_http_client(iam_base_url: &str) -> reqwest::Client {
+fn select_iam_http_client(iam_base_url: &str) -> Result<reqwest::Client, SigningError> {
     select_http_client(
         iam_base_url,
         TlsProfile::Compatible,
         HttpTimeoutConfig::default(),
     )
-    .unwrap_or_default()
+    .map_err(|e| SigningError::RemoteSigning(e.to_string()))
 }
 
 fn build_sign_blob_request(
@@ -1229,8 +1204,8 @@ fn build_sign_blob_request(
     req
 }
 
-static SIGNING_TOKEN_CACHES: LazyLock<RwLock<HashMap<String, Arc<GcpTokenCache>>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static SIGNING_TOKEN_CACHES: LazyLock<RwLock<BoundedKeyCache<GcpTokenCache, String>>> =
+    LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
 
 fn cached_signing_token_cache(
     cache_key: String,
@@ -1241,17 +1216,13 @@ fn cached_signing_token_cache(
         .unwrap_or_else(|e| e.into_inner())
         .get(&cache_key)
     {
-        return Some(Arc::clone(existing));
+        return Some(existing);
     }
     let created = create()?;
     let mut guard = SIGNING_TOKEN_CACHES
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    Some(Arc::clone(
-        guard
-            .entry(cache_key)
-            .or_insert_with(|| Arc::clone(&created)),
-    ))
+    Some(guard.insert(cache_key, created))
 }
 
 fn get_or_create_signing_token_cache(
@@ -1262,14 +1233,11 @@ fn get_or_create_signing_token_cache(
         let mut pairs: Vec<(&str, &str)> =
             opts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         pairs.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
-        let cache_key = format!(
-            "opts:{}",
-            pairs
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&")
-        );
+        let mut canonical = String::from("opts:");
+        for (k, v) in pairs {
+            let _ = write!(canonical, "{}:{k}={}:{v}\0", k.len(), v.len());
+        }
+        let cache_key = sha256_hex(canonical.as_bytes());
         return cached_signing_token_cache(cache_key, || {
             GcpTokenCache::from_options(opts, crate::gcp_auth::GCS_OAUTH_SCOPES)
         });
@@ -1277,7 +1245,7 @@ fn get_or_create_signing_token_cache(
     if !iam_base_url.contains("googleapis.com") {
         return None;
     }
-    let ambient_key = format!(
+    let ambient = format!(
         "ambient:{:?}:{:?}:{:?}:{:?}:{:?}",
         std::env::var("GOOGLE_APPLICATION_CREDENTIALS").ok(),
         std::env::var("CLOUDSDK_CONFIG").ok(),
@@ -1285,6 +1253,7 @@ fn get_or_create_signing_token_cache(
         std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").ok(),
         std::env::var("GCE_METADATA_HOST").ok(),
     );
+    let ambient_key = sha256_hex(ambient.as_bytes());
     cached_signing_token_cache(ambient_key, || {
         GcpTokenCache::from_options(&HashMap::new(), crate::gcp_auth::GCS_OAUTH_SCOPES)
     })
@@ -1367,7 +1336,7 @@ pub async fn sign_gcs_v4_iam_url(
         iam_base_url.trim_end_matches('/'),
         config.service_account_email.trim()
     );
-    let client = select_iam_http_client(iam_base_url);
+    let client = select_iam_http_client(iam_base_url)?;
     let payload_b64 = BASE64_STANDARD.encode(canonical.string_to_sign.as_bytes());
 
     let resolved_cache = if config.access_token.is_some() {
@@ -1574,7 +1543,7 @@ pub fn verify_azure_sas_url(
     if raw_blob.is_empty() {
         return Ok(false);
     }
-    let Ok(decoded_blob) = percent_decode_utf8(raw_blob) else {
+    let Ok(decoded_blob) = percent_decode_strict(raw_blob) else {
         return Ok(false);
     };
     let trimmed_blob = decoded_blob.trim_start_matches('/');
@@ -1877,7 +1846,7 @@ mod tests {
 
     #[test]
     fn test_build_sign_blob_request_sets_30s_timeout() {
-        let client = select_iam_http_client("http://127.0.0.1:9");
+        let client = select_iam_http_client("http://127.0.0.1:9").expect("iam http client");
         let req = build_sign_blob_request(
             &client,
             "http://127.0.0.1:9/v1/projects/-/serviceAccounts/sa@example.com:signBlob",
@@ -1896,5 +1865,25 @@ mod tests {
             req.headers().get("x-goog-user-project").unwrap(),
             "quota-proj"
         );
+    }
+
+    #[test]
+    fn test_signing_token_cache_keys_are_sha256_digests() {
+        let secret_pem =
+            "-----BEGIN PRIVATE KEY-----\nSECRET_SENTINEL_12345\n-----END PRIVATE KEY-----";
+        let opts = HashMap::from([
+            ("private_key_pem".to_string(), secret_pem.to_string()),
+            ("type".to_string(), "service_account".to_string()),
+            ("client_email".to_string(), "sa@example.com".to_string()),
+        ]);
+        let _ =
+            get_or_create_signing_token_cache(Some(&opts), "https://iamcredentials.googleapis.com");
+        let guard = SIGNING_TOKEN_CACHES.read().unwrap();
+        for key in guard.entries.keys() {
+            assert_eq!(key.len(), 64);
+            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!key.contains("SECRET_SENTINEL_12345"));
+            assert!(!key.contains("PRIVATE KEY"));
+        }
     }
 }

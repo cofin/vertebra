@@ -9,13 +9,13 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_err, ready_ok, spawn_rust_db_task_with_attr,
 };
 
+use crate::SYBASE_COMPLETION_DRAINER_ATTR;
 use crate::client::SybaseClient;
 use crate::cursor_common::{
     BufferedExecutingGuard, SybaseCursorCore, lock_state, run_cursor_executemany,
     run_cursor_statement,
 };
 use crate::errors::sybase_error_to_py;
-use crate::runtime::SYBASE_COMPLETION_DRAINER_ATTR;
 
 /// Asynchronous PEP 249-shaped cursor backed by a shared [`SybaseClient`] handle.
 #[pyclass(

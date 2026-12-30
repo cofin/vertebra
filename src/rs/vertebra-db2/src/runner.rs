@@ -177,23 +177,6 @@ pub(crate) fn infer_columns_from_values(values: &[justybase_db2::Db2Value]) -> V
         .collect()
 }
 
-/// Run `fut` bounded by `conn.config.query_timeout_ms`, triggering `conn.cancel.interrupt()`
-/// when supported and returning `Db2Error::cancelled("query timed out")` on expiry.
-#[allow(
-    dead_code,
-    reason = "pub(crate) timeout helper specified by t12, tested in runner::tests and available to downstream tasks"
-)]
-pub(crate) async fn with_timeout<T>(
-    conn: &Db2Connection,
-    fut: impl Future<Output = Result<T, Db2Error>>,
-) -> Result<T, Db2Error> {
-    let timeout = Duration::from_millis(conn.config.query_timeout_ms);
-    match run_with_timeout_handle(timeout, &conn.cancel, fut).await {
-        Ok((val, _)) => Ok(val),
-        Err((err, _)) => Err(err),
-    }
-}
-
 /// Extract the first column of the first row from `outcome`, or return `NotFoundError`.
 pub fn extract_first_scalar(outcome: Db2StatementOutcome) -> Result<Db2CellValue, Db2Error> {
     outcome
@@ -846,9 +829,14 @@ mod tests {
         let conn = Db2Connection::from_upstream_for_test(cfg, secrets, session);
 
         tokio::time::pause();
-        let err = with_timeout(&conn, std::future::pending::<Result<(), Db2Error>>())
-            .await
-            .expect_err("should time out");
+        let timeout = Duration::from_millis(conn.config.query_timeout_ms);
+        let (err, _) = run_with_timeout_handle(
+            timeout,
+            &conn.cancel,
+            std::future::pending::<Result<(), Db2Error>>(),
+        )
+        .await
+        .expect_err("should time out");
         assert_eq!(err.kind, Db2ErrorKind::QueryCancelled);
         assert_eq!(err.sqlstate.as_deref(), Some("57014"));
     }

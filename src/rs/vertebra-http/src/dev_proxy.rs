@@ -117,20 +117,22 @@ impl DevAssetProxy {
             return None;
         }
 
-        let before =
-            ISOLATION_HEADERS.map(|name| headers.get_all(name).iter().cloned().collect::<Vec<_>>());
-        policy.apply(path, mime, &request.headers, status, headers);
-        if before
-            .iter()
-            .zip(ISOLATION_HEADERS)
-            .any(|(original, name)| {
-                !original.is_empty() && !original.iter().eq(headers.get_all(name).iter())
-            })
-            && !self.warned_isolation_conflict.swap(true, Ordering::Relaxed)
-        {
-            eprintln!(
-                "[vertebra] warning: replaced conflicting development frontend isolation headers with the Vertebra policy"
-            );
+        if policy.enabled() {
+            let before = ISOLATION_HEADERS
+                .map(|name| headers.get_all(name).iter().cloned().collect::<Vec<_>>());
+            policy.apply(path, mime, &request.headers, status, headers);
+            if before
+                .iter()
+                .zip(ISOLATION_HEADERS)
+                .any(|(original, name)| {
+                    !original.is_empty() && !original.iter().eq(headers.get_all(name).iter())
+                })
+                && !self.warned_isolation_conflict.swap(true, Ordering::Relaxed)
+            {
+                eprintln!(
+                    "[vertebra] warning: replaced conflicting development frontend isolation headers with the Vertebra policy"
+                );
+            }
         }
 
         let (parts, body) = response.into_parts();
@@ -213,17 +215,28 @@ fn normalized_mime(headers: &HeaderMap) -> &'static str {
         || supplied.eq_ignore_ascii_case("text/javascript")
     {
         "application/javascript"
+    } else if supplied.eq_ignore_ascii_case("application/wasm") {
+        "application/wasm"
     } else {
         "application/octet-stream"
     }
+}
+
+fn ends_with_ascii_ci(value: &str, suffix: &str) -> bool {
+    let vb = value.as_bytes();
+    let sb = suffix.as_bytes();
+    vb.len() >= sb.len() && vb[vb.len() - sb.len()..].eq_ignore_ascii_case(sb)
 }
 
 fn is_wasm_representation(request: &http::request::Parts, mime: &str, headers: &HeaderMap) -> bool {
     if matches!(mime, "text/html" | "application/javascript") {
         return false;
     }
+    if mime == "application/wasm" {
+        return true;
+    }
     let path = request.uri.path();
-    if path.ends_with(".wasm") {
+    if ends_with_ascii_ci(path, ".wasm") {
         return true;
     }
     let encoding = headers
@@ -235,7 +248,10 @@ fn is_wasm_representation(request: &http::request::Parts, mime: &str, headers: &
         (".wasm.zst", "zstd"),
     ]
     .iter()
-    .any(|(suffix, compression)| path.ends_with(suffix) && encoding == Some(*compression))
+    .any(|(suffix, compression)| {
+        ends_with_ascii_ci(path, suffix)
+            && encoding.is_some_and(|enc| enc.eq_ignore_ascii_case(compression))
+    })
 }
 
 fn sanitize_response(headers: &mut HeaderMap) {
@@ -333,5 +349,60 @@ mod tests {
             mime,
             &headers
         ));
+        assert!(is_wasm_representation(
+            &request("/src/MODULE.WASM"),
+            mime,
+            &HeaderMap::new(),
+        ));
+        let mut br_headers = HeaderMap::new();
+        br_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("BR"));
+        assert!(is_wasm_representation(
+            &request("/src/module.wasm.br"),
+            mime,
+            &br_headers,
+        ));
+        assert!(is_wasm_representation(
+            &request("/src/module.WASM.BR"),
+            mime,
+            &br_headers,
+        ));
+        let mut zst_headers = HeaderMap::new();
+        zst_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        assert!(is_wasm_representation(
+            &request("/src/module.WASM.ZST"),
+            mime,
+            &zst_headers,
+        ));
+
+        let mut wasm_ct = HeaderMap::new();
+        wasm_ct.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("Application/WASM; charset=binary"),
+        );
+        let resolved_mime = normalized_mime(&wasm_ct);
+        assert_eq!(resolved_mime, "application/wasm");
+        assert!(is_wasm_representation(
+            &request("/api/compile"),
+            resolved_mime,
+            &wasm_ct,
+        ));
+
+        let mut isolation = HeaderMap::new();
+        isolation.insert(
+            "cross-origin-opener-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+        isolation.insert(
+            "cross-origin-embedder-policy",
+            HeaderValue::from_static("require-corp"),
+        );
+        isolation.insert(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+        sanitize_response(&mut isolation);
+        assert_eq!(isolation["cross-origin-opener-policy"], "same-origin");
+        assert_eq!(isolation["cross-origin-embedder-policy"], "require-corp");
+        assert_eq!(isolation["cross-origin-resource-policy"], "same-origin");
     }
 }

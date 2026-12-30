@@ -1107,3 +1107,53 @@ async fn indexed_select_borrows_cow_paths_and_serves_all_response_paths() {
         assert_eq!(denied.response.status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[tokio::test]
+async fn wasm_mime_and_precompressed_sidecars_negotiate_for_live_and_indexed_assets() {
+    let dir = tempdir().unwrap();
+    let wasm = b"\0asm\x01\x00\x00\x00";
+    std::fs::write(dir.path().join("mod.WASM"), wasm).unwrap();
+    std::fs::write(dir.path().join("mod.wasm"), wasm).unwrap();
+    std::fs::write(dir.path().join("mod.wasm.gz"), b"gz").unwrap();
+    std::fs::write(dir.path().join("mod.wasm.br"), b"br").unwrap();
+    std::fs::write(dir.path().join("mod.wasm.zst"), b"zst").unwrap();
+
+    for directory_mode in [AssetDirectoryMode::Live, AssetDirectoryMode::Indexed] {
+        let mgr = AssetManager::with_config(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            StaticAssetServeConfig {
+                directory_mode,
+                precompressed: true,
+                spa_fallback: false,
+                ..StaticAssetServeConfig::default()
+            },
+        );
+        let upper = request(&mgr, "/mod.WASM", &[], false).await.unwrap();
+        assert_eq!(upper.mime, "application/wasm");
+        assert_eq!(body_bytes(&upper).as_ref(), wasm);
+
+        for (accept, expected_enc, expected_body) in [
+            ("zstd, br, gzip", "zstd", b"zst".as_slice()),
+            ("br, gzip", "br", b"br".as_slice()),
+            ("gzip", "gzip", b"gz".as_slice()),
+        ] {
+            let resp = request(
+                &mgr,
+                "/mod.wasm",
+                &[(header::ACCEPT_ENCODING, accept)],
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.mime, "application/wasm");
+            assert_eq!(
+                header_text(&resp, header::CONTENT_ENCODING).as_deref(),
+                Some(expected_enc)
+            );
+            assert_eq!(body_bytes(&resp).as_ref(), expected_body);
+        }
+    }
+    assert!(is_protected_build_metadata("SUB/MANIFEST.JSON.ZST"));
+    assert!(is_protected_build_metadata("nested/TAURI.CONF.JSON.BR.GZ"));
+}

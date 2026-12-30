@@ -141,35 +141,38 @@ pub(crate) fn instantiate_exc(
     is_transient: bool,
 ) -> PyErr {
     let err = instantiate_db_exc_str_vendor(py, ty, message, sqlstate, sqlstate, is_transient);
-    let _ = err.value(py).setattr("completed_result", py.None());
+    let _ = err
+        .value(py)
+        .setattr(pyo3::intern!(py, "completed_result"), py.None());
     err
 }
 
 fn attach_server_diagnostics(py: Python<'_>, inst: &Bound<'_, PyAny>, srv: &ServerError) {
-    let _ = inst.setattr("severity", srv.severity.as_str());
-    let set_opt = |attr: &str, tag: u8| {
+    let _ = inst.setattr(pyo3::intern!(py, "severity"), srv.severity.as_str());
+    let set_opt = |attr: &Bound<'_, pyo3::types::PyString>, tag: u8| {
         if let Some(val) = srv.diagnostic(tag) {
             let _ = inst.setattr(attr, val);
         } else {
             let _ = inst.setattr(attr, py.None());
         }
     };
-    set_opt("detail", b'D');
-    set_opt("hint", b'H');
-    set_opt("schema_name", b's');
-    set_opt("table_name", b't');
-    set_opt("column_name", b'c');
-    set_opt("datatype_name", b'd');
-    set_opt("constraint_name", b'n');
-    set_opt("where_context", b'W');
+    set_opt(pyo3::intern!(py, "detail"), b'D');
+    set_opt(pyo3::intern!(py, "hint"), b'H');
+    set_opt(pyo3::intern!(py, "schema_name"), b's');
+    set_opt(pyo3::intern!(py, "table_name"), b't');
+    set_opt(pyo3::intern!(py, "column_name"), b'c');
+    set_opt(pyo3::intern!(py, "datatype_name"), b'd');
+    set_opt(pyo3::intern!(py, "constraint_name"), b'n');
+    set_opt(pyo3::intern!(py, "where_context"), b'W');
+    let position_attr = pyo3::intern!(py, "position");
     if let Some(pos_str) = srv.diagnostic(b'P') {
         if let Ok(pos_int) = pos_str.parse::<i32>() {
-            let _ = inst.setattr("position", pos_int);
+            let _ = inst.setattr(position_attr, pos_int);
         } else {
-            let _ = inst.setattr("position", pos_str);
+            let _ = inst.setattr(position_attr, pos_str);
         }
     } else {
-        let _ = inst.setattr("position", py.None());
+        let _ = inst.setattr(position_attr, py.None());
     }
 }
 
@@ -206,7 +209,7 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
         }
         PostgresError::Auth(msg) => {
             let py_err = instantiate_exc(py, &types.google_cloud_auth, &msg, None, transient);
-            let _ = py_err.value(py).setattr("message", msg);
+            let _ = py_err.value(py).setattr(pyo3::intern!(py, "message"), msg);
             py_err
         }
         PostgresError::Server(srv) => {
@@ -223,7 +226,9 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
             let py_err = postgres_error_to_py(py, *source);
             if let Ok(py_res) = crate::python_values::query_result_to_python(py, &completed_result)
             {
-                let _ = py_err.value(py).setattr("completed_result", py_res);
+                let _ = py_err
+                    .value(py)
+                    .setattr(pyo3::intern!(py, "completed_result"), py_res);
             }
             py_err
         }
@@ -232,8 +237,12 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
             failing_index,
         } => {
             let py_err = postgres_error_to_py(py, *source);
-            let _ = py_err.value(py).setattr("outcomes", PyTuple::empty(py));
-            let _ = py_err.value(py).setattr("failing_index", failing_index);
+            let _ = py_err
+                .value(py)
+                .setattr(pyo3::intern!(py, "outcomes"), PyTuple::empty(py));
+            let _ = py_err
+                .value(py)
+                .setattr(pyo3::intern!(py, "failing_index"), failing_index);
             py_err
         }
         PostgresError::PipelineAborted(failure) => {
@@ -246,11 +255,17 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
             if let Ok(py_outcomes) =
                 crate::python_values::pipeline_outcomes_to_python(py, &outcomes)
             {
-                let _ = py_err.value(py).setattr("outcomes", py_outcomes);
+                let _ = py_err
+                    .value(py)
+                    .setattr(pyo3::intern!(py, "outcomes"), py_outcomes);
             } else {
-                let _ = py_err.value(py).setattr("outcomes", PyTuple::empty(py));
+                let _ = py_err
+                    .value(py)
+                    .setattr(pyo3::intern!(py, "outcomes"), PyTuple::empty(py));
             }
-            let _ = py_err.value(py).setattr("failing_index", failing_index);
+            let _ = py_err
+                .value(py)
+                .setattr(pyo3::intern!(py, "failing_index"), failing_index);
             py_err
         }
     }

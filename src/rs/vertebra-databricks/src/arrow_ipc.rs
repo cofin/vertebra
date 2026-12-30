@@ -4,12 +4,13 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use arrow_ipc::writer::StreamWriter;
-use arrow_ipc::{MessageHeader, convert::try_fb_to_schema, root_as_message};
+use arrow_ipc::{convert::try_fb_to_schema, root_as_message};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use lz4_flex::frame::FrameDecoder;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
-    ARROW_IPC_EOS_MARKER, ArrowIpcDelivery, ShmArrowStreamWriter, write_batches_to_shm_ipc,
+    ArrowIpcDelivery, IpcDataFrameKind, ShmArrowStreamWriter, parse_ipc_stream_frames,
+    write_batches_to_shm_ipc,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -184,140 +185,6 @@ pub fn encode_empty_schema_ipc(schema: &Schema) -> Result<Vec<u8>, DatabricksErr
         .map_err(|err| DatabricksError::Codec(format!("failed to extract empty Arrow IPC: {err}")))
 }
 
-struct ParsedIpcStream<'a> {
-    schema_frame: &'a [u8],
-    schema_fb: &'a [u8],
-    data_frames: Vec<(&'a [u8], usize)>,
-    saw_record_batch: bool,
-}
-
-fn parse_ipc_stream_frames(raw: &[u8]) -> Result<ParsedIpcStream<'_>, DatabricksError> {
-    let mut pos = 0usize;
-    let mut schema_frame: Option<&[u8]> = None;
-    let mut schema_fb: Option<&[u8]> = None;
-    let mut data_frames = Vec::new();
-    let mut saw_record_batch = false;
-
-    while pos < raw.len() {
-        if raw[pos..].starts_with(&ARROW_IPC_EOS_MARKER) {
-            break;
-        }
-        if raw.len() - pos < 8 {
-            return Err(DatabricksError::Codec(format!(
-                "truncated Arrow IPC message header at byte {pos}"
-            )));
-        }
-        if raw[pos..pos + 4] != [0xFF, 0xFF, 0xFF, 0xFF] {
-            return Err(DatabricksError::Codec(format!(
-                "Arrow IPC message at byte {pos} missing 0xFFFFFFFF continuation marker"
-            )));
-        }
-        let meta_size =
-            u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
-        if meta_size == 0 {
-            break;
-        }
-        let padded_meta = meta_size
-            .checked_add(7)
-            .map(|n| n & !7)
-            .ok_or_else(|| DatabricksError::Codec("Arrow IPC metadata length overflow".into()))?;
-        let meta_start = pos + 8;
-        let meta_end = meta_start
-            .checked_add(padded_meta)
-            .filter(|&end| end <= raw.len())
-            .ok_or_else(|| {
-                DatabricksError::Codec(format!("truncated Arrow IPC metadata at byte {pos}"))
-            })?;
-
-        let fb = &raw[meta_start..meta_start + meta_size];
-        let msg = root_as_message(fb).map_err(|err| {
-            DatabricksError::Codec(format!(
-                "malformed Arrow IPC flatbuffer at byte {pos}: {err}"
-            ))
-        })?;
-        let body_len_i64 = msg.bodyLength();
-        if body_len_i64 < 0 {
-            return Err(DatabricksError::Codec(format!(
-                "negative Arrow IPC bodyLength {body_len_i64} at byte {pos}"
-            )));
-        }
-        let body_len = usize::try_from(body_len_i64).map_err(|_| {
-            DatabricksError::Codec("Arrow IPC bodyLength overflows usize".to_string())
-        })?;
-        let padded_body = body_len
-            .checked_add(7)
-            .map(|n| n & !7)
-            .ok_or_else(|| DatabricksError::Codec("Arrow IPC body length overflow".into()))?;
-        let frame_end = meta_end
-            .checked_add(padded_body)
-            .filter(|&end| end <= raw.len())
-            .ok_or_else(|| {
-                DatabricksError::Codec(format!("truncated Arrow IPC body at byte {pos}"))
-            })?;
-
-        let frame = &raw[pos..frame_end];
-        match msg.header_type() {
-            MessageHeader::Schema => {
-                if schema_frame.is_some() {
-                    return Err(DatabricksError::Codec(
-                        "Arrow IPC chunk contains multiple Schema messages".to_string(),
-                    ));
-                }
-                schema_frame = Some(frame);
-                schema_fb = Some(fb);
-            }
-            MessageHeader::RecordBatch => {
-                if schema_frame.is_none() {
-                    return Err(DatabricksError::Codec(
-                        "Arrow IPC chunk has RecordBatch before Schema".to_string(),
-                    ));
-                }
-                let rb = msg.header_as_record_batch().ok_or_else(|| {
-                    DatabricksError::Codec("malformed RecordBatch header in Arrow IPC".to_string())
-                })?;
-                let rows_i64 = rb.length();
-                if rows_i64 < 0 {
-                    return Err(DatabricksError::Codec(format!(
-                        "negative RecordBatch row count {rows_i64}"
-                    )));
-                }
-                let rows = usize::try_from(rows_i64).map_err(|_| {
-                    DatabricksError::Codec("RecordBatch row count overflows usize".to_string())
-                })?;
-                saw_record_batch = true;
-                data_frames.push((frame, rows));
-            }
-            MessageHeader::DictionaryBatch => {
-                if schema_frame.is_none() {
-                    return Err(DatabricksError::Codec(
-                        "Arrow IPC chunk has DictionaryBatch before Schema".to_string(),
-                    ));
-                }
-                data_frames.push((frame, 0));
-            }
-            other => {
-                return Err(DatabricksError::Codec(format!(
-                    "unsupported Arrow IPC message header type: {other:?}"
-                )));
-            }
-        }
-        pos = frame_end;
-    }
-
-    let (Some(schema_frame), Some(schema_fb)) = (schema_frame, schema_fb) else {
-        return Err(DatabricksError::Codec(
-            "Arrow IPC chunk missing Schema message".to_string(),
-        ));
-    };
-
-    Ok(ParsedIpcStream {
-        schema_frame,
-        schema_fb,
-        data_frames,
-        saw_record_batch,
-    })
-}
-
 fn decode_schema_from_fb(fb: &[u8]) -> Result<Schema, DatabricksError> {
     let msg = root_as_message(fb).map_err(|err| {
         DatabricksError::Codec(format!("failed to parse Arrow Schema message: {err}"))
@@ -374,21 +241,23 @@ impl DatabricksArrowShmStream {
         if ipc_bytes.is_empty() {
             return Ok(());
         }
-        let parsed = parse_ipc_stream_frames(ipc_bytes)?;
+        let parsed = parse_ipc_stream_frames(ipc_bytes).map_err(DatabricksError::Codec)?;
+        let schema_frame = &ipc_bytes[parsed.schema_range];
+        let schema_fb = &ipc_bytes[parsed.schema_fb_range];
 
         if self.writer.is_none() {
-            let schema = decode_schema_from_fb(parsed.schema_fb)?;
+            let schema = decode_schema_from_fb(schema_fb)?;
             let writer = ShmArrowStreamWriter::create(
                 &self.shm_name,
                 DEFAULT_SHM_INITIAL_CAPACITY,
-                parsed.schema_frame,
+                schema_frame,
             )
             .map_err(DatabricksError::Shm)?;
-            self.canonical_schema_frame = parsed.schema_frame.to_vec();
+            self.canonical_schema_frame = schema_frame.to_vec();
             self.canonical_schema = Some(schema);
             self.writer = Some(writer);
-        } else if parsed.schema_frame != self.canonical_schema_frame.as_slice() {
-            let incoming_schema = decode_schema_from_fb(parsed.schema_fb)?;
+        } else if schema_frame != self.canonical_schema_frame.as_slice() {
+            let incoming_schema = decode_schema_from_fb(schema_fb)?;
             let expected = self
                 .canonical_schema
                 .as_ref()
@@ -415,9 +284,13 @@ impl DatabricksArrowShmStream {
             return Ok(());
         }
 
-        for (frame, frame_rows) in parsed.data_frames {
+        for frame in parsed.data_frames {
+            let frame_rows = match frame.kind {
+                IpcDataFrameKind::RecordBatch { rows } => rows,
+                IpcDataFrameKind::DictionaryBatch => 0,
+            };
             writer
-                .append_ipc_frame(frame, frame_rows)
+                .append_ipc_frame(&ipc_bytes[frame.range], frame_rows)
                 .map_err(DatabricksError::Shm)?;
         }
         Ok(())

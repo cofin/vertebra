@@ -18,7 +18,11 @@ use super::{
 #[cfg(windows)]
 const WIN_ERROR_INVALID_HANDLE: i32 = 6;
 
-#[pyclass(frozen, immutable_type, from_py_object)]
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(frozen, freelist = 128, immutable_type, from_py_object)
+)]
+#[cfg_attr(Py_GIL_DISABLED, pyclass(frozen, immutable_type, from_py_object))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseGrant {
     #[pyo3(get)]

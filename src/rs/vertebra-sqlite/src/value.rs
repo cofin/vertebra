@@ -69,9 +69,9 @@ impl SqliteValue {
     fn to_py(&self, py: Python<'_>) -> Py<PyAny> {
         match self {
             Self::Null => py.None(),
-            Self::Integer(i) => i.into_pyobject(py).unwrap().into_any().unbind(),
-            Self::Real(r) => r.into_pyobject(py).unwrap().into_any().unbind(),
-            Self::Text(s) => s.into_pyobject(py).unwrap().into_any().unbind(),
+            Self::Integer(i) => PyInt::new(py, *i).into_any().unbind(),
+            Self::Real(r) => PyFloat::new(py, *r).into_any().unbind(),
+            Self::Text(s) => PyString::new(py, s).into_any().unbind(),
             Self::Blob(b) => PyBytes::new(py, b).into_any().unbind(),
         }
     }

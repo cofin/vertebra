@@ -5,6 +5,7 @@
 //! `node_modules/`, and reads/writes deterministic `vertebra-js.lock` v1 as well as
 //! existing `package-lock.json` (v2/v3) and `bun.lock` (JSONC) lockfiles.
 
+use crate::config::{RelativePathError, parse_relative_posix_components};
 use crate::errors::{BundlerError, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,16 +17,27 @@ use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tar::{Archive, EntryType};
+use tokio::task::JoinSet;
 
 const DEFAULT_REGISTRY_URL: &str = "https://registry.npmjs.org";
 const MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACT_ENTRIES: usize = 50_000;
 const MAX_TARBALL_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CONCURRENT_NPM_FETCHES: usize = 8;
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Build one `reqwest::Client` scoped to a single `install_npm_packages_internal` runtime so
+/// pooled keep-alive/HTTP2 tasks never outlive the per-call Tokio runtime.
+fn build_npm_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| BundlerError::Npm(format!("Failed to build HTTP client: {e}")))
+}
 
 /// Configuration for native npm dependency installation.
 #[pyclass(immutable_type, from_py_object)]
@@ -332,23 +344,19 @@ fn encode_registry_package_name(name: &str) -> String {
 pub(crate) fn strip_jsonc(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut no_comments = String::with_capacity(len);
-    let mut i = 0;
+    let mut no_comments = Vec::with_capacity(len);
+    let mut i = 0usize;
     let mut in_string = false;
 
     while i < len {
         let b = bytes[i];
         if in_string {
-            let ch = input[i..].chars().next().unwrap_or('\0');
-            no_comments.push(ch);
-            i += ch.len_utf8();
-            if ch == '\\' && i < len {
-                let escaped = input[i..].chars().next().unwrap_or('\0');
-                no_comments.push(escaped);
-                i += escaped.len_utf8();
-                continue;
-            }
-            if ch == '"' {
+            no_comments.push(b);
+            i += 1;
+            if b == b'\\' && i < len {
+                no_comments.push(bytes[i]);
+                i += 1;
+            } else if b == b'"' {
                 in_string = false;
             }
             continue;
@@ -356,7 +364,7 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
 
         if b == b'"' {
             in_string = true;
-            no_comments.push('"');
+            no_comments.push(b'"');
             i += 1;
             continue;
         }
@@ -373,7 +381,7 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
-                    no_comments.push('\n');
+                    no_comments.push(b'\n');
                 }
                 i += 1;
             }
@@ -385,57 +393,53 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
             continue;
         }
 
-        // Preserve valid UTF-8 multi-byte characters outside strings
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        no_comments.push(ch);
-        i += ch.len_utf8();
+        no_comments.push(b);
+        i += 1;
     }
 
-    // Second pass: remove trailing commas before `}` or `]` outside strings.
-    let chars: Vec<char> = no_comments.chars().collect();
-    let mut cleaned = String::with_capacity(no_comments.len());
-    let mut idx = 0;
+    let clean_len = no_comments.len();
+    let mut cleaned = Vec::with_capacity(clean_len);
+    let mut idx = 0usize;
     in_string = false;
 
-    while idx < chars.len() {
-        let ch = chars[idx];
+    while idx < clean_len {
+        let b = no_comments[idx];
         if in_string {
-            cleaned.push(ch);
-            if ch == '\\' && idx + 1 < chars.len() {
-                cleaned.push(chars[idx + 1]);
-                idx += 2;
-                continue;
-            }
-            if ch == '"' {
+            cleaned.push(b);
+            idx += 1;
+            if b == b'\\' && idx < clean_len {
+                cleaned.push(no_comments[idx]);
+                idx += 1;
+            } else if b == b'"' {
                 in_string = false;
             }
-            idx += 1;
             continue;
         }
 
-        if ch == '"' {
+        if b == b'"' {
             in_string = true;
-            cleaned.push(ch);
+            cleaned.push(b'"');
             idx += 1;
             continue;
         }
 
-        if ch == ',' {
+        if b == b',' {
             let mut lookahead = idx + 1;
-            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+            while lookahead < clean_len && no_comments[lookahead].is_ascii_whitespace() {
                 lookahead += 1;
             }
-            if lookahead < chars.len() && (chars[lookahead] == '}' || chars[lookahead] == ']') {
+            if lookahead < clean_len && matches!(no_comments[lookahead], b'}' | b']') {
                 idx += 1;
                 continue;
             }
         }
 
-        cleaned.push(ch);
+        cleaned.push(b);
         idx += 1;
     }
 
-    cleaned
+    String::from_utf8(cleaned)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn is_wildcard_part(part: &str) -> bool {
@@ -838,30 +842,24 @@ fn extract_tarball_into_dir(
             .map_err(|e| BundlerError::Npm(format!("Invalid tarball entry path: {e}")))?
             .into_owned();
         let raw_str = raw_path.to_string_lossy();
-        if raw_path.is_absolute()
-            || raw_str.starts_with('/')
-            || raw_str.starts_with('\\')
-            || raw_str.contains('\\')
+        let mut normal_segments: Vec<String> = match parse_relative_posix_components(&raw_str, true)
         {
-            return Err(BundlerError::Npm(format!(
-                "Refusing absolute or non-POSIX tarball path: '{raw_str}'"
-            )));
-        }
-
-        let mut normal_segments: Vec<String> = Vec::new();
-        for comp in raw_path.components() {
-            match comp {
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(BundlerError::Npm(format!(
-                        "Refusing path-traversal tarball entry: '{raw_str}'"
-                    )));
-                }
-                Component::CurDir => {}
-                Component::Normal(seg) => {
-                    normal_segments.push(seg.to_string_lossy().into_owned());
-                }
+            Ok(segs) => segs
+                .into_iter()
+                .map(|seg| seg.to_string_lossy().into_owned())
+                .collect(),
+            Err(RelativePathError::Empty) => continue,
+            Err(RelativePathError::AbsoluteOrBackslash) => {
+                return Err(BundlerError::Npm(format!(
+                    "Refusing absolute or non-POSIX tarball path: '{raw_str}'"
+                )));
             }
-        }
+            Err(RelativePathError::Traversal | RelativePathError::CurDir) => {
+                return Err(BundlerError::Npm(format!(
+                    "Refusing path-traversal tarball entry: '{raw_str}'"
+                )));
+            }
+        };
 
         if normal_segments.first().map(String::as_str) == Some("package") {
             normal_segments.remove(0);
@@ -1433,8 +1431,74 @@ async fn resolve_dependency_graph(
             locked_pkg.clone()
         } else {
             if !packument_cache.contains_key(&name) {
-                let pack = fetch_packument(client, registry_url, &name).await?;
-                packument_cache.insert(name.clone(), pack);
+                let mut batch = vec![name.clone()];
+                let mut seen_batch: HashSet<String> = HashSet::new();
+                seen_batch.insert(name.clone());
+                for (q_src, q_name, q_range) in &queue {
+                    if batch.len() >= MAX_CONCURRENT_NPM_FETCHES {
+                        break;
+                    }
+                    if validate_package_name(q_name).is_err() {
+                        continue;
+                    }
+                    if !q_src.is_empty() && !resolved.contains_key(q_src) {
+                        continue;
+                    }
+                    if let Some(src_pkg) = resolved.get(q_src)
+                        && src_pkg.dependencies.get(q_name) != Some(q_range)
+                    {
+                        continue;
+                    }
+                    if packument_cache.contains_key(q_name) || !seen_batch.insert(q_name.clone()) {
+                        continue;
+                    }
+                    let locked_ok = existing_locked.get(q_name).is_some_and(|locked_pkg| {
+                        locked_pkg.integrity.starts_with("sha512-")
+                            && Version::parse(&locked_pkg.version).is_ok_and(|ver| {
+                                version_satisfies_constraint(
+                                    &ver,
+                                    &locked_pkg.version,
+                                    q_range,
+                                    None,
+                                )
+                                .unwrap_or(false)
+                            })
+                    });
+                    if !locked_ok {
+                        batch.push(q_name.clone());
+                    }
+                }
+                if batch.len() == 1 {
+                    let pack = fetch_packument(client, registry_url, &name).await?;
+                    packument_cache.insert(name.clone(), pack);
+                } else {
+                    let mut join_set = JoinSet::new();
+                    for pkg_name in batch {
+                        let http = client.clone();
+                        let registry = registry_url.to_string();
+                        join_set.spawn(async move {
+                            let pack = fetch_packument(&http, &registry, &pkg_name).await?;
+                            Ok::<_, BundlerError>((pkg_name, pack))
+                        });
+                    }
+                    while let Some(joined) = join_set.join_next().await {
+                        match joined {
+                            Ok(Ok((pkg_name, pack))) => {
+                                packument_cache.insert(pkg_name, pack);
+                            }
+                            Ok(Err(err)) => {
+                                join_set.abort_all();
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                join_set.abort_all();
+                                return Err(BundlerError::Npm(format!(
+                                    "Metadata fetch task failed: {err}"
+                                )));
+                            }
+                        }
+                    }
+                }
             }
 
             let packument = &packument_cache[&name];
@@ -1615,12 +1679,7 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
         .map_err(|e| BundlerError::Npm(format!("Failed to initialize async runtime: {e}")))?;
 
     let client = if !config.offline {
-        Some(
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .map_err(|e| BundlerError::Npm(format!("Failed to build HTTP client: {e}")))?,
-        )
+        Some(build_npm_http_client()?)
     } else {
         None
     };
@@ -1656,8 +1715,10 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
     let mut from_cache_count = 0usize;
     let mut downloaded_count = 0usize;
     let resolved_packages: Vec<NpmResolvedPackage> = resolved_map.into_values().collect();
+    let mut package_tarballs: Vec<Option<Vec<u8>>> = vec![None; resolved_packages.len()];
+    let mut pending_downloads: Vec<(usize, NpmResolvedPackage, PathBuf)> = Vec::new();
 
-    for pkg in &resolved_packages {
+    for (idx, pkg) in resolved_packages.iter().enumerate() {
         validate_package_name(&pkg.name)?;
         if !pkg.integrity.starts_with("sha512-") {
             return Err(BundlerError::Npm(format!(
@@ -1667,12 +1728,12 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
         }
 
         let cache_path = cache_tarball_path(&cache_root, &pkg.integrity);
-        let tarball_bytes = if cache_path.exists() {
+        if cache_path.exists() {
             let mut bytes = Vec::new();
             fs::File::open(&cache_path)?.read_to_end(&mut bytes)?;
             verify_sri_sha512(&bytes, &pkg.integrity)?;
             from_cache_count += 1;
-            bytes
+            package_tarballs[idx] = Some(bytes);
         } else {
             if config.offline {
                 return Err(BundlerError::Npm(format!(
@@ -1682,16 +1743,69 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
                     cache_path.display()
                 )));
             }
-            let http = client.as_ref().ok_or_else(|| {
-                BundlerError::Npm("HTTP client unavailable in offline mode".to_string())
-            })?;
-            let bytes = rt.block_on(download_tarball(http, pkg))?;
+            pending_downloads.push((idx, pkg.clone(), cache_path));
+        }
+    }
+
+    if !pending_downloads.is_empty() {
+        let http = client.as_ref().ok_or_else(|| {
+            BundlerError::Npm("HTTP client unavailable in offline mode".to_string())
+        })?;
+        let downloaded = rt.block_on(async {
+            let mut join_set = JoinSet::new();
+            let mut iter = pending_downloads.into_iter();
+            let mut results = Vec::new();
+            for _ in 0..MAX_CONCURRENT_NPM_FETCHES {
+                let Some((idx, pkg, cache_path)) = iter.next() else {
+                    break;
+                };
+                let client = http.clone();
+                join_set.spawn(async move {
+                    let bytes = download_tarball(&client, &pkg).await?;
+                    Ok::<_, BundlerError>((idx, pkg, cache_path, bytes))
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(item)) => {
+                        results.push(item);
+                        if let Some((idx, pkg, cache_path)) = iter.next() {
+                            let client = http.clone();
+                            join_set.spawn(async move {
+                                let bytes = download_tarball(&client, &pkg).await?;
+                                Ok::<_, BundlerError>((idx, pkg, cache_path, bytes))
+                            });
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(BundlerError::Npm(format!(
+                            "Tarball download task failed: {err}"
+                        )));
+                    }
+                }
+            }
+            Ok::<_, BundlerError>(results)
+        })?;
+        for (idx, pkg, cache_path, bytes) in downloaded {
             verify_sri_sha512(&bytes, &pkg.integrity)?;
             write_cache_atomic(&cache_path, &bytes)?;
             downloaded_count += 1;
-            bytes
-        };
+            package_tarballs[idx] = Some(bytes);
+        }
+    }
 
+    for (pkg, maybe_bytes) in resolved_packages.iter().zip(package_tarballs) {
+        let Some(tarball_bytes) = maybe_bytes else {
+            return Err(BundlerError::Npm(format!(
+                "Missing tarball payload for '{}@{}'",
+                pkg.name, pkg.version
+            )));
+        };
         let target_dir = node_modules_dir.join(&pkg.name);
         extract_tarball_safely(&tarball_bytes, &target_dir)?;
     }

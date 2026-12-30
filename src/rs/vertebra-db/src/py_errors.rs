@@ -285,6 +285,38 @@ pub fn resolve_db_exceptions(py: Python<'_>) -> PyResult<&'static DbPyExceptionT
     })
 }
 
+fn instantiate_db_exc_inner<'py, V>(
+    py: Python<'py>,
+    ty: &Py<PyType>,
+    message: &str,
+    sqlstate: Option<&str>,
+    vendor_code: Option<V>,
+    is_transient: bool,
+) -> PyErr
+where
+    V: pyo3::IntoPyObject<'py>,
+{
+    match ty.bind(py).call1((message,)) {
+        Ok(inst) => {
+            let sqlstate_attr = pyo3::intern!(py, "sqlstate");
+            if let Some(code) = sqlstate {
+                let _ = inst.setattr(sqlstate_attr, code);
+            } else {
+                let _ = inst.setattr(sqlstate_attr, py.None());
+            }
+            let vendor_attr = pyo3::intern!(py, "vendor_code");
+            if let Some(code) = vendor_code {
+                let _ = inst.setattr(vendor_attr, code);
+            } else {
+                let _ = inst.setattr(vendor_attr, py.None());
+            }
+            let _ = inst.setattr(pyo3::intern!(py, "is_transient"), is_transient);
+            PyErr::from_value(inst)
+        }
+        Err(err) => err,
+    }
+}
+
 /// Instantiate a Python exception carrying `.sqlstate`, numeric `.vendor_code`, and `.is_transient`.
 pub fn instantiate_db_exc(
     py: Python<'_>,
@@ -294,23 +326,7 @@ pub fn instantiate_db_exc(
     vendor_code: Option<i64>,
     is_transient: bool,
 ) -> PyErr {
-    match ty.bind(py).call1((message,)) {
-        Ok(inst) => {
-            if let Some(code) = sqlstate {
-                let _ = inst.setattr("sqlstate", code);
-            } else {
-                let _ = inst.setattr("sqlstate", py.None());
-            }
-            if let Some(code) = vendor_code {
-                let _ = inst.setattr("vendor_code", code);
-            } else {
-                let _ = inst.setattr("vendor_code", py.None());
-            }
-            let _ = inst.setattr("is_transient", is_transient);
-            PyErr::from_value(inst)
-        }
-        Err(err) => err,
-    }
+    instantiate_db_exc_inner(py, ty, message, sqlstate, vendor_code, is_transient)
 }
 
 /// Instantiate a Python exception carrying `.sqlstate`, string `.vendor_code`, and `.is_transient`.
@@ -322,23 +338,7 @@ pub fn instantiate_db_exc_str_vendor(
     vendor_code: Option<&str>,
     is_transient: bool,
 ) -> PyErr {
-    match ty.bind(py).call1((message,)) {
-        Ok(inst) => {
-            if let Some(code) = sqlstate {
-                let _ = inst.setattr("sqlstate", code);
-            } else {
-                let _ = inst.setattr("sqlstate", py.None());
-            }
-            if let Some(code) = vendor_code {
-                let _ = inst.setattr("vendor_code", code);
-            } else {
-                let _ = inst.setattr("vendor_code", py.None());
-            }
-            let _ = inst.setattr("is_transient", is_transient);
-            PyErr::from_value(inst)
-        }
-        Err(err) => err,
-    }
+    instantiate_db_exc_inner(py, ty, message, sqlstate, vendor_code, is_transient)
 }
 
 /// Instantiate a `InterfaceError` for PEP 249 cursor lifecycle violations.

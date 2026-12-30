@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use pyo3::exceptions::PyException;
@@ -212,7 +212,7 @@ fn raw_header_to_bytes(raw_header: Option<&Bound<'_, PyBytes>>) -> Bytes {
 
 #[pyclass(name = "_TrackedSubmit", frozen, immutable_type)]
 struct TrackedSubmit {
-    inner: Py<PyAny>,
+    inner: Mutex<Option<Py<PyAny>>>,
     submitted: Arc<AtomicBool>,
 }
 
@@ -225,9 +225,35 @@ impl TrackedSubmit {
         args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
-        let res = self.inner.bind(py).call(args, kwargs)?;
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|f| f.clone_ref(py))
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("submitter cleared"))?;
+        let res = inner.bind(py).call(args, kwargs)?;
         self.submitted.store(true, Ordering::Release);
         Ok(res.unbind())
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::pyclass::PyVisit<'_>,
+    ) -> Result<(), pyo3::pyclass::PyTraverseError> {
+        if let Ok(guard) = self.inner.try_lock() {
+            visit.call(&*guard)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(inner);
     }
 }
 
@@ -293,11 +319,14 @@ fn try_submit_native_special_checked<'py>(
     let is_struct = raw
         .is_instance(struct_type.bind(py))
         .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let mut has_to_fastpath_tuple = false;
+    let mut is_raw_aiter = false;
     let candidate = if is_struct {
         let raw_type = raw.get_type();
-        let is_special_struct = raw_type
+        has_to_fastpath_tuple = raw_type
             .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
-            .map_err(SpecialSubmitError::BeforeSubmit)?
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        let is_special_struct = has_to_fastpath_tuple
             || raw_type
                 .hasattr(pyo3::intern!(py, "iter_tasks"))
                 .map_err(SpecialSubmitError::BeforeSubmit)?;
@@ -306,11 +335,20 @@ fn try_submit_native_special_checked<'py>(
             return Ok(SpecialOutcome::NotSpecial);
         }
         true
-    } else {
-        raw.is_instance_of::<PyTuple>()
-            || raw
+    } else if raw.is_instance_of::<PyTuple>() {
+        if let Ok(t) = raw.cast::<PyTuple>()
+            && t.len() == 3
+        {
+            is_raw_aiter = raw
                 .hasattr(pyo3::intern!(py, "__aiter__"))
-                .map_err(SpecialSubmitError::BeforeSubmit)?
+                .map_err(SpecialSubmitError::BeforeSubmit)?;
+        }
+        true
+    } else {
+        is_raw_aiter = raw
+            .hasattr(pyo3::intern!(py, "__aiter__"))
+            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        is_raw_aiter
             || raw
                 .hasattr(pyo3::intern!(py, "buffer_view"))
                 .map_err(SpecialSubmitError::BeforeSubmit)?
@@ -346,11 +384,7 @@ fn try_submit_native_special_checked<'py>(
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         if !is_direct {
             if is_struct {
-                if !raw
-                    .get_type()
-                    .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
-                    .map_err(SpecialSubmitError::BeforeSubmit)?
-                {
+                if !has_to_fastpath_tuple {
                     return Ok(SpecialOutcome::NotSpecial);
                 }
             } else {
@@ -378,20 +412,23 @@ fn try_submit_native_special_checked<'py>(
     let tracked_submit = Py::new(
         py,
         TrackedSubmit {
-            inner: submit_fn.unbind(),
+            inner: Mutex::new(Some(submit_fn.unbind())),
             submitted: Arc::clone(&submitted),
         },
     )
     .map_err(SpecialSubmitError::BeforeSubmit)?;
 
-    let is_direct_async_stream = raw.hasattr(pyo3::intern!(py, "__aiter__")).unwrap_or(false)
-        || raw.cast::<PyTuple>().ok().is_some_and(|t| {
-            t.len() == 3
-                && t.get_item(2).ok().is_some_and(|item| {
-                    item.hasattr(pyo3::intern!(py, "__aiter__"))
-                        .unwrap_or(false)
-                })
-        });
+    let is_direct_async_stream = if is_struct {
+        raw.hasattr(pyo3::intern!(py, "__aiter__")).unwrap_or(false)
+    } else {
+        is_raw_aiter
+    } || raw.cast::<PyTuple>().ok().is_some_and(|t| {
+        t.len() == 3
+            && t.get_item(2).ok().is_some_and(|item| {
+                item.hasattr(pyo3::intern!(py, "__aiter__"))
+                    .unwrap_or(false)
+            })
+    });
 
     let kwargs = PyDict::new(py);
     kwargs
@@ -412,7 +449,7 @@ fn try_submit_native_special_checked<'py>(
         let tracked_stream = Py::new(
             py,
             TrackedSubmit {
-                inner: stream_fn.unbind(),
+                inner: Mutex::new(Some(stream_fn.unbind())),
                 submitted: Arc::clone(&submitted),
             },
         )

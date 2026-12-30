@@ -12,6 +12,7 @@ use tiberius::ToSql;
 use tiberius::numeric::Numeric;
 use tiberius::xml::XmlData;
 use uuid::Uuid;
+use vertebra_db::py_bytes::copy_bytes_like;
 use vertebra_db::rewrite_mssql_placeholders;
 
 use crate::errors::MssqlError;
@@ -179,7 +180,9 @@ pub fn py_any_to_mssql_param(obj: &Bound<'_, PyAny>) -> Result<MssqlParam, Mssql
         return Ok(MssqlParam::Bytes(b.as_bytes().to_vec()));
     }
     if let Ok(ba) = obj.cast::<PyByteArray>() {
-        return Ok(MssqlParam::Bytes(unsafe { ba.as_bytes() }.to_vec()));
+        let bytes = copy_bytes_like(ba.as_any())
+            .ok_or_else(|| MssqlError::data("failed to copy bytearray parameter"))?;
+        return Ok(MssqlParam::Bytes(bytes));
     }
 
     let type_name = obj

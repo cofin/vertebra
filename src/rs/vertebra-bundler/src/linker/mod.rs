@@ -7,20 +7,21 @@ mod rewrite;
 #[cfg(test)]
 mod tests;
 
+use crate::bundler::{parse_source, transform_program};
 use crate::errors::{BundlerError, Result};
 use crate::resolver::{ModuleFormat, ModuleGraph, ModuleNode};
 use helpers::{escape_js_line_separators, is_valid_js_identifier};
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
-use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
 use oxc_sourcemap::{ConcatSourceMapBuilder, SourceMap, Token};
 use oxc_span::SourceType;
-use oxc_transformer::{TransformOptions, Transformer};
+use oxc_transformer::TransformOptions;
 use rewrite::rewrite_program;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -29,9 +30,15 @@ fn append_chunk(code: &mut String, line_offset: &mut u32, chunk: &str) {
     *line_offset += chunk.bytes().filter(|&b| b == b'\n').count() as u32;
 }
 
+pub(crate) struct LinkedAsset {
+    pub rel_path: String,
+    pub contents: Vec<u8>,
+}
+
 pub(crate) struct LinkedBundle {
     pub code: String,
     pub sourcemap: Option<String>,
+    pub assets: Vec<LinkedAsset>,
     #[cfg(test)]
     pub bundled_paths: Vec<PathBuf>,
 }
@@ -44,21 +51,39 @@ pub(super) struct ModuleExportSummary {
     pub(super) export_all_external: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn link_module_graph<'a>(
     allocator: &'a Allocator,
     graph: &mut ModuleGraph<'a>,
     minify: bool,
     target: &str,
     sourcemap: bool,
-    root_dir: &Path,
+    canonical_root: &Path,
+) -> Result<LinkedBundle> {
+    link_module_graph_with_asset_prefix(
+        allocator,
+        graph,
+        minify,
+        target,
+        sourcemap,
+        canonical_root,
+        "./",
+    )
+}
+
+pub(crate) fn link_module_graph_with_asset_prefix<'a>(
+    allocator: &'a Allocator,
+    graph: &mut ModuleGraph<'a>,
+    minify: bool,
+    target: &str,
+    sourcemap: bool,
+    canonical_root: &Path,
+    asset_url_prefix: &str,
 ) -> Result<LinkedBundle> {
     let transform_options =
         TransformOptions::from_target(target).map_err(BundlerError::Transform)?;
-    let canonical_root = root_dir
-        .canonicalize()
-        .unwrap_or_else(|_| root_dir.to_path_buf());
 
-    let mut external_map: HashMap<String, usize> = HashMap::new();
+    let mut external_map: FxHashMap<String, usize> = FxHashMap::default();
     let mut external_list: Vec<String> = Vec::new();
     for module in &graph.modules {
         for edge in &module.imports {
@@ -114,14 +139,15 @@ pub(crate) fn link_module_graph<'a>(
     );
 
     let mut owned_maps: Vec<(SourceMap<'static>, u32)> = Vec::new();
-    let mut export_summaries: HashMap<usize, ModuleExportSummary> = HashMap::new();
+    let mut assets: Vec<LinkedAsset> = Vec::new();
+    let mut export_summaries: FxHashMap<usize, ModuleExportSummary> = FxHashMap::default();
     #[cfg(test)]
     let mut bundled_paths = Vec::with_capacity(graph.modules.len());
 
     for module in &mut graph.modules {
         #[cfg(test)]
         bundled_paths.push(module.path.clone());
-        let rel_posix = relative_posix_path(&canonical_root, &module.path);
+        let rel_posix = relative_posix_path(canonical_root, &module.path);
         let lowered = lower_module(
             allocator,
             module,
@@ -130,8 +156,12 @@ pub(crate) fn link_module_graph<'a>(
             minify,
             sourcemap,
             &rel_posix,
+            asset_url_prefix,
         )?;
         export_summaries.insert(module.id, lowered.exports);
+        if let Some(asset) = lowered.asset {
+            assets.push(asset);
+        }
 
         match module.format {
             ModuleFormat::Esm => {
@@ -142,7 +172,7 @@ pub(crate) fn link_module_graph<'a>(
                 );
                 line_offset += 2;
             }
-            ModuleFormat::Cjs | ModuleFormat::Json => {
+            ModuleFormat::Cjs | ModuleFormat::Json | ModuleFormat::Asset => {
                 let _ = writeln!(
                     code,
                     "__vtb_modules[{}] = function(module, exports, require) {{",
@@ -167,7 +197,7 @@ pub(crate) fn link_module_graph<'a>(
     let entry_summary = export_summaries.get(&graph.entry_id);
     let mut entry_named = BTreeSet::new();
     let mut entry_external_stars = BTreeSet::new();
-    let mut visited_stars = HashSet::new();
+    let mut visited_stars = FxHashSet::default();
     collect_transitive_named_exports(
         graph.entry_id,
         &export_summaries,
@@ -181,24 +211,22 @@ pub(crate) fn link_module_graph<'a>(
         !entry_named.is_empty() || entry_has_default || !entry_external_stars.is_empty();
 
     if has_entry_exports {
-        code.push_str(&format!(
-            "var __vtb_entry = __vtb_require({});\n",
-            graph.entry_id
-        ));
+        let _ = writeln!(code, "var __vtb_entry = __vtb_require({});", graph.entry_id);
         for (synthetic_idx, name) in entry_named.iter().enumerate() {
-            let alias = format!("__vtb_exp_{synthetic_idx}");
             if is_valid_js_identifier(name) {
-                code.push_str(&format!(
-                    "const {alias} = __vtb_entry.{name};\nexport {{ {alias} as {name} }};\n"
-                ));
+                let _ = write!(
+                    code,
+                    "const __vtb_exp_{synthetic_idx} = __vtb_entry.{name};\nexport {{ __vtb_exp_{synthetic_idx} as {name} }};\n"
+                );
             } else {
                 let key_json =
                     escape_js_line_separators(serde_json::to_string(name).map_err(|e| {
                         BundlerError::Transform(format!("Invalid export name '{name}': {e}"))
                     })?);
-                code.push_str(&format!(
-                    "const {alias} = __vtb_entry[{key_json}];\nexport {{ {alias} as {key_json} }};\n"
-                ));
+                let _ = write!(
+                    code,
+                    "const __vtb_exp_{synthetic_idx} = __vtb_entry[{key_json}];\nexport {{ __vtb_exp_{synthetic_idx} as {key_json} }};\n"
+                );
             }
         }
         if entry_has_default {
@@ -209,10 +237,10 @@ pub(crate) fn link_module_graph<'a>(
                 escape_js_line_separators(serde_json::to_string(ext_spec).map_err(|e| {
                     BundlerError::Transform(format!("Invalid external export specifier: {e}"))
                 })?);
-            code.push_str(&format!("export * from {escaped};\n"));
+            let _ = writeln!(code, "export * from {escaped};");
         }
     } else {
-        code.push_str(&format!("__vtb_require({});\n", graph.entry_id));
+        let _ = writeln!(code, "__vtb_require({});", graph.entry_id);
     }
 
     let sourcemap_json = if sourcemap {
@@ -225,6 +253,7 @@ pub(crate) fn link_module_graph<'a>(
     Ok(LinkedBundle {
         code,
         sourcemap: sourcemap_json,
+        assets,
         #[cfg(test)]
         bundled_paths,
     })
@@ -233,18 +262,65 @@ pub(crate) fn link_module_graph<'a>(
 struct LoweredModule {
     code: String,
     sourcemap: Option<SourceMap<'static>>,
+    asset: Option<LinkedAsset>,
     exports: ModuleExportSummary,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "module lowering receives flat graph context and asset prefix without intermediate struct allocation"
+)]
 fn lower_module<'a>(
     allocator: &'a Allocator,
     module: &mut ModuleNode<'a>,
-    external_map: &HashMap<String, usize>,
+    external_map: &FxHashMap<String, usize>,
     transform_options: &TransformOptions,
     minify: bool,
     sourcemap: bool,
     rel_posix: &str,
+    asset_url_prefix: &str,
 ) -> Result<LoweredModule> {
+    if module.format == ModuleFormat::Asset {
+        let bytes = module.asset_bytes.take().ok_or_else(|| {
+            BundlerError::Transform(format!(
+                "Missing binary bytes for asset module '{}'",
+                module.path.display()
+            ))
+        })?;
+        let digest = Sha256::digest(&bytes);
+        let short_hash = &hex::encode(digest)[..8];
+        let stem = module
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "asset".to_string());
+        let ext = module
+            .path
+            .extension()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "bin".to_string());
+        let asset_rel = format!("assets/{stem}.{short_hash}.{ext}");
+        let url_json = escape_js_line_separators(
+            serde_json::to_string(&format!("{asset_url_prefix}{asset_rel}")).map_err(|e| {
+                BundlerError::Transform(format!("Failed to serialize asset URL: {e}"))
+            })?,
+        );
+        return Ok(LoweredModule {
+            code: format!("module.exports = {url_json};"),
+            sourcemap: None,
+            asset: Some(LinkedAsset {
+                rel_path: asset_rel,
+                contents: bytes,
+            }),
+            exports: ModuleExportSummary {
+                named: Vec::new(),
+                has_default: false,
+                export_all_internal: Vec::new(),
+                export_all_external: Vec::new(),
+            },
+        });
+    }
+
     if module.format == ModuleFormat::Json {
         let parsed: Value =
             serde_json::from_str(module.source).map_err(|e| BundlerError::Parse {
@@ -272,6 +348,7 @@ fn lower_module<'a>(
         return Ok(LoweredModule {
             code,
             sourcemap: map,
+            asset: None,
             exports: ModuleExportSummary {
                 named: Vec::new(),
                 has_default: false,
@@ -281,7 +358,7 @@ fn lower_module<'a>(
         });
     }
 
-    let edge_map: HashMap<&str, Option<usize>> = module
+    let edge_map: FxHashMap<&str, Option<usize>> = module
         .imports
         .iter()
         .map(|edge| (edge.specifier.as_str(), edge.target))
@@ -292,34 +369,11 @@ fn lower_module<'a>(
         None => {
             let source_type =
                 SourceType::from_path(&module.path).unwrap_or_else(|_| SourceType::mjs());
-            let ret = Parser::new(allocator, module.source, source_type).parse();
-            if !ret.diagnostics.is_empty() {
-                return Err(BundlerError::Parse {
-                    path: module.path.to_string_lossy().into_owned(),
-                    message: ret
-                        .diagnostics
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                });
-            }
-            ret.program
+            parse_source(allocator, &module.path, module.source, source_type)?
         }
     };
 
-    let semantic_ret = SemanticBuilder::new().build(&program);
-    let scoping = semantic_ret.semantic.into_scoping();
-    let transform_result = Transformer::new(allocator, &module.path, transform_options)
-        .build_with_scoping(scoping, &mut program);
-    if !transform_result.diagnostics.is_empty() {
-        let msgs: Vec<String> = transform_result
-            .diagnostics
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        return Err(BundlerError::Transform(msgs.join("; ")));
-    }
+    transform_program(allocator, &module.path, &mut program, transform_options)?;
 
     let exports = rewrite_program(
         allocator,
@@ -347,14 +401,15 @@ fn lower_module<'a>(
     Ok(LoweredModule {
         code: codegen.code,
         sourcemap: codegen.map.map(SourceMap::into_owned),
+        asset: None,
         exports,
     })
 }
 
 fn collect_transitive_named_exports(
     module_id: usize,
-    summaries: &HashMap<usize, ModuleExportSummary>,
-    visited: &mut HashSet<usize>,
+    summaries: &FxHashMap<usize, ModuleExportSummary>,
+    visited: &mut FxHashSet<usize>,
     out: &mut BTreeSet<String>,
     out_external_stars: &mut BTreeSet<String>,
 ) {
@@ -376,6 +431,9 @@ fn collect_transitive_named_exports(
 }
 
 pub(crate) fn relative_posix_path(root: &Path, target: &Path) -> String {
+    if let Ok(stripped) = target.strip_prefix(root) {
+        return path_to_posix(stripped);
+    }
     let canonical_target = target
         .canonicalize()
         .unwrap_or_else(|_| target.to_path_buf());

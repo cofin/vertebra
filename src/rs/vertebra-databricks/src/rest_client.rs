@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::client::WorkspaceTls;
 use crate::codec::{DatabricksQueryOptions, ResultDisposition, rewrite_positional_params_for_rest};
-use crate::download::{PresignedDownloader, add_ca_pem};
+use crate::download::PresignedDownloader;
 use crate::errors::{DatabricksError, sanitize_secret_text};
 use crate::rest_models::{
     MAX_INLINE_BYTES, StatementRequest, StatementResponse, StatementResultData, StatementState,
@@ -93,8 +93,8 @@ impl RestStatementClient {
         if is_cleartext {
             builder = builder.no_proxy();
         }
-        let builder = add_ca_pem(builder, config.ca_pem.as_deref())?;
-        let builder = tls.apply_to_workspace_builder(&config.base_url, builder)?;
+        let builder =
+            tls.apply_to_workspace_builder(&config.base_url, builder, config.ca_pem.as_deref())?;
         let api_http = builder.build().map_err(|err| {
             DatabricksError::Http(format!(
                 "failed to build Databricks REST HTTP client: {err}"

@@ -16,8 +16,8 @@ use vertebra_core::multipart::{
 };
 use vertebra_core::router::normalize_request_path;
 use vertebra_core::transport::{
-    BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, encode_headers_compact,
-    encode_path_params, encode_peer_addr, iter_raw_headers, method_tag_from_str,
+    BatchSnapshot, MAX_CUSTOM_METHOD_LEN, METHOD_TAG_CUSTOM, TransportNode, encode_path_params,
+    encode_peer_addr, iter_raw_headers, method_tag_from_str,
 };
 
 use crate::asgi::AsgiScope;
@@ -400,15 +400,8 @@ impl Request {
             None => Bytes::new(),
         };
 
-        let mut raw_pairs = crate::response::extract_headers_list(headers)?;
-        for (name, _) in &mut raw_pairs {
-            name.make_ascii_lowercase();
-        }
-        let raw_headers = if raw_pairs.is_empty() {
-            Vec::new()
-        } else {
-            encode_headers_compact(&raw_pairs)
-        };
+        let raw_headers =
+            crate::headers::encode_py_headers_compact_smallvec(headers.as_ref(), true)?;
 
         let raw_params = match path_params {
             Some(params) => {
@@ -762,13 +755,13 @@ impl Request {
         py: Python<'py>,
         root_path: Option<String>,
     ) -> PyResult<Bound<'py, AsgiScope>> {
+        let shared_root = match root_path {
+            Some(r) if !r.is_empty() => Arc::from(r),
+            _ => crate::asgi::scope::empty_root_path(),
+        };
         new_gc_tracked(
             py,
-            AsgiScope::new(
-                Arc::clone(&self.batch),
-                self.index,
-                root_path.unwrap_or_default(),
-            ),
+            AsgiScope::new_with_shared_root(Arc::clone(&self.batch), self.index, shared_root),
         )
     }
 
@@ -782,6 +775,20 @@ impl Request {
         url_scheme: Option<String>,
         root_path: &str,
     ) -> PyResult<Bound<'py, WsgiEnviron>> {
+        if root_path.is_empty()
+            && server_name.is_none()
+            && server_port.is_none()
+            && url_scheme.is_none()
+        {
+            return new_gc_tracked(
+                py,
+                WsgiEnviron::with_config(
+                    Arc::clone(&self.batch),
+                    self.index,
+                    crate::wsgi::environ::default_wsgi_config(),
+                ),
+            );
+        }
         let root = crate::headers::concrete_root_path(self.batch.path(self.index), root_path);
         new_gc_tracked(
             py,
@@ -812,10 +819,11 @@ impl Request {
 
     /// Connected client `(ip, port)` when propagated from ingress, otherwise `None`.
     #[getter]
-    fn client(&self) -> Option<(String, u16)> {
+    fn client<'py>(&self, py: Python<'py>) -> PyResult<Option<(Bound<'py, PyString>, u16)>> {
         self.batch
             .peer_addr(self.index)
-            .map(|addr| (addr.ip().to_string(), addr.port()))
+            .map(|addr| Ok((crate::headers::format_ip_py(py, addr.ip())?, addr.port())))
+            .transpose()
     }
 
     /// URL scheme (`"https"` when TLS is active, otherwise `"http"`).

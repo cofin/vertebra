@@ -26,20 +26,21 @@ google-cloud-auth = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-rpc = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
-half = { version = "=2.7.1", optional = true }
+half = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
-itoa = "1"
+itoa = { workspace = true }
 pyo3 = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
+rustc-hash = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, optional = true }
 ryu = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }
-socket2 = { version = "=0.6.7", features = ["all"], optional = true }
+socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
@@ -52,7 +53,7 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 arrow-ipc = { workspace = true }
 proptest = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 tokio = { workspace = true }
 
 [features]
@@ -88,7 +89,7 @@ gcp = [
     "vertebra-core/gcp-auth",
 ]
 pyo3 = ["dep:pyo3", "dep:tokio", "vertebra-core/pyo3"]
-rustls-provider = ["dep:rustls", "vertebra-core/rustls-provider"]
+rustls-provider = ["dep:rustls", "vertebra-core/tls-client"]
 transport = [
     "dialer",
     "rustls-provider",

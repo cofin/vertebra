@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(any(unix, windows))]
 use super::map_shm_error;
-use super::{
-    BrokerError, CLOCK_REF_BIT, MAX_STATEMENT_CAPACITY, checked_aligned_section, stable_hash64,
-};
+use super::{BrokerError, CLOCK_REF_BIT, MAX_STATEMENT_CAPACITY, checked_aligned_section};
 use crate::shm::ShmRegion;
 #[cfg(any(unix, windows))]
 use crate::shm::{NamedAttach, ShmError};
@@ -77,16 +75,13 @@ unsafe impl Sync for ShmStatementCache {}
 
 impl ShmStatementCache {
     pub fn compute_sql_hash(dialect_tag: u8, raw_sql: &[u8]) -> u64 {
-        let mut stack_buf = [0u8; 512];
-        if raw_sql.len() < stack_buf.len() {
-            stack_buf[0] = dialect_tag;
-            stack_buf[1..=raw_sql.len()].copy_from_slice(raw_sql);
-            return stable_hash64(&stack_buf[..=raw_sql.len()]);
-        }
-        let mut heap_buf = Vec::with_capacity(raw_sql.len() + 1);
-        heap_buf.push(dialect_tag);
-        heap_buf.extend_from_slice(raw_sql);
-        stable_hash64(&heap_buf)
+        use std::hash::Hasher as _;
+
+        let mut hasher =
+            twox_hash::xxhash3_64::RawHasher::new(twox_hash::xxhash3_64::SecretBuffer::default());
+        hasher.write(&[dialect_tag]);
+        hasher.write(raw_sql);
+        hasher.finish()
     }
 
     pub const fn required_size(capacity: u32) -> usize {
@@ -907,5 +902,20 @@ mod tests {
         // Re-initializing the header resets the epoch to 0.
         let reset = ShmStatementCache::from_region_at_offset(region, 0, 4, true).unwrap();
         assert_eq!(reset.invalidation_epoch(), 0);
+    }
+
+    #[test]
+    fn compute_sql_hash_matches_contiguous_oneshot_across_lengths() {
+        for len in [0usize, 1, 8, 15, 16, 17, 128, 240, 241, 511, 512, 1024] {
+            let sql: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut combined = Vec::with_capacity(len + 1);
+            combined.push(7u8);
+            combined.extend_from_slice(&sql);
+            assert_eq!(
+                ShmStatementCache::compute_sql_hash(7, &sql),
+                super::super::stable_hash64(&combined),
+                "hash mismatch at len={len}"
+            );
+        }
     }
 }

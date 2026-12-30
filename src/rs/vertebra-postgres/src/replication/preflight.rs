@@ -203,7 +203,7 @@ pub(super) async fn run_connect_preflight(
         let (catalog, identities) = if preflight.has_published_tables {
             preload_publication_types(&mut meta_conn, config.connect_timeout, publication).await?
         } else {
-            (TypeCatalog::new_with_builtins(), HashMap::new())
+            (crate::codecs::BUILTIN_CATALOG.clone(), HashMap::new())
         };
         Ok((preflight, catalog, identities))
     }
@@ -262,7 +262,7 @@ pub(super) async fn run_verified_connect_preflight(
                 .await
                 .map_err(VerifiedConnectFailure::Other)?
         } else {
-            (TypeCatalog::new_with_builtins(), HashMap::new())
+            (crate::codecs::BUILTIN_CATALOG.clone(), HashMap::new())
         };
         Ok((preflight, resume_lsn, catalog, identities))
     }

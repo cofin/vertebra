@@ -230,39 +230,13 @@ pub fn validate_database_name(database: &str) -> Result<(), SybaseError> {
 }
 
 fn percent_decode(raw: &str) -> Result<String, SybaseError> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            if idx + 2 >= bytes.len() {
-                return Err(SybaseError::config(format!(
-                    "truncated percent-encoding in DSN component `{raw}`"
-                )));
-            }
-            let hi = hex_nibble(bytes[idx + 1])?;
-            let lo = hex_nibble(bytes[idx + 2])?;
-            out.push((hi << 4) | lo);
-            idx += 3;
-        } else {
-            out.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|e| SybaseError::config(format!("invalid UTF-8 in DSN component `{raw}`: {e}")))
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, SybaseError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(SybaseError::config(format!(
-            "invalid hex digit `{}` in DSN percent-encoding",
-            byte as char
-        ))),
-    }
+    vertebra_core::util::percent_decode_strict(raw)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|e| {
+            SybaseError::config(format!(
+                "invalid percent-encoding in DSN component `{raw}`: {e}"
+            ))
+        })
 }
 
 fn parse_dsn_bool(key: &str, raw: &str) -> Result<bool, SybaseError> {

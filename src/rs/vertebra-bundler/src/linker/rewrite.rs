@@ -18,7 +18,8 @@ use oxc_ast::ast::{
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{VisitMut, walk_mut};
 use oxc_span::{SPAN, Span};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::path::Path;
 
 struct PendingExportGetter<'a> {
@@ -32,12 +33,12 @@ pub(super) fn rewrite_program<'a>(
     program: &mut Program<'a>,
     module_path: &Path,
     format: ModuleFormat,
-    edge_map: &HashMap<&str, Option<usize>>,
-    external_map: &HashMap<String, usize>,
+    edge_map: &FxHashMap<&str, Option<usize>>,
+    external_map: &FxHashMap<String, usize>,
 ) -> Result<ModuleExportSummary> {
     let builder = AstBuilder::from_program(allocator, program);
     let require_callee = match format {
-        ModuleFormat::Cjs | ModuleFormat::Json => "require",
+        ModuleFormat::Cjs | ModuleFormat::Json | ModuleFormat::Asset => "require",
         ModuleFormat::Esm => "__vtb_require",
     };
     let mut rewriter = RequireRewriter {
@@ -65,7 +66,7 @@ pub(super) fn rewrite_program<'a>(
     let mut import_stmts = ArenaVec::new_in(&builder);
     let mut export_star_stmts = ArenaVec::new_in(&builder);
     let mut body_stmts = ArenaVec::new_in(&builder);
-    let mut live_bindings: HashMap<String, LiveBinding> = HashMap::new();
+    let mut live_bindings: FxHashMap<&'a str, LiveBinding<'a>> = FxHashMap::default();
     let mut tmp_counter = 0usize;
 
     let has_any_esm_export = original_body.iter().any(|s| {
@@ -131,8 +132,9 @@ pub(super) fn rewrite_program<'a>(
                     for item in specifiers {
                         match item {
                             ImportDeclarationSpecifier::ImportDefaultSpecifier(def_spec) => {
+                                let local_key = allocator.alloc_str(def_spec.local.name.as_str());
                                 live_bindings.insert(
-                                    def_spec.local.name.as_str().to_string(),
+                                    local_key,
                                     LiveBinding::Default {
                                         dep_var: dep_expr.var_name().to_string(),
                                         is_external: dep_expr.is_external,
@@ -153,10 +155,10 @@ pub(super) fn rewrite_program<'a>(
                                     continue;
                                 }
                                 let imported = module_export_name_str(&named_spec.imported);
-                                let local_name = named_spec.local.name.as_str().to_string();
+                                let local_key = allocator.alloc_str(named_spec.local.name.as_str());
                                 if imported == "default" {
                                     live_bindings.insert(
-                                        local_name,
+                                        local_key,
                                         LiveBinding::Default {
                                             dep_var: dep_expr.var_name().to_string(),
                                             is_external: dep_expr.is_external,
@@ -164,10 +166,10 @@ pub(super) fn rewrite_program<'a>(
                                     );
                                 } else {
                                     live_bindings.insert(
-                                        local_name,
+                                        local_key,
                                         LiveBinding::Named {
                                             dep_var: dep_expr.var_name().to_string(),
-                                            imported_name: imported.to_string(),
+                                            imported_name: allocator.alloc_str(imported),
                                         },
                                     );
                                 }
@@ -180,19 +182,19 @@ pub(super) fn rewrite_program<'a>(
                 let inner_decl = decl.declaration.take_in(&builder);
                 match inner_decl {
                     Declaration::VariableDeclaration(var_decl) => {
-                        let mut names = Vec::new();
+                        let mut names: SmallVec<[&str; 8]> = SmallVec::new();
                         for declarator in &var_decl.declarations {
                             collect_binding_names(&declarator.id, &mut names);
                         }
-                        body_stmts.push(Statement::VariableDeclaration(var_decl));
                         for name in names {
-                            record_export_name(&mut summary, &name);
+                            record_export_name(&mut summary, name);
                             pending_getters.push(PendingExportGetter {
-                                exported: name.clone(),
-                                return_expr: make_ident_ref(&name, &builder),
+                                exported: name.to_string(),
+                                return_expr: make_ident_ref(name, &builder),
                                 rewrite_live: false,
                             });
                         }
+                        body_stmts.push(Statement::VariableDeclaration(var_decl));
                     }
                     Declaration::FunctionDeclaration(func) => {
                         let fn_name = func.id.as_ref().map(|id| id.name.as_str().to_string());
@@ -454,8 +456,8 @@ fn emit_side_effect_import<'a>(
     span: Span,
     specifier: &str,
     module_path: &Path,
-    edge_map: &HashMap<&str, Option<usize>>,
-    external_map: &HashMap<String, usize>,
+    edge_map: &FxHashMap<&str, Option<usize>>,
+    external_map: &FxHashMap<String, usize>,
     builder: &AstBuilder<'a>,
     stmts: &mut ArenaVec<'a, Statement<'a>>,
 ) -> Result<()> {
@@ -481,8 +483,8 @@ fn emit_side_effect_import<'a>(
 fn resolve_dep_expr<'a>(
     specifier: &str,
     module_path: &Path,
-    edge_map: &HashMap<&str, Option<usize>>,
-    external_map: &HashMap<String, usize>,
+    edge_map: &FxHashMap<&str, Option<usize>>,
+    external_map: &FxHashMap<String, usize>,
     builder: &AstBuilder<'a>,
     tmp_counter: &mut usize,
     stmts: &mut ArenaVec<'a, Statement<'a>>,
@@ -522,8 +524,8 @@ fn record_export_name(summary: &mut ModuleExportSummary, name: &str) {
 
 struct RequireRewriter<'a, 'b> {
     builder: &'b AstBuilder<'a>,
-    edge_map: &'b HashMap<&'b str, Option<usize>>,
-    external_map: &'b HashMap<String, usize>,
+    edge_map: &'b FxHashMap<&'b str, Option<usize>>,
+    external_map: &'b FxHashMap<String, usize>,
     require_callee: &'b str,
 }
 

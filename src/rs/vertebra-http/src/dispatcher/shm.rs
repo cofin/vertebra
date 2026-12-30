@@ -80,6 +80,53 @@ fn push_stream_credit(
     }
 }
 
+const BATCH_HEADER_SIZE: usize = 16;
+
+fn serialize_single_request_into(
+    out: &mut [u8],
+    flags: u32,
+    mut node: TransportNode,
+    components: &[&[u8]],
+) -> usize {
+    let slab_len: usize = components.iter().map(|c| c.len()).sum();
+
+    let mut offset = 0;
+    out[offset..offset + 4].copy_from_slice(&flags.to_le_bytes());
+    offset += 4;
+    out[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
+    offset += 4;
+    out[offset..offset + 4].copy_from_slice(&(slab_len as u32).to_le_bytes());
+    offset += 4;
+    out[offset..offset + 4].fill(0);
+    offset += 4;
+    debug_assert_eq!(offset, BATCH_HEADER_SIZE);
+
+    let mut slab_offset = 0usize;
+    node.path_offset = slab_offset as u32;
+    slab_offset += node.path_len as usize;
+    if node.query_len > 0 {
+        node.query_offset = slab_offset as u32;
+        slab_offset += node.query_len as usize;
+    }
+    node.headers_offset = slab_offset as u32;
+    slab_offset += node.headers_len as usize;
+    node.body_offset = slab_offset as u32;
+
+    let node_size = std::mem::size_of::<TransportNode>();
+    // SAFETY: `TransportNode` is `#[repr(C)]`, `Copy`, and contains only primitive integers.
+    let node_bytes = unsafe {
+        std::slice::from_raw_parts((&node as *const TransportNode).cast::<u8>(), node_size)
+    };
+    out[offset..offset + node_size].copy_from_slice(node_bytes);
+    offset += node_size;
+
+    for comp in components {
+        out[offset..offset + comp.len()].copy_from_slice(comp);
+        offset += comp.len();
+    }
+    offset
+}
+
 /// Failure reason when dispatching a targeted single request to a specific SHM worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShmTargetError {
@@ -344,34 +391,37 @@ impl ShmDispatcher {
             _reserved: [0; 7],
         };
 
-        let mut components = Vec::with_capacity(7);
-        components.push(path_str.as_bytes());
+        let mut components: [&[u8]; 7] = [&[]; 7];
+        let mut component_count = 0usize;
+        components[component_count] = path_str.as_bytes();
+        component_count += 1;
         if let Some(q) = query_str {
-            components.push(q.as_bytes());
+            components[component_count] = q.as_bytes();
+            component_count += 1;
         }
-        components.push(headers_mp.as_ref());
-        components.push(body.as_ref());
+        components[component_count] = headers_mp.as_ref();
+        component_count += 1;
+        components[component_count] = body.as_ref();
+        component_count += 1;
         if !path_params.is_empty() {
-            components.push(path_params.as_ref());
+            components[component_count] = path_params.as_ref();
+            component_count += 1;
         }
         if peer_addr_len > 0 {
-            components.push(&peer_addr_raw[..peer_addr_len as usize]);
+            components[component_count] = &peer_addr_raw[..peer_addr_len as usize];
+            component_count += 1;
         }
         if custom_method_len > 0 {
-            components.push(&custom_method[..custom_method_len]);
+            components[component_count] = &custom_method[..custom_method_len];
+            component_count += 1;
         }
-
-        let mut writer = ShmBatchWriter {
-            nodes: vec![node],
-            components,
-            flags: req_flags,
-        };
 
         match worker
             .ring_pair
             .request_ring
-            .try_send_with(req_flags, |slot| writer.serialize_into(slot))
-        {
+            .try_send_with(req_flags, |slot| {
+                serialize_single_request_into(slot, req_flags, node, &components[..component_count])
+            }) {
             Ok(()) => {
                 let _ = worker.ring_pair.notify_request_if_sleeping();
                 Ok(correlation_id)
@@ -397,11 +447,6 @@ impl ShmDispatcher {
         } else {
             false
         }
-    }
-
-    #[inline]
-    fn decrement_active(&self, count: usize) {
-        self.table.sub_active(count);
     }
 
     #[inline]
@@ -950,7 +995,7 @@ impl ShmDispatcher {
             if closed.is_empty() {
                 continue;
             }
-            self.decrement_active(closed.len());
+            self.table.sub_active(closed.len());
             let mut backlog = self
                 .closed_backlog
                 .lock()
@@ -1007,7 +1052,7 @@ impl ShmDispatcher {
             };
             if !targets.is_empty() {
                 total += targets.len();
-                self.decrement_active(targets.len());
+                self.table.sub_active(targets.len());
                 self.decrement_worker_active(worker_id as usize, targets.len());
                 for reply in targets {
                     let _ = reply.send(PendingResponse {
@@ -1086,12 +1131,20 @@ impl ShmDispatcher {
         );
     }
 
+    /// Iterate over all ring pairs without allocating a `Vec`.
+    pub fn iter_ring_pairs(&self) -> impl ExactSizeIterator<Item = &Arc<RingPair>> {
+        self.workers.iter().map(|w| &w.ring_pair)
+    }
+
+    /// Borrow the ring pair for `worker_id`.
+    pub fn ring_pair(&self, worker_id: usize) -> Option<&Arc<RingPair>> {
+        self.workers.get(worker_id).map(|w| &w.ring_pair)
+    }
+
     /// Get all ring pairs (for the response reader).
+    #[deprecated(note = "use iter_ring_pairs() or ring_pair() to avoid allocating a Vec")]
     pub fn ring_pairs(&self) -> Vec<Arc<RingPair>> {
-        self.workers
-            .iter()
-            .map(|w| Arc::clone(&w.ring_pair))
-            .collect()
+        self.iter_ring_pairs().map(Arc::clone).collect()
     }
 
     /// Deliver an ordered frame to a live streaming response.
@@ -1199,6 +1252,62 @@ mod tests {
         assert_eq!(reused.len(), 1);
         assert_eq!(reused[0], local_b.as_slice());
         assert_eq!(reused.as_ptr() as usize, orig_ptr);
+    }
+
+    #[test]
+    fn serialize_single_request_into_matches_batch_writer() {
+        let path = b"/items/42";
+        let query = b"a=1&b=2";
+        let headers = b"\x04host\x04\x00test";
+        let body = b"hello";
+        let path_params = b"\x02id\x02\x0042";
+        let peer_addr = b"\x04\x7f\x00\x00\x01\x1f\x90";
+        let custom = b"PURGE";
+
+        let make_node = |with_opts: bool| TransportNode {
+            method_tag: if with_opts { METHOD_TAG_CUSTOM } else { 0 },
+            http_version_tag: 1,
+            request_flags: 3,
+            peer_addr_len: if with_opts { peer_addr.len() as u8 } else { 0 },
+            path_params_len: if with_opts {
+                path_params.len() as u32
+            } else {
+                0
+            },
+            handler_id: 7,
+            correlation_id: 99,
+            path_offset: 0,
+            path_len: path.len() as u32,
+            query_offset: 0,
+            query_len: if with_opts { query.len() as u32 } else { 0 },
+            headers_offset: 0,
+            headers_len: headers.len() as u32,
+            body_offset: 0,
+            body_len: body.len() as u32,
+            custom_method_len: if with_opts { custom.len() as u8 } else { 0 },
+            _reserved: [0; 7],
+        };
+
+        for with_opts in [false, true] {
+            let node = make_node(with_opts);
+            let comps: Vec<&[u8]> = if with_opts {
+                vec![path, query, headers, body, path_params, peer_addr, custom]
+            } else {
+                vec![path, headers, body]
+            };
+            let mut writer = ShmBatchWriter {
+                nodes: vec![node],
+                components: comps.clone(),
+                flags: 5,
+            };
+            let expected_len = writer.serialized_size();
+            let mut expected = vec![0xaa; expected_len];
+            let mut actual = vec![0xaa; expected_len];
+            let w_len = writer.serialize_into(&mut expected);
+            let a_len = serialize_single_request_into(&mut actual, 5, node, &comps);
+            assert_eq!(a_len, w_len);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
