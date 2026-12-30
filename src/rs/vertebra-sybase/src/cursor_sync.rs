@@ -10,7 +10,7 @@ use crate::cursor_common::{
     run_cursor_executemany, run_cursor_statement,
 };
 use crate::errors::sybase_error_to_py;
-use crate::runtime::run_sync_with_completion_queue;
+use crate::run_sync_with_completion_queue;
 
 /// Synchronous PEP 249 cursor backed by a shared [`SybaseClient`] handle.
 #[pyclass(

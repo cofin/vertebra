@@ -29,7 +29,7 @@ use vertebra_core::util::constant_time_eq;
 
 use crate::signing::{
     SigningError, cached_rsa_signing_key, format_host_with_port, parse_unix_timestamp,
-    percent_decode_utf8, rfc3986_encode, url_origin_matches, validate_expires_in_secs,
+    rfc3986_encode, url_origin_matches, validate_expires_in_secs,
 };
 use crate::store::{
     HttpTimeoutConfig, MultipartCondition, StorageError, select_http_client,
@@ -224,10 +224,10 @@ pub(crate) fn extract_oci_par_object_key(
     if key_seg.is_empty() {
         return Ok(None);
     }
-    let Ok(decoded) = percent_decode_utf8(&key_seg) else {
+    let Ok(decoded) = vertebra_core::util::percent_decode_strict(&key_seg) else {
         return Ok(None);
     };
-    Ok((!decoded.trim_start_matches('/').is_empty()).then_some(decoded))
+    Ok((!decoded.trim_start_matches('/').is_empty()).then(|| decoded.into_owned()))
 }
 
 /// OCI `draft-cavage-http-signatures-08` credentials.

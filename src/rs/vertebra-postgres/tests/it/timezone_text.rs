@@ -1,4 +1,4 @@
-//! Integration tests for `jiff`-backed (`=0.2.39`, `tzdb-bundle-always`) non-ISO `timestamptz`
+//! Integration tests for `jiff`-backed (`1.1`, `tzdb-bundle-always`) non-ISO `timestamptz`
 //! text resolution, DST fold/gap and LMT `TemporalText` preservation, civil-range guards,
 //! and unconditional `DataError` typed-rebind refusal (`ch17:t04`).
 

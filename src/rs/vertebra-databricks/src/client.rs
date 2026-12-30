@@ -14,6 +14,7 @@ use crate::codec::{
     DatabricksQueryOptions, DatabricksQueryResult, HttpPathTarget, ProtocolMode, ResultDisposition,
     parse_http_path,
 };
+use crate::download::add_ca_pem;
 use crate::errors::DatabricksError;
 use crate::rest_client::{RestClientConfig, RestStatementClient};
 use crate::rest_models::{DEFAULT_WAIT_TIMEOUT_SECS, extract_dml_rowcount, format_wait_timeout};
@@ -71,6 +72,7 @@ pub struct ArrowShmOutcome {
 /// Intentionally omits [`std::fmt::Debug`] so private key material or identity internals are never formatted.
 pub(crate) struct WorkspaceTls {
     identity: Option<reqwest::Identity>,
+    client_certs_pem: Option<(Vec<u8>, Vec<u8>)>,
     strict: bool,
 }
 
@@ -157,6 +159,7 @@ impl WorkspaceTls {
     pub(crate) const fn compatible() -> Self {
         Self {
             identity: None,
+            client_certs_pem: None,
             strict: false,
         }
     }
@@ -177,8 +180,8 @@ impl WorkspaceTls {
             }
         };
 
-        let identity = match (client_cert_pem, client_key_pem) {
-            (None, None) => None,
+        let (identity, client_certs_pem) = match (client_cert_pem, client_key_pem) {
+            (None, None) => (None, None),
             (Some(_), None) | (None, Some(_)) => {
                 return Err(DatabricksError::InvalidArgument(
                     "client_cert_pem and client_key_pem must both be provided together".to_string(),
@@ -220,11 +223,15 @@ impl WorkspaceTls {
                 let parsed = reqwest::Identity::from_pem(&combined).map_err(|_| {
                     DatabricksError::InvalidArgument(INVALID_TLS_IDENTITY_MSG.to_string())
                 })?;
-                Some(parsed)
+                (Some(parsed), Some((cert_pem.to_vec(), key_pem.to_vec())))
             }
         };
 
-        Ok(Self { identity, strict })
+        Ok(Self {
+            identity,
+            client_certs_pem,
+            strict,
+        })
     }
 
     /// Reject cleartext HTTP when a client TLS identity or `strict` profile is configured.
@@ -238,18 +245,48 @@ impl WorkspaceTls {
         Ok(())
     }
 
+    fn build_strict_rustls_options<'a>(
+        &'a self,
+        ca_pem: Option<&'a [u8]>,
+    ) -> vertebra_core::tls::TlsClientConfigOptions<'a> {
+        let client_certs =
+            self.client_certs_pem
+                .as_ref()
+                .map(|(cert, key)| vertebra_core::tls::TlsClientCerts {
+                    cert_pem: cert.as_slice(),
+                    key_pem: key.as_slice(),
+                });
+        vertebra_core::tls::TlsClientConfigOptions {
+            profile: vertebra_core::TlsProfile::Strict,
+            ca_pem: ca_pem.filter(|pem| !pem.is_empty()),
+            ca_root_mode: vertebra_core::tls::CaRootMode::Extend,
+            strict_ca_pem: true,
+            extra_der_roots: &[],
+            client_certs,
+            alpn_protocols: Vec::new(),
+        }
+    }
+
     /// Apply workspace TLS policy and optional client identity to a workspace `reqwest::ClientBuilder`.
     pub(crate) fn apply_to_workspace_builder(
         self,
         url: &Url,
         mut builder: reqwest::ClientBuilder,
+        ca_pem: Option<&[u8]>,
     ) -> Result<reqwest::ClientBuilder, DatabricksError> {
         self.validate_scheme(url)?;
         if self.strict {
-            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
-        }
-        if let Some(identity) = self.identity {
-            builder = builder.identity(identity);
+            let options = self.build_strict_rustls_options(ca_pem);
+            let tls_config =
+                vertebra_core::tls::build_rustls_client_config(&options).map_err(|err| {
+                    DatabricksError::InvalidArgument(format!("invalid strict TLS config: {err}"))
+                })?;
+            builder = builder.tls_backend_preconfigured(tls_config);
+        } else {
+            builder = add_ca_pem(builder, ca_pem)?;
+            if let Some(identity) = self.identity {
+                builder = builder.identity(identity);
+            }
         }
         Ok(builder)
     }
@@ -1052,5 +1089,33 @@ ZS/UUuHUIma9r1Enp0/0Qou55w/ywyzyjA==
                 }
             );
         }
+    }
+
+    #[test]
+    fn workspace_tls_strict_configures_pq_groups_and_tls13() {
+        let cert = TEST_CLIENT_CERT_PEM.as_bytes();
+        let key = TEST_CLIENT_KEY_PEM.as_bytes();
+        let tls = WorkspaceTls::from_options(Some(cert), Some(key), "strict").unwrap();
+        let options = tls.build_strict_rustls_options(None);
+        let versions: Vec<String> = options
+            .profile
+            .protocol_versions()
+            .iter()
+            .map(|v| format!("{:?}", v.version))
+            .collect();
+        assert_eq!(versions, vec!["TLSv1_3"]);
+
+        let cfg = vertebra_core::tls::build_rustls_client_config(&options)
+            .expect("strict rustls config builds");
+        let groups: Vec<String> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec!["X25519MLKEM768", "secp384r1MLKEM1024", "secp384r1"]
+        );
     }
 }

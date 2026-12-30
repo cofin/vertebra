@@ -22,7 +22,6 @@ fn ends_with_css_math_fn(out: &str) -> bool {
 }
 
 /// Minify CSS source by stripping comments and collapsing redundant whitespace outside strings.
-#[pyfunction]
 #[must_use]
 pub fn minify_css(css_source: &str) -> String {
     let mut out = String::with_capacity(css_source.len());
@@ -96,7 +95,19 @@ pub fn minify_css(css_source: &str) -> String {
         last_char = Some(ch);
     }
 
-    out.trim().to_string()
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let leading = out.len() - out.trim_start().len();
+    if leading > 0 {
+        out.drain(..leading);
+    }
+    out
+}
+
+/// Python binding for CSS minification that releases the GIL during processing.
+#[pyfunction(name = "minify_css")]
+pub(crate) fn py_minify_css(py: Python<'_>, css_source: &str) -> String {
+    py.detach(|| minify_css(css_source))
 }
 
 #[cfg(test)]

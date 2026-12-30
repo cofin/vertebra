@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tiberius::{AuthMethod, Config as TiberiusConfig, EncryptionLevel, IsolationLevel};
+use vertebra_core::util::percent_decode_lossy;
 use vertebra_db::connection::{CloudPeerIdentity, TlsProfile};
 use vertebra_db::{
     AuthType, CloudSqlDialer, CloudSqlInstanceUri, ConnectOptions, EndpointTarget, IpType, TlsMode,
@@ -617,11 +618,11 @@ impl MssqlClientConfig {
         let host_port = if let Some((userinfo, hp)) = authority.rsplit_once('@') {
             if let Some((u, p)) = userinfo.split_once(':') {
                 if !u.is_empty() {
-                    cfg.user = percent_decode(u);
+                    cfg.user = percent_decode_lossy(u).into_owned();
                 }
-                cfg.password = percent_decode(p);
+                cfg.password = percent_decode_lossy(p).into_owned();
             } else if !userinfo.is_empty() {
-                cfg.user = percent_decode(userinfo);
+                cfg.user = percent_decode_lossy(userinfo).into_owned();
             }
             hp
         } else {
@@ -675,7 +676,7 @@ impl MssqlClientConfig {
                 }
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
                 let key = k.trim().to_ascii_lowercase();
-                let val = percent_decode(v.trim());
+                let val = percent_decode_lossy(v.trim()).into_owned();
                 match key.as_str() {
                     "encrypt" | "encryption" => {
                         cfg.encryption = MssqlEncryptionMode::parse(&val)?;
@@ -783,34 +784,6 @@ fn validate_pem_bytes(field: &str, bytes: &[u8]) -> Result<(), MssqlError> {
         )));
     }
     Ok(())
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

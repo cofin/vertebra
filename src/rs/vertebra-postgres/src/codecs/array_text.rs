@@ -204,6 +204,14 @@ fn scan_composite_interior(
     Ok(tokens)
 }
 
+#[inline]
+fn next_char_at(input: &str, pos: usize, context: &str) -> Result<char, PostgresError> {
+    input
+        .get(pos..)
+        .and_then(|s| s.chars().next())
+        .ok_or_else(|| PostgresError::Data(format!("invalid UTF-8 boundary {context}")))
+}
+
 fn scan_array_interior(
     interior: &str,
     open: u8,
@@ -248,7 +256,8 @@ fn scan_array_interior(
                                 "unterminated escape in nested array".to_string(),
                             ));
                         }
-                        let ch = interior[pos + 1..].chars().next().unwrap();
+                        let ch =
+                            next_char_at(interior, pos + 1, "after backslash in nested array")?;
                         pos += 1 + ch.len_utf8();
                         continue;
                     } else if b == b'"' {
@@ -269,7 +278,7 @@ fn scan_array_interior(
                         break;
                     }
                 }
-                let ch = interior[pos..].chars().next().unwrap();
+                let ch = next_char_at(interior, pos, "inside nested array")?;
                 pos += ch.len_utf8();
             }
             if depth != 0 || in_quotes {
@@ -305,7 +314,8 @@ fn scan_array_interior(
                             "unterminated backslash escape in quoted array element".to_string(),
                         ));
                     }
-                    let ch = interior[pos + 1..].chars().next().unwrap();
+                    let ch =
+                        next_char_at(interior, pos + 1, "after backslash in quoted array element")?;
                     val.push(ch);
                     pos += 1 + ch.len_utf8();
                 } else if b == b'"' {
@@ -318,7 +328,7 @@ fn scan_array_interior(
                         break;
                     }
                 } else {
-                    let ch = interior[pos..].chars().next().unwrap();
+                    let ch = next_char_at(interior, pos, "inside quoted array element")?;
                     val.push(ch);
                     pos += ch.len_utf8();
                 }
@@ -348,11 +358,15 @@ fn scan_array_interior(
                             "unterminated backslash escape in unquoted array element".to_string(),
                         ));
                     }
-                    let ch = interior[pos + 1..].chars().next().unwrap();
+                    let ch = next_char_at(
+                        interior,
+                        pos + 1,
+                        "after backslash in unquoted array element",
+                    )?;
                     val.push(ch);
                     pos += 1 + ch.len_utf8();
                 } else {
-                    let ch = interior[pos..].chars().next().unwrap();
+                    let ch = next_char_at(interior, pos, "inside unquoted array element")?;
                     val.push(ch);
                     pos += ch.len_utf8();
                 }

@@ -1,6 +1,6 @@
 //! Dedicated RESP Pub/Sub (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`) listeners.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ pub const MAX_PUBSUB_COMPLETIONS: usize = 1024;
 pub const SUBSCRIBE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tuple representation `(kind, channel, payload, pattern)` used by Redis listeners.
-pub type PubSubMessageTuple = (String, String, Vec<u8>, Option<String>);
+pub type PubSubMessageTuple = (String, String, Bytes, Option<String>);
 
 /// Decoded Pub/Sub message delivered by [`RespListenerCore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -841,10 +841,17 @@ impl PubSubCommand {
     }
 }
 
+#[derive(Default)]
+struct CompletionTracking {
+    queue: VecDeque<(usize, bool, Option<String>)>,
+    pending_ops: HashSet<usize>,
+    cancelled_ops: HashSet<usize>,
+}
+
 struct CommandListenerState {
     messages: SyncMutex<VecDeque<PubSubMessageTuple>>,
     msg_condvar: Condvar,
-    completions: SyncMutex<VecDeque<(usize, bool, Option<String>)>>,
+    completions: SyncMutex<CompletionTracking>,
     comp_condvar: Condvar,
     dial_error: SyncMutex<Option<String>>,
     notifier: Option<Notifier>,
@@ -862,13 +869,21 @@ impl CommandListenerState {
         Self {
             messages: SyncMutex::new(VecDeque::new()),
             msg_condvar: Condvar::new(),
-            completions: SyncMutex::new(VecDeque::new()),
+            completions: SyncMutex::new(CompletionTracking::default()),
             comp_condvar: Condvar::new(),
             dial_error: SyncMutex::new(None),
             notifier,
             next_op_id: AtomicUsize::new(1),
             closed: AtomicBool::new(false),
         }
+    }
+
+    fn register_pending(&self, op_id: usize) {
+        self.completions.lock().pending_ops.insert(op_id);
+    }
+
+    fn take_cancelled(&self, op_id: usize) -> bool {
+        self.completions.lock().cancelled_ops.remove(&op_id)
     }
 
     fn push_message(&self, msg: PubSubMessageTuple) {
@@ -887,11 +902,15 @@ impl CommandListenerState {
 
     fn push_completion(&self, op_id: usize, success: bool, err_msg: Option<String>) {
         {
-            let mut queue = self.completions.lock();
-            if queue.len() >= MAX_PUBSUB_COMPLETIONS {
-                queue.pop_front();
+            let mut tracking = self.completions.lock();
+            if !tracking.pending_ops.remove(&op_id) {
+                tracking.cancelled_ops.remove(&op_id);
+                return;
             }
-            queue.push_back((op_id, success, err_msg));
+            if tracking.queue.len() >= MAX_PUBSUB_COMPLETIONS {
+                tracking.queue.pop_front();
+            }
+            tracking.queue.push_back((op_id, success, err_msg));
         }
         self.comp_condvar.notify_all();
         if let Some(ref notif) = self.notifier {
@@ -899,8 +918,34 @@ impl CommandListenerState {
         }
     }
 
+    fn cancel_pending(&self, op_id: usize) -> bool {
+        {
+            let mut tracking = self.completions.lock();
+            if !tracking.pending_ops.remove(&op_id) {
+                return false;
+            }
+            tracking.cancelled_ops.insert(op_id);
+            if tracking.queue.len() >= MAX_PUBSUB_COMPLETIONS {
+                tracking.queue.pop_front();
+            }
+            tracking
+                .queue
+                .push_back((op_id, false, Some("Operation cancelled".to_string())));
+        }
+        self.comp_condvar.notify_all();
+        if let Some(ref notif) = self.notifier {
+            let _ = notif.notify();
+        }
+        true
+    }
+
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
+        {
+            let mut tracking = self.completions.lock();
+            tracking.pending_ops.clear();
+            tracking.cancelled_ops.clear();
+        }
         self.msg_condvar.notify_all();
         self.comp_condvar.notify_all();
         if let Some(ref notif) = self.notifier {
@@ -912,8 +957,8 @@ impl CommandListenerState {
         let deadline = Instant::now() + timeout;
         let mut guard = self.completions.lock();
         loop {
-            if let Some(idx) = guard.iter().position(|(id, _, _)| *id == op_id) {
-                let (_, ok, err) = guard.remove(idx).expect("index valid");
+            if let Some(idx) = guard.queue.iter().position(|(id, _, _)| *id == op_id) {
+                let (_, ok, err) = guard.queue.remove(idx).expect("index valid");
                 if ok {
                     return Ok(());
                 }
@@ -937,8 +982,8 @@ impl CommandListenerState {
             }
             let res = self.comp_condvar.wait_for(&mut guard, deadline - now);
             if res.timed_out() {
-                if let Some(idx) = guard.iter().position(|(id, _, _)| *id == op_id) {
-                    let (_, ok, err) = guard.remove(idx).expect("index valid");
+                if let Some(idx) = guard.queue.iter().position(|(id, _, _)| *id == op_id) {
+                    let (_, ok, err) = guard.queue.remove(idx).expect("index valid");
                     if ok {
                         return Ok(());
                     }
@@ -1046,15 +1091,19 @@ fn drain_decoded_frames(
                 } else {
                     None
                 };
-                if let Some(id) = completed_id {
+                if let Some(id) = completed_id
+                    && !state.take_cancelled(id)
+                {
                     state.push_completion(id, true, None);
                 }
             }
             ParsedPubSubFrame::Message(msg) => {
-                state.push_message((msg.msg_type, msg.channel, msg.data.to_vec(), msg.pattern));
+                state.push_message((msg.msg_type, msg.channel, msg.data, msg.pattern));
             }
             ParsedPubSubFrame::Error(err_msg) => {
-                if let Some((id, _)) = pending_acks.pop_front() {
+                if let Some((id, _)) = pending_acks.pop_front()
+                    && !state.take_cancelled(id)
+                {
                     state.push_completion(id, false, Some(err_msg));
                 }
             }
@@ -1152,6 +1201,9 @@ async fn run_command_listener_loop(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(PubSubCommand::Control { verb, items, is_unsubscribe, op_id }) => {
+                        if state.take_cancelled(op_id) {
+                            continue;
+                        }
                         if !is_unsubscribe && items.is_empty() {
                             state.push_completion(op_id, true, None);
                             continue;
@@ -1209,6 +1261,9 @@ async fn run_shared_command_listener_loop(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(PubSubCommand::Control { verb, items, op_id, .. }) => {
+                        if state.take_cancelled(op_id) {
+                            continue;
+                        }
                         if state.closed.load(Ordering::Acquire) {
                             state.push_completion(op_id, false, Some("Listener closed".to_string()));
                             break;
@@ -1221,9 +1276,11 @@ async fn run_shared_command_listener_loop(
                             "PUNSUBSCRIBE" => core.punsubscribe(&items).await,
                             _ => core.sunsubscribe(&items).await,
                         };
-                        match res {
-                            Ok(()) => state.push_completion(op_id, true, None),
-                            Err(e) => state.push_completion(op_id, false, Some(e.message)),
+                        if !state.take_cancelled(op_id) {
+                            match res {
+                                Ok(()) => state.push_completion(op_id, true, None),
+                                Err(e) => state.push_completion(op_id, false, Some(e.message)),
+                            }
                         }
                     }
                     Some(PubSubCommand::Close) | None => break,
@@ -1232,7 +1289,7 @@ async fn run_shared_command_listener_loop(
             msg_res = core.next_message(None) => {
                 match msg_res {
                     Ok(Some(msg)) => {
-                        state.push_message((msg.msg_type, msg.channel, msg.data.to_vec(), msg.pattern));
+                        state.push_message((msg.msg_type, msg.channel, msg.data, msg.pattern));
                     }
                     Ok(None) | Err(_) => break,
                 }
@@ -1314,6 +1371,7 @@ impl CommandDrivenListener {
         is_unsubscribe: bool,
     ) -> usize {
         let op_id = self.state.next_op_id.fetch_add(1, Ordering::Relaxed);
+        self.state.register_pending(op_id);
         let cmd = PubSubCommand::Control {
             verb,
             items,
@@ -1369,11 +1427,18 @@ impl CommandDrivenListener {
     }
 
     pub fn drain_completions(&self) -> Vec<(usize, bool, Option<String>)> {
-        self.state.completions.lock().drain(..).collect()
+        self.state.completions.lock().queue.drain(..).collect()
     }
 
-    pub fn cancel_operation(&self, _op_id: usize) -> bool {
-        true
+    /// Mark an in-flight control operation cancelled and wake any waiter with a cancellation error.
+    ///
+    /// Returns `false` if `op_id` is invalid, already completed, already cancelled, or the listener is closed.
+    pub fn cancel_operation(&self, op_id: usize) -> bool {
+        if op_id == 0 || op_id >= self.state.next_op_id.load(Ordering::Acquire) || self.is_closed()
+        {
+            return false;
+        }
+        self.state.cancel_pending(op_id)
     }
 
     #[must_use]
@@ -1422,7 +1487,7 @@ mod tests {
         state.push_message((
             "message".to_string(),
             "chan".to_string(),
-            b"hello".to_vec(),
+            Bytes::from_static(b"hello"),
             None,
         ));
         let received = reader.join().unwrap();
@@ -1431,12 +1496,39 @@ mod tests {
             Some((
                 "message".to_string(),
                 "chan".to_string(),
-                b"hello".to_vec(),
+                Bytes::from_static(b"hello"),
                 None
             ))
         );
 
         let timeout_res = state.wait_completion(999, Duration::from_millis(20));
         assert!(timeout_res.is_err());
+    }
+
+    #[test]
+    fn test_cancel_operation_rejects_invalid_and_wakes_waiter() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = Arc::new(RespConfig::from_url_str("valkey://127.0.0.1:1/0").unwrap());
+        let listener = CommandDrivenListener::new(cfg, false, rt.handle());
+        assert!(!listener.cancel_operation(0));
+        assert!(!listener.cancel_operation(999));
+
+        let op_id = listener.state.next_op_id.fetch_add(1, Ordering::Relaxed);
+        listener.state.register_pending(op_id);
+        assert!(listener.cancel_operation(op_id));
+        assert!(!listener.cancel_operation(op_id));
+        let err = listener
+            .wait_completion(op_id, Duration::from_millis(50))
+            .expect_err("cancelled op must fail");
+        assert!(err.message.contains("cancelled"), "{err:?}");
+        assert!(
+            !listener.cancel_operation(op_id),
+            "already-consumed op must not be re-cancelled"
+        );
+        listener.close();
+        assert!(!listener.cancel_operation(op_id));
     }
 }

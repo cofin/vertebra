@@ -22,7 +22,9 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tracing::warn;
-use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
+use vertebra_core::transport::{
+    encode_headers_compact, encode_headers_compact_iter, iter_raw_headers,
+};
 
 struct StackText<const N: usize> {
     buf: [u8; N],
@@ -122,9 +124,7 @@ pub(super) async fn collect_request_body(
         Ok((bytes, was_decompressed)) => {
             if was_decompressed {
                 headers.remove(header::CONTENT_ENCODING);
-                if let Ok(cl_val) = HeaderValue::from_str(&bytes.len().to_string()) {
-                    headers.insert(header::CONTENT_LENGTH, cl_val);
-                }
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
             }
             Ok(bytes)
         }
@@ -341,7 +341,7 @@ fn extract_body_headers(headers: &HeaderMap) -> (Option<usize>, Option<&str>) {
     (content_length, active_encoding)
 }
 
-/// Encode an `http::HeaderMap` directly into compact binary `Bytes` with exact capacity.
+/// Encode an `http::HeaderMap` directly into compact binary `Bytes`.
 ///
 /// Wire format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`.
 /// Duplicate header names are preserved in iteration order and oversized components are clamped.
@@ -354,18 +354,11 @@ pub fn encode_header_map_compact(headers: &HeaderMap) -> Bytes {
 }
 
 pub(super) fn encode_header_map_compact_vec(headers: &HeaderMap) -> Vec<u8> {
-    use vertebra_core::transport::{compact_pair_len, push_compact_pair};
-    let pairs = || {
+    encode_headers_compact_iter(
         headers
             .iter()
-            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
-    };
-    let size = pairs().map(|(k, v)| compact_pair_len(k, v)).sum();
-    let mut buf = Vec::with_capacity(size);
-    for (name, value) in pairs() {
-        push_compact_pair(&mut buf, name, value);
-    }
-    buf
+            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())),
+    )
 }
 
 /// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
@@ -415,11 +408,11 @@ pub(super) fn build_response_with_offloads(
         }
         None => {
             let final_body = if is_head {
-                if !response.headers().contains_key(header::CONTENT_LENGTH)
-                    && !resp.body.is_empty()
-                    && let Ok(cl) = HeaderValue::from_str(&resp.body.len().to_string())
+                if !response.headers().contains_key(header::CONTENT_LENGTH) && !resp.body.is_empty()
                 {
-                    response.headers_mut().insert(header::CONTENT_LENGTH, cl);
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(resp.body.len()));
                 }
                 Bytes::new()
             } else if let Some(comp) = compression {

@@ -144,21 +144,32 @@ impl HandshakeV10 {
         let connection_id = u32::from_le_bytes(
             payload[pos..pos + 4]
                 .try_into()
-                .expect("4-byte connection id"),
+                .map_err(|_| MySQLError::connection("Truncated connection_id in HandshakeV10"))?,
         );
         pos += 4;
         let mut nonce = [0u8; 20];
         nonce[..8].copy_from_slice(&payload[pos..pos + 8]);
         pos += 8;
         pos += 1;
-        let cap_low = u16::from_le_bytes(payload[pos..pos + 2].try_into().expect("cap_low"));
+        let cap_low = u16::from_le_bytes(
+            payload[pos..pos + 2]
+                .try_into()
+                .map_err(|_| MySQLError::connection("Truncated cap_low in HandshakeV10"))?,
+        );
         pos += 2;
         let character_set = payload[pos];
         pos += 1;
-        let status_flags =
-            u16::from_le_bytes(payload[pos..pos + 2].try_into().expect("status_flags"));
+        let status_flags = u16::from_le_bytes(
+            payload[pos..pos + 2]
+                .try_into()
+                .map_err(|_| MySQLError::connection("Truncated status_flags in HandshakeV10"))?,
+        );
         pos += 2;
-        let cap_high = u16::from_le_bytes(payload[pos..pos + 2].try_into().expect("cap_high"));
+        let cap_high = u16::from_le_bytes(
+            payload[pos..pos + 2]
+                .try_into()
+                .map_err(|_| MySQLError::connection("Truncated cap_high in HandshakeV10"))?,
+        );
         pos += 2;
         let capability_flags = (cap_low as u32) | ((cap_high as u32) << 16);
         let _auth_plugin_data_len = payload[pos];

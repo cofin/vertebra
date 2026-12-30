@@ -18,18 +18,20 @@ test-support = []
 
 [dependencies]
 bytes = { workspace = true }
-itoa = "1"
+dashmap = { workspace = true }
+itoa = { workspace = true }
 lru = "0.19"
 memchr = { workspace = true }
-parking_lot = "0.13"
+parking_lot = { workspace = true }
 pyo3 = { workspace = true, optional = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "tls-client"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["rustls-provider"] }
 webpki-root-certs = { workspace = true }
 

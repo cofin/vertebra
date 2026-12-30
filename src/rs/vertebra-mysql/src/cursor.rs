@@ -15,13 +15,14 @@ use pyo3::types::{
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
-    build_description_7tuple, impl_async_buffered_cursor_methods,
+    build_description_7tuple, encode_json_param, impl_async_buffered_cursor_methods,
     impl_sync_buffered_cursor_methods, lock_state, rows_to_tuples,
 };
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
 use crate::client::{
-    DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore, py_param_to_mysql_value,
+    DecodedResultSet, MYSQL_COMPLETION_DRAINER_ATTR, MySQLClientCore, mysql_py_types,
+    py_param_to_mysql_value,
 };
 use crate::errors::MySQLError;
 
@@ -41,7 +42,10 @@ pub(crate) fn store_result_set(
     } else {
         let description = describe_columns(py, &rs.columns)?;
         let rowcount = i64::try_from(rs.rows.len()).unwrap_or(i64::MAX);
-        let rows = rows_to_tuples(py, rs.rows, |py, cell| cell.into_py_any(py))?;
+        let types = mysql_py_types(py)?;
+        let rows = rows_to_tuples(py, rs.rows, |py, cell| {
+            cell.into_py_any_with_types(py, types)
+        })?;
         state.store(Some(description), rows, rowcount, lastrowid);
     }
     Ok(())
@@ -207,7 +211,6 @@ struct CoerceTypes {
     memoryview_type: Py<PyType>,
     uuid_type: Py<PyType>,
     msgspec_struct: Option<Py<PyType>>,
-    encode_json: Py<PyAny>,
 }
 
 static COERCE_TYPES: PyOnceLock<CoerceTypes> = PyOnceLock::new();
@@ -235,19 +238,11 @@ fn resolve_coerce_types(py: Python<'_>) -> PyResult<&'static CoerceTypes> {
             .and_then(|t| t.cast_into::<PyType>().map_err(Into::into))
             .ok()
             .map(Bound::unbind);
-        let encode_json = match py
-            .import("vertebra.utils.serializers")
-            .and_then(|m| m.getattr("encode_json"))
-        {
-            Ok(func) => func.unbind(),
-            Err(_) => py.import("json")?.getattr("dumps")?.unbind(),
-        };
         Ok(CoerceTypes {
             mapping_abc,
             memoryview_type,
             uuid_type,
             msgspec_struct,
-            encode_json,
         })
     })
 }
@@ -418,13 +413,13 @@ pub(crate) fn coerce_value<'py>(
     }
 
     if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() {
-        return types.encode_json.bind(py).call1((value,));
+        return Ok(PyString::new(py, &encode_json_param(&value)?).into_any());
     }
 
     if let Some(ref struct_ty) = types.msgspec_struct
         && value.is_instance(struct_ty.bind(py))?
     {
-        return types.encode_json.bind(py).call1((value,));
+        return Ok(PyString::new(py, &encode_json_param(&value)?).into_any());
     }
 
     Ok(value)
@@ -987,13 +982,14 @@ mod tests {
                 assert!(second.get_item(idx).unwrap().is_none());
             }
 
+            let types = mysql_py_types(py).unwrap();
             let rows = rows_to_tuples(
                 py,
                 vec![vec![
                     DecodedCell::Int(7),
                     DecodedCell::Text("alice".to_string()),
                 ]],
-                |py, cell| cell.into_py_any(py),
+                |py, cell| cell.into_py_any_with_types(py, types),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);

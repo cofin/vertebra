@@ -236,16 +236,16 @@ define rust_test_env
 endef
 
 define rust_test_run_nextest
-	cargo nextest run --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast
-	cargo test --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
-	cargo nextest run -p vertebra-http --features tls,compression --lib config::tests
-	cargo nextest run -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+	cargo nextest run --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast
+	cargo test --locked --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+	cargo nextest run --locked -p vertebra-http --features tls,compression --lib config::tests
+	cargo nextest run --locked -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 endef
 
 define rust_test_run_cargo
-	cargo test --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
-	cargo test -p vertebra-http --features tls,compression --lib config::tests
-	cargo test -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
+	cargo test --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server
+	cargo test --locked -p vertebra-http --features tls,compression --lib config::tests
+	cargo test --locked -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 endef
 
 .PHONY: rs-test
@@ -451,11 +451,12 @@ rs-coverage:                                        ## Run Rust workspace covera
 		exit 1
 	fi
 	(
+		export CARGO_LLVM_COV_TARGET_DIR="$(CURDIR)/src/rs/target/llvm-cov-target"
 		$(rust_test_env)
 		if command -v cargo-nextest >/dev/null 2>&1; then
-			NEXTEST_HIDE_PROGRESS_BAR="$${NEXTEST_HIDE_PROGRESS_BAR:-1}" NEXTEST_FAILURE_OUTPUT="$${NEXTEST_FAILURE_OUTPUT:-immediate-final}" cargo llvm-cov nextest --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
+			NEXTEST_HIDE_PROGRESS_BAR="$${NEXTEST_HIDE_PROGRESS_BAR:-1}" NEXTEST_FAILURE_OUTPUT="$${NEXTEST_FAILURE_OUTPUT:-immediate-final}" cargo llvm-cov nextest --locked --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
 		else
-			cargo llvm-cov --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
+			cargo llvm-cov --locked --manifest-path src/rs/Cargo.toml --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server --no-fail-fast --lcov --output-path lcov.info
 		fi
 	)
 	uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
@@ -510,7 +511,7 @@ lint-rs:                                            ## Check Rust formatting and
 	@echo "${INFO} Checking Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cd src/rs && cargo fmt --all -- --check)
-	@(cd src/rs && cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
+	@(cd src/rs && cargo clippy --locked --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 
 .PHONY: lint-all
 lint-all: lint-ts lint-py stubtest lint-rs          ## Check formatting, linting, and types without mutating files (CI)

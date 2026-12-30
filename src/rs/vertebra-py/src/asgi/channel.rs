@@ -13,9 +13,7 @@ use super::get_empty_awaitable;
 type Object = Py<PyAny>;
 
 pub(crate) fn new_future(py: Python<'_>) -> PyResult<Object> {
-    Ok(py
-        .import(pyo3::intern!(py, "asyncio"))?
-        .call_method0(pyo3::intern!(py, "get_running_loop"))?
+    Ok(super::batch::asyncio_get_running_loop(py)?
         .call_method0(pyo3::intern!(py, "create_future"))?
         .unbind())
 }

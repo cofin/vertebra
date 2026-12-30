@@ -604,6 +604,66 @@ impl Drop for ConsumerSlotGuard<'_> {
     }
 }
 
+/// Lock-free first-write sink cell with `RwLock` override fallback for tests and resets.
+struct FastSinkCell<T: Clone> {
+    fast: OnceLock<T>,
+    has_override: AtomicBool,
+    override_sink: RwLock<Option<T>>,
+}
+
+impl<T: Clone> FastSinkCell<T> {
+    fn new() -> Self {
+        Self {
+            fast: OnceLock::new(),
+            has_override: AtomicBool::new(false),
+            override_sink: RwLock::new(None),
+        }
+    }
+
+    fn set(&self, sink: T) {
+        if !self.has_override.load(Ordering::Acquire) && self.fast.set(sink.clone()).is_ok() {
+            return;
+        }
+        *self
+            .override_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+        self.has_override.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        *self
+            .override_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.has_override.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_set(&self) -> bool {
+        if !self.has_override.load(Ordering::Acquire) {
+            return self.fast.get().is_some();
+        }
+        self.override_sink
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    #[inline]
+    fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        if !self.has_override.load(Ordering::Acquire) {
+            return self.fast.get().map(f);
+        }
+        let sink = self
+            .override_sink
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        Some(f(&sink))
+    }
+}
+
 /// Bidirectional in-process bridge between the HTTP server and Python workers.
 pub struct BatchBridge {
     batch_tx: crossbeam_channel::Sender<Arc<BatchSnapshot>>,
@@ -611,18 +671,14 @@ pub struct BatchBridge {
     pub transport: Transport,
     resp_tx: tokio::sync::mpsc::UnboundedSender<Vec<BridgeResponse>>,
     resp_rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<BridgeResponse>>>,
-    fast_sink: OnceLock<ResponseSink>,
-    has_override_sink: AtomicBool,
-    override_sink: RwLock<Option<ResponseSink>>,
-    fast_batch_sink: OnceLock<BatchResponseSink>,
-    has_override_batch_sink: AtomicBool,
-    override_batch_sink: RwLock<Option<BatchResponseSink>>,
-    stream_sink: RwLock<Option<StreamSink>>,
-    pubsub_sink: RwLock<Option<PubSubSink>>,
+    response_sink: FastSinkCell<ResponseSink>,
+    batch_response_sink: FastSinkCell<BatchResponseSink>,
+    stream_sink: FastSinkCell<StreamSink>,
+    pubsub_sink: FastSinkCell<PubSubSink>,
     sse_detached: Mutex<VecDeque<String>>,
     discovery: Mutex<DiscoveryState>,
-    realtime_grant_sink: RwLock<Option<RealtimeGrantSink>>,
-    webtransport_sink: RwLock<Option<WebTransportSink>>,
+    realtime_grant_sink: FastSinkCell<RealtimeGrantSink>,
+    webtransport_sink: FastSinkCell<WebTransportSink>,
     entries: Vec<CacheLine<ConsumerEntry>>,
     sleeping_count: CacheLine<AtomicUsize>,
     wake_cursor: CacheLine<AtomicUsize>,
@@ -644,18 +700,14 @@ impl BatchBridge {
             transport: Transport::new_in_process(batch_rx),
             resp_tx,
             resp_rx: tokio::sync::Mutex::new(resp_rx),
-            fast_sink: OnceLock::new(),
-            has_override_sink: AtomicBool::new(false),
-            override_sink: RwLock::new(None),
-            fast_batch_sink: OnceLock::new(),
-            has_override_batch_sink: AtomicBool::new(false),
-            override_batch_sink: RwLock::new(None),
-            stream_sink: RwLock::new(None),
-            pubsub_sink: RwLock::new(None),
+            response_sink: FastSinkCell::new(),
+            batch_response_sink: FastSinkCell::new(),
+            stream_sink: FastSinkCell::new(),
+            pubsub_sink: FastSinkCell::new(),
             sse_detached: Mutex::new(VecDeque::new()),
             discovery: Mutex::new(DiscoveryState::default()),
-            realtime_grant_sink: RwLock::new(None),
-            webtransport_sink: RwLock::new(None),
+            realtime_grant_sink: FastSinkCell::new(),
+            webtransport_sink: FastSinkCell::new(),
             entries: (0..max_workers.max(1))
                 .map(|_| CacheLine::new(ConsumerEntry::new()))
                 .collect(),
@@ -767,62 +819,32 @@ impl BatchBridge {
 
     /// Register a direct response completion callback that bypasses the async response channel.
     pub fn set_response_sink(&self, sink: ResponseSink) {
-        if !self.has_override_sink.load(Ordering::Acquire)
-            && self.fast_sink.set(sink.clone()).is_ok()
-        {
-            return;
-        }
-        *self
-            .override_sink
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
-        self.has_override_sink.store(true, Ordering::Release);
+        self.response_sink.set(sink);
     }
 
     /// Clear any registered direct response completion callback, restoring channel delivery.
     pub fn clear_response_sink(&self) {
-        *self
-            .override_sink
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.has_override_sink.store(true, Ordering::Release);
+        self.response_sink.clear();
     }
 
     /// Register a direct batch response completion callback invoked once per `submit_responses` call.
     pub fn set_batch_response_sink(&self, sink: BatchResponseSink) {
-        if !self.has_override_batch_sink.load(Ordering::Acquire)
-            && self.fast_batch_sink.set(sink.clone()).is_ok()
-        {
-            return;
-        }
-        *self
-            .override_batch_sink
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
-        self.has_override_batch_sink.store(true, Ordering::Release);
+        self.batch_response_sink.set(sink);
     }
 
     /// Clear any registered batch response completion callback, falling back to `ResponseSink` or `resp_tx`.
     pub fn clear_batch_response_sink(&self) {
-        *self
-            .override_batch_sink
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        self.has_override_batch_sink.store(true, Ordering::Release);
+        self.batch_response_sink.clear();
     }
 
     /// Replace the registered stream callback.
     pub fn set_stream_sink(&self, sink: StreamSink) {
-        if let Ok(mut registered) = self.stream_sink.write() {
-            *registered = Some(sink);
-        }
+        self.stream_sink.set(sink);
     }
 
     /// Clear any registered stream callback.
     pub fn clear_stream_sink(&self) {
-        if let Ok(mut registered) = self.stream_sink.write() {
-            *registered = None;
-        }
+        self.stream_sink.clear();
     }
 
     /// Submit a stream frame without holding the sink lock during delivery.
@@ -830,18 +852,14 @@ impl BatchBridge {
         &self,
         frame: ResponseStreamFrame,
     ) -> Result<StreamDelivery, TransportError> {
-        let sink = self
-            .stream_sink
-            .read()
-            .map_err(|_| TransportError::Disconnected)?
-            .clone()
-            .ok_or(TransportError::Disconnected)?;
-        Ok(sink(frame))
+        self.stream_sink
+            .with_ref(|sink| sink(frame))
+            .ok_or(TransportError::Disconnected)
     }
 
     /// Whether an embedded stream sink is registered, so stream frames have a delivery path.
     pub fn has_stream_sink(&self) -> bool {
-        self.stream_sink.read().is_ok_and(|sink| sink.is_some())
+        self.stream_sink.is_set()
     }
 
     /// Queue an SSE hub detach notice for embedded workers, dropping the oldest past the cap.
@@ -864,17 +882,13 @@ impl BatchBridge {
 
     /// Register a direct pub/sub publish callback for embedded workers.
     pub fn set_pubsub_sink(&self, sink: PubSubSink) {
-        if let Ok(mut registered) = self.pubsub_sink.write() {
-            *registered = Some(sink);
-        }
+        self.pubsub_sink.set(sink);
     }
 
     /// Clear any registered pub/sub publish callback.
     #[cfg(test)]
     pub fn clear_pubsub_sink(&self) {
-        if let Ok(mut registered) = self.pubsub_sink.write() {
-            *registered = None;
-        }
+        self.pubsub_sink.clear();
     }
 
     /// Publish a pub/sub event through the registered sink without holding the sink lock.
@@ -884,8 +898,9 @@ impl BatchBridge {
         payload: &[u8],
         idempotency_key: Option<&str>,
     ) -> Option<u64> {
-        let sink = self.pubsub_sink.read().ok()?.clone()?;
-        let event_id = sink(topic, payload, idempotency_key);
+        let event_id = self
+            .pubsub_sink
+            .with_ref(|sink| sink(topic, payload, idempotency_key))?;
         (event_id != 0).then_some(event_id)
     }
 
@@ -956,16 +971,12 @@ impl BatchBridge {
 
     /// Register the ticket grant insert callback for embedded workers.
     pub fn set_realtime_grant_sink(&self, sink: RealtimeGrantSink) {
-        if let Ok(mut registered) = self.realtime_grant_sink.write() {
-            *registered = Some(sink);
-        }
+        self.realtime_grant_sink.set(sink);
     }
 
     /// Clear any registered ticket grant insert callback.
     pub fn clear_realtime_grant_sink(&self) {
-        if let Ok(mut registered) = self.realtime_grant_sink.write() {
-            *registered = None;
-        }
+        self.realtime_grant_sink.clear();
     }
 
     /// Insert a ticket grant through the registered sink without holding the sink lock.
@@ -975,53 +986,49 @@ impl BatchBridge {
     /// Returns the boxed record when no sink is registered, so the caller can store it
     /// elsewhere without copying the session.
     pub fn put_realtime_grant(&self, record: GrantRecord) -> Result<GrantPut, Box<GrantRecord>> {
-        let sink = self
+        let mut slot = Some(record);
+        if let Some(put) = self
             .realtime_grant_sink
-            .read()
-            .ok()
-            .and_then(|registered| registered.clone());
-        match sink {
-            Some(sink) => Ok(sink(record)),
-            None => Err(Box::new(record)),
+            .with_ref(|sink| sink(slot.take().expect("grant record")))
+        {
+            return Ok(put);
         }
+        Err(Box::new(slot.expect("grant record")))
     }
 
     /// Register a direct WebTransport session handler callback for embedded workers.
     pub fn set_webtransport_sink(&self, sink: WebTransportSink) {
-        if let Ok(mut registered) = self.webtransport_sink.write() {
-            *registered = Some(sink);
-        }
+        self.webtransport_sink.set(sink);
     }
 
     /// Clear any registered WebTransport session handler callback.
     pub fn clear_webtransport_sink(&self) {
-        if let Ok(mut registered) = self.webtransport_sink.write() {
-            *registered = None;
-        }
+        self.webtransport_sink.clear();
     }
 
     /// Return `true` when an embedded WebTransport session sink is currently registered.
     pub fn has_webtransport_sink(&self) -> bool {
-        self.webtransport_sink
-            .read()
-            .ok()
-            .is_some_and(|registered| registered.is_some())
+        self.webtransport_sink.is_set()
     }
 
     /// Dispatch an accepted WebTransport session to the registered embedded sink.
     ///
     /// Returns `false` if no sink is registered.
     pub fn submit_webtransport_session(&self, session: WebTransportSessionHandle) -> bool {
-        let sink = self
-            .webtransport_sink
-            .read()
-            .ok()
-            .and_then(|registered| registered.clone());
-        let Some(sink) = sink else {
-            return false;
-        };
-        sink(session);
-        true
+        let mut slot = Some(session);
+        self.webtransport_sink
+            .with_ref(|sink| sink(slot.take().expect("webtransport session")))
+            .is_some()
+    }
+
+    /// Submit a single zero-copy in-process request without allocating a `Vec`.
+    pub fn submit_inprocess_single(&self, request: InProcessRequest) -> Result<(), TransportError> {
+        let snapshot = Arc::new(BatchSnapshot::from_inprocess_single(request));
+        self.batch_tx
+            .send(snapshot)
+            .map_err(|_| TransportError::Disconnected)?;
+        self.notify_consumer_if_sleeping();
+        Ok(())
     }
 
     /// Submit a zero-copy in-process request batch.
@@ -1047,24 +1054,15 @@ impl BatchBridge {
 
     #[inline]
     fn try_dispatch_to_sink_single(&self, response: BridgeResponse) -> Result<(), BridgeResponse> {
-        if !self.has_override_sink.load(Ordering::Acquire) {
-            if let Some(sink) = self.fast_sink.get() {
-                sink(response);
-                return Ok(());
-            }
-            return Err(response);
-        }
-        let sink = self
-            .override_sink
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .cloned();
-        if let Some(sink) = sink {
-            sink(response);
+        let mut slot = Some(response);
+        if self
+            .response_sink
+            .with_ref(|sink| sink(slot.take().expect("bridge response")))
+            .is_some()
+        {
             return Ok(());
         }
-        Err(response)
+        Err(slot.expect("bridge response"))
     }
 
     #[inline]
@@ -1072,46 +1070,26 @@ impl BatchBridge {
         &self,
         responses: Vec<BridgeResponse>,
     ) -> Result<(), Vec<BridgeResponse>> {
-        if !self.has_override_batch_sink.load(Ordering::Acquire) {
-            if let Some(sink) = self.fast_batch_sink.get() {
-                sink(responses);
-                return Ok(());
-            }
-        } else {
-            let sink = self
-                .override_batch_sink
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .cloned();
-            if let Some(sink) = sink {
-                sink(responses);
-                return Ok(());
-            }
-        }
-
-        if !self.has_override_sink.load(Ordering::Acquire) {
-            if let Some(sink) = self.fast_sink.get() {
-                for resp in responses {
-                    sink(resp);
-                }
-                return Ok(());
-            }
-            return Err(responses);
-        }
-        let sink = self
-            .override_sink
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .cloned();
-        if let Some(sink) = sink {
-            for resp in responses {
-                sink(resp);
-            }
+        let mut slot = Some(responses);
+        if self
+            .batch_response_sink
+            .with_ref(|sink| sink(slot.take().expect("bridge responses")))
+            .is_some()
+        {
             return Ok(());
         }
-        Err(responses)
+        if self
+            .response_sink
+            .with_ref(|sink| {
+                for resp in slot.take().expect("bridge responses") {
+                    sink(resp);
+                }
+            })
+            .is_some()
+        {
+            return Ok(());
+        }
+        Err(slot.expect("bridge responses"))
     }
 
     /// Submit a single response without allocating a wrapper vector when a [`ResponseSink`] is registered.

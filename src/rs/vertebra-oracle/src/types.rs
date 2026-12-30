@@ -795,34 +795,42 @@ pub fn extract_bind_value(obj: &Bound<'_, PyAny>) -> Result<OracleCellValue, Ora
 }
 
 fn encode_json_bytes_py(obj: &Bound<'_, PyAny>) -> Result<Vec<u8>, OracleError> {
+    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     let py = obj.py();
-    let encoded = py
-        .import("vertebra.utils.serializers")
-        .and_then(|m| m.getattr("encode_json_bytes"))
-        .and_then(|f| f.call1((obj,)))
+    let encoder = ENCODER
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            let func = py
+                .import("vertebra.utils.serializers")
+                .and_then(|m| m.getattr("encode_json_bytes"))
+                .or_else(|_| py.import("msgspec.json").and_then(|m| m.getattr("encode")))?;
+            Ok(func.unbind())
+        })
+        .map_err(|e| OracleError::data_error(e.to_string()))?;
+    encoder
+        .bind(py)
+        .call1((obj,))
         .and_then(|b| b.extract())
-        .or_else(|_| {
-            py.import("msgspec.json")
-                .and_then(|m| m.getattr("encode"))
-                .and_then(|f| f.call1((obj,)))
-                .and_then(|b| b.extract())
-        });
-    encoded.map_err(|e| OracleError::data_error(e.to_string()))
+        .map_err(|e| OracleError::data_error(e.to_string()))
 }
 
 fn decode_json_bytes_py<'py>(
     py: Python<'py>,
     json_slice: &[u8],
 ) -> Result<Bound<'py, PyAny>, OracleError> {
-    let payload = PyBytes::new(py, json_slice);
-    py.import("vertebra.utils.serializers")
-        .and_then(|m| m.getattr("decode_json"))
-        .and_then(|f| f.call1((&payload,)))
-        .or_else(|_| {
-            py.import("msgspec.json")
-                .and_then(|m| m.getattr("decode"))
-                .and_then(|f| f.call1((&payload,)))
+    static DECODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let decoder = DECODER
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            let func = py
+                .import("vertebra.utils.serializers")
+                .and_then(|m| m.getattr("decode_json"))
+                .or_else(|_| py.import("msgspec.json").and_then(|m| m.getattr("decode")))?;
+            Ok(func.unbind())
         })
+        .map_err(|e| OracleError::data_error(e.to_string()))?;
+    let payload = PyBytes::new(py, json_slice);
+    decoder
+        .bind(py)
+        .call1((&payload,))
         .map_err(|e| OracleError::data_error(e.to_string()))
 }
 

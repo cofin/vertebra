@@ -862,6 +862,7 @@ fn try_unlink_stale_locked(
     trailer_off: usize,
     page: usize,
 ) -> bool {
+    let mut fallback_claim: Option<(*mut libc::c_void, u32)> = None;
     // SAFETY: `fd` is an open file descriptor to the candidate stale segment.
     let flocked = if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         true
@@ -891,15 +892,15 @@ fn try_unlink_stale_locked(
             return false;
         }
         // SAFETY: `trailer_ptr` maps one page holding `ShmOwnerPage`.
-        let claimed = unsafe {
+        let prev_state = unsafe {
             let p = &*(trailer_ptr as *const ShmOwnerPage);
             if p.magic.load(Ordering::Acquire) != SHM_OWNER_MAGIC
                 || is_pid_alive(p.header.owner_pid.load(Ordering::Acquire))
             {
-                false
+                None
             } else {
                 let state = p.header.init_state.load(Ordering::Acquire);
-                (state == SHM_INIT_PENDING || state == SHM_INIT_READY)
+                if (state == SHM_INIT_PENDING || state == SHM_INIT_READY)
                     && p.header
                         .init_state
                         .compare_exchange(
@@ -909,15 +910,21 @@ fn try_unlink_stale_locked(
                             Ordering::Acquire,
                         )
                         .is_ok()
+                {
+                    Some(state)
+                } else {
+                    None
+                }
             }
         };
-        // SAFETY: `trailer_ptr` was mapped with length `page`.
-        unsafe {
-            libc::munmap(trailer_ptr, page);
-        }
-        if !claimed {
+        let Some(prev_state) = prev_state else {
+            // SAFETY: `trailer_ptr` was mapped with length `page`.
+            unsafe {
+                libc::munmap(trailer_ptr, page);
+            }
             return false;
-        }
+        };
+        fallback_claim = Some((trailer_ptr, prev_state));
         false
     };
     // SAFETY: `cname` is a validated NUL-terminated SHM name.
@@ -938,6 +945,25 @@ fn try_unlink_stale_locked(
     } else {
         false
     };
+    if let Some((trailer_ptr, prev_state)) = fallback_claim {
+        if !unlinked {
+            // SAFETY: `trailer_ptr` remains mapped and holds `ShmOwnerPage`; restore prior state
+            // so future attach/reap attempts do not spin on `SHM_INIT_REAPING`.
+            unsafe {
+                let p = &*(trailer_ptr as *const ShmOwnerPage);
+                let _ = p.header.init_state.compare_exchange(
+                    SHM_INIT_REAPING,
+                    prev_state,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        // SAFETY: `trailer_ptr` was mapped with length `page`.
+        unsafe {
+            libc::munmap(trailer_ptr, page);
+        }
+    }
     if flocked {
         // SAFETY: `fd` holds the exclusive flock acquired above.
         unsafe {

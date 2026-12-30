@@ -616,11 +616,13 @@ impl SSRPool {
 
     /// Invalidate the SSR cache and mark all slot contexts as stale.
     pub fn invalidate(&self) {
-        if let Ok(new_source) = std::fs::read_to_string(&self.bundle_path)
-            && let Ok(mut src_guard) = self.bundle_source.write()
-        {
-            *src_guard = Arc::from(new_source);
-        }
+        let Ok(new_source) = std::fs::read_to_string(&self.bundle_path) else {
+            return;
+        };
+        let Ok(mut src_guard) = self.bundle_source.write() else {
+            return;
+        };
+        *src_guard = Arc::from(new_source);
 
         self.generation.fetch_add(1, Ordering::Release);
 
@@ -1227,5 +1229,21 @@ mod tests {
         let res = handle.join().expect("worker panicked").expect("render ok");
         assert!(res.body.contains("old"));
         assert_eq!(pool.cache_len(), 0);
+    }
+
+    #[test]
+    fn test_ssr_invalidate_preserves_generation_when_bundle_unreadable() {
+        let bundle = create_bundle_file(MOCK_BUNDLE);
+        let bundle_path = bundle.path().to_path_buf();
+        let pool = SSRPool::new(bundle_path.to_str().unwrap(), 1).unwrap();
+        let _ = pool.render("App", r#"{"title":"v1"}"#).unwrap();
+        assert_eq!(pool.generation(), 0);
+        assert_eq!(pool.cache_len(), 1);
+
+        drop(bundle);
+        assert!(!bundle_path.exists());
+        pool.invalidate();
+        assert_eq!(pool.generation(), 0);
+        assert_eq!(pool.cache_len(), 1);
     }
 }

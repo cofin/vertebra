@@ -31,7 +31,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["tls-client"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "pyo3", "rustls-provider"] }
 
 [build-dependencies]

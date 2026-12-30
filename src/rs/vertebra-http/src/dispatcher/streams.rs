@@ -7,6 +7,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use hyper::body::Frame;
+use rustc_hash::FxBuildHasher;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
@@ -43,7 +44,7 @@ pub type StreamCreditSink = Arc<dyn Fn(u32, u64, u64) + Send + Sync>;
 pub const DEFAULT_STREAM_QUEUE_DEPTH: usize = 64;
 
 struct RegistryInner {
-    streams: DashMap<u64, StreamEntry>,
+    streams: DashMap<u64, StreamEntry, FxBuildHasher>,
     capacity: usize,
     close_sink: RwLock<Option<StreamCloseSink>>,
     credit_sink: RwLock<Option<StreamCreditSink>>,
@@ -96,7 +97,7 @@ impl ResponseStreamRegistry {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
-                streams: DashMap::new(),
+                streams: DashMap::with_hasher(FxBuildHasher),
                 capacity: capacity.max(1),
                 close_sink: RwLock::new(None),
                 credit_sink: RwLock::new(None),

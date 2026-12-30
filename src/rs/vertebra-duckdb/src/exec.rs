@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arrow_array::RecordBatch;
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::Value as DuckValue;
 use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
@@ -326,50 +325,8 @@ fn collect_arrow_payload(
             });
         }
     };
-    let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    if row_count < threshold_rows {
-        let mut ipc_bytes = Vec::new();
-        {
-            let mut writer =
-                StreamWriter::try_new(&mut ipc_bytes, schema.as_ref()).map_err(|e| {
-                    DuckDBClientError::ShmArrow(format!(
-                        "failed to initialize Arrow IPC stream writer: {e}"
-                    ))
-                })?;
-            for batch in &batches {
-                writer.write(batch).map_err(|e| {
-                    DuckDBClientError::ShmArrow(format!(
-                        "failed to write Arrow IPC record batch: {e}"
-                    ))
-                })?;
-            }
-            writer.finish().map_err(|e| {
-                DuckDBClientError::ShmArrow(format!(
-                    "failed to finish Arrow IPC stream writer: {e}"
-                ))
-            })?;
-        }
-        if ipc_bytes.len() < 65_536 {
-            let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
-            return Ok(ArrowResultPayload::Inline {
-                ipc_bytes,
-                row_count,
-                columns,
-            });
-        }
-        let seg_name = next_shm_name("/vtb-dd", '-');
-        let (shm_name, byte_len, region) =
-            write_shm_arrow_region_unregistered(&seg_name, &ipc_bytes)
-                .map_err(DuckDBClientError::ShmArrow)?;
-        return Ok(ArrowResultPayload::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        });
-    }
     let seg_name = next_shm_name("/vtb-dd", '-');
-    match write_batches_to_shm_ipc(&seg_name, &schema, &batches, 0)
+    match write_batches_to_shm_ipc(&seg_name, &schema, &batches, threshold_rows)
         .map_err(DuckDBClientError::ShmArrow)?
     {
         ArrowIpcDelivery::Shm {
@@ -383,8 +340,27 @@ fn collect_arrow_payload(
             row_count,
             region,
         }),
-        ArrowIpcDelivery::Inline { .. } => {
-            unreachable!("inline_threshold == 0 always delivers Shm")
+        ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        } => {
+            if ipc_bytes.len() < 65_536 {
+                return Ok(ArrowResultPayload::Inline {
+                    ipc_bytes,
+                    row_count,
+                    columns,
+                });
+            }
+            let (shm_name, byte_len, region) =
+                write_shm_arrow_region_unregistered(&seg_name, &ipc_bytes)
+                    .map_err(DuckDBClientError::ShmArrow)?;
+            Ok(ArrowResultPayload::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            })
         }
     }
 }

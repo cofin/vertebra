@@ -10,8 +10,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -21,7 +21,8 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyCapsule, PyType};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyType};
 use vertebra_core::gcp_auth::{
     GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule, SharedGcpTokenCacheHandle,
 };
@@ -41,9 +42,29 @@ use crate::store::{
     StoredObjectMeta, block_on_storage, chunk_uniform_parts, runtime_handle, validate_expected_hex,
 };
 
+static PRECONDITION_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static INTEGRITY_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
 fn make_typing_err(class_name: &'static str, message: String) -> PyErr {
+    let cached_slot = match class_name {
+        "PreconditionError" => Some(&PRECONDITION_ERROR_TYPE),
+        "IntegrityError" => Some(&INTEGRITY_ERROR_TYPE),
+        _ => None,
+    };
     Python::attach(|py| {
-        if let Ok(typing_mod) = py.import("vertebra.typing")
+        if let Some(slot) = cached_slot {
+            if let Some(exc_ty) = slot.get(py) {
+                return PyErr::from_type(exc_ty.bind(py).clone(), (message,));
+            }
+            if let Ok(typing_mod) = py.import("vertebra.typing")
+                && let Ok(exc_attr) = typing_mod.getattr(class_name)
+                && let Ok(exc_ty) = exc_attr.cast_into::<PyType>()
+            {
+                let bound = exc_ty.clone();
+                let _ = slot.set(py, exc_ty.unbind());
+                return PyErr::from_type(bound, (message,));
+            }
+        } else if let Ok(typing_mod) = py.import("vertebra.typing")
             && let Ok(exc_attr) = typing_mod.getattr(class_name)
             && let Ok(exc_ty) = exc_attr.cast_into::<PyType>()
         {
@@ -549,32 +570,37 @@ impl PyObjectMeta {
         clippy::type_complexity,
         reason = "PyO3 tuple return unpacks all ObjectMeta fields in a single FFI crossing"
     )]
-    fn fields(
+    fn fields<'py>(
         &self,
-    ) -> (
+        py: Python<'py>,
+    ) -> PyResult<(
         &str,
         u64,
         &str,
         Option<&str>,
         Option<&str>,
         Option<&str>,
-        HashMap<String, String>,
+        Bound<'py, PyDict>,
         Option<&str>,
         Option<&str>,
         Option<&str>,
-    ) {
-        (
+    )> {
+        let attributes = PyDict::new(py);
+        for (k, v) in &self.attributes {
+            attributes.set_item(k, v)?;
+        }
+        Ok((
             self.path.as_str(),
             self.size,
             self.last_modified.as_str(),
             self.etag.as_deref(),
             self.version.as_deref(),
             self.content_type.as_deref(),
-            self.attributes.clone(),
+            attributes,
             self.sha256.as_deref(),
             self.crc32c.as_deref(),
             self.md5.as_deref(),
-        )
+        ))
     }
 }
 
@@ -1042,6 +1068,9 @@ impl PySyncObjectStore {
     }
 
     fn get_buffer(&self, py: Python<'_>, path: &str) -> PyResult<StorageBuffer> {
+        if let Some(result) = self.engine.try_get_memory_sync(path) {
+            return result.map(|data| StorageBuffer { data }).map_err(to_py_err);
+        }
         run_sync(py, self.engine.get(path)).map(|data| StorageBuffer { data })
     }
 
@@ -1104,14 +1133,23 @@ impl PySyncObjectStore {
     }
 
     fn head(&self, py: Python<'_>, path: &str) -> PyResult<PyObjectMeta> {
+        if let Some(result) = self.engine.try_head_memory_sync(path) {
+            return result.map(PyObjectMeta::from).map_err(to_py_err);
+        }
         run_sync(py, self.engine.head(path)).map(PyObjectMeta::from)
     }
 
     fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
+        if let Some(result) = self.engine.try_exists_memory_sync(path) {
+            return result.map_err(to_py_err);
+        }
         run_sync(py, self.engine.exists(path))
     }
 
     fn delete(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        if let Some(result) = self.engine.try_delete_memory_sync(path) {
+            return result.map_err(to_py_err);
+        }
         run_sync(py, self.engine.delete(path))
     }
 
@@ -1153,6 +1191,9 @@ impl PySyncObjectStore {
 
     #[pyo3(signature = (prefix=None))]
     fn list(&self, py: Python<'_>, prefix: Option<&str>) -> PyResult<Vec<PyObjectMeta>> {
+        if let Some(result) = self.engine.try_list_memory_sync(prefix) {
+            return result.map(metas_into_py).map_err(to_py_err);
+        }
         run_sync(py, self.engine.list(prefix)).map(metas_into_py)
     }
 
@@ -1201,54 +1242,18 @@ impl PyAsyncObjectStore {
         spawn_async(py, op(self.engine.clone()))
     }
 
-    fn resolve_memory_or_spawn<F, Fut, T>(&self, py: Python<'_>, op: F) -> PyResult<Py<PyAny>>
-    where
-        F: FnOnce(ObjectStoreEngine) -> Fut,
-        Fut: Future<Output = Result<T, StorageError>> + Send + 'static,
-        T: IntoAsyncPy,
-    {
-        if self.engine.is_memory() {
-            let mut fut = Box::pin(op(self.engine.clone()));
-            if let Some(result) = fut.as_mut().now_or_never() {
-                return ready_result(py, result);
-            }
-            let awaitable = spawn_async(py, fut)?;
-            return Ok(Py::new(py, awaitable)?.into_any());
-        }
-        let awaitable = self.spawn(py, op)?;
-        Ok(Py::new(py, awaitable)?.into_any())
-    }
-
-    fn resolve_memory_verified_or_spawn<F, Fut>(
-        &self,
+    fn verify_memory_bytes(
         py: Python<'_>,
-        path: String,
-        expected_sha256: String,
-        op: F,
-    ) -> PyResult<Py<PyAny>>
-    where
-        F: FnOnce(ObjectStoreEngine, String) -> Fut,
-        Fut: Future<Output = Result<Bytes, StorageError>> + Send + 'static,
-    {
-        let mut fut = Box::pin(op(self.engine.clone(), path.clone()));
-        match fut.as_mut().now_or_never() {
-            Some(Ok(bytes)) => {
-                let verified = if bytes.len() >= MEMORY_SHA256_DETACH_BYTES {
-                    py.detach(|| ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256))
-                } else {
-                    ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256)
-                };
-                ready_result(py, verified)
-            }
-            Some(Err(err)) => Ok(ready_err(py, to_py_err(err))?.into_any()),
-            None => {
-                let awaitable = spawn_async(py, async move {
-                    let bytes = fut.await?;
-                    ObjectStoreEngine::verify_sha256(&path, bytes, &expected_sha256)
-                })?;
-                Ok(Py::new(py, awaitable)?.into_any())
-            }
-        }
+        path: &str,
+        bytes: Bytes,
+        expected_sha256: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let verified = if bytes.len() >= MEMORY_SHA256_DETACH_BYTES {
+            py.detach(|| ObjectStoreEngine::verify_sha256(path, bytes, expected_sha256))
+        } else {
+            ObjectStoreEngine::verify_sha256(path, bytes, expected_sha256)
+        };
+        ready_result(py, verified)
     }
 }
 
@@ -1436,32 +1441,48 @@ impl PyAsyncObjectStore {
     fn get(
         &self,
         py: Python<'_>,
-        path: String,
-        expected_sha256: Option<String>,
+        path: &str,
+        expected_sha256: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        if self.engine.is_memory()
-            && let Some(expected) = expected_sha256
+        if let Some(expected) = expected_sha256
+            && self.engine.is_memory()
         {
-            if let Err(err) = ObjectStoreEngine::validate_path(&path)
-                .and_then(|()| validate_expected_hex("expected_sha256", &expected, 64))
+            if let Err(err) = ObjectStoreEngine::validate_path(path)
+                .and_then(|()| validate_expected_hex("expected_sha256", expected, 64))
             {
                 return Ok(ready_err(py, to_py_err(err))?.into_any());
             }
-            return self.resolve_memory_verified_or_spawn(py, path, expected, |e, p| async move {
-                e.get(&p).await
-            });
+            let result = self
+                .engine
+                .try_get_memory_sync(path)
+                .expect("memory-backed store handles sync get");
+            return match result {
+                Ok(bytes) => Self::verify_memory_bytes(py, path, bytes, expected),
+                Err(err) => Ok(ready_err(py, to_py_err(err))?.into_any()),
+            };
         }
-        self.resolve_memory_or_spawn(py, |e| async move {
+        if let Some(result) = self.engine.try_get_memory_sync(path) {
+            return ready_result(py, result);
+        }
+        let path = path.to_owned();
+        let expected_sha256 = expected_sha256.map(str::to_owned);
+        let awaitable = self.spawn(py, |e| async move {
             fetch_bytes(&e, &path, expected_sha256.as_deref()).await
-        })
+        })?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
-    fn get_buffer(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
-        self.resolve_memory_or_spawn(py, |e| async move {
+    fn get_buffer(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        if let Some(result) = self.engine.try_get_memory_sync(path) {
+            return ready_result(py, result.map(|data| StorageBuffer { data }));
+        }
+        let path = path.to_owned();
+        let awaitable = self.spawn(py, |e| async move {
             Ok(StorageBuffer {
                 data: e.get(&path).await?,
             })
-        })
+        })?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
     #[pyo3(signature = (path, *, chunk_size=None, expected_sha256=None))]
@@ -1492,35 +1513,56 @@ impl PyAsyncObjectStore {
     fn get_range(
         &self,
         py: Python<'_>,
-        path: String,
+        path: &str,
         offset: u64,
         length: u64,
-        expected_sha256: Option<String>,
+        expected_sha256: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        if let Some(ref expected) = expected_sha256 {
+        if let Some(expected) = expected_sha256 {
             validate_expected_hex("expected_sha256", expected, 64).map_err(to_py_err)?;
         }
-        if self.engine.is_memory()
-            && let Some(expected) = expected_sha256
+        if let Some(expected) = expected_sha256
+            && self.engine.is_memory()
         {
-            if let Err(err) = ObjectStoreEngine::validate_path(&path) {
+            if let Err(err) = ObjectStoreEngine::validate_path(path) {
                 return Ok(ready_err(py, to_py_err(err))?.into_any());
             }
-            return self.resolve_memory_verified_or_spawn(py, path, expected, |e, p| async move {
-                e.get_range(&p, offset, length).await
-            });
+            let result = self
+                .engine
+                .try_get_range_memory_sync(path, offset, length)
+                .expect("memory-backed store handles sync get_range");
+            return match result {
+                Ok(bytes) => Self::verify_memory_bytes(py, path, bytes, expected),
+                Err(err) => Ok(ready_err(py, to_py_err(err))?.into_any()),
+            };
         }
-        self.resolve_memory_or_spawn(py, |e| async move {
+        if let Some(result) = self.engine.try_get_range_memory_sync(path, offset, length) {
+            return ready_result(py, result);
+        }
+        let path = path.to_owned();
+        let expected_sha256 = expected_sha256.map(str::to_owned);
+        let awaitable = self.spawn(py, |e| async move {
             fetch_range(&e, &path, offset, length, expected_sha256.as_deref()).await
-        })
+        })?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
-    fn head(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
-        self.resolve_memory_or_spawn(py, |e| async move { e.head(&path).await })
+    fn head(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        if let Some(result) = self.engine.try_head_memory_sync(path) {
+            return ready_result(py, result);
+        }
+        let path = path.to_owned();
+        let awaitable = self.spawn(py, |e| async move { e.head(&path).await })?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
-    fn exists(&self, py: Python<'_>, path: String) -> PyResult<Py<PyAny>> {
-        self.resolve_memory_or_spawn(py, |e| async move { e.exists(&path).await })
+    fn exists(&self, py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        if let Some(result) = self.engine.try_exists_memory_sync(path) {
+            return ready_result(py, result);
+        }
+        let path = path.to_owned();
+        let awaitable = self.spawn(py, |e| async move { e.exists(&path).await })?;
+        Ok(Py::new(py, awaitable)?.into_any())
     }
 
     fn delete(&self, py: Python<'_>, path: String) -> PyResult<TaskAwaitable> {
@@ -2505,6 +2547,69 @@ mod tests {
             assert!(to_py_err(list_err).is_instance_of::<PyNotADirectoryError>(py));
             assert!(to_py_err(head_err).is_instance_of::<PyNotADirectoryError>(py));
             assert!(to_py_err(io_err).is_instance_of::<PyNotADirectoryError>(py));
+        });
+    }
+
+    #[test]
+    fn memory_sync_helpers_distinguish_real_memory_and_fields_returns_dict() {
+        let real = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory engine");
+        let wrapper = ObjectStoreEngine::with_store(Arc::new(InMemory::new()), "memory");
+
+        real.try_put_memory_sync("alpha", Bytes::from_static(b"123"))
+            .expect("real put")
+            .expect("ok");
+        assert!(real.try_head_memory_sync("alpha").expect("head").is_ok());
+        assert!(
+            real.try_exists_memory_sync("alpha")
+                .expect("exists")
+                .unwrap()
+        );
+        assert_eq!(
+            real.try_list_memory_sync(None)
+                .expect("list")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            real.try_delete_memory_sync("alpha")
+                .expect("delete")
+                .is_ok()
+        );
+        assert!(
+            !real
+                .try_exists_memory_sync("alpha")
+                .expect("exists")
+                .unwrap()
+        );
+
+        assert!(wrapper.try_head_memory_sync("alpha").is_none());
+        assert!(wrapper.try_exists_memory_sync("alpha").is_none());
+        assert!(wrapper.try_delete_memory_sync("alpha").is_none());
+        assert!(wrapper.try_list_memory_sync(None).is_none());
+
+        let meta = crate::PyObjectMeta {
+            path: "alpha".to_string(),
+            size: 3,
+            last_modified: "2026-01-01T00:00:00Z".to_string(),
+            etag: Some("e1".to_string()),
+            version: None,
+            content_type: Some("text/plain".to_string()),
+            attributes: std::collections::HashMap::from([("k".to_string(), "v".to_string())]),
+            sha256: None,
+            crc32c: None,
+            md5: None,
+        };
+        Python::attach(|py| {
+            let py_meta = Py::new(py, meta).unwrap();
+            let fields = py_meta.bind(py).call_method0("fields").unwrap();
+            assert_eq!(fields.len().unwrap(), 10);
+            let attrs = fields.get_item(6).unwrap();
+            assert!(attrs.is_instance_of::<pyo3::types::PyDict>());
+            assert_eq!(
+                attrs.get_item("k").unwrap().extract::<String>().unwrap(),
+                "v"
+            );
         });
     }
 }

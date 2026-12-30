@@ -4,7 +4,7 @@
 //! broadcast slot forwarding.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use bytes::{Bytes, BytesMut};
@@ -28,6 +28,18 @@ pub const DEFAULT_MAX_TOPICS: usize = 100_000;
 
 /// Default maximum number of wildcard pattern channels retained in `PubSubBroker`.
 pub const DEFAULT_MAX_PATTERNS: usize = 4_096;
+
+const EVICTION_TOTAL_SCAN_LIMIT: usize = 512;
+const EVICTION_IDLE_SAMPLE: usize = 64;
+const PATTERN_PREFIX_MASK_BITS: usize = 63;
+
+#[inline]
+fn pattern_bucket_prefix(pattern: &str) -> &str {
+    match pattern.split_once('*') {
+        Some((prefix, _)) => prefix,
+        None => pattern,
+    }
+}
 
 /// Envelope representing a published topic event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +121,7 @@ impl PubSubEnvelope {
 
 struct ShmSlot {
     seq: AtomicU64,
-    data: Mutex<(u64, Vec<u8>)>,
+    data: Mutex<(u64, Bytes)>,
 }
 
 /// Shared-memory style multi-reader broadcast slot ring for cross-worker Pub/Sub fan-out.
@@ -127,7 +139,7 @@ impl ShmBroadcastRing {
         for _ in 0..count {
             slots.push(ShmSlot {
                 seq: AtomicU64::new(0),
-                data: Mutex::new((0, Vec::with_capacity(slot_capacity))),
+                data: Mutex::new((0, Bytes::new())),
             });
         }
         Self {
@@ -142,21 +154,28 @@ impl ShmBroadcastRing {
         if frame.len() > self.slot_capacity {
             return false;
         }
+        self.write_frame_bytes(Bytes::copy_from_slice(frame))
+    }
+
+    /// Publish an owned `Bytes` frame into the next ring slot without copying.
+    pub fn write_frame_bytes(&self, frame: Bytes) -> bool {
+        if frame.len() > self.slot_capacity {
+            return false;
+        }
         let seq = self.write_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let idx = (seq as usize) & (self.slots.len() - 1);
         let slot = &self.slots[idx];
         let mut guard = slot.data.lock().unwrap_or_else(PoisonError::into_inner);
         if seq > guard.0 {
             guard.0 = seq;
-            guard.1.clear();
-            guard.1.extend_from_slice(frame);
+            guard.1 = frame;
             slot.seq.store(seq, Ordering::Release);
         }
         true
     }
 
     /// Read all frames newer than `*cursor`, advancing `*cursor` to the latest sequence.
-    pub fn read_since(&self, cursor: &mut u64) -> Vec<Vec<u8>> {
+    pub fn read_since(&self, cursor: &mut u64) -> Vec<Bytes> {
         let head = self.write_seq.load(Ordering::Acquire);
         if head <= *cursor {
             return Vec::new();
@@ -279,7 +298,10 @@ pub struct PubSubBroker {
     max_patterns: usize,
     access_seq: AtomicU64,
     raw_channels: DashMap<String, ChannelEntry>,
-    pattern_channels: DashMap<String, ChannelEntry>,
+    pattern_buckets: DashMap<String, Vec<(String, ChannelEntry)>>,
+    long_pattern_channels: DashMap<String, ChannelEntry>,
+    pattern_len_mask: AtomicU64,
+    pattern_count: AtomicUsize,
     topic_meta: DashMap<String, Arc<TopicSubscribers>>,
     sse_hub: Option<Arc<SseHub>>,
     shm_ring: Option<Arc<ShmBroadcastRing>>,
@@ -319,7 +341,10 @@ impl PubSubBroker {
             max_patterns: max_patterns.max(1),
             access_seq: AtomicU64::new(1),
             raw_channels: DashMap::new(),
-            pattern_channels: DashMap::new(),
+            pattern_buckets: DashMap::new(),
+            long_pattern_channels: DashMap::new(),
+            pattern_len_mask: AtomicU64::new(0),
+            pattern_count: AtomicUsize::new(0),
             topic_meta: DashMap::new(),
             sse_hub,
             shm_ring,
@@ -335,7 +360,9 @@ impl PubSubBroker {
         let victim = self
             .raw_channels
             .iter()
+            .take(EVICTION_TOTAL_SCAN_LIMIT)
             .filter(|entry| entry.value().tx.receiver_count() == 0)
+            .take(EVICTION_IDLE_SAMPLE)
             .min_by_key(|entry| entry.value().last_access.load(Ordering::Relaxed))
             .map(|entry| entry.key().clone());
         let Some(key) = victim else {
@@ -350,6 +377,7 @@ impl PubSubBroker {
         let victim = self
             .topic_meta
             .iter()
+            .take(EVICTION_TOTAL_SCAN_LIMIT)
             .filter(|entry| {
                 entry.value().envelope_tx.receiver_count() == 0
                     && self
@@ -357,6 +385,7 @@ impl PubSubBroker {
                         .get(entry.key())
                         .is_none_or(|raw| raw.value().tx.receiver_count() == 0)
             })
+            .take(EVICTION_IDLE_SAMPLE)
             .min_by_key(|entry| entry.value().last_access.load(Ordering::Relaxed))
             .map(|entry| entry.key().clone());
         let Some(key) = victim else {
@@ -376,21 +405,40 @@ impl PubSubBroker {
 
     /// Remove wildcard pattern channels that currently have no active subscribers.
     pub fn prune_empty_patterns(&self) -> usize {
-        let empty: Vec<String> = self
-            .pattern_channels
+        let mut removed = 0usize;
+        let mut empty_buckets = Vec::new();
+        for mut bucket in self.pattern_buckets.iter_mut() {
+            let before = bucket.value().len();
+            bucket
+                .value_mut()
+                .retain(|(_, entry)| entry.tx.receiver_count() > 0);
+            removed += before - bucket.value().len();
+            if bucket.value().is_empty() {
+                empty_buckets.push(bucket.key().clone());
+            }
+        }
+        for key in empty_buckets {
+            let _ = self
+                .pattern_buckets
+                .remove_if(&key, |_, entries| entries.is_empty());
+        }
+        let empty_long: Vec<String> = self
+            .long_pattern_channels
             .iter()
             .filter(|entry| entry.value().tx.receiver_count() == 0)
             .map(|entry| entry.key().clone())
             .collect();
-        let mut removed = 0;
-        for key in empty {
+        for key in empty_long {
             if self
-                .pattern_channels
+                .long_pattern_channels
                 .remove_if(&key, |_, entry| entry.tx.receiver_count() == 0)
                 .is_some()
             {
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            self.pattern_count.fetch_sub(removed, Ordering::Relaxed);
         }
         removed
     }
@@ -416,24 +464,58 @@ impl PubSubBroker {
 
     fn get_or_create_pattern_tx(&self, pattern: &str) -> Option<broadcast::Sender<Bytes>> {
         let seq = self.next_access();
-        if let Some(entry) = self.pattern_channels.get(pattern) {
+        let prefix = pattern_bucket_prefix(pattern);
+        if prefix.len() < PATTERN_PREFIX_MASK_BITS {
+            if let Some(bucket) = self.pattern_buckets.get(prefix)
+                && let Some((_, entry)) = bucket.iter().find(|(p, _)| p == pattern)
+            {
+                entry.last_access.store(seq, Ordering::Relaxed);
+                return Some(entry.tx.clone());
+            }
+            if self.pattern_count.load(Ordering::Relaxed) >= self.max_patterns
+                && self.prune_empty_patterns() == 0
+                && self.pattern_count.load(Ordering::Relaxed) >= self.max_patterns
+            {
+                return None;
+            }
+            let mut bucket = self.pattern_buckets.entry(prefix.to_owned()).or_default();
+            if let Some((_, entry)) = bucket.iter().find(|(p, _)| p == pattern) {
+                entry.last_access.store(seq, Ordering::Relaxed);
+                return Some(entry.tx.clone());
+            }
+            let entry = ChannelEntry::new(seq);
+            let tx = entry.tx.clone();
+            bucket.push((pattern.to_owned(), entry));
+            self.pattern_len_mask
+                .fetch_or(1u64 << prefix.len(), Ordering::Release);
+            self.pattern_count.fetch_add(1, Ordering::Release);
+            return Some(tx);
+        }
+        if let Some(entry) = self.long_pattern_channels.get(pattern) {
             entry.value().last_access.store(seq, Ordering::Relaxed);
             return Some(entry.value().tx.clone());
         }
-        if self.pattern_channels.len() >= self.max_patterns
+        if self.pattern_count.load(Ordering::Relaxed) >= self.max_patterns
             && self.prune_empty_patterns() == 0
-            && self.pattern_channels.len() >= self.max_patterns
+            && self.pattern_count.load(Ordering::Relaxed) >= self.max_patterns
         {
             return None;
         }
-        Some(
-            self.pattern_channels
-                .entry(pattern.to_owned())
-                .or_insert_with(|| ChannelEntry::new(seq))
-                .value()
-                .tx
-                .clone(),
-        )
+        match self.long_pattern_channels.entry(pattern.to_owned()) {
+            dashmap::Entry::Occupied(existing) => {
+                existing.get().last_access.store(seq, Ordering::Relaxed);
+                Some(existing.get().tx.clone())
+            }
+            dashmap::Entry::Vacant(slot) => {
+                let entry = ChannelEntry::new(seq);
+                let tx = entry.tx.clone();
+                let _guard = slot.insert(entry);
+                self.pattern_len_mask
+                    .fetch_or(1u64 << PATTERN_PREFIX_MASK_BITS, Ordering::Release);
+                self.pattern_count.fetch_add(1, Ordering::Release);
+                Some(tx)
+            }
+        }
     }
 
     fn get_or_create_meta(&self, topic: &str) -> Option<Arc<TopicSubscribers>> {
@@ -556,23 +638,75 @@ impl PubSubBroker {
 
         let public = !is_private_topic(topic);
 
-        if public && !self.pattern_channels.is_empty() {
-            let mut empty_patterns = Vec::new();
-            for entry in self.pattern_channels.iter() {
-                if entry.value().tx.receiver_count() == 0 {
-                    empty_patterns.push(entry.key().clone());
-                } else if topic_matches_pattern(entry.key(), topic) {
-                    let _ = entry.value().tx.send(payload.clone());
+        if public && self.pattern_count.load(Ordering::Acquire) > 0 {
+            let mut bits = self.pattern_len_mask.load(Ordering::Acquire);
+            let check_long = (bits & (1u64 << PATTERN_PREFIX_MASK_BITS)) != 0;
+            bits &= !(1u64 << PATTERN_PREFIX_MASK_BITS);
+            let mut empty_buckets: Vec<String> = Vec::new();
+            let mut removed = 0usize;
+            while bits != 0 {
+                let len = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let Some(prefix) = topic.get(..len) else {
+                    continue;
+                };
+                let mut saw_empty = false;
+                if let Some(bucket) = self.pattern_buckets.get(prefix) {
+                    for (pattern, entry) in bucket.iter() {
+                        if entry.tx.receiver_count() == 0 {
+                            saw_empty = true;
+                        } else if topic_matches_pattern(pattern, topic) {
+                            let _ = entry.tx.send(payload.clone());
+                        }
+                    }
+                }
+                if saw_empty {
+                    let is_empty = if let Some(mut bucket) = self.pattern_buckets.get_mut(prefix) {
+                        let before = bucket.len();
+                        bucket.retain(|(_, entry)| entry.tx.receiver_count() > 0);
+                        removed += before - bucket.len();
+                        bucket.is_empty()
+                    } else {
+                        false
+                    };
+                    if is_empty {
+                        empty_buckets.push(prefix.to_owned());
+                    }
                 }
             }
-            for pattern in empty_patterns {
+            for key in empty_buckets {
                 let _ = self
-                    .pattern_channels
-                    .remove_if(&pattern, |_, entry| entry.tx.receiver_count() == 0);
+                    .pattern_buckets
+                    .remove_if(&key, |_, entries| entries.is_empty());
+            }
+            if check_long {
+                let mut empty_long = Vec::new();
+                for entry in self.long_pattern_channels.iter() {
+                    if entry.value().tx.receiver_count() == 0 {
+                        empty_long.push(entry.key().clone());
+                    } else if topic_matches_pattern(entry.key(), topic) {
+                        let _ = entry.value().tx.send(payload.clone());
+                    }
+                }
+                for pattern in empty_long {
+                    if self
+                        .long_pattern_channels
+                        .remove_if(&pattern, |_, entry| entry.tx.receiver_count() == 0)
+                        .is_some()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+            if removed > 0 {
+                self.pattern_count.fetch_sub(removed, Ordering::Relaxed);
             }
         }
 
-        if public && let Some(ref sse_hub) = self.sse_hub {
+        if public
+            && let Some(ref sse_hub) = self.sse_hub
+            && sse_hub.has_topic(topic)
+        {
             let text = String::from_utf8_lossy(&payload).into_owned();
             let sse_event = SseEvent::new(text)
                 .with_id(event_id.to_string())
@@ -581,8 +715,7 @@ impl PubSubBroker {
         }
 
         if forward_to_shm && let Some(ref shm) = self.shm_ring {
-            let frame = envelope.encode_shm_frame();
-            shm.write_frame(&frame);
+            shm.write_frame_bytes(envelope.encode_shm_frame());
         }
 
         Some(event_id)
@@ -766,14 +899,14 @@ mod tests {
         // Simulate a newer writer (seq 5, slot 1) finishing before a delayed writer (seq 1).
         {
             let mut guard = ring.slots[1].data.lock().unwrap();
-            *guard = (5, b"newer".to_vec());
+            *guard = (5, Bytes::from_static(b"newer"));
             ring.slots[1].seq.store(5, Ordering::Release);
         }
         assert!(ring.write_frame(b"stale"));
         {
             let guard = ring.slots[1].data.lock().unwrap();
             assert_eq!(guard.0, 5);
-            assert_eq!(guard.1, b"newer");
+            assert_eq!(guard.1.as_ref(), b"newer");
             assert_eq!(ring.slots[1].seq.load(Ordering::Acquire), 5);
         }
 

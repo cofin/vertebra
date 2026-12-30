@@ -102,8 +102,17 @@ pub(crate) fn cell_to_py(py: Python<'_>, cell: &PgValue) -> PyResult<Py<PyAny>> 
 }
 
 /// Convert one decoded PostgreSQL row into a public Python tuple matching `_project_public_row`.
+#[cfg(test)]
 pub(crate) fn row_to_tuple(py: Python<'_>, row: &[PgValue]) -> PyResult<Py<PyTuple>> {
     let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
+    row_to_tuple_with_types(py, row, types)
+}
+
+fn row_to_tuple_with_types(
+    py: Python<'_>,
+    row: &[PgValue],
+    types: &CachedPythonTypes,
+) -> PyResult<Py<PyTuple>> {
     let mut cells = Vec::with_capacity(row.len());
     for cell in row {
         cells.push(project_cell(py, cell, types, JsonDecodeMode::Decode)?);
@@ -566,9 +575,10 @@ fn build_cursor_result(py: Python<'_>, result: &QueryResult) -> PyResult<BuiltCu
     } else {
         Some(describe_columns(py, &result.columns)?)
     };
+    let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
     let mut rows = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
-        rows.push(row_to_tuple(py, row)?);
+        rows.push(row_to_tuple_with_types(py, row, types)?);
     }
     let rowcount = rowcount_for_result(result);
     Ok(BuiltCursorResult {
@@ -1907,17 +1917,6 @@ impl AsyncPostgresCursor {
         self.lock_state().clear_result();
     }
 
-    fn ensure_not_executing(&self, py: Python<'_>) -> PyResult<()> {
-        let slot = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_some() {
-            return Err(cursor_interface_err(py, "cursor is already executing"));
-        }
-        Ok(())
-    }
-
     fn try_claim_execute(&self, py: Python<'_>) -> PyResult<ExecReleaseGuard> {
         let mut slot = self
             .in_flight
@@ -1975,7 +1974,7 @@ impl_async_buffered_cursor_methods!(AsyncPostgresCursor, state, {
         let py = slf.py();
         let this = slf.get();
         this.lock_state().ensure_open(py)?;
-        this.ensure_not_executing(py)?;
+        let guard = this.try_claim_execute(py)?;
 
         let call =
             prepare_statement_call(py, sql, params, parameter_oids, timeout).inspect_err(|_| {
@@ -1990,7 +1989,6 @@ impl_async_buffered_cursor_methods!(AsyncPostgresCursor, state, {
             this.clear_state();
         })?;
 
-        let guard = this.try_claim_execute(py)?;
         let exec_id = guard.exec_id;
         let budget = match CommandBudget::start_from_duration(call.timeout) {
             Ok(b) => b,
@@ -2083,7 +2081,7 @@ impl_async_buffered_cursor_methods!(AsyncPostgresCursor, state, {
         let py = slf.py();
         let this = slf.get();
         this.lock_state().ensure_open(py)?;
-        this.ensure_not_executing(py)?;
+        let guard = this.try_claim_execute(py)?;
 
         let prepared = prepare_param_batches(py, sql, seq_of_params, parameter_oids, timeout)
             .inspect_err(|_| {
@@ -2101,7 +2099,6 @@ impl_async_buffered_cursor_methods!(AsyncPostgresCursor, state, {
             })?;
         }
 
-        let guard = this.try_claim_execute(py)?;
         let exec_id = guard.exec_id;
         let budget = match CommandBudget::start_from_duration(prepared.timeout) {
             Ok(b) => b,

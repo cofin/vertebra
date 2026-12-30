@@ -8,11 +8,10 @@ use arrow_array::{
     Time64MicrosecondArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::{Datelike, Timelike};
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::ShmArrowStreamWriter;
+use vertebra_db::arrow_shm::ShmArrowBatchWriter;
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseDecimal, SybaseTypeId};
@@ -409,27 +408,13 @@ pub fn rows_to_record_batch(
         .map_err(|e| SybaseError::data(format!("failed to construct Arrow RecordBatch: {e}")))
 }
 
-fn encode_schema_ipc_frame(
-    schema: &Schema,
-) -> Result<(StreamWriter<Vec<u8>>, Vec<u8>), SybaseError> {
-    let mut ipc_writer = StreamWriter::try_new(Vec::new(), schema).map_err(|e| {
-        SybaseError::data(format!(
-            "failed to encode Sybase Arrow IPC schema header: {e}"
-        ))
-    })?;
-    let schema_frame = std::mem::take(ipc_writer.get_mut());
-    Ok((ipc_writer, schema_frame))
-}
-
 /// Bounded streaming exporter writing Sybase rows incrementally into a single `VTBARROW` SHM stream.
 pub struct SybaseArrowStreamExporter {
-    shm_writer: ShmArrowStreamWriter,
-    ipc_writer: StreamWriter<Vec<u8>>,
+    writer: ShmArrowBatchWriter,
     schema: Arc<Schema>,
     columns: Vec<SybaseColumnMeta>,
     row_buffer: Vec<Vec<SybaseCellValue>>,
     batch_size: usize,
-    total_rows: usize,
 }
 
 impl SybaseArrowStreamExporter {
@@ -441,23 +426,20 @@ impl SybaseArrowStreamExporter {
             ));
         }
         let schema = build_arrow_schema(columns);
-        let (ipc_writer, schema_frame) = encode_schema_ipc_frame(schema.as_ref())?;
         let shm_name = next_shm_name(SYBASE_SHM_PREFIX, '-');
-        let shm_writer = ShmArrowStreamWriter::create(
+        let writer = ShmArrowBatchWriter::create(
             &shm_name,
             DEFAULT_SYBASE_ARROW_SHM_CAPACITY,
-            &schema_frame,
+            schema.as_ref(),
         )
         .map_err(SybaseError::protocol)?;
 
         Ok(Self {
-            shm_writer,
-            ipc_writer,
+            writer,
             schema,
             columns: columns.to_vec(),
             row_buffer: Vec::with_capacity(batch_size.min(4096)),
             batch_size,
-            total_rows: 0,
         })
     }
 
@@ -467,16 +449,7 @@ impl SybaseArrowStreamExporter {
         }
         let batch =
             rows_to_record_batch(Arc::clone(&self.schema), &self.columns, &self.row_buffer)?;
-        self.ipc_writer.write(&batch).map_err(|e| {
-            SybaseError::data(format!(
-                "failed to encode Sybase Arrow RecordBatch frame: {e}"
-            ))
-        })?;
-        let frame = std::mem::take(self.ipc_writer.get_mut());
-        self.shm_writer
-            .append_ipc_frame(&frame, batch.num_rows())
-            .map_err(SybaseError::protocol)?;
-        self.total_rows = self.total_rows.saturating_add(batch.num_rows());
+        self.writer.write(&batch).map_err(SybaseError::protocol)?;
         self.row_buffer.clear();
         Ok(())
     }
@@ -493,11 +466,9 @@ impl SybaseArrowStreamExporter {
     /// Flush any remaining rows, append the Arrow IPC EOS marker, and return `(shm_name, byte_len, row_count, region)`.
     pub fn finish(mut self) -> Result<ShmArrowBatchPart, SybaseError> {
         self.flush_buffered_rows()?;
-        let (shm_name, byte_len, region) = self
-            .shm_writer
+        self.writer
             .finish_unregistered()
-            .map_err(SybaseError::protocol)?;
-        Ok((shm_name, byte_len, self.total_rows, region))
+            .map_err(SybaseError::protocol)
     }
 }
 

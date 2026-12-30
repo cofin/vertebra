@@ -25,7 +25,7 @@ use vertebra_core::webtransport_ipc::{
 use crate::batcher::PendingRequest;
 use crate::body::{FrameReceiver, PendingResponse};
 use crate::dispatcher::ShmDispatcher;
-use crate::response::{CorrelationCancelGuard, encode_response_headers};
+use crate::response::CorrelationCancelGuard;
 use crate::webtransport::{WebTransportSession, WtRecvHalf, WtSendHalf};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,12 +113,11 @@ pub(crate) async fn dispatch_wt_open(
     shm: &Arc<ShmDispatcher>,
     home_worker: usize,
     path_and_query: &PathAndQuery,
-    headers: &[(Vec<u8>, Vec<u8>)],
+    headers_mp: Bytes,
     session_id: u64,
     peer_addr: SocketAddr,
 ) -> Result<(u64, PendingResponse), WtDispatchErr> {
     let wt_conn_id = NEXT_WT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let headers_mp = encode_response_headers(headers);
     let body = encode_wt_in_open(wt_conn_id, session_id);
     let resp = dispatch_wt_op(
         shm,

@@ -390,14 +390,7 @@ fn pipeline_to_py(py: Python<'_>, results: Vec<PipelineResultItem>) -> PyResult<
     Ok(PyList::new(py, items)?.unbind())
 }
 
-fn names_to_py_tuple<'py>(py: Python<'py>, columns: &[String]) -> PyResult<Bound<'py, PyTuple>> {
-    PyTuple::new(
-        py,
-        columns
-            .iter()
-            .map(|name| PyString::intern(py, name.as_str())),
-    )
-}
+use vertebra_db::py_cursor::names_to_py_tuple;
 
 fn raw_json_mode(mode: &str) -> PyResult<bool> {
     match mode {

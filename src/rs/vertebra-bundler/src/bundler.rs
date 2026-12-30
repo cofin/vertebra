@@ -5,12 +5,12 @@ use crate::config::{
     validate_entry_target, validate_output_name,
 };
 use crate::errors::{BundlerError, Result};
-use crate::hmr::{HmrEvent, SourceWatcher, drain_hmr_events};
-use crate::linker::{link_module_graph, relative_posix_path};
+use crate::hmr::{WatcherState, drain_hmr_events};
+use crate::linker::{link_module_graph_with_asset_prefix, relative_posix_path};
 use crate::resolver::ModuleResolver;
 use base64::Engine as _;
-use crossbeam_channel::Receiver;
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -28,21 +28,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-#[derive(Default)]
-struct BundlerDevState {
-    watcher: Option<SourceWatcher>,
-    rx: Option<Receiver<HmrEvent>>,
-    hmr_port: Option<u16>,
-    is_dev_mode: bool,
-}
-
 /// Main bundler class exposed to Python via PyO3
 #[derive(Default)]
 #[pyclass(name = "Bundler", frozen, immutable_type)]
 pub struct Bundler {
     config: Option<BundleConfig>,
     dev_config: Option<BundleDevConfig>,
-    dev_state: Mutex<BundlerDevState>,
+    dev_state: Mutex<WatcherState>,
 }
 
 #[pymethods]
@@ -94,80 +86,64 @@ impl Bundler {
     #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
     pub fn __exit__(
         &self,
+        py: Python<'_>,
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_value: Option<&Bound<'_, PyAny>>,
         _traceback: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        self.stop_dev()?;
+        self.stop_dev(py)?;
         Ok(false)
     }
 
     /// Build a bundle from the bound configuration or an explicit override.
     #[pyo3(signature = (config=None))]
     pub fn build(&self, py: Python<'_>, config: Option<&BundleConfig>) -> PyResult<BundleResult> {
-        let effective = config.or(self.config.as_ref()).ok_or_else(|| {
-            PyValueError::new_err(
-                "Bundler.build() requires a BundleConfig passed to Bundler(config) or build(config)",
-            )
-        })?;
-        let result = py.detach(|| self.build_internal(effective))?;
+        let effective = config
+            .or(self.config.as_ref())
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "Bundler.build() requires a BundleConfig passed to Bundler(config) or build(config)",
+                )
+            })?
+            .clone();
+        let result = py.detach(|| self.build_internal(&effective))?;
         Ok(result)
     }
 
     /// Start development mode with HMR using the bound dev configuration or an explicit override.
     #[pyo3(signature = (config=None))]
-    pub fn start_dev(&self, _py: Python<'_>, config: Option<&BundleDevConfig>) -> PyResult<()> {
-        let mut dev = self
-            .dev_state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
-        if dev.is_dev_mode {
-            return Err(BundlerError::Watcher("Dev mode already started".to_string()).into());
-        }
-
-        let effective = config.or(self.dev_config.as_ref()).ok_or_else(|| {
-            PyValueError::new_err(
-                "Bundler.start_dev() requires a BundleDevConfig passed to Bundler(dev_config=...) or start_dev(config)",
-            )
-        })?;
-
+    pub fn start_dev(&self, py: Python<'_>, config: Option<&BundleDevConfig>) -> PyResult<()> {
+        let effective = config
+            .or(self.dev_config.as_ref())
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "Bundler.start_dev() requires a BundleDevConfig passed to Bundler(dev_config=...) or start_dev(config)",
+                )
+            })?;
         let watch_dirs: Vec<PathBuf> = effective.watch_dirs.iter().map(PathBuf::from).collect();
+        let extensions = effective.extensions.clone();
+        let debounce_ms = effective.debounce_ms;
+        let hmr_port = effective.hmr_port;
 
-        let (mut watcher, rx) = SourceWatcher::new(
-            watch_dirs,
-            effective.extensions.clone(),
-            effective.debounce_ms,
-        )?;
-
-        watcher.start()?;
-
-        dev.watcher = Some(watcher);
-        dev.rx = Some(rx);
-        dev.hmr_port = Some(effective.hmr_port);
-        dev.is_dev_mode = true;
-
+        py.detach(|| {
+            let mut dev = self
+                .dev_state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+            dev.start_dev(watch_dirs, extensions, debounce_ms, hmr_port)
+        })?;
         Ok(())
     }
 
     /// Stop development mode
-    pub fn stop_dev(&self) -> PyResult<()> {
-        let mut dev = self
-            .dev_state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
-        if !dev.is_dev_mode {
-            return Ok(());
-        }
-
-        if let Some(ref mut w) = dev.watcher {
-            w.stop()?;
-        }
-
-        dev.watcher = None;
-        dev.rx = None;
-        dev.hmr_port = None;
-        dev.is_dev_mode = false;
-
+    pub fn stop_dev(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let mut dev = self
+                .dev_state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
+            dev.stop()
+        })?;
         Ok(())
     }
 
@@ -179,8 +155,8 @@ impl Bundler {
                 .dev_state
                 .lock()
                 .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
-            match &dev.rx {
-                Some(rx) => rx.clone(),
+            match dev.receiver() {
+                Some(rx) => rx,
                 None => return Ok(Vec::new()),
             }
         };
@@ -211,9 +187,7 @@ impl Bundler {
             .dev_state
             .lock()
             .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
-        if let Some(ref w) = dev.watcher {
-            w.notify_type_change(&version.unwrap_or_else(|| "latest".to_string()));
-        }
+        dev.notify_type_change(&version.unwrap_or_else(|| "latest".to_string()));
         Ok(())
     }
 
@@ -223,32 +197,27 @@ impl Bundler {
             .dev_state
             .lock()
             .map_err(|_| BundlerError::Poisoned("bundler dev_state"))?;
-        if let Some(ref w) = dev.watcher {
-            w.notify_reload();
-        }
+        dev.notify_reload();
         Ok(())
     }
 
     /// Get the HMR WebSocket URL if in dev mode
     pub fn hmr_url(&self) -> Option<String> {
-        self.dev_state.lock().ok().and_then(|dev| {
-            dev.hmr_port
-                .map(|port| format!("ws://localhost:{port}/hmr"))
-        })
+        self.dev_state.lock().ok().and_then(|dev| dev.hmr_url())
     }
 
     /// Check if dev mode is active
     pub fn is_dev_mode(&self) -> bool {
         self.dev_state
             .lock()
-            .map(|dev| dev.is_dev_mode)
+            .map(|dev| dev.is_dev_mode())
             .unwrap_or(false)
     }
 }
 
 struct PlannedOutput {
     rel_path: String,
-    contents: String,
+    contents: Vec<u8>,
     is_entry: bool,
     target: String,
 }
@@ -356,34 +325,78 @@ impl Bundler {
             .filter(|p| !p.is_empty())
             .map(Path::new);
         let resolver = ModuleResolver::new(project_root_opt, &config.aliases, &config.external);
+        let shared_canonical_root = resolver.canonical_root().map(Path::to_path_buf);
 
         let mut planned: Vec<PlannedOutput> = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut seen_asset_paths: HashSet<String> = HashSet::new();
         let mut seen_manifest_sources: HashSet<PathBuf> = HashSet::new();
         let mut manifest_entries: BTreeMap<String, ManifestJsonEntry> = BTreeMap::new();
 
         for spec in effective_entries {
             let entry_path = PathBuf::from(&spec.entry);
-            let root_dir = project_root_opt.map(Path::to_path_buf).unwrap_or_else(|| {
-                entry_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."))
-            });
+            let canonical_root = match shared_canonical_root.as_deref() {
+                Some(root) => Cow::Borrowed(root),
+                None => {
+                    let raw_root = entry_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    Cow::Owned(
+                        raw_root
+                            .canonicalize()
+                            .unwrap_or_else(|_| raw_root.to_path_buf()),
+                    )
+                }
+            };
+            let asset_url_prefix = match spec.output_name.as_deref() {
+                Some(explicit) => {
+                    let normalized = normalize_relative_output_path(explicit);
+                    let depth = normalized.matches('/').count();
+                    if depth == 0 {
+                        Cow::Borrowed("./")
+                    } else {
+                        Cow::Owned("../".repeat(depth))
+                    }
+                }
+                None => Cow::Borrowed("./"),
+            };
             let allocator = Allocator::default();
             let mut graph = resolver.build_graph(&allocator, &entry_path)?;
-            let linked = link_module_graph(
+            let linked = link_module_graph_with_asset_prefix(
                 &allocator,
                 &mut graph,
                 config.minify,
                 &config.target,
                 config.sourcemap,
-                &root_dir,
+                &canonical_root,
+                &asset_url_prefix,
             )?;
 
             let mut final_code = linked.code;
             let sourcemap = linked.sourcemap;
+            let mut entry_assets = Vec::with_capacity(linked.assets.len());
+            let mut seen_entry_assets: HashSet<String> =
+                HashSet::with_capacity(linked.assets.len());
+            for asset in linked.assets {
+                if seen_entry_assets.insert(asset.rel_path.clone()) {
+                    entry_assets.push(asset.rel_path.clone());
+                }
+                if seen_asset_paths.insert(asset.rel_path.clone()) {
+                    if !seen_paths.insert(asset.rel_path.clone()) {
+                        return Err(BundlerError::Transform(format!(
+                            "Duplicate bundle output path detected: '{}'",
+                            asset.rel_path
+                        )));
+                    }
+                    planned.push(PlannedOutput {
+                        rel_path: asset.rel_path,
+                        contents: asset.contents,
+                        is_entry: false,
+                        target: spec.target.clone(),
+                    });
+                }
+            }
 
             let output_rel = compute_output_rel_path(spec, &entry_path, &final_code);
             if !seen_paths.insert(output_rel.clone()) {
@@ -408,14 +421,13 @@ impl Bundler {
                 let _ = writeln!(final_code, "\n//# sourceMappingURL={map_basename}");
                 planned.push(PlannedOutput {
                     rel_path: map_rel,
-                    contents: map_str,
+                    contents: map_str.into_bytes(),
                     is_entry: false,
                     target: spec.target.clone(),
                 });
             }
 
             if config.manifest {
-                let canonical_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone());
                 let entry_node = &graph.modules[graph.entry_id];
                 if !seen_manifest_sources.insert(entry_node.path.clone()) {
                     return Err(BundlerError::Transform(format!(
@@ -423,8 +435,8 @@ impl Bundler {
                         entry_node.path.display()
                     )));
                 }
-                let mut entry_key = if entry_node.path.starts_with(&canonical_root) {
-                    relative_posix_path(&canonical_root, &entry_node.path)
+                let mut entry_key = if entry_node.path.starts_with(canonical_root.as_ref()) {
+                    relative_posix_path(canonical_root.as_ref(), &entry_node.path)
                 } else {
                     entry_path
                         .file_name()
@@ -458,7 +470,7 @@ impl Bundler {
                             Some(spec.target.clone())
                         },
                         imports: Vec::new(),
-                        assets: Vec::new(),
+                        assets: entry_assets,
                         integrity,
                     },
                 );
@@ -466,7 +478,7 @@ impl Bundler {
 
             planned.push(PlannedOutput {
                 rel_path: output_rel,
-                contents: final_code,
+                contents: final_code.into_bytes(),
                 is_entry: true,
                 target: spec.target.clone(),
             });
@@ -484,7 +496,7 @@ impl Bundler {
             })?;
             planned.push(PlannedOutput {
                 rel_path: manifest_rel,
-                contents: manifest_json,
+                contents: manifest_json.into_bytes(),
                 is_entry: false,
                 target: "browser".to_string(),
             });
@@ -513,6 +525,50 @@ impl Bundler {
     }
 }
 
+/// Parse JavaScript/TypeScript source into an OXC AST program, joining parse diagnostics on error.
+pub(crate) fn parse_source<'a>(
+    allocator: &'a Allocator,
+    path: &Path,
+    source: &'a str,
+    source_type: SourceType,
+) -> Result<Program<'a>> {
+    let ret = Parser::new(allocator, source, source_type).parse();
+    if !ret.diagnostics.is_empty() {
+        return Err(BundlerError::Parse {
+            path: path.to_string_lossy().into_owned(),
+            message: ret
+                .diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        });
+    }
+    Ok(ret.program)
+}
+
+/// Run OXC semantic analysis and AST transformation using `transform_options`.
+pub(crate) fn transform_program<'a>(
+    allocator: &'a Allocator,
+    path: &Path,
+    program: &mut Program<'a>,
+    transform_options: &TransformOptions,
+) -> Result<()> {
+    let semantic_ret = SemanticBuilder::new().build(program);
+    let scoping = semantic_ret.semantic.into_scoping();
+    let transform_result =
+        Transformer::new(allocator, path, transform_options).build_with_scoping(scoping, program);
+    if !transform_result.diagnostics.is_empty() {
+        let msgs: Vec<String> = transform_result
+            .diagnostics
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Err(BundlerError::Transform(msgs.join("; ")));
+    }
+    Ok(())
+}
+
 /// Transform TypeScript/JavaScript to ES target, stripping type annotations
 fn transform_internal(
     path: &str,
@@ -523,44 +579,16 @@ fn transform_internal(
 ) -> Result<(String, Option<String>)> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_default();
+    let file_path = Path::new(path);
 
-    let mut ret = Parser::new(&allocator, source, source_type).parse();
-
-    if !ret.diagnostics.is_empty() {
-        return Err(BundlerError::Parse {
-            path: path.to_string(),
-            message: ret
-                .diagnostics
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; "),
-        });
-    }
-
-    // Run semantic analysis to produce scoping info needed by the transformer
-    let semantic_ret = SemanticBuilder::new().build(&ret.program);
-    let scoping = semantic_ret.semantic.into_scoping();
-
-    // Run the OXC transformer using configured target
+    let mut program = parse_source(&allocator, file_path, source, source_type)?;
     let transform_options =
         TransformOptions::from_target(target).map_err(BundlerError::Transform)?;
-    let transform_result = Transformer::new(&allocator, Path::new(path), &transform_options)
-        .build_with_scoping(scoping, &mut ret.program);
-    if !transform_result.diagnostics.is_empty() {
-        let msgs: Vec<String> = transform_result
-            .diagnostics
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        return Err(BundlerError::Transform(msgs.join("; ")));
-    }
+    transform_program(&allocator, file_path, &mut program, &transform_options)?;
 
     // Generate output code
     let source_map_path = if sourcemap {
-        Some(PathBuf::from(
-            Path::new(path).file_name().unwrap_or_default(),
-        ))
+        Some(PathBuf::from(file_path.file_name().unwrap_or_default()))
     } else {
         None
     };
@@ -571,7 +599,7 @@ fn transform_internal(
             source_map_path,
             ..CodegenOptions::default()
         })
-        .build(&ret.program);
+        .build(&program);
 
     let map_str = codegen.map.map(|m| m.to_json_string());
     Ok((codegen.code, map_str))
@@ -1310,5 +1338,77 @@ mod tests {
         );
         let err = bundler.build_internal(&dup_same_entry).unwrap_err();
         assert!(matches!(err, BundlerError::Transform(_)));
+    }
+
+    #[test]
+    fn test_build_bundles_and_fingerprints_wasm_asset_across_entries() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let out_dir = root.join("dist");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let wasm_bytes = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00, 0xde, 0xad];
+        fs::write(root.join("src/mod.wasm"), wasm_bytes).unwrap();
+        fs::write(
+            root.join("src/app.ts"),
+            "import wasmUrl from './mod.wasm';\nexport { wasmUrl };\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/worker.ts"),
+            "import wasmUrl from './mod.wasm';\nexport { wasmUrl };\n",
+        )
+        .unwrap();
+
+        let config = BundleConfig::new(
+            String::new(),
+            out_dir.to_string_lossy().to_string(),
+            false,
+            false,
+            "es2022".to_string(),
+            vec![
+                BundleEntrySpec {
+                    entry: root.join("src/app.ts").to_string_lossy().to_string(),
+                    target: "browser".to_string(),
+                    output_name: Some("app.js".to_string()),
+                    hash: false,
+                },
+                BundleEntrySpec {
+                    entry: root.join("src/worker.ts").to_string_lossy().to_string(),
+                    target: "worker".to_string(),
+                    output_name: Some("worker.js".to_string()),
+                    hash: false,
+                },
+            ],
+            Some(root.to_string_lossy().to_string()),
+            None,
+            vec![],
+            true,
+        );
+
+        let bundler = Bundler::default();
+        let res = bundler.build_internal(&config).unwrap();
+        let wasm_outputs: Vec<&BundleOutput> = res
+            .outputs
+            .iter()
+            .filter(|o| o.path.ends_with(".wasm"))
+            .collect();
+        assert_eq!(wasm_outputs.len(), 1);
+        let wasm_rel = &wasm_outputs[0].path;
+        assert!(wasm_rel.starts_with("assets/mod."));
+        assert_eq!(fs::read(out_dir.join(wasm_rel)).unwrap(), wasm_bytes);
+
+        let app_js = fs::read_to_string(out_dir.join("app.js")).unwrap();
+        assert!(app_js.contains(&format!("./{wasm_rel}")));
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["src/app.ts"]["assets"].as_array().unwrap(),
+            &vec![serde_json::Value::String(wasm_rel.clone())]
+        );
+        assert_eq!(
+            manifest["src/worker.ts"]["assets"].as_array().unwrap(),
+            &vec![serde_json::Value::String(wasm_rel.clone())]
+        );
     }
 }

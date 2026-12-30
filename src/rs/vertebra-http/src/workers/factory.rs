@@ -288,10 +288,10 @@ impl WorkerLifecycle {
         format_broker_handle(handle)
     }
 
-    /// Respawn the worker process.
+    /// Build the worker respawn command without holding external factory locks across `spawn()`.
     #[cfg(any(unix, windows))]
-    pub fn respawn(&mut self) -> Result<(), RingFactoryError> {
-        let mut cmd = build_worker_command(WorkerSpawnSpec {
+    pub(crate) fn prepare_respawn(&self) -> Command {
+        build_worker_command(WorkerSpawnSpec {
             worker_id: self.worker_id,
             ring_pair: &self.ring_pair,
             app_path: &self.app_path,
@@ -302,9 +302,12 @@ impl WorkerLifecycle {
             broker_pool_size: self.broker_pool_size,
             broker_max_overflow: self.broker_max_overflow,
             broker_stmt_capacity: self.broker_stmt_capacity,
-        });
+        })
+    }
 
-        let child = cmd.spawn().map_err(RingFactoryError::Spawn)?;
+    /// Record a freshly spawned worker child process and its platform handles.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn finish_respawn(&mut self, child: std::process::Child) {
         info!(
             worker_id = self.worker_id,
             pid = child.id(),
@@ -318,7 +321,14 @@ impl WorkerLifecycle {
         }
 
         self.process.record_spawn(child);
+    }
 
+    /// Respawn the worker process.
+    #[cfg(any(unix, windows))]
+    pub fn respawn(&mut self) -> Result<(), RingFactoryError> {
+        let mut cmd = self.prepare_respawn();
+        let child = cmd.spawn().map_err(RingFactoryError::Spawn)?;
+        self.finish_respawn(child);
         Ok(())
     }
 }

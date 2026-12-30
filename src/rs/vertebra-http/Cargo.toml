@@ -11,7 +11,7 @@ name = "vertebra-server"
 path = "src/main.rs"
 
 [dependencies]
-vertebra-core = { path = "../vertebra-core", features = ["multipart"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["multipart"] }
 _vertebra = { path = "../vertebra-py", package = "vertebra-py", optional = true }
 
 # HTTP stack
@@ -24,7 +24,7 @@ http-body-util = { workspace = true }
 tokio = { workspace = true, features = ["fs", "signal"] }
 
 # Routing
-futures-util = "0.3"
+futures-util = { workspace = true }
 tokio-tungstenite = "0.30"
 
 # TLS (optional feature)
@@ -50,15 +50,16 @@ zstd        = { workspace = true }
 
 # Platform
 libc = { workspace = true }
-socket2 = { version = "=0.6.7", features = ["all"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+socket2 = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 
 # Utilities
-brotli     = "9.1"
+brotli     = { workspace = true }
 flate2     = { workspace = true }
 thiserror  = { workspace = true }
 tracing    = "0.1"
-fnv        = "1.0"
+fnv        = { workspace = true }
+rustc-hash = { workspace = true }
 bytes      = { workspace = true }
 dashmap    = { workspace = true }
 memchr     = { workspace = true }
@@ -84,7 +85,7 @@ pyo3-build-config = { workspace = true }
 tokio          = { workspace = true, features = ["test-util"] }
 criterion      = { workspace = true }
 reqwest        = { version = "0.13", features = ["json", "http2", "blocking"] }
-tempfile       = "3"
+tempfile       = { workspace = true }
 rustls-pemfile = { workspace = true }
 rcgen          = { workspace = true }
 serde_json     = { workspace = true }

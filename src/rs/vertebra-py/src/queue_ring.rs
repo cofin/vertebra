@@ -37,7 +37,9 @@ use storage::{
 #[cfg(windows)]
 use storage::{WINDOWS_WAIT_SLICE_MS, open_windows_notify_event, windows_shm_file_path};
 
-pub(crate) use storage::{derive_shm_digest, derive_shm_path};
+#[cfg(test)]
+pub(crate) use storage::derive_shm_path;
+pub(crate) use storage::{derive_shm_digest, derive_shm_path_from_digest};
 
 const LIST_SPILL_PIN_BATCH: usize = 32;
 
@@ -177,6 +179,7 @@ fn write_cas_replacement(
             let slot_meta = ring.record_meta_mut(idx);
             slot_meta.occupied = 0;
             slot_meta.flags = SLOT_FLAG_INLINE;
+            ring.shrink_record_hwm();
         }
     }
 }
@@ -487,7 +490,7 @@ impl SharedQueue {
         let capacity = capacity as usize;
         let slot_bytes = slot_bytes as usize;
         let digest = derive_shm_digest(name)?;
-        let shm_path = derive_shm_path(name)?;
+        let shm_path = derive_shm_path_from_digest(digest);
         let normalized_spill_dir = match spill_dir {
             Some(dir) => {
                 if dir.is_empty() || dir.contains('\0') {
@@ -770,6 +773,7 @@ impl SharedQueue {
                         let meta = ring.record_meta_mut(idx);
                         meta.occupied = 0;
                         meta.flags = SLOT_FLAG_INLINE;
+                        ring.shrink_record_hwm();
                         CasAction::Done(true, prev)
                     }
                     (Some(idx), Some(exp), maybe_new) => {
@@ -863,6 +867,7 @@ impl SharedQueue {
             let meta = ring.record_meta_mut(idx);
             meta.occupied = 0;
             meta.flags = SLOT_FLAG_INLINE;
+            ring.shrink_record_hwm();
             prev
         };
         drop(ring);
@@ -928,7 +933,7 @@ impl SharedQueue {
 
     fn unlink_inner(name: &str) -> PyResult<()> {
         let digest = derive_shm_digest(name)?;
-        let shm_path = derive_shm_path(name)?;
+        let shm_path = derive_shm_path_from_digest(digest);
         let spill_dirs = take_registered_spill_dirs(&shm_path);
         if let Some(ring) = open_existing_ring_for_unlink(&shm_path) {
             cleanup_ring_spills(&ring, &spill_dirs);

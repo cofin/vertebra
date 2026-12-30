@@ -334,6 +334,7 @@ fn test_unresolved_specifier_fails_loudly_in_linker() {
             id: 0,
             path: entry_path,
             source: "import { x } from './dropped';\nexport const y = x;\n",
+            asset_bytes: None,
             format: ModuleFormat::Esm,
             imports: Vec::new(),
             program: None,

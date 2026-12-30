@@ -176,9 +176,6 @@ impl SpscRing {
         header_ref.ring_offset = layout.header_size as u64;
         header_ref.ring_size = layout.ring_size as u64;
         header_ref.generation.store(1, Ordering::Relaxed);
-        header_ref
-            .state
-            .store(RegionState::Ready as u32, Ordering::Release);
         header_ref.creator_pid = creator_pid;
         header_ref.creator_epoch = creator_epoch;
         header_ref.read_head.0.store(0, Ordering::Relaxed);
@@ -189,6 +186,9 @@ impl SpscRing {
         header_ref.recv_waiters.0.store(0, Ordering::Relaxed);
         header_ref.consumer_sleeping.0.store(0, Ordering::Relaxed);
         header_ref.active_flags.0.store(0, Ordering::Relaxed);
+        header_ref
+            .state
+            .store(RegionState::Ready as u32, Ordering::Release);
         // SAFETY: `ShmHeader` fields were just initialized above; `from_region` validates
         // alignment and layout bounds before constructing `Self`.
         unsafe { Self::from_region(region, layout) }
@@ -974,7 +974,7 @@ impl SpscRing {
         let mut count = 0;
         let mut batch_err = None;
         while head != tail && count < max {
-            match self.read_slot_to_vec(head) {
+            match self.read_slot_to_vec_after_fence(head) {
                 Ok((payload, flags)) => {
                     results.push((payload, flags));
                     head = head.wrapping_add(1) & self.mask;
@@ -1105,6 +1105,11 @@ impl SpscRing {
     /// [`Self::payload_capacity`].
     pub fn read_slot_to_vec(&self, index: u64) -> Result<(Vec<u8>, u32), ChannelError> {
         std::sync::atomic::fence(Ordering::Acquire);
+        self.read_slot_to_vec_after_fence(index)
+    }
+
+    #[inline]
+    fn read_slot_to_vec_after_fence(&self, index: u64) -> Result<(Vec<u8>, u32), ChannelError> {
         // SAFETY: `self.slot_ptr(index)` masks `index` with `self.mask` (`slots - 1`) inside the
         // validated `layout.ring_size` region, and `layout.slot_size >= size_of::<SlotHeader>()`.
         let slot = unsafe { self.slot_ptr(index) };
@@ -1119,11 +1124,13 @@ impl SpscRing {
         // `payload_capacity()` bytes and `len <= self.payload_capacity()` was checked above.
         let payload_ptr = unsafe { slot.add(core::mem::size_of::<SlotHeader>()) };
 
-        let mut payload = vec![0u8; len];
-        // SAFETY: `payload_ptr` points to `len` readable bytes inside the slot and `payload` is a
-        // freshly allocated non-overlapping `Vec<u8>` of `len` bytes.
+        let mut payload = Vec::with_capacity(len);
+        // SAFETY: `payload_ptr` points to `len` readable bytes inside the slot, `payload` has
+        // `len` bytes of non-overlapping uninitialized capacity, and `set_len(len)` runs only
+        // after every byte has been written.
         unsafe {
             ptr::copy_nonoverlapping(payload_ptr, payload.as_mut_ptr(), len);
+            payload.set_len(len);
         }
         Ok((payload, flags))
     }

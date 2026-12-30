@@ -6,6 +6,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use url::Url;
+use vertebra_core::TlsProfile;
+use vertebra_core::util::percent_decode_strict;
 use vertebra_db::py_cursor::DEFAULT_PLAN_CACHE_CAPACITY;
 
 use crate::errors::Db2Error;
@@ -58,24 +60,6 @@ pub enum Db2SecmecMode {
     PlaintextPassword,
     EncryptedPassword,
     EncryptedUserAndPassword,
-}
-
-/// TLS verification profile for Db2 connections.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Db2TlsProfile {
-    #[default]
-    Compatible,
-    Strict,
-}
-
-impl Db2TlsProfile {
-    /// Canonical lowercase representation for Python properties.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Compatible => "compatible",
-            Self::Strict => "strict",
-        }
-    }
 }
 
 /// Synchronous callback producing fresh GSSAPI token bytes on each physical connection.
@@ -140,7 +124,7 @@ pub struct Db2ClientConfig {
     pub current_schema: Option<String>,
     pub security: Db2SecurityMode,
     pub tls_enabled: bool,
-    pub tls_profile: Db2TlsProfile,
+    pub tls_profile: TlsProfile,
     pub trust_server_certificate: bool,
     pub ca_pem: Option<Vec<u8>>,
     pub server_name: Option<String>,
@@ -239,47 +223,17 @@ fn parse_bool_query(key: &str, raw: &str) -> Result<bool, Db2Error> {
     }
 }
 
-fn parse_tls_profile(raw: &str) -> Result<Db2TlsProfile, Db2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "compatible" => Ok(Db2TlsProfile::Compatible),
-        "strict" => Ok(Db2TlsProfile::Strict),
-        other => Err(Db2Error::config(format!(
-            "unsupported Db2 tls_profile `{other}`; expected compatible or strict"
-        ))),
+fn parse_tls_profile(raw: &str) -> Result<TlsProfile, Db2Error> {
+    if raw.trim().is_empty() {
+        return Ok(TlsProfile::Compatible);
     }
+    TlsProfile::parse(raw).map_err(|err| Db2Error::config(err.to_string()))
 }
 
 fn percent_decode_component(raw: &str) -> Result<String, Db2Error> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(Db2Error::config("malformed percent-encoding in Db2 DSN"));
-            }
-            let hi = hex_nibble(bytes[i + 1])
-                .ok_or_else(|| Db2Error::config("malformed percent-encoding in Db2 DSN"))?;
-            let lo = hex_nibble(bytes[i + 2])
-                .ok_or_else(|| Db2Error::config("malformed percent-encoding in Db2 DSN"))?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| Db2Error::config("Db2 DSN percent-decoded component is not valid UTF-8"))
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    percent_decode_strict(raw)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|err| Db2Error::config(format!("malformed percent-encoding in Db2 DSN: {err}")))
 }
 
 /// Parse a `db2://` or `db2s://` DSN without running final validation (used when callers apply
@@ -347,7 +301,7 @@ pub fn parse_db2_dsn_unvalidated(dsn: &str) -> Result<Db2ClientConfig, Db2Error>
     let mut explicit_security: Option<Db2SecurityMode> = None;
     let mut explicit_tls: Option<bool> = None;
     let mut secmec = Db2SecmecMode::Auto;
-    let mut tls_profile = Db2TlsProfile::Compatible;
+    let mut tls_profile = TlsProfile::Compatible;
     let mut trust_server_certificate = false;
     let mut server_name: Option<String> = None;
     let mut current_schema: Option<String> = None;
@@ -540,7 +494,7 @@ impl Db2ClientConfig {
             ));
         }
 
-        if self.tls_profile == Db2TlsProfile::Strict {
+        if self.tls_profile == TlsProfile::Strict {
             return Err(Db2Error::config(
                 "tls_profile='strict' is not supported by Db2; upstream connect_tls manages TLS configuration",
             ));

@@ -329,7 +329,7 @@ pub(crate) async fn run_cursor_executemany(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::SYBASE_COMPLETION_DRAINER_ATTR;
+    use crate::SYBASE_COMPLETION_DRAINER_ATTR;
 
     fn col(name: &str, data_type: SybaseTypeId, nullable: bool) -> SybaseColumnMeta {
         SybaseColumnMeta {

@@ -8,7 +8,8 @@ use bytes::Bytes;
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use smallvec::SmallVec;
 
 use vertebra_core::transport::BatchSnapshot;
 pub(crate) use vertebra_core::transport::{encode_headers_compact, iter_raw_headers};
@@ -254,13 +255,94 @@ pub(crate) fn percent_decode_bytes(input: &[u8]) -> Cow<'_, [u8]> {
 /// are replaced with U+FFFD.
 #[inline]
 pub(crate) fn percent_decode_utf8(input: &str) -> Cow<'_, str> {
-    match percent_decode_bytes(input.as_bytes()) {
-        Cow::Borrowed(_) => Cow::Borrowed(input),
-        Cow::Owned(bytes) => match String::from_utf8(bytes) {
-            Ok(decoded) => Cow::Owned(decoded),
-            Err(err) => Cow::Owned(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-        },
+    vertebra_core::util::percent_decode_lossy(input)
+}
+
+/// Format an unsigned integer into a stack buffer and return an ASCII Python `str`.
+#[inline]
+pub(crate) fn format_u64_py<'py>(
+    py: Python<'py>,
+    mut value: u64,
+) -> PyResult<Bound<'py, PyString>> {
+    if value == 0 {
+        return Ok(pyo3::intern!(py, "0").clone());
     }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    wire_str(py, &buf[pos..])
+}
+
+struct StackFmtWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl std::fmt::Write for StackFmtWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.pos.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+}
+
+/// Format an IP address into a 45-byte stack buffer, interning `127.0.0.1`.
+#[inline]
+pub(crate) fn format_ip_py<'py>(
+    py: Python<'py>,
+    ip: std::net::IpAddr,
+) -> PyResult<Bound<'py, PyString>> {
+    use std::fmt::Write;
+    if ip == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        return Ok(pyo3::intern!(py, "127.0.0.1").clone());
+    }
+    let mut buf = [0u8; 45];
+    let mut writer = StackFmtWriter {
+        buf: &mut buf,
+        pos: 0,
+    };
+    if write!(writer, "{ip}").is_ok() {
+        let len = writer.pos;
+        return wire_str(py, &buf[..len]);
+    }
+    wire_str(py, ip.to_string().as_bytes())
+}
+
+/// Format a socket address into a 64-byte stack buffer, interning `127.0.0.1:0` and `127.0.0.1:8000`.
+#[inline]
+pub(crate) fn format_socket_addr_py<'py>(
+    py: Python<'py>,
+    addr: std::net::SocketAddr,
+) -> PyResult<Bound<'py, PyString>> {
+    use std::fmt::Write;
+    if addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        if addr.port() == 0 {
+            return Ok(pyo3::intern!(py, "127.0.0.1:0").clone());
+        }
+        if addr.port() == 8000 {
+            return Ok(pyo3::intern!(py, "127.0.0.1:8000").clone());
+        }
+    }
+    let mut buf = [0u8; 64];
+    let mut writer = StackFmtWriter {
+        buf: &mut buf,
+        pos: 0,
+    };
+    if write!(writer, "{addr}").is_ok() {
+        let len = writer.pos;
+        return wire_str(py, &buf[..len]);
+    }
+    wire_str(py, addr.to_string().as_bytes())
 }
 
 /// Decode raw HTTP bytes using ISO-8859-1 (latin-1), borrowing without allocation when ASCII.
@@ -409,7 +491,7 @@ fn intern_or_alloc_header_bytes<'py>(
 }
 
 /// Allocate a Python list of exact length `len` and populate each slot via `PyList_SET_ITEM`.
-fn build_pylist_exact<'py, F>(
+pub(crate) fn build_pylist_exact<'py, F>(
     py: Python<'py>,
     len: usize,
     mut populate: F,
@@ -436,6 +518,155 @@ where
     }
 }
 
+/// Construct a 2-element Python tuple stealing ownership of both elements via `PyTuple_SET_ITEM`.
+#[inline]
+pub(crate) fn build_pytuple2<'py>(
+    py: Python<'py>,
+    first: Bound<'py, PyAny>,
+    second: Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: `py` witnesses the attached thread state. `PyTuple_New(2)` allocates a 2-slot
+    // tuple with NULL slots or returns NULL with an exception set. Both slots are populated
+    // unconditionally before returning, and `PyTuple_SET_ITEM` steals each freshly owned ref.
+    unsafe {
+        let ptr = ffi::PyTuple_New(2);
+        let tup = Bound::from_owned_ptr_or_err(py, ptr)?;
+        ffi::PyTuple_SET_ITEM(tup.as_ptr(), 0, first.into_ptr());
+        ffi::PyTuple_SET_ITEM(tup.as_ptr(), 1, second.into_ptr());
+        Ok(tup)
+    }
+}
+
+#[inline]
+fn with_py_header_bytes<R>(
+    obj: &Bound<'_, PyAny>,
+    f: impl FnOnce(&[u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return f(b.as_bytes());
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        return f(s.to_str()?.as_bytes());
+    }
+    let owned = obj.extract::<Vec<u8>>()?;
+    f(&owned)
+}
+
+#[inline]
+fn push_compact_pair_smallvec(
+    buf: &mut SmallVec<[u8; 1024]>,
+    name: &[u8],
+    value: &[u8],
+    lowercase_name: bool,
+) {
+    let name_len = name.len().min(u8::MAX as usize);
+    let value_len = value.len().min(u16::MAX as usize);
+    buf.push(name_len as u8);
+    if lowercase_name && name[..name_len].iter().any(u8::is_ascii_uppercase) {
+        let mut stack = [0u8; 255];
+        for (dst, &src) in stack[..name_len].iter_mut().zip(name[..name_len].iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        buf.extend_from_slice(&stack[..name_len]);
+    } else {
+        buf.extend_from_slice(&name[..name_len]);
+    }
+    buf.extend_from_slice(&(value_len as u16).to_le_bytes());
+    buf.extend_from_slice(&value[..value_len]);
+}
+
+#[inline]
+fn encode_py_header_entry_into(
+    item: &Bound<'_, PyAny>,
+    out: &mut SmallVec<[u8; 1024]>,
+    lowercase_names: bool,
+) -> PyResult<()> {
+    if let Ok(t) = item.cast::<pyo3::types::PyTuple>() {
+        if t.len() != 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "expected a header name and value pair",
+            ));
+        }
+        let k_obj = t.get_borrowed_item(0)?;
+        let v_obj = t.get_borrowed_item(1)?;
+        return with_py_header_bytes(&k_obj, |kb| {
+            with_py_header_bytes(&v_obj, |vb| {
+                push_compact_pair_smallvec(out, kb, vb, lowercase_names);
+                Ok(())
+            })
+        });
+    }
+    if let Ok(l) = item.cast::<PyList>() {
+        if l.len() != 2 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "expected a header name and value pair",
+            ));
+        }
+        let k_obj = l.get_item(0)?;
+        let v_obj = l.get_item(1)?;
+        return with_py_header_bytes(&k_obj, |kb| {
+            with_py_header_bytes(&v_obj, |vb| {
+                push_compact_pair_smallvec(out, kb, vb, lowercase_names);
+                Ok(())
+            })
+        });
+    }
+    if item.len()? != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "expected a header name and value pair",
+        ));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "header entry must be a tuple or list, got {}",
+        item.get_type().name()?
+    )))
+}
+
+/// Encode Python headers (`dict`, `list`, or `tuple` of 2-element pairs) directly into compact
+/// wire format on a stack-backed `SmallVec` without allocating intermediate `Vec<(Vec<u8>, Vec<u8>)>`.
+pub(crate) fn encode_py_headers_compact_smallvec(
+    headers: Option<&Bound<'_, PyAny>>,
+    lowercase_names: bool,
+) -> PyResult<SmallVec<[u8; 1024]>> {
+    let mut out: SmallVec<[u8; 1024]> = SmallVec::new();
+    let Some(h) = headers else {
+        return Ok(out);
+    };
+    if let Ok(list) = h.cast::<PyList>() {
+        let len = list.len();
+        if len > 0 {
+            out.reserve(len.saturating_mul(40));
+            for i in 0..len {
+                let item = list.get_item(i)?;
+                encode_py_header_entry_into(&item, &mut out, lowercase_names)?;
+            }
+        }
+    } else if let Ok(tuple) = h.cast::<pyo3::types::PyTuple>() {
+        let len = tuple.len();
+        if len > 0 {
+            out.reserve(len.saturating_mul(40));
+            for i in 0..len {
+                let item = tuple.get_borrowed_item(i)?;
+                encode_py_header_entry_into(&item, &mut out, lowercase_names)?;
+            }
+        }
+    } else if let Ok(dict) = h.cast::<PyDict>() {
+        let len = dict.len();
+        if len > 0 {
+            out.reserve(len.saturating_mul(40));
+            for (k, v) in dict.iter() {
+                with_py_header_bytes(&k, |kb| {
+                    with_py_header_bytes(&v, |vb| {
+                        push_compact_pair_smallvec(&mut out, kb, vb, lowercase_names);
+                        Ok(())
+                    })
+                })?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Decode raw compact headers directly into an ASGI-compliant list of `(bytes, bytes)` tuples
 /// with lowercased header names, reusing interned `bytes` objects for common header names.
 pub(crate) fn decode_asgi_headers<'py>(
@@ -443,15 +674,11 @@ pub(crate) fn decode_asgi_headers<'py>(
     data: &[u8],
 ) -> PyResult<Bound<'py, PyList>> {
     let table = interned_header_bytes_table(py);
-    let len = iter_raw_headers(data).count();
-    let mut iter = iter_raw_headers(data);
-    build_pylist_exact(py, len, |_| {
-        let (name, value) = iter.next().ok_or_else(|| {
-            pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
-        })?;
+    let pairs: SmallVec<[(&[u8], &[u8]); 32]> = iter_raw_headers(data).collect();
+    build_pylist_exact(py, pairs.len(), |idx| {
+        let (name, value) = pairs[idx];
         let name_py = intern_or_alloc_header_bytes(py, table, name)?;
-        let t = PyTuple::new(py, [name_py.into_any(), PyBytes::new(py, value).into_any()])?;
-        Ok(t.into_any())
+        build_pytuple2(py, name_py.into_any(), PyBytes::new(py, value).into_any())
     })
 }
 
@@ -579,17 +806,11 @@ impl Headers {
     /// Return all values matching `key` as a list of strings.
     pub fn get_all<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyList>> {
         let key_bytes = key.as_bytes();
-        let raw = self.as_slice();
-        let len = iter_raw_headers(raw)
-            .filter(|(name, _)| name.eq_ignore_ascii_case(key_bytes))
-            .count();
-        let mut iter =
-            iter_raw_headers(raw).filter(|(name, _)| name.eq_ignore_ascii_case(key_bytes));
-        build_pylist_exact(py, len, |_| {
-            let (_, value) = iter.next().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
-            })?;
-            Ok(wire_str(py, value)?.into_any())
+        let values: SmallVec<[&[u8]; 32]> = iter_raw_headers(self.as_slice())
+            .filter_map(|(name, value)| name.eq_ignore_ascii_case(key_bytes).then_some(value))
+            .collect();
+        build_pylist_exact(py, values.len(), |idx| {
+            Ok(wire_str(py, values[idx])?.into_any())
         })
     }
 
@@ -606,41 +827,26 @@ impl Headers {
     }
 
     fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let raw = self.as_slice();
-        let len = iter_raw_headers(raw).count();
-        let mut iter = iter_raw_headers(raw);
-        build_pylist_exact(py, len, |_| {
-            let (name, _) = iter.next().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
-            })?;
-            Ok(intern_or_alloc_header_key(py, name)?.into_any())
+        let pairs: SmallVec<[(&[u8], &[u8]); 32]> = iter_raw_headers(self.as_slice()).collect();
+        build_pylist_exact(py, pairs.len(), |idx| {
+            Ok(intern_or_alloc_header_key(py, pairs[idx].0)?.into_any())
         })
     }
 
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let raw = self.as_slice();
-        let len = iter_raw_headers(raw).count();
-        let mut iter = iter_raw_headers(raw);
-        build_pylist_exact(py, len, |_| {
-            let (_, value) = iter.next().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
-            })?;
-            Ok(wire_str(py, value)?.into_any())
+        let pairs: SmallVec<[(&[u8], &[u8]); 32]> = iter_raw_headers(self.as_slice()).collect();
+        build_pylist_exact(py, pairs.len(), |idx| {
+            Ok(wire_str(py, pairs[idx].1)?.into_any())
         })
     }
 
     fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let raw = self.as_slice();
-        let len = iter_raw_headers(raw).count();
-        let mut iter = iter_raw_headers(raw);
-        build_pylist_exact(py, len, |_| {
-            let (name, value) = iter.next().ok_or_else(|| {
-                pyo3::exceptions::PyRuntimeError::new_err("header iterator ended early")
-            })?;
+        let pairs: SmallVec<[(&[u8], &[u8]); 32]> = iter_raw_headers(self.as_slice()).collect();
+        build_pylist_exact(py, pairs.len(), |idx| {
+            let (name, value) = pairs[idx];
             let key_py = intern_or_alloc_header_key(py, name)?;
             let val_py = wire_str(py, value)?;
-            let t = PyTuple::new(py, [key_py.into_any(), val_py.into_any()])?;
-            Ok(t.into_any())
+            build_pytuple2(py, key_py.into_any(), val_py.into_any())
         })
     }
 

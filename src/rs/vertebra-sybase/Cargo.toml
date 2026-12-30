@@ -23,15 +23,15 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 getrandom = { workspace = true }
 pyo3 = { workspace = true }
-rsa = "0.10"
+rsa = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
-sha1 = "0.11"
+sha1 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["rustls-provider"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["tls-client"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3", "rustls-provider"] }
 webpki-root-certs = { workspace = true }
 

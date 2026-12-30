@@ -8,15 +8,17 @@ mod tsconfig;
 #[cfg(test)]
 mod tests;
 
+use crate::config::parse_relative_posix_components;
 use crate::errors::{BundlerError, Result};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
 use package::{CachedPackageJson, resolve_package_entry, split_bare_specifier};
+use rustc_hash::{FxHashMap, FxHashSet};
 use scanner::inspect_module;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tsconfig::{CachedTsConfig, load_cached_tsconfig, resolve_from_parsed_tsconfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,13 @@ pub(crate) enum ModuleFormat {
     Esm,
     Cjs,
     Json,
+    Asset,
+}
+
+pub(crate) fn is_wasm_asset_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +46,7 @@ pub(crate) struct ModuleNode<'a> {
     pub id: usize,
     pub path: PathBuf,
     pub source: &'a str,
+    pub asset_bytes: Option<Vec<u8>>,
     pub format: ModuleFormat,
     pub imports: Vec<ResolvedEdge>,
     pub program: Option<Program<'a>>,
@@ -50,8 +60,8 @@ pub(crate) struct ModuleGraph<'a> {
 
 #[derive(Default)]
 struct ResolverCaches {
-    tsconfig: HashMap<PathBuf, CachedTsConfig>,
-    package: HashMap<PathBuf, CachedPackageJson>,
+    tsconfig: FxHashMap<PathBuf, CachedTsConfig>,
+    package: FxHashMap<PathBuf, CachedPackageJson>,
 }
 
 pub(crate) struct ModuleResolver {
@@ -83,16 +93,29 @@ impl ModuleResolver {
         }
     }
 
+    pub(crate) fn canonical_root(&self) -> Option<&Path> {
+        self.project_root.as_deref()
+    }
+
     pub(crate) fn resolve_specifier(
         &self,
         importer: &Path,
+        specifier: &str,
+    ) -> Result<Option<PathBuf>> {
+        self.resolve_specifier_with_canonical(importer, false, specifier)
+    }
+
+    fn resolve_specifier_with_canonical(
+        &self,
+        importer: &Path,
+        importer_is_canonical: bool,
         specifier: &str,
     ) -> Result<Option<PathBuf>> {
         if is_external_specifier(specifier, &self.external) {
             return Ok(None);
         }
 
-        let importer_dir = importer_directory(importer);
+        let importer_dir = importer_directory(importer, importer_is_canonical);
 
         if let Some(found) = self.resolve_via_aliases(&importer_dir, specifier) {
             return Ok(Some(found));
@@ -113,7 +136,7 @@ impl ModuleResolver {
         if as_path.is_absolute() {
             let boundary = self.project_root.as_deref().unwrap_or(&importer_dir);
             if let Some(found) = probe_module_path(as_path)
-                && is_within_root(&found, boundary)
+                && probe_canonical_within_root(&found, boundary)
             {
                 return Ok(Some(found));
             }
@@ -163,13 +186,13 @@ impl ModuleResolver {
                 let parent = prefix_path.parent()?;
                 parent.canonicalize().ok()?
             };
-            if !is_within_root(&found, &boundary) {
+            if !probe_canonical_within_root(&found, &boundary) {
                 return None;
             }
             return Some(found);
         }
         if let Some(root) = self.project_root.as_deref()
-            && !is_within_root(&found, root)
+            && !probe_canonical_within_root(&found, root)
         {
             return None;
         }
@@ -300,6 +323,7 @@ impl ModuleResolver {
 struct PendingNode<'a> {
     path: PathBuf,
     source: &'a str,
+    asset_bytes: Option<Vec<u8>>,
     format: ModuleFormat,
     edges: Vec<(String, Option<usize>)>,
     program: Option<Program<'a>>,
@@ -308,7 +332,7 @@ struct PendingNode<'a> {
 struct GraphBuilder<'a, 'r> {
     resolver: &'r ModuleResolver,
     allocator: &'a Allocator,
-    visited: HashMap<PathBuf, usize>,
+    visited: FxHashMap<PathBuf, usize>,
     pending: Vec<PendingNode<'a>>,
     post_order: Vec<usize>,
 }
@@ -318,7 +342,7 @@ impl<'a, 'r> GraphBuilder<'a, 'r> {
         Self {
             resolver,
             allocator,
-            visited: HashMap::new(),
+            visited: FxHashMap::default(),
             pending: Vec::new(),
             post_order: Vec::new(),
         }
@@ -334,10 +358,20 @@ impl<'a, 'r> GraphBuilder<'a, 'r> {
         self.pending.push(PendingNode {
             path: canonical_path.to_path_buf(),
             source: "",
+            asset_bytes: None,
             format: ModuleFormat::Esm,
             edges: Vec::new(),
             program: None,
         });
+
+        if is_wasm_asset_path(canonical_path) {
+            let bytes = fs::read(canonical_path).map_err(BundlerError::Io)?;
+            let node = &mut self.pending[temp_id];
+            node.asset_bytes = Some(bytes);
+            node.format = ModuleFormat::Asset;
+            self.post_order.push(temp_id);
+            return Ok(temp_id);
+        }
 
         let source_raw = fs::read_to_string(canonical_path).map_err(BundlerError::Io)?;
         let source = self.allocator.alloc_str(&source_raw);
@@ -353,15 +387,19 @@ impl<'a, 'r> GraphBuilder<'a, 'r> {
         };
 
         let mut edges = Vec::with_capacity(specifiers.len());
-        let mut seen_specifiers = HashSet::new();
+        let mut seen_specifiers = FxHashSet::default();
         for spec in specifiers {
             if !seen_specifiers.insert(spec.clone()) {
                 continue;
             }
-            let target = match self.resolver.resolve_specifier(canonical_path, &spec)? {
-                Some(dep_path) => Some(self.visit(&dep_path)?),
-                None => None,
-            };
+            let target =
+                match self
+                    .resolver
+                    .resolve_specifier_with_canonical(canonical_path, true, &spec)?
+                {
+                    Some(dep_path) => Some(self.visit(&dep_path)?),
+                    None => None,
+                };
             edges.push((spec, target));
         }
 
@@ -401,6 +439,7 @@ impl<'a, 'r> GraphBuilder<'a, 'r> {
                 id: post_idx,
                 path: pending.path,
                 source: pending.source,
+                asset_bytes: pending.asset_bytes,
                 format: pending.format,
                 imports,
                 program: pending.program,
@@ -421,12 +460,16 @@ fn missing_module_error(specifier: &str, importer: &Path) -> BundlerError {
     ))
 }
 
-fn importer_directory(importer: &Path) -> PathBuf {
+fn importer_directory(importer: &Path, importer_is_canonical: bool) -> PathBuf {
     let raw = importer
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf())
+    if importer_is_canonical {
+        raw.to_path_buf()
+    } else {
+        raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf())
+    }
 }
 
 pub(super) fn is_relative_specifier(specifier: &str) -> bool {
@@ -437,22 +480,15 @@ pub(super) fn is_relative_specifier(specifier: &str) -> bool {
 }
 
 pub(super) fn is_safe_relative_subpath(rel: &str) -> bool {
-    if rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') {
-        return false;
-    }
-    for component in Path::new(rel).components() {
-        if matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return false;
-        }
-    }
-    true
+    rel.is_empty() || parse_relative_posix_components(rel, true).is_ok()
 }
 
-pub(super) fn is_within_root(path: &Path, canonical_root: &Path) -> bool {
-    path.canonicalize()
+pub(super) fn probe_canonical_within_root(found: &Path, canonical_root: &Path) -> bool {
+    if found.starts_with(canonical_root) {
+        return true;
+    }
+    found
+        .canonicalize()
         .is_ok_and(|canonical| canonical.starts_with(canonical_root))
 }
 
@@ -464,7 +500,8 @@ pub(super) fn probe_within_root(
     if !is_safe_relative_subpath(rel) {
         return None;
     }
-    probe_module_path(&base_dir.join(rel)).filter(|found| is_within_root(found, canonical_root))
+    probe_module_path(&base_dir.join(rel))
+        .filter(|found| probe_canonical_within_root(found, canonical_root))
 }
 
 fn is_external_specifier(specifier: &str, external: &[String]) -> bool {

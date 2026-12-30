@@ -15,6 +15,7 @@ mod inner;
 mod sql;
 mod values;
 pub(crate) mod wire_encode;
+mod worker_slot;
 
 use pyo3::prelude::*;
 pub use vertebra_db::py_broker::FREE_THREADED;

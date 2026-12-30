@@ -8,7 +8,7 @@ repository.workspace = true
 description = "PyO3 bindings for Vertebra native extension"
 
 [dependencies]
-vertebra-core = { path = "../vertebra-core", features = ["multipart", "outbound-http"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "multipart", "outbound-http"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = [
     "arrow-shm",
     "broker",
@@ -19,7 +19,6 @@ vertebra-db = { path = "../vertebra-db", default-features = false, features = [
     "dialer",
     "pyo3",
     "rustls-provider",
-    "transport",
 ] }
 arrow-array = { workspace = true, features = ["ffi"] }
 arrow-buffer = { workspace = true }
@@ -29,8 +28,10 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 pyo3 = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+smallvec = { workspace = true }
 jsonwebtoken = { workspace = true }
 tokio = { workspace = true }
 

@@ -6,9 +6,7 @@ use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple,
-};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
 use vertebra_db::arrow_ffi::try_extract_arrow_ffi;
 use vertebra_db::py_async::construct_py_arrow_cursor;
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
@@ -44,15 +42,7 @@ fn py_to_duck_value(obj: &Bound<'_, PyAny>) -> Result<DuckValue, DuckDBClientErr
             .map_err(|e| DuckDBClientError::Data(e.to_string()))?;
         return Ok(DuckValue::Double(v));
     }
-    if let Ok(b) = obj.cast::<PyBytes>() {
-        return Ok(DuckValue::Blob(b.as_bytes().to_vec()));
-    }
-    if let Ok(ba) = obj.cast::<PyByteArray>() {
-        let bytes = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
-            // hold the GIL on standard builds while copying the buffer synchronously.
-            unsafe { ba.as_bytes() }.to_vec()
-        });
+    if let Some(bytes) = copy_bytes_like(obj) {
         return Ok(DuckValue::Blob(bytes));
     }
     if let Ok(s) = obj.cast::<PyString>() {
@@ -353,24 +343,38 @@ pub(crate) fn extract_bulk_load_source(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn duck_value_to_py_with_hint(
     py: Python<'_>,
     val: &DuckValue,
     hint: &ColumnHint,
 ) -> PyResult<Py<PyAny>> {
+    let types = duck_py_types(py)?;
+    duck_value_to_py_with_hint_and_types(py, val, hint, types)
+}
+
+pub(crate) fn duck_value_to_py_with_hint_and_types(
+    py: Python<'_>,
+    val: &DuckValue,
+    hint: &ColumnHint,
+    types: &DuckPyTypes,
+) -> PyResult<Py<PyAny>> {
     match hint {
-        ColumnHint::TimestampTz => duck_value_to_py(py, val, true),
+        ColumnHint::TimestampTz => duck_value_to_py_with_types(py, val, true, types),
         ColumnHint::Nested(data_type) => {
-            duck_value_to_py_with_type(py, val, Some(data_type.as_ref()))
+            duck_value_to_py_with_type_and_types(py, val, Some(data_type.as_ref()), types)
         }
-        ColumnHint::Plain | ColumnHint::Json | ColumnHint::Uuid => duck_value_to_py(py, val, false),
+        ColumnHint::Plain | ColumnHint::Json | ColumnHint::Uuid => {
+            duck_value_to_py_with_types(py, val, false, types)
+        }
     }
 }
 
-fn duck_value_to_py_with_type(
+fn duck_value_to_py_with_type_and_types(
     py: Python<'_>,
     val: &DuckValue,
     data_type: Option<&DataType>,
+    types: &DuckPyTypes,
 ) -> PyResult<Py<PyAny>> {
     match val {
         DuckValue::Timestamp(_, _) => {
@@ -378,7 +382,7 @@ fn duck_value_to_py_with_type(
                 data_type,
                 Some(DataType::Timestamp(_, Some(tz))) if !tz.is_empty()
             );
-            duck_value_to_py(py, val, tz_aware)
+            duck_value_to_py_with_types(py, val, tz_aware, types)
         }
         DuckValue::List(items) | DuckValue::Array(items) => {
             let item_type = match data_type {
@@ -393,7 +397,9 @@ fn duck_value_to_py_with_type(
             };
             let py_list = PyList::empty(py);
             for item in items {
-                py_list.append(duck_value_to_py_with_type(py, item, item_type)?)?;
+                py_list.append(duck_value_to_py_with_type_and_types(
+                    py, item, item_type, types,
+                )?)?;
             }
             Ok(py_list.into_any().unbind())
         }
@@ -409,7 +415,10 @@ fn duck_value_to_py_with_type(
                         .find(|field| field.name() == k)
                         .map(|field| field.data_type())
                 });
-                py_dict.set_item(k, duck_value_to_py_with_type(py, v, child_type)?)?;
+                py_dict.set_item(
+                    k,
+                    duck_value_to_py_with_type_and_types(py, v, child_type, types)?,
+                )?;
             }
             Ok(py_dict.into_any().unbind())
         }
@@ -426,56 +435,53 @@ fn duck_value_to_py_with_type(
             };
             let py_dict = PyDict::new(py);
             for (k, v) in entries.iter() {
-                let py_k = duck_value_to_py_with_type(py, k, key_type)?;
-                let py_v = duck_value_to_py_with_type(py, v, val_type)?;
+                let py_k = duck_value_to_py_with_type_and_types(py, k, key_type, types)?;
+                let py_v = duck_value_to_py_with_type_and_types(py, v, val_type, types)?;
                 py_dict.set_item(py_k, py_v)?;
             }
             Ok(py_dict.into_any().unbind())
         }
-        DuckValue::Union(inner) => duck_value_to_py_with_type(py, inner, None),
-        _ => duck_value_to_py(py, val, false),
+        DuckValue::Union(inner) => duck_value_to_py_with_type_and_types(py, inner, None, types),
+        _ => duck_value_to_py_with_types(py, val, false, types),
     }
 }
 
-struct DuckPyTypes {
+pub(crate) struct DuckPyTypes {
     decimal: Py<PyAny>,
     date_fromordinal: Py<PyAny>,
     time: Py<PyAny>,
     timedelta: Py<PyAny>,
-    epoch_naive: Py<PyAny>,
-    epoch_utc: Py<PyAny>,
+    datetime: Py<PyAny>,
+    timezone_utc: Py<PyAny>,
 }
 
 static DUCK_PY_TYPES: PyOnceLock<DuckPyTypes> = PyOnceLock::new();
 
-fn duck_py_types(py: Python<'_>) -> PyResult<&'static DuckPyTypes> {
+pub(crate) fn duck_py_types(py: Python<'_>) -> PyResult<&'static DuckPyTypes> {
     DUCK_PY_TYPES.get_or_try_init(py, || {
         let decimal = py.import("decimal")?.getattr("Decimal")?.unbind();
         let dt_mod = py.import("datetime")?;
         let date_fromordinal = dt_mod.getattr("date")?.getattr("fromordinal")?.unbind();
         let time = dt_mod.getattr("time")?.unbind();
         let timedelta = dt_mod.getattr("timedelta")?.unbind();
-        let dt_cls = dt_mod.getattr("datetime")?;
-        let epoch_naive = dt_cls.call1((1970, 1, 1))?.unbind();
-        let utc = dt_mod.getattr("timezone")?.getattr("utc")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("tzinfo", utc)?;
-        let epoch_utc = dt_cls.call((1970, 1, 1), Some(&kwargs))?.unbind();
+        let datetime = dt_mod.getattr("datetime")?.unbind();
+        let timezone_utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
         Ok(DuckPyTypes {
             decimal,
             date_fromordinal,
             time,
             timedelta,
-            epoch_naive,
-            epoch_utc,
+            datetime,
+            timezone_utc,
         })
     })
 }
 
-pub(crate) fn duck_value_to_py(
+pub(crate) fn duck_value_to_py_with_types(
     py: Python<'_>,
     val: &DuckValue,
     tz_aware: bool,
+    types: &DuckPyTypes,
 ) -> PyResult<Py<PyAny>> {
     match val {
         DuckValue::Null => Ok(py.None()),
@@ -491,14 +497,10 @@ pub(crate) fn duck_value_to_py(
         DuckValue::UBigInt(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Float(v) => Ok(f64::from(*v).into_pyobject(py)?.into_any().unbind()),
         DuckValue::Double(v) => Ok(v.into_pyobject(py)?.into_any().unbind()),
-        DuckValue::Decimal(d) => {
-            let types = duck_py_types(py)?;
-            Ok(types.decimal.bind(py).call1((d.to_string(),))?.unbind())
-        }
+        DuckValue::Decimal(d) => Ok(types.decimal.bind(py).call1((d.to_string(),))?.unbind()),
         DuckValue::Text(s) | DuckValue::Enum(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         DuckValue::Blob(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         DuckValue::Date32(days) => {
-            let types = duck_py_types(py)?;
             let ordinal = 719_163_i64 + i64::from(*days);
             Ok(types.date_fromordinal.bind(py).call1((ordinal,))?.unbind())
         }
@@ -514,7 +516,6 @@ pub(crate) fn duck_value_to_py(
             let mins = (rem_day % 3_600_000_000) / 60_000_000;
             let secs = (rem_day % 60_000_000) / 1_000_000;
             let us = rem_day % 1_000_000;
-            let types = duck_py_types(py)?;
             Ok(types.time.bind(py).call1((hours, mins, secs, us))?.unbind())
         }
         DuckValue::Timestamp(unit, raw) => {
@@ -525,27 +526,42 @@ pub(crate) fn duck_value_to_py(
                 DuckTimeUnit::Nanosecond => i128::from(*raw).div_euclid(1_000),
             };
             let total_secs = micros.div_euclid(1_000_000);
-            let rem_micros = micros.rem_euclid(1_000_000) as i64;
+            let rem_micros = micros.rem_euclid(1_000_000) as u32;
             let days = i64::try_from(total_secs.div_euclid(86_400))
                 .map_err(|_| PyOverflowError::new_err("DuckDB timestamp out of range"))?;
-            let secs = total_secs.rem_euclid(86_400) as i64;
-
-            let types = duck_py_types(py)?;
-            let epoch = if tz_aware {
-                &types.epoch_utc
+            let rem_secs = total_secs.rem_euclid(86_400) as u32;
+            let (year, month, day) = vertebra_db::civil::civil_from_days(days);
+            let hour = rem_secs / 3_600;
+            let minute = (rem_secs % 3_600) / 60;
+            let second = rem_secs % 60;
+            if tz_aware {
+                Ok(types
+                    .datetime
+                    .bind(py)
+                    .call1((
+                        year,
+                        month,
+                        day,
+                        hour,
+                        minute,
+                        second,
+                        rem_micros,
+                        types.timezone_utc.bind(py),
+                    ))?
+                    .unbind())
             } else {
-                &types.epoch_naive
-            };
-            let delta = types.timedelta.bind(py).call1((days, secs, rem_micros))?;
-            let ts_obj = epoch.bind(py).call_method1("__add__", (delta,))?;
-            Ok(ts_obj.unbind())
+                Ok(types
+                    .datetime
+                    .bind(py)
+                    .call1((year, month, day, hour, minute, second, rem_micros))?
+                    .unbind())
+            }
         }
         DuckValue::Interval {
             months,
             days,
             nanos,
         } => {
-            let types = duck_py_types(py)?;
             let total_days = i64::from(*months) * 30 + i64::from(*days);
             let micros = nanos / 1_000;
             let delta = types.timedelta.bind(py).call1((total_days, 0, micros))?;
@@ -554,27 +570,27 @@ pub(crate) fn duck_value_to_py(
         DuckValue::List(items) | DuckValue::Array(items) => {
             let py_list = PyList::empty(py);
             for item in items {
-                py_list.append(duck_value_to_py(py, item, false)?)?;
+                py_list.append(duck_value_to_py_with_types(py, item, false, types)?)?;
             }
             Ok(py_list.into_any().unbind())
         }
         DuckValue::Struct(fields) => {
             let py_dict = PyDict::new(py);
             for (k, v) in fields.iter() {
-                py_dict.set_item(k, duck_value_to_py(py, v, false)?)?;
+                py_dict.set_item(k, duck_value_to_py_with_types(py, v, false, types)?)?;
             }
             Ok(py_dict.into_any().unbind())
         }
         DuckValue::Map(entries) => {
             let py_dict = PyDict::new(py);
             for (k, v) in entries.iter() {
-                let py_k = duck_value_to_py(py, k, false)?;
-                let py_v = duck_value_to_py(py, v, false)?;
+                let py_k = duck_value_to_py_with_types(py, k, false, types)?;
+                let py_v = duck_value_to_py_with_types(py, v, false, types)?;
                 py_dict.set_item(py_k, py_v)?;
             }
             Ok(py_dict.into_any().unbind())
         }
-        DuckValue::Union(inner) => duck_value_to_py(py, inner, tz_aware),
+        DuckValue::Union(inner) => duck_value_to_py_with_types(py, inner, tz_aware, types),
         _ => Ok(format!("{val:?}").into_pyobject(py)?.into_any().unbind()),
     }
 }
@@ -583,6 +599,7 @@ pub(crate) fn arrow_result_payload_to_py_cursor(
     py: Python<'_>,
     payload: ArrowResultPayload,
 ) -> PyResult<Py<PyAny>> {
+    static ARROW_CURSOR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     match payload {
         ArrowResultPayload::Shm {
             shm_name,
@@ -596,8 +613,7 @@ pub(crate) fn arrow_result_payload_to_py_cursor(
             columns,
         } => {
             let py_bytes = PyBytes::new(py, &ipc_bytes);
-            if let Ok(arrow_mod) = py.import("vertebra.db.arrow")
-                && let Ok(cursor_cls) = arrow_mod.getattr("ArrowCursor")
+            if let Ok(cursor_cls) = ARROW_CURSOR_CLS.import(py, "vertebra.db.arrow", "ArrowCursor")
             {
                 let kwargs = PyDict::new(py);
                 kwargs.set_item("columns", PyTuple::new(py, &columns)?)?;

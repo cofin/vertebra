@@ -4,15 +4,16 @@
 //! savepoint lifecycle dispatch, Arrow SHM paging queues, and drop/close cleanup across
 //! `vertebra-*` SQL broker implementations without holding slot-table locks across I/O.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use rustc_hash::FxHashMap;
 use vertebra_core::shm::ShmRegion;
 
 use crate::arrow_shm::{
-    ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, release_owned_shm_arrow_region,
+    ACTIVE_ARROW_SHM_REGIONS, next_shm_name, normalize_shm_name, release_owned_shm_arrow_region,
     release_shm_arrow_frame, write_shm_arrow_region,
 };
 use crate::broker_capsule::{
@@ -21,22 +22,28 @@ use crate::broker_capsule::{
     encode_dbrpc_response_frame, encode_stale_generation_err, normalize_placeholders,
 };
 
-static BROKER_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn next_broker_shm_name(prefix: &str) -> String {
-    let seq = BROKER_SHM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let short_prefix: String = prefix
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .take(8)
-        .map(char::from)
-        .collect();
-    let tag = if short_prefix.is_empty() {
+    let mut tag_buf = [0u8; 8];
+    let mut len = 0usize;
+    for b in prefix.bytes() {
+        if b.is_ascii_alphanumeric() {
+            tag_buf[len] = b;
+            len += 1;
+            if len == tag_buf.len() {
+                break;
+            }
+        }
+    }
+    let tag = if len == 0 {
         "db"
     } else {
-        short_prefix.as_str()
+        // SAFETY: Every byte pushed into `tag_buf[..len]` passed `u8::is_ascii_alphanumeric`.
+        unsafe { std::str::from_utf8_unchecked(&tag_buf[..len]) }
     };
-    format!("vtb-{tag}-{:x}-{seq:x}", std::process::id())
+    let mut pfx = String::with_capacity(4 + tag.len());
+    pfx.push_str("vtb-");
+    pfx.push_str(tag);
+    next_shm_name(&pfx, '-')
 }
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -160,6 +167,7 @@ pub fn split_ipc_into_pages(
     let schema = reader.schema();
     let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut pages = VecDeque::new();
+    let mut est_page_cap = 0usize;
     for batch_res in reader {
         let batch = batch_res.map_err(|e| format!("failed to decode Arrow IPC batch: {e}"))?;
         let total = batch.num_rows();
@@ -170,7 +178,7 @@ pub fn split_ipc_into_pages(
         while offset < total {
             let take = (total - offset).min(chunk_rows);
             let slice = batch.slice(offset, take);
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(est_page_cap);
             let mut writer = StreamWriter::try_new(&mut buf, schema.as_ref())
                 .map_err(|e| format!("failed to initialize Arrow IPC page writer: {e}"))?;
             writer
@@ -179,6 +187,7 @@ pub fn split_ipc_into_pages(
             writer
                 .finish()
                 .map_err(|e| format!("failed to finish Arrow IPC page writer: {e}"))?;
+            est_page_cap = est_page_cap.max(buf.len());
             pages.push_back(BrokerArrowPage {
                 ipc_bytes: buf,
                 row_count: take,
@@ -360,10 +369,17 @@ pub trait BrokerDialect: Send + Sync + 'static {
     }
 }
 
+const PINNED_SHARDS: usize = 16;
+
 type PinnedConnSlot<C> = Arc<Mutex<Option<(u64, C)>>>;
 type ObservedPinnedSlot<C> = (u64, PinnedConnSlot<C>);
-type PinnedSlotMap<C, K> = HashMap<(u64, u32), PinnedSlotState<C, K>>;
+type PinnedSlotMap<C, K> = FxHashMap<(u64, u32), PinnedSlotState<C, K>>;
 type ArrowCursorKey = (u64, u32, u64, u64);
+
+#[inline]
+fn pinned_shard_index(pool_id: u64, lease_slot: u32) -> usize {
+    ((pool_id as usize).wrapping_mul(31) ^ (lease_slot as usize)) & (PINNED_SHARDS - 1)
+}
 
 struct PinnedSlotState<C, K> {
     high_water_gen: u64,
@@ -410,7 +426,7 @@ enum TxControlLookup<C> {
 #[derive(Default)]
 struct ActiveShmTable {
     entries: HashMap<String, (u64, Arc<ShmRegion>)>,
-    order: HashMap<u64, VecDeque<String>>,
+    order: FxHashMap<u64, VecDeque<String>>,
 }
 
 impl ActiveShmTable {
@@ -510,11 +526,11 @@ impl ActiveShmTable {
 pub struct GenericBrokerEngine<D: BrokerDialect> {
     dialect: D,
     next_pool_id: AtomicU64,
-    pools: RwLock<HashMap<u64, Arc<D::Pool>>>,
-    pinned: Mutex<PinnedSlotMap<D::Conn, D::CancelToken>>,
+    pools: RwLock<FxHashMap<u64, Arc<D::Pool>>>,
+    pinned: [Mutex<PinnedSlotMap<D::Conn, D::CancelToken>>; PINNED_SHARDS],
     // Lock order when nested: `arrow_cursors` -> `row_cursors` -> `active_shm`.
-    arrow_cursors: Mutex<HashMap<ArrowCursorKey, ArrowPageCursor>>,
-    row_cursors: Mutex<HashMap<ArrowCursorKey, PagedRowCursor>>,
+    arrow_cursors: Mutex<FxHashMap<ArrowCursorKey, ArrowPageCursor>>,
+    row_cursors: Mutex<FxHashMap<ArrowCursorKey, PagedRowCursor>>,
     row_cursor_count: AtomicUsize,
     active_shm: Mutex<ActiveShmTable>,
 }
@@ -526,13 +542,22 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         Self {
             dialect,
             next_pool_id: AtomicU64::new(1),
-            pools: RwLock::new(HashMap::new()),
-            pinned: Mutex::new(HashMap::new()),
-            arrow_cursors: Mutex::new(HashMap::new()),
-            row_cursors: Mutex::new(HashMap::new()),
+            pools: RwLock::new(FxHashMap::default()),
+            pinned: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
+            arrow_cursors: Mutex::new(FxHashMap::default()),
+            row_cursors: Mutex::new(FxHashMap::default()),
             row_cursor_count: AtomicUsize::new(0),
             active_shm: Mutex::new(ActiveShmTable::default()),
         }
+    }
+
+    #[inline]
+    fn lock_pinned_shard(
+        &self,
+        pool_id: u64,
+        lease_slot: u32,
+    ) -> std::sync::MutexGuard<'_, PinnedSlotMap<D::Conn, D::CancelToken>> {
+        lock_mutex(&self.pinned[pinned_shard_index(pool_id, lease_slot)])
     }
 
     /// Borrow the underlying dialect implementation.
@@ -564,7 +589,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
 
     fn record_active_shm_locked(
         &self,
-        cursors: &mut HashMap<ArrowCursorKey, ArrowPageCursor>,
+        cursors: &mut FxHashMap<ArrowCursorKey, ArrowPageCursor>,
         pool_id: u64,
         prev_shm: Option<String>,
         norm_name: &str,
@@ -580,13 +605,22 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
             to_release.push((old_name, old_region));
         }
         let evicted = active_shm.insert(pool_id, norm_name.to_string(), Arc::clone(region), limit);
-        if !evicted.is_empty() {
+        if evicted.len() == 1 {
+            let evicted_name = evicted[0].0.as_str();
+            if !active_shm.entries.contains_key(evicted_name) {
+                cursors.retain(|_, cursor| cursor.current_shm != evicted_name);
+            }
+            to_release.extend(evicted);
+        } else if !evicted.is_empty() {
             // Check `entries` so same-name replacement keeps the new cursor while `Some(0)` prunes it.
-            cursors.retain(|_, cursor| {
-                !evicted.iter().any(|(name, _)| {
-                    cursor.current_shm == *name && !active_shm.entries.contains_key(name)
-                })
-            });
+            let dead_names: HashSet<&str> = evicted
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .filter(|name| !active_shm.entries.contains_key(*name))
+                .collect();
+            if !dead_names.is_empty() {
+                cursors.retain(|_, cursor| !dead_names.contains(cursor.current_shm.as_str()));
+            }
             to_release.extend(evicted);
         }
         to_release
@@ -669,20 +703,22 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
 
     /// Close all pools, roll back and reset pinned transactions, and release all retained SHM.
     pub fn close(&self) {
-        let pools: HashMap<u64, Arc<D::Pool>> = {
+        let pools: FxHashMap<u64, Arc<D::Pool>> = {
             let mut guard = self.pools.write().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
         let (pinned_entries, cancel_tokens) = {
-            let mut guard = lock_mutex(&self.pinned);
             let mut entries = Vec::new();
             let mut tokens = Vec::new();
-            for ((pool_id, _), state) in guard.drain() {
-                if let Some((_, _, tok)) = state.cancel_token {
-                    tokens.push(tok);
-                }
-                if let Some(entry) = state.entry {
-                    entries.push((pool_id, entry));
+            for shard in &self.pinned {
+                let mut guard = lock_mutex(shard);
+                for ((pool_id, _), state) in guard.drain() {
+                    if let Some((_, _, tok)) = state.cancel_token {
+                        tokens.push(tok);
+                    }
+                    if let Some(entry) = state.entry {
+                        entries.push((pool_id, entry));
+                    }
                 }
             }
             (entries, tokens)
@@ -738,7 +774,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         if lease_generation == 0 {
             return Ok(());
         }
-        let guard = lock_mutex(&self.pinned);
+        let guard = self.lock_pinned_shard(pool_id, lease_slot);
         if let Some(state) = guard.get(&(pool_id, lease_slot))
             && lease_generation < state.high_water_gen
         {
@@ -912,7 +948,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         lease_slot: u32,
         target: &PinnedConnSlot<D::Conn>,
     ) {
-        let mut guard = lock_mutex(&self.pinned);
+        let mut guard = self.lock_pinned_shard(pool_id, lease_slot);
         if let Some(state) = guard.get_mut(&(pool_id, lease_slot))
             && state
                 .entry
@@ -933,7 +969,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
     ) -> bool {
         let mut reloop = false;
         {
-            let mut guard = lock_mutex(&self.pinned);
+            let mut guard = self.lock_pinned_shard(pool_id, lease_slot);
             if let Some(state) = guard.get_mut(&(pool_id, lease_slot)) {
                 let prev_hw = state.high_water_gen;
                 let is_same = state
@@ -1136,7 +1172,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         if lease_generation == 0 {
             return Ok(None);
         }
-        let mut guard = lock_mutex(&self.pinned);
+        let mut guard = self.lock_pinned_shard(pool_id, lease_slot);
         let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
             drop(guard);
             self.retire_cursors_for_slot(pool_id, lease_slot, Some(lease_generation));
@@ -1165,7 +1201,7 @@ impl<D: BrokerDialect> GenericBrokerEngine<D> {
         take_slot: bool,
         allow_missing: bool,
     ) -> TxControlLookup<D::Conn> {
-        let mut guard = lock_mutex(&self.pinned);
+        let mut guard = self.lock_pinned_shard(pool_id, lease_slot);
         let Some(state) = guard.get_mut(&(pool_id, lease_slot)) else {
             if allow_missing && lease_generation > 0 {
                 guard.insert(
@@ -1277,21 +1313,23 @@ impl<D: BrokerDialect> BrokerPoolBackend for GenericBrokerEngine<D> {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pool_id);
         let (evicted_slots, cancel_tokens) = {
-            let mut guard = lock_mutex(&self.pinned);
-            let keys: Vec<(u64, u32)> = guard
-                .keys()
-                .copied()
-                .filter(|&(pid, _)| pid == pool_id)
-                .collect();
             let mut slots = Vec::new();
             let mut tokens = Vec::new();
-            for key in keys {
-                if let Some(state) = guard.remove(&key) {
-                    if let Some((_, _, tok)) = state.cancel_token {
-                        tokens.push(tok);
-                    }
-                    if let Some(entry) = state.entry {
-                        slots.push(entry);
+            for shard in &self.pinned {
+                let mut guard = lock_mutex(shard);
+                let keys: Vec<(u64, u32)> = guard
+                    .keys()
+                    .copied()
+                    .filter(|&(pid, _)| pid == pool_id)
+                    .collect();
+                for key in keys {
+                    if let Some(state) = guard.remove(&key) {
+                        if let Some((_, _, tok)) = state.cancel_token {
+                            tokens.push(tok);
+                        }
+                        if let Some(entry) = state.entry {
+                            slots.push(entry);
+                        }
                     }
                 }
             }
@@ -1703,7 +1741,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
         }
 
         let (begin_seq, previous) = {
-            let mut guard = lock_mutex(&self.engine.pinned);
+            let mut guard = self.engine.lock_pinned_shard(self.pool_id, req.lease_slot);
             let state = guard.entry((self.pool_id, req.lease_slot)).or_default();
             if req.lease_generation < state.high_water_gen {
                 return Ok(encode_stale_generation_err(
@@ -1750,7 +1788,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
 
         let pool_alive = self.engine.get_pool(self.pool_id).is_some();
         let (installed, stale_expected, displaced) = if pool_alive {
-            let mut guard = lock_mutex(&self.engine.pinned);
+            let mut guard = self.engine.lock_pinned_shard(self.pool_id, req.lease_slot);
             if let Some(state) = guard.get_mut(&(self.pool_id, req.lease_slot)) {
                 if state.high_water_gen > req.lease_generation || state.begin_seq != begin_seq {
                     (false, Some(state.high_water_gen), None)
@@ -1769,7 +1807,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
 
         let pool_still_alive = installed && self.engine.get_pool(self.pool_id).is_some();
         let raced = if installed && !pool_still_alive {
-            let mut guard = lock_mutex(&self.engine.pinned);
+            let mut guard = self.engine.lock_pinned_shard(self.pool_id, req.lease_slot);
             guard
                 .get_mut(&(self.pool_id, req.lease_slot))
                 .and_then(|s| {
@@ -2007,7 +2045,7 @@ impl<D: BrokerDialect> BrokerDbrpcHandler for PoolRequestHandler<'_, D> {
             // cancellation flag before the pinned interrupt signal fires.
             let req_res = self.engine.dialect.cancel_request(&self.pool, ctx);
             let token = {
-                let guard = lock_mutex(&self.engine.pinned);
+                let guard = self.engine.lock_pinned_shard(self.pool_id, req.lease_slot);
                 guard
                     .get(&(self.pool_id, req.lease_slot))
                     .and_then(|state| {
@@ -2234,7 +2272,7 @@ mod tests {
 
         let old_slot: PinnedConnSlot<u64> = Arc::new(Mutex::new(None));
         let live_slot: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((2, 20))));
-        lock_mutex(&engine.pinned).insert(
+        engine.lock_pinned_shard(pool_id, 0).insert(
             (pool_id, 0),
             PinnedSlotState {
                 high_water_gen: 2,
@@ -2248,7 +2286,7 @@ mod tests {
         assert!(!engine.clear_stale_after_eviction(pool_id, 0, 2, &old_slot));
         assert!(!engine.clear_stale_after_eviction(pool_id, 0, 1, &old_slot));
         {
-            let guard = lock_mutex(&engine.pinned);
+            let guard = engine.lock_pinned_shard(pool_id, 0);
             let state = guard.get(&(pool_id, 0)).unwrap();
             assert_eq!((state.high_water_gen, state.begin_seq), (2, 7));
             assert!(Arc::ptr_eq(state.entry.as_ref().unwrap(), &live_slot));
@@ -2258,7 +2296,7 @@ mod tests {
         // without advancing high_water_gen past the live entry's pinned_gen.
         assert!(engine.clear_stale_after_eviction(pool_id, 0, 3, &old_slot));
         {
-            let guard = lock_mutex(&engine.pinned);
+            let guard = engine.lock_pinned_shard(pool_id, 0);
             let state = guard.get(&(pool_id, 0)).unwrap();
             assert_eq!((state.high_water_gen, state.begin_seq), (2, 7));
         }
@@ -2271,7 +2309,7 @@ mod tests {
         // Matching target clears entry, advances high_water_gen, and bumps begin_seq.
         assert!(!engine.clear_stale_after_eviction(pool_id, 0, 3, &live_slot));
         {
-            let guard = lock_mutex(&engine.pinned);
+            let guard = engine.lock_pinned_shard(pool_id, 0);
             let state = guard.get(&(pool_id, 0)).unwrap();
             assert_eq!((state.high_water_gen, state.begin_seq), (3, 8));
             assert!(state.entry.is_none());
@@ -2281,14 +2319,16 @@ mod tests {
         // Empty entry only bumps begin_seq when new_gen > prev_hw.
         assert!(!engine.clear_stale_after_eviction(pool_id, 0, 3, &old_slot));
         assert_eq!(
-            lock_mutex(&engine.pinned)
+            engine
+                .lock_pinned_shard(pool_id, 0)
                 .get(&(pool_id, 0))
                 .map(|s| (s.high_water_gen, s.begin_seq)),
             Some((3, 8))
         );
         assert!(!engine.clear_stale_after_eviction(pool_id, 0, 4, &old_slot));
         assert_eq!(
-            lock_mutex(&engine.pinned)
+            engine
+                .lock_pinned_shard(pool_id, 0)
                 .get(&(pool_id, 0))
                 .map(|s| (s.high_water_gen, s.begin_seq)),
             Some((4, 9))
@@ -2298,7 +2338,7 @@ mod tests {
         // clear_stale_after_eviction runs for gen 3; both connections must be rolled back.
         let slot_g1: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((1, 101))));
         let slot_g2: PinnedConnSlot<u64> = Arc::new(Mutex::new(Some((2, 102))));
-        lock_mutex(&engine.pinned).insert(
+        engine.lock_pinned_shard(pool_id, 1).insert(
             (pool_id, 1),
             PinnedSlotState {
                 high_water_gen: 1,
@@ -2325,7 +2365,7 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
-            lock_mutex(&engine.pinned).insert(
+            engine.lock_pinned_shard(pool_id, 1).insert(
                 (pool_id, 1),
                 PinnedSlotState {
                     high_water_gen: 2,
@@ -2339,7 +2379,7 @@ mod tests {
             assert_eq!(resp[2], 0);
         });
         assert_eq!(*lock_mutex(&engine.dialect().rolled_back), vec![101, 102]);
-        let guard = lock_mutex(&engine.pinned);
+        let guard = engine.lock_pinned_shard(pool_id, 1);
         let state = guard.get(&(pool_id, 1)).unwrap();
         assert_eq!(state.high_water_gen, 3);
         assert!(state.entry.is_none());

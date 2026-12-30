@@ -14,8 +14,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString, PyTuple};
 use vertebra_db::LeaseGuard;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
-use vertebra_db::arrow_shm::SHM_ARROW_MAGIC;
+use vertebra_db::arrow_shm::{SHM_ARROW_MAGIC, ShmArrowFrameHeader};
 use vertebra_db::py_async::block_on_db;
+use vertebra_db::py_bytes::copy_bytes_like_limited;
 
 use crate::arrow::{
     DEFAULT_ARROW_BATCH_ROWS, DEFAULT_MAX_ARROW_RESULT_BYTES, MAX_ARROW_COPY_CALL_BYTES,
@@ -309,39 +310,27 @@ pub(crate) fn extract_ipc_buffer_bytes(
     obj: &Bound<'_, PyAny>,
     field_name: &str,
 ) -> PyResult<Vec<u8>> {
-    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
-        let slice = py_bytes.as_bytes();
-        if slice.len() > MAX_ARROW_COPY_CALL_BYTES {
-            return Err(postgres_error_to_py(
-                py,
-                PostgresError::Data(format!(
-                    "{field_name} byte length {} exceeds maximum Arrow COPY call limit ({MAX_ARROW_COPY_CALL_BYTES} bytes)",
-                    slice.len()
-                )),
-            ));
-        }
-        return Ok(slice.to_vec());
-    }
-
-    if let Ok(ba) = obj.cast::<PyByteArray>() {
-        let copied = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
-            let len = ba.len();
-            if len > MAX_ARROW_COPY_CALL_BYTES {
-                return Err(len);
-            }
-            // SAFETY: Holding CPython's per-object critical section on `ba` serializes against
-            // concurrent `bytearray` resize or in-place mutation under `Py_GIL_DISABLED` (and
-            // the GIL serializes standard builds) across both the length check and immediate copy.
-            Ok(unsafe { ba.as_bytes() }.to_vec())
-        });
-        return copied.map_err(|len| {
-            postgres_error_to_py(
-                py,
-                PostgresError::Data(format!(
+    match copy_bytes_like_limited(obj, MAX_ARROW_COPY_CALL_BYTES) {
+        Ok(Some(bytes)) => return Ok(bytes),
+        Ok(None) => {}
+        Err(err) => {
+            let detail = err
+                .value(py)
+                .str()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| err.to_string());
+            let msg = if let Some(len) = detail
+                .strip_prefix("byte payload length ")
+                .and_then(|rest| rest.split(' ').next())
+            {
+                format!(
                     "{field_name} byte length {len} exceeds maximum Arrow COPY call limit ({MAX_ARROW_COPY_CALL_BYTES} bytes)"
-                )),
-            )
-        });
+                )
+            } else {
+                format!("{field_name}: {detail}")
+            };
+            return Err(postgres_error_to_py(py, PostgresError::Data(msg)));
+        }
     }
 
     let mut raw_view = MaybeUninit::<ffi::Py_buffer>::zeroed();
@@ -447,27 +436,28 @@ pub(crate) fn decode_ipc_payload_to_ffi_input(
     ipc_bytes: &[u8],
 ) -> Result<ArrowFfiInput, PostgresError> {
     let payload = if ipc_bytes.starts_with(SHM_ARROW_MAGIC) {
-        if ipc_bytes.len() < 16 {
-            return Err(PostgresError::Data(format!(
-                "VTBARROW buffer of {} bytes is truncated (expected >= 16 bytes)",
-                ipc_bytes.len()
-            )));
-        }
-        let declared = u64::from_le_bytes(
-            ipc_bytes[8..16]
-                .try_into()
-                .expect("8-byte VTBARROW length slice"),
-        ) as usize;
-        let end = 16usize.checked_add(declared).ok_or_else(|| {
+        let header = ShmArrowFrameHeader::from_slice(ipc_bytes).map_err(|_| {
+            PostgresError::Data(format!(
+                "VTBARROW buffer of {} bytes is truncated (expected >= {} bytes)",
+                ipc_bytes.len(),
+                ShmArrowFrameHeader::SIZE
+            ))
+        })?;
+        let declared = usize::try_from(header.byte_len).map_err(|_| {
             PostgresError::Data("VTBARROW declared frame length overflow".to_string())
         })?;
+        let end = ShmArrowFrameHeader::SIZE
+            .checked_add(declared)
+            .ok_or_else(|| {
+                PostgresError::Data("VTBARROW declared frame length overflow".to_string())
+            })?;
         if end > ipc_bytes.len() {
             return Err(PostgresError::Data(format!(
                 "VTBARROW buffer declares {end} bytes but holds only {} bytes",
                 ipc_bytes.len()
             )));
         }
-        &ipc_bytes[16..end]
+        &ipc_bytes[ShmArrowFrameHeader::SIZE..end]
     } else {
         ipc_bytes
     };

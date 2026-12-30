@@ -24,6 +24,46 @@ pub fn copy_bytes_like(source: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
     None
 }
 
+/// Copy a Python `bytes` or `bytearray` object into an owned `Vec<u8>` if its length does not
+/// exceed `max_len`, checking the bound before allocating.
+///
+/// Returns `Ok(None)` when `source` is neither `bytes` nor `bytearray`, and `Err(PyValueError)`
+/// when the byte length exceeds `max_len`.
+pub fn copy_bytes_like_limited(
+    source: &Bound<'_, PyAny>,
+    max_len: usize,
+) -> PyResult<Option<Vec<u8>>> {
+    if let Ok(b) = source.cast::<PyBytes>() {
+        let slice = b.as_bytes();
+        if slice.len() > max_len {
+            return Err(PyValueError::new_err(format!(
+                "byte payload length {} exceeds limit of {max_len} bytes",
+                slice.len()
+            )));
+        }
+        return Ok(Some(slice.to_vec()));
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let res = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while reading and copying the buffer synchronously.
+            let slice = unsafe { ba.as_bytes() };
+            if slice.len() > max_len {
+                Err(slice.len())
+            } else {
+                Ok(slice.to_vec())
+            }
+        });
+        return match res {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(len) => Err(PyValueError::new_err(format!(
+                "byte payload length {len} exceeds limit of {max_len} bytes"
+            ))),
+        };
+    }
+    Ok(None)
+}
+
 /// Copy a C-contiguous Python `u8` buffer (such as `memoryview`) into an owned `Vec<u8>`.
 ///
 /// Returns `Ok(None)` when `source` does not expose a compatible `u8` buffer, and returns

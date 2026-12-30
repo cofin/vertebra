@@ -1,7 +1,6 @@
 //! RESP connection configuration, URL validation, Rustls TLS/mTLS, and GCP Memorystore IAM auth.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "pyo3")]
@@ -16,12 +15,16 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use url::Url;
 #[cfg(feature = "pyo3")]
 use vertebra_core::gcp_auth::{GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule};
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
+use vertebra_core::tls::{
+    CaRootMode, apply_client_identity, build_root_cert_store, parse_client_identity,
+};
+use vertebra_core::util::percent_decode_lossy;
 
 use crate::TlsProfile;
 use crate::ensure_rustls_provider;
@@ -692,10 +695,10 @@ impl RespConfig {
             }
 
             if !parsed.username().is_empty() {
-                parsed_user = Some(percent_decode(parsed.username()));
+                parsed_user = Some(percent_decode_url_component(parsed.username())?);
             }
             if let Some(p) = parsed.password() {
-                parsed_pass = Some(percent_decode(p));
+                parsed_pass = Some(percent_decode_url_component(p)?);
             }
 
             if parsed.scheme() != "unix" {
@@ -1053,10 +1056,10 @@ impl RespConfig {
                 .to_string();
             parsed_port = parsed.port().unwrap_or(6379);
             if !parsed.username().is_empty() {
-                url_user = Some(percent_decode(parsed.username()));
+                url_user = Some(percent_decode_url_component(parsed.username())?);
             }
             if let Some(p) = parsed.password() {
-                url_pass = Some(percent_decode(p));
+                url_pass = Some(percent_decode_url_component(p)?);
             }
             let path_trimmed = parsed.path().trim_matches('/');
             if !path_trimmed.is_empty() {
@@ -1296,35 +1299,8 @@ impl RespConfig {
     }
 }
 
-fn percent_decode(input: &str) -> String {
-    percent_decode_bytes(input.as_bytes())
-}
-
-fn percent_decode_bytes(bytes: &[u8]) -> String {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+fn percent_decode_url_component(input: &str) -> Result<String, RespError> {
+    Ok(percent_decode_lossy(input).into_owned())
 }
 
 fn format_redacted_url(
@@ -1368,26 +1344,10 @@ pub fn build_rustls_client_config(
     ensure_rustls_provider();
 
     let cert_pair = match (client_cert_pem, client_key_pem) {
-        (Some(cert_str), Some(key_str)) => {
-            let mut cert_reader = Cursor::new(cert_str.as_bytes());
-            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    RespError::config(format!("Invalid mTLS client certificate PEM: {e}"))
-                })?;
-            if certs.is_empty() {
-                return Err(RespError::config(
-                    "mTLS tls_cert_pem contained no certificates",
-                ));
-            }
-            let mut key_reader = Cursor::new(key_str.as_bytes());
-            let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-                .map_err(|e| {
-                    RespError::config(format!("Invalid mTLS client private key PEM: {e}"))
-                })?
-                .ok_or_else(|| RespError::config("mTLS tls_key_pem contained no private key"))?;
-            Some((certs, key))
-        }
+        (Some(cert_str), Some(key_str)) => Some(
+            parse_client_identity(cert_str.as_bytes(), key_str.as_bytes())
+                .map_err(|e| RespError::config(e.to_string()))?,
+        ),
         (None, None) => None,
         _ => {
             return Err(RespError::config(
@@ -1405,40 +1365,16 @@ pub fn build_rustls_client_config(
         let builder = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier(provider)));
-        let cfg = match cert_pair {
-            Some((certs, key)) => builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| RespError::config(format!("Invalid mTLS client credentials: {e}")))?,
-            None => builder.with_no_client_auth(),
-        };
+        let cfg = apply_client_identity(builder, cert_pair)
+            .map_err(|e| RespError::config(e.to_string()))?;
         return Ok(Arc::new(cfg));
     }
 
-    let mut roots = RootCertStore::empty();
-    let _ =
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if let Some(ca_str) = ca_pem {
-        let mut ca_reader = Cursor::new(ca_str.as_bytes());
-        let custom_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| RespError::config(format!("Invalid tls_ca_pem certificate: {e}")))?;
-        if custom_certs.is_empty() {
-            return Err(RespError::config("tls_ca_pem contained no certificates"));
-        }
-        for cert in custom_certs {
-            roots
-                .add(cert)
-                .map_err(|e| RespError::config(format!("Invalid CA certificate: {e}")))?;
-        }
-    }
+    let roots = build_root_cert_store(ca_pem.map(str::as_bytes), CaRootMode::Extend, true, &[])
+        .map_err(|e| RespError::config(e.to_string()))?;
 
-    let builder = builder.with_root_certificates(roots);
-    let cfg = match cert_pair {
-        Some((certs, key)) => builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| RespError::config(format!("Invalid mTLS client credentials: {e}")))?,
-        None => builder.with_no_client_auth(),
-    };
+    let cfg = apply_client_identity(builder.with_root_certificates(roots), cert_pair)
+        .map_err(|e| RespError::config(e.to_string()))?;
     Ok(Arc::new(cfg))
 }
 
@@ -1501,8 +1437,11 @@ fn extract_capsule(capsule: &Bound<'_, PyCapsule>) -> Result<GcpAuthSource, Resp
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use rcgen::{CertificateParams, KeyPair};
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::pki_types::CertificateDer;
     use rustls::{
         ClientConnection, ConnectionCommon, NamedGroup, ProtocolVersion, ServerConfig,
         ServerConnection, SideData,

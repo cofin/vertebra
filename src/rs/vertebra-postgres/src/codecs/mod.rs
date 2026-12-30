@@ -85,7 +85,8 @@ pub const DEFAULT_MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
 /// Default container/JSON recursion ceiling (`32`).
 pub const DEFAULT_MAX_NESTING_DEPTH: usize = 32;
 
-static BUILTIN_CATALOG: LazyLock<TypeCatalog> = LazyLock::new(TypeCatalog::new_with_builtins);
+pub(crate) static BUILTIN_CATALOG: LazyLock<TypeCatalog> =
+    LazyLock::new(TypeCatalog::new_with_builtins);
 
 /// Trait abstracting session parameter lookups across `HashMap` and `BTreeMap`.
 pub trait ParameterMap {

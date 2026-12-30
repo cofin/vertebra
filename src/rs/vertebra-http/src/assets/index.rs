@@ -593,14 +593,16 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
         )
 }
 
-fn strip_compression_suffixes(mut path: &str) -> &str {
+fn strip_compression_suffixes_ascii_ci(mut path: &str) -> &str {
     loop {
-        if let Some(stripped) = path.strip_suffix(".zst") {
-            path = stripped;
-        } else if let Some(stripped) = path.strip_suffix(".br") {
-            path = stripped;
-        } else if let Some(stripped) = path.strip_suffix(".gz") {
-            path = stripped;
+        let bytes = path.as_bytes();
+        if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".zst") {
+            path = &path[..bytes.len() - 4];
+        } else if bytes.len() >= 3
+            && (bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".br")
+                || bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".gz"))
+        {
+            path = &path[..bytes.len() - 3];
         } else {
             return path;
         }
@@ -629,8 +631,7 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return true;
     }
-    let mut normalized = String::with_capacity(clean_path.len());
-    for (idx, segment) in clean_path.split('/').enumerate() {
+    for segment in clean_path.split('/') {
         if segment.is_empty()
             || segment == "."
             || segment == ".."
@@ -640,18 +641,17 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
         {
             return true;
         }
-        if idx > 0 {
-            normalized.push('/');
-        }
-        normalized.push_str(&segment.to_ascii_lowercase());
     }
-    let stripped = strip_compression_suffixes(&normalized);
+    let stripped = strip_compression_suffixes_ascii_ci(clean_path).as_bytes();
     for p in PROTECTED {
-        if stripped
-            .strip_suffix(*p)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+        let pb = p.as_bytes();
+        if stripped.len() >= pb.len()
+            && stripped[stripped.len() - pb.len()..].eq_ignore_ascii_case(pb)
         {
-            return true;
+            let prefix_len = stripped.len() - pb.len();
+            if prefix_len == 0 || stripped[prefix_len - 1] == b'/' {
+                return true;
+            }
         }
     }
     false

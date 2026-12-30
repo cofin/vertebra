@@ -126,32 +126,6 @@ impl WsgiBatchItems {
     }
 }
 
-/// Wrapper guaranteeing `Py<PyAny>` is never decref'd without an attached Python thread state.
-struct GilSafePyObject(Option<Py<PyAny>>);
-
-impl GilSafePyObject {
-    #[inline]
-    fn new(obj: Py<PyAny>) -> Self {
-        Self(Some(obj))
-    }
-
-    #[inline]
-    fn bind<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny> {
-        self.0
-            .as_ref()
-            .expect("GilSafePyObject accessed after drop")
-            .bind(py)
-    }
-}
-
-impl Drop for GilSafePyObject {
-    fn drop(&mut self) {
-        if let Some(obj) = self.0.take() {
-            Python::attach(|_| drop(obj));
-        }
-    }
-}
-
 struct InlineHandoffState {
     total: usize,
     next_index: AtomicUsize,
@@ -213,9 +187,10 @@ struct InlineBatchHandoff {
     payload: HandoffPayload,
 }
 
+/// Shared `Py<PyAny>` holder across inline and OS worker threads (safe to drop unattached in PyO3 0.30.1).
 enum HandoffPayload {
     Wsgi {
-        app: Arc<GilSafePyObject>,
+        app: Arc<Py<PyAny>>,
         items: WsgiBatchItems,
         server_config: Arc<WsgiServerConfig>,
     },
@@ -225,7 +200,7 @@ enum HandoffPayload {
 
 enum PoolTask {
     Wsgi {
-        app: Arc<GilSafePyObject>,
+        app: Arc<Py<PyAny>>,
         snapshot: Arc<BatchSnapshot>,
         index: usize,
         server_config: Arc<WsgiServerConfig>,
@@ -690,7 +665,7 @@ impl WsgiExecutor {
         server_config: Arc<WsgiServerConfig>,
     ) -> usize {
         let total = items.len();
-        let shared_app = Arc::new(GilSafePyObject::new(app.clone().unbind()));
+        let shared_app = Arc::new(app.clone().unbind());
         let mut tasks = Vec::with_capacity(total);
         for idx in 0..total {
             if let Some((snapshot, snap_idx)) = items.get(idx) {
@@ -784,7 +759,7 @@ impl WsgiExecutor {
             return Ok(1);
         }
 
-        let shared_app = Arc::new(GilSafePyObject::new(app.clone().unbind()));
+        let shared_app = Arc::new(app.clone().unbind());
         let handoff = Arc::new(InlineBatchHandoff {
             state: InlineHandoffState::new(total),
             payload: HandoffPayload::Wsgi {

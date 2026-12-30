@@ -16,19 +16,20 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-arrow-array = { version = "=60.3.0", default-features = false }
-arrow-buffer = { version = "=60.3.0", default-features = false }
-arrow-ipc = { version = "=60.3.0", default-features = false }
-arrow-schema = { version = "=60.3.0", default-features = false }
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
 fallible-iterator = "=0.2.0"
-half = "=2.7.1"
+half = { workspace = true }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 postgres-protocol = "=0.6.13"
 pyo3 = { workspace = true }
 reqwest = { workspace = true }
-rsa = "0.10"
+rsa = { workspace = true }
+rustc-hash = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde = { workspace = true }

@@ -11,6 +11,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyList, PySet};
 use crate::error::RespError;
 
 const MAX_RESP_DEPTH: usize = 128;
+const ZERO_COPY_BULK_THRESHOLD: usize = 256;
 
 /// Decoded RESP2 / RESP3 protocol frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +141,23 @@ impl RespValue {
     }
 }
 
+/// Encode a RESP array command from borrowed byte slices into `dst` without heap-allocating arguments.
+pub fn encode_cmd_parts(dst: &mut BytesMut, args: &[&[u8]]) {
+    let estimated: usize = 16 + args.iter().map(|a| a.len() + 12).sum::<usize>();
+    dst.reserve(estimated);
+    let mut int_buf = itoa::Buffer::new();
+    dst.put_u8(b'*');
+    dst.put_slice(int_buf.format(args.len()).as_bytes());
+    dst.put_slice(b"\r\n");
+    for arg in args {
+        dst.put_u8(b'$');
+        dst.put_slice(int_buf.format(arg.len()).as_bytes());
+        dst.put_slice(b"\r\n");
+        dst.put_slice(arg);
+        dst.put_slice(b"\r\n");
+    }
+}
+
 /// Encode a RESP array command from owned byte vectors into `dst`.
 pub fn encode_owned_command(dst: &mut BytesMut, args: &[Vec<u8>]) {
     let estimated: usize = 16 + args.iter().map(|a| a.len() + 12).sum::<usize>();
@@ -157,17 +175,83 @@ pub fn encode_owned_command(dst: &mut BytesMut, args: &[Vec<u8>]) {
     }
 }
 
+enum ParsedNode {
+    Ready(RespValue),
+    BulkRange(usize, usize),
+    VerbatimRange {
+        format: [u8; 3],
+        start: usize,
+        end: usize,
+    },
+    Array(Vec<ParsedNode>),
+    Map(Vec<(ParsedNode, ParsedNode)>),
+    Set(Vec<ParsedNode>),
+    Push(Vec<ParsedNode>),
+    Attribute {
+        attrs: Vec<(ParsedNode, ParsedNode)>,
+        inner: Box<ParsedNode>,
+    },
+}
+
+impl ParsedNode {
+    fn materialize(self, frozen: Option<&Bytes>) -> RespValue {
+        match self {
+            Self::Ready(val) => val,
+            Self::BulkRange(start, end) => RespValue::BulkString(
+                frozen
+                    .expect("frozen frame buffer required for large bulk slices")
+                    .slice(start..end),
+            ),
+            Self::VerbatimRange { format, start, end } => RespValue::VerbatimString {
+                format,
+                data: frozen
+                    .expect("frozen frame buffer required for large verbatim slices")
+                    .slice(start..end),
+            },
+            Self::Array(items) => {
+                RespValue::Array(items.into_iter().map(|n| n.materialize(frozen)).collect())
+            }
+            Self::Map(pairs) => RespValue::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (k.materialize(frozen), v.materialize(frozen)))
+                    .collect(),
+            ),
+            Self::Set(items) => {
+                RespValue::Set(items.into_iter().map(|n| n.materialize(frozen)).collect())
+            }
+            Self::Push(items) => {
+                RespValue::Push(items.into_iter().map(|n| n.materialize(frozen)).collect())
+            }
+            Self::Attribute { attrs, inner } => RespValue::Attribute {
+                attrs: attrs
+                    .into_iter()
+                    .map(|(k, v)| (k.materialize(frozen), v.materialize(frozen)))
+                    .collect(),
+                inner: Box::new(inner.materialize(frozen)),
+            },
+        }
+    }
+}
+
 /// Attempt to decode a single complete RESP2/RESP3 frame from `buf`.
 ///
 /// Leaves `buf` untouched and returns `Ok(None)` when additional bytes are needed.
+/// Bulk and verbatim payloads at or above [`ZERO_COPY_BULK_THRESHOLD`] slice `buf` zero-copy.
 pub fn try_decode_frame(buf: &mut BytesMut) -> Result<Option<RespValue>, RespError> {
     if buf.is_empty() {
         return Ok(None);
     }
-    match parse_at(buf.as_ref(), 0, 0)? {
-        Some((val, consumed)) => {
-            buf.advance(consumed);
-            Ok(Some(val))
+    let mut has_large = false;
+    match parse_at(buf.as_ref(), 0, 0, &mut has_large)? {
+        Some((node, consumed)) => {
+            if has_large {
+                let frozen = buf.split_to(consumed).freeze();
+                Ok(Some(node.materialize(Some(&frozen))))
+            } else {
+                buf.advance(consumed);
+                Ok(Some(node.materialize(None)))
+            }
         }
         None => Ok(None),
     }
@@ -190,7 +274,8 @@ fn parse_at(
     data: &[u8],
     offset: usize,
     depth: usize,
-) -> Result<Option<(RespValue, usize)>, RespError> {
+    has_large: &mut bool,
+) -> Result<Option<(ParsedNode, usize)>, RespError> {
     if depth > MAX_RESP_DEPTH {
         return Err(RespError::operational(
             "RESP3 maximum nesting depth exceeded",
@@ -210,15 +295,21 @@ fn parse_at(
     match tag {
         b'+' => {
             let val = Bytes::copy_from_slice(line);
-            Ok(Some((RespValue::SimpleString(val), after_line)))
+            Ok(Some((
+                ParsedNode::Ready(RespValue::SimpleString(val)),
+                after_line,
+            )))
         }
         b'-' => {
             let msg = String::from_utf8_lossy(line).into_owned();
-            Ok(Some((RespValue::SimpleError(msg), after_line)))
+            Ok(Some((
+                ParsedNode::Ready(RespValue::SimpleError(msg)),
+                after_line,
+            )))
         }
         b':' => {
             let n = parse_i64(line, "RESP3 integer")?;
-            Ok(Some((RespValue::Integer(n), after_line)))
+            Ok(Some((ParsedNode::Ready(RespValue::Integer(n)), after_line)))
         }
         b',' => {
             let s = std::str::from_utf8(line)
@@ -231,7 +322,7 @@ fn parse_at(
                     RespError::operational(format!("Invalid RESP3 double '{other}'"), false)
                 })?,
             };
-            Ok(Some((RespValue::Double(f), after_line)))
+            Ok(Some((ParsedNode::Ready(RespValue::Double(f)), after_line)))
         }
         b'#' => {
             let b = match line {
@@ -241,22 +332,25 @@ fn parse_at(
                     return Err(RespError::operational("Invalid RESP3 boolean token", false));
                 }
             };
-            Ok(Some((RespValue::Boolean(b), after_line)))
+            Ok(Some((ParsedNode::Ready(RespValue::Boolean(b)), after_line)))
         }
         b'_' => {
             if !line.is_empty() {
                 return Err(RespError::operational("Invalid RESP3 null line", false));
             }
-            Ok(Some((RespValue::Null, after_line)))
+            Ok(Some((ParsedNode::Ready(RespValue::Null), after_line)))
         }
         b'(' => {
             let s = String::from_utf8_lossy(line).into_owned();
-            Ok(Some((RespValue::BigNumber(s), after_line)))
+            Ok(Some((
+                ParsedNode::Ready(RespValue::BigNumber(s)),
+                after_line,
+            )))
         }
         b'$' => {
             let len = parse_i64(line, "RESP3 bulk length")?;
             if len < 0 {
-                return Ok(Some((RespValue::Null, after_line)));
+                return Ok(Some((ParsedNode::Ready(RespValue::Null), after_line)));
             }
             let len_usize = usize::try_from(len)
                 .map_err(|_| RespError::operational("RESP3 bulk length overflow", false))?;
@@ -273,13 +367,24 @@ fn parse_at(
                     false,
                 ));
             }
-            let payload = Bytes::copy_from_slice(&data[after_line..after_line + len_usize]);
-            Ok(Some((RespValue::BulkString(payload), end_payload)))
+            if len_usize >= ZERO_COPY_BULK_THRESHOLD {
+                *has_large = true;
+                Ok(Some((
+                    ParsedNode::BulkRange(after_line, after_line + len_usize),
+                    end_payload,
+                )))
+            } else {
+                let payload = Bytes::copy_from_slice(&data[after_line..after_line + len_usize]);
+                Ok(Some((
+                    ParsedNode::Ready(RespValue::BulkString(payload)),
+                    end_payload,
+                )))
+            }
         }
         b'!' => {
             let len = parse_i64(line, "RESP3 blob error length")?;
             if len < 0 {
-                return Ok(Some((RespValue::Null, after_line)));
+                return Ok(Some((ParsedNode::Ready(RespValue::Null), after_line)));
             }
             let len_usize = usize::try_from(len)
                 .map_err(|_| RespError::operational("RESP3 blob error overflow", false))?;
@@ -298,7 +403,10 @@ fn parse_at(
             }
             let msg =
                 String::from_utf8_lossy(&data[after_line..after_line + len_usize]).into_owned();
-            Ok(Some((RespValue::BulkError(msg), end_payload)))
+            Ok(Some((
+                ParsedNode::Ready(RespValue::BulkError(msg)),
+                end_payload,
+            )))
         }
         b'=' => {
             let len = parse_i64(line, "RESP3 verbatim string length")?;
@@ -331,58 +439,70 @@ fn parse_at(
                 ));
             }
             let format = [raw[0], raw[1], raw[2]];
-            let payload = Bytes::copy_from_slice(&raw[4..]);
-            Ok(Some((
-                RespValue::VerbatimString {
-                    format,
-                    data: payload,
-                },
-                end_payload,
-            )))
+            if len_usize - 4 >= ZERO_COPY_BULK_THRESHOLD {
+                *has_large = true;
+                Ok(Some((
+                    ParsedNode::VerbatimRange {
+                        format,
+                        start: after_line + 4,
+                        end: after_line + len_usize,
+                    },
+                    end_payload,
+                )))
+            } else {
+                let payload = Bytes::copy_from_slice(&raw[4..]);
+                Ok(Some((
+                    ParsedNode::Ready(RespValue::VerbatimString {
+                        format,
+                        data: payload,
+                    }),
+                    end_payload,
+                )))
+            }
         }
         b'*' | b'~' | b'>' => {
             let count = parse_i64(line, "RESP3 aggregate count")?;
             if count < 0 {
-                return Ok(Some((RespValue::Null, after_line)));
+                return Ok(Some((ParsedNode::Ready(RespValue::Null), after_line)));
             }
             let n = usize::try_from(count)
                 .map_err(|_| RespError::operational("RESP3 aggregate count overflow", false))?;
             let mut items = Vec::with_capacity(n.min(1024));
             let mut cur = after_line;
             for _ in 0..n {
-                let Some((elem, next_cur)) = parse_at(data, cur, depth + 1)? else {
+                let Some((elem, next_cur)) = parse_at(data, cur, depth + 1, has_large)? else {
                     return Ok(None);
                 };
                 items.push(elem);
                 cur = next_cur;
             }
             let val = match tag {
-                b'*' => RespValue::Array(items),
-                b'~' => RespValue::Set(items),
-                _ => RespValue::Push(items),
+                b'*' => ParsedNode::Array(items),
+                b'~' => ParsedNode::Set(items),
+                _ => ParsedNode::Push(items),
             };
             Ok(Some((val, cur)))
         }
         b'%' => {
             let count = parse_i64(line, "RESP3 map pair count")?;
             if count < 0 {
-                return Ok(Some((RespValue::Null, after_line)));
+                return Ok(Some((ParsedNode::Ready(RespValue::Null), after_line)));
             }
             let n = usize::try_from(count)
                 .map_err(|_| RespError::operational("RESP3 map count overflow", false))?;
             let mut pairs = Vec::with_capacity(n.min(1024));
             let mut cur = after_line;
             for _ in 0..n {
-                let Some((k, after_k)) = parse_at(data, cur, depth + 1)? else {
+                let Some((k, after_k)) = parse_at(data, cur, depth + 1, has_large)? else {
                     return Ok(None);
                 };
-                let Some((v, after_v)) = parse_at(data, after_k, depth + 1)? else {
+                let Some((v, after_v)) = parse_at(data, after_k, depth + 1, has_large)? else {
                     return Ok(None);
                 };
                 pairs.push((k, v));
                 cur = after_v;
             }
-            Ok(Some((RespValue::Map(pairs), cur)))
+            Ok(Some((ParsedNode::Map(pairs), cur)))
         }
         b'|' => {
             let count = parse_i64(line, "RESP3 attribute pair count")?;
@@ -397,20 +517,20 @@ fn parse_at(
             let mut attrs = Vec::with_capacity(n.min(64));
             let mut cur = after_line;
             for _ in 0..n {
-                let Some((k, after_k)) = parse_at(data, cur, depth + 1)? else {
+                let Some((k, after_k)) = parse_at(data, cur, depth + 1, has_large)? else {
                     return Ok(None);
                 };
-                let Some((v, after_v)) = parse_at(data, after_k, depth + 1)? else {
+                let Some((v, after_v)) = parse_at(data, after_k, depth + 1, has_large)? else {
                     return Ok(None);
                 };
                 attrs.push((k, v));
                 cur = after_v;
             }
-            let Some((inner, final_cur)) = parse_at(data, cur, depth + 1)? else {
+            let Some((inner, final_cur)) = parse_at(data, cur, depth + 1, has_large)? else {
                 return Ok(None);
             };
             Ok(Some((
-                RespValue::Attribute {
+                ParsedNode::Attribute {
                     attrs,
                     inner: Box::new(inner),
                 },

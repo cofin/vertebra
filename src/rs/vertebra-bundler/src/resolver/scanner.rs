@@ -2,7 +2,8 @@
 
 use super::ModuleFormat;
 use super::package::{CachedPackageJson, classify_js_format};
-use crate::errors::{BundlerError, Result};
+use crate::bundler::parse_source;
+use crate::errors::Result;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, Class, ExportAllDeclaration, ExportDeclaration, ExportDefaultDeclaration,
@@ -15,10 +16,9 @@ use oxc_ast::ast::{
     TSTypeParameterInstantiation, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
 use oxc_semantic::ScopeFlags;
 use oxc_span::SourceType;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) fn inspect_module<'a>(
@@ -26,7 +26,7 @@ pub(super) fn inspect_module<'a>(
     path: &Path,
     source: &'a str,
     project_root: Option<&Path>,
-    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+    package_cache: &mut FxHashMap<PathBuf, CachedPackageJson>,
 ) -> Result<(ModuleFormat, Vec<String>, Option<Program<'a>>)> {
     let ext = path
         .extension()
@@ -39,22 +39,11 @@ pub(super) fn inspect_module<'a>(
     }
 
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let ret = Parser::new(allocator, source, source_type).parse();
-    if !ret.diagnostics.is_empty() {
-        return Err(BundlerError::Parse {
-            path: path.to_string_lossy().into_owned(),
-            message: ret
-                .diagnostics
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-        });
-    }
+    let program = parse_source(allocator, path, source, source_type)?;
 
     let mut scanner = ImportScanner::default();
     if !source_type.is_typescript_definition() {
-        scanner.visit_program(&ret.program);
+        scanner.visit_program(&program);
     }
 
     let format = match ext.as_str() {
@@ -69,13 +58,13 @@ pub(super) fn inspect_module<'a>(
         ),
     };
 
-    Ok((format, scanner.specifiers, Some(ret.program)))
+    Ok((format, scanner.specifiers, Some(program)))
 }
 
 #[derive(Default)]
 struct ImportScanner {
     specifiers: Vec<String>,
-    seen_specifiers: HashSet<String>,
+    seen_specifiers: FxHashSet<String>,
     has_esm_syntax: bool,
     has_cjs_syntax: bool,
 }
@@ -278,6 +267,7 @@ fn is_type_only_export_all(decl: &ExportAllDeclaration<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxc_parser::Parser;
 
     fn scan_ts(source: &str) -> ImportScanner {
         let allocator = Allocator::default();
@@ -356,7 +346,7 @@ mod tests {
     #[test]
     fn inspect_module_skips_declaration_file_imports() {
         let allocator = Allocator::default();
-        let mut cache = HashMap::new();
+        let mut cache = FxHashMap::default();
         let source = r#"import { Foo } from "missing-types"; export declare const x: Foo;"#;
         let (format, specifiers, program) = inspect_module(
             &allocator,

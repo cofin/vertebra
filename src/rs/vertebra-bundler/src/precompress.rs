@@ -6,13 +6,14 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use pyo3::prelude::*;
 
+use crate::config::parse_relative_posix_components;
 use crate::errors::{BundlerError, Result};
 
 /// Smallest source size, in bytes, that is precompressed.
@@ -92,8 +93,46 @@ pub fn is_compressible(path: &Path) -> bool {
         .is_some_and(|extension| COMPRESSIBLE.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
-struct Job {
+struct AssetSource {
     source: PathBuf,
+    data: Mutex<Option<Arc<[u8]>>>,
+    remaining: AtomicUsize,
+    #[cfg(test)]
+    read_count: AtomicUsize,
+}
+
+impl AssetSource {
+    fn new(source: PathBuf, job_count: usize) -> Self {
+        Self {
+            source,
+            data: Mutex::new(None),
+            remaining: AtomicUsize::new(job_count),
+            #[cfg(test)]
+            read_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn read(&self) -> io::Result<Arc<[u8]>> {
+        let mut guard = self.data.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+        #[cfg(test)]
+        self.read_count.fetch_add(1, Ordering::Relaxed);
+        let bytes: Arc<[u8]> = Arc::from(fs::read(&self.source)?);
+        *guard = Some(Arc::clone(&bytes));
+        Ok(bytes)
+    }
+
+    fn release(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *self.data.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+}
+
+struct Job {
+    asset: Arc<AssetSource>,
     output: PathBuf,
     relative: String,
     encoding: Encoding,
@@ -102,20 +141,18 @@ struct Job {
 
 fn checked_relative(path: &str) -> Result<PathBuf> {
     let unsafe_path = || BundlerError::Io(io::Error::other(format!("unsafe asset path: {path}")));
-    let mut relative = PathBuf::new();
-    for component in Path::new(path).components() {
-        match component {
-            Component::Normal(part) => relative.push(part),
-            _ => return Err(unsafe_path()),
-        }
-    }
-    if relative.as_os_str().is_empty() || path.split('/').any(|part| part == ".") {
+    let segments = parse_relative_posix_components(path, false).map_err(|_| unsafe_path())?;
+    if segments.is_empty() {
         return Err(unsafe_path());
+    }
+    let mut relative = PathBuf::new();
+    for segment in segments {
+        relative.push(segment);
     }
     Ok(relative)
 }
 
-fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<Vec<Job>> {
+fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<(Vec<Job>, Vec<Arc<AssetSource>>)> {
     let mut relatives = paths
         .iter()
         .map(|path| checked_relative(path).map(|relative| (path.as_str(), relative)))
@@ -123,6 +160,7 @@ fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<Vec<Job>> {
     relatives.sort_by(|left, right| left.1.cmp(&right.1));
     relatives.dedup_by(|left, right| left.1 == right.1);
     let mut jobs = Vec::new();
+    let mut assets = Vec::new();
     for (path, relative) in relatives {
         let source = root.join(&relative);
         let metadata = fs::symlink_metadata(&source).map_err(|error| {
@@ -131,6 +169,7 @@ fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<Vec<Job>> {
         if !metadata.is_file() || metadata.len() < min_size || !is_compressible(&relative) {
             continue;
         }
+        let mut pending_outputs = Vec::new();
         for encoding in Encoding::ALL {
             let mut output = OsString::from(source.as_os_str());
             output.push(encoding.suffix());
@@ -138,18 +177,23 @@ fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<Vec<Job>> {
             if fs::symlink_metadata(&output).is_ok() {
                 continue;
             }
+            pending_outputs.push((encoding, output));
+        }
+        if pending_outputs.is_empty() {
+            continue;
+        }
+        let asset = Arc::new(AssetSource::new(source, pending_outputs.len()));
+        let rel_posix = relative.to_string_lossy().replace('\\', "/");
+        for (encoding, output) in pending_outputs {
             jobs.push(Job {
-                relative: format!(
-                    "{}{}",
-                    relative.to_string_lossy().replace('\\', "/"),
-                    encoding.suffix()
-                ),
-                source: source.clone(),
+                relative: format!("{rel_posix}{}", encoding.suffix()),
+                asset: Arc::clone(&asset),
                 output,
                 encoding,
                 size: metadata.len(),
             });
         }
+        assets.push(asset);
     }
     jobs.sort_by(|left, right| {
         right
@@ -157,13 +201,15 @@ fn jobs(root: &Path, paths: &[String], min_size: u64) -> Result<Vec<Job>> {
             .cmp(&left.size)
             .then_with(|| left.relative.cmp(&right.relative))
     });
-    Ok(jobs)
+    Ok((jobs, assets))
 }
 
 fn run_job(job: &Job) -> io::Result<bool> {
-    let data = fs::read(&job.source)?;
+    let data = job.asset.read()?;
     let encoded = job.encoding.encode(&data)?;
-    if encoded.len() >= data.len() {
+    drop(data);
+    job.asset.release();
+    if encoded.len() >= job.size as usize {
         return Ok(false);
     }
     let mut output = OpenOptions::new()
@@ -189,7 +235,17 @@ pub fn precompress_tree(
     min_size: u64,
     threads: usize,
 ) -> Result<Vec<String>> {
-    let jobs = jobs(root, paths, min_size)?;
+    let (written, _) = precompress_tree_inner(root, paths, min_size, threads)?;
+    Ok(written)
+}
+
+fn precompress_tree_inner(
+    root: &Path,
+    paths: &[String],
+    min_size: u64,
+    threads: usize,
+) -> Result<(Vec<String>, Vec<Arc<AssetSource>>)> {
+    let (jobs, assets) = jobs(root, paths, min_size)?;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let written = Mutex::new(Vec::new());
@@ -229,7 +285,7 @@ pub fn precompress_tree(
     }
     let mut written = written.into_inner().unwrap_or_else(PoisonError::into_inner);
     written.sort();
-    Ok(written)
+    Ok((written, assets))
 }
 
 /// Write `.zst`, `.br`, and `.gz` siblings for compressible files and return their sorted relative paths.
@@ -396,5 +452,30 @@ mod tests {
         assert_eq!(&encoded[..2], &[0x1f, 0x8b]);
         assert_eq!(encoded[3] & 0x08, 0);
         assert_eq!(&encoded[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn wasm_asset_is_read_once_across_all_encodings() {
+        let root = tempfile::tempdir().unwrap();
+        let source: Vec<u8> = b"\0asm\x01\0\0\0vertebra-wasm-section-payload\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(64 * 1024)
+            .collect();
+        fs::write(root.path().join("module.wasm"), &source).unwrap();
+        let (written, assets) =
+            precompress_tree_inner(root.path(), &names(&["module.wasm"]), MIN_SIZE, 3).unwrap();
+        assert_eq!(
+            written,
+            ["module.wasm.br", "module.wasm.gz", "module.wasm.zst"]
+        );
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].read_count.load(Ordering::Relaxed), 1);
+        assert!(assets[0].data.lock().unwrap().is_none());
+        let decoded =
+            zstd::stream::decode_all(fs::File::open(root.path().join("module.wasm.zst")).unwrap())
+                .unwrap();
+        assert_eq!(decoded, source);
     }
 }

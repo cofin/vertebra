@@ -15,6 +15,8 @@ pub mod test_support;
 pub mod tracking;
 pub mod transport;
 
+/// Re-exported `parking_lot` crate used by downstream macro expansions.
+pub use parking_lot;
 /// Protocol version and key exchange group selection for RESP TLS connections.
 pub use vertebra_core::TlsProfile;
 

@@ -95,6 +95,10 @@ struct ShmOwnerPage {
     active_peers: AtomicU32,
 }
 
+const _: () = assert!(
+    core::mem::size_of::<ShmOwnerPage>() <= 4096 && core::mem::align_of::<ShmOwnerPage>() <= 4096
+);
+
 /// Outcome of [`ShmRegion::open_or_create_named`].
 #[derive(Debug)]
 pub enum NamedAttach {

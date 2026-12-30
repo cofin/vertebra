@@ -52,7 +52,7 @@ fn _bundler(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<JsTestCaseResult>()?;
     m.add_class::<JsTestFileResult>()?;
     m.add_class::<JsTestReport>()?;
-    m.add_function(wrap_pyfunction!(minify_css, m)?)?;
+    m.add_function(wrap_pyfunction!(css::py_minify_css, m)?)?;
     m.add_function(wrap_pyfunction!(precompress_assets, m)?)?;
     m.add_function(wrap_pyfunction!(install_npm_packages, m)?)?;
     m.add_function(wrap_pyfunction!(read_js_lockfile, m)?)?;

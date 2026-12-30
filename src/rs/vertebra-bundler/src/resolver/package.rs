@@ -2,9 +2,10 @@
 
 use super::exports::{OrderedJsonValue, resolve_exports_field};
 use super::{
-    ModuleFormat, is_safe_relative_subpath, is_within_root, probe_module_path, probe_within_root,
+    ModuleFormat, is_safe_relative_subpath, probe_canonical_within_root, probe_module_path,
+    probe_within_root,
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,7 +18,7 @@ pub(super) enum CachedPackageJson {
 
 fn load_cached_package_json(
     dir: &Path,
-    cache: &mut HashMap<PathBuf, CachedPackageJson>,
+    cache: &mut FxHashMap<PathBuf, CachedPackageJson>,
 ) -> Option<Option<Rc<OrderedJsonValue>>> {
     if let Some(entry) = cache.get(dir) {
         return match entry {
@@ -78,7 +79,7 @@ pub(super) fn split_bare_specifier(spec: &str) -> Option<(String, Option<String>
 pub(super) fn resolve_package_entry(
     pkg_dir: &Path,
     subpath: Option<&str>,
-    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+    package_cache: &mut FxHashMap<PathBuf, CachedPackageJson>,
 ) -> Option<PathBuf> {
     let canonical_pkg_dir = pkg_dir.canonicalize().ok()?;
 
@@ -126,7 +127,8 @@ pub(super) fn resolve_package_entry(
         return probe_within_root(pkg_dir, sub, &canonical_pkg_dir);
     }
 
-    probe_module_path(pkg_dir).filter(|found| is_within_root(found, &canonical_pkg_dir))
+    probe_module_path(pkg_dir)
+        .filter(|found| probe_canonical_within_root(found, &canonical_pkg_dir))
 }
 
 pub(super) fn classify_js_format(
@@ -134,7 +136,7 @@ pub(super) fn classify_js_format(
     project_root: Option<&Path>,
     has_esm_syntax: bool,
     has_cjs_syntax: bool,
-    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+    package_cache: &mut FxHashMap<PathBuf, CachedPackageJson>,
 ) -> ModuleFormat {
     let pkg_type = nearest_package_type(path, project_root, package_cache);
     if pkg_type.as_deref() == Some("module") {
@@ -152,7 +154,7 @@ pub(super) fn classify_js_format(
 fn nearest_package_type(
     path: &Path,
     project_root: Option<&Path>,
-    package_cache: &mut HashMap<PathBuf, CachedPackageJson>,
+    package_cache: &mut FxHashMap<PathBuf, CachedPackageJson>,
 ) -> Option<String> {
     let mut cursor = path.parent();
     while let Some(dir) = cursor {

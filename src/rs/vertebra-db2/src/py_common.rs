@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use vertebra_core::TlsProfile;
 use vertebra_db::py_async::{WireResult, db_runtime_handle};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, lock_state, names_to_py_list};
@@ -25,8 +26,8 @@ use crate::codecs::{Db2CellValue, Db2Param};
 use crate::config::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_DB2_PORT, DEFAULT_DB2_TLS_PORT, DEFAULT_FETCH_BATCH_SIZE,
     DEFAULT_LOB_CHUNK_SIZE, DEFAULT_QUERY_TIMEOUT_MS, Db2AuthMethod, Db2ClientConfig,
-    Db2SecmecMode, Db2SecurityMode, Db2TlsProfile, Db2TokenProvider, Db2TokenSource,
-    parse_db2_dsn_unvalidated, parse_secmec_mode, parse_security_option,
+    Db2SecmecMode, Db2SecurityMode, Db2TokenProvider, Db2TokenSource, parse_db2_dsn_unvalidated,
+    parse_secmec_mode, parse_security_option,
 };
 use crate::connection::Db2Connection;
 use crate::cursor::{SharedCancelSlot, SharedConnection};
@@ -114,14 +115,11 @@ fn build_token_provider(val: &Bound<'_, PyAny>) -> Result<Db2TokenProvider, Db2E
     }))
 }
 
-fn parse_tls_profile_kwarg(raw: &str) -> Result<Db2TlsProfile, Db2Error> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "compatible" => Ok(Db2TlsProfile::Compatible),
-        "strict" => Ok(Db2TlsProfile::Strict),
-        other => Err(Db2Error::config(format!(
-            "unsupported Db2 tls_profile `{other}`; expected compatible"
-        ))),
+fn parse_tls_profile_kwarg(raw: &str) -> Result<TlsProfile, Db2Error> {
+    if raw.trim().is_empty() {
+        return Ok(TlsProfile::Compatible);
     }
+    TlsProfile::parse(raw).map_err(|err| Db2Error::config(err.to_string()))
 }
 
 fn default_unvalidated_config() -> Db2ClientConfig {
@@ -134,7 +132,7 @@ fn default_unvalidated_config() -> Db2ClientConfig {
         current_schema: None,
         security: Db2SecurityMode::None,
         tls_enabled: false,
-        tls_profile: Db2TlsProfile::Compatible,
+        tls_profile: TlsProfile::Compatible,
         trust_server_certificate: false,
         ca_pem: None,
         server_name: None,
@@ -170,7 +168,7 @@ pub(crate) fn build_config_from_kwargs(
     let mut security_kw: Option<Db2SecurityMode> = None;
     let mut secmec_kw: Option<Db2SecmecMode> = None;
     let mut tls_enabled_kw: Option<bool> = None;
-    let mut tls_profile_kw: Option<Db2TlsProfile> = None;
+    let mut tls_profile_kw: Option<TlsProfile> = None;
     let mut trust_server_certificate_kw: Option<bool> = None;
     let mut ca_pem_kw: Option<Vec<u8>> = None;
     let mut server_name_kw: Option<String> = None;

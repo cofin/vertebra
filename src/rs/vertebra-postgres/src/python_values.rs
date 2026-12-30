@@ -16,7 +16,7 @@ use crate::codecs::temporal::{
 use crate::codecs::{
     BIT_OID, BOOL_OID, BYTEA_OID, DATE_OID, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID,
     INTERVAL_OID, JSON_OID, JSONB_OID, NUMERIC_OID, OID_OID, TEXT_OID, TIME_OID, TIMESTAMP_OID,
-    TIMESTAMPTZ_OID, TypeCatalog, TypeInfo, TypeKind, UUID_OID, VARBIT_OID,
+    TIMESTAMPTZ_OID, TypeInfo, TypeKind, UUID_OID, VARBIT_OID,
 };
 use crate::errors::PostgresError;
 use crate::extended::Parameter;
@@ -170,7 +170,7 @@ where
             .is_instance(pg_param_type)
             .map_err(|e| PostgresError::Data(e.to_string()))?
         {
-            let wrapper_oid = extract_positive_u32_attr(&item, "type_oid")?;
+            let wrapper_oid = extract_positive_u32_attr(&item, pyo3::intern!(py, "type_oid"))?;
             if let Some(v_oid) = vec_oid
                 && v_oid != 0
                 && v_oid != wrapper_oid
@@ -180,16 +180,16 @@ where
                 )));
             }
             let inner = item
-                .getattr("value")
+                .getattr(pyo3::intern!(py, "value"))
                 .map_err(|e| PostgresError::Data(e.to_string()))?;
-            let val = extract_pg_value(py, &inner, Some(wrapper_oid))?;
+            let val = extract_pg_value_with_types(py, &inner, Some(wrapper_oid), types)?;
             out_params.push(Parameter {
                 value: val,
                 type_oid: Some(wrapper_oid),
             });
         } else {
             let target = vec_oid.filter(|&o| o != 0);
-            let val = extract_pg_value(py, &item, target)?;
+            let val = extract_pg_value_with_types(py, &item, target, types)?;
             out_params.push(Parameter {
                 value: val,
                 type_oid: target,
@@ -230,13 +230,6 @@ pub fn extract_parameters(
             return no_parameters(parameter_oids);
         }
         return extract_parameter_items(py, list.iter(), len, parameter_oids);
-    }
-
-    if parameters.is_exact_instance_of::<PyDict>() {
-        return Err(PostgresError::Interface(
-            "parameters must be an ordered sequence (tuple or list), not str/bytes/dict"
-                .to_string(),
-        ));
     }
 
     if parameters.is_instance_of::<PyString>()
@@ -308,14 +301,18 @@ where
         .map_err(|e| PostgresError::Data(e.to_string()))
 }
 
-fn extract_positive_u32_attr(obj: &Bound<'_, PyAny>, attr: &str) -> Result<u32, PostgresError> {
+fn extract_positive_u32_attr(
+    obj: &Bound<'_, PyAny>,
+    attr: &Bound<'_, PyString>,
+) -> Result<u32, PostgresError> {
     let val = obj
         .getattr(attr)
         .map_err(|e| PostgresError::Data(e.to_string()))?;
-    let oid = extract_u32_no_bool(&val, attr)?;
+    let attr_str = attr.to_string_lossy();
+    let oid = extract_u32_no_bool(&val, &attr_str)?;
     if oid == 0 {
         return Err(PostgresError::Data(format!(
-            "{attr} must be a positive unsigned 32-bit OID (>= 1)"
+            "{attr_str} must be a positive unsigned 32-bit OID (>= 1)"
         )));
     }
     Ok(oid)
@@ -328,6 +325,15 @@ pub fn extract_pg_value(
     target_oid: Option<u32>,
 ) -> Result<PgValue, PostgresError> {
     let types = resolve_python_types(py)?;
+    extract_pg_value_with_types(py, obj, target_oid, types)
+}
+
+fn extract_pg_value_with_types(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    target_oid: Option<u32>,
+    types: &CachedPythonTypes,
+) -> Result<PgValue, PostgresError> {
     let target = target_oid.filter(|&o| o != 0);
 
     if obj.is_none() {
@@ -414,7 +420,7 @@ pub fn extract_pg_value(
         .is_instance(types.decimal.bind(py))
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
-        let num = extract_py_decimal(obj)?;
+        let num = extract_py_decimal(py, obj)?;
         return Ok(PgValue::Numeric(num));
     }
 
@@ -423,7 +429,7 @@ pub fn extract_pg_value(
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
         let int_val: u128 = obj
-            .getattr("int")
+            .getattr(pyo3::intern!(py, "int"))
             .and_then(|v| v.extract::<u128>())
             .map_err(|e| PostgresError::Data(format!("failed to extract UUID.int: {e}")))?;
         return Ok(PgValue::Uuid(int_val.to_be_bytes()));
@@ -513,7 +519,7 @@ pub fn extract_pg_value(
         .is_instance(types.pg_temporal.bind(py))
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
-        return extract_pg_temporal(obj, target);
+        return extract_pg_temporal(py, obj, target);
     }
 
     if obj
@@ -550,7 +556,7 @@ pub fn extract_pg_value(
             )));
         }
         let val = obj
-            .getattr("value")
+            .getattr(pyo3::intern!(py, "value"))
             .map_err(|e| PostgresError::Data(e.to_string()))?;
         let json_bytes = encode_python_json(py, &val, types)?;
         return Ok(PgValue::Json(json_bytes));
@@ -569,11 +575,11 @@ pub fn extract_pg_value(
             )));
         }
         let data: Vec<u8> = obj
-            .getattr("data")
+            .getattr(pyo3::intern!(py, "data"))
             .and_then(|v| v.extract::<Vec<u8>>())
             .map_err(|e| PostgresError::Data(e.to_string()))?;
         let bit_length: i32 = obj
-            .getattr("bit_length")
+            .getattr(pyo3::intern!(py, "bit_length"))
             .and_then(|v| v.extract::<i32>())
             .map_err(|e| PostgresError::Data(e.to_string()))?;
         return Ok(PgValue::BitString { data, bit_length });
@@ -584,11 +590,11 @@ pub fn extract_pg_value(
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
         let kind_str: String = obj
-            .getattr("kind")
+            .getattr(pyo3::intern!(py, "kind"))
             .and_then(|v| v.extract::<String>())
             .map_err(|e| PostgresError::Data(e.to_string()))?;
         let vals_f64: Vec<f64> = obj
-            .getattr("values")
+            .getattr(pyo3::intern!(py, "values"))
             .and_then(|v| v.extract::<Vec<f64>>())
             .map_err(|e| PostgresError::Data(e.to_string()))?;
         if vals_f64.is_empty() || vals_f64.len() > 16_000 {
@@ -638,14 +644,14 @@ pub fn extract_pg_value(
         .is_instance(types.pg_array.bind(py))
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
-        return extract_pg_array(py, obj);
+        return extract_pg_array(py, obj, types);
     }
 
     if obj
         .is_instance(types.pg_composite.bind(py))
         .map_err(|e| PostgresError::Data(e.to_string()))?
     {
-        return extract_pg_composite(py, obj);
+        return extract_pg_composite(py, obj, types);
     }
 
     if obj.is_instance_of::<PyDict>() {
@@ -666,7 +672,7 @@ pub fn extract_pg_value(
             let json_bytes = encode_python_json(py, obj, types)?;
             return Ok(PgValue::Json(json_bytes));
         }
-        return extract_convenience_sequence(py, obj, target);
+        return extract_convenience_sequence(py, obj, target, types);
     }
 
     Err(PostgresError::Data(format!(
@@ -783,23 +789,23 @@ fn try_extract_owned_bytes(
     Ok(None)
 }
 
-fn extract_py_decimal(obj: &Bound<'_, PyAny>) -> Result<PgNumeric, PostgresError> {
+fn extract_py_decimal(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgNumeric, PostgresError> {
     let tup = obj
-        .call_method0("as_tuple")
+        .call_method0(pyo3::intern!(py, "as_tuple"))
         .map_err(|e| PostgresError::Data(format!("Decimal.as_tuple() failed: {e}")))?;
     let sign_bit: u8 = tup
-        .getattr("sign")
+        .getattr(pyo3::intern!(py, "sign"))
         .and_then(|v| v.extract::<u8>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let negative = sign_bit != 0;
     let digits_obj = tup
-        .getattr("digits")
+        .getattr(pyo3::intern!(py, "digits"))
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let digits: Vec<u8> = digits_obj
         .extract::<Vec<u8>>()
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let exp_obj = tup
-        .getattr("exponent")
+        .getattr(pyo3::intern!(py, "exponent"))
         .map_err(|e| PostgresError::Data(e.to_string()))?;
 
     if let Ok(exp_str) = exp_obj.extract::<String>() {
@@ -915,15 +921,16 @@ fn py_datetime_fields_to_pg_micros(
 }
 
 fn extract_pg_temporal(
+    py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     target: Option<u32>,
 ) -> Result<PgValue, PostgresError> {
     let kind: String = obj
-        .getattr("kind")
+        .getattr(pyo3::intern!(py, "kind"))
         .and_then(|v| v.extract::<String>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let special: Option<String> = obj
-        .getattr("special")
+        .getattr(pyo3::intern!(py, "special"))
         .and_then(|v| v.extract::<Option<String>>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
 
@@ -935,7 +942,7 @@ fn extract_pg_temporal(
     }
 
     let raw_val: i64 = obj
-        .getattr("value")
+        .getattr(pyo3::intern!(py, "value"))
         .and_then(|v| v.extract::<i64>())
         .map_err(|_| {
             PostgresError::Data("non-wire_text PgTemporal requires an integer value".to_string())
@@ -1081,21 +1088,25 @@ fn validate_json_bound(
     )))
 }
 
-fn extract_pg_array(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgValue, PostgresError> {
+fn extract_pg_array(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    types: &CachedPythonTypes,
+) -> Result<PgValue, PostgresError> {
     let element_oid: u32 = obj
-        .getattr("element_oid")
+        .getattr(pyo3::intern!(py, "element_oid"))
         .and_then(|v| v.extract::<u32>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let dimensions: Vec<i32> = obj
-        .getattr("dimensions")
+        .getattr(pyo3::intern!(py, "dimensions"))
         .and_then(|v| v.extract::<Vec<i32>>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let lower_bounds: Vec<i32> = obj
-        .getattr("lower_bounds")
+        .getattr(pyo3::intern!(py, "lower_bounds"))
         .and_then(|v| v.extract::<Vec<i32>>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let raw_vals = obj
-        .getattr("values")
+        .getattr(pyo3::intern!(py, "values"))
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let iter = raw_vals
         .try_iter()
@@ -1103,7 +1114,12 @@ fn extract_pg_array(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgValue, P
     let mut values = Vec::new();
     for entry in iter {
         let item = entry.map_err(|e| PostgresError::Data(e.to_string()))?;
-        values.push(extract_pg_value(py, &item, Some(element_oid))?);
+        values.push(extract_pg_value_with_types(
+            py,
+            &item,
+            Some(element_oid),
+            types,
+        )?);
     }
     Ok(PgValue::Array {
         values,
@@ -1113,21 +1129,25 @@ fn extract_pg_array(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgValue, P
     })
 }
 
-fn extract_pg_composite(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgValue, PostgresError> {
+fn extract_pg_composite(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    types: &CachedPythonTypes,
+) -> Result<PgValue, PostgresError> {
     let type_oid: u32 = obj
-        .getattr("type_oid")
+        .getattr(pyo3::intern!(py, "type_oid"))
         .and_then(|v| v.extract::<u32>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let field_names: Vec<String> = obj
-        .getattr("field_names")
+        .getattr(pyo3::intern!(py, "field_names"))
         .and_then(|v| v.extract::<Vec<String>>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let field_oids: Vec<u32> = obj
-        .getattr("field_oids")
+        .getattr(pyo3::intern!(py, "field_oids"))
         .and_then(|v| v.extract::<Vec<u32>>())
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let raw_vals = obj
-        .getattr("values")
+        .getattr(pyo3::intern!(py, "values"))
         .map_err(|e| PostgresError::Data(e.to_string()))?;
     let iter = raw_vals
         .try_iter()
@@ -1136,7 +1156,7 @@ fn extract_pg_composite(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgValu
     for (idx, entry) in iter.enumerate() {
         let item = entry.map_err(|e| PostgresError::Data(e.to_string()))?;
         let f_oid = field_oids.get(idx).copied();
-        values.push(extract_pg_value(py, &item, f_oid)?);
+        values.push(extract_pg_value_with_types(py, &item, f_oid, types)?);
     }
     Ok(PgValue::Composite {
         type_oid,
@@ -1150,8 +1170,9 @@ fn extract_convenience_sequence(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     target_array_oid: Option<u32>,
+    types: &CachedPythonTypes,
 ) -> Result<PgValue, PostgresError> {
-    let catalog = TypeCatalog::new_with_builtins();
+    let catalog = &*crate::codecs::BUILTIN_CATALOG;
     let target_elem_oid = match target_array_oid {
         Some(arr_oid) => match catalog.type_info(arr_oid) {
             Some(TypeInfo {
@@ -1174,6 +1195,7 @@ fn extract_convenience_sequence(
         &mut dimensions,
         &mut flat_values,
         &mut inferred_elem_oid,
+        types,
     )?;
 
     if flat_values.is_empty() {
@@ -1214,6 +1236,7 @@ fn flatten_py_sequence_level(
     dimensions: &mut Vec<i32>,
     flat_values: &mut Vec<PgValue>,
     inferred_elem_oid: &mut Option<u32>,
+    types: &CachedPythonTypes,
 ) -> Result<(), PostgresError> {
     if depth > MAX_ARRAY_DIMS {
         return Err(PostgresError::Data(format!(
@@ -1265,9 +1288,10 @@ fn flatten_py_sequence_level(
                 dimensions,
                 flat_values,
                 inferred_elem_oid,
+                types,
             )?;
         } else {
-            let val = extract_pg_value(py, item, *inferred_elem_oid)?;
+            let val = extract_pg_value_with_types(py, item, *inferred_elem_oid, types)?;
             if let Some(val_oid) = default_scalar_oid(&val) {
                 match *inferred_elem_oid {
                     None => *inferred_elem_oid = Some(val_oid),
@@ -1469,17 +1493,35 @@ pub(crate) fn pg_value_to_python_with_types_and_mode(
                 VectorKind::Vector => "vector",
                 VectorKind::HalfVec => "halfvec",
             };
-            let floats: Vec<f64> = values
-                .iter()
-                .map(|&v| {
-                    if *kind == VectorKind::HalfVec {
-                        half::f16::from_f32(v).to_f64()
-                    } else {
-                        f64::from(v)
-                    }
-                })
-                .collect();
-            let tup = PyTuple::new(py, floats)?;
+            let len = isize::try_from(values.len()).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "vector dimension exceeds Python tuple capacity",
+                )
+            })?;
+            // SAFETY: `py` proves the calling thread is attached; `PyTuple_New(len)` returns a
+            // newly allocated tuple whose slots are fully populated before returning.
+            let ptr = unsafe { pyo3::ffi::PyTuple_New(len) };
+            if ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: `ptr` is a newly allocated owned `PyTuple` of length `len`.
+            let tup = unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyTuple>() };
+            for (idx, &v) in values.iter().enumerate() {
+                let float_val = if *kind == VectorKind::HalfVec {
+                    half::f16::from_f32(v).to_f64()
+                } else {
+                    f64::from(v)
+                };
+                let item = PyFloat::new(py, float_val);
+                // SAFETY: `idx < len` and `into_ptr` transfers one owned reference into slot `idx`.
+                unsafe {
+                    pyo3::ffi::PyTuple_SET_ITEM(
+                        tup.as_ptr(),
+                        idx as pyo3::ffi::Py_ssize_t,
+                        item.into_ptr(),
+                    );
+                }
+            }
             Ok(types.pg_vector.bind(py).call1((tup, kind_str))?.unbind())
         }
         PgValue::Array {
@@ -1738,7 +1780,7 @@ pub fn extract_pipeline_operations(
             });
         }
         let sql_obj = item
-            .getattr("sql")
+            .getattr(pyo3::intern!(py, "sql"))
             .map_err(|e| PostgresError::Interface(e.to_string()))?;
         let sql: String = sql_obj
             .extract()
@@ -1749,10 +1791,10 @@ pub fn extract_pipeline_operations(
                 failing_index: idx,
             })?;
         let params_obj = item
-            .getattr("parameters")
+            .getattr(pyo3::intern!(py, "parameters"))
             .map_err(|e| PostgresError::Interface(e.to_string()))?;
         let oids_obj = item
-            .getattr("parameter_oids")
+            .getattr(pyo3::intern!(py, "parameter_oids"))
             .map_err(|e| PostgresError::Interface(e.to_string()))?;
         let oids_opt = (!oids_obj.is_none()).then_some(&oids_obj);
         let (params, oids) = extract_parameters(py, &params_obj, oids_opt).map_err(|err| {

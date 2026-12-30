@@ -58,6 +58,7 @@ enum SnapshotBacking {
     InProcess {
         requests: Vec<InProcessRequest>,
     },
+    InProcessSingle(Box<InProcessRequest>),
     ShmSlot {
         slot: ShmSlotHolder,
         node_count: usize,
@@ -94,6 +95,12 @@ impl std::fmt::Debug for BatchSnapshot {
                 .debug_struct("BatchSnapshot")
                 .field("kind", &"inprocess")
                 .field("nodes_len", &requests.len())
+                .field("flags", &self.flags)
+                .finish(),
+            SnapshotBacking::InProcessSingle(_) => f
+                .debug_struct("BatchSnapshot")
+                .field("kind", &"inprocess_single")
+                .field("nodes_len", &1usize)
                 .field("flags", &self.flags)
                 .finish(),
             SnapshotBacking::ShmSlot {
@@ -146,6 +153,14 @@ impl BatchSnapshot {
     pub fn from_inprocess(requests: Vec<InProcessRequest>) -> Self {
         Self {
             backing: SnapshotBacking::InProcess { requests },
+            flags: 0,
+        }
+    }
+
+    /// Create a zero-copy single-request snapshot without allocating a `Vec`.
+    pub fn from_inprocess_single(request: InProcessRequest) -> Self {
+        Self {
+            backing: SnapshotBacking::InProcessSingle(Box::new(request)),
             flags: 0,
         }
     }
@@ -433,6 +448,7 @@ impl BatchSnapshot {
         match &self.backing {
             SnapshotBacking::Slab { nodes, .. } => nodes.len(),
             SnapshotBacking::InProcess { requests } => requests.len(),
+            SnapshotBacking::InProcessSingle(_) => 1,
             SnapshotBacking::ShmSlot { node_count, .. } => *node_count,
         }
     }
@@ -452,6 +468,9 @@ impl BatchSnapshot {
             SnapshotBacking::InProcess { requests } => requests
                 .iter()
                 .any(|req| crate::router::is_reserved_handler_id(req.node.handler_id)),
+            SnapshotBacking::InProcessSingle(req) => {
+                crate::router::is_reserved_handler_id(req.node.handler_id)
+            }
             SnapshotBacking::ShmSlot {
                 slot, node_count, ..
             } => Self::shm_nodes(slot, *node_count)
@@ -488,6 +507,10 @@ impl BatchSnapshot {
         match &self.backing {
             SnapshotBacking::Slab { nodes, .. } => &nodes[index],
             SnapshotBacking::InProcess { requests } => &requests[index].node,
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                &req.node
+            }
             SnapshotBacking::ShmSlot {
                 slot, node_count, ..
             } => &Self::shm_nodes(slot, *node_count)[index],
@@ -512,6 +535,10 @@ impl BatchSnapshot {
                 Self::slice_range(s, n.path_offset, n.path_len).unwrap_or(b"")
             }
             SnapshotBacking::InProcess { requests } => requests[index].path_bytes(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.path_bytes()
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -529,6 +556,10 @@ impl BatchSnapshot {
     pub fn path(&self, index: usize) -> &str {
         match &self.backing {
             SnapshotBacking::InProcess { requests } => requests[index].path_str(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.path_str()
+            }
             SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => {
                 fast_utf8_str(self.path_bytes(index))
             }
@@ -553,6 +584,10 @@ impl BatchSnapshot {
                 Self::slice_range(s, n.query_offset, n.query_len)
             }
             SnapshotBacking::InProcess { requests } => requests[index].query_bytes(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.query_bytes()
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -570,6 +605,10 @@ impl BatchSnapshot {
     pub fn query(&self, index: usize) -> Option<&str> {
         match &self.backing {
             SnapshotBacking::InProcess { requests } => requests[index].query_str(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.query_str()
+            }
             SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => {
                 self.query_bytes(index).map(fast_utf8_str)
             }
@@ -594,6 +633,10 @@ impl BatchSnapshot {
                 Self::slice_range(s, n.headers_offset, n.headers_len).unwrap_or(b"")
             }
             SnapshotBacking::InProcess { requests } => &requests[index].headers_raw,
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                &req.headers_raw
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -625,6 +668,10 @@ impl BatchSnapshot {
                 Self::slice_range(s, n.body_offset, n.body_len).unwrap_or(b"")
             }
             SnapshotBacking::InProcess { requests } => &requests[index].body,
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                &req.body
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -642,6 +689,10 @@ impl BatchSnapshot {
     pub fn body_bytes_owned(&self, index: usize) -> bytes::Bytes {
         match &self.backing {
             SnapshotBacking::InProcess { requests } => requests[index].body.clone(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.body.clone()
+            }
             SnapshotBacking::Slab { .. } | SnapshotBacking::ShmSlot { .. } => {
                 bytes::Bytes::copy_from_slice(self.body(index))
             }
@@ -666,6 +717,10 @@ impl BatchSnapshot {
                 Self::slice_range(s, n.path_params_offset(), n.path_params_len).unwrap_or(b"")
             }
             SnapshotBacking::InProcess { requests } => &requests[index].path_params_raw,
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                &req.path_params_raw
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -702,6 +757,10 @@ impl BatchSnapshot {
                 decode_peer_addr(raw)
             }
             SnapshotBacking::InProcess { requests } => requests[index].peer_addr(),
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                req.peer_addr()
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -756,6 +815,16 @@ impl BatchSnapshot {
                 }
                 std::str::from_utf8(&req.custom_method).unwrap_or("UNKNOWN")
             }
+            SnapshotBacking::InProcessSingle(req) => {
+                assert_eq!(index, 0, "index out of bounds for single-request snapshot");
+                if req.node.method_tag != METHOD_TAG_CUSTOM {
+                    return req.node.method_name();
+                }
+                if req.custom_method.is_empty() {
+                    return "UNKNOWN";
+                }
+                std::str::from_utf8(&req.custom_method).unwrap_or("UNKNOWN")
+            }
             SnapshotBacking::ShmSlot {
                 slot,
                 node_count,
@@ -790,6 +859,65 @@ impl BatchSnapshot {
         }
     }
 
+    fn inprocess_serialized_size(requests: &[InProcessRequest]) -> usize {
+        let node_bytes = requests.len() * core::mem::size_of::<TransportNode>();
+        let slab_len: usize = requests
+            .iter()
+            .map(|r| {
+                r.path_bytes().len()
+                    + r.query_bytes().map_or(0, <[u8]>::len)
+                    + r.headers_raw.len()
+                    + r.body.len()
+                    + r.path_params_raw.len()
+                    + r.node.peer_addr_len as usize
+                    + r.custom_method.len().min(u8::MAX as usize)
+            })
+            .sum();
+        BATCH_HEADER_SIZE + node_bytes + slab_len
+    }
+
+    fn serialize_inprocess_into(
+        flags: u32,
+        requests: &[InProcessRequest],
+        slot: &mut [u8],
+    ) -> usize {
+        let mut writer = ShmBatchWriter::new(flags);
+        writer.nodes.reserve(requests.len());
+        writer.components.reserve(requests.len() * 4);
+        for req in requests {
+            let path = req.path_bytes();
+            let query = req.query_bytes();
+            let mut node = req.node;
+            let custom_method_len = req.custom_method.len().min(u8::MAX as usize);
+            node.path_len = path.len() as u32;
+            node.query_len = query.map_or(0, <[u8]>::len) as u32;
+            node.headers_len = req.headers_raw.len() as u32;
+            node.body_len = req.body.len() as u32;
+            node.path_params_len = req.path_params_raw.len() as u32;
+            node.custom_method_len = custom_method_len as u8;
+            writer.nodes.push(node);
+            writer.components.push(path);
+            if let Some(q) = query {
+                writer.components.push(q);
+            }
+            writer.components.push(&req.headers_raw);
+            writer.components.push(&req.body);
+            if !req.path_params_raw.is_empty() {
+                writer.components.push(&req.path_params_raw);
+            }
+            let peer_bytes = req.peer_addr_bytes();
+            if !peer_bytes.is_empty() {
+                writer.components.push(peer_bytes);
+            }
+            if custom_method_len > 0 {
+                writer
+                    .components
+                    .push(&req.custom_method[..custom_method_len]);
+            }
+        }
+        writer.serialize_into(slot)
+    }
+
     /// Compute the serialized size for ring slot allocation.
     ///
     /// Wire format: `[flags:u32][node_count:u32][slab_len:u32][pad:u32][nodes...][slab...]`
@@ -799,21 +927,9 @@ impl BatchSnapshot {
                 let node_bytes = nodes.len() * core::mem::size_of::<TransportNode>();
                 BATCH_HEADER_SIZE + node_bytes + slab.len()
             }
-            SnapshotBacking::InProcess { requests } => {
-                let node_bytes = requests.len() * core::mem::size_of::<TransportNode>();
-                let slab_len: usize = requests
-                    .iter()
-                    .map(|r| {
-                        r.path_bytes().len()
-                            + r.query_bytes().map_or(0, <[u8]>::len)
-                            + r.headers_raw.len()
-                            + r.body.len()
-                            + r.path_params_raw.len()
-                            + r.node.peer_addr_len as usize
-                            + r.custom_method.len().min(u8::MAX as usize)
-                    })
-                    .sum();
-                BATCH_HEADER_SIZE + node_bytes + slab_len
+            SnapshotBacking::InProcess { requests } => Self::inprocess_serialized_size(requests),
+            SnapshotBacking::InProcessSingle(req) => {
+                Self::inprocess_serialized_size(std::slice::from_ref(req.as_ref()))
             }
             SnapshotBacking::ShmSlot {
                 slab_start,
@@ -869,41 +985,10 @@ impl BatchSnapshot {
                 offset + slab.len()
             }
             SnapshotBacking::InProcess { requests } => {
-                let mut writer = ShmBatchWriter::new(self.flags);
-                writer.nodes.reserve(requests.len());
-                writer.components.reserve(requests.len() * 4);
-                for req in requests {
-                    let path = req.path_bytes();
-                    let query = req.query_bytes();
-                    let mut node = req.node;
-                    let custom_method_len = req.custom_method.len().min(u8::MAX as usize);
-                    node.path_len = path.len() as u32;
-                    node.query_len = query.map_or(0, <[u8]>::len) as u32;
-                    node.headers_len = req.headers_raw.len() as u32;
-                    node.body_len = req.body.len() as u32;
-                    node.path_params_len = req.path_params_raw.len() as u32;
-                    node.custom_method_len = custom_method_len as u8;
-                    writer.nodes.push(node);
-                    writer.components.push(path);
-                    if let Some(q) = query {
-                        writer.components.push(q);
-                    }
-                    writer.components.push(&req.headers_raw);
-                    writer.components.push(&req.body);
-                    if !req.path_params_raw.is_empty() {
-                        writer.components.push(&req.path_params_raw);
-                    }
-                    let peer_bytes = req.peer_addr_bytes();
-                    if !peer_bytes.is_empty() {
-                        writer.components.push(peer_bytes);
-                    }
-                    if custom_method_len > 0 {
-                        writer
-                            .components
-                            .push(&req.custom_method[..custom_method_len]);
-                    }
-                }
-                writer.serialize_into(slot)
+                Self::serialize_inprocess_into(self.flags, requests, slot)
+            }
+            SnapshotBacking::InProcessSingle(req) => {
+                Self::serialize_inprocess_into(self.flags, std::slice::from_ref(req.as_ref()), slot)
             }
             SnapshotBacking::ShmSlot { slot: shm_slot, .. } => {
                 slot[..size].copy_from_slice(&shm_slot.as_slice()[..size]);

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -14,6 +14,7 @@ use object_store::{Attribute, AttributeValue, Attributes, ClientOptions};
 use url::Url;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
+use vertebra_core::tls::{CaRootMode, TlsClientConfigOptions, build_rustls_client_config};
 use vertebra_core::util::url_is_local_endpoint;
 
 use crate::oci::OciCavageCredentials;
@@ -147,19 +148,12 @@ impl TlsProfileConnector {
 fn build_strict_rustls_client_config(
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<rustls::ClientConfig, rustls::Error> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    if !extra_roots.is_empty() {
-        roots.add_parsable_certificates(extra_roots);
-    }
-    let provider = Arc::new(TlsProfile::Strict.crypto_provider());
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(TlsProfile::Strict.protocol_versions())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls_config.alpn_protocols = alpn_protocols;
-    Ok(tls_config)
+) -> Result<rustls::ClientConfig, vertebra_core::tls::TlsClientConfigError> {
+    let mut options = TlsClientConfigOptions::new(TlsProfile::Strict);
+    options.ca_root_mode = CaRootMode::Extend;
+    options.extra_der_roots = &extra_roots;
+    options.alpn_protocols = alpn_protocols;
+    build_rustls_client_config(&options)
 }
 
 pub(crate) fn build_http_client(
@@ -203,7 +197,7 @@ pub(crate) fn build_http_client(
         .map_err(|e| StorageError::InvalidInput(format!("failed to build HTTP client: {e}")))
 }
 
-static SHARED_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static SHARED_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     build_http_client(
         TlsProfile::Compatible,
         HttpTimeoutConfig::default(),
@@ -211,10 +205,10 @@ static SHARED_LOOPBACK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         64,
         Some(Duration::from_secs(30)),
     )
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())
 });
 
-static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static SHARED_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     build_http_client(
         TlsProfile::Compatible,
         HttpTimeoutConfig::default(),
@@ -222,7 +216,7 @@ static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         64,
         Some(Duration::from_secs(30)),
     )
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())
 });
 
 static SHARED_STRICT_LOOPBACK_CLIENT: LazyLock<Result<reqwest::Client, String>> =
@@ -255,24 +249,16 @@ pub(crate) fn select_http_client(
 ) -> Result<reqwest::Client, StorageError> {
     let loopback = url_is_local_endpoint(endpoint);
     if timeouts == HttpTimeoutConfig::default() {
-        return match tls_profile {
-            TlsProfile::Compatible => Ok(if loopback {
-                SHARED_LOOPBACK_CLIENT.clone()
-            } else {
-                SHARED_HTTP_CLIENT.clone()
-            }),
-            TlsProfile::Strict => {
-                let client = if loopback {
-                    &*SHARED_STRICT_LOOPBACK_CLIENT
-                } else {
-                    &*SHARED_STRICT_HTTP_CLIENT
-                };
-                client
-                    .as_ref()
-                    .cloned()
-                    .map_err(|msg| StorageError::InvalidInput(msg.clone()))
-            }
+        let client = match (tls_profile, loopback) {
+            (TlsProfile::Compatible, true) => &*SHARED_LOOPBACK_CLIENT,
+            (TlsProfile::Compatible, false) => &*SHARED_HTTP_CLIENT,
+            (TlsProfile::Strict, true) => &*SHARED_STRICT_LOOPBACK_CLIENT,
+            (TlsProfile::Strict, false) => &*SHARED_STRICT_HTTP_CLIENT,
         };
+        return client
+            .as_ref()
+            .cloned()
+            .map_err(|msg| StorageError::InvalidInput(msg.clone()));
     }
     build_http_client(
         tls_profile,

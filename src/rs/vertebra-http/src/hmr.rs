@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{OnceCell, broadcast};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 use tracing::{debug, warn};
@@ -116,12 +117,20 @@ impl HmrEvent {
             .iter()
             .map(|path| json!({"path": path, "timestamp": self.generation}))
             .collect();
+        let version_owned;
+        let version = match self.version.as_deref() {
+            Some(v) => v,
+            None => {
+                version_owned = self.generation.to_string();
+                version_owned.as_str()
+            }
+        };
         json!({
             "type": self.kind.as_str(),
             "event": self.kind.as_event_str(),
             "path": self.path,
             "reason": self.reason.as_ref().unwrap_or(&self.path),
-            "version": self.version.clone().unwrap_or_else(|| self.generation.to_string()),
+            "version": version,
             "generation": self.generation,
             "updates": updates,
             "timestamp": self.generation,
@@ -130,10 +139,18 @@ impl HmrEvent {
     }
 }
 
+struct BroadcastHmrEvent {
+    #[cfg(test)]
+    generation: u64,
+    #[cfg(test)]
+    kind: HmrEventKind,
+    payload: Utf8Bytes,
+}
+
 /// Shared HMR state used by both the signal endpoint and WebSocket clients.
 pub struct HmrState {
     generation: Mutex<u64>,
-    tx: broadcast::Sender<HmrEvent>,
+    tx: broadcast::Sender<Arc<BroadcastHmrEvent>>,
     keepalive_interval: Duration,
     client: Option<Box<ClientAssets>>,
 }
@@ -194,7 +211,16 @@ impl HmrState {
             version,
             updates,
         };
-        let _ = self.tx.send(event.clone());
+        if self.tx.receiver_count() > 0 {
+            let payload: Utf8Bytes = event.serialize().into();
+            let _ = self.tx.send(Arc::new(BroadcastHmrEvent {
+                #[cfg(test)]
+                generation: event.generation,
+                #[cfg(test)]
+                kind: event.kind,
+                payload,
+            }));
+        }
         event
     }
 
@@ -214,11 +240,14 @@ impl HmrState {
         self.tx.receiver_count()
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<HmrEvent> {
+    fn subscribe(&self) -> broadcast::Receiver<Arc<BroadcastHmrEvent>> {
         self.tx.subscribe()
     }
 
-    async fn next_event(&self, rx: &mut broadcast::Receiver<HmrEvent>) -> Option<HmrEvent> {
+    async fn next_event(
+        &self,
+        rx: &mut broadcast::Receiver<Arc<BroadcastHmrEvent>>,
+    ) -> Option<Arc<BroadcastHmrEvent>> {
         match rx.recv().await {
             Ok(event) => Some(event),
             Err(broadcast::error::RecvError::Closed) => None,
@@ -229,10 +258,15 @@ impl HmrState {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 *rx = rx.resubscribe();
-                Some(
-                    HmrEvent::new(HmrEventKind::FullReload, HMR_PATH, *generation)
-                        .with_reason("hmr event stream lagged"),
-                )
+                let event = HmrEvent::new(HmrEventKind::FullReload, HMR_PATH, *generation)
+                    .with_reason("hmr event stream lagged");
+                Some(Arc::new(BroadcastHmrEvent {
+                    #[cfg(test)]
+                    generation: event.generation,
+                    #[cfg(test)]
+                    kind: event.kind,
+                    payload: event.serialize().into(),
+                }))
             }
         }
     }
@@ -463,7 +497,7 @@ fn ping_payload(timestamp_ms: u64) -> String {
 async fn run_websocket(
     upgraded: Upgraded,
     hmr: Arc<HmrState>,
-    mut rx: broadcast::Receiver<HmrEvent>,
+    mut rx: broadcast::Receiver<Arc<BroadcastHmrEvent>>,
 ) {
     let io = TokioIo::new(upgraded);
     let mut stream = WebSocketStream::from_raw_socket(io, Role::Server, None).await;
@@ -474,7 +508,7 @@ async fn run_websocket(
     loop {
         let message = tokio::select! {
             event = hmr.next_event(&mut rx) => match event {
-                Some(event) => Message::Text(event.serialize().into()),
+                Some(event) => Message::Text(event.payload.clone()),
                 None => break,
             },
             _ = keepalive.tick() => Message::Text(ping_payload(unix_timestamp_ms()).into()),

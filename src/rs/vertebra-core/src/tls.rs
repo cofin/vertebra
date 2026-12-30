@@ -79,6 +79,203 @@ impl TlsProfile {
     }
 }
 
+/// Install `rustls`' `aws-lc-rs` `CryptoProvider` as the process default if none is installed yet.
+#[cfg(feature = "rustls-provider")]
+pub fn install_default_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// How custom CA PEM certificates interact with the bundled WebPKI root store.
+#[cfg(feature = "tls-client")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaRootMode {
+    /// Trust bundled WebPKI roots and append any supplied custom CA PEM certificates.
+    Extend,
+    /// Trust only supplied custom CA PEM certificates when provided; fall back to WebPKI roots when `None`.
+    Replace,
+}
+
+/// Client mTLS certificate chain and private key PEM buffers.
+#[cfg(feature = "tls-client")]
+#[derive(Debug, Clone, Copy)]
+pub struct TlsClientCerts<'a> {
+    pub cert_pem: &'a [u8],
+    pub key_pem: &'a [u8],
+}
+
+/// Options for building a shared `rustls::ClientConfig`.
+#[cfg(feature = "tls-client")]
+#[derive(Debug, Clone)]
+pub struct TlsClientConfigOptions<'a> {
+    pub profile: TlsProfile,
+    pub ca_pem: Option<&'a [u8]>,
+    pub ca_root_mode: CaRootMode,
+    pub strict_ca_pem: bool,
+    pub extra_der_roots: &'a [rustls::pki_types::CertificateDer<'static>],
+    pub client_certs: Option<TlsClientCerts<'a>>,
+    pub alpn_protocols: Vec<Vec<u8>>,
+}
+
+#[cfg(feature = "tls-client")]
+impl<'a> TlsClientConfigOptions<'a> {
+    /// Create options for `profile` extending bundled WebPKI roots with no client auth or ALPN.
+    #[must_use]
+    pub fn new(profile: TlsProfile) -> Self {
+        Self {
+            profile,
+            ca_pem: None,
+            ca_root_mode: CaRootMode::Extend,
+            strict_ca_pem: false,
+            extra_der_roots: &[],
+            client_certs: None,
+            alpn_protocols: Vec::new(),
+        }
+    }
+}
+
+/// Errors returned while assembling a `rustls::ClientConfig` or its root/identity material.
+#[cfg(feature = "tls-client")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TlsClientConfigError {
+    #[error("invalid CA certificate: {0}")]
+    InvalidCaPem(String),
+    #[error("invalid client TLS identity: {0}")]
+    InvalidClientIdentity(String),
+    #[error("invalid TLS profile configuration: {0}")]
+    InvalidProfile(String),
+    #[error("invalid mTLS client credentials: {0}")]
+    InvalidClientAuth(String),
+}
+
+/// Build a `rustls::RootCertStore` according to `mode`, optional custom `ca_pem`, and extra DER roots.
+#[cfg(feature = "tls-client")]
+pub fn build_root_cert_store(
+    ca_pem: Option<&[u8]>,
+    mode: CaRootMode,
+    strict_ca_pem: bool,
+    extra_der_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, TlsClientConfigError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let include_webpki = match mode {
+        CaRootMode::Extend => true,
+        CaRootMode::Replace => ca_pem.is_none(),
+    };
+    if include_webpki {
+        let _ = roots
+            .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+    }
+    if !extra_der_roots.is_empty() {
+        let _ = roots.add_parsable_certificates(extra_der_roots.iter().cloned());
+    }
+    if let Some(pem) = ca_pem {
+        let mut reader = std::io::BufReader::new(pem);
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut reader)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| TlsClientConfigError::InvalidCaPem(e.to_string()))?;
+        if certs.is_empty() {
+            return Err(TlsClientConfigError::InvalidCaPem(
+                "no PEM certificate blocks found".to_owned(),
+            ));
+        }
+        if strict_ca_pem {
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| TlsClientConfigError::InvalidCaPem(e.to_string()))?;
+            }
+        } else {
+            let (added, _) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                return Err(TlsClientConfigError::InvalidCaPem(
+                    "no valid X.509 certificates found".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Parse PEM-encoded client certificate chain and private key for mTLS.
+#[cfg(feature = "tls-client")]
+pub fn parse_client_identity(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<
+    (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    TlsClientConfigError,
+> {
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                TlsClientConfigError::InvalidClientIdentity(format!("invalid client cert PEM: {e}"))
+            })?;
+    if certs.is_empty() {
+        return Err(TlsClientConfigError::InvalidClientIdentity(
+            "client certificate PEM contained zero certificates".to_owned(),
+        ));
+    }
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem))
+        .map_err(|e| {
+            TlsClientConfigError::InvalidClientIdentity(format!("invalid client key PEM: {e}"))
+        })?
+        .ok_or_else(|| {
+            TlsClientConfigError::InvalidClientIdentity(
+                "no private key found in client key PEM".to_owned(),
+            )
+        })?;
+    Ok((certs, key))
+}
+
+/// Finish a `rustls::ConfigBuilder` with optional mTLS client credentials.
+#[cfg(feature = "tls-client")]
+pub fn apply_client_identity(
+    want_auth: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    identity: Option<(
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    )>,
+) -> Result<rustls::ClientConfig, TlsClientConfigError> {
+    match identity {
+        Some((certs, key)) => want_auth
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| TlsClientConfigError::InvalidClientAuth(e.to_string())),
+        None => Ok(want_auth.with_no_client_auth()),
+    }
+}
+
+/// Build a `rustls::ClientConfig` from [`TlsClientConfigOptions`].
+#[cfg(feature = "tls-client")]
+pub fn build_rustls_client_config(
+    options: &TlsClientConfigOptions<'_>,
+) -> Result<rustls::ClientConfig, TlsClientConfigError> {
+    install_default_crypto_provider();
+    let roots = build_root_cert_store(
+        options.ca_pem,
+        options.ca_root_mode,
+        options.strict_ca_pem,
+        options.extra_der_roots,
+    )?;
+    let identity = match options.client_certs {
+        Some(certs) => Some(parse_client_identity(certs.cert_pem, certs.key_pem)?),
+        None => None,
+    };
+    let provider = std::sync::Arc::new(options.profile.crypto_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(options.profile.protocol_versions())
+        .map_err(|e| TlsClientConfigError::InvalidProfile(e.to_string()))?
+        .with_root_certificates(roots);
+    let mut cfg = apply_client_identity(builder, identity)?;
+    if !options.alpn_protocols.is_empty() {
+        cfg.alpn_protocols.clone_from(&options.alpn_protocols);
+    }
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

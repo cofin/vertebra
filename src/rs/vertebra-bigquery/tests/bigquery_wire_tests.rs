@@ -40,7 +40,7 @@ fn build_mock_arrow_ipc_stream(schema_payload: &[u8], batch_payloads: &[(&[u8], 
 fn build_encapsulated_arrow_frame(header_type: u8, body: &[u8], row_count: i64) -> Vec<u8> {
     let padded_body_len = (body.len() + 7) & !7;
     let mut fb = vec![0u8; 72];
-    let root_offset: u32 = 20;
+    let root_offset: u32 = 24;
     fb[0..4].copy_from_slice(&root_offset.to_le_bytes());
 
     let vtable_pos: usize = 4;
@@ -61,7 +61,7 @@ fn build_encapsulated_arrow_frame(header_type: u8, body: &[u8], row_count: i64) 
 
     if header_type == 3 {
         let union_loc = root + 8;
-        let rb_table = 56usize;
+        let rb_table = 60usize;
         let rel = (rb_table - union_loc) as u32;
         fb[union_loc..union_loc + 4].copy_from_slice(&rel.to_le_bytes());
 
@@ -602,7 +602,7 @@ fn append_plan_rejects_malformed_streams() {
     let schema = build_encapsulated_arrow_frame(1, b"SCHEMA", 0);
     let batch = build_encapsulated_arrow_frame(3, b"B1", 3);
     let mut negative_vtable = schema.clone();
-    negative_vtable[28..32].copy_from_slice(&1000i32.to_le_bytes());
+    negative_vtable[32..36].copy_from_slice(&1000i32.to_le_bytes());
     let oversized =
         build_encapsulated_arrow_frame(3, &vec![0u8; MAX_APPEND_ROWS_CHUNK_BYTES + 8], 1);
     let cases: Vec<(&str, Vec<u8>)> = vec![

@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::client::WorkspaceTls;
 use crate::codec::DatabricksQueryOptions;
-use crate::download::{PresignedDownloader, add_ca_pem};
+use crate::download::PresignedDownloader;
 use crate::errors::{DatabricksError, sanitize_secret_text};
 use crate::thrift_decode::{
     FetchResultsPage, OperationStatus, ResultSetMetadata, TOperationState,
@@ -110,8 +110,11 @@ impl ThriftHttpClient {
         if is_cleartext {
             builder = builder.no_proxy();
         }
-        let builder = add_ca_pem(builder, config.ca_pem.as_deref())?;
-        let builder = tls.apply_to_workspace_builder(&config.endpoint_url, builder)?;
+        let builder = tls.apply_to_workspace_builder(
+            &config.endpoint_url,
+            builder,
+            config.ca_pem.as_deref(),
+        )?;
         let api_http = builder.build().map_err(|err| {
             DatabricksError::Http(format!(
                 "failed to build Databricks Thrift HTTP client: {err}"

@@ -4,6 +4,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use pyo3::exceptions::{PyConnectionResetError, PyException, PyRuntimeError};
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::{PyBytes, PyList, PyTuple};
 use vertebra_core::py_async::ready_ok;
 use vertebra_core::transport::decode_headers_raw;
@@ -15,7 +16,7 @@ enum Event {
     Chunk(Py<PyBytes>),
     Unary(Py<PyBytes>),
     File(String),
-    Error(PyErr),
+    Error(Py<PyAny>),
     End,
 }
 
@@ -25,7 +26,7 @@ impl Event {
             Self::Chunk(chunk) => ("chunk", chunk.into_any()),
             Self::Unary(body) => ("unary", body.into_any()),
             Self::File(path) => ("file", path.into_pyobject(py)?.into_any().unbind()),
-            Self::Error(error) => ("error", error.into_value(py).into_any()),
+            Self::Error(error) => ("error", error),
             Self::End => ("end", py.None()),
         };
         Ok(pair.into_pyobject(py)?.into_any().unbind())
@@ -276,12 +277,14 @@ impl WsgiMountCapture {
         });
         let end = match outcome {
             Ok(event) => event,
-            Err(error) if error.is_instance_of::<PyException>(py) => Event::Error(error),
+            Err(error) if error.is_instance_of::<PyException>(py) => {
+                Event::Error(error.into_value(py).into_any())
+            }
             Err(error) => {
                 let name = error.get_type(py).name()?;
                 let wrapped = wsgi_error(py, &format!("WSGI application raised {name}"));
                 wrapped.set_cause(py, Some(error));
-                Event::Error(wrapped)
+                Event::Error(wrapped.into_value(py).into_any())
             }
         };
         match Self::put(slf, end) {
@@ -349,6 +352,30 @@ impl WsgiMountCapture {
             self._wake(py, waiter)?;
         }
         Ok(())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(queue) = self.queue.try_lock() {
+            visit.call(&queue.waiter)?;
+            for event in &queue.events {
+                match event {
+                    Event::Chunk(bytes) | Event::Unary(bytes) => visit.call(bytes)?,
+                    Event::Error(exc) => visit.call(exc)?,
+                    Event::File(_) | Event::End => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let (events, waiter) = {
+            let mut queue = self.lock();
+            queue.closed = true;
+            (std::mem::take(&mut queue.events), queue.waiter.take())
+        };
+        self.space.notify_all();
+        drop((events, waiter));
     }
 }
 

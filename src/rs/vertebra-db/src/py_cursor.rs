@@ -11,8 +11,35 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyList, PyString, PyTuple, PyWeakrefMethods, PyWeakrefReference};
+use rustc_hash::FxHashMap;
 
 use crate::py_errors::{cursor_interface_err, cursor_programming_err};
+
+/// Convert a slice of column names into a Python tuple of `str` via `PyTuple_New` + `PyTuple_SET_ITEM`.
+#[inline]
+pub fn names_to_py_tuple<'py, S: AsRef<str>>(
+    py: Python<'py>,
+    names: &[S],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let len = isize::try_from(names.len())
+        .map_err(|_| PyValueError::new_err("column count exceeds Python tuple capacity"))?;
+    // SAFETY: `py` proves the calling thread is attached; `PyTuple_New(len)` returns a new tuple
+    // whose slots we populate before returning.
+    let ptr = unsafe { ffi::PyTuple_New(len) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `ptr` is a newly allocated owned `PyTuple` of length `len`.
+    let tuple = unsafe { Bound::from_owned_ptr(py, ptr).cast_into_unchecked::<PyTuple>() };
+    for (idx, name) in names.iter().enumerate() {
+        let s = PyString::new(py, name.as_ref());
+        // SAFETY: `idx < len` and `into_ptr` transfers one owned reference to slot `idx`.
+        unsafe {
+            ffi::PyTuple_SET_ITEM(tuple.as_ptr(), idx as ffi::Py_ssize_t, s.into_ptr());
+        }
+    }
+    Ok(tuple)
+}
 
 /// Default per-process capacity for compiled SQL/parameter plan LRU caches.
 pub const DEFAULT_PLAN_CACHE_CAPACITY: usize = 512;
@@ -901,8 +928,6 @@ pub fn check_vectorcall_ptr(
     }
 }
 
-const STRUCT_PLAN_CACHE_CAPACITY: usize = 256;
-
 /// Compiled column-to-argument binding plan for invoking a struct constructor via vectorcall.
 pub enum StructHydrationPlan {
     Identity,
@@ -917,16 +942,22 @@ pub struct CachedStructPlan {
     plan: StructHydrationPlan,
 }
 
+const STRUCT_PLAN_SHARDS: usize = 16;
+const STRUCT_PLAN_SHARD_CAPACITY: usize = 32;
+
 struct StructPlanCache {
-    entries: HashMap<u64, Arc<CachedStructPlan>>,
+    entries: FxHashMap<u64, Arc<CachedStructPlan>>,
     order: VecDeque<u64>,
 }
 
 impl StructPlanCache {
     fn new() -> Self {
         Self {
-            entries: HashMap::with_capacity(STRUCT_PLAN_CACHE_CAPACITY),
-            order: VecDeque::with_capacity(STRUCT_PLAN_CACHE_CAPACITY),
+            entries: FxHashMap::with_capacity_and_hasher(
+                STRUCT_PLAN_SHARD_CAPACITY,
+                Default::default(),
+            ),
+            order: VecDeque::with_capacity(STRUCT_PLAN_SHARD_CAPACITY),
         }
     }
 
@@ -945,7 +976,7 @@ impl StructPlanCache {
             return Some(prev);
         }
         self.order.push_back(key_hash);
-        while self.entries.len() > STRUCT_PLAN_CACHE_CAPACITY {
+        while self.entries.len() > STRUCT_PLAN_SHARD_CAPACITY {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
@@ -957,8 +988,13 @@ impl StructPlanCache {
     }
 }
 
-static STRUCT_PLAN_CACHE: LazyLock<Mutex<StructPlanCache>> =
-    LazyLock::new(|| Mutex::new(StructPlanCache::new()));
+static STRUCT_PLAN_CACHE: LazyLock<[Mutex<StructPlanCache>; STRUCT_PLAN_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(StructPlanCache::new())));
+
+#[inline]
+fn struct_plan_shard(type_ptr: usize) -> &'static Mutex<StructPlanCache> {
+    &STRUCT_PLAN_CACHE[(type_ptr >> 4) & (STRUCT_PLAN_SHARDS - 1)]
+}
 
 fn hash_plan_key<S: AsRef<str>>(type_ptr: usize, columns: &[S]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1073,8 +1109,9 @@ impl StructHydrationPlan {
     ) -> PyResult<ResolvedStructPlan> {
         let type_ptr = schema.as_ptr() as usize;
         let key_hash = hash_plan_key(type_ptr, columns);
+        let shard = struct_plan_shard(type_ptr);
 
-        let candidate = lock_state(&STRUCT_PLAN_CACHE).get(key_hash);
+        let candidate = lock_state(shard).get(key_hash);
         if let Some(entry) = candidate
             && entry.type_ptr == type_ptr
             && columns_equal(&entry.columns, columns)
@@ -1100,7 +1137,7 @@ impl StructHydrationPlan {
                 .collect(),
             plan,
         });
-        let evicted = lock_state(&STRUCT_PLAN_CACHE).insert(key_hash, Arc::clone(&entry));
+        let evicted = lock_state(shard).insert(key_hash, Arc::clone(&entry));
         drop(evicted);
         Ok(ResolvedStructPlan::Cached(entry))
     }

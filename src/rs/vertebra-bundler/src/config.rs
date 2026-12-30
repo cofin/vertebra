@@ -15,42 +15,63 @@ pub(crate) fn validate_entry_target(target: &str) -> std::result::Result<(), Str
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelativePathError {
+    Empty,
+    AbsoluteOrBackslash,
+    Traversal,
+    CurDir,
+}
+
+/// Validate a relative POSIX path and return its normal path components.
+pub(crate) fn parse_relative_posix_components(
+    raw: &str,
+    allow_curdir: bool,
+) -> std::result::Result<Vec<&std::ffi::OsStr>, RelativePathError> {
+    if raw.is_empty() {
+        return Err(RelativePathError::Empty);
+    }
+    if !allow_curdir && raw.split('/').any(|part| part == ".") {
+        return Err(RelativePathError::CurDir);
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() || raw.starts_with('/') || raw.starts_with('\\') || raw.contains('\\') {
+        return Err(RelativePathError::AbsoluteOrBackslash);
+    }
+    let mut segments = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RelativePathError::Traversal);
+            }
+            Component::CurDir => {
+                if !allow_curdir {
+                    return Err(RelativePathError::CurDir);
+                }
+            }
+            Component::Normal(seg) => segments.push(seg),
+        }
+    }
+    Ok(segments)
+}
+
 /// Validate a relative output filename, rejecting absolute paths and parent traversal.
 pub(crate) fn validate_output_name(name: &str) -> std::result::Result<(), String> {
     if name.trim().is_empty() {
         return Err("Bundle output_name must not be empty".to_string());
     }
-    if name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
-        return Err(format!(
-            "Bundle output_name '{name}' must be a relative POSIX path"
-        ));
-    }
-    let path = Path::new(name);
-    if path.is_absolute() {
-        return Err(format!(
-            "Bundle output_name '{name}' must not be an absolute path"
-        ));
-    }
-    let mut has_normal = false;
-    for component in path.components() {
-        match component {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Bundle output_name '{name}' must not escape the output directory"
-                ));
-            }
-            Component::CurDir => {}
-            Component::Normal(_) => {
-                has_normal = true;
-            }
-        }
-    }
-    if !has_normal {
-        return Err(format!(
+    match parse_relative_posix_components(name, true) {
+        Ok(segments) if !segments.is_empty() => Ok(()),
+        Ok(_) | Err(RelativePathError::Empty) => Err(format!(
             "Bundle output_name '{name}' must contain at least one filename segment"
-        ));
+        )),
+        Err(RelativePathError::AbsoluteOrBackslash) => Err(format!(
+            "Bundle output_name '{name}' must be a relative POSIX path"
+        )),
+        Err(RelativePathError::Traversal | RelativePathError::CurDir) => Err(format!(
+            "Bundle output_name '{name}' must not escape the output directory"
+        )),
     }
-    Ok(())
 }
 
 /// Specification for a single bundle entry point and target runtime.

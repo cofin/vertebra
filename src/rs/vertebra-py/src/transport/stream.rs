@@ -90,51 +90,106 @@ pub(crate) mod closed_streams {
         }
     }
 
+    enum WakeEntry {
+        Credit {
+            future: Py<PyAny>,
+            closed: bool,
+        },
+        Disconnect {
+            target: Py<PyAny>,
+            cancel_task: bool,
+        },
+    }
+
     #[pyclass(frozen, immutable_type)]
-    struct StreamCreditWakeCallback {
-        future: Py<PyAny>,
-        closed: bool,
+    struct StreamBatchWakeCallback {
+        entries: Mutex<Vec<WakeEntry>>,
     }
 
     #[pymethods]
-    impl StreamCreditWakeCallback {
+    impl StreamBatchWakeCallback {
         fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-            let fut = self.future.bind(py);
-            let done = fut.call_method0(pyo3::intern!(py, "done"))?.is_truthy()?;
-            if done {
-                return Ok(());
-            }
-            if self.closed {
-                let exc = PyConnectionResetError::new_err("stream closed by peer");
-                let _ = fut.call_method1(pyo3::intern!(py, "set_exception"), (exc,));
-            } else {
-                let _ = fut.call_method1(pyo3::intern!(py, "set_result"), (py.None(),));
+            let entries = std::mem::take(
+                &mut *self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for entry in entries {
+                match entry {
+                    WakeEntry::Credit { future, closed } => {
+                        let fut = future.bind(py);
+                        let done = match fut
+                            .call_method0(pyo3::intern!(py, "done"))
+                            .and_then(|res| res.is_truthy())
+                        {
+                            Ok(is_done) => is_done,
+                            Err(err) => {
+                                err.write_unraisable(py, Some(fut));
+                                continue;
+                            }
+                        };
+                        if done {
+                            continue;
+                        }
+                        if closed {
+                            let exc = PyConnectionResetError::new_err("stream closed by peer");
+                            let _ = fut.call_method1(pyo3::intern!(py, "set_exception"), (exc,));
+                        } else {
+                            let _ = fut.call_method1(pyo3::intern!(py, "set_result"), (py.None(),));
+                        }
+                    }
+                    WakeEntry::Disconnect {
+                        target,
+                        cancel_task,
+                    } => {
+                        let target = target.bind(py);
+                        if cancel_task {
+                            let done = match target
+                                .call_method0(pyo3::intern!(py, "done"))
+                                .and_then(|res| res.is_truthy())
+                            {
+                                Ok(is_done) => is_done,
+                                Err(err) => {
+                                    err.write_unraisable(py, Some(target));
+                                    continue;
+                                }
+                            };
+                            if !done {
+                                let _ = target.call_method0(pyo3::intern!(py, "cancel"));
+                            }
+                        } else {
+                            let _ = target.call0();
+                        }
+                    }
+                }
             }
             Ok(())
         }
-    }
 
-    #[pyclass(frozen, immutable_type)]
-    struct StreamDisconnectCallback {
-        target: Py<PyAny>,
-        cancel_task: bool,
-    }
-
-    #[pymethods]
-    impl StreamDisconnectCallback {
-        fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-            let target = self.target.bind(py);
-            if self.cancel_task {
-                let done = target
-                    .call_method0(pyo3::intern!(py, "done"))?
-                    .is_truthy()?;
-                if !done {
-                    let _ = target.call_method0(pyo3::intern!(py, "cancel"));
+        fn __traverse__(
+            &self,
+            visit: pyo3::pyclass::PyVisit<'_>,
+        ) -> Result<(), pyo3::pyclass::PyTraverseError> {
+            if let Ok(entries) = self.entries.try_lock() {
+                for entry in entries.iter() {
+                    match entry {
+                        WakeEntry::Credit { future, .. } => visit.call(future)?,
+                        WakeEntry::Disconnect { target, .. } => visit.call(target)?,
+                    }
                 }
-            } else {
-                let _ = target.call0();
             }
             Ok(())
+        }
+
+        fn __clear__(&self) {
+            let entries = std::mem::take(
+                &mut *self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            drop(entries);
         }
     }
 
@@ -164,34 +219,56 @@ pub(crate) mod closed_streams {
         64
     }
 
-    fn schedule_credit_waiters(py: Python<'_>, waiters: Vec<AsyncWaiter>, closed: bool) {
-        for waiter in waiters {
-            if let Ok(cb) = Py::new(
-                py,
-                StreamCreditWakeCallback {
-                    future: waiter.future,
-                    closed,
-                },
-            ) {
-                let _ = waiter
-                    .loop_obj
-                    .bind(py)
-                    .call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,));
+    fn schedule_batched_wakeups(
+        py: Python<'_>,
+        wake_ok: Vec<AsyncWaiter>,
+        wake_closed: Vec<AsyncWaiter>,
+        cancel_cbs: Vec<DisconnectCallback>,
+    ) {
+        let mut by_loop: Vec<(Py<PyAny>, Vec<WakeEntry>)> = Vec::new();
+        let mut push_for_loop = |loop_obj: Py<PyAny>, entry: WakeEntry| {
+            let loop_ptr = loop_obj.as_ptr();
+            if let Some((_, entries)) = by_loop.iter_mut().find(|(lp, _)| lp.as_ptr() == loop_ptr) {
+                entries.push(entry);
+            } else {
+                by_loop.push((loop_obj, vec![entry]));
             }
+        };
+        for waiter in wake_ok {
+            push_for_loop(
+                waiter.loop_obj,
+                WakeEntry::Credit {
+                    future: waiter.future,
+                    closed: false,
+                },
+            );
         }
-    }
-
-    fn schedule_disconnect_callbacks(py: Python<'_>, cbs: Vec<DisconnectCallback>) {
-        for item in cbs {
-            if let Ok(cb) = Py::new(
-                py,
-                StreamDisconnectCallback {
+        for waiter in wake_closed {
+            push_for_loop(
+                waiter.loop_obj,
+                WakeEntry::Credit {
+                    future: waiter.future,
+                    closed: true,
+                },
+            );
+        }
+        for item in cancel_cbs {
+            push_for_loop(
+                item.loop_obj,
+                WakeEntry::Disconnect {
                     target: item.target,
                     cancel_task: item.cancel_task,
                 },
+            );
+        }
+        for (loop_obj, entries) in by_loop {
+            if let Ok(cb) = Py::new(
+                py,
+                StreamBatchWakeCallback {
+                    entries: Mutex::new(entries),
+                },
             ) {
-                let _ = item
-                    .loop_obj
+                let _ = loop_obj
                     .bind(py)
                     .call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,));
             }
@@ -223,7 +300,13 @@ pub(crate) mod closed_streams {
                             }
                         };
                         if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
-                            dispatch_control_wakeups(wake_ok, wake_closed, cancel_cbs, notify_cv);
+                            dispatch_control_wakeups(
+                                None,
+                                wake_ok,
+                                wake_closed,
+                                cancel_cbs,
+                                notify_cv,
+                            );
                         }
                         if ring_pair.prepare_control_sleep() {
                             let _ = ring_pair.control_notifier.wait(-1);
@@ -279,6 +362,7 @@ pub(crate) mod closed_streams {
     }
 
     fn dispatch_control_wakeups(
+        py: Option<Python<'_>>,
         wake_ok: Vec<AsyncWaiter>,
         wake_closed: Vec<AsyncWaiter>,
         cancel_cbs: Vec<DisconnectCallback>,
@@ -288,21 +372,26 @@ pub(crate) mod closed_streams {
             CREDIT_CV.notify_all();
         }
         if !wake_ok.is_empty() || !wake_closed.is_empty() || !cancel_cbs.is_empty() {
-            Python::attach(|py| {
-                schedule_credit_waiters(py, wake_ok, false);
-                schedule_credit_waiters(py, wake_closed, true);
-                schedule_disconnect_callbacks(py, cancel_cbs);
-            });
+            if let Some(py) = py {
+                schedule_batched_wakeups(py, wake_ok, wake_closed, cancel_cbs);
+            } else {
+                Python::attach(|py| {
+                    schedule_batched_wakeups(py, wake_ok, wake_closed, cancel_cbs);
+                });
+            }
         }
     }
 
-    fn drain_ring_control_now() {
+    fn drain_ring_control_now(py: Option<Python<'_>>) {
         let Some(transport) = SHM_TRANSPORT.get() else {
             return;
         };
         let Backend::SharedMemory(rp) = transport.backend() else {
             return;
         };
+        if rp.closed_streams.is_empty() && rp.stream_credits.is_empty() {
+            return;
+        }
         let wakeups = {
             let _drain_guard = CONTROL_DRAIN_LOCK
                 .lock()
@@ -318,7 +407,7 @@ pub(crate) mod closed_streams {
             }
         };
         if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
-            dispatch_control_wakeups(wake_ok, wake_closed, cancel_cbs, notify_cv);
+            dispatch_control_wakeups(py, wake_ok, wake_closed, cancel_cbs, notify_cv);
         }
     }
 
@@ -354,7 +443,7 @@ pub(crate) mod closed_streams {
 
     /// Register an async task for credit backpressure and immediate disconnect cancellation.
     pub(crate) fn register_async_stream(
-        _py: Python<'_>,
+        py: Python<'_>,
         request_id: u64,
         loop_obj: &Bound<'_, PyAny>,
         task_obj: Option<&Bound<'_, PyAny>>,
@@ -362,7 +451,7 @@ pub(crate) mod closed_streams {
         if SHM_TRANSPORT.get().is_none() {
             return Ok(());
         }
-        drain_ring_control_now();
+        drain_ring_control_now(Some(py));
         let initial = initial_stream_credit();
         let mut st = state_lock();
         if st.early_closed.contains(&request_id)
@@ -398,7 +487,7 @@ pub(crate) mod closed_streams {
         if SHM_TRANSPORT.get().is_none() {
             return Ok(());
         }
-        drain_ring_control_now();
+        drain_ring_control_now(Some(py));
         let initial = initial_stream_credit();
         let mut st = state_lock();
         if st.early_closed.contains(&request_id)
@@ -435,7 +524,7 @@ pub(crate) mod closed_streams {
         if SHM_TRANSPORT.get().is_none() {
             return Ok(None);
         }
-        drain_ring_control_now();
+        drain_ring_control_now(Some(py));
         let initial = initial_stream_credit();
         let mut st = state_lock();
         if st.early_closed.contains(&request_id) {
@@ -591,7 +680,7 @@ pub(crate) mod closed_streams {
     /// Whether the client of response stream `request_id` went away.
     pub(crate) fn stream_closed(request_id: u64) -> bool {
         if SHM_TRANSPORT.get().is_some() {
-            drain_ring_control_now();
+            drain_ring_control_now(None);
             return reported_closed(request_id);
         }
         let Some(bridge) = BatchBridge::get() else {
@@ -922,13 +1011,14 @@ fn submit_shm_stream_frames_on_transport(
     }
     let mut aborted_closed = false;
     let mut terminal_sent = false;
+    let mut pending_notification = false;
     for frame in frames {
         if aborted_closed {
             break;
         }
         let frame_is_control = request_id == PUBSUB_STREAM_ID
             || (frame.flags & (FLAG_SSE_PUBLISH | FLAG_SSE_ATTACH)) != 0;
-        for_each_stream_chunk(
+        let frame_res = for_each_stream_chunk(
             frame.flags,
             frame.headers_raw,
             frame.body,
@@ -937,19 +1027,22 @@ fn submit_shm_stream_frames_on_transport(
                 if aborted_closed {
                     return Ok(());
                 }
-                if !frame_is_control
-                    && !chunk_body.is_empty()
-                    && !closed_streams::consume_credit_blocking(request_id)
-                {
-                    closed_streams::forget_entry_keeping_closed(request_id);
-                    aborted_closed = true;
-                    return Ok(());
+                if !frame_is_control && !chunk_body.is_empty() {
+                    if pending_notification {
+                        let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
+                        flush_shm_response_notification(transport, &mut pending_notification)
+                            .map_err(|e| (true, e))?;
+                    }
+                    if !closed_streams::consume_credit_blocking(request_id) {
+                        closed_streams::forget_entry_keeping_closed(request_id);
+                        aborted_closed = true;
+                        return Ok(());
+                    }
                 }
                 let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
-                let mut pending = false;
                 send_shm_stream_frame_detached(
                     transport,
-                    &mut pending,
+                    &mut pending_notification,
                     request_id,
                     status,
                     chunk_flags,
@@ -957,13 +1050,24 @@ fn submit_shm_stream_frames_on_transport(
                     chunk_body,
                 )
                 .map_err(|e| (false, e))?;
-                flush_shm_response_notification(transport, &mut pending).map_err(|e| (true, e))?;
                 if !frame_is_control && (chunk_flags & (FLAG_FINAL | FLAG_ERROR)) != 0 {
                     terminal_sent = true;
                 }
                 Ok(())
             },
-        )?;
+        );
+        if let Err(err) = frame_res {
+            if pending_notification {
+                let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
+                let _ = flush_shm_response_notification(transport, &mut pending_notification);
+            }
+            return Err(err);
+        }
+    }
+    if pending_notification {
+        let _shm_guard = SHM_RESPONSE_LOCK.acquire_detached();
+        flush_shm_response_notification(transport, &mut pending_notification)
+            .map_err(|e| (true, e))?;
     }
     if aborted_closed {
         return Ok(StreamDelivery::Closed);

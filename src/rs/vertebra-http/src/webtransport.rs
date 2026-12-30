@@ -2,7 +2,7 @@
 //! quarter-stream-ID datagram framing (`draft-ietf-webtrans-http3` / RFC 9297).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -12,7 +12,7 @@ use h3::quic::{
 };
 use h3::stream::BufRecvStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
 /// HTTP/3 frame type for a WebTransport bidirectional stream (`0x41`).
 pub const WEBTRANSPORT_BI_STREAM_TYPE: u64 = 0x41;
@@ -30,6 +30,7 @@ pub const DEFAULT_UNI_CHANNEL_CAPACITY: usize = 64;
 pub const DEFAULT_DATAGRAM_CHANNEL_CAPACITY: usize = 256;
 
 const QUIC_VARINT_MAX: u64 = (1u64 << 62) - 1;
+const NO_PENDING_CODE: u64 = u64::MAX;
 
 type WtBidiStream = h3_quinn::BidiStream<Bytes>;
 type WtBidiSendStream = BufRecvStream<<WtBidiStream as H3BidiStream<Bytes>>::SendStream, Bytes>;
@@ -38,100 +39,288 @@ pub(crate) type WtUniRecvStream = BufRecvStream<h3_quinn::RecvStream, Bytes>;
 pub(crate) type WtUniSendStream = BufRecvStream<h3_quinn::SendStream<Bytes>, Bytes>;
 pub(crate) type CloseCommand = (u32, String, oneshot::Sender<()>);
 
-enum WtSendInner {
+pub(crate) enum WtSendInner {
     Bidi(WtBidiSendStream),
     Uni(WtUniSendStream),
 }
 
-enum WtRecvInner {
+pub(crate) enum WtRecvInner {
     Bidi(WtBidiRecvStream),
     Uni(WtUniRecvStream),
 }
 
-pub(crate) struct WtSendHalf(AsyncMutex<WtSendInner>);
+pub(crate) trait WtResettable {
+    fn reset_stream(&mut self, error_code: u64);
+}
 
-impl WtSendHalf {
-    fn bidi(inner: WtBidiSendStream) -> Self {
-        Self(AsyncMutex::new(WtSendInner::Bidi(inner)))
-    }
+pub(crate) trait WtStoppable {
+    fn stop_sending_stream(&mut self, error_code: u64);
+}
 
-    fn uni(inner: WtUniSendStream) -> Self {
-        Self(AsyncMutex::new(WtSendInner::Uni(inner)))
-    }
-
-    pub(crate) async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
-        let mut guard = self.0.lock().await;
-        match &mut *guard {
-            WtSendInner::Bidi(s) => s.write_all(data).await,
-            WtSendInner::Uni(s) => s.write_all(data).await,
-        }
-        .map_err(|e| WebTransportError::Stream(e.to_string()))
-    }
-
-    pub(crate) async fn finish(&self) -> Result<(), WebTransportError> {
-        let mut guard = self.0.lock().await;
-        match &mut *guard {
-            WtSendInner::Bidi(s) => s.shutdown().await,
-            WtSendInner::Uni(s) => s.shutdown().await,
-        }
-        .map_err(|e| WebTransportError::Stream(e.to_string()))
-    }
-
-    pub(crate) async fn reset(&self, error_code: u64) {
-        let mut guard = self.0.lock().await;
-        match &mut *guard {
+impl WtResettable for WtSendInner {
+    fn reset_stream(&mut self, error_code: u64) {
+        match self {
             WtSendInner::Bidi(s) => H3SendStream::reset(s, error_code),
             WtSendInner::Uni(s) => H3SendStream::reset(s, error_code),
         }
     }
+}
 
-    fn try_reset(&self, error_code: u64) {
-        if let Ok(mut guard) = self.0.try_lock() {
-            match &mut *guard {
-                WtSendInner::Bidi(s) => H3SendStream::reset(s, error_code),
-                WtSendInner::Uni(s) => H3SendStream::reset(s, error_code),
-            }
+impl WtStoppable for WtRecvInner {
+    fn stop_sending_stream(&mut self, error_code: u64) {
+        match self {
+            WtRecvInner::Bidi(r) => H3RecvStream::stop_sending(r, error_code),
+            WtRecvInner::Uni(r) => H3RecvStream::stop_sending(r, error_code),
         }
     }
 }
 
-pub(crate) struct WtRecvHalf(AsyncMutex<WtRecvInner>);
+pub(crate) struct WtSendHalf<S = WtSendInner> {
+    inner: AsyncMutex<S>,
+    pending_reset: AtomicU64,
+    reset_notify: Notify,
+}
 
-impl WtRecvHalf {
+impl<S: WtResettable> WtSendHalf<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner: AsyncMutex::new(inner),
+            pending_reset: AtomicU64::new(NO_PENDING_CODE),
+            reset_notify: Notify::new(),
+        }
+    }
+
+    fn take_pending_reset(&self) -> Option<u64> {
+        let code = self.pending_reset.swap(NO_PENDING_CODE, Ordering::AcqRel);
+        (code != NO_PENDING_CODE).then_some(code)
+    }
+
+    pub(crate) async fn reset(&self, error_code: u64) {
+        let mut guard = self.inner.lock().await;
+        let code = self.take_pending_reset().unwrap_or(error_code);
+        guard.reset_stream(code);
+    }
+
+    fn try_reset(&self, error_code: u64) {
+        let code = error_code.min(QUIC_VARINT_MAX);
+        let _ = self.pending_reset.compare_exchange(
+            NO_PENDING_CODE,
+            code,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        self.reset_notify.notify_waiters();
+        if let Ok(mut guard) = self.inner.try_lock()
+            && let Some(pending) = self.take_pending_reset()
+        {
+            guard.reset_stream(pending);
+        }
+    }
+
+    #[cfg(test)]
+    async fn flush_pending_reset(&self) {
+        let mut guard = self.inner.lock().await;
+        if let Some(pending) = self.take_pending_reset() {
+            guard.reset_stream(pending);
+        }
+    }
+}
+
+impl WtSendHalf<WtSendInner> {
+    fn bidi(inner: WtBidiSendStream) -> Self {
+        Self::new(WtSendInner::Bidi(inner))
+    }
+
+    fn uni(inner: WtUniSendStream) -> Self {
+        Self::new(WtSendInner::Uni(inner))
+    }
+
+    pub(crate) async fn send(&self, data: &[u8]) -> Result<(), WebTransportError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        let notified = self.reset_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        let res = tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if let Some(code) = self.take_pending_reset() {
+                    guard.reset_stream(code);
+                    return Err(WebTransportError::Stream(format!(
+                        "stream reset with code {code}"
+                    )));
+                }
+                Ok(())
+            }
+            res = async {
+                match &mut *guard {
+                    WtSendInner::Bidi(s) => s.write_all(data).await,
+                    WtSendInner::Uni(s) => s.write_all(data).await,
+                }
+            } => res.map_err(|e| WebTransportError::Stream(e.to_string())),
+        };
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        res
+    }
+
+    pub(crate) async fn finish(&self) -> Result<(), WebTransportError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        let notified = self.reset_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        let res = tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if let Some(code) = self.take_pending_reset() {
+                    guard.reset_stream(code);
+                    return Err(WebTransportError::Stream(format!(
+                        "stream reset with code {code}"
+                    )));
+                }
+                Ok(())
+            }
+            res = async {
+                match &mut *guard {
+                    WtSendInner::Bidi(s) => s.shutdown().await,
+                    WtSendInner::Uni(s) => s.shutdown().await,
+                }
+            } => res.map_err(|e| WebTransportError::Stream(e.to_string())),
+        };
+        if let Some(code) = self.take_pending_reset() {
+            guard.reset_stream(code);
+            return Err(WebTransportError::Stream(format!(
+                "stream reset with code {code}"
+            )));
+        }
+        res
+    }
+}
+
+pub(crate) struct WtRecvHalf<R = WtRecvInner> {
+    inner: AsyncMutex<R>,
+    pending_stop: AtomicU64,
+    stop_notify: Notify,
+}
+
+impl<R: WtStoppable> WtRecvHalf<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner: AsyncMutex::new(inner),
+            pending_stop: AtomicU64::new(NO_PENDING_CODE),
+            stop_notify: Notify::new(),
+        }
+    }
+
+    fn take_pending_stop(&self) -> Option<u64> {
+        let code = self.pending_stop.swap(NO_PENDING_CODE, Ordering::AcqRel);
+        (code != NO_PENDING_CODE).then_some(code)
+    }
+
+    pub(crate) async fn stop_sending(&self, error_code: u64) {
+        let mut guard = self.inner.lock().await;
+        let code = self.take_pending_stop().unwrap_or(error_code);
+        guard.stop_sending_stream(code);
+    }
+
+    fn try_stop_sending(&self, error_code: u64) {
+        let code = error_code.min(QUIC_VARINT_MAX);
+        let _ = self.pending_stop.compare_exchange(
+            NO_PENDING_CODE,
+            code,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+        self.stop_notify.notify_waiters();
+        if let Ok(mut guard) = self.inner.try_lock()
+            && let Some(pending) = self.take_pending_stop()
+        {
+            guard.stop_sending_stream(pending);
+        }
+    }
+
+    #[cfg(test)]
+    async fn flush_pending_stop(&self) {
+        let mut guard = self.inner.lock().await;
+        if let Some(pending) = self.take_pending_stop() {
+            guard.stop_sending_stream(pending);
+        }
+    }
+}
+
+impl WtRecvHalf<WtRecvInner> {
     fn bidi(inner: WtBidiRecvStream) -> Self {
-        Self(AsyncMutex::new(WtRecvInner::Bidi(inner)))
+        Self::new(WtRecvInner::Bidi(inner))
     }
 
     fn uni(inner: WtUniRecvStream) -> Self {
-        Self(AsyncMutex::new(WtRecvInner::Uni(inner)))
+        Self::new(WtRecvInner::Uni(inner))
     }
 
     pub(crate) async fn recv(&self, max_bytes: usize) -> Result<Bytes, WebTransportError> {
         if max_bytes == 0 {
             return Ok(Bytes::new());
         }
-        let mut guard = self.0.lock().await;
-        match &mut *guard {
-            WtRecvInner::Bidi(r) => recv_bounded(r, max_bytes).await,
-            WtRecvInner::Uni(r) => recv_bounded(r, max_bytes).await,
+        let mut guard = self.inner.lock().await;
+        if let Some(code) = self.take_pending_stop() {
+            guard.stop_sending_stream(code);
+            return Ok(Bytes::new());
         }
-    }
-
-    pub(crate) async fn stop_sending(&self, error_code: u64) {
-        let mut guard = self.0.lock().await;
-        match &mut *guard {
-            WtRecvInner::Bidi(r) => H3RecvStream::stop_sending(r, error_code),
-            WtRecvInner::Uni(r) => H3RecvStream::stop_sending(r, error_code),
+        let notified = self.stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(code) = self.take_pending_stop() {
+            guard.stop_sending_stream(code);
+            return Ok(Bytes::new());
         }
-    }
-
-    fn try_stop_sending(&self, error_code: u64) {
-        if let Ok(mut guard) = self.0.try_lock() {
-            match &mut *guard {
-                WtRecvInner::Bidi(r) => H3RecvStream::stop_sending(r, error_code),
-                WtRecvInner::Uni(r) => H3RecvStream::stop_sending(r, error_code),
+        let res = tokio::select! {
+            biased;
+            _ = &mut notified => {
+                if let Some(code) = self.take_pending_stop() {
+                    guard.stop_sending_stream(code);
+                    return Ok(Bytes::new());
+                }
+                Ok(Bytes::new())
             }
+            res = async {
+                match &mut *guard {
+                    WtRecvInner::Bidi(r) => recv_bounded(r, max_bytes).await,
+                    WtRecvInner::Uni(r) => recv_bounded(r, max_bytes).await,
+                }
+            } => res,
+        };
+        if let Some(code) = self.take_pending_stop() {
+            guard.stop_sending_stream(code);
+            return Ok(Bytes::new());
         }
+        res
     }
 }
 
@@ -797,5 +986,51 @@ mod tests {
             recv_bounded(&mut reader, 128 * 1024).await.unwrap(),
             Bytes::new()
         );
+    }
+
+    #[derive(Default)]
+    struct MockControl {
+        codes: Vec<u64>,
+    }
+
+    impl WtResettable for MockControl {
+        fn reset_stream(&mut self, error_code: u64) {
+            self.codes.push(error_code);
+        }
+    }
+
+    impl WtStoppable for MockControl {
+        fn stop_sending_stream(&mut self, error_code: u64) {
+            self.codes.push(error_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn contested_try_reset_and_try_stop_sending_are_not_dropped() {
+        let send = WtSendHalf::new(MockControl::default());
+        let guard = send.inner.lock().await;
+        send.try_reset(42);
+        send.try_reset(99);
+        assert!(guard.codes.is_empty());
+        drop(guard);
+
+        send.flush_pending_reset().await;
+        assert_eq!(send.inner.lock().await.codes, vec![42]);
+
+        send.try_reset(7);
+        assert_eq!(send.inner.lock().await.codes, vec![42, 7]);
+
+        let recv = WtRecvHalf::new(MockControl::default());
+        let guard = recv.inner.lock().await;
+        recv.try_stop_sending(11);
+        recv.try_stop_sending(22);
+        assert!(guard.codes.is_empty());
+        drop(guard);
+
+        recv.flush_pending_stop().await;
+        assert_eq!(recv.inner.lock().await.codes, vec![11]);
+
+        recv.try_stop_sending(5);
+        assert_eq!(recv.inner.lock().await.codes, vec![11, 5]);
     }
 }

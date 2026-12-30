@@ -28,7 +28,7 @@ use vertebra_core::transport::iter_raw_headers;
 use crate::batcher::{PendingRequest, http_version_tag};
 use crate::body::{HttpResponse, PendingResponse, full_body};
 use crate::dispatcher::DispatchBackend;
-use crate::response::{CorrelationCancelGuard, encode_response_headers};
+use crate::response::CorrelationCancelGuard;
 use crate::routing::WEBSOCKET_HANDLER_ID;
 use crate::server::ServerState;
 use crate::ws_mount::{
@@ -130,19 +130,18 @@ fn encode_close_body(conn_id: u64, code: u16, reason: &str) -> Bytes {
 }
 
 fn encode_request_headers_for_ws(headers: &HeaderMap, uri: &http::Uri) -> Bytes {
-    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(headers.len() + 1);
-    let mut has_host = false;
-    for (name, value) in headers {
-        let key = name.as_str().as_bytes();
-        if key.eq_ignore_ascii_case(b"host") {
-            has_host = true;
-        }
-        pairs.push((key.to_vec(), value.as_bytes().to_vec()));
-    }
-    if !has_host && let Some(authority) = uri.authority() {
-        pairs.push((b"host".to_vec(), authority.as_str().as_bytes().to_vec()));
-    }
-    encode_response_headers(&pairs)
+    let host_fallback = (!headers.contains_key(header::HOST))
+        .then(|| {
+            uri.authority()
+                .map(|authority| (b"host".as_slice(), authority.as_str().as_bytes()))
+        })
+        .flatten();
+    Bytes::from(vertebra_core::transport::encode_headers_compact_iter(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes()))
+            .chain(host_fallback),
+    ))
 }
 
 fn decode_accept_headers(headers_raw: &[u8]) -> (Option<String>, Vec<(String, String)>) {

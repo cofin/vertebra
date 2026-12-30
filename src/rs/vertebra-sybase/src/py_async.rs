@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use vertebra_db::py_async::{TaskAwaitable, WireResult, raw_status, spawn_rust_db_task_with_attr};
 use vertebra_db::wire_encode::WireQuery;
 
+use crate::SYBASE_COMPLETION_DRAINER_ATTR;
 use crate::client::SybaseClient;
 use crate::config::SybaseIsolationLevel;
 use crate::cursor_async::AsyncSybaseCursor;
@@ -17,7 +18,6 @@ use crate::py_sync::{
     result_to_py_rows_and_cols, result_to_py_value, shm_part_to_py_arrow_cursor,
     shm_parts_to_py_arrow_list,
 };
-use crate::runtime::SYBASE_COMPLETION_DRAINER_ATTR;
 
 /// Asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra.db.adapters.sybase._native.AsyncSybaseClient`).
 #[pyclass(

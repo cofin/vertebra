@@ -8,7 +8,7 @@ use pyo3::types::PyString;
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, iter_raw_headers};
 
-use crate::headers::Headers;
+use crate::headers::{Headers, format_socket_addr_py, wire_str};
 use crate::request::SyntheticRequest;
 use crate::request::{intern_http_method, intern_http_version};
 
@@ -70,7 +70,48 @@ pub(crate) struct RsgiServerMeta {
     pub(crate) client_override: Option<Box<str>>,
 }
 
+static DEFAULT_HTTP_META: OnceLock<Arc<RsgiServerMeta>> = OnceLock::new();
+static DEFAULT_HTTPS_META: OnceLock<Arc<RsgiServerMeta>> = OnceLock::new();
+
 impl RsgiServerMeta {
+    #[inline]
+    fn shared_default(
+        proto: &str,
+        scheme: &str,
+        server: &str,
+        client: &str,
+        root_path: &str,
+    ) -> Option<Arc<Self>> {
+        if proto == "http"
+            && server == "127.0.0.1:8000"
+            && client == "127.0.0.1:0"
+            && root_path.trim_end_matches('/').is_empty()
+        {
+            return match scheme {
+                "http" => Some(Arc::clone(DEFAULT_HTTP_META.get_or_init(|| {
+                    Arc::new(Self::new(
+                        "http",
+                        "http",
+                        "127.0.0.1:8000",
+                        "127.0.0.1:0",
+                        "",
+                    ))
+                }))),
+                "https" => Some(Arc::clone(DEFAULT_HTTPS_META.get_or_init(|| {
+                    Arc::new(Self::new(
+                        "http",
+                        "https",
+                        "127.0.0.1:8000",
+                        "127.0.0.1:0",
+                        "",
+                    ))
+                }))),
+                _ => None,
+            };
+        }
+        None
+    }
+
     pub(crate) fn new(
         proto: &str,
         scheme: &str,
@@ -139,13 +180,13 @@ impl RsgiScope {
         client: &str,
         root_path: &str,
     ) -> Self {
-        Self::from_batch_with_meta(
-            batch,
-            index,
-            Arc::new(RsgiServerMeta::new(
-                proto, scheme, server, client, root_path,
-            )),
-        )
+        let meta = RsgiServerMeta::shared_default(proto, scheme, server, client, root_path)
+            .unwrap_or_else(|| {
+                Arc::new(RsgiServerMeta::new(
+                    proto, scheme, server, client, root_path,
+                ))
+            });
+        Self::from_batch_with_meta(batch, index, meta)
     }
 
     #[inline]
@@ -252,12 +293,12 @@ impl RsgiScope {
     }
 
     #[getter]
-    pub fn client<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+    pub fn client<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         match &self.meta.client_override {
-            Some(s) => PyString::new(py, s),
+            Some(s) => wire_str(py, s.as_bytes()),
             None => match self.batch.peer_addr(self.index) {
-                Some(addr) => PyString::new(py, &addr.to_string()),
-                None => pyo3::intern!(py, "127.0.0.1:0").clone(),
+                Some(addr) => format_socket_addr_py(py, addr),
+                None => Ok(pyo3::intern!(py, "127.0.0.1:0").clone()),
             },
         }
     }
@@ -282,29 +323,29 @@ impl RsgiScope {
     }
 
     #[getter]
-    pub fn path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+    pub fn path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let stripped = self.stripped_path();
-        if stripped == "/" {
-            pyo3::intern!(py, "/").clone()
-        } else {
-            PyString::new(py, stripped)
+        match stripped {
+            "" => Ok(pyo3::intern!(py, "").clone()),
+            "/" => Ok(pyo3::intern!(py, "/").clone()),
+            _ => wire_str(py, stripped.as_bytes()),
         }
     }
 
     #[getter]
-    pub fn root_path<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
-        if self.meta.root_path.is_empty() {
-            pyo3::intern!(py, "").clone()
-        } else {
-            PyString::new(py, &self.meta.root_path)
+    pub fn root_path<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        match self.meta.root_path.as_ref() {
+            "" => Ok(pyo3::intern!(py, "").clone()),
+            "/" => Ok(pyo3::intern!(py, "/").clone()),
+            root => wire_str(py, root.as_bytes()),
         }
     }
 
     #[getter]
-    pub fn query_string<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+    pub fn query_string<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         match self.batch.query(self.index) {
-            None | Some("") => pyo3::intern!(py, "").clone(),
-            Some(q) => PyString::new(py, q),
+            None | Some("") => Ok(pyo3::intern!(py, "").clone()),
+            Some(q) => wire_str(py, q.as_bytes()),
         }
     }
 
