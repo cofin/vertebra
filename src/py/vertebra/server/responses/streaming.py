@@ -30,7 +30,6 @@ from vertebra._vertebra import (
     submit_topic_subscription,
 )
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
-from vertebra.db.arrow import ArrowCursor
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     apply_direct_before_send_async,
@@ -40,17 +39,19 @@ from vertebra.server.dispatch.exceptions import (
 from vertebra.server.offload import _PENDING_STREAM
 from vertebra.server.responses.background import _apply_background_overrides, _notify_direct_submit_async
 from vertebra.server.responses.media import (
+    _is_arrow_cursor,
     _is_background_response,
+    _is_streaming_storage_response,
     _is_valid_response_headers,
     _normalize_header_pairs,
     _to_str_header_pairs,
 )
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.storage.streaming import StreamingStorageResponse
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.exceptions import _AsyncErrorStub
+    from vertebra.storage.streaming import StreamingStorageResponse
 
 __all__ = (
     "PendingStream",
@@ -85,8 +86,8 @@ class PendingStream:
     __slots__ = ("_entries", "_hook_contexts", "background_tasks")
 
     def __init__(self) -> None:
-        self._entries: list[tuple[Response, Any, int]] = []
-        self._hook_contexts: dict[int, list[tuple[ExceptionDispatchContext, Any]]] = {}
+        self._entries: list[tuple[Response, Any, int]] | None = None
+        self._hook_contexts: dict[int, list[tuple[ExceptionDispatchContext, Any]]] | None = None
         self.background_tasks: list[Any] = []
 
     @classmethod
@@ -105,16 +106,20 @@ class PendingStream:
 
     def checkpoint(self) -> int:
         """Return the current entry depth so a nested layer can scope matching and abandonment."""
-        return len(self._entries)
+        return len(self._entries) if self._entries is not None else 0
 
     def has_entries(self, *, since: int = 0) -> bool:
         """Return True when one or more pending streams were registered at or after ``since``."""
-        return len(self._entries) > since
+        return self._entries is not None and len(self._entries) > since
 
     def mark(self, raw: Any, response: Response, *, status_code: int | None = None) -> Response:
         """Stamp ``response`` with this entry's sentinel marker, record ``raw``, and return ``response``."""
         self._stamp_marker(response, response)
-        self._entries.append((response, raw, response.status if status_code is None else status_code))
+        entry = (response, raw, response.status if status_code is None else status_code)
+        if self._entries is None:
+            self._entries = [entry]
+        else:
+            self._entries.append(entry)
         return response
 
     def register_special(
@@ -150,22 +155,28 @@ class PendingStream:
 
     def ensure_marker(self, response: Response, *, since: int = 0) -> None:
         """Ensure ``response`` carries the latest sentinel marker registered at or after ``since``."""
-        if len(self._entries) <= since:
+        entries = self._entries
+        if entries is None or len(entries) <= since:
             return
-        self._stamp_marker(response, self._entries[-1][0])
+        self._stamp_marker(response, entries[-1][0])
 
     def matches(self, response: Any, *, since: int = 0) -> bool:
         """Return True when ``response`` continues the latest pending stream registered at or after ``since``."""
-        if len(self._entries) <= since:
+        entries = self._entries
+        if entries is None or len(entries) <= since:
             return False
-        return self._is_continuation(response, self._entries[-1][0])
+        return self._is_continuation(response, entries[-1][0])
 
     def record_hook_context(self, ctx: ExceptionDispatchContext, request: Any, *, since: int = 0) -> None:
         """Associate ``(ctx, request)`` whose direct header hooks ran with the latest pending sentinel."""
-        if not ctx.before_send or len(self._entries) <= since:
+        entries = self._entries
+        if not ctx.before_send or entries is None or len(entries) <= since:
             return
-        sentinel_resp = self._entries[-1][0]
-        self._hook_contexts.setdefault(id(sentinel_resp), []).append((ctx, request))
+        sentinel_resp = entries[-1][0]
+        if self._hook_contexts is None:
+            self._hook_contexts = {id(sentinel_resp): [(ctx, request)]}
+        else:
+            self._hook_contexts.setdefault(id(sentinel_resp), []).append((ctx, request))
 
     async def claim_for_dispatch(
         self,
@@ -174,12 +185,13 @@ class PendingStream:
         since: int = 0,
     ) -> tuple[Any, list[tuple[ExceptionDispatchContext, Any]]] | None:
         """Claim a matching pending stream for direct dispatch, closing any earlier unused streams."""
-        if not self.matches(response, since=since):
+        entries = self._entries
+        if entries is None or len(entries) <= since or not self._is_continuation(response, entries[-1][0]):
             return None
-        sentinel_resp, special_raw, _status = self._entries.pop()
-        if len(self._entries) > since:
+        sentinel_resp, special_raw, _status = entries.pop()
+        if len(entries) > since:
             await self.abandon(since=since, status_code=response.status)
-        hook_entries = self._hook_contexts.pop(id(sentinel_resp), [])
+        hook_entries = self._hook_contexts.pop(id(sentinel_resp), []) if self._hook_contexts is not None else []
         merged = _merge_special_response_headers(
             special_raw,
             status_code=response.status,
@@ -225,16 +237,17 @@ class PendingStream:
             merged, _hook_entries = claimed
             return merged
         status_code = self.status_code_for(response)
-        if len(self._entries) > since:
+        if self._entries is not None and len(self._entries) > since:
             await self.abandon(since=since, status_code=status_code)
         return self.strip_marker(response)
 
     async def close_streams(self, *, since: int = 0) -> list[Response]:
         """Close all pending stream iterables at or after ``since`` and return their sentinels."""
-        if len(self._entries) <= since:
+        entries = self._entries
+        if entries is None or len(entries) <= since:
             return []
-        abandoned = self._entries[since:]
-        del self._entries[since:]
+        abandoned = entries[since:]
+        del entries[since:]
         sentinels: list[Response] = []
         for sentinel_resp, special_raw, _status in abandoned:
             await self._close_stream(special_raw)
@@ -250,9 +263,12 @@ class PendingStream:
         already_finalized_req: Any = None,
     ) -> None:
         """Invoke ``on_direct_submit`` completion hooks for abandoned sentinels not yet finalized."""
+        hook_contexts = self._hook_contexts
+        if hook_contexts is None:
+            return
         already_hooks = set(already_finalized_ctx.before_send) if already_finalized_ctx is not None else set()
         for sentinel_resp in sentinels:
-            entries = self._hook_contexts.pop(id(sentinel_resp), [])
+            entries = hook_contexts.pop(id(sentinel_resp), [])
             for hook_ctx, hook_req in entries:
                 if already_finalized_req is not None and hook_req is already_finalized_req and already_hooks:
                     remaining_hooks = tuple(h for h in hook_ctx.before_send if h not in already_hooks)
@@ -374,10 +390,10 @@ class _BoundDirectErrorHook:
             on_error(self._request, exc)
 
 
-def _is_async_storage_response(raw: Any) -> TypeGuard[StreamingStorageResponse]:
+def _is_async_storage_response(raw: Any) -> TypeGuard["StreamingStorageResponse"]:
     """Return True when raw is a StreamingStorageResponse backed by an unloaded AsyncObjectStore."""
     return (
-        isinstance(raw, StreamingStorageResponse)
+        _is_streaming_storage_response(raw)
         and raw.data is None
         and raw.store is not None
         and type(raw.store).__name__ == "AsyncObjectStore"
@@ -418,21 +434,24 @@ def _extract_streaming_response(
         if _is_response_tuple(raw) and _is_stream_body(raw[2]):
             return raw[0], _normalize_header_pairs(raw[1]), raw[2]
         return None
-    if not isinstance(
-        raw,
-        bytes
-        | bytearray
-        | memoryview
-        | str
-        | Mapping
-        | Sequence
-        | msgspec.Struct
-        | Response
-        | ArrowCursor
-        | RustArrowCursor
-        | RawJsonResponse
-        | RawMsgPackResponse,
-    ) and not dataclasses.is_dataclass(raw):
+    if (
+        not isinstance(
+            raw,
+            bytes
+            | bytearray
+            | memoryview
+            | str
+            | Mapping
+            | Sequence
+            | msgspec.Struct
+            | Response
+            | RustArrowCursor
+            | RawJsonResponse
+            | RawMsgPackResponse,
+        )
+        and not _is_arrow_cursor(raw)
+        and not dataclasses.is_dataclass(raw)
+    ):
         raw_status = getattr(raw, "status_code", None)
         if raw_status is None:
             raw_status = getattr(raw, "status", None)
@@ -831,7 +850,7 @@ async def _submit_topic_with_async_direct_hooks(
 
 
 async def _submit_async_storage_response(
-    resp: StreamingStorageResponse,
+    resp: "StreamingStorageResponse",
     request_id: int,
     submit: Callable[[Any], None],
     *,

@@ -1,16 +1,18 @@
 """Runtime DI context with Litestar 3.0 parity, predecessor-keyed caching, and LIFO teardown."""
 
 import asyncio
+import atexit
+import concurrent.futures
 import contextlib
 import contextvars
 import functools
 import inspect
 import logging
+import queue
 import sys
 import threading
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, TypeVar, cast, overload
 
@@ -72,7 +74,7 @@ _LOCK_INIT_GUARDS: Final[tuple[threading.Lock, ...]] = tuple(threading.Lock() fo
 class PreparedDIContext:
     """Pre-validated factory spawning ``DIContext`` instances with zero repeated scope checks."""
 
-    __slots__ = ("_default_parent", "_scope_index", "registry", "scope")
+    __slots__ = ("_default_parent", "_default_parent_registry", "_scope_index", "registry", "scope")
 
     registry: DIRegistry
     scope: str
@@ -126,6 +128,9 @@ class PreparedDIContext:
         self.scope = resolved_scope
         self._scope_index: int = scope_index
         self._default_parent: DIContext | None = parent if isinstance(parent, DIContext) else None
+        self._default_parent_registry: DIRegistry | None = (
+            self._default_parent._registry if self._default_parent is not None else None
+        )
 
     @property
     def scope_index(self) -> int:
@@ -220,15 +225,53 @@ class DIContext:
     ) -> None:
         """Initialize a scoped runtime context, validating against ``prepared`` when supplied."""
         if prepared is None:
-            prepared = PreparedDIContext(registry, scope, parent)
-            resolved_registry = prepared.registry
-            resolved_scope = prepared.scope
-            resolved_index = prepared._scope_index if scope_index is None else scope_index
+            registry.freeze()
+            resolved_registry = registry
+            scopes = resolved_registry.scopes
+            if parent is not None and scopes != parent._registry.scopes:
+                msg = (
+                    f"Cannot nest a context resolving through registry {resolved_registry.name!r} inside {parent!r}: "
+                    f"{resolved_registry.name!r} declares scopes {_format_scope_chain(scopes)}, but "
+                    f"{parent._registry.name!r} declares {_format_scope_chain(parent._registry.scopes)}."
+                )
+                raise DIScopeError(msg)
+            resolved_scope = _infer_scope(resolved_registry, scope, parent)
+            validated_index = resolved_registry._scope_indices.get(resolved_scope)
+            if validated_index is None:
+                msg = (
+                    f"Registry {resolved_registry.name!r} has no scope {resolved_scope!r}. "
+                    f"Known scopes: {_format_scope_chain(scopes)}"
+                )
+                raise DIScopeError(msg)
+            if parent is None:
+                if resolved_scope != scopes[0]:
+                    msg = (
+                        f"A context without a parent has to use the outermost scope {scopes[0]!r}. "
+                        f"Got {resolved_scope!r}. Scope order: {_format_scope_chain(scopes)}"
+                    )
+                    raise DIScopeError(msg)
+            else:
+                if parent._closed:
+                    msg = f"Cannot open DIContext for scope {resolved_scope!r} with closed parent {parent!r}"
+                    raise DIContextClosedError(msg)
+                if resolved_registry is not parent._registry:
+                    parent._raise_if_registry_created_after_context_entered(resolved_registry)
+                if validated_index != parent._scope_index + 1:
+                    msg = (
+                        f"Cannot enter scope {resolved_scope!r} out of order. {resolved_scope!r} does not directly "
+                        f"follow {parent.scope!r}. scope order: {_format_scope_chain(scopes)}"
+                    )
+                    raise DIScopeError(msg)
+            resolved_index = validated_index if scope_index is None else scope_index
         else:
             resolved_registry = prepared.registry
             resolved_scope = prepared.scope
             resolved_index = prepared._scope_index if scope_index is None else scope_index
-            if parent is not prepared._default_parent or (parent is None and resolved_index != 0):
+            if (
+                parent is not prepared._default_parent
+                or (parent is not None and parent._registry is not prepared._default_parent_registry)
+                or (parent is None and resolved_index != 0)
+            ):
                 scopes = resolved_registry.scopes
                 if parent is None:
                     if resolved_index != 0:
@@ -666,7 +709,17 @@ class DIContext:
         self._check_usable(for_method="solve_many")
         if not keys:
             return ()
-        return tuple([await self.solve(key) for key in cast("tuple[DependencyKey, ...]", keys)])
+        if len(keys) == 1:
+            return (await self.solve(cast("DependencyKey", keys[0])),)
+        if len(keys) == 2:
+            return (
+                await self.solve(cast("DependencyKey", keys[0])),
+                await self.solve(cast("DependencyKey", keys[1])),
+            )
+        results: list[Any] = [None] * len(keys)
+        for idx, key in enumerate(cast("tuple[DependencyKey, ...]", keys)):
+            results[idx] = await self.solve(key)
+        return tuple(results)
 
     async def solve_arguments(
         self,
@@ -708,22 +761,14 @@ class DIContext:
             )
 
         if target.request_parameters:
-            bindings = registry.resolve_callable_bindings(target.fn)
-            binding_by_name = {b.name: b for b in bindings}
+            cached_req_bindings = _get_cached_req_param_bindings(registry, target.fn)
             for req_param in target.request_parameters:
                 if req_param.name in supplied_set or req_param.name in resolved:
                     continue
-                binding = binding_by_name.get(req_param.name)
-                if binding is None:
+                entry = cached_req_bindings.get(req_param.name)
+                if entry is None:
                     continue
-                decl = _extract_param_declaration(
-                    binding.name,
-                    binding.raw_annotation,
-                    has_default=binding.has_default,
-                    default=binding.default,
-                    default_factory=binding.default_factory,
-                    require_explicit_marker=True,
-                )
+                binding, decl = entry
                 if decl is None:
                     continue
                 found = self._lookup_request_param(decl.param_key)
@@ -1112,7 +1157,9 @@ class DIContext:
             msg = f"Cannot resolve async dependency {format_dependency_key(plan.key)} synchronously"
             raise DIScopeError(msg)
 
-        cache_key: _CacheKey = (provider, registry._predecessors[provider])
+        cache_key: _CacheKey = (
+            plan.cache_key if plan.cache_key is not None else (provider, registry._predecessors[provider])
+        )
         if owner._is_single_request:
             values = owner._values
             if values is not None:
@@ -1157,7 +1204,9 @@ class DIContext:
                 return owner._seeds[plan.key]
             raise owner._missing_seed_error(plan.key)
 
-        cache_key: _CacheKey = (provider, registry._predecessors[provider])
+        cache_key: _CacheKey = (
+            plan.cache_key if plan.cache_key is not None else (provider, registry._predecessors[provider])
+        )
         if owner._is_single_request:
             while True:
                 values = owner._values
@@ -1226,18 +1275,32 @@ class DIContext:
         kwargs: dict[str, Any] = dict(plan.default_params)
         if plan.context_param is not None:
             kwargs[plan.context_param] = owner
-        for param_name, seed_key, mode, fallback in plan.seed_specs:
-            include_seed, resolved_seed = _resolve_seed_fast(
-                registry,
-                owner._scope_index,
-                seed_key,
-                mode,
-                fallback,
-                owner._parent,
-                owner._seeds,
-            )
-            if include_seed:
-                kwargs[param_name] = resolved_seed
+        if plan.seed_plans:
+            for param_name, seed_plan, mode, fallback in plan.seed_plans:
+                include_seed, resolved_seed = _resolve_seed_plan_fast(
+                    registry,
+                    owner._scope_index,
+                    seed_plan,
+                    mode,
+                    fallback,
+                    owner._parent,
+                    owner._seeds,
+                )
+                if include_seed:
+                    kwargs[param_name] = resolved_seed
+        else:
+            for param_name, seed_key, mode, fallback in plan.seed_specs:
+                include_seed, resolved_seed = _resolve_seed_fast(
+                    registry,
+                    owner._scope_index,
+                    seed_key,
+                    mode,
+                    fallback,
+                    owner._parent,
+                    owner._seeds,
+                )
+                if include_seed:
+                    kwargs[param_name] = resolved_seed
         for decl in plan.request_params:
             found = self._lookup_request_param(decl.param_key)
             if found is not _MISSING:
@@ -1264,8 +1327,12 @@ class DIContext:
         kwargs: dict[str, Any] | None = None
         if plan.has_params:
             built = self._build_non_dep_kwargs(plan, registry, owner)
-            for param_name, dep_key in plan.dep_params:
-                built[param_name] = self._resolve_plan_sync(registry.get_plan(dep_key), registry)
+            if plan.dep_plans:
+                for param_name, dep_plan in plan.dep_plans:
+                    built[param_name] = self._resolve_plan_sync(dep_plan, registry)
+            else:
+                for param_name, dep_key in plan.dep_params:
+                    built[param_name] = self._resolve_plan_sync(registry.get_plan(dep_key), registry)
             kwargs = built
 
         token = _CTX_RUNNING_PROVIDER_SLOT.set(provider)
@@ -1302,8 +1369,12 @@ class DIContext:
         kwargs: dict[str, Any] | None = None
         if plan.has_params:
             built = self._build_non_dep_kwargs(plan, registry, owner)
-            for param_name, dep_key in plan.dep_params:
-                built[param_name] = await self._resolve_plan_async(registry.get_plan(dep_key), registry)
+            if plan.dep_plans:
+                for param_name, dep_plan in plan.dep_plans:
+                    built[param_name] = await self._resolve_plan_async(dep_plan, registry)
+            else:
+                for param_name, dep_key in plan.dep_params:
+                    built[param_name] = await self._resolve_plan_async(registry.get_plan(dep_key), registry)
             kwargs = built
 
         initial_gen_ctx = contextvars.copy_context() if provider.is_generator else None
@@ -1343,20 +1414,30 @@ class DIContext:
                 def _enter() -> tuple[Generator[Any, Any, Any], Any]:
                     return gen_ctx.run(_run_enter)
 
-                executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vertebra-sync-generator")
-                entering = loop.run_in_executor(executor, _enter)
-                cancellation = await _wait_until_done(entering)
+                executor, executor_pooled = _checkout_sync_gen_executor()
+                try:
+                    entering = loop.run_in_executor(executor, _enter)
+                    cancellation = await _wait_until_done(entering)
+                except BaseException:
+                    _release_sync_gen_executor(executor, pooled=executor_pooled)
+                    raise
                 if cancellation is not None:
-                    if entering.exception() is None:
+                    if not entering.cancelled() and entering.exception() is None:
                         gen, _ = entering.result()
-                        await _exit_sync_generator_dedicated(gen, gen_ctx, cancellation, executor=executor)
+                        await _exit_sync_generator_dedicated(
+                            gen,
+                            gen_ctx,
+                            cancellation,
+                            executor=executor,
+                            executor_pooled=executor_pooled,
+                        )
                     else:
-                        executor.shutdown(wait=False)
+                        _release_sync_gen_executor(executor, pooled=executor_pooled)
                     _reraise(cancellation)
                 try:
                     gen, value = entering.result()
                 except BaseException:
-                    executor.shutdown(wait=False)
+                    _release_sync_gen_executor(executor, pooled=executor_pooled)
                     raise
                 enter_tokens = _copy_context_variables(gen_ctx)
                 try:
@@ -1368,12 +1449,19 @@ class DIContext:
                             context=gen_ctx,
                             provider=provider,
                             executor=executor,
+                            executor_pooled=executor_pooled,
                             context_tokens=enter_tokens or None,
                         )
                     )
                 except DIContextClosedError:
                     before_exit = gen_ctx.copy()
-                    cleanup_err, _ = await _exit_sync_generator_dedicated(gen, gen_ctx, None, executor=executor)
+                    cleanup_err, _ = await _exit_sync_generator_dedicated(
+                        gen,
+                        gen_ctx,
+                        None,
+                        executor=executor,
+                        executor_pooled=executor_pooled,
+                    )
                     _restore_context_variables_after_exit(before_exit, gen_ctx, enter_tokens)
                     if cleanup_err is not None and not isinstance(cleanup_err, asyncio.CancelledError):
                         _add_teardown_note(cleanup_err, provider, "its DIContext closed while being invoked")
@@ -1472,7 +1560,7 @@ class DIContext:
                             entry.context.run, _step_sync_teardown, entry.generator, exc
                         ).result()
                     finally:
-                        entry.executor.shutdown(wait=False)
+                        _release_sync_gen_executor(entry.executor, pooled=entry.executor_pooled)
                     _restore_context_variables_after_exit(before_exit, entry.context, entry.context_tokens)
                 elif entry.context is not None:
                     step_err = entry.context.run(_step_sync_teardown, entry.generator, exc)
@@ -1522,7 +1610,11 @@ class DIContext:
                     entry.context.run(_copy_context_variables, contextvars.copy_context())
                     before_exit = entry.context.copy()
                     step_err, cancel_err = await _exit_sync_generator_dedicated(
-                        entry.generator, entry.context, active_exc, executor=entry.executor
+                        entry.generator,
+                        entry.context,
+                        active_exc,
+                        executor=entry.executor,
+                        executor_pooled=entry.executor_pooled,
                     )
                     _restore_context_variables_after_exit(before_exit, entry.context, entry.context_tokens)
                 elif entry.context is not None:
@@ -1587,6 +1679,116 @@ class _InFlightFuture:
         self.waiters: int = 0
 
 
+class _SingleThreadDaemonExecutor(concurrent.futures.Executor):
+    """Single-thread affinity executor backed by a daemon thread so leaked generators never hang exit."""
+
+    def __init__(self) -> None:
+        self._queue: queue.SimpleQueue[tuple[Callable[[], Any], concurrent.futures.Future[Any]] | None] = (
+            queue.SimpleQueue()
+        )
+        self._shutdown = False
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, name="vertebra-sync-generator", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, fut = item
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn()
+            except BaseException as exc:
+                _logger.debug("Sync generator worker task raised exception", exc_info=True)
+                fut.set_exception(exc)
+            else:
+                fut.set_result(result)
+
+    def submit[**P, R](
+        self,
+        fn: Callable[P, R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> concurrent.futures.Future[R]:
+        """Schedule ``fn`` on this executor's dedicated daemon thread."""
+        fut: concurrent.futures.Future[R] = concurrent.futures.Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            bound: Callable[[], R] = (lambda: fn(*args, **kwargs)) if (args or kwargs) else cast("Callable[[], R]", fn)
+            self._queue.put((bound, fut))
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """Signal the worker thread to exit after queued tasks complete."""
+        del cancel_futures
+        with self._lock:
+            if not self._shutdown:
+                self._shutdown = True
+                self._queue.put(None)
+        if wait and self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join()
+
+
+_MAX_SYNC_GEN_POOL_SIZE: Final[int] = 32
+_SYNC_GEN_POOL_LOCK = threading.Lock()
+_SYNC_GEN_IDLE_EXECUTORS: list[_SingleThreadDaemonExecutor] = []
+_SYNC_GEN_ACTIVE_POOL_COUNT = 0
+_SYNC_GEN_ATEXIT_REGISTERED = False
+_SYNC_GEN_POOL_SHUTDOWN = False
+
+
+def _shutdown_sync_gen_pool() -> None:
+    global _SYNC_GEN_POOL_SHUTDOWN
+    with _SYNC_GEN_POOL_LOCK:
+        _SYNC_GEN_POOL_SHUTDOWN = True
+        idle = list(_SYNC_GEN_IDLE_EXECUTORS)
+        _SYNC_GEN_IDLE_EXECUTORS.clear()
+    for executor in idle:
+        executor.shutdown(wait=False)
+
+
+def _checkout_sync_gen_executor() -> tuple[_SingleThreadDaemonExecutor, bool]:
+    global _SYNC_GEN_ACTIVE_POOL_COUNT, _SYNC_GEN_ATEXIT_REGISTERED
+    reserved_pooled = False
+    with _SYNC_GEN_POOL_LOCK:
+        if not _SYNC_GEN_ATEXIT_REGISTERED:
+            atexit.register(_shutdown_sync_gen_pool)
+            _SYNC_GEN_ATEXIT_REGISTERED = True
+        if not _SYNC_GEN_POOL_SHUTDOWN:
+            if _SYNC_GEN_IDLE_EXECUTORS:
+                _SYNC_GEN_ACTIVE_POOL_COUNT += 1
+                return _SYNC_GEN_IDLE_EXECUTORS.pop(), True
+            if _SYNC_GEN_ACTIVE_POOL_COUNT < _MAX_SYNC_GEN_POOL_SIZE:
+                _SYNC_GEN_ACTIVE_POOL_COUNT += 1
+                reserved_pooled = True
+    if reserved_pooled:
+        try:
+            return _SingleThreadDaemonExecutor(), True
+        except BaseException:
+            with _SYNC_GEN_POOL_LOCK:
+                _SYNC_GEN_ACTIVE_POOL_COUNT = max(0, _SYNC_GEN_ACTIVE_POOL_COUNT - 1)
+            raise
+    return _SingleThreadDaemonExecutor(), False
+
+
+def _release_sync_gen_executor(executor: _SingleThreadDaemonExecutor, *, pooled: bool) -> None:
+    global _SYNC_GEN_ACTIVE_POOL_COUNT
+    should_shutdown = True
+    with _SYNC_GEN_POOL_LOCK:
+        if pooled:
+            _SYNC_GEN_ACTIVE_POOL_COUNT = max(0, _SYNC_GEN_ACTIVE_POOL_COUNT - 1)
+            if not _SYNC_GEN_POOL_SHUTDOWN and len(_SYNC_GEN_IDLE_EXECUTORS) < _MAX_SYNC_GEN_POOL_SIZE:
+                _SYNC_GEN_IDLE_EXECUTORS.append(executor)
+                should_shutdown = False
+    if should_shutdown:
+        executor.shutdown(wait=False)
+
+
 class _TeardownEntry(msgspec.Struct, frozen=True):
     """Immutable descriptor for one entered sync or async generator in a LIFO teardown stack."""
 
@@ -1595,7 +1797,8 @@ class _TeardownEntry(msgspec.Struct, frozen=True):
     sync_to_thread: bool = False
     context: contextvars.Context | None = None
     provider: Provider | None = None
-    executor: ThreadPoolExecutor | None = None
+    executor: _SingleThreadDaemonExecutor | None = None
+    executor_pooled: bool = False
     context_tokens: dict[contextvars.ContextVar[Any], contextvars.Token[Any]] | None = None
 
 
@@ -1800,22 +2003,22 @@ async def _exit_sync_generator_dedicated(
     gen_ctx: contextvars.Context,
     active_exc: BaseException | None,
     *,
-    executor: ThreadPoolExecutor | None = None,
+    executor: _SingleThreadDaemonExecutor | None = None,
+    executor_pooled: bool = False,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
-    """Tear down a sync generator on its dedicated single-thread executor and shut that executor down."""
-    active_executor = (
-        executor
-        if executor is not None
-        else ThreadPoolExecutor(max_workers=1, thread_name_prefix="vertebra-sync-generator")
-    )
+    """Tear down a sync generator on its dedicated single-thread executor and return or stop that worker."""
+    active_executor = executor if executor is not None else _SingleThreadDaemonExecutor()
+    pooled = executor_pooled if executor is not None else False
     loop = asyncio.get_running_loop()
 
     def _exit() -> BaseException | None:
         return gen_ctx.run(_step_sync_teardown, gen, active_exc)
 
-    exiting = loop.run_in_executor(active_executor, _exit)
-    active_executor.shutdown(wait=False)
-    cancellation = await _wait_until_done(exiting)
+    try:
+        exiting = loop.run_in_executor(active_executor, _exit)
+        cancellation = await _wait_until_done(exiting)
+    finally:
+        _release_sync_gen_executor(active_executor, pooled=pooled)
     return exiting.result(), cancellation
 
 
@@ -1834,16 +2037,45 @@ async def _await_shielded[T](coro: Coroutine[Any, Any, T]) -> tuple[T, asyncio.C
     return task.result(), deferred_cancel
 
 
-def _resolve_seed_fast(
+def _get_cached_req_param_bindings(registry: DIRegistry, fn: Callable[..., Any]) -> dict[str, tuple[Any, Any]]:
+    cache = registry._req_param_bindings_cache
+    try:
+        cached = cache.get(fn)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    bindings = registry.resolve_callable_bindings(fn)
+    entries = {
+        binding.name: (
+            binding,
+            _extract_param_declaration(
+                binding.name,
+                binding.raw_annotation,
+                has_default=binding.has_default,
+                default=binding.default,
+                default_factory=binding.default_factory,
+                require_explicit_marker=True,
+            ),
+        )
+        for binding in bindings
+    }
+    if len(cache) < 512:
+        with contextlib.suppress(TypeError):
+            cache[fn] = entries
+    return entries
+
+
+def _resolve_seed_plan_fast(
     registry: DIRegistry,
     scope_index: int,
-    seed_key: DependencyKey,
+    seed_plan: ProviderPlan,
     mode: int,
     fallback: Any,
     parent: DIContext | None,
     seeds: Mapping[DependencyKey, Any] | None,
 ) -> tuple[bool, Any]:
-    seed_plan = registry.get_plan(seed_key)
+    seed_key = seed_plan.key
     provider = seed_plan.provider
     if seed_plan.scope_index > scope_index:
         raise ScopeMismatchError(
@@ -1882,6 +2114,18 @@ def _resolve_seed_fast(
         owner=owner,
         registry_name=registry.name,
     )
+
+
+def _resolve_seed_fast(
+    registry: DIRegistry,
+    scope_index: int,
+    seed_key: DependencyKey,
+    mode: int,
+    fallback: Any,
+    parent: DIContext | None,
+    seeds: Mapping[DependencyKey, Any] | None,
+) -> tuple[bool, Any]:
+    return _resolve_seed_plan_fast(registry, scope_index, registry.get_plan(seed_key), mode, fallback, parent, seeds)
 
 
 def _enter_sync_generator(

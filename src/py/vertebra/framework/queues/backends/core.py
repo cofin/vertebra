@@ -5,19 +5,12 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 
 from vertebra._vertebra import SharedQueue
 from vertebra.db.driver.capabilities import QueueHeartbeatResult
-from vertebra.framework.queues.backends.memory import MemoryQueueBackend
-from vertebra.framework.queues.backends.oracle import OracleQueueBackend
-from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
-from vertebra.framework.queues.backends.redis import RedisQueueBackend
-from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
-from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
-from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     CronLease,
@@ -31,7 +24,17 @@ from vertebra.framework.queues.base import (
     TaskResultRecord,
     TaskRetryPolicy,
 )
+from vertebra.utils.module_loader import lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
+
+if TYPE_CHECKING:
+    from vertebra.framework.queues.backends.memory import MemoryQueueBackend
+    from vertebra.framework.queues.backends.oracle import OracleQueueBackend
+    from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
+    from vertebra.framework.queues.backends.redis import RedisQueueBackend
+    from vertebra.framework.queues.backends.spanner import SpannerQueueBackend
+    from vertebra.framework.queues.backends.sqlite import SQLiteQueueBackend
+    from vertebra.framework.queues.backends.valkey import ValkeyQueueBackend
 
 __all__ = (
     "MemoryQueueBackend",
@@ -48,6 +51,18 @@ __all__ = (
     "drain_ring_wakeups",
     "emit_ring_wakeup",
 )
+
+_EXPORT_MAP: dict[str, tuple[str, str]] = {
+    "MemoryQueueBackend": ("vertebra.framework.queues.backends.memory", "MemoryQueueBackend"),
+    "OracleQueueBackend": ("vertebra.framework.queues.backends.oracle", "OracleQueueBackend"),
+    "PostgreSQLQueueBackend": ("vertebra.framework.queues.backends.postgres", "PostgreSQLQueueBackend"),
+    "RedisQueueBackend": ("vertebra.framework.queues.backends.redis", "RedisQueueBackend"),
+    "SQLiteQueueBackend": ("vertebra.framework.queues.backends.sqlite", "SQLiteQueueBackend"),
+    "SpannerQueueBackend": ("vertebra.framework.queues.backends.spanner", "SpannerQueueBackend"),
+    "ValkeyQueueBackend": ("vertebra.framework.queues.backends.valkey", "ValkeyQueueBackend"),
+}
+
+__getattr__, __dir__ = lazy_exports(__name__, __all__, _EXPORT_MAP)
 
 
 def emit_ring_wakeup(ring: SharedQueue) -> None:

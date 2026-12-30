@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from vertebra.supervisor._worker import main as worker_main
 
 __all__ = (
+    "EXIT_STARTUP_FAILURE",
     "EmbeddedPythonRuntime",
     "build_server_command",
     "find_repo_root",
@@ -26,6 +27,8 @@ __all__ = (
     "run_supervisor",
     "worker_main",
 )
+
+EXIT_STARTUP_FAILURE = 78
 
 __lazy_modules__ = [
     "vertebra.supervisor._supervisor",

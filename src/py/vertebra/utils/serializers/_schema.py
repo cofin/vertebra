@@ -59,11 +59,13 @@ class _ThreadEncoderPool(threading.local):
     """Per-thread cache of configured msgspec JSON and MsgPack encoders."""
 
     default_json_encoder: msgspec.json.Encoder | None
+    default_msgpack_encoder: msgspec.msgpack.Encoder | None
     json_encoders: dict[tuple[Any, Any, str, EncoderOrder], msgspec.json.Encoder]
     msgpack_encoders: dict[tuple[Any, Any, str], msgspec.msgpack.Encoder]
 
     def __init__(self) -> None:
         self.default_json_encoder = None
+        self.default_msgpack_encoder = None
         self.json_encoders = {}
         self.msgpack_encoders = {}
 

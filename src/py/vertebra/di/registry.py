@@ -118,6 +118,9 @@ class ProviderPlan(msgspec.Struct, frozen=True):
     has_params: bool = False
     context_param: str | None = None
     is_subgraph_context_aware: bool = False
+    cache_key: tuple[Provider, frozenset[Provider]] | None = None
+    dep_plans: tuple[tuple[str, "ProviderPlan"], ...] = ()
+    seed_plans: tuple[tuple[str, "ProviderPlan", int, Any], ...] = ()
 
 
 class DIRegistry:
@@ -132,6 +135,7 @@ class DIRegistry:
         "_predecessors",
         "_providers",
         "_providers_view",
+        "_req_param_bindings_cache",
         "_scope_indices",
         "_scope_seeds",
         "_seeds",
@@ -181,6 +185,7 @@ class DIRegistry:
         self._frozen: bool = False
         self._providers_view: MappingProxyType[DependencyKey, Provider] = MappingProxyType(self._providers)
         self._plans_view: MappingProxyType[DependencyKey, ProviderPlan] = MappingProxyType(self._plans)
+        self._req_param_bindings_cache: dict[Callable[..., Any], dict[str, tuple[Any, Any]]] = {}
 
         if parent is not None:
             for key, provider in parent._providers.items():
@@ -424,7 +429,8 @@ class DIRegistry:
             predecessors[provider] = frozenset(beneath)
 
             dep_entries = dep_params_by_key[key]
-            child_plans = [compiled_plans[dep_key] for _, dep_key in dep_entries]
+            dep_plan_entries = tuple((param_name, compiled_plans[dep_key]) for param_name, dep_key in dep_entries)
+            child_plans = [child_plan for _, child_plan in dep_plan_entries]
             is_subgraph_async = provider.is_async or any(child.is_subgraph_async for child in child_plans)
             is_subgraph_generator = (
                 provider.is_generator
@@ -434,6 +440,11 @@ class DIRegistry:
             self_requires_thread = bool(provider.sync_to_thread) and not provider.is_async and not provider.is_seed
             requires_thread = self_requires_thread or any(child.requires_thread for child in child_plans)
             seed_entries = seed_params_by_key[key]
+            seed_spec_entries = seed_specs_by_key[key]
+            seed_plan_entries = tuple(
+                (param_name, compiled_plans[seed_key], mode, fallback)
+                for param_name, seed_key, mode, fallback in seed_spec_entries
+            )
             request_entries = request_params_by_key[key]
             default_entries = default_params_by_key[key]
             context_param = context_param_by_key[key]
@@ -449,13 +460,16 @@ class DIRegistry:
                 is_subgraph_async=is_subgraph_async,
                 is_subgraph_generator=is_subgraph_generator,
                 requires_thread=requires_thread,
-                seed_specs=seed_specs_by_key[key],
+                seed_specs=seed_spec_entries,
                 has_params=bool(
                     dep_entries or seed_entries or request_entries or default_entries or context_param is not None
                 ),
                 context_param=context_param,
                 is_subgraph_context_aware=context_param is not None
                 or any(child.is_subgraph_context_aware for child in child_plans),
+                cache_key=(provider, predecessors[provider]),
+                dep_plans=dep_plan_entries,
+                seed_plans=seed_plan_entries,
             )
 
         self._predecessors = predecessors
@@ -607,7 +621,11 @@ class DIRegistry:
         if provider.fn is None:
             return (), (), (), (), (), (), [], None
 
-        bindings = self.resolve_callable_bindings(provider.fn, signature=provider.signature)
+        bindings = self.resolve_callable_bindings(
+            provider.fn,
+            signature=provider.signature,
+            hints=provider._cached_hints,
+        )
         dep_params: list[tuple[str, DependencyKey]] = []
         seed_params: list[tuple[str, DependencyKey]] = []
         seed_specs: list[tuple[str, DependencyKey, int, Any]] = []

@@ -125,9 +125,9 @@ class AsgiSend:
         self._headers: list[tuple[str, str]] | None = None
         self._raw_headers: list[tuple[bytes, bytes]] = []
         self._body_chunks: list[bytes] = []
-        self._zero_copy_buffers: list[memoryview] = []
+        self._zero_copy_buffers: list[memoryview] | None = None
         self._file_path: str | None = None
-        self._trailers: list[tuple[bytes, bytes]] = []
+        self._trailers: list[tuple[bytes, bytes]] | None = None
 
     @property
     def started(self) -> bool:
@@ -155,25 +155,26 @@ class AsgiSend:
         if not self._started:
             msg = "ASGI application did not send 'http.response.start' before completing"
             raise AsgiProtocolError(msg)
-        decoded_headers = (
-            self._headers
-            if self._headers is not None
-            else [(k.decode("latin-1"), v.decode("latin-1")) for k, v in self._raw_headers]
-        )
-        if len(self._zero_copy_buffers) == 1 and not self._body_chunks:
-            zc_buf = self._zero_copy_buffers[0]
+        decoded_headers = self._headers
+        if decoded_headers is None:
+            decoded_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in self._raw_headers]
+            self._headers = decoded_headers
+        trailers = self._trailers if self._trailers is not None else []
+        zc_bufs = self._zero_copy_buffers
+        if zc_bufs is not None and len(zc_bufs) == 1 and not self._body_chunks:
+            zc_buf = zc_bufs[0]
             return AsgiResponse(
                 status=self._status,
                 headers=decoded_headers,
                 body=zc_buf,
                 request_id=self._request_id,
                 file_path=self._file_path,
-                trailers=self._trailers,
+                trailers=trailers,
                 zero_copy_buffer=zc_buf,
                 raw_headers=self._raw_headers,
             )
-        if self._zero_copy_buffers:
-            combined_parts = [*self._body_chunks, *(bytes(mv) for mv in self._zero_copy_buffers)]
+        if zc_bufs:
+            combined_parts = [*self._body_chunks, *(bytes(mv) for mv in zc_bufs)]
             body_bytes = b"".join(combined_parts)
         else:
             body_bytes = b"".join(self._body_chunks)
@@ -183,7 +184,7 @@ class AsgiSend:
             body=body_bytes,
             request_id=self._request_id,
             file_path=self._file_path,
-            trailers=self._trailers,
+            trailers=trailers,
             zero_copy_buffer=None,
             raw_headers=self._raw_headers,
         )
@@ -201,24 +202,16 @@ class AsgiSend:
             self._expects_trailers = bool(message.get("trailers", False))
             raw_headers: Iterable[tuple[bytes | str, bytes | str]] = message.get("headers", ())
             byte_pairs: list[tuple[bytes, bytes]] = []
-            str_pairs: list[tuple[str, str]] = []
-            for k, v in raw_headers:
-                if isinstance(k, bytes):
-                    kb = k
-                    ks = k.decode("latin-1")
+            for pair in raw_headers:
+                k, v = pair
+                if isinstance(k, bytes) and isinstance(v, bytes):
+                    byte_pairs.append(cast("tuple[bytes, bytes]", pair))
                 else:
-                    ks = str(k)
-                    kb = ks.encode("latin-1")
-                if isinstance(v, bytes):
-                    vb = v
-                    vs = v.decode("latin-1")
-                else:
-                    vs = str(v)
-                    vb = vs.encode("latin-1")
-                byte_pairs.append((kb, vb))
-                str_pairs.append((ks, vs))
+                    kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
+                    vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
+                    byte_pairs.append((kb, vb))
             self._raw_headers = byte_pairs
-            self._headers = str_pairs
+            self._headers = None
             return _EMPTY_SEND_AWAITABLE
 
         if msg_type == "http.response.body":
@@ -267,7 +260,10 @@ class AsgiSend:
                 return _EMPTY_SEND_AWAITABLE
             if buf:
                 mv = memoryview(buf)
-                self._zero_copy_buffers.append(mv)
+                if self._zero_copy_buffers is None:
+                    self._zero_copy_buffers = [mv]
+                else:
+                    self._zero_copy_buffers.append(mv)
                 if self._on_chunk is not None:
                     self._on_chunk(self._request_id, bytes(mv))
             if not more_body:
@@ -280,7 +276,10 @@ class AsgiSend:
             for k, v in raw_trailers:
                 kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
                 vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
-                self._trailers.append((kb, vb))
+                if self._trailers is None:
+                    self._trailers = [(kb, vb)]
+                else:
+                    self._trailers.append((kb, vb))
             more_trailers = bool(message.get("more_trailers", False))
             if self._stream_submitter is not None and not more_trailers:
                 if self._stream_closed:
@@ -301,8 +300,11 @@ class AsgiSend:
                         raise
                 self._stream_closed = True
                 self._complete = True
-                trailer_pairs = list(self._trailers)
-                self._trailers.clear()
+                if self._trailers is not None:
+                    trailer_pairs = list(self._trailers)
+                    self._trailers.clear()
+                else:
+                    trailer_pairs = []
                 self._stream_submitter(
                     self._request_id,
                     self._status,
@@ -362,7 +364,10 @@ class AsgiSend:
             self._raw_headers = []
         if isinstance(body, memoryview):
             if body.nbytes > 0:
-                self._zero_copy_buffers.append(body)
+                if self._zero_copy_buffers is None:
+                    self._zero_copy_buffers = [body]
+                else:
+                    self._zero_copy_buffers.append(body)
                 if self._on_chunk is not None:
                     self._on_chunk(self._request_id, bytes(body))
         else:

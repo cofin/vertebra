@@ -28,6 +28,16 @@ from vertebra.agent.runtime import GenerationOptions, ModelDelta
 
 __all__ = ("OllamaProvider",)
 
+_OLLAMA_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=True,
+    supports_thinking=True,
+    supports_prompt_caching=False,
+    supported_service_tiers=("standard",),
+)
+
 
 class OllamaProvider(BatchStreamMixin):
     """Stream a local or remote Ollama endpoint and replay native tool state."""
@@ -70,15 +80,7 @@ class OllamaProvider(BatchStreamMixin):
     @property
     def capabilities(self) -> ModelCapabilities:
         """Return declared wire and runtime capabilities for this Ollama provider."""
-        return ModelCapabilities(
-            supports_streaming=True,
-            supports_tools=True,
-            supports_multimodal=True,
-            supports_structured_output=True,
-            supports_thinking=True,
-            supports_prompt_caching=False,
-            supported_service_tiers=("standard",),
-        )
+        return _OLLAMA_CAPABILITIES
 
     async def stream_chat_batches(
         self,
@@ -102,7 +104,7 @@ class OllamaProvider(BatchStreamMixin):
             "messages": self._history(messages, system_instruction),
             "stream": True,
         }
-        request_options = deepcopy(self._options)
+        request_options = dict(self._options)
         if generation is not None:
             if generation.temperature is not None:
                 request_options["temperature"] = generation.temperature

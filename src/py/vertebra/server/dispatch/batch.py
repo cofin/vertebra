@@ -206,6 +206,112 @@ def partition_batch(
     return plan
 
 
+def _dispatch_sync_item(
+    req: Request,
+    s: HandlerSpec,
+    ctx: ExceptionDispatchContext,
+    scheduler: "EventLoopPool | None",
+) -> None:
+    """Execute one thread-offloaded synchronous handler and submit its response."""
+    req_id = req.request_id
+    try:
+        raw = _apply_content_type(s.invoker(req), req_id, s.status_code, s.content_type, ctx.type_encoders)
+        if ctx.before_send and _runs_before_send(raw):
+            _submit_with_before_send(raw, req, req_id, s.status_code, ctx, submit_response, scheduler)
+        else:
+            if ctx.before_send:
+                status_box = [_direct_submit_status(raw, s.status_code)]
+                direct_complete: Callable[[], None] | None = functools.partial(
+                    _notify_direct_submit_from_box,
+                    ctx,
+                    req,
+                    status_box,
+                )
+                on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+                before_send_ctx: ExceptionDispatchContext | None = ctx
+                hook_req: Request | None = req
+            else:
+                direct_complete = None
+                on_status = None
+                before_send_ctx = None
+                hook_req = None
+            _submit_coerced(
+                raw,
+                req_id,
+                submit_response,
+                submit_response_raw,
+                status_code=s.status_code,
+                type_encoders=ctx.type_encoders,
+                scheduler=scheduler,
+                on_complete=direct_complete,
+                before_send_ctx=before_send_ctx,
+                request=hook_req,
+                on_status=on_status,
+            )
+    except Exception as exc:
+        _submit_exception(exc, req, ctx, submit_response, scheduler)
+
+
+def dispatch_sync_native_batch(
+    batch: RequestBatch | Sequence[Request],
+    handlers: Mapping[int, HandlerSpec],
+    scheduler: "EventLoopPool | None" = None,
+    *,
+    exception_context: ExceptionDispatchContext | None = None,
+    contexts_premerged: bool = False,
+) -> bool:
+    """Dispatch a batch inline when every request hits a sync-native handler.
+
+    Returns ``False`` without executing any handler when any request requires
+    async dispatch, thread offload, discovery, mount routing, or 404 handling.
+    """
+    get_handler = handlers.get
+    for request in batch:
+        hid = request.handler_id
+        if hid == DISCOVERY_HANDLER_ID:
+            return False
+        spec = get_handler(hid)
+        if spec is None or spec.is_async or spec.sync_to_thread:
+            return False
+    dispatch_ctx = exception_context if exception_context is not None else _DEFAULT_EXCEPTION_CONTEXT
+    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
+    submit = submit_response
+    submit_raw = submit_response_raw
+    submit_batch = submit_batch_raw
+    dispatch_sync = _dispatch_sync_native_result
+    for request in batch:
+        spec = handlers[request.handler_id]
+        route_ctx = spec.exception_context
+        effective_ctx = (
+            dispatch_ctx
+            if route_ctx is None
+            else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
+        )
+        try:
+            raw = spec.invoker(request)
+            dispatch_sync(
+                raw,
+                request,
+                request.request_id,
+                spec.status_code,
+                spec.content_type,
+                effective_ctx,
+                raw_batch,
+                scheduler,
+                submit=submit,
+                submit_raw=submit_raw,
+                submit_batch=submit_batch,
+            )
+        except Exception as exc:
+            if raw_batch:
+                submit_batch(raw_batch)
+                raw_batch.clear()
+            _submit_exception(exc, request, effective_ctx, submit, scheduler)
+    if raw_batch:
+        submit_batch(raw_batch)
+    return True
+
+
 def dispatch_batch(
     partitioned: BatchDispatchPlan,
     mount_runners: Sequence[tuple[str, Any, str]],
@@ -235,6 +341,10 @@ def dispatch_batch(
         )
 
     if partitioned.sync_native:
+        submit = submit_response
+        submit_raw = submit_response_raw
+        submit_batch = submit_batch_raw
+        dispatch_sync = _dispatch_sync_native_result
         for _idx, request, spec in partitioned.sync_native:
             req_id = request.request_id
             route_ctx = spec.exception_context
@@ -245,7 +355,7 @@ def dispatch_batch(
             )
             try:
                 raw = spec.invoker(request)
-                _dispatch_sync_native_result(
+                dispatch_sync(
                     raw,
                     request,
                     req_id,
@@ -254,18 +364,19 @@ def dispatch_batch(
                     effective_ctx,
                     raw_batch,
                     scheduler,
-                    submit=submit_response,
-                    submit_raw=submit_response_raw,
-                    submit_batch=submit_batch_raw,
+                    submit=submit,
+                    submit_raw=submit_raw,
+                    submit_batch=submit_batch,
                 )
             except Exception as exc:
                 if raw_batch:
-                    submit_batch_raw(raw_batch)
+                    submit_batch(raw_batch)
                     raw_batch.clear()
-                _submit_exception(exc, request, effective_ctx, submit_response, scheduler)
+                _submit_exception(exc, request, effective_ctx, submit, scheduler)
 
     if partitioned.sync_thread:
         active_exec = executor or get_worker_executor()
+        submit_thread = active_exec.submit
         for _idx, request, spec in partitioned.sync_thread:
             route_ctx = spec.exception_context
             thread_ctx = (
@@ -273,46 +384,7 @@ def dispatch_batch(
                 if route_ctx is None
                 else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
             )
-
-            def _dispatch_sync_item(
-                req: Request = request,
-                s: HandlerSpec = spec,
-                ctx: ExceptionDispatchContext = thread_ctx,
-            ) -> None:
-                req_id = req.request_id
-                try:
-                    raw = _apply_content_type(s.invoker(req), req_id, s.status_code, s.content_type, ctx.type_encoders)
-                    if ctx.before_send and _runs_before_send(raw):
-                        _submit_with_before_send(raw, req, req_id, s.status_code, ctx, submit_response, scheduler)
-                    else:
-                        status_box = [_direct_submit_status(raw, s.status_code)]
-                        direct_complete = (
-                            functools.partial(
-                                _notify_direct_submit_from_box,
-                                ctx,
-                                req,
-                                status_box,
-                            )
-                            if ctx.before_send
-                            else None
-                        )
-                        _submit_coerced(
-                            raw,
-                            req_id,
-                            submit_response,
-                            submit_response_raw,
-                            status_code=s.status_code,
-                            type_encoders=ctx.type_encoders,
-                            scheduler=scheduler,
-                            on_complete=direct_complete,
-                            before_send_ctx=ctx if ctx.before_send else None,
-                            request=req if ctx.before_send else None,
-                            on_status=functools.partial(_set_status_box, status_box),
-                        )
-                except Exception as exc:
-                    _submit_exception(exc, req, ctx, submit_response, scheduler)
-
-            active_exec.submit(_dispatch_sync_item)
+            submit_thread(_dispatch_sync_item, request, spec, thread_ctx, scheduler)
 
     if partitioned.async_native:
         native_eligible = (
@@ -722,7 +794,12 @@ async def _run_worker_middleware_request(
             if claimed is not None:
                 merged, hook_entries = claimed
                 error_ctx, error_req = PendingStream.build_error_target(hook_entries)
-                status_box = [raw_response.status]
+                if hook_entries:
+                    status_box = [raw_response.status]
+                    on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+                else:
+                    status_box = None
+                    on_status = None
                 try:
                     dispatched = _dispatch_special_return(
                         merged,
@@ -731,15 +808,16 @@ async def _run_worker_middleware_request(
                         status_code=raw_response.status,
                         before_send_ctx=error_ctx,
                         request=error_req,
-                        on_status=functools.partial(_set_status_box, status_box),
+                        on_status=on_status,
                         apply_headers=False,
                         type_encoders=base_ctx.type_encoders,
                     )
                     if inspect.iscoroutine(dispatched):
                         await dispatched
                 finally:
-                    for hook_ctx, hook_req in hook_entries:
-                        await _notify_direct_submit_async(hook_ctx, hook_req, status_box[0])
+                    if status_box is not None:
+                        for hook_ctx, hook_req in hook_entries:
+                            await _notify_direct_submit_async(hook_ctx, hook_req, status_box[0])
                 if pending.background_tasks:
                     await _run_background_tasks_async(pending.background_tasks)
                 return

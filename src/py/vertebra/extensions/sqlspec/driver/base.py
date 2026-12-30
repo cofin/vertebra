@@ -25,6 +25,7 @@ from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAd
 from vertebra.extensions.sqlspec.driver.contexts import _DriverAsyncCursorContext, _DriverSyncCursorContext
 from vertebra.extensions.sqlspec.statement import native_statement_config
 from vertebra.typing import MissingDependencyError
+from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.module_loader import ensure_module, ensure_pyarrow, import_optional
 from vertebra.utils.serializers import TypeCodecRegistry, decode_json
 from vertebra.utils.type_guards import is_typed_dict
@@ -95,6 +96,38 @@ _WIRE_METHODS = {
     "json_bytes": "fetch_json_bytes",
     "msgpack_bytes": "fetch_msgpack_bytes",
 }
+
+_CONNECTION_CAP_CACHE: WeakIdentityCache[str, tuple[bool, bool, bool, bool, bool]] = WeakIdentityCache()
+
+
+def _connection_capabilities(connection: Any) -> tuple[bool, bool, bool, bool, bool]:
+    """Return cached ``(execute_many, fetch_structs, fetch_json_bytes, fetch_msgpack_bytes, fetch_raw_json_value)`` flags."""
+    conn_cls = type(connection)
+    inst_dict = getattr(connection, "__dict__", None)
+    if (
+        inst_dict
+        or getattr(conn_cls, "__getattr__", None) is not None
+        or getattr(conn_cls, "__getattribute__", None) is not object.__getattribute__
+    ):
+        return (
+            callable(getattr(connection, "execute_many", None)),
+            getattr(connection, "fetch_structs", None) is not None,
+            getattr(connection, "fetch_json_bytes", None) is not None,
+            getattr(connection, "fetch_msgpack_bytes", None) is not None,
+            getattr(connection, "fetch_raw_json_value", None) is not None,
+        )
+    cached = _CONNECTION_CAP_CACHE.get(conn_cls, "")
+    if cached is not None:
+        return cached
+    caps = (
+        callable(getattr(connection, "execute_many", None)),
+        getattr(connection, "fetch_structs", None) is not None,
+        getattr(connection, "fetch_json_bytes", None) is not None,
+        getattr(connection, "fetch_msgpack_bytes", None) is not None,
+        getattr(connection, "fetch_raw_json_value", None) is not None,
+    )
+    _CONNECTION_CAP_CACHE.set(conn_cls, "", caps)
+    return caps
 
 
 class _WireProjection(msgspec.Struct, frozen=True):
@@ -319,8 +352,11 @@ class BaseSyncDriver(SyncProjection):
         callables = self._cache_hit_callables()
         standard_dispatch = _uses_standard_dispatch(self)
         execute_many_fn: Callable[..., Any] | None = None
+        has_exec_many, has_structs, has_json_bytes, has_msgpack_bytes, has_raw_json = _connection_capabilities(
+            connection
+        )
         if callables is not None and standard_dispatch:
-            if type(self).dispatch_execute_many is BaseSyncDriver.dispatch_execute_many:
+            if type(self).dispatch_execute_many is BaseSyncDriver.dispatch_execute_many and has_exec_many:
                 candidate_many = getattr(connection, "execute_many", None)
                 if callable(candidate_many):
                     execute_many_fn = candidate_many
@@ -340,10 +376,10 @@ class BaseSyncDriver(SyncProjection):
         else:
             self._native_projections_enabled = False
         if self._native_projections_enabled:
-            self._fetch_structs_fn = getattr(connection, "fetch_structs", None)
-            self._fetch_json_bytes_fn = getattr(connection, "fetch_json_bytes", None)
-            self._fetch_msgpack_bytes_fn = getattr(connection, "fetch_msgpack_bytes", None)
-            self._fetch_raw_json_value_fn = getattr(connection, "fetch_raw_json_value", None)
+            self._fetch_structs_fn = connection.fetch_structs if has_structs else None
+            self._fetch_json_bytes_fn = connection.fetch_json_bytes if has_json_bytes else None
+            self._fetch_msgpack_bytes_fn = connection.fetch_msgpack_bytes if has_msgpack_bytes else None
+            self._fetch_raw_json_value_fn = connection.fetch_raw_json_value if has_raw_json else None
             if self._enable_raw_select_executor:
                 self._raw_select_executor = BaseSyncDriver._run_raw_select
             if execute_many_fn is not None:
@@ -1303,8 +1339,11 @@ class BaseAsyncDriver(AsyncProjection):
         callables = self._cache_hit_callables()
         standard_dispatch = _uses_standard_dispatch(self)
         execute_many_fn: Callable[..., Any] | None = None
+        has_exec_many, has_structs, has_json_bytes, has_msgpack_bytes, has_raw_json = _connection_capabilities(
+            connection
+        )
         if callables is not None and standard_dispatch:
-            if type(self).dispatch_execute_many is BaseAsyncDriver.dispatch_execute_many:
+            if type(self).dispatch_execute_many is BaseAsyncDriver.dispatch_execute_many and has_exec_many:
                 candidate_many = getattr(connection, "execute_many", None)
                 if callable(candidate_many):
                     execute_many_fn = candidate_many
@@ -1324,10 +1363,10 @@ class BaseAsyncDriver(AsyncProjection):
         else:
             self._native_projections_enabled = False
         if self._native_projections_enabled:
-            self._fetch_structs_fn = getattr(connection, "fetch_structs", None)
-            self._fetch_json_bytes_fn = getattr(connection, "fetch_json_bytes", None)
-            self._fetch_msgpack_bytes_fn = getattr(connection, "fetch_msgpack_bytes", None)
-            self._fetch_raw_json_value_fn = getattr(connection, "fetch_raw_json_value", None)
+            self._fetch_structs_fn = connection.fetch_structs if has_structs else None
+            self._fetch_json_bytes_fn = connection.fetch_json_bytes if has_json_bytes else None
+            self._fetch_msgpack_bytes_fn = connection.fetch_msgpack_bytes if has_msgpack_bytes else None
+            self._fetch_raw_json_value_fn = connection.fetch_raw_json_value if has_raw_json else None
             if self._enable_raw_select_executor:
                 self._raw_select_executor = BaseAsyncDriver._run_raw_select
             if execute_many_fn is not None:

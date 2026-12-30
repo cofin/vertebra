@@ -21,6 +21,7 @@ import msgspec
 from vertebra.framework.app import Vertebra
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import _is_loaded_instance
+from vertebra.supervisor import EXIT_STARTUP_FAILURE
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import (
     import_module,
@@ -37,8 +38,6 @@ __all__ = (
     "ensure_vertebra_integration",
     "enter_app_server_lifespan",
 )
-
-EXIT_STARTUP_FAILURE = 78
 
 logger = logging.getLogger(__name__)
 

@@ -303,14 +303,17 @@ def add_route(app: "Vertebra", route: Route) -> None:
         if is_websocket
         else effective_route.dependencies
     )
-    route_registry = app._dependency_registry.merge(
-        route_dependencies,
-        name=f"{effective_route.method} {effective_route.path}",
-    ).freeze()
-    if "app" in app._dependency_scopes:
-        plugins.check_app_divergence(app, route_registry, app._dependency_registry)
-        for existing_registry in app._route_di_registries:
-            plugins.check_app_divergence(app, route_registry, existing_registry)
+    if not route_dependencies:
+        route_registry = app._dependency_registry.freeze()
+    else:
+        route_registry = app._dependency_registry.merge(
+            route_dependencies,
+            name=f"{effective_route.method} {effective_route.path}",
+        ).freeze()
+        if "app" in app._dependency_scopes:
+            plugins.check_app_divergence(app, route_registry, app._dependency_registry)
+            for existing_registry in app._route_di_registries:
+                plugins.check_app_divergence(app, route_registry, existing_registry)
 
     req_scope_index: int | None = None
     if "request" in app._dependency_scopes:

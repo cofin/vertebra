@@ -107,7 +107,7 @@ class QueueHeartbeatResult(FrozenBaseStruct, frozen=True):
     """Renewed jobs flagged by ``request_cancel``; the worker should unwind them and settle the claim."""
 
 
-class QueueReservation(FrozenBaseStruct, frozen=True, kw_only=True):
+class QueueReservation(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
     """Idempotency reservation metadata binding a unique key to its owning job."""
 
     key: str

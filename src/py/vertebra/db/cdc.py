@@ -4,6 +4,8 @@ import collections
 import threading
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -151,7 +153,7 @@ class ChangeFeed:
                     "channel": self._config.channel,
                     "operation": operation,
                     "spilled": False,
-                    "payload": payload,
+                    "payload": msgspec.Raw(encoded),
                 }
             )
         for listener in listeners:

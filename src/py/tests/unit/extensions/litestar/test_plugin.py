@@ -11,8 +11,8 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from types import ModuleType, SimpleNamespace, get_original_bases
-from typing import Any, get_args
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import click
 import pytest
@@ -911,8 +911,8 @@ async def test_valkey_and_redis_store_operations_isolation_and_invalidation(
     store2 = store_cls.from_url(url, key_prefix="tenant2")
 
     assert isinstance(store1, litestar_base_store)
-    assert get_args(get_original_bases(_ValkeyStoreImpl)[0]) == (AsyncValkeyDriver, ValkeyConfig)
-    assert get_args(get_original_bases(_RedisStoreImpl)[0]) == (AsyncRedisDriver, RedisConfig)
+    assert _ValkeyStoreImpl._resolve_driver_classes() == (AsyncValkeyDriver, ValkeyConfig)
+    assert _RedisStoreImpl._resolve_driver_classes() == (AsyncRedisDriver, RedisConfig)
 
     try:
         await store1.set("session", b"token-123", expires_in=30)

@@ -5,15 +5,16 @@ import os
 from collections.abc import Buffer, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import unquote, urlsplit
 
 import msgspec
 
-from vertebra._vertebra import AsyncGcpTokenCache, GoogleCloudAuthError, SyncGcpTokenCache
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.module_loader import ensure_module, import_optional
+
+if TYPE_CHECKING:
+    from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 
 __all__ = (
     "GCS_DEFAULT_SCOPES",
@@ -264,6 +265,7 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                     raw_json = None
 
         if raw_json is not None:
+            decode_json = ensure_module("vertebra.utils.serializers").decode_json
             try:
                 payload = decode_json(raw_json)
             except (ValueError, TypeError, msgspec.DecodeError):
@@ -318,20 +320,20 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         *,
         allow_ambient_adc: bool = True,
         scopes: Sequence[str] = GCS_DEFAULT_SCOPES,
-    ) -> SyncGcpTokenCache:
+    ) -> "SyncGcpTokenCache":
         """Construct a unified vertebra._vertebra.SyncGcpTokenCache for this GCSConfig."""
         opts = self.to_token_cache_options(allow_ambient_adc=allow_ambient_adc, scopes=scopes)
-        return SyncGcpTokenCache(opts, list(scopes))
+        return cast("SyncGcpTokenCache", ensure_module("vertebra._vertebra").SyncGcpTokenCache(opts, list(scopes)))
 
     def async_token_cache(
         self,
         *,
         allow_ambient_adc: bool = True,
         scopes: Sequence[str] = GCS_DEFAULT_SCOPES,
-    ) -> AsyncGcpTokenCache:
+    ) -> "AsyncGcpTokenCache":
         """Construct a unified vertebra._vertebra.AsyncGcpTokenCache for this GCSConfig."""
         opts = self.to_token_cache_options(allow_ambient_adc=allow_ambient_adc, scopes=scopes)
-        return AsyncGcpTokenCache(opts, list(scopes))
+        return cast("AsyncGcpTokenCache", ensure_module("vertebra._vertebra").AsyncGcpTokenCache(opts, list(scopes)))
 
     def resolve_adc_token(
         self,
@@ -340,10 +342,11 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         allow_ambient_adc: bool = True,
     ) -> str | None:
         """Resolve an OAuth2 bearer token via vertebra._vertebra.SyncGcpTokenCache."""
+        native = ensure_module("vertebra._vertebra")
         try:
             cache = self.sync_token_cache(allow_ambient_adc=allow_ambient_adc, scopes=scopes)
             return cache.get_token().access_token
-        except (GoogleCloudAuthError, RuntimeError, ValueError, OSError):
+        except (native.GoogleCloudAuthError, RuntimeError, ValueError, OSError):
             return None
 
     async def resolve_adc_token_async(
@@ -353,10 +356,11 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         allow_ambient_adc: bool = True,
     ) -> str | None:
         """Asynchronously resolve an OAuth2 bearer token via vertebra._vertebra.AsyncGcpTokenCache."""
+        native = ensure_module("vertebra._vertebra")
         try:
             cache = self.async_token_cache(allow_ambient_adc=allow_ambient_adc, scopes=scopes)
             snap = await cache.get_token()
-        except (GoogleCloudAuthError, RuntimeError, ValueError, OSError):
+        except (native.GoogleCloudAuthError, RuntimeError, ValueError, OSError):
             return None
         else:
             return snap.access_token
@@ -694,6 +698,7 @@ class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
         """
         opts: dict[str, str] = {"tls_profile": self.tls_profile}
         if self.headers:
+            encode_json = ensure_module("vertebra.utils.serializers").encode_json
             opts["headers"] = encode_json(self.headers)
         _apply_timeout_options(
             opts,

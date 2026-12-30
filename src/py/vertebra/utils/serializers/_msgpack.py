@@ -9,10 +9,11 @@ import threading
 import uuid as _uuid_mod
 from typing import TYPE_CHECKING, Any, ClassVar, Final, overload
 
-from msgspec.msgpack import Decoder
+from msgspec.msgpack import Decoder, Encoder
 
 from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers._schema import (
+    _THREAD_ENCODER_POOL,
     DecimalFormat,
     MsgPackUuidFormat,
     get_thread_msgpack_encoder,
@@ -35,6 +36,19 @@ __all__ = (
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
 _MAX_TYPED_DECODERS: Final[int] = 1024
+_MAX_CUSTOM_ENCODERS: Final[int] = 256
+
+
+class _ThreadCustomMsgPackEncoders(threading.local):
+    """Per-thread cache of custom-type msgspec MessagePack encoders."""
+
+    encoders: "dict[tuple[tuple[Any, Callable[[Any], Any]], ...], Encoder]"
+
+    def __init__(self) -> None:
+        self.encoders = {}
+
+
+_THREAD_CUSTOM_ENCODERS: Final[_ThreadCustomMsgPackEncoders] = _ThreadCustomMsgPackEncoders()
 
 
 class MsgPackSerializer:
@@ -81,6 +95,11 @@ class MsgPackSerializer:
 
     def encode_bytes(self, value: Any) -> bytes:
         """Encode Python data directly into MessagePack bytes."""
+        if self._decimal_format == "string" and self._uuid_format == "canonical":
+            encoder = _THREAD_ENCODER_POOL.default_msgpack_encoder
+            if encoder is None:
+                encoder = _init_default_msgpack_encoder()
+            return encoder.encode(value)
         encoder = get_thread_msgpack_encoder(
             enc_hook=_normalize_msgpack_enc_value,
             decimal_format=self._decimal_format,
@@ -90,6 +109,12 @@ class MsgPackSerializer:
 
     def encode_into(self, value: Any, buffer: bytearray, offset: int = 0) -> None:
         """Encode Python data directly into a pre-allocated ``bytearray`` at ``offset``."""
+        if self._decimal_format == "string" and self._uuid_format == "canonical":
+            encoder = _THREAD_ENCODER_POOL.default_msgpack_encoder
+            if encoder is None:
+                encoder = _init_default_msgpack_encoder()
+            encoder.encode_into(value, buffer, offset)
+            return
         encoder = get_thread_msgpack_encoder(
             enc_hook=_normalize_msgpack_enc_value,
             decimal_format=self._decimal_format,
@@ -148,34 +173,32 @@ class MsgPackSerializer:
         return decoder.decode(raw)
 
 
-class _MsgPackTypeEncodersHook:
-    """Hashable ``enc_hook`` callable dispatching custom MessagePack type encoders with MRO fallback."""
+def _init_default_msgpack_encoder() -> Encoder:
+    """Create and cache the calling thread's default msgspec MessagePack encoder."""
+    encoder = Encoder(
+        enc_hook=_normalize_msgpack_enc_value,
+        decimal_format="string",
+        uuid_format="canonical",
+    )
+    _THREAD_ENCODER_POOL.default_msgpack_encoder = encoder
+    return encoder
 
-    __slots__ = ("_key", "_map")
 
-    def __init__(self, type_encoders: "Mapping[Any, Callable[[Any], Any]]") -> None:
-        key = tuple(type_encoders.items())
-        self._key: Final[tuple[tuple[Any, Callable[[Any], Any]], ...]] = key
-        self._map: Final[dict[Any, Callable[[Any], Any]]] = dict(key)
+def _build_custom_msgpack_encoder(frozen_map: "Mapping[Any, Callable[[Any], Any]]") -> Encoder:
+    """Build a msgspec MessagePack encoder from a snapshot of custom type encoders."""
 
-    def __hash__(self) -> int:
-        return hash(self._key)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _MsgPackTypeEncodersHook):
-            return NotImplemented
-        return self._key == other._key
-
-    def __call__(self, value: Any) -> Any:
+    def _enc_hook(value: Any) -> Any:
         value_type = type(value)
-        encoder = self._map.get(value_type)
+        encoder = frozen_map.get(value_type)
         if encoder is not None:
             return encoder(value)
         for base in value_type.__mro__[1:]:
-            encoder = self._map.get(base)
+            encoder = frozen_map.get(base)
             if encoder is not None:
                 return encoder(value)
         return _normalize_msgpack_enc_value(value)
+
+    return Encoder(enc_hook=_enc_hook)
 
 
 def get_default_msgpack_serializer() -> MsgPackSerializer:
@@ -201,8 +224,19 @@ def encode_msgpack_bytes_with_encoders(
     """Encode Python data into MessagePack bytes using custom type encoders with default fallback."""
     if not type_encoders:
         return encode_msgpack_bytes(data)
-    hook = _MsgPackTypeEncodersHook(type_encoders)
-    return get_thread_msgpack_encoder(enc_hook=hook).encode(data)
+    cache = _THREAD_CUSTOM_ENCODERS.encoders
+    try:
+        cache_key = tuple(type_encoders.items())
+        encoder = cache.get(cache_key)
+    except TypeError:
+        return _build_custom_msgpack_encoder(type_encoders).encode(data)
+    if encoder is None:
+        frozen_map = dict(cache_key)
+        encoder = _build_custom_msgpack_encoder(frozen_map)
+        if len(cache) >= _MAX_CUSTOM_ENCODERS:
+            del cache[next(iter(cache))]
+        cache[cache_key] = encoder
+    return encoder.encode(data)
 
 
 def encode_msgpack_into(value: Any, buffer: bytearray, offset: int = 0) -> None:

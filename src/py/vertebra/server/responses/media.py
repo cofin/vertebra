@@ -18,9 +18,8 @@ from vertebra._vertebra import (
     Response,
     TopicSubscription,
 )
-from vertebra.db.arrow import ArrowCursor
 from vertebra.framework.exceptions import _UnrenderableMediaTypeError
-from vertebra.storage.streaming import StreamingStorageResponse
+from vertebra.server.routing.compiled import _is_loaded_instance
 from vertebra.utils.serializers import (
     JSONSerializer,
     encode_json_bytes_with_encoders,
@@ -29,6 +28,7 @@ from vertebra.utils.serializers import (
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.background import BackgroundResponse
+    from vertebra.storage.streaming import StreamingStorageResponse
 
 __all__ = (
     "_DEFAULT_CONTENT_TYPE",
@@ -44,8 +44,10 @@ __all__ = (
     "_apply_content_type",
     "_build_response_content_type",
     "_encode_content_type_header",
+    "_is_arrow_cursor",
     "_is_background_response",
     "_is_potential_special_return",
+    "_is_streaming_storage_response",
     "_is_valid_response_headers",
     "_media_type_content_type",
     "_normalize_header_pairs",
@@ -60,9 +62,7 @@ _PLAIN_RETURN_TYPES: Final = (dict, list, bool, int, float, bytes, bytearray, me
 _DIRECT_SUBMIT_TYPES: Final = (
     RawJsonResponse,
     RawMsgPackResponse,
-    ArrowCursor,
     RustArrowCursor,
-    StreamingStorageResponse,
     TopicSubscription,
     GrpcResponseStream,
 )
@@ -249,6 +249,18 @@ def _is_background_response(raw: Any) -> TypeGuard["BackgroundResponse"]:
     return isinstance(bg_cls, type) and isinstance(raw, bg_cls)
 
 
+def _is_streaming_storage_response(raw: Any) -> TypeGuard["StreamingStorageResponse"]:
+    """Return True when ``raw`` is a ``StreamingStorageResponse`` without eagerly importing storage."""
+    if not isinstance(raw, msgspec.Struct):
+        return False
+    return _is_loaded_instance(raw, "vertebra.storage.streaming", "StreamingStorageResponse")
+
+
+def _is_arrow_cursor(raw: Any) -> bool:
+    """Return True when ``raw`` is a Python ``ArrowCursor`` without eagerly importing ``vertebra.db``."""
+    return _is_loaded_instance(raw, "vertebra.db.arrow", "ArrowCursor")
+
+
 def _is_potential_special_return(raw: Any) -> bool:
     """Return True when a handler result may be a streaming, Arrow, storage, buffered struct, background, or tuple response."""
     if raw is None or isinstance(raw, _PLAIN_RETURN_TYPES):
@@ -259,7 +271,12 @@ def _is_potential_special_return(raw: Any) -> bool:
         return _is_background_response(raw) or getattr(type(raw), "to_fastpath_tuple", None) is not None
     if dataclasses.is_dataclass(raw):
         return False
-    return isinstance(raw, tuple | AsyncIterable) or hasattr(raw, "status_code") or hasattr(raw, "status")
+    return (
+        _is_arrow_cursor(raw)
+        or isinstance(raw, tuple | AsyncIterable)
+        or hasattr(raw, "status_code")
+        or hasattr(raw, "status")
+    )
 
 
 def _is_valid_response_headers(headers: Any) -> bool:

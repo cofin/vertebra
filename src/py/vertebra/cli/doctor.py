@@ -7,17 +7,15 @@ from typing import Any, Literal
 import click
 import msgspec
 
-from vertebra.agent.mcp.validator import validate_mcp_readiness
-from vertebra.agent.services import AgentServices
 from vertebra.build.config import BuildConfig
 from vertebra.build.executor import LOCKFILE_PRIORITY, PackageManager, find_workspace_search_dirs
 from vertebra.build.tauri import TauriConfig, resolve_tauri_target
-from vertebra.cli.ai import find_mcp_target, verify_bot_adapters
 from vertebra.cli.errors import EXIT_USER_ERROR
 from vertebra.cli.plugin_registry import app_options, resolve_command_env
 from vertebra.cli.theme import console
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.config_tools import read_pyproject_section
+from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import format_json
 
 __all__ = (
@@ -427,10 +425,11 @@ def _app_option_provided(ctx: click.Context) -> bool:
 def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
     """Run MCP readiness and zero-network chat bot verification checks on a loaded application."""
     issues: list[DoctorIssue] = []
-
-    mcp_target = find_mcp_target(app)
+    ai_helpers = import_module("vertebra.cli.ai._helpers")
+    mcp_target = ai_helpers.find_mcp_target(app)
     if mcp_target is not None:
         service, bindings = mcp_target
+        validate_mcp_readiness = import_module("vertebra.agent.mcp.validator").validate_mcp_readiness
         mcp_report = validate_mcp_readiness(service, bindings=bindings)
         for finding in mcp_report.findings:
             message = f"{finding.subject}: {finding.message}" if finding.subject else finding.message
@@ -443,7 +442,7 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
                 )
             )
 
-    services = AgentServices.from_app(app)
+    services = import_module("vertebra.agent.services").AgentServices.from_app(app)
     if services is not None and services.bots:
         if services.bot_router is None:
             issues.append(
@@ -455,7 +454,7 @@ def _collect_app_readiness_issues(app: Any) -> list[DoctorIssue]:
                 )
             )
         else:
-            statuses = run_async(verify_bot_adapters(services.bots, services.bot_router, dry_run=True))
+            statuses = run_async(ai_helpers.verify_bot_adapters(services.bots, services.bot_router, dry_run=True))
             issues.extend(
                 DoctorIssue(
                     check=f"bots:{status.platform}",

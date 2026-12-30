@@ -11,14 +11,10 @@ import click
 import msgspec
 
 import vertebra
-from vertebra.agent.core.schema import validate_tool_descriptions
-from vertebra.cli.ai import collect_mcp_tools
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import app_options
 from vertebra.framework.app import Vertebra
-from vertebra.framework.asyncapi import AsyncAPIPlugin, AsyncAPISpecBuilder
-from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
     DIPlugin,
@@ -31,7 +27,7 @@ from vertebra.framework.plugins import (
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
 from vertebra.framework.security.principal import AuthorizationPredicate
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import import_module, import_optional
 from vertebra.utils.serializers import encode_json, format_json
 
 if TYPE_CHECKING:
@@ -224,8 +220,9 @@ def schema(
     elif normalized_type == "asyncapi":
         doc = _build_asyncapi_document(env.app)
     elif normalized_type == "mcp":
-        tools = collect_mcp_tools(env.app, env.app_path)
+        tools = import_module("vertebra.cli.ai._helpers").collect_mcp_tools(env.app, env.app_path)
         if strict_bounds:
+            validate_tool_descriptions = import_module("vertebra.agent.core.schema").validate_tool_descriptions
             violations = validate_tool_descriptions(tools)
             if violations:
                 msg = "Tool description bounds exceeded:\n" + "\n".join(f"- {item}" for item in violations)
@@ -799,17 +796,18 @@ def _coerce_schema_dict(raw: Any) -> dict[str, Any]:
 
 def _build_openapi_document(app: Any) -> dict[str, Any]:
     """Build the OpenAPI specification dictionary for ``app``."""
+    openapi_mod = import_module("vertebra.framework.openapi")
     for plugin in _iter_app_plugins(app):
-        if isinstance(plugin, OpenAPIPlugin):
-            return plugin.builder.build()
+        if isinstance(plugin, openapi_mod.OpenAPIPlugin):
+            return cast("dict[str, Any]", plugin.builder.build())
     private_builder = getattr(app, "_openapi_builder", None)
     private_build = getattr(private_builder, "build", None)
     if callable(private_build):
         return _coerce_schema_dict(private_build())
     if isinstance(app, Vertebra):
         raw_config = getattr(app, "openapi_config", None)
-        resolved_config = raw_config if isinstance(raw_config, OpenAPIConfig) else None
-        return OpenAPISpecBuilder.from_app(app, config=resolved_config).build()
+        resolved_config = raw_config if isinstance(raw_config, openapi_mod.OpenAPIConfig) else None
+        return cast("dict[str, Any]", openapi_mod.OpenAPISpecBuilder.from_app(app, config=resolved_config).build())
     openapi_schema = getattr(app, "openapi_schema", None)
     to_schema = getattr(openapi_schema, "to_schema", None)
     if callable(to_schema):
@@ -825,14 +823,15 @@ def _build_openapi_document(app: Any) -> dict[str, Any]:
 
 def _build_asyncapi_document(app: Any) -> dict[str, Any]:
     """Build the AsyncAPI 3.1.0 specification dictionary for ``app``."""
+    asyncapi_mod = import_module("vertebra.framework.asyncapi")
     for plugin in _iter_app_plugins(app):
-        if isinstance(plugin, AsyncAPIPlugin):
-            return plugin.builder.build()
+        if isinstance(plugin, asyncapi_mod.AsyncAPIPlugin):
+            return cast("dict[str, Any]", plugin.builder.build())
     state_builder = _get_state_value(app, "asyncapi_builder")
     build_fn = getattr(state_builder, "build", None)
     if callable(build_fn):
         return _coerce_schema_dict(build_fn())
-    return AsyncAPISpecBuilder().build()
+    return cast("dict[str, Any]", asyncapi_mod.AsyncAPISpecBuilder().build())
 
 
 def _policy_label(plan: SecurityRuntimePlan | None) -> str:

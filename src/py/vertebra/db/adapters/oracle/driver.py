@@ -2933,12 +2933,20 @@ def _call_client_hook(client: Any, method_name: str, *args: Any, **kwargs: Any) 
     return method(*args, **kwargs)
 
 
+_SCALAR_PARAM_TYPES: Final[frozenset[type[Any]]] = frozenset((int, float, str, bytes, bool, bytearray, type(None)))
+
+
 def _has_out_bind_vars(parameters: Sequence[Any] | Mapping[str, Any] | None) -> bool:
     """Return True when `parameters` includes at least one `OracleOutBindVar` placeholder."""
-    if parameters is None or isinstance(parameters, (str, bytes, bytearray)):
+    if not parameters or isinstance(parameters, (str, bytes, bytearray)):
         return False
     values = parameters.values() if isinstance(parameters, Mapping) else parameters
-    return any(callable(getattr(v, "setvalue", None)) and hasattr(v, "type_code") for v in values)
+    for value in values:
+        if type(value) in _SCALAR_PARAM_TYPES:
+            continue
+        if callable(getattr(value, "setvalue", None)) and hasattr(value, "type_code"):
+            return True
+    return False
 
 
 def __getattr__(name: str) -> Any:

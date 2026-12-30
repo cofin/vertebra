@@ -8,9 +8,9 @@ from vertebra.cache._types import CacheStats
 from vertebra.cache.keys import _parse_int_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
-__all__ = ("_MemoryState",)
+__all__ = ("_BaseMemoryBackend", "_MemoryState", "_SyncMemoryBackend")
 
 
 class _CappedLog:
@@ -278,9 +278,118 @@ class _MemoryState:
             self.expirations += 1
 
     def _evict_locked(self, now: float) -> None:
-        if len(self.entries) <= self.capacity:
-            return
         self._purge_expired_locked(now)
         while len(self.entries) > self.capacity:
             self.entries.popitem(last=False)
             self.evictions += 1
+
+
+class _BaseMemoryBackend:
+    """Shared in-memory LRU state, TTL math, and metrics helpers for sync and async backends."""
+
+    __slots__ = ("_clock", "_default_ttl", "_state")
+
+    def __init__(self, state: _MemoryState, *, default_ttl: float | None, clock: "Callable[[], float]") -> None:
+        self._state = state
+        self._default_ttl = default_ttl
+        self._clock = clock
+
+    def stats(self) -> CacheStats:
+        """Return a snapshot of in-memory cache metrics."""
+        return self._state.stats()
+
+    def record_hit(self) -> None:
+        """Record an L1 hit against the shared memory state."""
+        self._state.record_hit()
+
+    def _get_sync(self, key: str) -> bytes | None:
+        state = self._state
+        with state.lock:
+            entry = state.entries.get(key)
+            if entry is None:
+                state.misses += 1
+                return None
+            expires_at = entry.expires_at
+            if expires_at is not None and state.clock() >= expires_at:
+                del state.entries[key]
+                state.expirations += 1
+                state.misses += 1
+                return None
+            state.entries.move_to_end(key)
+            state.hits += 1
+            return entry.value
+
+    def _remaining_ttl(self, expires_at: float | None) -> float | None:
+        return max(0.0, expires_at - self._clock()) if expires_at is not None else None
+
+    def _get_with_ttl_sync(self, key: str) -> tuple[bytes, float | None] | None:
+        hit = self._state.get_with_expiry(key, record_stats=True)
+        return None if hit is None else (hit[0], self._remaining_ttl(hit[1]))
+
+    def _incr_sync(self, key: str, delta: int) -> tuple[int, float | None]:
+        new_val, expires_at = self._state.incr(key, delta, self._default_ttl)
+        return new_val, self._remaining_ttl(expires_at)
+
+    def _incr_existing_sync(self, key: str, delta: int) -> tuple[int, float | None] | None:
+        hit = self._state.incr_existing(key, delta)
+        return None if hit is None else (hit[0], self._remaining_ttl(hit[1]))
+
+    def _get_many_sync(self, keys: "Sequence[str]") -> dict[str, bytes]:
+        return {key: val for key in keys if (val := self._get_sync(key)) is not None}
+
+    def _delete_many_sync(self, unique_keys: "Sequence[str]") -> int:
+        return sum(1 for key in unique_keys if self._state.delete(key))
+
+    def _append_capped_sync(self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None) -> int:
+        if effective_ttl is not None and effective_ttl <= 0:
+            return 0
+        return self._state.append_capped(key, value, maxlen, effective_ttl)
+
+
+class _SyncMemoryBackend(_BaseMemoryBackend):
+    """Synchronous in-memory LRU cache backend backed by a non-optional ``_MemoryState``."""
+
+    __slots__ = ()
+
+    get = _BaseMemoryBackend._get_sync
+    get_with_ttl = _BaseMemoryBackend._get_with_ttl_sync
+    incr = _BaseMemoryBackend._incr_sync
+    incr_existing = _BaseMemoryBackend._incr_existing_sync
+    get_many = _BaseMemoryBackend._get_many_sync
+    delete_many = _BaseMemoryBackend._delete_many_sync
+
+    def set(self, key: str, value: bytes, effective_ttl: float | None) -> None:
+        self._state.set(key, value, effective_ttl)
+
+    def add(self, key: str, value: bytes, effective_ttl: float | None) -> bool:
+        return self._state.add(key, value, effective_ttl)
+
+    def delete(self, key: str) -> bool:
+        return self._state.delete(key)
+
+    def has(self, key: str) -> bool:
+        return self._state.has(key)
+
+    def touch(self, key: str, effective_ttl: float | None) -> bool:
+        return self._state.touch(key, effective_ttl)
+
+    def delete_prefix(self, prefix: str) -> int:
+        return self._state.delete_prefix(prefix)
+
+    def clear(self) -> None:
+        self._state.clear()
+
+    def append_capped(
+        self, key: str, value: bytes, *, maxlen: int, effective_ttl: float | None, channel: str | None = None
+    ) -> int:
+        del channel
+        return self._append_capped_sync(key, value, maxlen=maxlen, effective_ttl=effective_ttl)
+
+    def read_capped(self, key: str) -> tuple[int, list[bytes]]:
+        return self._state.read_capped(key)
+
+    def delete_capped(self, key: str) -> bool:
+        return self._state.delete_capped(key)
+
+    def close(self) -> None:
+        return None

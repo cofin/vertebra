@@ -17,7 +17,6 @@ from msgspec.inspect import is_struct
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
 from vertebra._vertebra import Response as NativeResponse
-from vertebra.db.arrow import ArrowCursor
 from vertebra.server.routing.paths import PathParamConverter, get_path_converter
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
@@ -54,7 +53,6 @@ ARROW_STREAM_MEDIA_TYPE: bytes = b"application/vnd.apache.arrow.stream"
 BODYLESS_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 FASTPATH_ATTR: str = "__vertebra_fastpath__"
 UNSET_DEFAULT: object = object()
-_ARROW_CURSOR_TYPES = (ArrowCursor, RustArrowCursor)
 _BUFFERED_RESPONSE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("starlette.responses", ("Response", "HTMLResponse", "PlainTextResponse", "JSONResponse", "RedirectResponse")),
     ("fastapi.responses", ("ORJSONResponse", "UJSONResponse")),
@@ -118,7 +116,7 @@ def serialize_fastpath_special_result(
         return None
     if isinstance(result, (RawJsonResponse, RawMsgPackResponse)):
         return result.to_fastpath_tuple(status=default_status if result.status == 200 else result.status)
-    if isinstance(result, _ARROW_CURSOR_TYPES):
+    if isinstance(result, RustArrowCursor) or _is_loaded_instance(result, "vertebra.db.arrow", "ArrowCursor"):
         raw_arrow: memoryview = result.buffer_view()
         return (
             default_status,
@@ -520,6 +518,15 @@ def _is_loaded_instance(app: Any, module_name: str, attr_name: str) -> bool:
         return False
     cls = getattr(mod, attr_name, None)
     return isinstance(cls, type) and isinstance(app, cls)
+
+
+def is_loaded_subclass(candidate: type[Any], module_name: str, attr_name: str) -> bool:
+    """Check ``issubclass(candidate, cls)`` only when ``module_name`` is already imported in ``sys.modules``."""
+    mod = sys.modules.get(module_name)
+    if mod is None:
+        return False
+    cls = getattr(mod, attr_name, None)
+    return isinstance(cls, type) and issubclass(candidate, cls)
 
 
 class _LazyRouteDispatchProvider:

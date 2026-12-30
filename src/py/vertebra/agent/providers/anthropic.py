@@ -36,6 +36,16 @@ from vertebra.utils.serializers import encode_json
 
 __all__ = ("AnthropicOutputConfig", "AnthropicProvider", "AnthropicThinking")
 
+_ANTHROPIC_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=True,
+    supports_thinking=True,
+    supports_prompt_caching=True,
+    supported_service_tiers=("standard", "priority"),
+)
+
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _RESERVED_ANTHROPIC_HEADERS: frozenset[str] = frozenset(
@@ -190,15 +200,7 @@ class AnthropicProvider(BatchStreamMixin):
     @property
     def capabilities(self) -> ModelCapabilities:
         """Return declared wire and runtime capabilities for this Anthropic provider."""
-        return ModelCapabilities(
-            supports_streaming=True,
-            supports_tools=True,
-            supports_multimodal=True,
-            supports_structured_output=True,
-            supports_thinking=True,
-            supports_prompt_caching=True,
-            supported_service_tiers=("standard", "priority"),
-        )
+        return _ANTHROPIC_CAPABILITIES
 
     async def stream_chat_batches(
         self,

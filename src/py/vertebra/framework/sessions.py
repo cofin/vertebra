@@ -9,11 +9,11 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.di import Provider
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.middleware.pipeline import NextHandler
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security.crypto import KeyRing
 from vertebra.framework.security.surface import (
-    _find_cookie,
     _matches_excluded_path,
     _normalize_exclude_patterns,
 )
@@ -319,7 +319,7 @@ class ServerSideSessionMiddleware:
             return await call_next(request)
 
         store = self._resolve_store()
-        raw_cookie = _find_cookie(request.headers.get_all("cookie"), self._cookie_name)
+        raw_cookie = find_cookie(request.headers.get_all("cookie"), self._cookie_name)
         verified_sid, needs_resign = (
             self._verify_cookie_with_rotation(raw_cookie) if raw_cookie is not None else (None, False)
         )

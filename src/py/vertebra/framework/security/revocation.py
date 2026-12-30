@@ -70,10 +70,32 @@ class SecurityEpochStore(Protocol):
         ...
 
 
+_REVOCATION_SHARD_COUNT = 16
+
+
+class _RevocationShard:
+    """Single lock shard owning a partition of in-memory access-token revocation entries."""
+
+    __slots__ = ("entries", "expiry_heap", "lock")
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], datetime | None] = {}
+        self.expiry_heap: _ExpiryHeap[tuple[str, str], datetime] = _ExpiryHeap()
+        self.lock = threading.Lock()
+
+    def prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
+        return self.expiry_heap.prune(
+            now,
+            get_expiry=self.entries.get,
+            remove=self.entries.pop,
+            limit=limit,
+        )
+
+
 class MemoryAccessTokenRevocationStore:
     """Thread-safe in-memory access-token JTI revocation store with bounded UTC TTL pruning."""
 
-    __slots__ = ("_clock", "_entries", "_expiry_heap", "_lock", "_max_entries")
+    __slots__ = ("_clock", "_max_entries", "_shard_mask", "_shards")
 
     def __init__(
         self,
@@ -95,9 +117,9 @@ class MemoryAccessTokenRevocationStore:
             raise ImproperConfigurationError(msg)
         self._clock: Callable[[], datetime] = clock or _utc_now
         self._max_entries = max_entries
-        self._entries: dict[tuple[str, str], datetime | None] = {}
-        self._expiry_heap: _ExpiryHeap[tuple[str, str], datetime] = _ExpiryHeap()
-        self._lock = threading.Lock()
+        shard_count = 1 if max_entries is not None else _REVOCATION_SHARD_COUNT
+        self._shard_mask = shard_count - 1
+        self._shards: tuple[_RevocationShard, ...] = tuple(_RevocationShard() for _ in range(shard_count))
 
     async def revoke(
         self,
@@ -125,19 +147,20 @@ class MemoryAccessTokenRevocationStore:
         if expiry_utc is not None and expiry_utc <= now:
             return
         key = (subject, jti)
-        with self._lock:
-            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
-            if key not in self._entries and self._max_entries is not None and len(self._entries) >= self._max_entries:
-                self._prune_locked(now)
-                if len(self._entries) >= self._max_entries:
+        shard = self._shards[hash(key) & self._shard_mask] if self._shard_mask else self._shards[0]
+        with shard.lock:
+            shard.prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            if key not in shard.entries and self._max_entries is not None and len(shard.entries) >= self._max_entries:
+                shard.prune_locked(now)
+                if len(shard.entries) >= self._max_entries:
                     msg = "MemoryAccessTokenRevocationStore capacity reached"
                     raise RuntimeError(msg)
-            self._entries[key] = expiry_utc
+            shard.entries[key] = expiry_utc
             if expiry_utc is not None:
-                self._expiry_heap.push(expiry_utc, key)
-                self._expiry_heap.compact_if_needed(
-                    len(self._entries),
-                    lambda: ((exp, k) for k, exp in self._entries.items() if exp is not None),
+                shard.expiry_heap.push(expiry_utc, key)
+                shard.expiry_heap.compact_if_needed(
+                    len(shard.entries),
+                    lambda: ((exp, k) for k, exp in shard.entries.items() if exp is not None),
                 )
 
     async def is_access_token_revoked(self, jti: str, *, subject: str) -> bool:
@@ -146,34 +169,32 @@ class MemoryAccessTokenRevocationStore:
             return False
         now = _aware_utc(self._clock())
         key = (subject, jti)
-        with self._lock:
-            if key not in self._entries:
+        shard = self._shards[hash(key) & self._shard_mask] if self._shard_mask else self._shards[0]
+        with shard.lock:
+            if key not in shard.entries:
                 return False
-            expiry = self._entries[key]
+            expiry = shard.entries[key]
             if expiry is not None and expiry <= now:
-                del self._entries[key]
+                del shard.entries[key]
                 return False
             return True
 
     async def purge_expired(self) -> int:
         """Remove expired revocation records and return the number of pruned entries."""
         now = _aware_utc(self._clock())
-        with self._lock:
-            return self._prune_locked(now)
+        removed = 0
+        for shard in self._shards:
+            with shard.lock:
+                removed += shard.prune_locked(now)
+        return removed
 
     def __len__(self) -> int:
         """Return the number of currently stored revocation entries."""
-        with self._lock:
-            return len(self._entries)
-
-    def _prune_locked(self, now: datetime, *, limit: int | None = None) -> int:
-        """Pop expired heap heads while holding ``self._lock``."""
-        return self._expiry_heap.prune(
-            now,
-            get_expiry=self._entries.get,
-            remove=self._entries.pop,
-            limit=limit,
-        )
+        total = 0
+        for shard in self._shards:
+            with shard.lock:
+                total += len(shard.entries)
+        return total
 
 
 class KVAccessTokenRevocationStore:

@@ -97,9 +97,8 @@ from vertebra.server.responses import (
     _to_str_header_pairs,
     get_worker_executor,
 )
-from vertebra.server.responses.media import TypeEncoders
+from vertebra.server.responses.media import TypeEncoders, _is_streaming_storage_response
 from vertebra.server.responses.streaming import _extract_streaming_response
-from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.type_guards import unwrap_type_alias
 
@@ -1473,7 +1472,7 @@ def _is_uncacheable_result(raw: Any, status_code: int) -> bool:
         return True
     if isinstance(raw, Iterator) and not isinstance(raw, (*_RAW_BUFFER_TYPES, str, Mapping, Sequence)):
         return True
-    if isinstance(raw, (GrpcResponseStream, TopicSubscription, StreamingStorageResponse)):
+    if isinstance(raw, (GrpcResponseStream, TopicSubscription)) or _is_streaming_storage_response(raw):
         return True
     if isinstance(raw, tuple) and len(raw) == 3 and isinstance(raw[2], TopicSubscription):
         return True

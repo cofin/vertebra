@@ -337,7 +337,7 @@ class _AdapterSyncSessionContext[DriverT]:
             driver = config.driver_type(
                 self._connection,
                 statement_config=stmt_cfg,
-                driver_features=dict(config.driver_features),
+                driver_features=dict(config.driver_features) if config.driver_features else {},
                 shared_pool=config._pool_is_shared,
             )
             self._driver = driver
@@ -852,7 +852,7 @@ class _AdapterAsyncSessionContext[DriverT]:
             driver = config.driver_type(
                 self._connection,
                 statement_config=stmt_cfg,
-                driver_features=dict(config.driver_features),
+                driver_features=dict(config.driver_features) if config.driver_features else {},
                 shared_pool=config._pool_is_shared,
             )
             self._driver = driver

@@ -46,6 +46,25 @@ from vertebra.utils.serializers import encode_json
 
 __all__ = ("GoogleGenAIProvider",)
 
+_GEMINI_INTERACTIONS_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=True,
+    supports_thinking=True,
+    supports_prompt_caching=True,
+    supported_service_tiers=("standard", "flex", "priority", "deferred"),
+)
+_GEMINI_GENERATE_CONTENT_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=True,
+    supports_thinking=True,
+    supports_prompt_caching=True,
+    supported_service_tiers=("standard", "flex", "priority"),
+)
+
 
 class GoogleGenAIProvider(BatchStreamMixin):
     """Stream Gemini responses from the Developer or Vertex AI REST API on the native provider stream."""
@@ -143,19 +162,10 @@ class GoogleGenAIProvider(BatchStreamMixin):
     @property
     def capabilities(self) -> ModelCapabilities:
         """Return declared wire and runtime capabilities for this Gemini provider."""
-        tiers: tuple[ServiceTier, ...] = (
-            ("standard", "flex", "priority", "deferred")
+        return (
+            _GEMINI_INTERACTIONS_CAPABILITIES
             if self.api_mode == "interactions"
-            else ("standard", "flex", "priority")
-        )
-        return ModelCapabilities(
-            supports_streaming=True,
-            supports_tools=True,
-            supports_multimodal=True,
-            supports_structured_output=True,
-            supports_thinking=True,
-            supports_prompt_caching=True,
-            supported_service_tiers=tiers,
+            else _GEMINI_GENERATE_CONTENT_CAPABILITIES
         )
 
     async def stream_chat_batches(

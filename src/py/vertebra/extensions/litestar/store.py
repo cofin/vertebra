@@ -2,6 +2,7 @@
 
 import math
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -9,12 +10,9 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.backends import ttl_seconds
-from vertebra.db.adapters.redis import AsyncRedisDriver, RedisConfig
-from vertebra.db.adapters.valkey import AsyncValkeyDriver, ValkeyConfig
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
-from vertebra.storage import AsyncObjectStore, AsyncReadableFile, StorageConfig
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 from vertebra.utils.text import validate_identifier
 
@@ -22,6 +20,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from litestar.stores.base import Store as _LitestarStore
+
+    from vertebra.db.adapters.redis import RedisConfig
+    from vertebra.db.adapters.valkey import ValkeyConfig
+    from vertebra.storage import AsyncObjectStore, AsyncReadableFile, StorageConfig
 
 __all__ = (
     "MemoryStore",
@@ -80,7 +82,7 @@ class ObjectStoreFileSystemAdapter:
         _ = (args, kwargs)
         return super().__new__(_resolve_filesystem_subclass(cls))
 
-    def __init__(self, store: AsyncObjectStore | StorageConfig | str, *, base_path: str = "") -> None:
+    def __init__(self, store: "AsyncObjectStore | StorageConfig | str", *, base_path: str = "") -> None:
         self._store = _resolve_object_store(store)
         if base_path.startswith("/") or "\\" in base_path or ".." in base_path.split("/"):
             raise ValueError("base_path must be a relative prefix without parent segments")
@@ -169,7 +171,7 @@ class ObjectStoreFileSystemAdapter:
 
     async def open(
         self, file: str | os.PathLike[str], mode: str = "rb", buffering: int = -1, **kwargs: Any
-    ) -> AsyncReadableFile:
+    ) -> "AsyncReadableFile":
         """Open a native asynchronous reader with nonblocking synchronous seek/tell."""
         _ = (buffering, kwargs)
         if mode != "rb":
@@ -246,12 +248,14 @@ class _AsyncCacheStoreAdapter:
         self._l1_url = l1_url
         prefix = f"{self._key_prefix}:"
         if driver is not None:
+            valkey_driver_mod = sys.modules.get("vertebra.db.adapters.valkey.driver")
+            valkey_driver_cls = getattr(valkey_driver_mod, "AsyncValkeyDriver", None) if valkey_driver_mod else None
             self._cache = AsyncCacheStore.from_driver(
                 driver,
                 key_prefix=prefix,
                 capacity=capacity,
                 client_tracking=client_tracking,
-                is_valkey=isinstance(driver, AsyncValkeyDriver),
+                is_valkey=isinstance(valkey_driver_cls, type) and isinstance(driver, valkey_driver_cls),
             )
         else:
             self._cache = AsyncCacheStore(url, l1_url=l1_url, capacity=capacity, key_prefix=prefix)
@@ -384,14 +388,15 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
     @classmethod
     def from_valkey(
         cls,
-        config_or_url: ValkeyConfig | str,
+        config_or_url: "ValkeyConfig | str",
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
     ) -> Self:
         """Create a store backed by Valkey with client-side caching."""
+        driver_cls, config_cls = _get_valkey_classes()
         return cls(
-            driver=_resolve_cache_driver(AsyncValkeyDriver, ValkeyConfig, None, config_or_url),
+            driver=_resolve_cache_driver(driver_cls, config_cls, None, config_or_url),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
         )
@@ -399,14 +404,15 @@ class _MemoryStoreImpl(_AsyncCacheStoreAdapter):
     @classmethod
     def from_redis(
         cls,
-        config_or_url: RedisConfig | str,
+        config_or_url: "RedisConfig | str",
         *,
         key_prefix: str = "vertebra",
         client_tracking: bool = True,
     ) -> Self:
         """Create a store backed by Redis."""
+        driver_cls, config_cls = _get_redis_classes()
         return cls(
-            driver=_resolve_cache_driver(AsyncRedisDriver, RedisConfig, None, config_or_url),
+            driver=_resolve_cache_driver(driver_cls, config_cls, None, config_or_url),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
         )
@@ -416,8 +422,9 @@ class _DriverStoreImpl[DriverT, ConfigT](_AsyncCacheStoreAdapter):
     """Shared base for Valkey and Redis Litestar stores backed by AsyncCacheStore."""
 
     __slots__ = ()
-    _driver_cls: type[DriverT]
-    _config_cls: type[ConfigT]
+    _driver_module: str
+    _driver_attr: str
+    _config_attr: str
 
     def __init__(
         self,
@@ -428,12 +435,18 @@ class _DriverStoreImpl[DriverT, ConfigT](_AsyncCacheStoreAdapter):
         client_tracking: bool = True,
         capacity: int = 2048,
     ) -> None:
+        driver_cls, config_cls = self._resolve_driver_classes()
         super().__init__(
-            driver=_resolve_cache_driver(self._driver_cls, self._config_cls, driver, config_or_url),
+            driver=_resolve_cache_driver(driver_cls, config_cls, driver, config_or_url),
             key_prefix=key_prefix,
             client_tracking=client_tracking,
             capacity=capacity,
         )
+
+    @classmethod
+    def _resolve_driver_classes(cls) -> tuple[type[Any], type[Any]]:
+        mod = ensure_module(cls._driver_module)
+        return getattr(mod, cls._driver_attr), getattr(mod, cls._config_attr)
 
     @classmethod
     def from_url(cls, url: str, *, key_prefix: str = "vertebra", client_tracking: bool = True) -> Self:
@@ -441,20 +454,22 @@ class _DriverStoreImpl[DriverT, ConfigT](_AsyncCacheStoreAdapter):
         return cls(config_or_url=url, key_prefix=key_prefix, client_tracking=client_tracking)
 
 
-class _ValkeyStoreImpl(_DriverStoreImpl[AsyncValkeyDriver, ValkeyConfig]):
+class _ValkeyStoreImpl(_DriverStoreImpl["Any", "ValkeyConfig"]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Valkey driver."""
 
     __slots__ = ()
-    _driver_cls = AsyncValkeyDriver
-    _config_cls = ValkeyConfig
+    _driver_module = "vertebra.db.adapters.valkey"
+    _driver_attr = "AsyncValkeyDriver"
+    _config_attr = "ValkeyConfig"
 
 
-class _RedisStoreImpl(_DriverStoreImpl[AsyncRedisDriver, RedisConfig]):
+class _RedisStoreImpl(_DriverStoreImpl["Any", "RedisConfig"]):
     """Litestar-compatible Store backed by AsyncCacheStore and native Redis driver."""
 
     __slots__ = ()
-    _driver_cls = AsyncRedisDriver
-    _config_cls = RedisConfig
+    _driver_module = "vertebra.db.adapters.redis"
+    _driver_attr = "AsyncRedisDriver"
+    _config_attr = "RedisConfig"
 
 
 class _ResponseCacheStoreImpl(_MemoryStoreImpl):
@@ -468,7 +483,7 @@ class _ObjectKVStoreImpl:
 
     __slots__ = ("_prefix", "_store")
 
-    def __init__(self, store: AsyncObjectStore | StorageConfig | str, *, namespace: str | None = None) -> None:
+    def __init__(self, store: "AsyncObjectStore | StorageConfig | str", *, namespace: str | None = None) -> None:
         self._store = _resolve_object_store(store)
         self._prefix = "vertebra-store/"
         if namespace is not None:
@@ -558,11 +573,27 @@ def _resolve_cache_driver(driver_cls: type[Any], config_cls: type[Any], driver: 
     return driver_cls(cfg)
 
 
-def _resolve_object_store(store: AsyncObjectStore | StorageConfig | str | None) -> AsyncObjectStore:
+def _get_redis_classes() -> tuple[type[Any], type[Any]]:
+    mod = ensure_module("vertebra.db.adapters.redis")
+    return mod.AsyncRedisDriver, mod.RedisConfig
+
+
+def _get_valkey_classes() -> tuple[type[Any], type[Any]]:
+    mod = ensure_module("vertebra.db.adapters.valkey")
+    return mod.AsyncValkeyDriver, mod.ValkeyConfig
+
+
+def _get_object_store_cls() -> type[Any]:
+    mod = ensure_module("vertebra.storage")
+    return cast("type[Any]", mod.AsyncObjectStore)
+
+
+def _resolve_object_store(store: "AsyncObjectStore | StorageConfig | str | None") -> "AsyncObjectStore":
     """Resolve an explicit backend without silently selecting a default."""
     if store is None or store == "":
         raise ImproperConfigurationError("An explicit object store configuration is required")
-    return store if isinstance(store, AsyncObjectStore) else AsyncObjectStore(store)
+    store_cls = _get_object_store_cls()
+    return cast("AsyncObjectStore", store if isinstance(store, store_cls) else store_cls(store))
 
 
 if TYPE_CHECKING:

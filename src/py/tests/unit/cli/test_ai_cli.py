@@ -325,7 +325,7 @@ def test_vtb_ai_bridge_and_run_stdio_commands(
         bridge_calls["timeout_s"] = timeout_s
         return 0
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai"), "run_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.commands"), "run_stdio_bridge", fake_bridge)
     res_bridge = runner.invoke(
         cli,
         [

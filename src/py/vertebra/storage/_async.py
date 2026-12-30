@@ -352,11 +352,25 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
 
     async def head(self, path: str) -> ObjectMeta:
         """Asynchronously read object metadata via Rust Tokio awaitable."""
-        return self._native_to_object_meta(await self._require_native().head(self._key(path)))
+        key = self._key(path)
+        native = self._native
+        if native is None:
+            native = self._require_native()
+        if self._scheme == "memory":
+            await checkpoint()
+            return self._native_to_object_meta(self._require_sync_native().head(key))
+        return self._native_to_object_meta(await native.head(key))
 
     async def exists(self, path: str) -> bool:
         """Asynchronously check whether an object exists via Rust Tokio awaitable."""
-        return bool(await self._require_native().exists(self._key(path)))
+        key = self._key(path)
+        native = self._native
+        if native is None:
+            native = self._require_native()
+        if self._scheme == "memory":
+            await checkpoint()
+            return bool(self._require_sync_native().exists(key))
+        return bool(await native.exists(key))
 
     async def delete(self, path: str) -> None:
         """Asynchronously delete an object via Rust Tokio awaitable."""

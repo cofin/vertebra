@@ -37,6 +37,7 @@ class MemoryQueueBackend:
         "_idempotency_keys",
         "_identities",
         "_in_flight",
+        "_in_flight_by_task_id",
         "_lanes",
         "_leases",
         "_lock",
@@ -54,6 +55,7 @@ class MemoryQueueBackend:
             "agent": collections.deque(),
         }
         self._in_flight: dict[str, tuple[TaskEnvelope, float]] = {}
+        self._in_flight_by_task_id: dict[str, str] = {}
         self._scheduled: list[TaskEnvelope] = []
         self._idempotency_keys: set[str] = set()
         self._idempotency_envelopes: dict[str, TaskEnvelope] = {}
@@ -133,6 +135,7 @@ class MemoryQueueBackend:
                 if len(claimed) >= batch_size:
                     break
                 env, _ = self._in_flight.pop(handle)
+                self._drop_in_flight_index_locked(env.task_id, handle)
                 self._cancel_requested.discard(env.task_id)
                 if env.expires_at is not None and env.expires_at <= now:
                     self._update_record(env.task_id, status="expired", completed_at=now, worker_id=None)
@@ -166,6 +169,7 @@ class MemoryQueueBackend:
                     reclaimed_env,
                     now + self._config.visibility_timeout_seconds,
                 )
+                self._in_flight_by_task_id[reclaimed_env.task_id] = new_handle
                 self._update_record(
                     reclaimed_env.task_id,
                     status="running",
@@ -194,6 +198,7 @@ class MemoryQueueBackend:
                         active_env,
                         now + self._config.visibility_timeout_seconds,
                     )
+                    self._in_flight_by_task_id[active_env.task_id] = handle
                     self._update_record(
                         active_env.task_id,
                         status="running",
@@ -213,6 +218,7 @@ class MemoryQueueBackend:
         with self._lock:
             removed_entry = self._in_flight.pop(envelope.receipt_handle, None)
             if removed_entry is not None:
+                self._drop_in_flight_index_locked(removed_entry[0].task_id, envelope.receipt_handle)
                 self._cancel_requested.discard(envelope.task_id)
                 self._evict_idempotency_for(removed_entry[0])
                 self._update_record(
@@ -250,17 +256,16 @@ class MemoryQueueBackend:
                     )
                 return QueueHeartbeatResult(missed_job_ids=frozenset({envelope_or_ids.task_id}))
 
-            by_task_id = {env.task_id: (handle, env) for handle, (env, _) in self._in_flight.items()}
             touched: set[str] = set()
             missed: set[str] = set()
             cancel_requested: set[str] = set()
             for task_id in envelope_or_ids:
                 if not task_id:
                     continue
-                found = by_task_id.get(task_id)
-                if found is not None:
-                    handle, env = found
-                    self._in_flight[handle] = (env, new_locked_until)
+                handle = self._in_flight_by_task_id.get(task_id)
+                entry = self._in_flight.get(handle) if handle is not None else None
+                if handle is not None and entry is not None:
+                    self._in_flight[handle] = (entry[0], new_locked_until)
                     touched.add(task_id)
                     if task_id in self._cancel_requested:
                         cancel_requested.add(task_id)
@@ -275,7 +280,7 @@ class MemoryQueueBackend:
     async def request_cancel(self, task_id: str) -> bool:
         """Flag an active in-flight task as cancel-requested without clearing its lease."""
         with self._lock:
-            if any(env.task_id == task_id for env, _ in self._in_flight.values()):
+            if task_id in self._in_flight_by_task_id:
                 self._cancel_requested.add(task_id)
                 return True
             return False
@@ -288,8 +293,10 @@ class MemoryQueueBackend:
     ) -> bool:
         """Release an in-flight task back to ready or scheduled status without incrementing attempt."""
         with self._lock:
-            if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
+            removed = self._in_flight.pop(envelope.receipt_handle, None) if envelope.receipt_handle else None
+            if removed is None or not envelope.receipt_handle:
                 return False
+            self._drop_in_flight_index_locked(removed[0].task_id, envelope.receipt_handle)
             self._cancel_requested.discard(envelope.task_id)
             now = time.time()
             has_delay = delay_seconds is not None and delay_seconds > 0
@@ -341,8 +348,10 @@ class MemoryQueueBackend:
     ) -> tuple[bool, DeadLetterEntry | None]:
         """Negatively acknowledge task and report whether the fenced claim settlement succeeded."""
         with self._lock:
-            if not envelope.receipt_handle or self._in_flight.pop(envelope.receipt_handle, None) is None:
+            removed = self._in_flight.pop(envelope.receipt_handle, None) if envelope.receipt_handle else None
+            if removed is None or not envelope.receipt_handle:
                 return False, None
+            self._drop_in_flight_index_locked(removed[0].task_id, envelope.receipt_handle)
             self._cancel_requested.discard(envelope.task_id)
 
             err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
@@ -504,12 +513,13 @@ class MemoryQueueBackend:
                     return True
 
             if include_running:
-                for handle, (env, _) in list(self._in_flight.items()):
-                    if env.task_id == task_id:
-                        self._in_flight.pop(handle, None)
-                        self._cancel_requested.add(task_id)
-                        self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
-                        return True
+                running_handle = self._in_flight_by_task_id.get(task_id)
+                if running_handle is not None:
+                    self._in_flight.pop(running_handle, None)
+                    self._drop_in_flight_index_locked(task_id, running_handle)
+                    self._cancel_requested.add(task_id)
+                    self._update_record(task_id, status="cancelled", completed_at=now, worker_id=None)
+                    return True
 
             return False
 
@@ -523,6 +533,7 @@ class MemoryQueueBackend:
             if entry is None or entry[0].task_id != envelope.task_id:
                 return False
             self._in_flight.pop(handle, None)
+            self._drop_in_flight_index_locked(envelope.task_id, handle)
             self._cancel_requested.discard(envelope.task_id)
             self._update_record(
                 envelope.task_id,
@@ -712,6 +723,7 @@ class MemoryQueueBackend:
             for lane_queue in self._lanes.values():
                 lane_queue.clear()
             self._in_flight.clear()
+            self._in_flight_by_task_id.clear()
             self._scheduled.clear()
             self._idempotency_keys.clear()
             self._idempotency_envelopes.clear()
@@ -805,6 +817,15 @@ class MemoryQueueBackend:
         if existing is None or existing.task_id == envelope.task_id:
             self._idempotency_keys.discard(key)
             self._idempotency_envelopes.pop(key, None)
+
+    def _drop_in_flight_index_locked(self, task_id: str, handle: str) -> None:
+        if self._in_flight_by_task_id.get(task_id) != handle:
+            return
+        for remaining_handle, (remaining_env, _) in self._in_flight.items():
+            if remaining_env.task_id == task_id:
+                self._in_flight_by_task_id[task_id] = remaining_handle
+                return
+        self._in_flight_by_task_id.pop(task_id, None)
 
     def _update_record(self, task_id: str, **updates: object) -> None:
         existing = self._records.get(task_id)

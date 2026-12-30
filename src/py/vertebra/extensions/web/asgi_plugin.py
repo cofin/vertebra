@@ -51,6 +51,7 @@ from vertebra.server.routing.paths import (
 from vertebra.server.routing.paths import ExtractedRoute as BaseExtractedRoute
 from vertebra.server.routing.paths import RouterTable as BaseRouterTable
 from vertebra.server.routing.paths import _extract_param_types_from_path as _extract_core_param_types
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -534,13 +535,11 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
             fast_res = await fastpath.dispatch(scope, receive, tracked_send)
             if fast_res is not None:
                 status, fast_headers, body_view = fast_res
-                out_headers = (
-                    append_missing_byte_headers(list(fast_headers), cors_headers)
-                    if cors_headers
-                    else list(fast_headers)
+                out_headers: list[tuple[bytes, bytes]] = (
+                    append_missing_byte_headers(list(fast_headers), cors_headers) if cors_headers else fast_headers
                 )
                 if active_compression is not None:
-                    out_body, out_headers = _maybe_compress_body(
+                    out_body, out_headers = await _maybe_compress_body_async(
                         body_view,
                         out_headers,
                         plan=plan,
@@ -551,6 +550,8 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
                 else:
                     out_body = body_view
                 if method == "HEAD":
+                    if out_headers is fast_headers:
+                        out_headers = list(fast_headers)
                     set_content_length(out_headers, len(out_body))
                     out_body = b""
                 await send_asgi_direct(send, status, out_headers, out_body)
@@ -645,7 +646,7 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
                         )
 
                 if needs_compression:
-                    out_body, out_headers = _maybe_compress_body(
+                    out_body, out_headers = await _maybe_compress_body_async(
                         full_body,
                         out_headers,
                         plan=plan,
@@ -994,6 +995,49 @@ def _accepts_gzip(req_headers: Any) -> bool:
     return False
 
 
+_GZIP_OFFLOAD_THRESHOLD_BYTES: int = 16 * 1024
+
+
+def _compress_gzip(raw_bytes: bytes, compresslevel: int) -> bytes:
+    """Compress ``raw_bytes`` with gzip at ``compresslevel``."""
+    return gzip.compress(raw_bytes, compresslevel=compresslevel)
+
+
+def _prepare_gzip_compression(
+    body_view: bytes | memoryview,
+    headers: list[tuple[bytes, bytes]],
+    *,
+    plan: OffloadPlan | None,
+    req_headers: Any,
+    path: str,
+    status: int,
+) -> tuple[bytes, int] | None:
+    if plan is None or plan.compression is None or status in {204, 304}:
+        return None
+    if not _accepts_gzip(req_headers):
+        return None
+    if get_header_value(headers, b"content-encoding") is not None:
+        return None
+    if path in plan.compression.excluded_paths:
+        return None
+    if len(body_view) < plan.compression.minimum_size:
+        return None
+    raw_bytes = bytes(body_view) if isinstance(body_view, memoryview) else body_view
+    level = max(1, min(9, plan.compression.gzip_compress_level))
+    return raw_bytes, level
+
+
+def _finish_gzip_headers(
+    headers: list[tuple[bytes, bytes]],
+    compressed: bytes,
+) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+    updated = [(k, v) for k, v in headers if k.lower() != b"content-length"]
+    updated.append((b"content-encoding", b"gzip"))
+    updated.append((b"content-length", str(len(compressed)).encode("ascii")))
+    merge_vary_header(updated, b"Accept-Encoding")
+    return compressed, updated
+
+
 def _maybe_compress_body(
     body_view: bytes | memoryview,
     headers: list[tuple[bytes, bytes]],
@@ -1003,20 +1047,48 @@ def _maybe_compress_body(
     path: str,
     status: int,
 ) -> tuple[bytes | memoryview, list[tuple[bytes, bytes]]]:
-    if plan is None or plan.compression is None or status in {204, 304}:
+    prepared = _prepare_gzip_compression(
+        body_view,
+        headers,
+        plan=plan,
+        req_headers=req_headers,
+        path=path,
+        status=status,
+    )
+    if prepared is None:
         return body_view, headers
-    if not _accepts_gzip(req_headers):
+    raw_bytes, level = prepared
+    return _finish_gzip_headers(headers, _compress_gzip(raw_bytes, level))
+
+
+async def _maybe_compress_body_async(
+    body_view: bytes | memoryview,
+    headers: list[tuple[bytes, bytes]],
+    *,
+    plan: OffloadPlan | None,
+    req_headers: Any,
+    path: str,
+    status: int,
+) -> tuple[bytes | memoryview, list[tuple[bytes, bytes]]]:
+    if len(body_view) < _GZIP_OFFLOAD_THRESHOLD_BYTES:
+        return _maybe_compress_body(
+            body_view,
+            headers,
+            plan=plan,
+            req_headers=req_headers,
+            path=path,
+            status=status,
+        )
+    prepared = _prepare_gzip_compression(
+        body_view,
+        headers,
+        plan=plan,
+        req_headers=req_headers,
+        path=path,
+        status=status,
+    )
+    if prepared is None:
         return body_view, headers
-    if get_header_value(headers, b"content-encoding") is not None:
-        return body_view, headers
-    if path in plan.compression.excluded_paths:
-        return body_view, headers
-    if len(body_view) < plan.compression.minimum_size:
-        return body_view, headers
-    raw_bytes = bytes(body_view) if isinstance(body_view, memoryview) else body_view
-    compressed = gzip.compress(raw_bytes, compresslevel=max(1, min(9, plan.compression.gzip_compress_level)))
-    updated = [(k, v) for k, v in headers if k.lower() != b"content-length"]
-    updated.append((b"content-encoding", b"gzip"))
-    updated.append((b"content-length", str(len(compressed)).encode("ascii")))
-    merge_vary_header(updated, b"Accept-Encoding")
-    return compressed, updated
+    raw_bytes, level = prepared
+    compressed = await run_sync(_compress_gzip, raw_bytes, level)
+    return _finish_gzip_headers(headers, compressed)

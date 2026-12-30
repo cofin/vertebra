@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl
 
 import msgspec
 
+from vertebra.framework.cookies import parse_cookies
 from vertebra.framework.exceptions import PayloadTooLargeException
 from vertebra.framework.params._multipart import compile_multipart_plan, is_multipart_upload_annotation
 from vertebra.framework.params.declaration import _attach_merged_meta
@@ -25,7 +26,6 @@ from vertebra.framework.params.markers import (
     _parse_msgspec_error,
     _pydantic_dec_hook,
 )
-from vertebra.framework.security.surface import _parse_cookies
 from vertebra.utils.serializers import TypeCodecRegistry
 from vertebra.utils.serializers.pydantic import is_pydantic_schema_type
 
@@ -220,7 +220,7 @@ class RequestParams:
 
         cookie_decls = self._cookie_decls
         if cookie_decls:
-            _assign_map(cookie_decls, _parse_cookies(request.headers.get_all("cookie")), raw, result)
+            _assign_map(cookie_decls, parse_cookies(request.headers.get_all("cookie")), raw, result)
 
         if validation_struct is not None:
             dec_hook = self._dec_hook
@@ -262,10 +262,17 @@ class RequestParams:
                 return None
             ordered_field_names.append(field_name)
 
-        if self._dec_hook is None and len(param_keys) == len(self.canonical_declarations) == 1:
-            decl = self.canonical_declarations[0]
-            if _is_unconstrained_scalar_decl(decl):
-                return _compile_scalar_positional_extractor(decl)
+        if (
+            self._dec_hook is None
+            and len(param_keys) == len(self.canonical_declarations)
+            and len(set(param_keys)) == len(param_keys)
+        ):
+            decl_by_key = {decl.param_key: decl for decl in self.canonical_declarations}
+            ordered_decls = tuple(decl_by_key[param_key] for param_key in param_keys if param_key in decl_by_key)
+            if len(ordered_decls) == len(param_keys) and all(
+                _is_unconstrained_scalar_decl(decl) for decl in ordered_decls
+            ):
+                return _compile_scalar_positional_extractor(ordered_decls)
 
         is_single = len(ordered_field_names) == 1
         field0 = ordered_field_names[0]
@@ -351,7 +358,7 @@ class RequestParams:
                                 raw[field_name] = val
 
             if cookie_fields:
-                cookies = _parse_cookies(request.headers.get_all("cookie"))
+                cookies = parse_cookies(request.headers.get_all("cookie"))
                 if cookies:
                     for wire_name, field_name in cookie_fields:
                         val = cookies.get(wire_name, _MISSING)
@@ -706,43 +713,90 @@ def _make_scalar_resolver(decl: "ParamDeclaration") -> Callable[[Any], Any]:
 
 
 def _compile_scalar_positional_extractor(
-    decl: "ParamDeclaration",
+    decls: "tuple[ParamDeclaration, ...]",
 ) -> "Callable[[Request, Mapping[str, Any]], tuple[Any, ...]]":
-    """Extract one scalar directly, leaving multi-field conversion to msgspec."""
-    loc = decl.location
-    wire_name = decl.wire_name
-    resolve = _make_scalar_resolver(decl)
+    """Extract unconstrained scalar parameters directly, bypassing ``raw``, ``msgspec.convert``, and ``attrgetter``."""
+    if len(decls) == 1:
+        decl = decls[0]
+        loc = decl.location
+        wire_name = decl.wire_name
+        resolve = _make_scalar_resolver(decl)
 
-    if loc == "path":
+        if loc == "path":
 
-        def _extract_single_path(
-            request: "Request",
-            path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
-        ) -> tuple[Any, ...]:
-            resolved_path: Mapping[str, Any] = path_map or request.path_params
-            return (resolve(resolved_path.get(wire_name, _MISSING)),)
+            def _extract_single_path(
+                request: "Request",
+                path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+            ) -> tuple[Any, ...]:
+                resolved_path: Mapping[str, Any] = path_map or request.path_params
+                return (resolve(resolved_path.get(wire_name, _MISSING)),)
 
-        return _extract_single_path
+            return _extract_single_path
 
-    if loc == "query":
+        if loc == "query":
 
-        def _extract_single_query(
+            def _extract_single_query(
+                request: "Request",
+                _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+            ) -> tuple[Any, ...]:
+                raw_query = request.query
+                return (resolve(_parse_query_dict(raw_query).get(wire_name, _MISSING) if raw_query else _MISSING),)
+
+            return _extract_single_query
+
+        def _extract_single_header(
             request: "Request",
             _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
         ) -> tuple[Any, ...]:
-            raw_query = request.query
-            return (resolve(_parse_query_dict(raw_query).get(wire_name, _MISSING) if raw_query else _MISSING),)
+            raw_val = request.headers.get_last(wire_name)
+            return (resolve(_MISSING if raw_val is None else raw_val),)
 
-        return _extract_single_query
+        return _extract_single_header
 
-    def _extract_single_header(
+    count = len(decls)
+    path_specs: list[tuple[int, str, Callable[[Any], Any]]] = []
+    query_specs: list[tuple[int, str, Callable[[Any], Any]]] = []
+    header_specs: list[tuple[int, str, Callable[[Any], Any]]] = []
+    for idx, decl in enumerate(decls):
+        spec = (idx, decl.wire_name, _make_scalar_resolver(decl))
+        if decl.location == "path":
+            path_specs.append(spec)
+        elif decl.location == "query":
+            query_specs.append(spec)
+        else:
+            header_specs.append(spec)
+    path_tuple = tuple(path_specs)
+    query_tuple = tuple(query_specs)
+    header_tuple = tuple(header_specs)
+    use_direct_headers = len(header_tuple) <= _DIRECT_HEADER_LOOKUP_LIMIT
+
+    def _extract_many_scalars(
         request: "Request",
-        _path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+        path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
     ) -> tuple[Any, ...]:
-        raw_val = request.headers.get_last(wire_name)
-        return (resolve(_MISSING if raw_val is None else raw_val),)
+        values: list[Any] = [None] * count
+        if path_tuple:
+            resolved_path: Mapping[str, Any] = path_map or request.path_params
+            for idx, wire_name, resolve in path_tuple:
+                values[idx] = resolve(resolved_path.get(wire_name, _MISSING))
+        if query_tuple:
+            raw_query = request.query
+            query_map: Mapping[str, Any] = _parse_query_dict(raw_query) if raw_query else _EMPTY_MAPPING
+            for idx, wire_name, resolve in query_tuple:
+                values[idx] = resolve(query_map.get(wire_name, _MISSING))
+        if header_tuple:
+            headers = request.headers
+            if use_direct_headers:
+                for idx, wire_name, resolve in header_tuple:
+                    raw_val = headers.get_last(wire_name)
+                    values[idx] = resolve(_MISSING if raw_val is None else raw_val)
+            else:
+                header_dict = headers.as_dict()
+                for idx, wire_name, resolve in header_tuple:
+                    values[idx] = resolve(header_dict.get(wire_name, _MISSING))
+        return tuple(values)
 
-    return _extract_single_header
+    return _extract_many_scalars
 
 
 def _merge_compatible_declarations(

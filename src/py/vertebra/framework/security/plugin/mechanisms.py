@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import msgspec
 
 from vertebra._vertebra import Headers, Request
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.security.policy import (
     Authenticated,
@@ -28,7 +29,6 @@ from vertebra.framework.security.principal import (
 )
 from vertebra.framework.security.surface import (
     _decode_request_raw_path,
-    _find_cookie,
     _forwarded_hop,
     _matches_excluded_path,
 )
@@ -202,7 +202,7 @@ def authenticate_bearer_sync(
     if plugin._config.epoch_store is not None:
         msg = "SecurityPlugin with epoch_store configured requires async authentication"
         raise ImproperConfigurationError(msg)
-    auth_header = headers.get("authorization")
+    auth_header = _last_header_value(headers, "authorization")
     if not auth_header:
         return NoCredentials()
     return _verify_jwt_sync(
@@ -219,7 +219,7 @@ async def authenticate_bearer_async(
     headers: _HeadersLike,
     excluded: bool,
 ) -> Authenticated[Principal[Any]] | InvalidCredentials | NoCredentials:
-    auth_header = headers.get("authorization")
+    auth_header = _last_header_value(headers, "authorization")
     if not auth_header:
         return NoCredentials()
     return await _verify_jwt_async(
@@ -243,7 +243,7 @@ def authenticate_cookie_jwt_sync(
     token_cookies = plugin._config.token_cookies
     if token_cookies is None:
         return NoCredentials()
-    raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
+    raw_token = find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
     if not raw_token:
         return NoCredentials()
     return _verify_jwt_sync(
@@ -263,7 +263,7 @@ async def authenticate_cookie_jwt_async(
     token_cookies = plugin._config.token_cookies
     if token_cookies is None:
         return NoCredentials()
-    raw_token = _find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
+    raw_token = find_cookie(request.headers.get_all("cookie"), token_cookies.access_cookie_name)
     if not raw_token:
         return NoCredentials()
     return await _verify_jwt_async(
@@ -506,7 +506,7 @@ def resolve_principal_sync(
         iap_principal = resolve_iap_principal(plugin, headers, excluded, raw_path)
         if iap_principal is not None:
             return iap_principal
-    return resolve_hmac_principal(plugin, headers.get("authorization"), excluded)
+    return resolve_hmac_principal(plugin, _last_header_value(headers, "authorization"), excluded)
 
 
 async def resolve_principal_async(
@@ -526,7 +526,7 @@ async def resolve_principal_async(
         if iap_principal is not None:
             return iap_principal
 
-    auth_header = headers.get("authorization")
+    auth_header = _last_header_value(headers, "authorization")
     if not auth_header:
         return None
     outcome = await _verify_jwt_async(
@@ -846,6 +846,16 @@ def collect_guard_security_keys(providers: "Mapping[DependencyKey, Provider]") -
         if provider is not None and not provider.is_seed:
             return [key]
     return []
+
+
+def _last_header_value(headers: _HeadersLike, name: str) -> str | None:
+    """Return the last header value matching ``name`` for both native ``Headers`` and plain mappings."""
+    if isinstance(headers, Headers):
+        return headers.get_last(name)
+    get_last = getattr(headers, "get_last", None)
+    if callable(get_last):
+        return cast("str | None", get_last(name))
+    return headers.get(name)
 
 
 def _coerce_authorization_snapshot(resolved: Any) -> AuthorizationSnapshot | None:

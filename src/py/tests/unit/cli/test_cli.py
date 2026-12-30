@@ -239,7 +239,7 @@ def launch(
         importlib.import_module("vertebra.cli.dev"), "_start_frontend_dev", lambda *args, **kwargs: (None, None)
     )
     monkeypatch.setattr(
-        importlib.import_module("vertebra.cli.run").cli_workers_mod, "execute_worker_cli", lambda *args, **kwargs: 0
+        importlib.import_module("vertebra.cli.workers"), "execute_worker_cli", lambda *args, **kwargs: 0
     )
     for key in _LOGGING_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)

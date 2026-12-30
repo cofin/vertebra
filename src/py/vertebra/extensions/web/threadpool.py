@@ -32,7 +32,7 @@ async def run_asgi_sync[**P, R](
     If a future AnyIO release removes ``claim_worker_thread``, execution falls back to
     ``starlette.concurrency.run_in_threadpool`` when loaded.
     """
-    if "anyio" not in sys.modules:
+    if sys.modules.get("anyio") is None:
         if not args and not kwargs:
             return await run_sync(cast("Callable[[], R]", fn))
         return await run_sync(_invoke_plain, fn, args, kwargs)
@@ -98,6 +98,8 @@ def _resolve_anyio_bridge() -> tuple[Any, Any, Any, Any] | None:
         return cached
     eventloop_mod = sys.modules.get("anyio._core._eventloop")
     if eventloop_mod is None:
+        if "anyio._core._eventloop" in sys.modules:
+            _cached_bridge = None
         return None
     claim_worker_thread = getattr(eventloop_mod, "claim_worker_thread", None)
     threadlocals = getattr(eventloop_mod, "threadlocals", None)

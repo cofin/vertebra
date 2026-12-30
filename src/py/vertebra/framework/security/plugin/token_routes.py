@@ -8,6 +8,7 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.di import Provider
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security.config import TokenCookieConfig, TokenRouteConfig
 from vertebra.framework.security.policy import InvalidCredentials, public
@@ -25,7 +26,6 @@ from vertebra.framework.security.refresh_tokens import (
     _clears_token_cookies,
     _TokenErrorCode,
 )
-from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -260,7 +260,7 @@ def _make_logout_handler(
         if body is None:
             return _error_response(400, "invalid_request")
         cookie_lines = request.headers.get_all("cookie")
-        has_token_cookie = any(_find_cookie(cookie_lines, name) is not None for name in cookie_names)
+        has_token_cookie = any(find_cookie(cookie_lines, name) is not None for name in cookie_names)
         try:
             principal = await verify_access(request)
             await service.end_session(

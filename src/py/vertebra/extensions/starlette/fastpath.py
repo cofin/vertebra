@@ -67,9 +67,10 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
 class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled Starlette routes."""
 
-    __slots__ = ("_app_router", "_sync_to_thread")
+    __slots__ = ("_app_router", "_buffered_response_types", "_sync_to_thread")
 
     _app_router: Any
+    _buffered_response_types: frozenset[type] | None
     _sync_to_thread: bool
     _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
@@ -84,6 +85,7 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     ) -> None:
         self._sync_to_thread = sync_to_thread
         self._app_router = None
+        self._buffered_response_types = None
         super().__init__(
             router_table,
             app=app,
@@ -150,6 +152,7 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
                 send=send,
                 sync_to_thread=self._sync_to_thread,
                 method=method,
+                buffered_types=self._buffered_response_types,
             )
         except Exception as exc:
             if self._app is not None and getattr(self._app, "debug", False):
@@ -161,6 +164,7 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
 
     def _after_bind_app(self) -> None:
         self._app_router = getattr(self._app, "router", None) if self._app is not None else None
+        self._buffered_response_types = get_buffered_response_types()
 
     @staticmethod
     def _extract_routes(app: Any) -> RouterTable:
@@ -190,6 +194,7 @@ async def dispatch_handler_direct(
     send: Any,
     sync_to_thread: bool = False,
     method: str | None = None,
+    buffered_types: frozenset[type] | None = None,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a middleware-free Starlette endpoint with pre-seeded Request._body."""
     if compiled.is_asgi_endpoint:
@@ -231,7 +236,7 @@ async def dispatch_handler_direct(
             method,
         )
 
-    buffered = serialize_buffered_response(response, default_status=200)
+    buffered = serialize_buffered_response(response, default_status=200, buffered_types=buffered_types)
     if buffered is not None:
         return _strip_head_body(buffered, method)
 

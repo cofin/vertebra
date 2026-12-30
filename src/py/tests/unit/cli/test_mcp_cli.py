@@ -118,7 +118,7 @@ def test_vtb_ai_bridge_cli_command(monkeypatch: Any) -> None:
         invoked["timeout_s"] = timeout_s
         return 0
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai"), "run_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.commands"), "run_stdio_bridge", fake_bridge)
     runner = CliRunner()
     result = runner.invoke(
         ai,
@@ -675,7 +675,7 @@ def test_vtb_ai_bridge_audience_and_mutual_exclusion(monkeypatch: pytest.MonkeyP
         captured.update(kwargs)
         return 0
 
-    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai"), "run_stdio_bridge", fake_bridge)
+    monkeypatch.setattr(importlib.import_module("vertebra.cli.ai.commands"), "run_stdio_bridge", fake_bridge)
     runner = CliRunner()
 
     conflict_res = runner.invoke(
@@ -1734,7 +1734,7 @@ def test_vtb_ai_inspect_and_call_mcp_remote_url(monkeypatch: pytest.MonkeyPatch)
     _app, server = _make_healthy_mcp_app()
     seen_targets: list[Any] = []
     inspect_mod = importlib.import_module("vertebra.cli.ai.inspect")
-    call_mod = importlib.import_module("vertebra.cli.ai")
+    call_mod = importlib.import_module("vertebra.cli.ai.commands")
     real_mcp_client = inspect_mod.MCPClient
 
     def _redirect_client(target: Any, **kwargs: Any) -> Any:

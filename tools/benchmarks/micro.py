@@ -548,6 +548,53 @@ def benchmark_host_fastpath_dispatch(iterations: int = 2000) -> MicroBenchSample
     )
 
 
+def benchmark_host_fastpath_dispatch_prebuilt_scope(iterations: int = 2000) -> MicroBenchSample:
+    """Benchmark Starlette DirectRouteDispatcher.dispatch reusing a pre-built AsgiScope."""
+    if _STARLETTE_APPLICATIONS is None or _STARLETTE_RESPONSES is None or _STARLETTE_ROUTING is None:
+        msg = "starlette optional dependency is unavailable for host_fastpath_dispatch_prebuilt_scope"
+        raise RuntimeError(msg)
+
+    starlette_cls = _STARLETTE_APPLICATIONS.Starlette
+    route_cls = _STARLETTE_ROUTING.Route
+    json_response_cls = _STARLETTE_RESPONSES.JSONResponse
+
+    async def get_item(request: Any) -> Any:
+        return json_response_cls({"item_id": request.path_params["item_id"], "ok": True})
+
+    app = starlette_cls(routes=[route_cls("/items/{item_id}", get_item, methods=["GET"])])
+    fastpath = StarletteDirectRouteDispatcher.from_app(app)
+    req = Request.from_parts("GET", "/items/42", headers=[("accept", "application/json")])
+    scope = req.asgi_scope()
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_message: dict[str, Any]) -> None:
+        return None
+
+    loop = asyncio.new_event_loop()
+    try:
+        probe = loop.run_until_complete(fastpath.dispatch(scope, noop_receive, noop_send))
+        if probe is None or probe[0] != 200:
+            msg = f"Starlette DirectRouteDispatcher.dispatch returned unexpected outcome: {probe!r}"
+            raise RuntimeError(msg)
+
+        def run() -> None:
+            _ = loop.run_until_complete(fastpath.dispatch(scope, noop_receive, noop_send))
+
+        median_ns, p99_ns, ops_per_sec = _time_callable(run, iterations=iterations)
+    finally:
+        loop.close()
+
+    return MicroBenchSample(
+        name="host_fastpath_dispatch_prebuilt_scope",
+        iterations=iterations,
+        median_ns=median_ns,
+        p99_ns=p99_ns,
+        ops_per_sec=ops_per_sec,
+    )
+
+
 def benchmark_cache_memory_get_set(iterations: int = 2000) -> MicroBenchSample:
     """Benchmark SyncCacheStore in-memory set, get hit, and get miss cycle."""
     store = SyncCacheStore("memory://", capacity=256)
@@ -966,6 +1013,7 @@ def run_all_micro_benchmarks(*, iterations: int = 2000) -> MicroBenchSuiteResult
         benchmark_params_extract_invoke,
         benchmark_di_guard_invoke,
         benchmark_host_fastpath_dispatch,
+        benchmark_host_fastpath_dispatch_prebuilt_scope,
         benchmark_cache_memory_get_set,
         benchmark_broker_lease_checkout,
         benchmark_wsgi_environ_items,
