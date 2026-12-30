@@ -28,7 +28,7 @@ verified:
     commit: dd06fe1b3
 sources:
   - id: py-async-bridge
-    resource: repo:src/rs/vertebra-core/src/py_async.rs::TaskAwaitable
+    resource: repo:src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable
     title: "Per-extension Tokio runtime and Future-free TaskAwaitable bridge"
   - id: notify-queue
     resource: repo:src/rs/vertebra-core/src/notify.rs::AsyncCompletionQueue
@@ -108,10 +108,10 @@ This research evaluates building a Vertebra-owned Rust `asyncio` event loop (sim
 | Live 3.15t loop explosion | `VERTEBRA_THREADS=4` spawns 193 `vertebra-event-` threads (202 total); `VERTEBRA_THREADS=1` spawns 48 (50 total) | Disables `use_inline_event_loop` and `drive_native_batch`; `VERTEBRA_CPU_COUNT` is unread | `src/rs/vertebra-http/src/main.rs::spawn_python_workers`[^server-main] |
 | CLI `--loop` clobber | `cli/launch.py` and `cli/litestar.py` default `--loop` to `"auto"` and `.lower()` it | Inherited `VERTEBRA_LOOP` is overwritten on every `vtb run` invocation | `src/py/vertebra/cli/launch.py::ServerLaunchEnv`[^cli-launch] |
 | Non-suspending HTTP | `Worker._run_inline_event_loop` wakes via `add_reader`, drains up to 16 batches, and steps coroutines in C via `PyIter_Send` | Loop scheduling barely runs on this path | `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch`[^asgi-batch-driver] |
-| Per-wheel Tokio runtimes | 16 async-capable `cdylib` wheels call `configure_runtime` (`vtb-<label>`, `default_workers = 1` for `sqlite`/`duckdb`, `clamp(2, 4)` for async-IO; previously uniform `vtb-core-rt` clamped `2..16`) | Eliminates idle reactor workers on `sqlite`/`duckdb` and cuts default async-IO workers from 16 to 4 | `src/rs/vertebra-core/src/py_async.rs::TaskAwaitable`[^py-async-bridge][^duckdb-client] |
+| Per-wheel Tokio runtimes | 16 async-capable `cdylib` wheels call `configure_runtime` (`vtb-<label>`, `default_workers = 1` for `sqlite`/`duckdb`, `clamp(2, 4)` for async-IO; previously uniform `vtb-core-rt` clamped `2..16`) | Eliminates idle reactor workers on `sqlite`/`duckdb` and cuts default async-IO workers from 16 to 4 | `src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable`[^py-async-bridge][^duckdb-client] |
 | Embedded static-link boundary | `vertebra-http` statically links `vertebra-py` as an `rlib` and shares its `vtb-http` handle via `set_embedded_runtime_handle` when `worker_threads > 1` | Avoids a duplicate `vtb-py` Tokio runtime inside embedded `vertebra-server`; still shadows external `_vertebra` wheels | `src/rs/vertebra-http/Cargo.toml`[^workspace-cargo] |
 | Cross-wheel ABI boundary | Separate `cdylib` wheels link independent `tokio` copies with private `tokio_thread_local!` context state | Passing a `tokio::runtime::Handle` across wheels is unsound; cross-wheel contracts require `#[repr(C)]` vtable capsules | `src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule`[^broker-capsule][^adr-004] |
-| `LoopCloseHook` vs `zuvloop` | `uvloop` and `rloop` accept `setattr("close", ...)`; `zuvloop` rejects it and falls back to `weakref.finalize` | `weakref.finalize` does not fire on `loop.close()` while a loop stays referenced | `src/rs/vertebra-core/src/py_async.rs::TaskAwaitable`[^py-async-bridge] |
+| `LoopCloseHook` vs `zuvloop` | `uvloop` and `rloop` accept `setattr("close", ...)`; `zuvloop` rejects it and falls back to `weakref.finalize` | `weakref.finalize` does not fire on `loop.close()` while a loop stays referenced | `src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable`[^py-async-bridge] |
 | Request task context | `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` run each request inside `_RequestTask` (`RequestTaskScope`) with a private `contextvars.Context` from step one | `asyncio.current_task()`, `asyncio.timeout`, `TaskGroup`, and Starlette/FastAPI HTTP middleware work before the first suspension without workarounds | `src/rs/vertebra-py/src/asgi/request_task.rs::RequestTask`[^request-task] |
 
 ## Live Free-Threaded Observation (Python 3.15t Release Binary)

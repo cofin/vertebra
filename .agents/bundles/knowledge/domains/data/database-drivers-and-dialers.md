@@ -63,7 +63,7 @@ sources:
     resource: repo:src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache
     title: Bounded query plans
   - id: blocking-db
-    resource: repo:src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion
+    resource: repo:src/rs/vertebra-core/src/py_async/mod.rs::spawn_blocking_completion
     title: Blocking tasks and loop completion
   - id: queue-dialect
     resource: repo:src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect
@@ -343,7 +343,7 @@ CockroachDB (`--cluster=<id>`, `SAVEPOINT cockroach_restart`, `RESET ALL`) is co
 [^duck-options]: `src/py/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
 [^sqlite-epoch]: `src/rs/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
 [^plan-cache]: `src/rs/vertebra-db/src/py_cursor.rs::PlanLruCache` — Bounded query plans.
-[^blocking-db]: `src/rs/vertebra-core/src/py_async.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
+[^blocking-db]: `src/rs/vertebra-core/src/py_async/mod.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
 [^queue-dialect]: `src/py/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
 [^pg-uuid]: `src/rs/vertebra-postgres/src/python_values.rs` — PostgreSQL value projection.
 [^src-tests-cockroachdb-live-py]: `src/py/tests/integration/db/test_cockroachdb_live.py` — Opt-in CockroachDB container integration suite.

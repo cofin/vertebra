@@ -125,7 +125,7 @@ sources:
     resource: repo:src/rs/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH
     title: RESP nesting depth cap
   - id: resp-client
-    resource: repo:src/rs/vertebra-resp/src/client.rs::checkout_connection
+    resource: repo:src/rs/vertebra-resp/src/client/engine.rs::checkout_connection
     title: RESP semaphore-bounded pool_max_size checkout and cluster redirection retry loop
   - id: resp-cluster
     resource: repo:src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT
@@ -347,7 +347,7 @@ sources:
     resource: repo:src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner
     title: DuckDB pool execution, ColumnHint UUID/TimestampTz hints, and httpfs bootstrap
   - id: duckdb-values
-    resource: repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py
+    resource: repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types
     title: DuckDB Timestamp and nested Python value conversion
   - id: sqlite-config
     resource: repo:src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig
@@ -431,7 +431,7 @@ sources:
   - `RespError` carries optional `sqlstate` and `vendor_code` fields via `with_db_metadata`, though standard RESP protocol error parsers leave both as `None` [^resp-error].
   - `RespConfig::build_redis` delegates to `RespConfig::build_redis_with_options` with `RedisBuildOptions::default()`; `vertebra-redis` forwards `connect_timeout_ms`, `command_timeout_ms`, `tls_*`, `sentinel_username`/`sentinel_password`, `verify_sentinel_role`, `shared_pubsub_socket`, `read_from_replicas` (default `false`), and `enable_capa_redirect` (default `false`) into `RedisBuildOptions` [^resp-config] [^redis-py-client].
   - When `tls_insecure = true`, `InsecureServerCertVerifier` skips certificate chain and hostname checks while verifying TLS 1.2/1.3 handshake signatures against the presented certificate's public key [^resp-config].
-  - `tracking.rs` provides `handle_resp2_invalidation_frame` and `build_client_tracking_redirect_cmd` (automatically appending `BCAST` when non-empty prefixes are configured), and `client.rs` bounds active pool checkouts with `pool_permits` (`Semaphore::new(pool_max_size.max(1))`), isolates Sentinel handshake auth via `sentinel_handshake_config()`, and requires `protocol=3` when `shared_pubsub_socket = true` [^resp-tracking] [^resp-client].
+  - `tracking.rs` provides `handle_resp2_invalidation_frame` and `build_client_tracking_redirect_cmd` (automatically appending `BCAST` when non-empty prefixes are configured), and `client/engine.rs` bounds active pool checkouts with `pool_permits` (`Semaphore::new(pool_max_size.max(1))`), isolates Sentinel handshake auth via `sentinel_handshake_config()`, and requires `protocol=3` when `shared_pubsub_socket = true` [^resp-tracking] [^resp-client].
   - `CLIENT TRACKING ON` enables `NOLOOP` on both RESP3 and RESP2 `REDIRECT` connections, and `TrackingCache` shards revisions across 64 cache-line-padded `AtomicU64` slots (FNV-1a) plus a `global_revision` epoch [^resp-tracking] [^resp-client]. Direct Rust callers of `RespEngine::execute_command_routed` do not auto-evict L1. Running `SELECT` on a pooled connection silently flushes L1 once because `TrackingCache` is not scoped by database index.
 - **`vertebra-db2`**:
   - `Db2BrokerBackend` tracks active queries via `CancelRegistry` for `DbRpcOp::Cancel` (returning `ok_count(0)` only when idle), `db2_cell_to_scalar` rejects `Db2CellValue::Lob` with `NotSupported` (`0A000`), and `Db2StatementRunner::run_statement_materializing_lobs` materializes progressive LOBs within `lob_chunk_size`; `pipeline()` runs via Python `SyncDB2Pipeline`/`AsyncDB2Pipeline` transactional batching rather than native DRDA pipelining [^db2-broker] [^db2-runner]. During pool shutdown, `begin_close_pool` snapshots and interrupts active handles on `Db2BrokerPool` after pool removal. A request that cloned `Arc<Db2BrokerPool>` before removal and registers after that snapshot is not retroactively interrupted, so cleanup `Rollback` is not aborted.
@@ -574,7 +574,7 @@ sources:
 [^resp-config]: `src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier`: Shared RESP TLS profile validation, `RedisBuildOptions`, and URL checks.
 [^resp-transport]: `src/rs/vertebra-resp/src/transport.rs::effective_read_timeout`: RESP blocking command read timeout handling.
 [^resp-codec]: `src/rs/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH`: RESP nesting depth cap.
-[^resp-client]: `src/rs/vertebra-resp/src/client.rs::checkout_connection`: RESP semaphore-bounded `pool_max_size` checkout and cluster redirection retry loop.
+[^resp-client]: `src/rs/vertebra-resp/src/client/engine.rs::checkout_connection`: RESP semaphore-bounded `pool_max_size` checkout and cluster redirection retry loop.
 [^resp-cluster]: `src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT`: RESP `16,384` cluster hash slots.
 [^resp-pubsub]: `src/rs/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES`: RESP pub/sub queue caps and subscribe confirmation timeout.
 [^resp-tracking]: `src/rs/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS`: RESP client-side tracking invalidation buffer cap.
@@ -648,7 +648,7 @@ sources:
 [^pg-deadline]: `src/rs/vertebra-postgres/src/session/deadline.rs::CommandBudget`: PostgreSQL command deadline validation.
 [^pg-errors]: `src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py`: PostgreSQL Rust-to-Python exception mapping and transient propagation.
 [^duckdb-inner]: `src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner`: DuckDB pool execution, `ColumnHint` `Uuid`/`TimestampTz` hints, and `httpfs` bootstrap.
-[^duckdb-values]: `src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py`: DuckDB `Timestamp` and nested Python value conversion.
+[^duckdb-values]: `src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types`: DuckDB `Timestamp` and nested Python value conversion.
 [^sqlite-config]: `src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig`: SQLite shared and isolated in-memory URI classification.
 [^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool`: SQLite worker pool, shared-memory readers, and `clear_bindings` on interrupt.
 [^mssql-client]: `src/rs/vertebra-mssql/src/client.rs::MssqlClient`: MSSQL client `reset_session` and session lifecycle.

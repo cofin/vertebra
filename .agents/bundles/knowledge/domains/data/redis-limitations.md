@@ -34,7 +34,7 @@ sources:
     resource: repo:src/py/vertebra/db/driver/resp.py::ClusterRedirect
     title: Shared RESP3 cluster redirect, CRC16-XMODEM slot, and RESP3Error primitives
   - id: redis-client-core-rs
-    resource: repo:src/rs/vertebra-resp/src/client.rs::RespEngine
+    resource: repo:src/rs/vertebra-resp/src/client/engine.rs::RespEngine
     title: Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback
   - id: redis-pubsub-rs
     resource: repo:src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener
@@ -66,14 +66,14 @@ sources:
 ## Operational Boundaries
 
 - **Pub/Sub Channel Isolation**: [`SyncRedisListener`](../../../../../src/rs/vertebra-redis/src/pubsub.rs)[^redis-pubsub-rs] and `AsyncRedisListener` maintain a separate persistent stream connection dedicated to SUBSCRIBE, PSUBSCRIBE, and SSUBSCRIBE frames; applications should not share notification listeners with high-frequency request/response pools.
-- **Cluster Shard Redirection & Replica Routing**: [`RespEngine`](../../../../../src/rs/vertebra-resp/src/client.rs)[^redis-client-core-rs] automatically follows `MOVED` and `ASK` redirects up to the configured retry budget and updates the slot map surfaced through `slot_map()`; permanent node re-sharding requires updating the cluster slot map via topology refresh. `RedisConfig` keeps `read_from_replicas=False` and `enable_capa_redirect=False` by default and forwards explicit opt-in values into [`SyncRedisClient`](../../../../../src/rs/vertebra-redis/src/py_client.rs)[^redis-py-client-rs] / `AsyncRedisClient` via `RedisBuildOptions` without altering Valkey defaults.
+- **Cluster Shard Redirection & Replica Routing**: [`RespEngine`](../../../../../src/rs/vertebra-resp/src/client/engine.rs)[^redis-client-core-rs] automatically follows `MOVED` and `ASK` redirects up to the configured retry budget and updates the slot map surfaced through `slot_map()`; permanent node re-sharding requires updating the cluster slot map via topology refresh. `RedisConfig` keeps `read_from_replicas=False` and `enable_capa_redirect=False` by default and forwards explicit opt-in values into [`SyncRedisClient`](../../../../../src/rs/vertebra-redis/src/py_client.rs)[^redis-py-client-rs] / `AsyncRedisClient` via `RedisBuildOptions` without altering Valkey defaults.
 - **Script Caching Discipline**: Lua scripts execute via `EVALSHA` and fall back to `EVAL` upon encountering `NOSCRIPT`; ephemeral servers or flushed script caches incur a one-round-trip script upload penalty.
 - **`NOLOOP` and L1 tracking scope**: Both RESP3 and RESP2 `REDIRECT` handshakes enable `NOLOOP` on `CLIENT TRACKING ON` [^redis-client-core-rs]. When a caller shares one Redis driver with a cache store and writes directly through the driver, the server suppresses self-invalidation pushes on that connection. Writes from other connections still push, and driver-level writes silently evict the driver's own L1 cache. Running `SELECT` on a pooled connection silently flushes L1 once because `TrackingCache` is not scoped by database index. `RespEngine::evalsha_with_optional_fallback` also calls `evict_local_all()` after every execution (except `NOSCRIPT` without a fallback script), even on runtime errors, because Lua scripts do not roll back writes and can mutate undeclared keys under `NOLOOP`.
 
 [^redis-config-py]: `src/py/vertebra/db/adapters/redis/config.py::RedisConfig` — Redis URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
 [^redis-sync-py]: `src/py/vertebra/db/adapters/redis/driver.py::SyncRedisDriver` — Sync/async Redis driver layout, `slot_map`, and Sentinel rediscovery.
 [^resp-py]: `src/py/vertebra/db/driver/resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
-[^redis-client-core-rs]: `src/rs/vertebra-resp/src/client.rs::RespEngine` — Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback.
+[^redis-client-core-rs]: `src/rs/vertebra-resp/src/client/engine.rs::RespEngine` — Pure-Rust RESP3 client engine and EVALSHA-to-EVAL script fallback.
 [^redis-pubsub-rs]: `src/rs/vertebra-redis/src/pubsub.rs::AsyncRedisListener` — Dedicated socket pub/sub listener and multiplexed push streaming.
 [^redis-queue-py]: `src/py/vertebra/framework/queues/backends/redis.py::RedisQueueBackend` — Redis Streams consumer groups and sorted-set delayed task scheduling.
 [^redis-py-client-rs]: `src/rs/vertebra-redis/src/py_client.rs::SyncRedisClient` — Native Redis PyO3 client forwarding `read_from_replicas` and `enable_capa_redirect` into `RedisBuildOptions`.

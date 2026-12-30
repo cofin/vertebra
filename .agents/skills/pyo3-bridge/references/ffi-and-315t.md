@@ -25,7 +25,7 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 
 - `try_get_batch()` in `vertebra-py/src/transport.rs` provides the non-blocking fast path (`poll_batch_async()` / `try_poll_batch()`) for event-loop reader callbacks without parking the OS thread.
 
-## Direct C-API Decoding & Struct Hydration (`msgspec_bridge.rs`)
+## Direct C-API Decoding & Struct Hydration (`msgspec_bridge/`)
 
 - `decode_msgspec_from_buffer` and `decode_msgspec_from_slice` cache bound `msgspec.{json,msgpack}.Decoder(ty).decode` callables per target type and invoke them via CPython single-argument vectorcall (`PyObject_Vectorcall` / `PyObject_CallOneArg` semantics) over zero-copy PEP 688 / PEP 3118 `__getbuffer__` `PyMemoryView` views (`PyMemoryView_FromObject` and `PyMemoryView_FromMemory`).
 - `instantiate_struct_vectorcall`, `hydrate_one_vectorcall`, `hydrate_rows_vectorcall`, and `orm_to_struct_vectorcall` hydrate `msgspec.Struct`, `@dataclass`, `attrs`, and Pydantic models directly via `PyObject_Vectorcall` / `PyObject_VectorcallDict` with cached `__struct_fields__` keyword tuples, avoiding intermediate `PyBytes` or `PyDict` allocations.
