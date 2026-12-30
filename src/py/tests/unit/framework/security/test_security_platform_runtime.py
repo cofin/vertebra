@@ -32,7 +32,6 @@ from vertebra.framework import (
     get,
     post,
 )
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.frontend.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (
     RUNTIME_PLAN_OPT_KEY,
@@ -83,6 +82,7 @@ from vertebra.framework.security import (
 from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
@@ -607,7 +607,7 @@ def test_read_request_context_uses_request_client_ip() -> None:
     def show_ip(ctx: TypeDependency[SecurityContext]) -> dict[str, str]:
         return {"ip": ctx.client_ip}
 
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ip")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/ip")])
     req = Request.from_parts("GET", "/ip", b"", client=("198.51.100.42", 51234))
     assert spec.invoker(req) == {"ip": "198.51.100.42"}
 
@@ -741,12 +741,12 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
         )
         assert with_valid_csrf.status_code == 200
 
-        mutate_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/mutate")])
+        mutate_spec = compile_handler_spec(app._handlers[make_handler_id("POST", "/mutate")])
         dup_cookie_req = Request.from_parts(
             "POST",
             "/mutate",
             b"{}",
-            handler_id=_make_handler_id("POST", "/mutate"),
+            handler_id=make_handler_id("POST", "/mutate"),
             headers=[auth_header, ("cookie", "theme=dark"), ("cookie", "lang=en")],
         )
         with pytest.raises(PermissionDeniedError):
@@ -756,7 +756,7 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
             "POST",
             "/mutate",
             b"{}",
-            handler_id=_make_handler_id("POST", "/mutate"),
+            handler_id=make_handler_id("POST", "/mutate"),
             headers=[auth_header],
         )
         active_session_req.state["session"] = Session({"draft": "1"}, session_id="sid-live")
@@ -767,7 +767,7 @@ async def test_csrf_public_cookie_issuance_and_header_credential_exemption_5_con
             "POST",
             "/mutate",
             b"{}",
-            handler_id=_make_handler_id("POST", "/mutate"),
+            handler_id=make_handler_id("POST", "/mutate"),
             headers=[auth_header, ("cookie", "vtb-binding=sb_1.2")],
         )
         with pytest.raises(PermissionDeniedError):
@@ -1150,7 +1150,7 @@ async def test_memory_rate_limit_mixed_windows_sql_dialect_validation_and_sync_c
             )
         ],
     )
-    spec = compile_handler_spec(rl_app._handlers[_make_handler_id("GET", "/rl-sync")])
+    spec = compile_handler_spec(rl_app._handlers[make_handler_id("GET", "/rl-sync")])
     req_a = Request.from_parts("GET", "/rl-sync", b"", client=("198.51.100.1", 12345))
     req_b = Request.from_parts("GET", "/rl-sync", b"", client=("198.51.100.2", 12345))
     assert spec.invoker(req_a) == {"ok": True}

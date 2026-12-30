@@ -14,17 +14,7 @@ if TYPE_CHECKING:
 
     from sqlspec.core import StatementConfig
 
-__all__ = (
-    "InitializedConnections",
-    "_AdapterAsyncSessionContext",
-    "_AdapterSyncSessionContext",
-    "_DriverAsyncCursorContext",
-    "_DriverSyncCursorContext",
-    "_reset_connection_async",
-    "_reset_connection_sync",
-    "_rollback_connection_async",
-    "_rollback_connection_sync",
-)
+__all__ = ("InitializedConnections",)
 
 _logger = logging.getLogger(__name__)
 
@@ -90,7 +80,7 @@ class InitializedConnections:
                 self._entries = updated
 
 
-class _AdapterSyncConnectionContext[ConnectionT]:
+class AdapterSyncConnectionContext[ConnectionT]:
     """Default synchronous connection context manager for `SyncAdapterConfig`."""
 
     __slots__ = (
@@ -118,23 +108,23 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         """Precompute whether this subclass keeps default synchronous hot-path and cold lifecycle hooks."""
         super().__init_subclass__(**kwargs)
         cls._can_fuse_hot_path = (
-            cls.__init__ is _AdapterSyncConnectionContext.__init__
-            and cls.__enter__ is _AdapterSyncConnectionContext.__enter__
-            and cls.__exit__ is _AdapterSyncConnectionContext.__exit__
-            and cls._unwrap_connection is _AdapterSyncConnectionContext._unwrap_connection
-            and cls._on_acquire is _AdapterSyncConnectionContext._on_acquire
-            and cls._needs_cleanup is _AdapterSyncConnectionContext._needs_cleanup
-            and cls._cleanup_enter_failure is _AdapterSyncConnectionContext._cleanup_enter_failure
+            cls.__init__ is AdapterSyncConnectionContext.__init__
+            and cls.__enter__ is AdapterSyncConnectionContext.__enter__
+            and cls.__exit__ is AdapterSyncConnectionContext.__exit__
+            and cls._unwrap_connection is AdapterSyncConnectionContext._unwrap_connection
+            and cls._on_acquire is AdapterSyncConnectionContext._on_acquire
+            and cls._needs_cleanup is AdapterSyncConnectionContext._needs_cleanup
+            and cls._cleanup_enter_failure is AdapterSyncConnectionContext._cleanup_enter_failure
         )
         cls._has_custom_first_acquire = (
-            cls._connect_on_acquire or cls._on_first_acquire is not _AdapterSyncConnectionContext._on_first_acquire
+            cls._connect_on_acquire or cls._on_first_acquire is not AdapterSyncConnectionContext._on_first_acquire
         )
         cls._has_custom_cleanup = (
             cls._rollback_sql is not None
             or cls._reset_sql is not None
-            or cls._rollback_conn is not _AdapterSyncConnectionContext._rollback_conn
-            or cls._should_reset is not _AdapterSyncConnectionContext._should_reset
-            or cls._reset_conn is not _AdapterSyncConnectionContext._reset_conn
+            or cls._rollback_conn is not AdapterSyncConnectionContext._rollback_conn
+            or cls._should_reset is not AdapterSyncConnectionContext._should_reset
+            or cls._reset_conn is not AdapterSyncConnectionContext._reset_conn
         )
 
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
@@ -179,7 +169,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                     self._rollback_conn(conn)
                 except BaseException as rb_exc:
                     _logger.debug("%s connection rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} connection rollback failed"
                     )
                 if self._should_reset(reset_on_release):
@@ -187,7 +177,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
                         self._reset_conn(conn)
                     except BaseException as reset_exc:
                         _logger.debug("%s session reset failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} session reset failed"
                         )
             primary_exc, suppressed = _release_sync_resource(
@@ -257,7 +247,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
 
     def _reset_conn(self, conn: Any) -> None:
         """Reset session state on `conn` prior to returning it to the pool."""
-        _reset_connection_sync(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
+        reset_connection_sync(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
 
     def _cleanup_enter_failure(self, exc: BaseException) -> None:
         """Release any partially acquired connection when `__enter__` fails."""
@@ -272,7 +262,7 @@ class _AdapterSyncConnectionContext[ConnectionT]:
         _close_unshared_sync(self._config, conn, created_unshared, exc, self._engine_label)
 
 
-class _AdapterSyncSessionContext[DriverT]:
+class AdapterSyncSessionContext[DriverT]:
     """Default synchronous session context manager creating a fresh driver per session entry."""
 
     __slots__ = (
@@ -290,7 +280,7 @@ class _AdapterSyncSessionContext[DriverT]:
         "_tenant_lease",
     )
 
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = _AdapterSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = AdapterSyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
     _can_fuse: ClassVar[bool] = True
 
@@ -311,7 +301,7 @@ class _AdapterSyncSessionContext[DriverT]:
         self._args = args
         self._statement_config = statement_config
         self._kwargs = kwargs
-        self._conn_ctx: _AdapterSyncConnectionContext[Any] | None = None
+        self._conn_ctx: AdapterSyncConnectionContext[Any] | None = None
         self._raw_conn_ctx: Any = None
         self._acquired_pool: Any = None
         self._tenant_lease: Any = None
@@ -372,7 +362,7 @@ class _AdapterSyncSessionContext[DriverT]:
                         close_streams_fn(error=exc_type is not None)
                     except BaseException as close_exc:
                         _logger.debug("%s stream close failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, close_exc, f"{self._engine_label} stream close failed"
                         )
             reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
@@ -404,7 +394,7 @@ class _AdapterSyncSessionContext[DriverT]:
                     driver.rollback()
                 except BaseException as rb_exc:
                     _logger.debug("%s session rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} session rollback failed"
                     )
             if self._fused:
@@ -422,7 +412,7 @@ class _AdapterSyncSessionContext[DriverT]:
                     suppressed = conn_ctx.__exit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
                     _logger.debug("%s connection context exit failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} connection context exit failed"
                     )
         finally:
@@ -441,14 +431,14 @@ class _AdapterSyncSessionContext[DriverT]:
     def _enter_fused_connection(
         self,
         config: Any,
-        conn_ctx_cls: type[_AdapterSyncConnectionContext[Any]],
+        conn_ctx_cls: type[AdapterSyncConnectionContext[Any]],
     ) -> Any:
         """Acquire and initialize a connection directly, delegating cold first-acquire hooks when overridden."""
         conn, self._tenant_lease, self._raw_conn_ctx, self._acquired_pool, self._created_unshared = (
             _acquire_sync_resource(config)
         )
         self._connection = conn
-        cold_ctx: _AdapterSyncConnectionContext[Any] | None = None
+        cold_ctx: AdapterSyncConnectionContext[Any] | None = None
         try:
             if conn_ctx_cls._run_on_connection_create:
                 initialized: InitializedConnections | None = getattr(config, "_initialized_conns", None)
@@ -522,7 +512,7 @@ class _AdapterSyncSessionContext[DriverT]:
                         suppressed = cold_ctx.__exit__(exc_type, exc_val, exc_tb)
                     except BaseException as rel_exc:
                         _logger.debug("%s connection context exit failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, rel_exc, f"{self._engine_label} connection context exit failed"
                         )
                     return primary_exc, suppressed
@@ -530,15 +520,15 @@ class _AdapterSyncSessionContext[DriverT]:
                     _rollback_connection_sync(conn, rollback_sql=None)
                 except BaseException as rb_exc:
                     _logger.debug("%s connection rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} connection rollback failed"
                     )
                 if reset_on_release:
                     try:
-                        _reset_connection_sync(conn, None)
+                        reset_connection_sync(conn, None)
                     except BaseException as reset_exc:
                         _logger.debug("%s session reset failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} session reset failed"
                         )
             primary_exc, suppressed = _release_sync_resource(
@@ -558,9 +548,9 @@ class _AdapterSyncSessionContext[DriverT]:
 
     def _materialize_conn_ctx(
         self,
-        conn_ctx_cls: type[_AdapterSyncConnectionContext[Any]],
+        conn_ctx_cls: type[AdapterSyncConnectionContext[Any]],
         conn: Any,
-    ) -> _AdapterSyncConnectionContext[Any]:
+    ) -> AdapterSyncConnectionContext[Any]:
         """Instantiate ``conn_ctx_cls`` once on a cold branch with the already-acquired lease state."""
         cold_ctx = conn_ctx_cls(self._config, *self._args, **self._kwargs)
         cold_ctx._connection = conn
@@ -595,7 +585,7 @@ class _AdapterSyncSessionContext[DriverT]:
         return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
 
-class _AdapterAsyncConnectionContext[ConnectionT]:
+class AdapterAsyncConnectionContext[ConnectionT]:
     """Default asynchronous connection context manager for `AsyncAdapterConfig`."""
 
     __slots__ = (
@@ -623,23 +613,23 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         """Precompute whether this subclass keeps default asynchronous hot-path and cold lifecycle hooks."""
         super().__init_subclass__(**kwargs)
         cls._can_fuse_hot_path = (
-            cls.__init__ is _AdapterAsyncConnectionContext.__init__
-            and cls.__aenter__ is _AdapterAsyncConnectionContext.__aenter__
-            and cls.__aexit__ is _AdapterAsyncConnectionContext.__aexit__
-            and cls._unwrap_connection is _AdapterAsyncConnectionContext._unwrap_connection
-            and cls._on_acquire is _AdapterAsyncConnectionContext._on_acquire
-            and cls._needs_cleanup is _AdapterAsyncConnectionContext._needs_cleanup
-            and cls._cleanup_aenter_failure is _AdapterAsyncConnectionContext._cleanup_aenter_failure
+            cls.__init__ is AdapterAsyncConnectionContext.__init__
+            and cls.__aenter__ is AdapterAsyncConnectionContext.__aenter__
+            and cls.__aexit__ is AdapterAsyncConnectionContext.__aexit__
+            and cls._unwrap_connection is AdapterAsyncConnectionContext._unwrap_connection
+            and cls._on_acquire is AdapterAsyncConnectionContext._on_acquire
+            and cls._needs_cleanup is AdapterAsyncConnectionContext._needs_cleanup
+            and cls._cleanup_aenter_failure is AdapterAsyncConnectionContext._cleanup_aenter_failure
         )
         cls._has_custom_first_acquire = (
-            cls._connect_on_acquire or cls._on_first_acquire is not _AdapterAsyncConnectionContext._on_first_acquire
+            cls._connect_on_acquire or cls._on_first_acquire is not AdapterAsyncConnectionContext._on_first_acquire
         )
         cls._has_custom_cleanup = (
             cls._rollback_sql is not None
             or cls._reset_sql is not None
-            or cls._rollback_conn is not _AdapterAsyncConnectionContext._rollback_conn
-            or cls._should_reset is not _AdapterAsyncConnectionContext._should_reset
-            or cls._reset_conn is not _AdapterAsyncConnectionContext._reset_conn
+            or cls._rollback_conn is not AdapterAsyncConnectionContext._rollback_conn
+            or cls._should_reset is not AdapterAsyncConnectionContext._should_reset
+            or cls._reset_conn is not AdapterAsyncConnectionContext._reset_conn
         )
 
     def __init__(self, config: Any, *args: Any, **kwargs: Any) -> None:
@@ -688,7 +678,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                     await self._rollback_conn(conn)
                 except BaseException as rb_exc:
                     _logger.debug("%s async connection rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} async connection rollback failed"
                     )
                 if self._should_reset(reset_on_release):
@@ -696,7 +686,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
                         await self._reset_conn(conn)
                     except BaseException as reset_exc:
                         _logger.debug("%s async session reset failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} async session reset failed"
                         )
             primary_exc, suppressed = await _release_async_resource(
@@ -772,7 +762,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
 
     async def _reset_conn(self, conn: Any) -> None:
         """Reset session state on `conn` under cancellation shielding."""
-        await _reset_connection_async(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
+        await reset_connection_async(conn, self._reset_sql, check_closed=self._check_closed_on_cleanup)
 
     async def _cleanup_aenter_failure(self, exc: BaseException) -> None:
         """Release any partially acquired connection when `__aenter__` fails."""
@@ -787,7 +777,7 @@ class _AdapterAsyncConnectionContext[ConnectionT]:
         await _close_unshared_async(self._config, conn, created_unshared, exc, self._engine_label)
 
 
-class _AdapterAsyncSessionContext[DriverT]:
+class AdapterAsyncSessionContext[DriverT]:
     """Default asynchronous session context manager creating a fresh driver per session entry."""
 
     __slots__ = (
@@ -805,7 +795,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         "_tenant_lease",
     )
 
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = _AdapterAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = AdapterAsyncConnectionContext
     _engine_label: ClassVar[str] = "Adapter"
     _can_fuse: ClassVar[bool] = True
 
@@ -826,7 +816,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         self._args = args
         self._statement_config = statement_config
         self._kwargs = kwargs
-        self._conn_ctx: _AdapterAsyncConnectionContext[Any] | None = None
+        self._conn_ctx: AdapterAsyncConnectionContext[Any] | None = None
         self._raw_conn_ctx: Any = None
         self._acquired_pool: Any = None
         self._tenant_lease: Any = None
@@ -889,7 +879,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                             await res
                     except BaseException as close_exc:
                         _logger.debug("%s async stream close failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, close_exc, f"{self._engine_label} async stream close failed"
                         )
             reset_on_release = bool(config.driver_features.get("reset_session_on_release"))
@@ -923,7 +913,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                         await shield_cleanup(res)
                 except BaseException as rb_exc:
                     _logger.debug("%s async session rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} async session rollback failed"
                     )
             if self._fused:
@@ -941,7 +931,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                     suppressed = await conn_ctx.__aexit__(rel_type, rel_val, rel_tb)
                 except BaseException as rel_exc:
                     _logger.debug("%s async connection context exit failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rel_exc, f"{self._engine_label} async connection context exit failed"
                     )
         finally:
@@ -960,7 +950,7 @@ class _AdapterAsyncSessionContext[DriverT]:
     async def _aenter_fused_connection(
         self,
         config: Any,
-        conn_ctx_cls: type[_AdapterAsyncConnectionContext[Any]],
+        conn_ctx_cls: type[AdapterAsyncConnectionContext[Any]],
     ) -> Any:
         """Asynchronously acquire and initialize a connection, delegating cold first-acquire hooks when overridden."""
         (
@@ -971,7 +961,7 @@ class _AdapterAsyncSessionContext[DriverT]:
             self._created_unshared,
         ) = await _acquire_async_resource(config)
         self._connection = conn
-        cold_ctx: _AdapterAsyncConnectionContext[Any] | None = None
+        cold_ctx: AdapterAsyncConnectionContext[Any] | None = None
         try:
             if conn_ctx_cls._run_on_connection_create:
                 initialized: InitializedConnections | None = getattr(config, "_initialized_conns", None)
@@ -1047,7 +1037,7 @@ class _AdapterAsyncSessionContext[DriverT]:
                         suppressed = await cold_ctx.__aexit__(exc_type, exc_val, exc_tb)
                     except BaseException as rel_exc:
                         _logger.debug("%s async connection context exit failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, rel_exc, f"{self._engine_label} async connection context exit failed"
                         )
                     return primary_exc, suppressed
@@ -1055,15 +1045,15 @@ class _AdapterAsyncSessionContext[DriverT]:
                     await _rollback_connection_async(conn, rollback_sql=None)
                 except BaseException as rb_exc:
                     _logger.debug("%s async connection rollback failed", self._engine_label, exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rb_exc, f"{self._engine_label} async connection rollback failed"
                     )
                 if reset_on_release:
                     try:
-                        await _reset_connection_async(conn, None)
+                        await reset_connection_async(conn, None)
                     except BaseException as reset_exc:
                         _logger.debug("%s async session reset failed", self._engine_label, exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, reset_exc, f"{self._engine_label} async session reset failed"
                         )
             primary_exc, suppressed = await _release_async_resource(
@@ -1083,9 +1073,9 @@ class _AdapterAsyncSessionContext[DriverT]:
 
     def _materialize_conn_ctx(
         self,
-        conn_ctx_cls: type[_AdapterAsyncConnectionContext[Any]],
+        conn_ctx_cls: type[AdapterAsyncConnectionContext[Any]],
         conn: Any,
-    ) -> _AdapterAsyncConnectionContext[Any]:
+    ) -> AdapterAsyncConnectionContext[Any]:
         """Instantiate ``conn_ctx_cls`` once on a cold branch with the already-acquired lease state."""
         cold_ctx = conn_ctx_cls(self._config, *self._args, **self._kwargs)
         cold_ctx._connection = conn
@@ -1120,7 +1110,7 @@ class _AdapterAsyncSessionContext[DriverT]:
         return exc_type is not None or primary_exc is not None or pooled_state or reset_on_release
 
 
-class _DriverSyncCursorContext(AbstractContextManager[Any]):
+class DriverSyncCursorContext(AbstractContextManager[Any]):
     """Context manager opening one native cursor on a driver and closing it on exit."""
 
     __slots__ = ("_cursor", "_driver")
@@ -1145,7 +1135,7 @@ class _DriverSyncCursorContext(AbstractContextManager[Any]):
             cursor.close()
 
 
-class _DriverAsyncCursorContext:
+class DriverAsyncCursorContext:
     """Async context manager opening one native async cursor on a driver and closing it on exit."""
 
     __slots__ = ("_cursor", "_driver")
@@ -1175,12 +1165,12 @@ _MISSING: Any = object()
 
 def _can_fuse_sync_context(conn_ctx_cls: type[object]) -> bool:
     """Return whether ``conn_ctx_cls`` inherits every default synchronous hot-path lifecycle hook."""
-    return issubclass(conn_ctx_cls, _AdapterSyncConnectionContext) and conn_ctx_cls._can_fuse_hot_path
+    return issubclass(conn_ctx_cls, AdapterSyncConnectionContext) and conn_ctx_cls._can_fuse_hot_path
 
 
 def _can_fuse_async_context(conn_ctx_cls: type[object]) -> bool:
     """Return whether ``conn_ctx_cls`` inherits every default asynchronous hot-path lifecycle hook."""
-    return issubclass(conn_ctx_cls, _AdapterAsyncConnectionContext) and conn_ctx_cls._can_fuse_hot_path
+    return issubclass(conn_ctx_cls, AdapterAsyncConnectionContext) and conn_ctx_cls._can_fuse_hot_path
 
 
 def _acquire_sync_resource(config: Any) -> tuple[Any, Any, Any, Any, bool]:
@@ -1245,19 +1235,19 @@ def _release_sync_resource(
             tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb)
         except BaseException as rel_exc:
             _logger.debug("%s tenant lease release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, rel_exc, f"{label} tenant lease release failed")
+            primary_exc = record_exit_exception(primary_exc, rel_exc, f"{label} tenant lease release failed")
     elif conn_ctx is not None:
         try:
             suppressed = cast("bool | None", conn_ctx.__exit__(rel_type, rel_val, rel_tb))
         except BaseException as ctx_exc:
             _logger.debug("%s connection release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, ctx_exc, f"{label} connection release failed")
+            primary_exc = record_exit_exception(primary_exc, ctx_exc, f"{label} connection release failed")
     elif acquired_pool is not None and conn is not None:
         try:
             acquired_pool.release(conn)
         except BaseException as pool_exc:
             _logger.debug("%s pool connection release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, pool_exc, f"{label} pool connection release failed")
+            primary_exc = record_exit_exception(primary_exc, pool_exc, f"{label} pool connection release failed")
     return primary_exc, suppressed
 
 
@@ -1283,13 +1273,13 @@ async def _release_async_resource(
             await shield_cleanup(tenant_lease.release(exc_type=rel_type, exc_val=rel_val, exc_tb=rel_tb))
         except BaseException as rel_exc:
             _logger.debug("%s async tenant lease release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, rel_exc, f"{label} async tenant lease release failed")
+            primary_exc = record_exit_exception(primary_exc, rel_exc, f"{label} async tenant lease release failed")
     elif conn_ctx is not None:
         try:
             suppressed = cast("bool | None", await shield_cleanup(conn_ctx.__aexit__(rel_type, rel_val, rel_tb)))
         except BaseException as ctx_exc:
             _logger.debug("%s async connection release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, ctx_exc, f"{label} async connection release failed")
+            primary_exc = record_exit_exception(primary_exc, ctx_exc, f"{label} async connection release failed")
     elif acquired_pool is not None and conn is not None:
         try:
             rel_res = acquired_pool.release(conn)
@@ -1297,7 +1287,7 @@ async def _release_async_resource(
                 await shield_cleanup(rel_res)
         except BaseException as pool_exc:
             _logger.debug("%s async pool connection release failed", label, exc_info=True)
-            primary_exc = _record_exit_exception(primary_exc, pool_exc, f"{label} async pool connection release failed")
+            primary_exc = record_exit_exception(primary_exc, pool_exc, f"{label} async pool connection release failed")
     return primary_exc, suppressed
 
 
@@ -1347,7 +1337,7 @@ async def _close_unshared_async(
         config.connection_instance = None
 
 
-def _record_exit_exception(primary: BaseException | None, secondary: BaseException, label: str) -> BaseException:
+def record_exit_exception(primary: BaseException | None, secondary: BaseException, label: str) -> BaseException:
     """Promote `secondary` or chain it onto `primary` via `add_note`."""
     if primary is None:
         secondary.add_note(label)
@@ -1356,7 +1346,7 @@ def _record_exit_exception(primary: BaseException | None, secondary: BaseExcepti
     return primary
 
 
-def _is_unopened_native_driver(conn: Any, *, check_closed: bool = False) -> bool:
+def is_unopened_native_driver(conn: Any, *, check_closed: bool = False) -> bool:
     """Return whether `conn` is an unopened (or optionally closed) lazy native driver."""
     return getattr(conn, "_client", _MISSING) is None or (check_closed and bool(getattr(conn, "closed", False)))
 
@@ -1380,11 +1370,11 @@ def _rollback_connection_sync(
     if rollback_sql is None:
         return
     execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+    if callable(execute_fn) and not is_unopened_native_driver(conn, check_closed=check_closed):
         execute_fn(rollback_sql)
 
 
-def _reset_connection_sync(
+def reset_connection_sync(
     conn: Any,
     statement: str | None,
     *,
@@ -1398,7 +1388,7 @@ def _reset_connection_sync(
     if statement is None:
         return
     execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+    if callable(execute_fn) and not is_unopened_native_driver(conn, check_closed=check_closed):
         execute_fn(statement)
 
 
@@ -1423,13 +1413,13 @@ async def _rollback_connection_async(
     if rollback_sql is None:
         return
     execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+    if callable(execute_fn) and not is_unopened_native_driver(conn, check_closed=check_closed):
         res = execute_fn(rollback_sql)
         if inspect.isawaitable(res):
             await shield_cleanup(res)
 
 
-async def _reset_connection_async(
+async def reset_connection_async(
     conn: Any,
     statement: str | None,
     *,
@@ -1445,7 +1435,7 @@ async def _reset_connection_async(
     if statement is None:
         return
     execute_fn = getattr(conn, "execute", None)
-    if callable(execute_fn) and not _is_unopened_native_driver(conn, check_closed=check_closed):
+    if callable(execute_fn) and not is_unopened_native_driver(conn, check_closed=check_closed):
         res = execute_fn(statement)
         if inspect.isawaitable(res):
             await shield_cleanup(res)

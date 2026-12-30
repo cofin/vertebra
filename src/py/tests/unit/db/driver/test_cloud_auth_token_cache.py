@@ -29,10 +29,10 @@ from vertebra.db.cloud import (
     DatabaseTokenProvider,
 )
 from vertebra.db.cloud._common import (
-    _CredentialResponseRejectedError,
+    CredentialResponseRejectedError,
     _read_credential_response,
-    _should_bypass_proxy,
     is_loopback_host,
+    should_bypass_proxy,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
@@ -126,7 +126,7 @@ def _install_fake_opener(
                 _ = timeout
                 if any(
                     os.environ.get(key) for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-                ) and _should_bypass_proxy(urlsplit(req.full_url).hostname or ""):
+                ) and should_bypass_proxy(urlsplit(req.full_url).hostname or ""):
                     assert any(
                         isinstance(h, urllib.request.ProxyHandler) and getattr(h, "proxies", None) == {}
                         for h in handlers
@@ -958,7 +958,7 @@ def test_read_credential_response_retries_transient_http_and_fails_fast(
         assert raw == ok_body
     else:
         expected_exc: type[Exception] = (
-            _CredentialResponseRejectedError if status_sequence[0] == 302 else urllib.error.HTTPError
+            CredentialResponseRejectedError if status_sequence[0] == 302 else urllib.error.HTTPError
         )
         with pytest.raises(expected_exc):
             _read_credential_response(
@@ -1037,7 +1037,7 @@ def test_read_credential_response_retries_transient_transport_and_rejects_tls_or
         assert raw == ok_body
     else:
         expected_exc: type[Exception] = (
-            _CredentialResponseRejectedError if failure_kind == "oversized_fail_fast" else urllib.error.URLError
+            CredentialResponseRejectedError if failure_kind == "oversized_fail_fast" else urllib.error.URLError
         )
         with pytest.raises(expected_exc):
             _read_credential_response(

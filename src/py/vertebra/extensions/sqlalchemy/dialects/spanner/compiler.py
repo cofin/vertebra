@@ -7,10 +7,10 @@ from typing import Any, ClassVar, cast
 from sqlalchemy.schema import Column, ForeignKeyConstraint, PrimaryKeyConstraint, Table, UniqueConstraint
 from sqlalchemy.sql import compiler, elements, sqltypes
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _BacktickIdentifierPreparer,
-    _DeclarativeTypeCompiler,
-    _GoogleSQLCompiler,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    BacktickIdentifierPreparer,
+    DeclarativeTypeCompiler,
+    GoogleSQLCompiler,
 )
 from vertebra.extensions.sqlalchemy.dialects.spanner.types import quote_spanner_string_literal
 
@@ -131,7 +131,7 @@ _SPANNER_RESERVED_WORDS: frozenset[str] = frozenset(
 )
 
 
-class SpannerIdentifierPreparer(_BacktickIdentifierPreparer):
+class SpannerIdentifierPreparer(BacktickIdentifierPreparer):
     """Identifier preparer quoting Cloud Spanner GoogleSQL identifiers with backticks."""
 
     _escape_with_backslash = True
@@ -162,7 +162,7 @@ class SpannerIdentifierPreparer(_BacktickIdentifierPreparer):
         return not _VALID_SPANNER_IDENT_RE.match(value)
 
 
-class SpannerTypeCompiler(_DeclarativeTypeCompiler):
+class SpannerTypeCompiler(DeclarativeTypeCompiler):
     """Type compiler mapping SQLAlchemy types to Cloud Spanner GoogleSQL data types."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {
@@ -236,7 +236,7 @@ class SpannerTypeCompiler(_DeclarativeTypeCompiler):
         return isinstance(kw.get("type_expression"), elements.TypeClause)
 
 
-class SpannerSQLCompiler(_GoogleSQLCompiler):
+class SpannerSQLCompiler(GoogleSQLCompiler):
     """SQL statement compiler for Cloud Spanner GoogleSQL with @param named binds."""
 
     def returning_clause(

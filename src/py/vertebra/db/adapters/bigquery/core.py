@@ -28,12 +28,7 @@ from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import split_qualified_identifier, validate_identifier
 
 if TYPE_CHECKING:
-    from vertebra.db.adapters.bigquery._native import (
-        AsyncBigQueryClient as _RustAsyncBigQueryClient,
-    )
-    from vertebra.db.adapters.bigquery._native import (
-        SyncBigQueryClient as _RustSyncBigQueryClient,
-    )
+    from vertebra.db.adapters.bigquery._native import AsyncBigQueryClient, SyncBigQueryClient
 
 __all__ = (
     "BigQueryCore",
@@ -51,7 +46,7 @@ class BigQueryCore:
     }
 
     @classmethod
-    def create_sync_rust_client(cls, config: BigQueryConfig) -> "_RustSyncBigQueryClient":
+    def create_sync_rust_client(cls, config: BigQueryConfig) -> "SyncBigQueryClient":
         """Instantiate the native Rust `SyncBigQueryClient` from `config`."""
         bq_mod = ensure_module(
             "vertebra.db.adapters.bigquery._native", package="vertebra-core[bigquery]", extra="bigquery"
@@ -61,7 +56,7 @@ class BigQueryCore:
         sanitized_labels = cls.sanitize_labels(config.labels, None)
         auth_options = config.build_auth_options()
 
-        client: _RustSyncBigQueryClient = bq_mod.SyncBigQueryClient(
+        client: SyncBigQueryClient = bq_mod.SyncBigQueryClient(
             project_id=project_id,
             dataset_id=dataset_id,
             location=config.location,
@@ -80,7 +75,7 @@ class BigQueryCore:
         return client
 
     @classmethod
-    def create_async_rust_client(cls, config: BigQueryConfig) -> "_RustAsyncBigQueryClient":
+    def create_async_rust_client(cls, config: BigQueryConfig) -> "AsyncBigQueryClient":
         """Instantiate the native Rust `AsyncBigQueryClient` from `config`."""
         bq_mod = ensure_module(
             "vertebra.db.adapters.bigquery._native", package="vertebra-core[bigquery]", extra="bigquery"
@@ -90,7 +85,7 @@ class BigQueryCore:
         sanitized_labels = cls.sanitize_labels(config.labels, None)
         auth_options = config.build_auth_options()
 
-        client: _RustAsyncBigQueryClient = bq_mod.AsyncBigQueryClient(
+        client: AsyncBigQueryClient = bq_mod.AsyncBigQueryClient(
             project_id=project_id,
             dataset_id=dataset_id,
             location=config.location,

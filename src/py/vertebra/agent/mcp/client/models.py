@@ -37,16 +37,6 @@ __all__ = (
     "MCPInputPending",
     "MCPTask",
     "MCPTransport",
-    "_build_handlers_and_capabilities",
-    "_build_listen_notifications",
-    "_dispatch_client_notification",
-    "_events",
-    "_header",
-    "_invoke_server_request_handler",
-    "_read_all_bytes",
-    "_response_envelope",
-    "_result",
-    "_transport_accepts_http_method",
     "decode_mcp_header_value",
     "encode_mcp_header_value",
     "mcp_request_headers",
@@ -63,7 +53,7 @@ _EVENT_METHODS = {f"events/{operation}": "name" for operation in ("poll", "subsc
 MCP_NAME_FIELDS = {**CORE_NAME_FIELDS, **_TASK_METHODS, **_EVENT_METHODS}
 _SESSION_EVENT_NAME_FIELDS = {**SESSION_NAME_FIELDS, **_EVENT_METHODS}
 _EVENTS: Final = "io.modelcontextprotocol/events"
-_INPUT_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "prompts/get", "resources/read"})
+INPUT_METHODS: Final[frozenset[str]] = frozenset({"tools/call", "prompts/get", "resources/read"})
 
 _INPUT_CAPABILITIES: Final[dict[str, str]] = {
     "roots/list": "roots",
@@ -71,15 +61,15 @@ _INPUT_CAPABILITIES: Final[dict[str, str]] = {
     "elicitation/create": "elicitation",
 }
 
-_STATELESS_ERRORS: Final[frozenset[int]] = frozenset({-32020, -32021, -32022})
-_TASKS: Final = "io.modelcontextprotocol/tasks"
-_SKILLS: Final = "io.modelcontextprotocol/skills"
-_MAX_PAGINATION_PAGES: Final = 1000
+STATELESS_ERRORS: Final[frozenset[int]] = frozenset({-32020, -32021, -32022})
+TASKS: Final = "io.modelcontextprotocol/tasks"
+SKILLS: Final = "io.modelcontextprotocol/skills"
+MAX_PAGINATION_PAGES: Final = 1000
 _LOCAL_HOSTNAMES: Final[frozenset[str]] = frozenset({"localhost", "localhost.localdomain"})
 
 type MCPMode = Literal["stateless", "session", "auto"]
-type _InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
-type _Observer = Callable[[dict[str, Any]], Any]
+type InputHandler = Callable[[dict[str, Any]], Mapping[str, Any] | Awaitable[Mapping[str, Any]]]
+type Observer = Callable[[dict[str, Any]], Any]
 type _RootEntry = str | Mapping[str, Any]
 
 type RootsSpec = (
@@ -421,7 +411,7 @@ def sanitize_tools_list_result(
     return {**result, "tools": sanitized_tools}
 
 
-def _transport_accepts_http_method(transport: Callable[..., Any] | None) -> bool:
+def transport_accepts_http_method(transport: Callable[..., Any] | None) -> bool:
     if transport is None:
         return False
     shape = callable_shape(transport)
@@ -438,7 +428,7 @@ def _normalize_roots_entries(entries: Iterable[_RootEntry]) -> list[dict[str, An
     return normalized
 
 
-def _make_roots_handler(roots: RootsSpec) -> _InputHandler:
+def _make_roots_handler(roots: RootsSpec) -> InputHandler:
     if callable(roots):
         shape = callable_shape(roots)
         takes_params = shape.has_varargs or len(shape.positional) >= 1
@@ -465,15 +455,15 @@ def _make_roots_handler(roots: RootsSpec) -> _InputHandler:
     return _static_roots
 
 
-def _build_handlers_and_capabilities(
+def build_handlers_and_capabilities(
     *,
     client_capabilities: Mapping[str, Any] | None = None,
-    input_handlers: Mapping[str, _InputHandler] | None = None,
-    sampling_handler: _InputHandler | None = None,
-    elicitation_handler: _InputHandler | None = None,
+    input_handlers: Mapping[str, InputHandler] | None = None,
+    sampling_handler: InputHandler | None = None,
+    elicitation_handler: InputHandler | None = None,
     roots: RootsSpec | None = None,
-    event_handler: _Observer | None = None,
-) -> tuple[dict[str, _InputHandler], dict[str, Any]]:
+    event_handler: Observer | None = None,
+) -> tuple[dict[str, InputHandler], dict[str, Any]]:
     capabilities = dict(client_capabilities or {})
     handlers = dict(input_handlers or {})
     if sampling_handler is not None:
@@ -497,9 +487,9 @@ def _build_handlers_and_capabilities(
     return handlers, capabilities
 
 
-async def _invoke_server_request_handler(
+async def invoke_server_request_handler(
     frame: Mapping[str, Any],
-    handlers: Mapping[str, _InputHandler],
+    handlers: Mapping[str, InputHandler],
     capabilities: Mapping[str, Any],
 ) -> dict[str, Any]:
     req_id = frame.get("id")
@@ -530,13 +520,13 @@ async def _invoke_server_request_handler(
         }
 
 
-async def _dispatch_client_notification(
+async def dispatch_client_notification(
     frame: Mapping[str, Any],
     *,
-    log_handler: _Observer | None,
-    progress_handler: _Observer | None,
-    on_notification: _Observer | None,
-    event_handler: _Observer | None = None,
+    log_handler: Observer | None,
+    progress_handler: Observer | None,
+    on_notification: Observer | None,
+    event_handler: Observer | None = None,
 ) -> None:
     method = frame.get("method")
     raw_params = frame.get("params")
@@ -551,7 +541,7 @@ async def _dispatch_client_notification(
         await maybe_await(on_notification(dict(frame)))
 
 
-def _build_listen_notifications(
+def build_listen_notifications(
     notifications: Mapping[str, Any] | None = None,
     *,
     resource_subscriptions: Sequence[str] | None = None,
@@ -577,11 +567,11 @@ def _build_listen_notifications(
     return payload
 
 
-def _header(headers: Mapping[str, str], name: str) -> str | None:
+def header(headers: Mapping[str, str], name: str) -> str | None:
     return next((value for key, value in headers.items() if key.lower() == name), None)
 
 
-async def _read_all_bytes(response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> bytes:
+async def read_all_bytes(response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> bytes:
     if isinstance(response, bytes):
         return response
     if isinstance(response, AsyncIterable):
@@ -714,7 +704,7 @@ async def _iter_http_stream_chunks(response: HttpResponseStream) -> AsyncIterato
             yield chunk
 
 
-async def _events(
+async def events(
     response: bytes | HttpResponseStream | AsyncIterable[bytes],
     *,
     on_event_id: Callable[[str | None], None] | None = None,
@@ -740,20 +730,20 @@ async def _events(
             yield item
 
 
-async def _result(
+async def result(
     response: bytes | HttpResponseStream | AsyncIterable[bytes],
     *,
     status: int,
     headers: Mapping[str, str],
     req_id: str | int | None,
-    observer: _Observer | None,
+    observer: Observer | None,
     allow_requests: bool = False,
     on_server_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     if req_id is None and 200 <= status < 300:
         return {}
-    if "text/event-stream" in (_header(headers, "content-type") or "").lower():
-        async for _, event in _events(response):
+    if "text/event-stream" in (header(headers, "content-type") or "").lower():
+        async for _, event in events(response):
             if not event.strip():
                 continue
             frame = decode_json(event)
@@ -769,17 +759,17 @@ async def _result(
                 if observer is not None:
                     await maybe_await(observer(frame))
                 continue
-            return _response_envelope(frame, status, req_id)
+            return response_envelope(frame, status, req_id)
         raise MCPClientError("MCP event stream ended without a response", status=status)
-    body = await _read_all_bytes(response)
+    body = await read_all_bytes(response)
     try:
         envelope = decode_json(body)
     except ValueError:
         raise MCPClientError("Invalid MCP response body", status=status) from None
-    return _response_envelope(envelope, status, req_id)
+    return response_envelope(envelope, status, req_id)
 
 
-def _response_envelope(frame: Any, status: int, req_id: str | int | None) -> dict[str, Any]:
+def response_envelope(frame: Any, status: int, req_id: str | int | None) -> dict[str, Any]:
     if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
         raise MCPClientError("Invalid MCP JSON-RPC envelope", status=status)
     if "error" in frame:

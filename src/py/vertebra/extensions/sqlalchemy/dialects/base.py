@@ -22,32 +22,8 @@ from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
-    "_DISCONNECT_SQLSTATES",
-    "_GCP_DISCONNECT_PHRASES",
     "AsyncExecutionContext",
     "SyncExecutionContext",
-    "_ArraysizeExecutionContext",
-    "_AsyncDialectMixin",
-    "_BacktickIdentifierPreparer",
-    "_BaseReflectionMixin",
-    "_CommonDialectMixin",
-    "_DeclarativeTypeCompiler",
-    "_GoogleSQLArray",
-    "_GoogleSQLBinary",
-    "_GoogleSQLCompiler",
-    "_GoogleSQLDate",
-    "_GoogleSQLJSONIndexType",
-    "_GoogleSQLJSONIntIndexType",
-    "_GoogleSQLJSONPathType",
-    "_GoogleSQLJSONStrIndexType",
-    "_GoogleSQLString",
-    "_NamedBindSQLCompiler",
-    "_SyncDialectMixin",
-    "_extract_vendor_code",
-    "_inspect_driver_server_version",
-    "_parse_version_tuple",
-    "_register_dialect_kw_args",
-    "_resolve_broker_pool_class",
     "build_googlesql_json_path",
     "format_googlesql_json_path",
     "quote_googlesql_string_literal",
@@ -71,7 +47,7 @@ class AsyncExecutionContext(DefaultExecutionContext):
     """Execution context for Vertebra asynchronous dialects."""
 
 
-class _CommonDialectMixin:
+class CommonDialectMixin:
     """Shared connection, pool-class, terminate, and declarative disconnect checks."""
 
     supports_statement_cache: bool = True
@@ -136,7 +112,7 @@ class _CommonDialectMixin:
             vendor_code = (
                 raw_vendor_code
                 if type(self)._extract_error_code_for_disconnect
-                is _CommonDialectMixin._extract_error_code_for_disconnect
+                is CommonDialectMixin._extract_error_code_for_disconnect
                 else self._extract_error_code_for_disconnect(e)
             )
             if vendor_code is not None:
@@ -173,7 +149,7 @@ class _CommonDialectMixin:
                         return True
                     if self._disconnect_regex is not None and self._disconnect_regex.search(msg):
                         return True
-            if sqlstate is not None and sqlstate in _DISCONNECT_SQLSTATES:
+            if sqlstate is not None and sqlstate in DISCONNECT_SQLSTATES:
                 return True
             if raw_vendor_code in _DISCONNECT_VENDOR_CODES:
                 return True
@@ -200,10 +176,10 @@ class _CommonDialectMixin:
             return False
 
     def _extract_error_code_for_disconnect(self, e: Exception) -> int | None:
-        return _extract_vendor_code(e)
+        return extract_vendor_code(e)
 
 
-class _SyncDialectMixin(_CommonDialectMixin):
+class SyncDialectMixin(CommonDialectMixin):
     """Shared synchronous dialect functionality for Vertebra drivers."""
 
     is_async: bool = False
@@ -218,17 +194,17 @@ class _SyncDialectMixin(_CommonDialectMixin):
     @classmethod
     def get_pool_class(cls, url: URL) -> type[Pool]:
         """Return bound SyncBrokerPool, NullPool, or QueuePool based on broker configuration."""
-        return _resolve_broker_pool_class(url, is_async=False, default_null_pool=cls._use_null_pool_when_unbrokered)
+        return resolve_broker_pool_class(url, is_async=False, default_null_pool=cls._use_null_pool_when_unbrokered)
 
     def get_driver_connection(self, connection: Any) -> Any:
         """Return the underlying synchronous DBAPI connection."""
         return connection
 
 
-_SyncDialectMixin._dbapi_mixin = _SyncDialectMixin
+SyncDialectMixin._dbapi_mixin = SyncDialectMixin
 
 
-class _AsyncDialectMixin(_CommonDialectMixin):
+class AsyncDialectMixin(CommonDialectMixin):
     """Shared asynchronous dialect functionality for Vertebra drivers."""
 
     is_async: bool = True
@@ -244,18 +220,18 @@ class _AsyncDialectMixin(_CommonDialectMixin):
     @classmethod
     def get_pool_class(cls, url: URL) -> type[Pool]:
         """Return bound AsyncBrokerPool, NullPool, or AsyncAdaptedQueuePool based on broker configuration."""
-        return _resolve_broker_pool_class(url, is_async=True, default_null_pool=cls._use_null_pool_when_unbrokered)
+        return resolve_broker_pool_class(url, is_async=True, default_null_pool=cls._use_null_pool_when_unbrokered)
 
     def get_driver_connection(self, connection: Any) -> Any:
         """Unwrap the async adapter connection to return the underlying AsyncDBAPIConnection."""
         return getattr(connection, "_connection", connection)
 
 
-_AsyncDialectMixin._dbapi_mixin = _AsyncDialectMixin
+AsyncDialectMixin._dbapi_mixin = AsyncDialectMixin
 
 _GRPC_UNAVAILABLE_CODE: int = 14
 _NON_DISCONNECT_SQLSTATES: frozenset[str] = frozenset({"40001", "40P01"})
-_DISCONNECT_SQLSTATES: frozenset[str] = frozenset({"57P01", "57P02", "57P03"})
+DISCONNECT_SQLSTATES: frozenset[str] = frozenset({"57P01", "57P02", "57P03"})
 _DISCONNECT_VENDOR_CODES: frozenset[int] = frozenset(
     {
         1012,
@@ -286,7 +262,7 @@ _DISCONNECT_PHRASES: tuple[str, ...] = (
     "disconnect",
     "socket closed",
 )
-_GCP_DISCONNECT_PHRASES: tuple[str, ...] = (
+GCP_DISCONNECT_PHRASES: tuple[str, ...] = (
     "unavailable",
     "channel closed",
     "closed channel",
@@ -316,7 +292,7 @@ def _is_grpc_unavailable(exc_obj: BaseException, *, raw_vendor_code: int | None 
         code = getattr(candidate, "code", None)
         if getattr(code, "name", None) == "UNAVAILABLE":
             return True
-    code_val = raw_vendor_code if raw_vendor_code is not None else _extract_vendor_code(exc_obj)
+    code_val = raw_vendor_code if raw_vendor_code is not None else extract_vendor_code(exc_obj)
     return code_val == _GRPC_UNAVAILABLE_CODE
 
 
@@ -350,11 +326,11 @@ def _extract_vendor_code_from_candidates(candidates: tuple[BaseException, ...]) 
     return None
 
 
-def _extract_vendor_code(exc_obj: BaseException) -> int | None:
+def extract_vendor_code(exc_obj: BaseException) -> int | None:
     return _extract_vendor_code_from_candidates(_exception_candidates(exc_obj))
 
 
-def _parse_version_tuple(raw: Any, pattern: re.Pattern[str] | None = None) -> tuple[int, ...] | None:
+def parse_version_tuple(raw: Any, pattern: re.Pattern[str] | None = None) -> tuple[int, ...] | None:
     """Parse a tuple, list, bytes, or version string into a tuple of integer components."""
     if raw is None:
         return None
@@ -383,9 +359,9 @@ def _parse_version_tuple(raw: Any, pattern: re.Pattern[str] | None = None) -> tu
     return tuple(int(part) for part in match.group(1).split("."))
 
 
-def _inspect_driver_server_version(
+def inspect_driver_server_version(
     connection: Any,
-    parser: Callable[[Any], tuple[int, ...] | None] = _parse_version_tuple,
+    parser: Callable[[Any], tuple[int, ...] | None] = parse_version_tuple,
     *,
     dialect: Any = None,
 ) -> tuple[int, ...] | None:
@@ -422,13 +398,13 @@ def _inspect_driver_server_version(
     return None
 
 
-def _register_dialect_kw_args(dialect_name: str, construct_arguments: Any) -> None:
+def register_dialect_kw_args(dialect_name: str, construct_arguments: Any) -> None:
     """Register dialect-specific construct arguments in SQLAlchemy's DialectKWArgs registry."""
     if construct_arguments is not None:
         cast("Any", DialectKWArgs)._kw_registry.setdefault(dialect_name, dict(construct_arguments))
 
 
-class _ArraysizeExecutionContext(DefaultExecutionContext):
+class ArraysizeExecutionContext(DefaultExecutionContext):
     """Execution context applying configured dialect arraysize and clean insert defaults."""
 
     def create_cursor(self) -> Any:
@@ -445,7 +421,7 @@ class _ArraysizeExecutionContext(DefaultExecutionContext):
         return super_default(column)
 
 
-class _BacktickIdentifierPreparer(compiler.IdentifierPreparer):
+class BacktickIdentifierPreparer(compiler.IdentifierPreparer):
     """Base backtick-quoting identifier preparer with control-char rejection and dotted namespaces."""
 
     _escape_with_backslash: ClassVar[bool] = True
@@ -537,7 +513,7 @@ def _make_length_type_visitor(sql_name: str, fallback: str) -> Callable[..., str
     return _visit
 
 
-class _DeclarativeTypeCompiler(compiler.GenericTypeCompiler):
+class DeclarativeTypeCompiler(compiler.GenericTypeCompiler):
     """GenericTypeCompiler generating static, length-parameterized, and aliased visit_* methods declaratively."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {}
@@ -561,7 +537,7 @@ class _DeclarativeTypeCompiler(compiler.GenericTypeCompiler):
                 setattr(cls, method_name, target_method)
 
 
-class _NamedBindSQLCompiler(compiler.SQLCompiler):
+class NamedBindSQLCompiler(compiler.SQLCompiler):
     """Shared SQLCompiler for dialects enforcing named bind templates and OFFSET-only LIMIT clauses."""
 
     _bind_template: ClassVar[str] = "@%(name)s"
@@ -652,7 +628,7 @@ class _NamedBindSQLCompiler(compiler.SQLCompiler):
         return super()._process_parameters_for_postcompile(parameters, _populate_self=_populate_self)
 
 
-class _GoogleSQLCompiler(_NamedBindSQLCompiler):
+class GoogleSQLCompiler(NamedBindSQLCompiler):
     """Shared SQLCompiler for GoogleSQL dialects (Cloud Spanner and BigQuery)."""
 
     compound_keywords = {
@@ -843,7 +819,7 @@ def format_googlesql_json_path(value: Any) -> str:
     return quote_googlesql_string_literal(build_googlesql_json_path(value))
 
 
-class _GoogleSQLString(sqltypes.String):
+class GoogleSQLString(sqltypes.String):
     """GoogleSQL String type rendering escaped single-quoted string literals."""
 
     def literal_processor(self, dialect: Dialect) -> Any:
@@ -852,7 +828,7 @@ class _GoogleSQLString(sqltypes.String):
         return quote_googlesql_string_literal
 
 
-class _GoogleSQLBinary(sqltypes._Binary):
+class GoogleSQLBinary(sqltypes._Binary):
     """GoogleSQL Binary type rendering bytes literals."""
 
     def literal_processor(self, dialect: Dialect) -> Any:
@@ -865,7 +841,7 @@ class _GoogleSQLBinary(sqltypes._Binary):
         return repr(bytes(value))
 
 
-class _GoogleSQLDate(sqltypes.Date):
+class GoogleSQLDate(sqltypes.Date):
     """GoogleSQL Date type rendering DATE '...' literals."""
 
     def literal_processor(self, dialect: Dialect) -> Any:
@@ -874,7 +850,7 @@ class _GoogleSQLDate(sqltypes.Date):
         return lambda value: f"DATE {quote_googlesql_string_literal(str(value))}"
 
 
-class _GoogleSQLArray(sqltypes.ARRAY[Any]):
+class GoogleSQLArray(sqltypes.ARRAY[Any]):
     """GoogleSQL ARRAY type rendering bracketed array literals with NULL support."""
 
     def literal_processor(self, dialect: Dialect) -> Any:
@@ -908,25 +884,25 @@ class _GoogleSQLJSONStringKeyMixin(_GoogleSQLJSONLiteralMixin):
         return quote_googlesql_string_literal
 
 
-class _GoogleSQLJSONIndexType(_GoogleSQLJSONStringKeyMixin, sqltypes.JSON.JSONIndexType):
+class GoogleSQLJSONIndexType(_GoogleSQLJSONStringKeyMixin, sqltypes.JSON.JSONIndexType):
     """GoogleSQL JSON index type rendering JSONPath expressions."""
 
     __visit_name__ = "json_index"
 
 
-class _GoogleSQLJSONIntIndexType(_GoogleSQLJSONLiteralMixin, sqltypes.JSON.JSONIntIndexType):
+class GoogleSQLJSONIntIndexType(_GoogleSQLJSONLiteralMixin, sqltypes.JSON.JSONIntIndexType):
     """GoogleSQL JSON integer index type rendering JSONPath array lookups."""
 
     __visit_name__ = "json_int_index"
 
 
-class _GoogleSQLJSONStrIndexType(_GoogleSQLJSONStringKeyMixin, sqltypes.JSON.JSONStrIndexType):
+class GoogleSQLJSONStrIndexType(_GoogleSQLJSONStringKeyMixin, sqltypes.JSON.JSONStrIndexType):
     """GoogleSQL JSON string index type rendering JSONPath key lookups."""
 
     __visit_name__ = "json_str_index"
 
 
-class _GoogleSQLJSONPathType(_GoogleSQLJSONLiteralMixin, sqltypes.JSON.JSONPathType):
+class GoogleSQLJSONPathType(_GoogleSQLJSONLiteralMixin, sqltypes.JSON.JSONPathType):
     """GoogleSQL JSON path type converting path tuples into JSONPath strings."""
 
     __visit_name__ = "json_path"
@@ -937,7 +913,7 @@ class _GoogleSQLJSONPathType(_GoogleSQLJSONLiteralMixin, sqltypes.JSON.JSONPathT
         return build_googlesql_json_path
 
 
-class _BaseReflectionMixin:
+class BaseReflectionMixin:
     """Shared reflection helpers for missing-table errors and nullable flag parsing."""
 
     def _raise_missing_table(self, schema: str | None, table_name: str) -> Any:
@@ -986,7 +962,7 @@ def split_top_level_commas(expr: str) -> list[str]:
     return parts
 
 
-def _resolve_broker_pool_class(
+def resolve_broker_pool_class(
     url: URL,
     *,
     is_async: bool,

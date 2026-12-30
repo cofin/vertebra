@@ -32,7 +32,7 @@ from vertebra.db.driver import (
     SyncDatabaseDriver,
 )
 from vertebra.db.driver._common import MYSQL_DIALECT_TAG, CommonDriverMixin
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
@@ -1009,7 +1009,7 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         raise OperationalError(msg)
 
 
-class SyncMySQLPipeline(_SyncSQLPipelineBase[SyncMySQLDriver]):
+class SyncMySQLPipeline(SyncSQLPipelineBase[SyncMySQLDriver]):
     """Synchronous batch pipeline for `SyncMySQLDriver`.
 
     Queues `execute()` and `select()` operations and runs them inside an outer
@@ -1030,7 +1030,7 @@ class SyncMySQLPipeline(_SyncSQLPipelineBase[SyncMySQLDriver]):
         super().__init__(driver)
 
 
-class AsyncMySQLPipeline(_AsyncSQLPipelineBase[AsyncMySQLDriver]):
+class AsyncMySQLPipeline(AsyncSQLPipelineBase[AsyncMySQLDriver]):
     """Asynchronous batch pipeline for `AsyncMySQLDriver`.
 
     Queues `execute()` and `select()` operations and runs them inside an outer

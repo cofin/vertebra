@@ -9,11 +9,11 @@ import msgspec
 from vertebra.agent.workflow.graph import (
     DynamicRunRecord,
     Edge,
+    FrameStore,
     Node,
     PendingInterrupt,
     Workflow,
     WorkflowContext,
-    _FrameStore,
 )
 from vertebra.agent.workflow.nodes import JoinNode
 from vertebra.utils.serializers import encode_json
@@ -280,7 +280,7 @@ def empty_frame(node_input: Any = None, *, status: str = "collecting") -> dict[s
 
 
 def find_latest_node_frame(
-    frames: _FrameStore,
+    frames: FrameStore,
     path: Sequence[str],
     node_name: str,
 ) -> tuple[int, str, dict[str, Any]] | None:
@@ -298,7 +298,7 @@ def find_dynamic_interrupt_frame(
     return None
 
 
-def clear_frames_for_prefix(frames: _FrameStore, path_prefix: Sequence[str]) -> None:
+def clear_frames_for_prefix(frames: FrameStore, path_prefix: Sequence[str]) -> None:
     prefix_tuple = path_prefix if isinstance(path_prefix, tuple) else tuple(path_prefix)
     frames.clear_prefix(prefix_tuple)
 

@@ -99,6 +99,7 @@ __all__ = [
     "Request",
     "RequestBatch",
     "RequestBatchIterator",
+    "RequestTask",
     "Response",
     "RouteMatchResult",
     "Router",
@@ -123,6 +124,8 @@ __all__ = [
     "SyncGcpIdTokenCache",
     "SyncGcpTokenCache",
     "SyncHttpClient",
+    "SyntheticWebTransportPeer",
+    "SyntheticWebTransportStreamPeer",
     "TaskAwaitable",
     "TaskPanicError",
     "TestResponseSink",
@@ -140,26 +143,9 @@ __all__ = [
     "WsgiFileWrapper",
     "WsgiInput",
     "WsgiMountCapture",
-    "_RequestTask",
-    "_SyntheticWebTransportPeer",
-    "_SyntheticWebTransportStreamPeer",
-    "_WsgiStartResponse",
+    "WsgiStartResponse",
     "__version__",
-    "_active_request_tasks",
-    "_close_webtransport_sessions",
-    "_handle_webtransport_request",
-    "_has_webtransport_handler",
-    "_is_shm_transport",
-    "_reset_transport_mode",
-    "_set_stream_sink",
-    "_sse_capture",
-    "_sse_captured",
-    "_sse_push_detached",
-    "_stream_is_closed",
-    "_stream_register_async",
-    "_stream_unregister",
-    "_stream_wait_credit",
-    "_synthetic_webtransport_pair",
+    "active_request_tasks",
     "aws_rds_root_ca_pem",
     "call_vectorcall",
     "camelize",
@@ -167,6 +153,7 @@ __all__ = [
     "cancel_request_sleep",
     "classify_jsonrpc_frame",
     "clear_request_notification",
+    "close_webtransport_sessions",
     "decode_gemini_embed_grpc_frame_to_batch",
     "decode_oracle_vector_binary",
     "decode_oracle_vector_f32",
@@ -209,7 +196,9 @@ __all__ = [
     "get_batch",
     "get_request_notify_fd",
     "grpc_timeout_seconds",
+    "handle_webtransport_request",
     "has_trace_header",
+    "has_webtransport_handler",
     "humanize",
     "humanize_bytes",
     "humanize_duration",
@@ -219,6 +208,7 @@ __all__ = [
     "hydrate_rows_vectorcall",
     "init_transport",
     "instantiate_struct_vectorcall",
+    "is_shm_transport",
     "kebabize",
     "max_stream_frame_payload",
     "nanoid_generate",
@@ -244,26 +234,36 @@ __all__ = [
     "quote_identifier",
     "realtime_grant_put",
     "register_webtransport_handler",
+    "reset_transport_mode",
     "resolve_tns_alias",
     "rewrite_mssql_placeholders",
     "run_wsgi_callable",
     "sanitize_sql",
+    "set_stream_sink",
     "shutdown_wsgi_executor",
     "singularize",
     "slugify",
     "snake_case",
     "splice_prefix_tokens",
     "split_qualified_identifier",
+    "sse_capture",
+    "sse_captured",
     "sse_close_topic",
     "sse_drain_detached",
     "sse_end_topic",
     "sse_hub_ready",
     "sse_open_topic",
     "sse_publish",
+    "sse_push_detached",
     "stable_hash64",
+    "stream_is_closed",
+    "stream_register_async",
+    "stream_unregister",
+    "stream_wait_credit",
     "submit_batch_raw",
     "submit_stream_frame",
     "submit_topic_subscription",
+    "synthetic_webtransport_pair",
     "titleize",
     "truncate",
     "truncate_utf8_bytes",
@@ -673,7 +673,7 @@ class AsgiProtocol:
     def take_response(self, /) -> Response: ...
 
 @final
-class _RequestTask:
+class RequestTask:
     def __call__(self, fut: object = None) -> None: ...
     def __await__(self, /) -> Generator[object, None, object]: ...
     def __repr__(self, /) -> str: ...
@@ -817,7 +817,7 @@ class WsgiFileWrapper:
     def read_all_bytes(self, /) -> bytes | None: ...
 
 @final
-class _WsgiStartResponse:
+class WsgiStartResponse:
     def __call__(
         self,
         /,
@@ -1076,7 +1076,7 @@ def parse_multipart_body(
     max_total_size: int = 33554432,
 ) -> list[tuple[str, str | None, str | None, str | bytes, bool]]: ...
 def init_transport(mode: str = "inprocess") -> None: ...
-def _reset_transport_mode() -> None: ...
+def reset_transport_mode() -> None: ...
 def get_batch(timeout_ms: int = 100) -> RequestBatch | None: ...
 def get_request_notify_fd() -> int: ...
 def clear_request_notification() -> None: ...
@@ -1144,27 +1144,27 @@ class TopicSubscription:
     @property
     def resume_seq(self) -> int: ...
 
-def _sse_capture(enabled: bool = True, *, record: bool = True) -> None: ...
-def _sse_captured() -> list[dict[str, Any]]: ...
-def _sse_push_detached(topic: str) -> None: ...
+def sse_capture(enabled: bool = True, *, record: bool = True) -> None: ...
+def sse_captured() -> list[dict[str, Any]]: ...
+def sse_push_detached(topic: str) -> None: ...
 def submit_topic_subscription(
     request_id: int,
     subscription: TopicSubscription,
     status: int = 200,
     headers: Sequence[tuple[bytes | str, bytes | str]] | None = None,
 ) -> None: ...
-def _set_stream_sink(
+def set_stream_sink(
     sink: Callable[[int, int, int, list[tuple[bytes, bytes]], bytes], bool | None] | None = None,
 ) -> None: ...
-def _is_shm_transport() -> bool: ...
-def _stream_is_closed(request_id: int) -> bool: ...
-def _stream_register_async(
+def is_shm_transport() -> bool: ...
+def stream_is_closed(request_id: int) -> bool: ...
+def stream_register_async(
     request_id: int,
     loop_obj: asyncio.AbstractEventLoop,
     task_obj: asyncio.Task[Any] | None = None,
 ) -> None: ...
-def _stream_unregister(request_id: int) -> None: ...
-def _stream_wait_credit(
+def stream_unregister(request_id: int) -> None: ...
+def stream_wait_credit(
     request_id: int,
     loop_obj: asyncio.AbstractEventLoop,
 ) -> asyncio.Future[None] | None: ...
@@ -1206,7 +1206,7 @@ def drive_native_batch(
     loop_obj: object = None,
     is_current_loop: bool = False,
 ) -> int: ...
-def _active_request_tasks() -> int: ...
+def active_request_tasks() -> int: ...
 def drive_rsgi_batch(
     app: object,
     batch: RequestBatch | Sequence[Request],
@@ -2549,12 +2549,12 @@ def register_webtransport_handler(
     handler: Callable[[WebTransportSession], Awaitable[None] | None] | None = None,
     loop: asyncio.AbstractEventLoop | None = None,
 ) -> None: ...
-def _has_webtransport_handler() -> bool: ...
-def _handle_webtransport_request(req: Request) -> None: ...
-def _close_webtransport_sessions() -> None: ...
+def has_webtransport_handler() -> bool: ...
+def handle_webtransport_request(req: Request) -> None: ...
+def close_webtransport_sessions() -> None: ...
 
 @final
-class _SyntheticWebTransportStreamPeer:
+class SyntheticWebTransportStreamPeer:
     @property
     def stream_id(self) -> int: ...
     def push_data(self, /, data: Buffer) -> None: ...
@@ -2565,22 +2565,22 @@ class _SyntheticWebTransportStreamPeer:
     def reset_error(self) -> int | None: ...
 
 @final
-class _SyntheticWebTransportPeer:
-    def push_client_stream(self, /, stream_id: int = 8) -> _SyntheticWebTransportStreamPeer: ...
-    def pop_server_stream(self, /) -> _SyntheticWebTransportStreamPeer | None: ...
-    def push_client_uni_stream(self, /, stream_id: int = 10) -> _SyntheticWebTransportStreamPeer: ...
-    def pop_server_uni_stream(self, /) -> _SyntheticWebTransportStreamPeer | None: ...
+class SyntheticWebTransportPeer:
+    def push_client_stream(self, /, stream_id: int = 8) -> SyntheticWebTransportStreamPeer: ...
+    def pop_server_stream(self, /) -> SyntheticWebTransportStreamPeer | None: ...
+    def push_client_uni_stream(self, /, stream_id: int = 10) -> SyntheticWebTransportStreamPeer: ...
+    def pop_server_uni_stream(self, /) -> SyntheticWebTransportStreamPeer | None: ...
     def push_datagram(self, /, data: Buffer) -> None: ...
     def pop_sent_datagram(self, /) -> bytes | None: ...
     def closed_info(self, /) -> tuple[bool, int | None, str | None]: ...
     def close_from_peer(self, /) -> None: ...
 
-def _synthetic_webtransport_pair(
+def synthetic_webtransport_pair(
     session_id: int = 4,
     path: str = "/wt",
     headers: Sequence[tuple[bytes, bytes]] | None = None,
     submit_to_bridge: bool = False,
-) -> tuple[WebTransportSession | bool, _SyntheticWebTransportPeer]: ...
+) -> tuple[WebTransportSession | bool, SyntheticWebTransportPeer]: ...
 
 type _Headers = Mapping[str, str] | Sequence[tuple[str, str]]
 type _ProviderDialect = Literal[

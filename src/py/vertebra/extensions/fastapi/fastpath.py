@@ -34,12 +34,8 @@ from vertebra.extensions.web.asgi_plugin import extract_fastapi_routes as extrac
 from vertebra.extensions.web.fastpath_base import (
     AsgiDirectRouteBase,
     get_buffered_response_types,
-)
-from vertebra.extensions.web.fastpath_base import (
-    get_starlette_request_cls as _get_starlette_request_cls,
-)
-from vertebra.extensions.web.fastpath_base import (
-    preseed_request_body as _preseed_request_body,
+    get_starlette_request_cls,
+    preseed_request_body,
 )
 from vertebra.extensions.web.offload import has_non_offloadable_fastapi_middleware as has_non_offloadable_middleware
 from vertebra.extensions.web.threadpool import run_asgi_sync
@@ -358,9 +354,9 @@ async def dispatch_handler_direct(
     try:
         request: Any = None
         if compiled.needs_request:
-            req_cls = _get_starlette_request_cls()
+            req_cls = get_starlette_request_cls()
             request = req_cls(scope, receive=receive, send=send)
-            _preseed_request_body(scope, request, body)
+            preseed_request_body(scope, request, body)
 
         if compiled.custom_route_handler is not None:
             return await _dispatch_custom_route_handler(

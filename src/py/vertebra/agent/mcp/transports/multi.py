@@ -17,15 +17,17 @@ from vertebra.agent.mcp.client import (
     MCPStreamableHttpClient,
     MCPTransport,
     RootsSpec,
-    _build_listen_notifications,
-    _InputHandler,
-    _Observer,
     validate_mcp_server_url,
 )
-from vertebra.agent.mcp.client.models import sanitize_tools_list_result
+from vertebra.agent.mcp.client.models import (
+    InputHandler,
+    Observer,
+    build_listen_notifications,
+    sanitize_tools_list_result,
+)
 from vertebra.agent.mcp.models import MCP_SESSION_PROTOCOL_VERSION
-from vertebra.agent.mcp.transports._mixin import validate_mcp_log_level
 from vertebra.agent.mcp.transports.memory import InMemoryMCPTransport, is_in_memory_target
+from vertebra.agent.mcp.transports.mixin import validate_mcp_log_level
 from vertebra.agent.mcp.transports.stdio import StdioMCPTransport, StdioServerConfig
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient
@@ -52,12 +54,12 @@ def parse_mcp_servers_config(
     allow_private_addresses: bool = False,
     headers: Mapping[str, str] | None = None,
     token_provider: Callable[[], str | Awaitable[str | None] | None] | None = None,
-    sampling_handler: _InputHandler | None = None,
-    elicitation_handler: _InputHandler | None = None,
+    sampling_handler: InputHandler | None = None,
+    elicitation_handler: InputHandler | None = None,
     roots: RootsSpec | None = None,
-    log_handler: _Observer | None = None,
-    progress_handler: _Observer | None = None,
-    on_notification: _Observer | None = None,
+    log_handler: Observer | None = None,
+    progress_handler: Observer | None = None,
+    on_notification: Observer | None = None,
     max_message_bytes: int = 4_194_304,
     timeout_s: float = 30.0,
     http_client: AsyncHttpClient | None = None,
@@ -113,12 +115,12 @@ class MultiServerMCPTransport:
         allow_private_addresses: bool = False,
         headers: Mapping[str, str] | None = None,
         token_provider: Callable[[], str | Awaitable[str | None] | None] | None = None,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
+        sampling_handler: InputHandler | None = None,
+        elicitation_handler: InputHandler | None = None,
         roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        on_notification: _Observer | None = None,
+        log_handler: Observer | None = None,
+        progress_handler: Observer | None = None,
+        on_notification: Observer | None = None,
         max_message_bytes: int = 4_194_304,
         timeout_s: float = 30.0,
         http_client: AsyncHttpClient | None = None,
@@ -405,7 +407,7 @@ class MultiServerMCPTransport:
     ) -> AsyncIterator[dict[str, Any]]:
         """Multiplex ``subscriptions/listen`` streams across targeted child servers with namespaced URIs."""
         self._ensure_open()
-        filter_payload = _build_listen_notifications(
+        filter_payload = build_listen_notifications(
             notifications,
             resource_subscriptions=resource_subscriptions,
             tools_list_changed=tools_list_changed,
@@ -669,12 +671,12 @@ def _build_server_transport(
     allow_private_addresses: bool,
     headers: Mapping[str, str] | None,
     token_provider: Callable[[], str | Awaitable[str | None] | None] | None,
-    sampling_handler: _InputHandler | None,
-    elicitation_handler: _InputHandler | None,
+    sampling_handler: InputHandler | None,
+    elicitation_handler: InputHandler | None,
     roots: RootsSpec | None,
-    log_handler: _Observer | None,
-    progress_handler: _Observer | None,
-    on_notification: _Observer | None,
+    log_handler: Observer | None,
+    progress_handler: Observer | None,
+    on_notification: Observer | None,
     max_message_bytes: int,
     timeout_s: float,
     http_client: AsyncHttpClient | None,

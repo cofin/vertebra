@@ -11,10 +11,10 @@ import msgspec
 
 from vertebra.db.adapters.postgres._dsn import (
     ParsedPostgresDSN,
-    _normalize_unix_socket_path,
-    _parse_bool,
-    _parse_float,
-    _parse_int,
+    normalize_unix_socket_path,
+    parse_bool,
+    parse_float,
+    parse_int,
     parse_libpq_conninfo,
     parse_postgres_dsn,
     parse_query_pairs_strict,
@@ -444,7 +444,7 @@ def _resolve_optional_int(
 ) -> int | None:
     """Resolve an optional non-negative integer option across explicit, DSN, and env."""
     raw = _resolve_scalar(explicit, dsn_params, env, explicit_keys=(key,), dsn_keys=(key,), env_key=env_key)
-    return _parse_int(raw, field_name=key, minimum=minimum) if raw is not None else None
+    return parse_int(raw, field_name=key, minimum=minimum) if raw is not None else None
 
 
 def _resolve_tls_profile(
@@ -485,7 +485,7 @@ def _build_unix_socket_target(
     return PostgresTarget(
         host="localhost",
         port=port,
-        unix_socket=_normalize_unix_socket_path(socket_path, port),
+        unix_socket=normalize_unix_socket_path(socket_path, port),
         is_unix=True,
         sslmode="disable",
     )
@@ -511,7 +511,7 @@ def _resolve_explicit_unix_target(
         env_key="PGPORT",
     )
     port_val = (
-        _parse_int(port_raw, field_name="port", minimum=1, maximum=65535)
+        parse_int(port_raw, field_name="port", minimum=1, maximum=65535)
         if port_raw is not None
         else (parsed_dsn.ports[0] if parsed_dsn.ports and parsed_dsn.ports[0] is not None else 5432)
     )
@@ -554,12 +554,12 @@ def _resolve_host_and_port_lists(
         if port_raw is not None:
             if isinstance(port_raw, str) and "," in port_raw:
                 explicit_ports = [
-                    _parse_int(item, field_name="port", minimum=1, maximum=65535) for item in port_raw.split(",")
+                    parse_int(item, field_name="port", minimum=1, maximum=65535) for item in port_raw.split(",")
                 ]
             else:
-                explicit_ports = [_parse_int(port_raw, field_name="port", minimum=1, maximum=65535)]
+                explicit_ports = [parse_int(port_raw, field_name="port", minimum=1, maximum=65535)]
     elif explicit.get("port") is not None:
-        override_port = _parse_int(explicit["port"], field_name="port", minimum=1, maximum=65535)
+        override_port = parse_int(explicit["port"], field_name="port", minimum=1, maximum=65535)
         explicit_ports = [override_port] * len(raw_hosts)
 
     if len(explicit_ports) == 1 and len(raw_hosts) > 1:
@@ -578,7 +578,7 @@ def _resolve_host_and_port_lists(
         env_key="PGPORT",
     )
     fallback_port = (
-        _parse_int(default_port_raw, field_name="port", minimum=1, maximum=65535)
+        parse_int(default_port_raw, field_name="port", minimum=1, maximum=65535)
         if default_port_raw is not None
         else 5432
     )
@@ -790,7 +790,7 @@ def _resolve_auth_options(
         dsn_keys=("enable_iam_auth",),
     )
     enable_iam_auth = (
-        _parse_bool(enable_iam_raw, field_name="enable_iam_auth")
+        parse_bool(enable_iam_raw, field_name="enable_iam_auth")
         if enable_iam_raw is not None
         else config.enable_iam_auth
     )
@@ -918,7 +918,7 @@ def _resolve_pooler_settings(
         dsn_keys=("pgbouncer",),
     )
     pgbouncer_enabled = (
-        _parse_bool(pgbouncer_raw, field_name="pgbouncer") if pgbouncer_raw is not None else config.pgbouncer
+        parse_bool(pgbouncer_raw, field_name="pgbouncer") if pgbouncer_raw is not None else config.pgbouncer
     )
 
     pooler_mode_raw = _resolve_scalar(
@@ -942,17 +942,15 @@ def _resolve_pooler_settings(
         dsn_keys=("protocol_level_pooler_cache",),
     )
     protocol_level_pooler_cache = (
-        _parse_bool(proto_cache_raw, field_name="protocol_level_pooler_cache")
+        parse_bool(proto_cache_raw, field_name="protocol_level_pooler_cache")
         if proto_cache_raw is not None
         else config.protocol_level_pooler_cache
     )
 
     if "statement_cache_size" in explicit and explicit["statement_cache_size"] is not None:
-        statement_cache_size = _parse_int(
-            explicit["statement_cache_size"], field_name="statement_cache_size", minimum=0
-        )
+        statement_cache_size = parse_int(explicit["statement_cache_size"], field_name="statement_cache_size", minimum=0)
     elif "statement_cache_size" in parsed.params:
-        statement_cache_size = _parse_int(
+        statement_cache_size = parse_int(
             parsed.params["statement_cache_size"], field_name="statement_cache_size", minimum=0
         )
     elif pooler_mode in {"transaction", "statement"} and not protocol_level_pooler_cache:
@@ -981,7 +979,7 @@ def _resolve_session_gucs(
         dsn_keys=("enable_alloydb_columnar_engine",),
     )
     enable_columnar = (
-        _parse_bool(enable_columnar_raw, field_name="enable_alloydb_columnar_engine")
+        parse_bool(enable_columnar_raw, field_name="enable_alloydb_columnar_engine")
         if enable_columnar_raw is not None
         else config.enable_alloydb_columnar_engine
     )
@@ -1054,7 +1052,7 @@ def _resolve_pool_options(
         env_key="PGCONNECT_TIMEOUT",
     )
     connect_timeout = (
-        _parse_float(connect_timeout_raw, field_name="connect_timeout", positive=True)
+        parse_float(connect_timeout_raw, field_name="connect_timeout", positive=True)
         if connect_timeout_raw is not None
         else 10.0
     )
@@ -1077,7 +1075,7 @@ def _resolve_pool_options(
         dsn_keys=("keepalives",),
         env_key="PGKEEPALIVES",
     )
-    keepalives = _parse_bool(keepalives_raw, field_name="keepalives") if keepalives_raw is not None else True
+    keepalives = parse_bool(keepalives_raw, field_name="keepalives") if keepalives_raw is not None else True
     keepalives_idle = _resolve_optional_int(
         explicit, parsed.params, active_env, key="keepalives_idle", env_key="PGKEEPALIVES_IDLE"
     )
@@ -1103,14 +1101,14 @@ def _resolve_pool_options(
         alloydb_instance_uri=alloydb_instance_uri,
     )
 
-    min_size = _parse_int(explicit.get("min_size", config.min_size), field_name="min_size", minimum=0)
-    max_size = _parse_int(explicit.get("max_size", config.max_size), field_name="max_size", minimum=1)
+    min_size = parse_int(explicit.get("min_size", config.min_size), field_name="min_size", minimum=0)
+    max_size = parse_int(explicit.get("max_size", config.max_size), field_name="max_size", minimum=1)
     if min_size > max_size:
         raise ImproperConfigurationError(f"min_size ({min_size}) cannot exceed max_size ({max_size})")
 
-    acquire_timeout = _parse_float(explicit.get("acquire_timeout", 30.0), field_name="acquire_timeout", positive=True)
-    reset_timeout = _parse_float(explicit.get("reset_timeout", 5.0), field_name="reset_timeout", positive=True)
-    close_timeout = _parse_float(explicit.get("close_timeout", 10.0), field_name="close_timeout", positive=True)
+    acquire_timeout = parse_float(explicit.get("acquire_timeout", 30.0), field_name="acquire_timeout", positive=True)
+    reset_timeout = parse_float(explicit.get("reset_timeout", 5.0), field_name="reset_timeout", positive=True)
+    close_timeout = parse_float(explicit.get("close_timeout", 10.0), field_name="close_timeout", positive=True)
 
     return _PoolOptions(
         connect_timeout=connect_timeout,

@@ -42,7 +42,7 @@ from vertebra.framework.frontend.ssr import (
 )
 from vertebra.server.dispatch.batch import shutdown_worker_executor
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
-from vertebra.server.responses import _materialize_response
+from vertebra.server.responses.coercion import materialize_response
 from vertebra.utils.serializers import decode_json
 
 
@@ -798,7 +798,7 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
     dash_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/dashboard")
     dash_spec = compile_handler_spec(app._handlers[dash_id])
 
-    html_resp = _materialize_response(
+    html_resp = materialize_response(
         dash_spec.invoker(Request.from_parts("GET", "/dashboard", b"")),
         1,
         dash_spec.status_code,
@@ -809,7 +809,7 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
     assert b'data-page="app"' in bytes(html_resp.body)
     assert b"Pages/Dashboard" in bytes(html_resp.body)
 
-    json_resp = _materialize_response(
+    json_resp = materialize_response(
         dash_spec.invoker(
             Request.from_parts(
                 "GET",
@@ -828,7 +828,7 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
     assert page_doc["component"] == "Pages/Dashboard"
     assert page_doc["props"] == {"app": "Vertebra", "count": 3}
 
-    conflict_resp = _materialize_response(
+    conflict_resp = materialize_response(
         dash_spec.invoker(
             Request.from_parts(
                 "GET",
@@ -854,7 +854,7 @@ async def test_inertia_plugin_negotiates_html_json_and_version_conflict_on_verte
             headers=[("x-inertia", "true"), ("x-inertia-version", "v2")],
         )
     )
-    async_resp = _materialize_response(async_raw, 4, async_spec.status_code)
+    async_resp = materialize_response(async_raw, 4, async_spec.status_code)
     assert async_resp.status == 200
     assert decode_json(bytes(async_resp.body))["component"] == "Pages/AsyncDashboard"
 
@@ -892,7 +892,7 @@ def _route_spec(app: Vertebra, path: str) -> HandlerSpec:
 def _first_visit_html(app: Vertebra, path: str) -> str:
     """Dispatch a first-visit GET through a synchronous compiled route and return the HTML document."""
     spec = _route_spec(app, path)
-    response = _materialize_response(
+    response = materialize_response(
         spec.invoker(Request.from_parts("GET", path, b"")),
         1,
         spec.status_code,

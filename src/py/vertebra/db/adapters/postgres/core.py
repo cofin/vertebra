@@ -4,15 +4,7 @@ import struct
 from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from vertebra._vertebra import (
-    decode_pgcopy_rows as _decode_pgcopy_rows,
-)
-from vertebra._vertebra import (
-    encode_pg_jsonb as _encode_pg_jsonb,
-)
-from vertebra._vertebra import (
-    encode_pgcopy_rows as _encode_pgcopy_rows,
-)
+from vertebra._vertebra import decode_pgcopy_rows, encode_pg_jsonb, encode_pgcopy_rows
 from vertebra.db.adapters.postgres.binds import (
     CompiledPostgresBinds,
     compile_postgres_binds,
@@ -80,7 +72,7 @@ class PostgreSQLCore:
             if isinstance(value, (bytes, bytearray, memoryview))
             else (value.encode("utf-8") if isinstance(value, str) else encode_json_bytes(value))
         )
-        return bytes(_encode_pg_jsonb(raw_arg))
+        return bytes(encode_pg_jsonb(raw_arg))
 
     @staticmethod
     def encode_pgcopy_rows(
@@ -107,7 +99,7 @@ class PostgreSQLCore:
             for row in rows
         ]
         if flags == 0 and not ext_bytes:
-            return bytes(_encode_pgcopy_rows(normalized_rows))
+            return bytes(encode_pgcopy_rows(normalized_rows))
 
         buf = bytearray(PGCOPY_BINARY_SIGNATURE)
         buf.extend(struct.pack(">II", flags, len(ext_bytes)))
@@ -143,7 +135,7 @@ class PostgreSQLCore:
             raise ValueError(msg)
 
         try:
-            res = _decode_pgcopy_rows(bytes(raw))
+            res = decode_pgcopy_rows(bytes(raw))
         except ValueError as exc:
             if "trailer" in str(exc):
                 msg = "Unexpected EOF before PGCOPY trailer"

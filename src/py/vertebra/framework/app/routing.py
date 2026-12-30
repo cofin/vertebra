@@ -13,7 +13,7 @@ from vertebra.di import (
     coerce_dependencies,
 )
 from vertebra.framework.app import core, plugins
-from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.app.offload import RouteLayers
 from vertebra.framework.exceptions import (
     ExceptionHandler,
     NotFoundException,
@@ -37,22 +37,22 @@ from vertebra.framework.routing.router import (
     Route,
     Router,
     TypeEncodersInput,
-    _coerce_responses,
-    _compile_path_template,
-    _make_handler_id,
-    _merge_layer_auth_opt,
-    _normalize_path,
-    _websocket_route_builder,
+    coerce_responses,
+    compile_path_template,
     is_servable_websocket_handler,
+    merge_layer_auth_opt,
+    normalize_path,
     normalize_prefix,
     validate_websocket_options,
+    websocket_route_builder,
 )
 from vertebra.framework.routing.websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.plugin import SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization, WebSocketSecurityConfig
 from vertebra.framework.stores import MemoryStore
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_grpc_frame_into
@@ -63,8 +63,6 @@ if TYPE_CHECKING:
     from vertebra.framework.security.policy import AuthenticationPolicy
 
 __all__ = (
-    "_connect_authorization_from_state",
-    "_websocket_from_state",
     "add_route",
     "build_ingress_route_table",
     "build_route",
@@ -81,7 +79,7 @@ __all__ = (
 _RESERVED_HANDLER_ID_BASE: int = 0xFFFE_0000_0000_0000
 
 
-def _normalize_mount_prefix(prefix: str) -> str:
+def normalize_mount_prefix(prefix: str) -> str:
     """Normalize and validate a mount prefix, permitting typed parameter segments.
 
     Args:
@@ -131,7 +129,7 @@ def _normalize_mount_prefix(prefix: str) -> str:
     return cleaned
 
 
-def _join_mount_prefix(parent_prefix: str, relative_prefix: str) -> str:
+def join_mount_prefix(parent_prefix: str, relative_prefix: str) -> str:
     """Join two normalized mount prefixes without duplicate or trailing slashes."""
     if not parent_prefix:
         return relative_prefix
@@ -143,7 +141,7 @@ def _join_mount_prefix(parent_prefix: str, relative_prefix: str) -> str:
     return joined.rstrip("/")
 
 
-def _join_route_path(prefix: str, route_path: str) -> str:
+def join_route_path(prefix: str, route_path: str) -> str:
     """Join a normalized mount prefix with a child route path."""
     if not prefix:
         joined = route_path
@@ -156,7 +154,7 @@ def _join_route_path(prefix: str, route_path: str) -> str:
     return joined or "/"
 
 
-def _websocket_from_state(request: Request) -> WebSocket:
+def websocket_from_state(request: Request) -> WebSocket:
     """Return the connection a native WebSocket route stored on its handshake request."""
     socket = request.state.get(WEBSOCKET_STATE_KEY)
     if socket is None:
@@ -165,14 +163,14 @@ def _websocket_from_state(request: Request) -> WebSocket:
     return cast("WebSocket", socket)
 
 
-def _connect_authorization_from_state(request: Request) -> WebSocketConnectAuthorization | None:
+def connect_authorization_from_state(request: Request) -> WebSocketConnectAuthorization | None:
     """Return the consumed connect-token authorization of a WebSocket handshake, if any."""
     return cast("WebSocketConnectAuthorization | None", request.state.get(WEBSOCKET_AUTHORIZATION_STATE_KEY))
 
 
 def _websocket_security_context(request: Request) -> SecurityContext:
     """Return the handshake's cached SecurityContext, or an anonymous one."""
-    cached: SecurityContext | None = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
+    cached: SecurityContext | None = request.state.get(SECURITY_CONTEXT_STATE_KEY)
     return cached if cached is not None else SecurityContext()
 
 
@@ -271,7 +269,7 @@ def add_route(app: "Vertebra", route: Route) -> None:
         raise ImproperConfigurationError(msg)
     if is_websocket and route.websocket is not None and is_servable_websocket_handler(route.handler):
         validate_websocket_options(route.websocket)
-    route_layers = _RouteLayers(
+    route_layers = RouteLayers(
         exception_handlers=dict(route.exception_handlers),
         guards=route.guards,
         opt=dict(route.opt),
@@ -347,7 +345,7 @@ def add_route(app: "Vertebra", route: Route) -> None:
         and method_upper in {"GET", "ANY"}
         and app._welcome_route_active
     ):
-        welcome_id = _make_handler_id("GET", "/")
+        welcome_id = make_handler_id("GET", "/")
         app._handler_index.pop(welcome_id, None)
         app._handlers.pop(welcome_id, None)
         app._route_layers.pop(welcome_id, None)
@@ -359,7 +357,7 @@ def add_route(app: "Vertebra", route: Route) -> None:
         app._routes.append(effective_route)
     if effective_route.name is not None:
         app._routes_by_name[effective_route.name] = effective_route
-    handler_id = _make_handler_id(effective_route.method, effective_route.path)
+    handler_id = make_handler_id(effective_route.method, effective_route.path)
     if not is_websocket:
         app._handler_index[handler_id] = core.HandlerInfo(
             handler_id=handler_id,
@@ -439,7 +437,7 @@ def build_ingress_route_table(
         )
 
         for child_hid, info in child_app._handler_index.items():
-            full_path = _join_route_path(joined_prefix, info.path)
+            full_path = join_route_path(joined_prefix, info.path)
             flat_id = _allocate_flat_id()
             routes.append((info.method, full_path, flat_id))
             flattened[flat_id] = core.FlattenedMountRoute(
@@ -457,7 +455,7 @@ def build_ingress_route_table(
                 needs_fallback = True
                 continue
             opts = child_app.mount_options_at(index)
-            nested_prefix = _join_mount_prefix(joined_prefix, prefix)
+            nested_prefix = join_mount_prefix(joined_prefix, prefix)
             nested_ancestors = (
                 *ancestors,
                 core.MountAncestor(
@@ -527,14 +525,14 @@ def build_route(
             raise RouteNameCollisionError(msg)
     validate_cache_expiration(cache)
     validate_cache_key_builder(cache_key_builder)
-    normalized = _normalize_path(path)
+    normalized = normalize_path(path)
     coerced_params = coerce_layer_parameters(parameters)
-    coerced_responses = _coerce_responses(responses)
-    merged_opt = _merge_layer_auth_opt(opt, auth, layer="Vertebra.route")
+    coerced_responses = coerce_responses(responses)
+    merged_opt = merge_layer_auth_opt(opt, auth, layer="Vertebra.route")
     resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
-        segments = _compile_path_template(normalized)
+        segments = compile_path_template(normalized)
         routes = [
             Route(
                 method=method.upper(),
@@ -588,7 +586,7 @@ def build_websocket_route(
     sends: Any = None,
 ) -> Callable[[Callable[..., Awaitable[None]]], Callable[..., Awaitable[None]]]:
     """Register an async WebSocket handler at ``path``."""
-    build = _websocket_route_builder(
+    build = websocket_route_builder(
         path,
         name=name,
         include_in_schema=include_in_schema,
@@ -625,14 +623,14 @@ def check_route_collisions(app: "Vertebra", routes: Sequence[Route]) -> None:
     """
     seen_names: set[str] = set()
     seen_ids: set[int] = set()
-    welcome_id = _make_handler_id("GET", "/") if app._welcome_route_active else None
+    welcome_id = make_handler_id("GET", "/") if app._welcome_route_active else None
     for route in routes:
         if route.name is not None:
             if route.name in app._routes_by_name or route.name in seen_names:
                 msg = f"Duplicate route name {route.name!r}"
                 raise RouteNameCollisionError(msg)
             seen_names.add(route.name)
-        route_id = _make_handler_id(route.method, route.path)
+        route_id = make_handler_id(route.method, route.path)
         if route.method == WEBSOCKET_METHOD:
             if route_id in app._websocket_handlers or route_id in seen_ids:
                 msg = f"Duplicate WebSocket route path {route.path!r}"
@@ -657,7 +655,7 @@ def enable_docs(app: "Vertebra", config: Any = None) -> Any:
 
     _openapi_schema.__name__ = "openapi_schema"
     _openapi_schema.__qualname__ = "Vertebra.openapi_schema"
-    schema_id = _make_handler_id("GET", cfg.schema_path)
+    schema_id = make_handler_id("GET", cfg.schema_path)
     if schema_id in app._handler_index:
         prev = app._handler_index[schema_id]
         app._handler_index[schema_id] = core.HandlerInfo(
@@ -698,7 +696,7 @@ def ensure_dev_welcome_route(app: "Vertebra", *, force_dev: bool = False) -> boo
         and app._cross_origin_isolation.frontend_prefix == "/"
         and bool(os.environ.get("VERTEBRA_VITE_PROXY") or os.environ.get("VERTEBRA_STATIC_DIR"))
     )
-    welcome_id = _make_handler_id("GET", "/")
+    welcome_id = make_handler_id("GET", "/")
 
     if not is_dev or has_user_get_root or has_root_mount or has_root_static_mount or has_frontend_root:
         if app._welcome_route_active:
@@ -740,7 +738,7 @@ def mount_subapp(
     tags: Sequence[str] = (),
 ) -> None:
     """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix."""
-    norm_prefix = _normalize_mount_prefix(prefix)
+    norm_prefix = normalize_mount_prefix(prefix)
     norm_protocol = protocol.strip().lower()
     valid_protocols = ("auto", "asgi", "wsgi", "rsgi")
     if norm_protocol not in valid_protocols:
@@ -749,7 +747,7 @@ def mount_subapp(
         raise ValueError(msg)
     if norm_prefix:
         for existing_prefix, _existing_app, _existing_proto in app._mounts:
-            if _normalize_mount_prefix(existing_prefix) == norm_prefix:
+            if normalize_mount_prefix(existing_prefix) == norm_prefix:
                 msg = f"Duplicate mount prefix {norm_prefix!r} is already registered on this application"
                 raise ValueError(msg)
     resolved_sub_app = sub_app
@@ -758,7 +756,7 @@ def mount_subapp(
         validated = mounts_mod.validate_mount_target_spec(sub_app, prefix=norm_prefix or "/")
         resolved_sub_app = validated if lazy else mounts_mod.resolve_mount_target(validated, prefix=norm_prefix or "/")
     if norm_prefix in {"", "/"} and app._welcome_route_active:
-        welcome_id = _make_handler_id("GET", "/")
+        welcome_id = make_handler_id("GET", "/")
         app._handler_index.pop(welcome_id, None)
         app._handlers.pop(welcome_id, None)
         app._route_layers.pop(welcome_id, None)

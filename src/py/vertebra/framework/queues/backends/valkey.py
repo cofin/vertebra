@@ -2,20 +2,16 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.framework.queues.backends.resp import (
-    _PROMOTE_SCHEDULED_LUA as _PROMOTE_SCHEDULED_LUA,
-)
-from vertebra.framework.queues.backends.resp import (
-    _RENEW_LEASE_LUA as _RENEW_LEASE_LUA,
-)
+from vertebra.framework.queues.backends.resp import PROMOTE_SCHEDULED_LUA as PROMOTE_SCHEDULED_LUA
+from vertebra.framework.queues.backends.resp import RENEW_LEASE_LUA as RENEW_LEASE_LUA
 from vertebra.framework.queues.backends.resp import (
     VALKEY_QUEUE_DIALECT,
     AsyncRESPStreamClient,
+    BaseAsyncRESPStreamAdapter,
+    BaseSyncRESPStreamAdapter,
     RESPQueueDialect,
     RESPStreamQueueBackend,
     SyncRESPStreamClient,
-    _BaseAsyncRESPStreamAdapter,
-    _BaseSyncRESPStreamAdapter,
 )
 
 if TYPE_CHECKING:
@@ -66,7 +62,7 @@ class ValkeyQueueBackend(RESPStreamQueueBackend):
         return _SyncValkeyStreamAdapter(client)
 
 
-class _AsyncValkeyStreamAdapter(_BaseAsyncRESPStreamAdapter):
+class _AsyncValkeyStreamAdapter(BaseAsyncRESPStreamAdapter):
     """Adapter bridging AsyncValkeyClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
@@ -77,7 +73,7 @@ class _AsyncValkeyStreamAdapter(_BaseAsyncRESPStreamAdapter):
     _ASYNC_CLOSE: ClassVar[bool] = True
 
 
-class _SyncValkeyStreamAdapter(_BaseSyncRESPStreamAdapter):
+class _SyncValkeyStreamAdapter(BaseSyncRESPStreamAdapter):
     """Adapter bridging SyncValkeyClient to the SyncRESPStreamClient protocol."""
 
     __slots__ = ()

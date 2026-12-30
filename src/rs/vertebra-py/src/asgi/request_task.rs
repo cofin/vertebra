@@ -36,8 +36,8 @@ pub(crate) fn decrement_active_request_tasks() {
     ACTIVE_REQUEST_TASKS.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// Return the number of active suspended `_RequestTask` instances and queued cross-thread batches.
-#[pyfunction(name = "_active_request_tasks")]
+/// Return the number of active suspended `RequestTask` instances and queued cross-thread batches.
+#[pyfunction(name = "active_request_tasks")]
 pub fn active_request_tasks() -> usize {
     ACTIVE_REQUEST_TASKS.load(Ordering::Acquire)
 }
@@ -127,7 +127,7 @@ struct TaskState {
 
 /// Task driving one request coroutine; visible through `asyncio.current_task()` on every step.
 #[pyclass(
-    name = "_RequestTask",
+    name = "RequestTask",
     module = "vertebra._vertebra",
     frozen,
     immutable_type,
@@ -730,7 +730,7 @@ impl RequestTask {
             Some(Outcome::Done(_) | Outcome::Failed(_)) => "finished",
             Some(Outcome::Cancelled(_)) => "cancelled",
         };
-        Ok(format!("<_RequestTask {state} name={name:?}>"))
+        Ok(format!("<RequestTask {state} name={name:?}>"))
     }
 
     #[getter(_coro)]

@@ -70,16 +70,16 @@ def find_mcp_target(app: Any) -> tuple[MCPCore, MCPBindingsConfig | None] | None
     if services is not None and services.mcp is not None:
         bindings = _discover_mcp_bindings(app, services.mcp)
         if bindings is None:
-            mcp_server = _state_attr(app, "mcp_server")
+            mcp_server = state_attr(app, "mcp_server")
             if isinstance(mcp_server, MCPServer) and mcp_server.core is services.mcp:
                 bindings = mcp_server.bindings
         return services.mcp, bindings
 
-    mcp_server = _state_attr(app, "mcp_server")
+    mcp_server = state_attr(app, "mcp_server")
     if isinstance(mcp_server, MCPServer):
         return mcp_server.core, mcp_server.bindings
 
-    mcp_service = _state_attr(app, "mcp_service")
+    mcp_service = state_attr(app, "mcp_service")
     if isinstance(mcp_service, MCPCore):
         return mcp_service, _discover_mcp_bindings(app, mcp_service)
 
@@ -393,7 +393,7 @@ def resolve_a2a_card_url(url: str) -> str:
     return f"{url.rstrip('/')}/.well-known/agent-card.json"
 
 
-def _state_attr(target: Any, key: str) -> Any:
+def state_attr(target: Any, key: str) -> Any:
     state = getattr(target, "state", None)
     if state is None:
         return None

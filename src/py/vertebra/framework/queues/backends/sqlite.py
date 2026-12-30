@@ -9,11 +9,7 @@ from vertebra.db.adapters.sqlite.queue import (
     AsyncSQLiteQueueStore,
     SyncSQLiteQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    decode_queue_result,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, decode_queue_result, unpack_queue_settings
 from vertebra.framework.queues.base import (
     TERMINAL_STATUSES,
     QueueBackendSettings,
@@ -32,7 +28,7 @@ __all__ = ("SQLiteQueueBackend",)
 _UNSET: Final[object] = object()
 
 
-class SQLiteQueueBackend(_SqlQueueBackendBase[AsyncSQLiteQueueStore, SyncSQLiteQueueStore]):
+class SQLiteQueueBackend(SqlQueueBackendBase[AsyncSQLiteQueueStore, SyncSQLiteQueueStore]):
     """SQLite queue backend using atomic BEGIN IMMEDIATE claims, WAL mode, and DLQ/event persistence."""
 
     __slots__ = ("_dsn", "_sqlite_config")

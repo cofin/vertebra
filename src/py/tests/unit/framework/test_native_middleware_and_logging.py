@@ -27,7 +27,6 @@ from vertebra import (
 )
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
-from vertebra.cli.plugin_registry import _extract_offload_config_json
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import (
     CORSMiddleware,
@@ -37,14 +36,11 @@ from vertebra.framework.middleware import (
 from vertebra.framework.middleware import builtin as _builtin
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
-from vertebra.server.dispatch.batch import (
-    _compile_worker_middleware_pipeline,
-    dispatch_batch,
-    partition_batch,
-)
+from vertebra.server.dispatch.batch import compile_worker_middleware_pipeline, dispatch_batch, partition_batch
 from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.worker import Worker, _resolve_app_middlewares
+from vertebra.server.worker import Worker, resolve_app_middlewares
+from vertebra.supervisor.integration import extract_offload_config_json
 from vertebra.telemetry import TraceContext
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
@@ -231,7 +227,7 @@ def test_zero_overhead_fast_path_when_middleware_unused() -> None:
     handler_fn = next(iter(app._handlers.values()))
     spec = compile_handler_spec(handler_fn)
     assert spec.is_async is False
-    assert _resolve_app_middlewares(app) == ()
+    assert resolve_app_middlewares(app) == ()
 
     client = SyncTestClient(app, run_lifespan=False)
     assert client._app_middleware_pipeline is None
@@ -644,7 +640,7 @@ def test_telemetry_plugin_wires_request_logging_config() -> None:
 def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify build_offload_plan and _extract_offload_config_json emit exact Rust keys and skip Python fallbacks when active."""
+    """Verify build_offload_plan and extract_offload_config_json emit exact Rust keys and skip Python fallbacks when active."""
     sink_records: list[dict[str, Any]] = []
 
     @get("/hello")
@@ -654,7 +650,7 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
     plain_app = Vertebra(route_handlers=[hello])
     assert plain_app.build_offload_plan() is None
     assert plain_app._vertebra_offload_config_json is None
-    assert _extract_offload_config_json(plain_app) is None
+    assert extract_offload_config_json(plain_app) is None
 
     app = Vertebra(
         route_handlers=[hello],
@@ -697,7 +693,7 @@ def test_offload_plan_json_matches_rust_schema_and_avoids_double_execution(
 
     plan = app.build_offload_plan()
     assert plan is not None
-    raw_json = _extract_offload_config_json(app)
+    raw_json = extract_offload_config_json(app)
     assert raw_json is not None
     decoded = decode_json(raw_json)
     assert decoded == plan.to_server_config()
@@ -818,8 +814,8 @@ async def test_worker_middleware_pipeline_and_dispatch_batch() -> None:
     app = Vertebra(route_handlers=[work], middleware=[app_mw])
     worker = Worker(app)
     compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
-    app_mws = _resolve_app_middlewares(app)
-    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+    app_mws = resolve_app_middlewares(app)
+    pipeline = compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
 
     hid = next(iter(compiled))
     req = Request.from_parts("GET", "/work", request_id=7, handler_id=hid, app=app)
@@ -889,7 +885,7 @@ def test_static_files_plugin_populates_offload_plan_and_suppresses_welcome_route
 
     plan = app.build_offload_plan()
     assert plan is not None
-    raw_json = _extract_offload_config_json(app)
+    raw_json = extract_offload_config_json(app)
     assert raw_json is not None
     decoded = decode_json(raw_json)
     assert decoded == plan.to_server_config()
@@ -938,7 +934,7 @@ def test_resolve_app_middlewares_drops_only_marked_entries_under_offload(
 ) -> None:
     """Offload drops entries whose class sets ``rust_offloaded`` and keeps every other entry in order."""
     app = Vertebra(middleware=[_OffloadedMarker(), _PythonOnlyMarker(), _OffloadedMarker()])
-    resolved = _resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
+    resolved = resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
     assert tuple(type(mw) for mw in resolved) == expected_types
 
 
@@ -951,7 +947,7 @@ def test_resolve_app_middlewares_reads_process_flag_by_default(
     """Without an explicit flag, the process offload flag decides whether marked entries run."""
     monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", env_flag)
     app = Vertebra(middleware=[_OffloadedMarker()])
-    assert len(_resolve_app_middlewares(app)) == expected_len
+    assert len(resolve_app_middlewares(app)) == expected_len
 
 
 @pytest.mark.parametrize(("rust_offload_active", "has_cors"), [(False, True), (True, False), (None, False)])
@@ -963,7 +959,7 @@ def test_resolve_app_middlewares_builtins_follow_explicit_flag(
     """An explicit ``rust_offload_active=False`` keeps an app's CORS fallback under the server flag."""
     monkeypatch.setenv("VERTEBRA_SERVER_ACTIVE", "1")
     app = Vertebra(cors_config=CORSConfig(allow_origins=("https://app.example.com",)))
-    resolved = _resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
+    resolved = resolve_app_middlewares(app, rust_offload_active=rust_offload_active)
     assert any(isinstance(mw, CORSMiddleware) for mw in resolved) is has_cors
 
 
@@ -1071,7 +1067,7 @@ def test_worker_builtin_middleware_keeps_streamed_route_streaming(
                 loop_pool,
                 exception_context=worker._exception_context,
                 contexts_premerged=True,
-                app_middleware=_resolve_app_middlewares(app, rust_offload_active=False),
+                app_middleware=resolve_app_middlewares(app, rust_offload_active=False),
             )
             assert finished.wait(timeout=2.0)
             submitted = sink.responses

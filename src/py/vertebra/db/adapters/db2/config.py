@@ -117,7 +117,7 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
     @property
     def normalized_security(self) -> str:
         """Return the canonical IBM security token (``none``, ``ssl``, ``kerberos``, or ``kerberos+ssl``)."""
-        return _normalize_security_option(self.security)
+        return normalize_security_option(self.security)
 
     @property
     def effective_tls_enabled(self) -> bool:
@@ -239,12 +239,12 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
 
     def _validate_security_and_tls(self) -> None:
         """Validate IBM security options, SECMEC, TLS profile, CA PEM, and port 50000 TLS guard."""
-        normalized_security = _normalize_security_option(self.security)
+        normalized_security = normalize_security_option(self.security)
         if _is_tls_scheme(self.dsn) and self.security is not None and normalized_security not in _SSL_SECURITY_MODES:
             msg = f"db2s:// cannot be downgraded with security={self.security!r}"
             raise ImproperConfigurationError(msg)
 
-        normalized_secmec = _normalize_secmec(self.secmec)
+        normalized_secmec = normalize_secmec(self.secmec)
         if normalized_secmec != self.secmec:
             msgspec.structs.force_setattr(self, "secmec", normalized_secmec)
 
@@ -374,7 +374,7 @@ _SECMEC_MAP: Final[dict[str, str]] = {
 }
 
 
-def _normalize_security_option(value: object) -> str:
+def normalize_security_option(value: object) -> str:
     """Normalize an IBM Db2 ``security`` option into its canonical lowercase token."""
     if value is None:
         return "none"
@@ -388,7 +388,7 @@ def _normalize_security_option(value: object) -> str:
     return normalized
 
 
-def _normalize_secmec(value: object) -> str:
+def normalize_secmec(value: object) -> str:
     """Normalize a Db2 DRDA ``secmec`` setting into its canonical lowercase token."""
     if value is None:
         return "auto"
@@ -511,7 +511,7 @@ def _apply_url_query_params(
 
     if "security" in query_params:
         raw_sec = query_params["security"]
-        norm_sec = _normalize_security_option(raw_sec)
+        norm_sec = normalize_security_option(raw_sec)
         if is_db2s and norm_sec not in _SSL_SECURITY_MODES:
             msg = f"db2s:// cannot downgrade security to {raw_sec!r}"
             raise ImproperConfigurationError(msg)
@@ -559,7 +559,7 @@ def _validate_override_downgrades(overrides: Mapping[str, Any], *, is_db2s: bool
         msg = "db2s:// cannot disable TLS via tls_enabled=False"
         raise ImproperConfigurationError(msg)
     if "security" in overrides and overrides["security"] is not None:
-        norm_sec = _normalize_security_option(overrides["security"])
+        norm_sec = normalize_security_option(overrides["security"])
         if norm_sec not in _SSL_SECURITY_MODES:
             msg = f"db2s:// cannot downgrade security via security={overrides['security']!r}"
             raise ImproperConfigurationError(msg)

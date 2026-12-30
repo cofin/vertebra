@@ -15,16 +15,12 @@ from vertebra.framework.auth.oauth_accounts.models import (
     OAuthRevocationFailure,
     UnlinkOutcome,
     UnlinkStatus,
-    _provider_account_id,
 )
+from vertebra.framework.auth.oauth_accounts.models import provider_account_id as build_provider_account_id
 from vertebra.framework.auth.oauth_accounts.tokens import ProviderTokenReference, StoredProviderTokens
 from vertebra.framework.security.crypto import ProtectedSecret
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_text as is_strict_text,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import is_strict_text as is_strict_text
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = ("MemoryOAuthAccountStore",)
@@ -408,7 +404,7 @@ class MemoryOAuthAccountStore:
         expires_at: datetime | None,
         now: datetime,
     ) -> LinkedProviderAccount:
-        provider_account_id = _provider_account_id(provider, identity.issuer, identity.subject)
+        provider_account_id = build_provider_account_id(provider, identity.issuer, identity.subject)
         linked = LinkedProviderAccount(
             provider_account_id=provider_account_id,
             account_id=account_id,

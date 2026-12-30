@@ -18,11 +18,11 @@ from vertebra.build.codegen._ir import (
     UnknownType,
 )
 from vertebra.build.codegen.metadata import (
+    RouteConflictError,
     RouteMetadata,
-    _is_trailing_slash_path,
-    _normalize_route_path,
-    _RouteConflictError,
-    _same_handler,
+    is_trailing_slash_path,
+    normalize_route_path,
+    same_handler,
     visible_parameters,
 )
 from vertebra.utils.serializers import encode_json
@@ -97,7 +97,7 @@ class TypeScriptGenerator(SchemaEmitter):
             if existing is None:
                 cursor.routes[base_leaf] = route
             elif existing.operation_id == route.operation_id:
-                if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+                if is_trailing_slash_path(existing.path) and not is_trailing_slash_path(route.path):
                     cursor.routes[base_leaf] = route
             else:
                 suffix = 2
@@ -537,16 +537,16 @@ def _deduplicate_by_operation_id(routes: "Iterable[RouteMetadata]") -> list[Rout
         same_target = (
             existing.protocol == route.protocol
             and existing.method.upper() == route.method.upper()
-            and _normalize_route_path(existing.path) == _normalize_route_path(route.path)
-            and _same_handler(existing.handler_fn, route.handler_fn)
+            and normalize_route_path(existing.path) == normalize_route_path(route.path)
+            and same_handler(existing.handler_fn, route.handler_fn)
         )
         if not same_target:
             msg = (
                 f"Conflicting route operation_id {route.operation_id!r} "
                 f"between {existing.method} {existing.path!r} and {route.method} {route.path!r}"
             )
-            raise _RouteConflictError(msg)
-        if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+            raise RouteConflictError(msg)
+        if is_trailing_slash_path(existing.path) and not is_trailing_slash_path(route.path):
             deduped[existing_idx] = route
     return deduped
 
@@ -565,12 +565,12 @@ def _deduplicate_websocket_routes(routes: "Iterable[RouteMetadata]") -> list[Rou
             deduped.append(route)
             continue
         existing = deduped[existing_idx]
-        same_target = _normalize_route_path(existing.path) == _normalize_route_path(route.path) and _same_handler(
+        same_target = normalize_route_path(existing.path) == normalize_route_path(route.path) and same_handler(
             existing.handler_fn, route.handler_fn
         )
         if not same_target:
             msg = f"Conflicting WebSocket channel key {ws_key!r} between {existing.path!r} and {route.path!r}"
-            raise _RouteConflictError(msg)
-        if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+            raise RouteConflictError(msg)
+        if is_trailing_slash_path(existing.path) and not is_trailing_slash_path(route.path):
             deduped[existing_idx] = route
     return deduped

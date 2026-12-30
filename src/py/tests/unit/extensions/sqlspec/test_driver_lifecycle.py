@@ -112,17 +112,17 @@ from vertebra.extensions.sqlspec.adapters.sybase.config import (
     SybaseAsyncSessionContext,
     SybaseSyncSessionContext,
 )
-from vertebra.extensions.sqlspec.driver import (
-    AsyncAdapterConfig,
-    InitializedConnections,
-    SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _build_companion_index,
+from vertebra.extensions.sqlspec.driver import AsyncAdapterConfig, InitializedConnections, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.config import (
+    AdapterLifecycleMixin,
     _FallbackCompanionIndex,
+    build_companion_index,
+)
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
 )
 from vertebra.typing import (
     ImproperConfigurationError,
@@ -698,8 +698,8 @@ async def test_adapter_config_create_connection_is_decoupled_from_provide_pool(
     try:
         assert conn_a is not conn_b
         assert cfg.connection_instance is None
-        assert _AdapterLifecycleMixin._shared_native_refcount(conn_a) == 0
-        assert _AdapterLifecycleMixin._shared_native_refcount(conn_b) == 0
+        assert AdapterLifecycleMixin._shared_native_refcount(conn_a) == 0
+        assert AdapterLifecycleMixin._shared_native_refcount(conn_b) == 0
     finally:
         await settle(mode, conn_a.close())
         await settle(mode, conn_b.close())
@@ -716,21 +716,21 @@ async def test_adapter_config_shared_pool_gc_finalizer_and_detach(
     cfg_2: Any = cfg_cls(database=str(db_file), share_pool=True)
     shared = await settle(mode, cfg_1.provide_pool())
     assert await settle(mode, cfg_2.provide_pool()) is shared
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 2
 
     del cfg_1
     gc.collect()
     if mode == "async":
         await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 1
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 1
 
     await settle(mode, cfg_2.close_pool())
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 0
     del cfg_2
     gc.collect()
     if mode == "async":
         await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 0
 
 
 class _WeakReferenceableConn:
@@ -1200,7 +1200,7 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
     sync_pool = _SyncPoolDouble(_SyncConnDouble(fail_reset=True), fail_release=True)
     with (
         pytest.raises(RuntimeError, match="sync reset failed") as sync_reset_exc,
-        _AdapterSyncConnectionContext(_MinimalSyncConfig(sync_pool)),
+        AdapterSyncConnectionContext(_MinimalSyncConfig(sync_pool)),
     ):
         pass
     sync_reset_notes = sync_reset_exc.value.__notes__ or []
@@ -1210,7 +1210,7 @@ async def test_sqlite_and_adapter_contexts_surface_rollback_reset_and_release_fa
 
     async_pool = _AsyncPoolDouble(_AsyncConnDouble(fail_reset=True), fail_release=True)
     with pytest.raises(RuntimeError, match="async reset failed") as async_reset_exc:
-        async with _AdapterAsyncConnectionContext(_MinimalAsyncConfig(async_pool)):
+        async with AdapterAsyncConnectionContext(_MinimalAsyncConfig(async_pool)):
             pass
     async_reset_notes = async_reset_exc.value.__notes__ or []
     assert any("Adapter async session reset failed" in note for note in async_reset_notes)
@@ -1355,7 +1355,7 @@ async def test_connection_context_tenant_lease_acquire_release_and_errors(mode: 
         def _create_tenant_lease(self) -> _TenantLease:
             return self._lease
 
-    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    ctx_cls: Any = AdapterSyncConnectionContext if mode == "sync" else AdapterAsyncConnectionContext
 
     ok_ctx = ctx_cls(_LeaseConfig(_TenantLease()))
     async with enter_context(mode, ok_ctx) as conn:
@@ -1429,7 +1429,7 @@ async def test_connection_context_pool_lease_and_exit_error(mode: Literal["sync"
                 return _provide()
             return self._pool
 
-    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    ctx_cls: Any = AdapterSyncConnectionContext if mode == "sync" else AdapterAsyncConnectionContext
 
     async with enter_context(mode, ctx_cls(_PoolConfig(_LeasePool()))) as conn:
         assert conn == "leased-conn"
@@ -1494,7 +1494,7 @@ async def test_connection_context_on_acquire_replacement_and_callable_in_transac
                 return _provide()
             return raw
 
-    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    ctx_cls: Any = AdapterSyncConnectionContext if mode == "sync" else AdapterAsyncConnectionContext
     with pytest.raises(ValueError, match="body boom"):
         async with enter_context(mode, ctx_cls(_HookConfig())) as conn:
             assert conn is replacement
@@ -1578,7 +1578,7 @@ async def test_connection_context_enter_failure_cleanup_unshared_and_close_error
                 return _provide()
             return self._conn
 
-    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    ctx_cls: Any = AdapterSyncConnectionContext if mode == "sync" else AdapterAsyncConnectionContext
 
     cfg_ok = _UnsharedConfig(_UnsharedConn())
     with pytest.raises(ValueError, match="hook boom"):
@@ -1687,11 +1687,11 @@ async def test_session_context_enter_cleanup_stream_close_and_conn_exit_errors(
                 raise ValueError("prepare boom")
             return driver
 
-    class _SyncTestSessionCtx(_AdapterSyncSessionContext[Any]):
-        _connection_context_type = cast("type[_AdapterSyncConnectionContext[Any]]", _FailingConnCtx)
+    class _SyncTestSessionCtx(AdapterSyncSessionContext[Any]):
+        _connection_context_type = cast("type[AdapterSyncConnectionContext[Any]]", _FailingConnCtx)
 
-    class _AsyncTestSessionCtx(_AdapterAsyncSessionContext[Any]):
-        _connection_context_type = cast("type[_AdapterAsyncConnectionContext[Any]]", _FailingConnCtx)
+    class _AsyncTestSessionCtx(AdapterAsyncSessionContext[Any]):
+        _connection_context_type = cast("type[AdapterAsyncConnectionContext[Any]]", _FailingConnCtx)
 
     session_ctx_cls: Any = _SyncTestSessionCtx if mode == "sync" else _AsyncTestSessionCtx
 
@@ -1735,7 +1735,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
         def build_connection_config(url: str | None, _unused: Any, extra: dict[str, Any]) -> _BrokerStruct:
             return _BrokerStruct(dsn=url or str(extra.get("dsn", "")), **extra)
 
-    resolved_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+    resolved_url = AdapterLifecycleMixin._resolve_adapter_driver_config(
         _BuildAdapter(),
         "postgres://db/app",
         connection_config=None,
@@ -1744,7 +1744,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
     )
     assert resolved_url == _BrokerStruct(dsn="postgres://db/app", pool_size=8, broker="broker-a")
 
-    resolved_no_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+    resolved_no_url = AdapterLifecycleMixin._resolve_adapter_driver_config(
         _BuildAdapter(),
         None,
         connection_config={"dsn": "postgres://db/other"},
@@ -1756,7 +1756,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
     class _FromUrlAdapter:
         _config_cls = _BrokerStruct
 
-    resolved_str = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+    resolved_str = AdapterLifecycleMixin._resolve_adapter_driver_config(
         _FromUrlAdapter(),
         "sqlite:///tmp/a.db",
         connection_config=None,
@@ -1765,7 +1765,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
     )
     assert resolved_str == _BrokerStruct(dsn="sqlite:///tmp/a.db", broker="broker-c")
 
-    resolved_from_url = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+    resolved_from_url = AdapterLifecycleMixin._resolve_adapter_driver_config(
         _FromUrlAdapter(),
         None,
         connection_config={"url": "postgres://host/db"},
@@ -1777,7 +1777,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
     class _DsnOnlyAdapter:
         _config_cls = _DsnOnlyStruct
 
-    resolved_dsn = _AdapterLifecycleMixin._resolve_adapter_driver_config(
+    resolved_dsn = AdapterLifecycleMixin._resolve_adapter_driver_config(
         _DsnOnlyAdapter(),
         None,
         connection_config={"url": "postgres://host/dsn-only"},
@@ -1790,7 +1790,7 @@ def test_resolve_native_driver_config_url_broker_and_missing_cls() -> None:
         pass
 
     with pytest.raises(TypeError, match="must define _config_cls or build_connection_config"):
-        _AdapterLifecycleMixin._resolve_adapter_driver_config(
+        AdapterLifecycleMixin._resolve_adapter_driver_config(
             _MissingConfigAdapter(),
             None,
             connection_config=None,
@@ -1837,7 +1837,7 @@ def test_derive_adapter_pool_feature_overrides_broker_and_dsn_fallback() -> None
             self.extra = extra
 
     base = _StructAdapter(_BrokerCfg(), driver_features={"existing": True})
-    derived = _AdapterLifecycleMixin._derive_adapter_pool(
+    derived = AdapterLifecycleMixin._derive_adapter_pool(
         base,
         {
             "broker": "new-broker",
@@ -1855,10 +1855,10 @@ def test_derive_adapter_pool_feature_overrides_broker_and_dsn_fallback() -> None
         __struct_fields__ = ("url",)
         url = "https://fallback/db"
 
-    derived_dsn = _AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_DsnHolder()), {})
+    derived_dsn = AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_DsnHolder()), {})
     assert derived_dsn.extra["dsn"] == "postgres://fallback/db"
 
-    derived_url = _AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_UrlHolder()), {})
+    derived_url = AdapterLifecycleMixin._derive_adapter_pool(_StructAdapter(_UrlHolder()), {})
     assert derived_url.extra["url"] == "https://fallback/db"
 
 
@@ -1882,7 +1882,7 @@ async def test_async_adapter_config_acquire_pool_sync_and_companion_index(
         await cfg.close_pool()
 
     monkeypatch.setitem(sys.modules, "sqlspec.extensions.litestar.store", None)
-    idx = _build_companion_index(name="idx_sessions", table="sessions", schema="public", ddl="CREATE INDEX ...")
+    idx = build_companion_index(name="idx_sessions", table="sessions", schema="public", ddl="CREATE INDEX ...")
     assert isinstance(idx, _FallbackCompanionIndex)
     assert idx.name == "idx_sessions"
     assert idx.table == "sessions"
@@ -1892,7 +1892,7 @@ async def test_async_adapter_config_acquire_pool_sync_and_companion_index(
 async def test_fused_provide_session_and_custom_context_fallback(mode: Literal["sync", "async"]) -> None:
     """Base session contexts fuse acquisition; SQLite lifecycle-hook and custom __enter__ overrides fall back."""
     cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
-    base_session_cls: Any = _AdapterSyncSessionContext if mode == "sync" else _AdapterAsyncSessionContext
+    base_session_cls: Any = AdapterSyncSessionContext if mode == "sync" else AdapterAsyncSessionContext
     cfg: Any = cfg_cls(path=":memory:", share_pool=False)
     try:
         sqlite_cm = cfg.provide_session()
@@ -1918,26 +1918,26 @@ async def test_fused_provide_session_and_custom_context_fallback(mode: Literal["
     entered_custom = False
     if mode == "sync":
 
-        class _CustomSyncConnCtx(_AdapterSyncConnectionContext[Any]):
+        class _CustomSyncConnCtx(AdapterSyncConnectionContext[Any]):
             def __enter__(self) -> Any:
                 nonlocal entered_custom
                 entered_custom = True
                 return super().__enter__()
 
-        class _CustomSyncSessionCtx(_AdapterSyncSessionContext[Any]):
+        class _CustomSyncSessionCtx(AdapterSyncSessionContext[Any]):
             _connection_context_type = _CustomSyncConnCtx
 
         custom_cfg: Any = SQLiteSyncConfig(path=":memory:", share_pool=False)
         custom_cm: Any = _CustomSyncSessionCtx(custom_cfg)
     else:
 
-        class _CustomAsyncConnCtx(_AdapterAsyncConnectionContext[Any]):
+        class _CustomAsyncConnCtx(AdapterAsyncConnectionContext[Any]):
             async def __aenter__(self) -> Any:
                 nonlocal entered_custom
                 entered_custom = True
                 return await super().__aenter__()
 
-        class _CustomAsyncSessionCtx(_AdapterAsyncSessionContext[Any]):
+        class _CustomAsyncSessionCtx(AdapterAsyncSessionContext[Any]):
             _connection_context_type = _CustomAsyncConnCtx
 
         custom_cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
@@ -2053,14 +2053,14 @@ async def test_connection_context_unwrap_failure_releases_and_fused_enter_failur
 
     if mode == "sync":
 
-        class _BadSyncCtx(_AdapterSyncConnectionContext[Any]):
+        class _BadSyncCtx(AdapterSyncConnectionContext[Any]):
             def _unwrap_connection(self, _raw: Any) -> Any:
                 raise RuntimeError("unwrap boom")
 
         bad_ctx: Any = _BadSyncCtx(_Cfg())
     else:
 
-        class _BadAsyncCtx(_AdapterAsyncConnectionContext[Any]):
+        class _BadAsyncCtx(AdapterAsyncConnectionContext[Any]):
             def _unwrap_connection(self, _raw: Any) -> Any:
                 raise RuntimeError("unwrap boom")
 
@@ -2073,7 +2073,7 @@ async def test_connection_context_unwrap_failure_releases_and_fused_enter_failur
     assert bad_ctx._connection is None
 
     cfg_cls = SQLiteSyncConfig if mode == "sync" else SQLiteAsyncConfig
-    session_cls: Any = _AdapterSyncSessionContext if mode == "sync" else _AdapterAsyncSessionContext
+    session_cls: Any = AdapterSyncSessionContext if mode == "sync" else AdapterAsyncSessionContext
     cfg: Any = cfg_cls(path=":memory:", share_pool=False)
     try:
 
@@ -2122,7 +2122,7 @@ async def test_driver_features_copy_isolation_and_post_init_mutation(mode: Liter
     cfg.connection_instance = _Conn()
     cfg.driver_features["on_connection_create"] = _on_create
     cfg.driver_features["reset_session_on_release"] = True
-    ctx_cls: Any = _AdapterSyncConnectionContext if mode == "sync" else _AdapterAsyncConnectionContext
+    ctx_cls: Any = AdapterSyncConnectionContext if mode == "sync" else AdapterAsyncConnectionContext
     async with enter_context(mode, ctx_cls(cfg)):
         pass
     assert events == ["create", "reset"]
@@ -2140,7 +2140,7 @@ async def test_driver_features_copy_isolation_and_post_init_mutation(mode: Liter
 )
 def test_resolve_share_pool_mode_memory_uris(raw_conn: dict[str, Any], expected: bool) -> None:
     """_resolve_share_pool defaults mode=memory URIs to False without matching mode=ro or mymode=memory."""
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, raw_conn) is expected
+    assert AdapterLifecycleMixin._resolve_share_pool(None, raw_conn) is expected
 
 
 @pytest.mark.parametrize(
@@ -2203,7 +2203,7 @@ async def test_fused_session_delegates_custom_rollback_and_reset_hooks(mode: Lit
 
     if mode == "sync":
 
-        class _HookedSyncConnCtx(_AdapterSyncConnectionContext[Any]):
+        class _HookedSyncConnCtx(AdapterSyncConnectionContext[Any]):
             def _rollback_conn(self, conn: Any) -> None:
                 events.append(("rollback", conn is not None))
 
@@ -2214,14 +2214,14 @@ async def test_fused_session_delegates_custom_rollback_and_reset_hooks(mode: Lit
             def _reset_conn(self, conn: Any) -> None:
                 events.append(("reset", conn is not None))
 
-        class _HookedSyncSessionCtx(_AdapterSyncSessionContext[Any]):
+        class _HookedSyncSessionCtx(AdapterSyncSessionContext[Any]):
             _connection_context_type = _HookedSyncConnCtx
 
         cfg: Any = SQLiteSyncConfig(path=":memory:", share_pool=False)
         session_cls: Any = _HookedSyncSessionCtx
     else:
 
-        class _HookedAsyncConnCtx(_AdapterAsyncConnectionContext[Any]):
+        class _HookedAsyncConnCtx(AdapterAsyncConnectionContext[Any]):
             async def _rollback_conn(self, conn: Any) -> None:
                 events.append(("rollback", conn is not None))
 
@@ -2232,7 +2232,7 @@ async def test_fused_session_delegates_custom_rollback_and_reset_hooks(mode: Lit
             async def _reset_conn(self, conn: Any) -> None:
                 events.append(("reset", conn is not None))
 
-        class _HookedAsyncSessionCtx(_AdapterAsyncSessionContext[Any]):
+        class _HookedAsyncSessionCtx(AdapterAsyncSessionContext[Any]):
             _connection_context_type = _HookedAsyncConnCtx
 
         cfg = SQLiteAsyncConfig(path=":memory:", share_pool=False)
@@ -2278,18 +2278,18 @@ async def test_create_driver_retains_shared_refcount_and_closes_atomically(
     cfg: Any = cfg_cls(database=str(db_file), share_pool=True)
     driver: Any = cfg.create_driver()
     shared = driver.connection
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 2
 
     dropped: Any = cfg.create_driver()
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 3
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 3
     del dropped
     gc.collect()
     if mode == "async":
         await asyncio.sleep(0)
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 2
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 2
 
     await settle(mode, cfg.close_pool())
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 1
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 1
 
     if mode == "sync":
         barrier = threading.Barrier(2)
@@ -2306,4 +2306,4 @@ async def test_create_driver_retains_shared_refcount_and_closes_atomically(
     else:
         await asyncio.gather(driver.close(), driver.close())
 
-    assert _AdapterLifecycleMixin._shared_native_refcount(shared) == 0
+    assert AdapterLifecycleMixin._shared_native_refcount(shared) == 0

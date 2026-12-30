@@ -10,14 +10,14 @@ from typing import Any, Final, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.security.operations import _KeyedAsyncLocks
+from vertebra.framework.security.operations import KeyedAsyncLocks
 from vertebra.framework.security.revocation import (
-    _aware_utc,
-    _ExpiryHeap,
-    _is_strict_text,
-    _resolve_sqlspec_store,
-    _utc_now,
-    _valid_security_epoch,
+    ExpiryHeap,
+    aware_utc,
+    is_strict_text,
+    resolve_sqlspec_store,
+    utc_now,
+    valid_security_epoch,
 )
 from vertebra.framework.stores import (
     AtomicKeyValueStoreProtocol,
@@ -141,7 +141,7 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     def __post_init__(self) -> None:
         """Validate identifiers, digest format, security epoch, metadata tuples, and UTC timestamps."""
         for field_name in ("token_id", "family_id", "subject"):
-            if not _is_strict_text(getattr(self, field_name)):
+            if not is_strict_text(getattr(self, field_name)):
                 msg = f"RefreshTokenRecord.{field_name} must be non-empty strict text"
                 raise ValueError(msg)
         if not _is_sha256_hex(self.token_hash):
@@ -149,15 +149,15 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ValueError(msg)
         for field_name in ("tenant_id", "email", "replaced_by_id"):
             val = getattr(self, field_name)
-            if val is not None and not _is_strict_text(val):
+            if val is not None and not is_strict_text(val):
                 msg = f"RefreshTokenRecord.{field_name} must be non-empty strict text when set"
                 raise ValueError(msg)
-        if not _valid_security_epoch(self.security_epoch):
+        if not valid_security_epoch(self.security_epoch):
             msg = "RefreshTokenRecord.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
 
-        issued_utc = _aware_utc(self.issued_at)
-        expires_utc = _aware_utc(self.expires_at)
+        issued_utc = aware_utc(self.issued_at)
+        expires_utc = aware_utc(self.expires_at)
         if expires_utc <= issued_utc:
             msg = "RefreshTokenRecord.expires_at must be strictly after issued_at"
             raise ValueError(msg)
@@ -166,14 +166,14 @@ class RefreshTokenRecord(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         for ts_field in ("auth_time", "rotated_at", "revoked_at"):
             ts_val = getattr(self, ts_field)
             if ts_val is not None:
-                msgspec.structs.force_setattr(self, ts_field, _aware_utc(ts_val))
+                msgspec.structs.force_setattr(self, ts_field, aware_utc(ts_val))
 
         for seq_field in ("scopes", "roles", "amr", "security_traits"):
             raw_seq: Any = getattr(self, seq_field)
             if not isinstance(raw_seq, tuple):
                 raw_seq = tuple(raw_seq)
                 msgspec.structs.force_setattr(self, seq_field, raw_seq)
-            if any(not isinstance(item, str) or not _is_strict_text(item) for item in raw_seq):
+            if any(not isinstance(item, str) or not is_strict_text(item) for item in raw_seq):
                 msg = f"RefreshTokenRecord.{seq_field} must contain non-empty strict text entries"
                 raise ValueError(msg)
 
@@ -270,14 +270,14 @@ class MemoryRefreshTokenStore:
         Args:
             clock: Callable returning timezone-aware UTC ``datetime``; defaults to ``datetime.now(UTC)``.
         """
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._lock = threading.Lock()
         self._by_hash: dict[str, RefreshTokenRecord] = {}
         self._by_family: dict[str, set[str]] = {}
         self._by_subject: dict[str, set[str]] = {}
         self._revoked_families: dict[str, datetime] = {}
-        self._token_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
-        self._revoked_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
+        self._token_heap: ExpiryHeap[str, datetime] = ExpiryHeap()
+        self._revoked_heap: ExpiryHeap[str, datetime] = ExpiryHeap()
 
     async def create(self, record: RefreshTokenRecord) -> None:
         """Persist ``record`` after verifying digest uniqueness and active family state.
@@ -309,7 +309,7 @@ class MemoryRefreshTokenStore:
         now: datetime,
     ) -> RefreshRotationResult:
         """Atomically rotate ``token_hash`` to ``replacement`` under ``self._lock``."""
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             if not _is_sha256_hex(token_hash):
                 return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
@@ -361,33 +361,33 @@ class MemoryRefreshTokenStore:
 
     async def revoke_family(self, family_id: str, *, now: datetime) -> int:
         """Revoke all tokens in ``family_id`` and record the family revocation expiry."""
-        if not _is_strict_text(family_id):
+        if not is_strict_text(family_id):
             msg = "family_id must be non-empty strict text"
             raise ValueError(msg)
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             return self._revoke_family_locked(family_id, now_utc)
 
     async def revoke_subject(self, subject: str, *, now: datetime) -> int:
         """Revoke every refresh-token family owned by ``subject``."""
-        if not _is_strict_text(subject):
+        if not is_strict_text(subject):
             msg = "subject must be non-empty strict text"
             raise ValueError(msg)
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             family_ids = tuple(self._by_subject.get(subject, ()))
             return sum(self._revoke_family_locked(family_id, now_utc) for family_id in family_ids)
 
     async def is_family_revoked(self, family_id: str) -> bool:
         """Return True when ``family_id`` has an active revocation entry."""
-        if not _is_strict_text(family_id):
+        if not is_strict_text(family_id):
             return False
         with self._lock:
             return family_id in self._revoked_families
 
     async def purge_expired(self, *, now: datetime | None = None) -> int:
         """Remove expired token records and expired family revocation markers via heap heads."""
-        now_utc = _aware_utc(self._clock() if now is None else now)
+        now_utc = aware_utc(self._clock() if now is None else now)
         with self._lock:
             removed = self._token_heap.prune(
                 now_utc,
@@ -502,7 +502,7 @@ class KVRefreshTokenStore:
         Raises:
             ImproperConfigurationError: When ``key_prefix`` or ``default_ttl`` is invalid.
         """
-        if not _is_strict_text(key_prefix) or not key_prefix.strip(":"):
+        if not is_strict_text(key_prefix) or not key_prefix.strip(":"):
             msg = "KVRefreshTokenStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         if default_ttl <= timedelta(0):
@@ -511,8 +511,8 @@ class KVRefreshTokenStore:
         self._store = store
         self._key_prefix = key_prefix.strip(":")
         self._default_ttl = default_ttl
-        self._clock: Callable[[], datetime] = clock or _utc_now
-        self._locks = _KeyedAsyncLocks()
+        self._clock: Callable[[], datetime] = clock or utc_now
+        self._locks = KeyedAsyncLocks()
 
     @property
     def store(self) -> KeyValueStoreProtocol:
@@ -555,7 +555,7 @@ class KVRefreshTokenStore:
         now: datetime,
     ) -> RefreshRotationResult:
         """Atomically rotate ``token_hash`` into ``replacement`` under a per-family lock."""
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         if not _is_sha256_hex(token_hash):
             return RefreshRotationResult(outcome=RefreshRotationOutcome.INVALID)
         async with self._locks.lock(f"f:{replacement.family_id}"):
@@ -573,19 +573,19 @@ class KVRefreshTokenStore:
 
     async def revoke_family(self, family_id: str, *, now: datetime) -> int:
         """Revoke every token in ``family_id`` and persist a family revocation marker."""
-        if not _is_strict_text(family_id):
+        if not is_strict_text(family_id):
             msg = "family_id must be non-empty strict text"
             raise ValueError(msg)
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         async with self._locks.lock(f"f:{family_id}"):
             return await self._revoke_family_locked(family_id, now_utc)
 
     async def revoke_subject(self, subject: str, *, now: datetime) -> int:
         """Revoke all refresh-token families indexed for ``subject``."""
-        if not _is_strict_text(subject):
+        if not is_strict_text(subject):
             msg = "subject must be non-empty strict text"
             raise ValueError(msg)
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         async with self._locks.lock(f"s:{subject}"):
             subject_families = sorted(await self._load_index(self._subject_index_key(subject)))
         revoked = 0
@@ -596,14 +596,14 @@ class KVRefreshTokenStore:
 
     async def is_family_revoked(self, family_id: str) -> bool:
         """Return True when the family revocation marker key exists in the backing store."""
-        if not _is_strict_text(family_id):
+        if not is_strict_text(family_id):
             return False
         return bool(await self._store.exists(self._family_revoked_key(family_id)))
 
     async def purge_expired(self, *, now: datetime | None = None) -> int:
         """Delegate expired-entry cleanup to ``delete_expired()`` when supported, else return 0."""
         if now is not None:
-            _aware_utc(now)
+            aware_utc(now)
         if isinstance(self._store, ExpirableStoreProtocol):
             return await self._store.delete_expired()
         return 0
@@ -731,7 +731,7 @@ class KVRefreshTokenStore:
         return f"{self._key_prefix}:sub:{subject_digest}"
 
     def _ttl_for(self, expires_at: datetime, *, now: datetime | None = None) -> timedelta:
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         remaining = expires_at - current
         if remaining > timedelta(0):
             return remaining
@@ -893,7 +893,7 @@ class SQLSpecRefreshTokenStore(KVRefreshTokenStore):
             default_ttl: Fallback TTL applied when no positive expiry window is available.
             clock: Callable returning timezone-aware UTC ``datetime``.
         """
-        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
+        backing_store: TableBackedStoreProtocol = resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(
             backing_store,
             key_prefix=key_prefix,

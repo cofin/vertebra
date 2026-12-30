@@ -34,7 +34,7 @@ __all__ = (
     "register_middleware_stream_response",
 )
 
-_PENDING_STREAM: contextvars.ContextVar["PendingStream | None"] = contextvars.ContextVar(
+PENDING_STREAM: contextvars.ContextVar["PendingStream | None"] = contextvars.ContextVar(
     "_vertebra_pending_stream",
     default=None,
 )
@@ -423,7 +423,7 @@ def register_middleware_stream_response(
 ) -> Response:
     """Register a streaming response with the active worker middleware pipeline or materialize it inline."""
     header_list = list(headers)
-    pending = _PENDING_STREAM.get()
+    pending = PENDING_STREAM.get()
     if pending is not None:
         sentinel = Response(status, b"", header_list, request_id)
         return pending.mark((status, header_list, chunks), sentinel, status_code=status)

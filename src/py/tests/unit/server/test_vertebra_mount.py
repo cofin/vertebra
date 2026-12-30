@@ -18,13 +18,13 @@ from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, dispatch_batch, 
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts.middleware import wrap_mount_runners
 from vertebra.server.mounts.runners import MountedAppRunner
-from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.mounts.spec import instantiate_mount_runners
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
-from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
-from vertebra.server.worker.lifespan import _enter_shared_lifespan
+from vertebra.server.worker import build_exception_context, resolve_app_middlewares
+from vertebra.server.worker.lifespan import enter_shared_lifespan
 from vertebra.testing import AsyncTestClient
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -46,11 +46,11 @@ def _runner(
         app,
         prefix=prefix,
         joined_prefix=prefix if joined_prefix is None else joined_prefix,
-        context=_build_exception_context(app, None),
-        middlewares=_resolve_app_middlewares(app, rust_offload_active=False),
+        context=build_exception_context(app, None),
+        middlewares=resolve_app_middlewares(app, rust_offload_active=False),
         children=children,
-        parent_middlewares=_resolve_app_middlewares(parent_app),
-        parent_context=_build_exception_context(parent_app, None),
+        parent_middlewares=resolve_app_middlewares(parent_app),
+        parent_context=build_exception_context(parent_app, None),
         inherit_state=inherit_state,
         inherit_before_send=inherit_before_send,
         child_options=child_options,
@@ -777,7 +777,7 @@ def test_dispatch_batch_serves_root_discovery_document_over_root_mount(
                 partition_batch(batch, {}, mounts, discovery_documents=root._discovery_documents),
                 mounts,
                 pool,
-                exception_context=_build_exception_context(root, None),
+                exception_context=build_exception_context(root, None),
             )
             submitted = collector.wait_for(1)
     finally:
@@ -1076,11 +1076,11 @@ async def test_top_level_protocol_mount_without_middleware_runs_root_before_send
 
     pool = EventLoopPool(size=1)
     try:
-        instantiated = _instantiate_mount_runners(root.mounts, pool)
+        instantiated = instantiate_mount_runners(root.mounts, pool)
         wrapped = wrap_mount_runners(
             instantiated,
-            middlewares=_resolve_app_middlewares(root),
-            context=_build_exception_context(root, None),
+            middlewares=resolve_app_middlewares(root),
+            context=build_exception_context(root, None),
             scheduler=pool,
         )
         batch = [Request.from_parts("GET", "/proto/ping", request_id=91, handler_id=_MOUNT_HANDLER_MASK | 0)]
@@ -1200,12 +1200,12 @@ def test_shared_lifespan_serializes_concurrent_shutdown_and_reentry_startup() ->
     app = Vertebra(on_startup=[_on_startup], on_shutdown=[_on_shutdown])
 
     def _worker_one() -> None:
-        with _enter_shared_lifespan(app, loop=None):
+        with enter_shared_lifespan(app, loop=None):
             first_entered.set()
             release_first.wait(timeout=5.0)
 
     def _worker_two() -> None:
-        with _enter_shared_lifespan(app, loop=None):
+        with enter_shared_lifespan(app, loop=None):
             events.append("worker_two_active")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:

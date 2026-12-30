@@ -18,7 +18,7 @@ from vertebra.db.cdc import ChangeFeed
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -890,7 +890,7 @@ class _AsyncMSSQLTokenCursor:
         return getattr(self._cursor, name)
 
 
-class SyncMSSQLPipeline(_SyncSQLPipelineBase[SyncMSSQLDriver]):
+class SyncMSSQLPipeline(SyncSQLPipelineBase[SyncMSSQLDriver]):
     """Synchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
 
     __slots__ = ()
@@ -902,7 +902,7 @@ class SyncMSSQLPipeline(_SyncSQLPipelineBase[SyncMSSQLDriver]):
         super().__init__(driver)
 
 
-class AsyncMSSQLPipeline(_AsyncSQLPipelineBase[AsyncMSSQLDriver]):
+class AsyncMSSQLPipeline(AsyncSQLPipelineBase[AsyncMSSQLDriver]):
     """Asynchronous SQL Server query pipeline with delayed commit and `SAVE TRANSACTION` nesting."""
 
     __slots__ = ()

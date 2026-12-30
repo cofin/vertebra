@@ -31,11 +31,11 @@ from vertebra.extensions.litestar._responses import (
     serialize_litestar_response,
 )
 from vertebra.extensions.litestar.offload import (
-    _get_handler_guards,
-    _get_handler_middleware,
-    _get_handler_opt,
-    _is_empty_sentinel,
-    _supports_v2_layer_resolution,
+    get_handler_guards,
+    get_handler_middleware,
+    get_handler_opt,
+    is_empty_sentinel,
+    supports_v2_layer_resolution,
 )
 from vertebra.extensions.litestar.router import (
     RouterTable,
@@ -529,20 +529,20 @@ def _compile_routes_from_table(
     cors_offloaded = rust_offload and (vtb_cfg is None or vtb_cfg.offload_cors)
     has_before_send = bool(getattr(app, "before_send", None)) if app is not None else False
     app_has_middleware = bool(getattr(app, "middleware", None)) if app is not None else False
-    app_has_csrf = not _is_empty_sentinel(getattr(app, "csrf_config", None)) if app is not None else False
+    app_has_csrf = not is_empty_sentinel(getattr(app, "csrf_config", None)) if app is not None else False
     app_has_allowed_hosts = (
-        not _is_empty_sentinel(getattr(app, "allowed_hosts", None)) and bool(getattr(app, "allowed_hosts", None))
+        not is_empty_sentinel(getattr(app, "allowed_hosts", None)) and bool(getattr(app, "allowed_hosts", None))
         if app is not None
         else False
     )
     app_has_py_compression = (
-        not _is_empty_sentinel(getattr(app, "compression_config", None)) if app is not None else False
+        not is_empty_sentinel(getattr(app, "compression_config", None)) if app is not None else False
     )
     app_has_py_cors = (
-        (not cors_offloaded) and not _is_empty_sentinel(getattr(app, "cors_config", None)) if app is not None else False
+        (not cors_offloaded) and not is_empty_sentinel(getattr(app, "cors_config", None)) if app is not None else False
     )
     app_guards = getattr(app, "guards", None) if app is not None else None
-    has_app_guards = bool(app_guards) and not _is_empty_sentinel(app_guards)
+    has_app_guards = bool(app_guards) and not is_empty_sentinel(app_guards)
     app_plugins = iter_app_plugins(app) if app is not None else ()
     has_security_plugin = any(type(p).__name__ == "SecurityPlugin" for p in app_plugins)
     app_requires_pipeline = (
@@ -555,16 +555,16 @@ def _compile_routes_from_table(
 
     for handler_id, entry in router_table.routes.items():
         handler = entry.route_handler
-        guards = _get_handler_guards(handler)
+        guards = get_handler_guards(handler)
         handler_has_guards = bool(guards) or has_app_guards
         if has_security_plugin:
-            handler_opt = _get_handler_opt(handler)
+            handler_opt = get_handler_opt(handler)
             is_exempt = bool(handler_opt.get("exclude_from_auth")) or getattr(
                 handler_opt.get("auth"), "is_public", False
             )
             if not is_exempt:
                 handler_has_guards = True
-        middleware = _get_handler_middleware(handler)
+        middleware = get_handler_middleware(handler)
         has_hooks = (
             has_lifecycle_hook(handler, app, "before_request", "resolve_before_request")
             or has_lifecycle_hook(handler, app, "after_request", "resolve_after_request")
@@ -614,21 +614,21 @@ def _compile_routes_from_table(
 
 
 def _get_handler_exception_handlers(handler: Any) -> dict[Any, Any]:
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_exception_handlers", None)
         if callable(resolve_fn):
             return dict(cast("Mapping[Any, Any]", resolve_fn()))
     raw = getattr(handler, "exception_handlers", None)
-    if _is_empty_sentinel(raw) or not isinstance(raw, dict):
+    if is_empty_sentinel(raw) or not isinstance(raw, dict):
         return {}
     return dict(raw)
 
 
 def _get_handler_request_class(handler: Any, app: Any) -> Any:
     raw = getattr(handler, "request_class", None)
-    if not _is_empty_sentinel(raw):
+    if not is_empty_sentinel(raw):
         return raw
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_request_class", None)
         if callable(resolve_fn):
             return resolve_fn()
@@ -637,9 +637,9 @@ def _get_handler_request_class(handler: Any, app: Any) -> Any:
 
 def _get_handler_after_response(handler: Any) -> Any:
     raw = getattr(handler, "after_response", None)
-    if not _is_empty_sentinel(raw):
+    if not is_empty_sentinel(raw):
         return raw
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_after_response", None)
         if callable(resolve_fn):
             return resolve_fn()

@@ -22,7 +22,7 @@ from vertebra.extensions.broker.dbrpc import (
 )
 from vertebra.extensions.broker.engines import BrokerEngineDiscovery
 from vertebra.extensions.broker.errors import BrokerAttachError, BrokerAuthenticationError
-from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport, _normalize_replica_urls
+from vertebra.extensions.broker.transport import BrokerConfig, SyncBrokerTransport, normalize_replica_urls
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -234,7 +234,7 @@ class BrokerHost:
         if replica_max_size is not None and replica_max_size <= 0:
             raise ValueError(f"replica_max_size must be >= 1, got {replica_max_size}")
 
-        replica_entries = _normalize_replica_urls(pool_name, replica_urls)
+        replica_entries = normalize_replica_urls(pool_name, replica_urls)
         if (
             not self._started
             and hasattr(BrokerEngineRegistry, "registered_tags")

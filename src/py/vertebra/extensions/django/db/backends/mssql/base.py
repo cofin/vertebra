@@ -9,7 +9,7 @@ from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _QmarkFormatCursorWrapper,
+    QmarkFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import (
@@ -685,7 +685,7 @@ class MSSQLSchemaEditor(BaseDatabaseSchemaEditor):
             self.execute(self.sql_delete_default % {"table": quoted_table, "name": self.quote_name(constraint_name)})
 
 
-class MSSQLCursorWrapper(_QmarkFormatCursorWrapper):
+class MSSQLCursorWrapper(QmarkFormatCursorWrapper):
     """Slotted DB-API cursor wrapper translating Django ``%s`` placeholders to ``?`` for SQL Server."""
 
     __slots__ = ()

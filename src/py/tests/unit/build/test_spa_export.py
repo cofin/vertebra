@@ -1807,7 +1807,7 @@ def test_spa_output_directory_rejects_protected_paths(tmp_path: Path, bad_out: s
 
 def test_spa_sdk_aliases_relative_artifact_and_manifest(tmp_path: Path) -> None:
     """Exercise SDK alias resolution, unsafe path rejection, and asset graph manifest assembly."""
-    assert spa_mod._sdk_aliases(None) == {}
+    assert spa_mod.sdk_aliases(None) == {}
 
     client_dir = tmp_path / "client"
     client_dir.mkdir(parents=True)
@@ -1823,7 +1823,7 @@ def test_spa_sdk_aliases_relative_artifact_and_manifest(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    aliases = spa_mod._sdk_aliases(client_dir)
+    aliases = spa_mod.sdk_aliases(client_dir)
     assert aliases == {"@vertebra/client": str(client_dir / "index.js")}
 
     assert spa_mod._relative_artifact("./assets/app.js") == "assets/app.js"

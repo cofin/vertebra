@@ -9,11 +9,12 @@ from sqlalchemy.engine import reflection
 from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
 from sqlalchemy.sql.compiler import DDLCompiler, IdentifierPreparer, SQLCompiler
 
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _BaseReflectionMixin,
-    _inspect_driver_server_version,
-    _parse_version_tuple,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    AsyncDialectMixin,
+    BaseReflectionMixin,
+    SyncDialectMixin,
+    inspect_driver_server_version,
+    parse_version_tuple,
 )
 from vertebra.extensions.sqlalchemy.dialects.sybase.compiler import (
     SybaseCompiler,
@@ -153,7 +154,7 @@ class SybaseExecutionContext(DefaultExecutionContext):
         return any(first_params.get(name) is not None for name in pk_names)
 
 
-class SybaseReflectionMixin(_BaseReflectionMixin):
+class SybaseReflectionMixin(BaseReflectionMixin):
     """SAP ASE catalog reflection methods querying system catalog tables."""
 
     ischema_names: ClassVar[dict[str, Any]]
@@ -504,7 +505,7 @@ class SybaseReflectionMixin(_BaseReflectionMixin):
 
     def _get_server_version_info(self, connection: "Connection") -> tuple[int, ...]:
         """Resolve SAP ASE server version from driver metadata or SELECT @@version."""
-        driver_ver = _inspect_driver_server_version(connection, _parse_sybase_version, dialect=self)
+        driver_ver = inspect_driver_server_version(connection, _parse_sybase_version, dialect=self)
         if driver_ver is not None:
             return driver_ver
         try:
@@ -628,14 +629,14 @@ class SybaseDialectBase(SybaseReflectionMixin):
             cursor.close()
 
 
-class SyncSybaseDialect(SybaseDialectBase, _SyncDialectMixin, DefaultDialect):
+class SyncSybaseDialect(SybaseDialectBase, SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for SAP ASE / Sybase (+vtb / +vertebra)."""
 
     driver = "vtb"
     supports_statement_cache = True
 
 
-class AsyncSybaseDialect(SybaseDialectBase, _AsyncDialectMixin, DefaultDialect):
+class AsyncSybaseDialect(SybaseDialectBase, AsyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 asynchronous dialect for SAP ASE / Sybase (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"
@@ -662,7 +663,7 @@ def _extract_batched_index_columns(row: Any) -> list[str]:
 
 
 def _parse_sybase_version(raw: Any) -> tuple[int, ...] | None:
-    return _parse_version_tuple(raw, _SYBASE_VERSION_RE)
+    return parse_version_tuple(raw, _SYBASE_VERSION_RE)
 
 
 def _parse_sybase_default(raw: Any) -> str | None:

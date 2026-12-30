@@ -17,9 +17,6 @@ from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
     TIMESTAMP_NTZ,
     TINYINT,
     VARIANT,
-    _resolve_databricks_type,
-    _split_struct_field,
-    _split_top_level_databricks,
 )
 
 __all__ = (
@@ -35,7 +32,4 @@ __all__ = (
     "DatabricksIdentifierPreparer",
     "DatabricksTypeCompiler",
     "SyncDatabricksDialect",
-    "_resolve_databricks_type",
-    "_split_struct_field",
-    "_split_top_level_databricks",
 )

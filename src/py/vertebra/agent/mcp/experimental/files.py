@@ -20,7 +20,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionToolStep
-from vertebra.agent.mcp.middleware import _clone_json
+from vertebra.agent.mcp.middleware import clone_json
 
 __all__ = [
     "FILES_EXTENSION",
@@ -408,9 +408,9 @@ class FilesBinding:
                     identifier=token_urlsafe(24),
                     owner=owner,
                     tool=tool,
-                    arguments=_clone_json(dict(original)),
-                    effective_arguments=_clone_json(dict(arguments)),
-                    settings=_clone_json(dict(settings)),
+                    arguments=clone_json(dict(original)),
+                    effective_arguments=clone_json(dict(arguments)),
+                    settings=clone_json(dict(settings)),
                     files=pending,
                     expires_at=self._clock() + self._ttl,
                 )
@@ -540,9 +540,9 @@ _MEDIA_TYPE = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+/[A-Za-z0-9!#$%&'*+.^_`|~-
 def _clone_upload_record(record: UploadRecord) -> UploadRecord:
     return msgspec.structs.replace(
         record,
-        arguments=_clone_json(record.arguments),
-        effective_arguments=_clone_json(record.effective_arguments),
-        settings=_clone_json(record.settings),
+        arguments=clone_json(record.arguments),
+        effective_arguments=clone_json(record.effective_arguments),
+        settings=clone_json(record.settings),
     )
 
 

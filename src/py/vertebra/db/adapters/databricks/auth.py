@@ -22,11 +22,11 @@ from vertebra.db.adapters.databricks._cli import (
     DEFAULT_CLI_FALLBACK_TTL_SECONDS,
     DEFAULT_CLI_TIMEOUT_SECONDS,
     DatabricksCliProvider,
-    _validate_bearer_token,
-    _validate_positive_timeout,
     cli_argv,
     parse_cli_output,
     run_cli_token_command,
+    validate_bearer_token,
+    validate_positive_timeout,
 )
 from vertebra.db.cloud._common import is_loopback_host
 from vertebra.typing import ImproperConfigurationError
@@ -121,8 +121,8 @@ class DatabricksTokenProvider:
             ImproperConfigurationError: If parameters are invalid or no credentials resolve.
         """
         self._host: str = _normalize_workspace_host(host)
-        self._cli_timeout_s: float = _validate_positive_timeout(cli_timeout_s, field_name="cli_timeout_s")
-        self._oauth_timeout_s: float = _validate_positive_timeout(oauth_timeout_s, field_name="oauth_timeout_s")
+        self._cli_timeout_s: float = validate_positive_timeout(cli_timeout_s, field_name="cli_timeout_s")
+        self._oauth_timeout_s: float = validate_positive_timeout(oauth_timeout_s, field_name="oauth_timeout_s")
         self._expiry_margin_s: float = _validate_non_negative_margin(expiry_margin_s)
         self._oauth_scope: str = _validate_non_empty_field(oauth_scope, field_name="oauth_scope")
         self._ca_pem: bytes | None = ca_pem
@@ -137,7 +137,7 @@ class DatabricksTokenProvider:
         self._callback: Callable[..., str] | None = None
         self._callback_mode: Literal["zero", "pos", "kw"] = "zero"
 
-        validated_token = _validate_bearer_token(token, label="Databricks token") if token is not None else None
+        validated_token = validate_bearer_token(token, label="Databricks token") if token is not None else None
         validated_client_id = (
             _validate_non_empty_field(client_id, field_name="client_id") if client_id is not None else None
         )
@@ -395,7 +395,7 @@ class DatabricksTokenProvider:
     def _try_bind_env(self, env: Mapping[str, str]) -> bool:
         """Attempt to bind PAT or OAuth credentials from ``env``."""
         if "DATABRICKS_TOKEN" in env:
-            env_token = _validate_bearer_token(env["DATABRICKS_TOKEN"], label="DATABRICKS_TOKEN")
+            env_token = validate_bearer_token(env["DATABRICKS_TOKEN"], label="DATABRICKS_TOKEN")
             self._bind_pat(env_token)
             return True
         env_pair = _extract_env_oauth_credentials(env)
@@ -424,7 +424,7 @@ class DatabricksTokenProvider:
         if section is None:
             return False
         if "token" in section:
-            cfg_token = _validate_bearer_token(section["token"], label="Databricks config file token")
+            cfg_token = validate_bearer_token(section["token"], label="Databricks config file token")
             self._bind_pat(cfg_token)
             return True
         cfg_pair = _extract_section_oauth_credentials(section)
@@ -445,7 +445,7 @@ class DatabricksTokenProvider:
             raw = callback(force_refresh=force_refresh)
         else:
             raw = callback(force_refresh)
-        return _validate_bearer_token(raw, label="Databricks token_callback result")
+        return validate_bearer_token(raw, label="Databricks token_callback result")
 
     def _fetch_oauth_token(self, now: float) -> tuple[str, float]:
         """Exchange OAuth client credentials at ``{host}/oidc/v1/token`` for a bearer token."""
@@ -702,7 +702,7 @@ def _parse_oauth_response(raw_bytes: bytes, *, now: float) -> tuple[str, float]:
     if not isinstance(decoded, Mapping):
         msg = "Databricks OAuth token response must be a JSON object"
         raise OperationalError(msg)
-    token = _validate_bearer_token(decoded.get("access_token"), label="Databricks OAuth access_token")
+    token = validate_bearer_token(decoded.get("access_token"), label="Databricks OAuth access_token")
     raw_expires_in = decoded.get("expires_in")
     ttl = DEFAULT_CLI_FALLBACK_TTL_SECONDS if raw_expires_in is None else _parse_expires_in(raw_expires_in)
     return token, now + ttl

@@ -25,9 +25,9 @@ from vertebra.server.mounts.runners import MountedAppRunner
 from vertebra.server.mounts.spec import (
     MOUNT_ENTRYPOINT_APP_PATH,
     MountSpec,
-    _instantiate_mount_runners,
     build_mounted_app_from_env,
     deserialize_mount_specs,
+    instantiate_mount_runners,
     load_mounts_pyproject_config,
     merge_mount_specs,
     parse_mount_spec,
@@ -133,7 +133,7 @@ def test_instantiate_mount_runners_resolves_mixed_lazy_asgi_wsgi_rsgi(
     app.mount("/stream", f"{mod_name}:rsgi_app", protocol="rsgi")
     assert mod_name not in sys.modules
 
-    runners = _instantiate_mount_runners(app.mounts)
+    runners = instantiate_mount_runners(app.mounts)
     assert mod_name in sys.modules
     assert [(prefix, proto) for prefix, _runner, proto in runners] == [
         ("/api", "asgi"),

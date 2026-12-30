@@ -15,7 +15,7 @@ from sqlalchemy.engine.interfaces import (
     ReflectedUniqueConstraint,
 )
 
-from vertebra.extensions.sqlalchemy.dialects._base import _BaseReflectionMixin
+from vertebra.extensions.sqlalchemy.dialects.base import BaseReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import resolve_bigquery_type
 
 __all__ = (
@@ -46,7 +46,7 @@ def clean_bq_scope_part(value: str) -> str:
     return cleaned
 
 
-class BigQueryReflectionMixin(_BaseReflectionMixin):
+class BigQueryReflectionMixin(BaseReflectionMixin):
     """Google BigQuery catalog reflection methods querying ``INFORMATION_SCHEMA`` views."""
 
     ischema_names: dict[str, Any]

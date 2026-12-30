@@ -11,18 +11,11 @@ import msgspec
 
 from vertebra._vertebra import AlloyDBDialer, CloudSQLDialer, LeaseBroker, LeaseGrant
 from vertebra.db.dbapi import SyncDBAPIConnection
-from vertebra.db.driver import BaseDatabaseConfig
-from vertebra.db.driver._common import cached_pid
+from vertebra.db.driver import BaseDatabaseConfig, cached_pid
 from vertebra.db.registry import DatabaseRegistry
-from vertebra.extensions.django.db.backends._cursor import (
-    _FormatCursorWrapper as _FormatCursorWrapper,
-)
-from vertebra.extensions.django.db.backends._cursor import (
-    _NamedFormatCursorWrapper as _NamedFormatCursorWrapper,
-)
-from vertebra.extensions.django.db.backends._cursor import (
-    _QmarkFormatCursorWrapper as _QmarkFormatCursorWrapper,
-)
+from vertebra.extensions.django.db.backends._cursor import FormatCursorWrapper as FormatCursorWrapper
+from vertebra.extensions.django.db.backends._cursor import NamedFormatCursorWrapper as NamedFormatCursorWrapper
+from vertebra.extensions.django.db.backends._cursor import QmarkFormatCursorWrapper as QmarkFormatCursorWrapper
 from vertebra.extensions.django.db.backends._cursor import (
     bind_named_args as bind_named_args,
 )

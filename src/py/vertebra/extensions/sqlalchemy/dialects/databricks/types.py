@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.types import TypeEngine, UserDefinedType
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
+from vertebra.extensions.sqlalchemy.dialects.base import (
     build_googlesql_json_path,
     format_googlesql_json_path,
     quote_googlesql_string_literal,
@@ -256,8 +256,3 @@ def resolve_databricks_type(
     if target_cls is None:
         return sqltypes.NullType()
     return cast("TypeEngine[Any]", target_cls())
-
-
-_resolve_databricks_type = resolve_databricks_type
-_split_struct_field = split_struct_field
-_split_top_level_databricks = split_top_level_databricks

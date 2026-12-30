@@ -25,7 +25,7 @@ from vertebra.framework.auth._common import set_utc_field
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
-from vertebra.framework.security.revocation import _encode_b64url as encode_b64url
+from vertebra.framework.security.revocation import encode_b64url as encode_b64url
 from vertebra.utils.concurrency import AsyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json

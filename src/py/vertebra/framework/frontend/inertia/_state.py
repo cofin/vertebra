@@ -17,8 +17,6 @@ __all__ = (
     "MAX_SESSION_FLASH_MESSAGES",
     "InertiaTransientState",
     "RedirectStatePersistence",
-    "_pop_clear_flash_cookie",
-    "_pop_staged_flash_cookie",
     "clear_history",
     "consume_inertia_state",
     "error",
@@ -554,7 +552,7 @@ def _trim_flash_dict_in_place(flash_map: dict[str, list[str]], limit: int) -> No
         flash_map.pop(category, None)
 
 
-def _pop_staged_flash_cookie(request: Any) -> str | None:
+def pop_staged_flash_cookie(request: Any) -> str | None:
     """Pop any staged sessionless PRG ``Set-Cookie`` header from ``request.state``."""
     req_state = _get_mutable_request_state(request)
     if req_state is None:
@@ -563,7 +561,7 @@ def _pop_staged_flash_cookie(request: Any) -> str | None:
     return cookie if isinstance(cookie, str) else None
 
 
-def _pop_clear_flash_cookie(request: Any) -> str | None:
+def pop_clear_flash_cookie(request: Any) -> str | None:
     """Pop any pending sessionless flash clearing ``Set-Cookie`` header from ``request.state``."""
     req_state = _get_mutable_request_state(request)
     if req_state is None:

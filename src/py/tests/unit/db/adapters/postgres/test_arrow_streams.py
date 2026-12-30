@@ -1562,7 +1562,7 @@ def test_arrow_c_schema_and_stream_without_pyarrow(
             assert cursor.row_count == len(flat_rows)
             if isinstance(cursor, ArrowCursor):
                 assert len(cursor) == len(flat_rows)
-                assert arrow_module._table_to_rows_and_cols(cursor) == (flat_rows, ("id", "label"))
+                assert arrow_module.table_to_rows_and_cols(cursor) == (flat_rows, ("id", "label"))
             assert cursor.columns == ["id", "label"]
 
             schema_cap = cursor.__arrow_c_schema__()

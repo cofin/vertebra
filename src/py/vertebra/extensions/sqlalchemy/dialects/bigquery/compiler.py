@@ -10,10 +10,10 @@ from sqlalchemy.schema import Column, PrimaryKeyConstraint, Table
 from sqlalchemy.sql import compiler, sqltypes
 from sqlalchemy.sql.elements import Label
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _BacktickIdentifierPreparer,
-    _DeclarativeTypeCompiler,
-    _GoogleSQLCompiler,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    BacktickIdentifierPreparer,
+    DeclarativeTypeCompiler,
+    GoogleSQLCompiler,
 )
 from vertebra.extensions.sqlalchemy.dialects.bigquery.types import quote_bq_string_literal
 
@@ -37,7 +37,7 @@ _TIME_PARTITIONING_SPECS: Final[dict[str, tuple[str, frozenset[str]]]] = {
 }
 
 
-class BigQueryIdentifierPreparer(_BacktickIdentifierPreparer):
+class BigQueryIdentifierPreparer(BacktickIdentifierPreparer):
     """Identifier preparer quoting BigQuery identifiers with backticks."""
 
     _escape_with_backslash = True
@@ -82,7 +82,7 @@ class BigQueryIdentifierPreparer(_BacktickIdentifierPreparer):
         return True
 
 
-class BigQueryTypeCompiler(_DeclarativeTypeCompiler):
+class BigQueryTypeCompiler(DeclarativeTypeCompiler):
     """Type compiler mapping SQLAlchemy generic types to BigQuery Standard SQL."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {
@@ -165,7 +165,7 @@ class BigQueryTypeCompiler(_DeclarativeTypeCompiler):
         return f"STRUCT<{', '.join(rendered)}>"
 
 
-class BigQueryCompiler(_GoogleSQLCompiler):
+class BigQueryCompiler(GoogleSQLCompiler):
     """SQL statement compiler for BigQuery Standard SQL with @param named binds."""
 
     def visit_column(

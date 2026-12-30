@@ -32,12 +32,12 @@ from vertebra._vertebra import (
     Request,
     Response,
     WsgiInput,
-    _set_stream_sink,
     hydrate_one_vectorcall,
     hydrate_rows_vectorcall,
     init_transport,
     max_stream_frame_payload,
     orm_to_struct_vectorcall,
+    set_stream_sink,
     submit_batch_raw,
     submit_stream_frame,
 )
@@ -120,7 +120,7 @@ def test_submit_stream_frame_single_and_multi_chunk_delivery() -> None:
         delivered.append((req_id, status, flags, headers, body))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         small_view = memoryview(b"compact-stream-payload")
         submit_stream_frame(
@@ -175,7 +175,7 @@ def test_submit_stream_frame_single_and_multi_chunk_delivery() -> None:
 
         assert bytes(reassembled) == bytes(large_payload)
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 def test_request_buffer_protocol_and_anchored_lifetime() -> None:
@@ -323,7 +323,7 @@ def test_submit_batch_raw_accepts_response_and_mixed_batches(container_kind: str
 def test_submit_stream_frame_raises_runtime_error_when_sink_disconnected() -> None:
     """Verify submit_stream_frame propagates BatchBridge Disconnected as RuntimeError."""
     init_transport()
-    _set_stream_sink(None)
+    set_stream_sink(None)
     with pytest.raises(RuntimeError, match="failed to submit stream frame"):
         submit_stream_frame(
             501,
@@ -454,7 +454,7 @@ async def test_async_storage_handler_submits_native_fastpath_frames(
         return True
 
     text_headers = [(key.decode("latin-1"), value.decode("latin-1")) for key, value in headers]
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         submit_batch_raw([(303, status, body)])
         submit_stream_frame(
@@ -472,7 +472,7 @@ async def test_async_storage_handler_submits_native_fastpath_frames(
         assert dict(wire_headers) == dict(headers)
         assert wire_body == expected_body
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 class _DecodeItem(msgspec.Struct, frozen=True, gc=False):

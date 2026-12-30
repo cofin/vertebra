@@ -6,9 +6,9 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Buffer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
 
-import vertebra.storage as _storage
+import vertebra.storage as storage_pkg
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage._common import _arrow, _BaseObjectStore
+from vertebra.storage._common import BaseObjectStore, arrow
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import AsyncReadableFile, AsyncWritableFile
 from vertebra.utils.concurrency import checkpoint, run_sync, shield_cleanup
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 __all__ = ("AsyncObjectStore",)
 
 
-class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
+class AsyncObjectStore(BaseObjectStore["NativeAsyncObjectStore"]):
     """Asynchronous object store supporting zero-copy buffers, Tokio awaitables, and multi-cloud URL signing."""
 
     __slots__ = ("_sync_native", "_sync_native_source")
@@ -70,7 +70,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
     def to_sync(self) -> "SyncObjectStore":
         """Return an equivalent SyncObjectStore instance sharing the underlying storage engine."""
         native = self._require_native()
-        return _storage.SyncObjectStore(
+        return storage_pkg.SyncObjectStore(
             self._source_config_or_uri,
             options=self._source_options,
             signing=self._signer.config if self._signer is not None else None,
@@ -460,7 +460,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         """
         return cast(
             "PutResult",
-            await _arrow().write_batches_async(
+            await arrow().write_batches_async(
                 self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
             ),
         )
@@ -484,7 +484,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         """
         return cast(
             "PutResult",
-            await _arrow().write_batches_async(
+            await arrow().write_batches_async(
                 self,
                 key,
                 batches,
@@ -504,7 +504,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         """
         return cast(
             "AsyncGenerator[Any, None]",
-            _arrow().iter_batches_async(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options),
+            arrow().iter_batches_async(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options),
         )
 
     def iter_parquet_batches(
@@ -522,7 +522,7 @@ class AsyncObjectStore(_BaseObjectStore["NativeAsyncObjectStore"]):
         """
         return cast(
             "AsyncGenerator[Any, None]",
-            _arrow().iter_batches_async(
+            arrow().iter_batches_async(
                 self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
             ),
         )

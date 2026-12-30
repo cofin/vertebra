@@ -37,7 +37,7 @@ GCS_DEFAULT_SCOPES: Final[tuple[str, str]] = (
     "https://www.googleapis.com/auth/cloud-platform",
 )
 
-_EXPLICIT_GCS_CREDENTIAL_KEYS: Final[tuple[str, ...]] = (
+EXPLICIT_GCS_CREDENTIAL_KEYS: Final[tuple[str, ...]] = (
     "service_account_path",
     "service_account_key",
     "application_credentials_path",

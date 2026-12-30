@@ -1225,7 +1225,7 @@ async def test_concurrent_live_room_runs_preserve_per_run_state() -> None:
 
 def test_frame_store_order_popitem_ior_and_context_coercion() -> None:
     """_FrameStore keeps insertion order, updates indexes on popitem and |=, and WorkflowContext coerces frames."""
-    store = workflow_graph_mod._FrameStore()
+    store = workflow_graph_mod.FrameStore()
     k1 = '[[],"a",1,null]'
     k2 = '[[],"b",1,null]'
     k3 = '[[],"a",2,null]'
@@ -1247,7 +1247,7 @@ def test_frame_store_order_popitem_ior_and_context_coercion() -> None:
 
     ctx = WorkflowContext(run_id="r-coerce", workflow_name="wf-coerce")
     ctx.frames = {k1: {"status": "done"}}
-    assert isinstance(ctx.frames, workflow_graph_mod._FrameStore)
+    assert isinstance(ctx.frames, workflow_graph_mod.FrameStore)
     assert ctx.latest_by_node[((), "a")][1] == k1
 
 

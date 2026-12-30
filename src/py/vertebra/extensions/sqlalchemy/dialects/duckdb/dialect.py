@@ -9,7 +9,7 @@ from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
 from sqlalchemy.engine.interfaces import IsolationLevel
 from sqlalchemy.engine.url import URL
 
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
+from vertebra.extensions.sqlalchemy.dialects.base import AsyncDialectMixin, SyncDialectMixin
 from vertebra.extensions.sqlalchemy.dialects.duckdb.compiler import DuckDBDDLCompiler, DuckDBIdentifierPreparer
 from vertebra.extensions.sqlalchemy.dialects.duckdb.reflection import DuckDBInspector, DuckDBReflectionMixin
 from vertebra.extensions.sqlalchemy.dialects.duckdb.types import DUCKDB_ISCHEMA_NAMES
@@ -128,7 +128,7 @@ class DuckDBDialectBase(DuckDBReflectionMixin):
         return str(schema_name) if schema_name else "main"
 
 
-class SyncDuckDBDialect(DuckDBDialectBase, _SyncDialectMixin, PGDialect):
+class SyncDuckDBDialect(DuckDBDialectBase, SyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 synchronous dialect for DuckDB (+vtb / +vertebra)."""
 
     name = "duckdb"
@@ -140,7 +140,7 @@ class SyncDuckDBDialect(DuckDBDialectBase, _SyncDialectMixin, PGDialect):
     execution_ctx_cls = DuckDBExecutionContext
 
 
-class AsyncDuckDBDialect(DuckDBDialectBase, _AsyncDialectMixin, PGDialect):
+class AsyncDuckDBDialect(DuckDBDialectBase, AsyncDialectMixin, PGDialect):
     """SQLAlchemy 2.1 asynchronous dialect for DuckDB (+vtb_async / +vertebra_async)."""
 
     name = "duckdb"

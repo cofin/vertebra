@@ -605,12 +605,12 @@ class SseStreamBroker:
         subscribers: "list[_QueueSubscriber] | None",
     ) -> bool:
         """Wake followers and deliver to queue subscribers on their own loops, outside the lock."""
-        current = _running_loop()
+        current = running_loop()
         live = False
         if followers:
             for follower in followers:
                 event = follower.event
-                if event is None or _call_on_loop(follower.loop, current, event.set):
+                if event is None or call_on_loop(follower.loop, current, event.set):
                     live = True
                 else:
                     self._detach_follower(session_id, follower, wake=False)
@@ -620,7 +620,7 @@ class SseStreamBroker:
                 if loop is None or loop is current:
                     if self._deliver(session_id, subscriber, frame):
                         live = True
-                elif _call_on_loop(loop, current, self._deliver, session_id, subscriber, frame):
+                elif call_on_loop(loop, current, self._deliver, session_id, subscriber, frame):
                     live = True
                 else:
                     self._drop_subscriber(session_id, subscriber)
@@ -656,12 +656,12 @@ class SseStreamBroker:
         """Wake removed followers and close removed queues on their own loops."""
         if not followers and not subscribers:
             return
-        current = _running_loop()
+        current = running_loop()
         for follower in followers:
             if follower.event is not None:
-                _call_on_loop(follower.loop, current, follower.event.set)
+                call_on_loop(follower.loop, current, follower.event.set)
         for subscriber in subscribers:
-            if not _call_on_loop(subscriber.loop, current, _close_quietly, subscriber.send_stream):
+            if not call_on_loop(subscriber.loop, current, _close_quietly, subscriber.send_stream):
                 _close_quietly(subscriber.send_stream)
 
     def _subscribe_raw(
@@ -679,7 +679,7 @@ class SseStreamBroker:
         send_stream: MemorySendStream[SseFrame]
         recv_stream: MemoryReceiveStream[SseFrame]
         send_stream, recv_stream = create_memory_channel(max(_QUEUE_SLOTS, len(missed_frames) + _QUEUE_SLOTS))
-        subscriber = _QueueSubscriber(send_stream, _running_loop())
+        subscriber = _QueueSubscriber(send_stream, running_loop())
         while True:
             for frame in missed_frames:
                 with contextlib.suppress(WouldBlock):
@@ -805,7 +805,7 @@ class SseStreamBroker:
                 self._buffers.pop(session_id, None)
         event = follower.event
         if wake and event is not None:
-            _call_on_loop(follower.loop, _running_loop(), event.set)
+            call_on_loop(follower.loop, running_loop(), event.set)
 
     def _bind_follower(self, follower: "Follower") -> asyncio.Event:
         """Bind a follower to the running loop and return its wake event."""
@@ -1175,7 +1175,7 @@ _FLAG_TERMINAL: Final = 1
 _FLAG_PAUSE: Final = 2
 
 
-def _running_loop() -> asyncio.AbstractEventLoop | None:
+def running_loop() -> asyncio.AbstractEventLoop | None:
     """Return the event loop running on the calling thread, or ``None``."""
     try:
         return asyncio.get_running_loop()
@@ -1183,7 +1183,7 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
-def _call_on_loop(
+def call_on_loop(
     loop: asyncio.AbstractEventLoop | None,
     current: asyncio.AbstractEventLoop | None,
     callback: Callable[..., object],

@@ -7,9 +7,9 @@ import pytest
 
 from vertebra import AppConfig, InitPlugin, Vertebra
 from vertebra._vertebra import Response
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.exceptions import ExceptionHandler
 from vertebra.framework.routing.router import Controller, Route, Router, delete, get, patch, post, put
+from vertebra.server.routing.paths import make_handler_id
 
 
 def _make_handler(label: str) -> ExceptionHandler:
@@ -34,7 +34,7 @@ def _make_hook(label: str) -> Callable[..., Any]:
 
 def _wrapper_meta(app: Vertebra, method: str, path: str) -> Any:
     """Return the bound handler wrapper for a registered route as Any for metadata inspection."""
-    return cast("Any", app._handlers[_make_handler_id(method, path)])
+    return cast("Any", app._handlers[make_handler_id(method, path)])
 
 
 def test_full_layer_cascade_precedence() -> None:
@@ -149,9 +149,7 @@ def test_app_bound_decorators_merge_exception_handlers(method_name: str) -> None
 
     assert bound_route.exception_handlers[404] is h_app
     assert bound_route.exception_handlers[ValueError] is h_route_val
-    assert app._route_layers[_make_handler_id(method_name.upper(), "/y")].exception_handlers == {
-        ValueError: h_route_val
-    }
+    assert app._route_layers[make_handler_id(method_name.upper(), "/y")].exception_handlers == {ValueError: h_route_val}
 
 
 def test_router_register_all_target_types_propagate_exception_handlers() -> None:

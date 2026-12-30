@@ -49,8 +49,6 @@ __all__ = (
     "ResolvedAssetTags",
     "ViteBridge",
     "ViteConfig",
-    "_StaticAfterRequestHook",
-    "_StaticBeforeRequestHook",
     "create_vite_plugin",
     "escape_html_json",
     "get_vertebra_client_path",
@@ -128,7 +126,7 @@ class _BundlerVitePluginImpl:
         cast("Any", self).client_aliases = dict(client_aliases) if client_aliases is not None else {}
 
 
-class _StaticBeforeRequestHook:
+class StaticBeforeRequestHook:
     """Picklable slotted Router before-request hook blocking protected build metadata files with 404."""
 
     __slots__ = ("asset_url",)
@@ -151,7 +149,7 @@ class _StaticBeforeRequestHook:
         return None
 
 
-class _StaticAfterRequestHook:
+class StaticAfterRequestHook:
     """Picklable slotted Router after-request hook setting immutable Cache-Control on fingerprinted assets."""
 
     __slots__ = ("max_age",)

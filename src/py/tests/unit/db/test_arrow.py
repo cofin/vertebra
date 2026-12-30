@@ -44,7 +44,7 @@ from vertebra.db.adapters.mssql import (
     AsyncMSSQLDriver,
     SyncMSSQLDriver,
 )
-from vertebra.db.arrow import _hydrate_rows_with_schema, _rows_to_dicts, read_arrow_shm, write_arrow_shm
+from vertebra.db.arrow import _rows_to_dicts, hydrate_rows_with_schema, read_arrow_shm, write_arrow_shm
 from vertebra.db.driver import DataError
 from vertebra.typing import (
     MissingDependencyError,
@@ -198,7 +198,7 @@ def test_read_arrow_shm_empty_ipc_table_reports_zero_rows_and_schema() -> None:
     empty = pa.table({"id": pa.array([], pa.int64()), "name": pa.array([], pa.string())})
     cursor = read_arrow_shm(_arrow_ipc_stream_bytes(empty))
     assert len(cursor) == 0
-    assert db_arrow_mod._table_to_rows_and_cols(cursor) == ([], ("id", "name"))
+    assert db_arrow_mod.table_to_rows_and_cols(cursor) == ([], ("id", "name"))
 
 
 @pytest.mark.parametrize(
@@ -232,7 +232,7 @@ def test_table_to_rows_and_cols_transposes_arrow_tables_columnar(
     table: Any, columns: tuple[str, ...] | None, expected: tuple[list[tuple[Any, ...]], tuple[str, ...]]
 ) -> None:
     """`_table_to_rows_and_cols` returns tuple rows and column names for Arrow tables and record batches."""
-    assert db_arrow_mod._table_to_rows_and_cols(table, columns) == expected
+    assert db_arrow_mod.table_to_rows_and_cols(table, columns) == expected
 
 
 def test_table_to_rows_and_cols_reads_ipc_cursor_without_row_dicts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,7 +240,7 @@ def test_table_to_rows_and_cols_reads_ipc_cursor_without_row_dicts(monkeypatch: 
     table = pa.Table.from_pydict({"id": [1, 2, 3], "name": ["a", "b", "c"]})
     cursor = read_arrow_shm(write_arrow_shm(table))
     monkeypatch.setattr(db_arrow_mod.ArrowCursor, "to_pylist", _raise_on_row_materialization)
-    assert db_arrow_mod._table_to_rows_and_cols(cursor) == ([(1, "a"), (2, "b"), (3, "c")], ("id", "name"))
+    assert db_arrow_mod.table_to_rows_and_cols(cursor) == ([(1, "a"), (2, "b"), (3, "c")], ("id", "name"))
 
 
 def test_table_to_rows_and_cols_collapses_duplicate_join_columns_to_last_field() -> None:
@@ -248,10 +248,10 @@ def test_table_to_rows_and_cols_collapses_duplicate_join_columns_to_last_field()
     table = pa.Table.from_arrays(
         [pa.array([1, 2]), pa.array(["a", "b"]), pa.array([10, 20])], names=["id", "name", "id"]
     )
-    rows, cols = db_arrow_mod._table_to_rows_and_cols(table)
+    rows, cols = db_arrow_mod.table_to_rows_and_cols(table)
     assert (rows, cols) == ([(10, "a"), (20, "b")], ("id", "name"))
     assert [dict(zip(cols, row, strict=True)) for row in rows] == table.to_pylist()
-    assert db_arrow_mod._table_to_rows_and_cols(table, ("name", "id")) == ([("a", 10), ("b", 20)], ("name", "id"))
+    assert db_arrow_mod.table_to_rows_and_cols(table, ("name", "id")) == ([("a", 10), ("b", 20)], ("name", "id"))
 
 
 def test_arrow_cursor_decodes_ipc_stream_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -269,7 +269,7 @@ def test_arrow_cursor_decodes_ipc_stream_once(monkeypatch: pytest.MonkeyPatch) -
     assert len(cursor) == 3
     assert cursor.to_arrow_table().equals(table)
     assert cursor.to_pylist() == table.to_pylist()
-    assert db_arrow_mod._table_to_rows_and_cols(cursor) == ([(1, "a"), (2, "b"), (3, "c")], ("id", "name"))
+    assert db_arrow_mod.table_to_rows_and_cols(cursor) == ([(1, "a"), (2, "b"), (3, "c")], ("id", "name"))
     assert len(opened) == 1
 
 
@@ -617,7 +617,7 @@ def test_rows_to_dicts_unrolled_and_ragged_fallback(
 ) -> None:
     """_rows_to_dicts handles 1- to 5-column fast paths, wider rows, and ragged-row padding."""
     assert _rows_to_dicts(rows, columns) == expected
-    assert _hydrate_rows_with_schema(rows, columns, dict) == expected
+    assert hydrate_rows_with_schema(rows, columns, dict) == expected
 
 
 def test_arrow_wire_formats_across_batches() -> None:

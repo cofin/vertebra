@@ -18,12 +18,12 @@ from vertebra.agent.core.validation import require_positive_finite, require_posi
 from vertebra.agent.mcp.stdio_bridge import BridgeTokenSource, OidcTokenSource, StaticTokenSource
 from vertebra.agent.stdio import (
     RequestIdKey,
-    _default_stdout_writer,
-    _extract_request_key,
-    _normalize_request_id,
-    _oversized_frame_error_bytes,
-    _read_bounded_binary_line,
-    _read_bounded_text_line,
+    default_stdout_writer,
+    extract_request_key,
+    normalize_request_id,
+    oversized_frame_error_bytes,
+    read_bounded_binary_line,
+    read_bounded_text_line,
 )
 from vertebra.utils.concurrency import TaskGroup, move_on_after, run_async, run_sync, shield_cleanup
 from vertebra.utils.serializers import decode_json
@@ -52,7 +52,7 @@ class StdioACPTransport:
         max_message_bytes: int = 4_194_304,
     ) -> None:
         self._stdin = stdin
-        self._stdout = stdout if stdout is not None else _default_stdout_writer
+        self._stdout = stdout if stdout is not None else default_stdout_writer
         self._max_message_bytes = require_positive_int(max_message_bytes, "max_message_bytes")
         self._closed = False
 
@@ -78,7 +78,7 @@ class StdioACPTransport:
 
         while not self._closed:
             raw_line, truncated = await run_sync(
-                _read_bounded_binary_line,
+                read_bounded_binary_line,
                 sys.stdin.buffer,
                 self._max_message_bytes,
             )
@@ -243,7 +243,7 @@ async def _run_acp_bridge_async(
                 out_target.flush()
 
     async def emit_oversized_error() -> None:
-        await emit_stdout(_oversized_frame_error_bytes(max_message_bytes))
+        await emit_stdout(oversized_frame_error_bytes(max_message_bytes))
 
     async def forward_line(line: bytes) -> None:
         req_key = _extract_bridge_request_key(line)
@@ -271,7 +271,7 @@ async def _run_acp_bridge_async(
             else:
                 while True:
                     raw_line, truncated = await run_sync(
-                        _read_bounded_text_line,
+                        read_bounded_text_line,
                         in_stream,
                         max_message_bytes,
                     )
@@ -333,7 +333,7 @@ def _extract_bridge_request_key(frame: bytes) -> RequestIdKey | None:
     except (msgspec.DecodeError, ValueError):
         return None
     if isinstance(decoded, Mapping) and "method" in decoded:
-        return _extract_request_key(decoded)
+        return extract_request_key(decoded)
     return None
 
 
@@ -343,5 +343,5 @@ def _extract_response_key(frame: bytes) -> RequestIdKey | None:
     except (msgspec.DecodeError, ValueError):
         return None
     if isinstance(decoded, Mapping) and "method" not in decoded and ("result" in decoded or "error" in decoded):
-        return _normalize_request_id(decoded.get("id"))
+        return normalize_request_id(decoded.get("id"))
     return None

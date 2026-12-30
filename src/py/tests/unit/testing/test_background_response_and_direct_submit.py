@@ -23,29 +23,29 @@ from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware.pipeline import NextHandler
 from vertebra.framework.queues import BackgroundResponse, QueueConfig, QueuePlugin, task
 from vertebra.server.dispatch.batch import (
-    _compile_worker_middleware_pipeline,
-    _run_worker_middleware_request,
+    compile_worker_middleware_pipeline,
     dispatch_batch,
     partition_batch,
+    run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.responses import (
-    _DIRECT_SUBMIT_TYPES,
-    _await_async_item,
-    _dispatch_special_return,
-    _notify_direct_submit,
-    _submit_coerced,
-    _submit_with_before_send,
-)
 from vertebra.server.responses.background import (
-    _invoke_on_complete,
     _invoke_on_complete_async,
-    _notify_direct_submit_from_box,
-    _set_status_box,
+    invoke_on_complete,
+    notify_direct_submit,
+    notify_direct_submit_from_box,
+    set_status_box,
 )
-from vertebra.server.worker import Worker, _resolve_app_middlewares
+from vertebra.server.responses.coercion import (
+    await_async_item,
+    dispatch_special_return,
+    submit_coerced,
+    submit_with_before_send,
+)
+from vertebra.server.responses.media import DIRECT_SUBMIT_TYPES
+from vertebra.server.worker import Worker, resolve_app_middlewares
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
 
@@ -339,7 +339,7 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
 
     req = Request.from_parts("POST", "/jobs", request_id=101)
     ctx = ExceptionDispatchContext(before_send=(add_hook_header,))
-    await _await_async_item(
+    await await_async_item(
         async_handler(),
         101,
         req,
@@ -374,7 +374,7 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
         status_code=202,
         headers={"X-Override": "2"},
     )
-    _submit_coerced(bg_sync, 102, record_sync_submit, status_code=200)
+    submit_coerced(bg_sync, 102, record_sync_submit, status_code=200)
     assert sync_order == ["submit", "background"]
     assert len(submitted_sync) == 1
     assert submitted_sync[0].status == 202
@@ -397,7 +397,7 @@ async def test_live_responses_submits_before_executing_background_tasks() -> Non
         before_send_sync_order.append("background")
 
     req_bs = Request.from_parts("POST", "/jobs-sync", request_id=103)
-    _submit_with_before_send(
+    submit_with_before_send(
         BackgroundResponse(content={"step": 3}, background=sync_bg_after_bs, status_code=201),
         req_bs,
         103,
@@ -434,7 +434,7 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
         warnings.simplefilter("always", RuntimeWarning)
 
         req_tuple = Request.from_parts("POST", "/direct-tuple", request_id=201)
-        await _await_async_item(
+        await await_async_item(
             tuple_handler(),
             201,
             req_tuple,
@@ -445,7 +445,7 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
         )
 
         req_stream = Request.from_parts("GET", "/direct-stream", request_id=202)
-        await _await_async_item(
+        await await_async_item(
             stream_handler(),
             202,
             req_stream,
@@ -457,8 +457,8 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
         )
 
         req_sync_partial = Request.from_parts("POST", "/direct-partial", request_id=203)
-        partial_complete = functools.partial(_notify_direct_submit, ctx, req_sync_partial, 202)
-        _submit_coerced(
+        partial_complete = functools.partial(notify_direct_submit, ctx, req_sync_partial, 202)
+        submit_coerced(
             (202, [("x-kind", "partial")], b"accepted"),
             203,
             submitted.append,
@@ -636,7 +636,7 @@ async def test_background_response_submits_before_running_tasks() -> None:
         await asyncio.sleep(0)
         events.append("async_task")
 
-    sync_outcome = _dispatch_special_return(
+    sync_outcome = dispatch_special_return(
         BackgroundResponse(
             content={"mode": "sync"},
             background=sync_task,
@@ -652,7 +652,7 @@ async def test_background_response_submits_before_running_tasks() -> None:
     assert decode_json(submitted[0].body) == {"mode": "sync"}
     assert {k.lower(): v for k, v in submitted[0].headers}[b"x-fastpath"] == b"sync"
 
-    async_outcome = _dispatch_special_return(
+    async_outcome = dispatch_special_return(
         BackgroundResponse(
             content={"mode": "async"},
             background=async_task,
@@ -674,7 +674,7 @@ async def test_background_response_submits_before_running_tasks() -> None:
         def __init__(self, value: str) -> None:
             self.value = value
 
-    encoded_outcome = _dispatch_special_return(
+    encoded_outcome = dispatch_special_return(
         BackgroundResponse(
             content={"box": _Box("ok")},
             background=sync_task,
@@ -730,8 +730,8 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     app = Vertebra(route_handlers=[stacked], middleware=[app_mw])
     worker = Worker(app)
     compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
-    app_mws = _resolve_app_middlewares(app)
-    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+    app_mws = resolve_app_middlewares(app)
+    pipeline = compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
 
     hid = next(iter(compiled))
     submitted: list[Response] = []
@@ -742,7 +742,7 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
 
     with caplog.at_level(logging.ERROR, logger="vertebra.server.responses"):
         req = Request.from_parts("POST", "/stacked", request_id=501, handler_id=hid, app=app)
-        await _run_worker_middleware_request(pipeline, req, worker._exception_context, record_submit)
+        await run_worker_middleware_request(pipeline, req, worker._exception_context, record_submit)
 
     assert events == [
         "app_mw:before",
@@ -780,7 +780,7 @@ async def test_background_response_worker_app_and_route_middleware_runs_after_su
     batch_app = Vertebra(route_handlers=[batch_bg_handler], middleware=[app_mw])
     batch_worker = Worker(batch_app)
     batch_compiled = compile_handler_table(batch_app._handlers, exception_context=batch_worker._exception_context)
-    batch_mws = _resolve_app_middlewares(batch_app)
+    batch_mws = resolve_app_middlewares(batch_app)
     batch_hid = next(iter(batch_compiled))
 
     loop_pool = EventLoopPool(size=1, inline_single_loop=False)
@@ -839,7 +839,7 @@ async def test_background_response_route_middleware_without_app_middleware() -> 
         submitted.append(response)
 
     req = Request.from_parts("POST", "/route-only", request_id=601, app=app)
-    await _await_async_item(spec.invoker(req), 601, req, record_submit, None, status_code=spec.status_code)
+    await await_async_item(spec.invoker(req), 601, req, record_submit, None, status_code=spec.status_code)
 
     assert events == ["handler", "route_mw:after", "submit", "bg_work"]
     assert len(submitted) == 1
@@ -895,8 +895,8 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
 
     worker = Worker(app)
     compiled = compile_handler_table(app._handlers, exception_context=worker._exception_context)
-    app_mws = _resolve_app_middlewares(app)
-    pipeline = _compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
+    app_mws = resolve_app_middlewares(app)
+    pipeline = compile_worker_middleware_pipeline(app_mws, compiled, worker._exception_context, None)
     hid = next(iter(compiled))
     worker_submitted: list[Response] = []
     req = Request.from_parts(
@@ -908,7 +908,7 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
         client=("10.0.0.5", 44321),
         app=app,
     )
-    await _run_worker_middleware_request(pipeline, req, worker._exception_context, worker_submitted.append)
+    await run_worker_middleware_request(pipeline, req, worker._exception_context, worker_submitted.append)
     assert len(worker_submitted) == 1
     assert decode_json(worker_submitted[0].body) == {"seen": "203.0.113.42:https:public.example.com"}
     assert executed == [
@@ -926,7 +926,7 @@ async def test_background_response_preserved_when_proxy_headers_middleware_rebui
 )
 def test_direct_submit_types_include_topic_and_grpc_streams(direct_type: type[Any]) -> None:
     """Verify native direct-submit stream types are registered in ``_DIRECT_SUBMIT_TYPES``."""
-    assert direct_type in _DIRECT_SUBMIT_TYPES
+    assert direct_type in DIRECT_SUBMIT_TYPES
 
 
 async def test_async_test_client_special_return_forwards_updated_status_box_to_before_send() -> None:
@@ -971,8 +971,8 @@ async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_
     ctx_async = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(async_events),))
     req_async = Request.from_parts("GET", "/box-async", request_id=911)
     status_box = [200]
-    on_complete = functools.partial(_notify_direct_submit_from_box, ctx_async, req_async, status_box)
-    _set_status_box(status_box, 206)
+    on_complete = functools.partial(notify_direct_submit_from_box, ctx_async, req_async, status_box)
+    set_status_box(status_box, 206)
     await _invoke_on_complete_async(on_complete)
     assert async_events == [("on_direct_submit", 911, 206)]
 
@@ -981,11 +981,11 @@ async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_
     ctx_sync = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(sync_events, done=sync_done),))
     req_sync = Request.from_parts("GET", "/box-sync", request_id=912)
     sync_box = [200]
-    sync_complete = functools.partial(_notify_direct_submit_from_box, ctx_sync, req_sync, sync_box)
-    _set_status_box(sync_box, 502)
+    sync_complete = functools.partial(notify_direct_submit_from_box, ctx_sync, req_sync, sync_box)
+    set_status_box(sync_box, 502)
     pool = EventLoopPool(size=1, inline_single_loop=False)
     try:
-        _invoke_on_complete(sync_complete, scheduler=pool)
+        invoke_on_complete(sync_complete, scheduler=pool)
         assert sync_done.wait(timeout=5.0)
     finally:
         pool.stop()

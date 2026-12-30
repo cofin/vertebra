@@ -4,54 +4,54 @@ import ast
 
 from vertebra.cli._convert.models import (
     ConversionDiagnostic,
+    CustomClassInfo,
     DiagnosticSeverity,
+    DiagSpec,
+    DTOClassInfo,
+    DTOConfigSpec,
     FileConversionResult,
-    _CustomClassInfo,
-    _DiagSpec,
-    _DTOClassInfo,
-    _DTOConfigSpec,
-    _ImportBinding,
-    _ModelClassInfo,
-    _SourceIndex,
-    _TextEdit,
+    ImportBinding,
+    ModelClassInfo,
+    SourceIndex,
+    TextEdit,
 )
 from vertebra.cli._convert.rules import (
-    _BODY_ROUTE_DECORATOR_NAMES,
-    _CONTROLLER_HANDLED_ATTRS,
-    _CONVERTED_IMPORT_SENTINEL,
-    _HOOK_KW_NAMES,
-    _KW_DIAGNOSTICS,
-    _PARAM_LOCATION_TO_CLASS,
-    _RESERVED_PARAM_SUGGESTIONS,
-    _ROUTE_DECORATOR_NAMES,
-    _TEMPLATE_WARNING_ENGINES,
-    _WEBSOCKET_SYMBOLS,
-    _classify_import_symbol,
-    _is_tracked_source_module,
-    _match_module_diagnostic,
+    BODY_ROUTE_DECORATOR_NAMES,
+    CONTROLLER_HANDLED_ATTRS,
+    CONVERTED_IMPORT_SENTINEL,
+    HOOK_KW_NAMES,
+    KW_DIAGNOSTICS,
+    PARAM_LOCATION_TO_CLASS,
+    RESERVED_PARAM_SUGGESTIONS,
+    ROUTE_DECORATOR_NAMES,
+    TEMPLATE_WARNING_ENGINES,
+    WEBSOCKET_SYMBOLS,
+    classify_import_symbol,
+    is_tracked_source_module,
+    match_module_diagnostic,
 )
 from vertebra.cli._convert.visitors import (
-    _annotation_mentions_any,
-    _annotation_skips_request_body,
-    _apply_edits,
-    _build_diff,
-    _build_parent_map,
-    _collect_args_with_defaults,
-    _decorator_has_kwarg,
-    _extract_class_fields,
-    _extract_dto_config,
-    _extract_simple_name,
-    _find_enclosing_stmt,
-    _find_helpers_insertion_offset,
-    _find_import_insertion_offset,
-    _format_import_from,
-    _format_struct_field,
-    _is_explicit_param_or_di_call,
-    _ReferenceRenameVisitor,
-    _rewrite_call_kwarg_edits,
-    _route_decorator_accepts_body,
-    _StateAttributeVisitor,
-    _string_annotation_skips_request_body,
+    ReferenceRenameVisitor,
+    StateAttributeVisitor,
+    annotation_mentions_any,
+    annotation_skips_request_body,
+    apply_edits,
+    build_diff,
+    build_parent_map,
+    collect_args_with_defaults,
+    decorator_has_kwarg,
+    extract_class_fields,
+    extract_dto_config,
+    extract_simple_name,
+    find_enclosing_stmt,
+    find_helpers_insertion_offset,
+    find_import_insertion_offset,
+    format_import_from,
+    format_struct_field,
+    is_explicit_param_or_di_call,
+    rewrite_call_kwarg_edits,
+    route_decorator_accepts_body,
+    string_annotation_skips_request_body,
 )
 
 __all__ = ("convert_source",)
@@ -363,7 +363,7 @@ def convert_source(
                 diagnostics=(*diagnostics, diag),
             )
 
-    diff = _build_diff(source, new_source, path) if include_diff and changed else ""
+    diff = build_diff(source, new_source, path) if include_diff and changed else ""
     result = FileConversionResult(
         path=path,
         changed=changed,
@@ -430,14 +430,14 @@ class _LitestarConverter:
     )
 
     def __init__(self, *, source: str, tree: ast.Module, path: str) -> None:
-        self._index = _SourceIndex(source)
+        self._index = SourceIndex(source)
         self._tree = tree
         self._path = path
         self._diagnostics: list[ConversionDiagnostic] = []
         self._diag_keys: set[tuple[int, int, str, str]] = set()
-        self._edits: list[_TextEdit] = []
+        self._edits: list[TextEdit] = []
 
-        self._bindings: dict[str, _ImportBinding] = {}
+        self._bindings: dict[str, ImportBinding] = {}
         self._litestar_module_aliases: dict[str, str] = {}
         self._top_level_imports: set[int] = {id(node) for node in tree.body if isinstance(node, ast.ImportFrom)}
         self._existing_vertebra_names: set[str] = set()
@@ -451,12 +451,12 @@ class _LitestarConverter:
         self._existing_plain_imports: set[str] = set()
 
         self._parent_map: dict[int, ast.AST] = {}
-        self._model_classes: dict[str, _ModelClassInfo] = {}
-        self._dto_classes: dict[str, _DTOClassInfo] = {}
+        self._model_classes: dict[str, ModelClassInfo] = {}
+        self._dto_classes: dict[str, DTOClassInfo] = {}
         self._external_dto_classes: set[str] = set()
         self._abstract_dto_classes: dict[str, ast.ClassDef] = {}
-        self._custom_request_classes: dict[str, _CustomClassInfo] = {}
-        self._custom_response_classes: dict[str, _CustomClassInfo] = {}
+        self._custom_request_classes: dict[str, CustomClassInfo] = {}
+        self._custom_response_classes: dict[str, CustomClassInfo] = {}
         self._controller_dto_by_func: dict[int, str] = {}
         self._dto_data_dto_names: set[str] = set()
         self._template_config_vars: dict[str, ast.Call] = {}
@@ -494,7 +494,7 @@ class _LitestarConverter:
         self._phase_build_import_edits()
         self._phase_emit_helpers()
 
-        new_source, applied = _apply_edits(self._index.source, self._edits)
+        new_source, applied = apply_edits(self._index.source, self._edits)
         sorted_diags = sorted(
             self._diagnostics,
             key=lambda diag: (diag.line, diag.column, diag.code, diag.message),
@@ -528,7 +528,7 @@ class _LitestarConverter:
             )
         )
 
-    def _emit_spec(self, node: ast.AST, spec: _DiagSpec) -> None:
+    def _emit_spec(self, node: ast.AST, spec: DiagSpec) -> None:
         self._emit_diag(
             node,
             code=spec.code,
@@ -552,7 +552,7 @@ class _LitestarConverter:
                 self._existing_plain_imports.add(mod)
             if mod == "litestar" or mod.startswith("litestar."):
                 self._litestar_module_aliases[local] = mod
-                spec = _match_module_diagnostic(mod)
+                spec = match_module_diagnostic(mod)
                 if spec is not None:
                     self._emit_spec(node, spec)
 
@@ -594,7 +594,7 @@ class _LitestarConverter:
                 self._existing_vertebra_names.add(alias.asname or alias.name)
             return
 
-        if not _is_tracked_source_module(module):
+        if not is_tracked_source_module(module):
             return
 
         self._deferred_import_nodes.append(node)
@@ -602,8 +602,8 @@ class _LitestarConverter:
             if alias.name == "*":
                 continue
             local_name = alias.asname or alias.name
-            rule, _ = _classify_import_symbol(module, alias.name)
-            self._bindings[local_name] = _ImportBinding(
+            rule, _ = classify_import_symbol(module, alias.name)
+            self._bindings[local_name] = ImportBinding(
                 local_name=local_name,
                 source_module=module,
                 original_name=alias.name,
@@ -627,7 +627,7 @@ class _LitestarConverter:
         return False
 
     def _phase_analyze_definitions(self) -> None:
-        self._parent_map = _build_parent_map(self._tree)
+        self._parent_map = build_parent_map(self._tree)
 
         for node in ast.walk(self._tree):
             if (
@@ -646,9 +646,9 @@ class _LitestarConverter:
             if not isinstance(node, ast.ClassDef):
                 continue
 
-            self._model_classes[node.name] = _ModelClassInfo(
+            self._model_classes[node.name] = ModelClassInfo(
                 name=node.name,
-                fields=_extract_class_fields(node, self._index),
+                fields=extract_class_fields(node, self._index),
             )
 
             dto_registered = False
@@ -663,9 +663,9 @@ class _LitestarConverter:
                         if self._is_bound_symbol(base.value, {"MsgspecDTO"}, ("litestar.dto",))
                         else "DataclassDTO"
                     )
-                    model_name = _extract_simple_name(base.slice)
+                    model_name = extract_simple_name(base.slice)
                     cfg_spec, cfg_stmt = self._extract_dto_class_config(node)
-                    self._dto_classes[node.name] = _DTOClassInfo(
+                    self._dto_classes[node.name] = DTOClassInfo(
                         name=node.name,
                         base_kind=base_kind,
                         model_name=model_name,
@@ -687,7 +687,7 @@ class _LitestarConverter:
 
             for base in node.bases:
                 if self._is_bound_symbol(base, {"Request"}, ("litestar", "litestar.connection")):
-                    self._custom_request_classes[node.name] = _CustomClassInfo(
+                    self._custom_request_classes[node.name] = CustomClassInfo(
                         name=node.name,
                         kind="request",
                         node=node,
@@ -696,7 +696,7 @@ class _LitestarConverter:
                     )
                     break
                 if self._is_bound_symbol(base, {"Response"}, ("litestar", "litestar.response")):
-                    self._custom_response_classes[node.name] = _CustomClassInfo(
+                    self._custom_response_classes[node.name] = CustomClassInfo(
                         name=node.name,
                         kind="response",
                         node=node,
@@ -718,7 +718,7 @@ class _LitestarConverter:
             if dto_info.model_name not in self._model_classes or dto_info.config.dynamic:
                 self._external_dto_classes.add(dto_name)
 
-    def _extract_dto_class_config(self, node: ast.ClassDef) -> tuple[_DTOConfigSpec, ast.stmt | None]:
+    def _extract_dto_class_config(self, node: ast.ClassDef) -> tuple[DTOConfigSpec, ast.stmt | None]:
         for stmt in node.body:
             val: ast.expr | None = None
             target_id: str | None = None
@@ -733,8 +733,8 @@ class _LitestarConverter:
                 and isinstance(val, ast.Call)
                 and self._is_bound_symbol(val.func, {"DTOConfig"}, ("litestar.dto",))
             ):
-                return _extract_dto_config(val, self._index), stmt
-        return _extract_dto_config(ast.Call(func=ast.Name(id="DTOConfig"), args=[], keywords=[]), self._index), None
+                return extract_dto_config(val, self._index), stmt
+        return extract_dto_config(ast.Call(func=ast.Name(id="DTOConfig"), args=[], keywords=[]), self._index), None
 
     def _find_controller_dto_attr(self, node: ast.ClassDef) -> str | None:
         for stmt in node.body:
@@ -815,11 +815,11 @@ class _LitestarConverter:
             self._rewrite_template_call(node)
             return
 
-        if binding.original_name in ("Litestar", "Router") or binding.original_name in _ROUTE_DECORATOR_NAMES:
+        if binding.original_name in ("Litestar", "Router") or binding.original_name in ROUTE_DECORATOR_NAMES:
             self._rewrite_layer_call(node)
 
     def _inspect_module_attr_call(self, node: ast.Call, module: str, attr: str) -> None:
-        if attr in ("Litestar", "Router") or attr in _ROUTE_DECORATOR_NAMES:
+        if attr in ("Litestar", "Router") or attr in ROUTE_DECORATOR_NAMES:
             self._rewrite_layer_call(node)
         elif attr == "ResponseCacheConfig" and module in (
             "litestar",
@@ -832,7 +832,7 @@ class _LitestarConverter:
                 self._rewrite_template_config_call(node)
         elif attr == "Template" and (module == "litestar.response" or module.startswith("litestar.response.")):
             self._rewrite_template_call(node)
-        if module == "litestar" and attr in _WEBSOCKET_SYMBOLS:
+        if module == "litestar" and attr in WEBSOCKET_SYMBOLS:
             self._emit_diag(
                 node,
                 code="VTB306",
@@ -848,7 +848,7 @@ class _LitestarConverter:
             param_name = _RESPONSE_CACHE_POSITIONAL_PARAMS[idx]
             start, end = self._index.span(arg)
             self._edits.append(
-                _TextEdit(
+                TextEdit(
                     start=start,
                     end=end,
                     replacement=f"{param_name}={self._index.slice_node(arg)}",
@@ -868,8 +868,8 @@ class _LitestarConverter:
                 parts.append(f"**{self._index.slice_node(kw.value)}")
                 continue
             if kw.arg == "engine":
-                engine_name = _extract_simple_name(kw.value.func if isinstance(kw.value, ast.Call) else kw.value)
-                if engine_name in _TEMPLATE_WARNING_ENGINES:
+                engine_name = extract_simple_name(kw.value.func if isinstance(kw.value, ast.Call) else kw.value)
+                if engine_name in TEMPLATE_WARNING_ENGINES:
                     has_warning_engine = True
                     self._emit_diag(
                         kw,
@@ -914,12 +914,12 @@ class _LitestarConverter:
         self._needed_jinja_import = True
         self._needed_typing_any = True
         start, end = self._index.span(node)
-        self._edits.append(_TextEdit(start=start, end=end, replacement=f"_vtb_configure_templates({args_str})"))
+        self._edits.append(TextEdit(start=start, end=end, replacement=f"_vtb_configure_templates({args_str})"))
 
     def _rewrite_template_call(self, node: ast.Call) -> None:
         self._handled_name_nodes.add(id(node.func))
         func_start, func_end = self._index.span(node.func)
-        self._edits.append(_TextEdit(start=func_start, end=func_end, replacement="_vtb_render_template"))
+        self._edits.append(TextEdit(start=func_start, end=func_end, replacement="_vtb_render_template"))
         self._needed_render_template = True
         self._needed_jinja_import = True
         self._needed_native_symbols.add("Response")
@@ -944,7 +944,7 @@ class _LitestarConverter:
         for kw in node.keywords:
             if kw.arg is None:
                 continue
-            if kw.arg in _HOOK_KW_NAMES:
+            if kw.arg in HOOK_KW_NAMES:
                 remove_kws.add(kw.arg)
                 if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
                     hooks[kw.arg] = self._index.slice_node(kw.value)
@@ -989,7 +989,7 @@ class _LitestarConverter:
                 self._handle_template_config_kw(node, kw)
                 continue
 
-            spec = _KW_DIAGNOSTICS.get(kw.arg)
+            spec = KW_DIAGNOSTICS.get(kw.arg)
             if spec is not None:
                 self._emit_spec(kw, spec)
 
@@ -1004,7 +1004,7 @@ class _LitestarConverter:
 
         if remove_kws or replace_kws or append_list_kws or append_dict_kws:
             self._edits.extend(
-                _rewrite_call_kwarg_edits(
+                rewrite_call_kwarg_edits(
                     node,
                     self._index,
                     remove_kws=remove_kws,
@@ -1130,12 +1130,12 @@ class _LitestarConverter:
             self._needed_configure_templates = True
             self._needed_jinja_import = True
             self._needed_typing_any = True
-            enclosing = _find_enclosing_stmt(app_call, self._parent_map)
+            enclosing = find_enclosing_stmt(app_call, self._parent_map)
             if enclosing is not None:
                 stmt_start = self._index.offset(enclosing.lineno, 0)
                 indent = self._index.line_indent(enclosing.lineno)
                 self._edits.append(
-                    _TextEdit(
+                    TextEdit(
                         start=stmt_start,
                         end=stmt_start,
                         replacement=f"{indent}_vtb_configure_templates({args_str})\n",
@@ -1152,7 +1152,7 @@ class _LitestarConverter:
             suggestion="Configure `jinja2.Environment` directly and return `Response(..., media_type='text/html')`.",
         )
 
-    def _rewrite_provide_call(self, node: ast.Call, binding: _ImportBinding) -> None:
+    def _rewrite_provide_call(self, node: ast.Call, binding: ImportBinding) -> None:
         self._handled_name_nodes.add(id(node.func))
         target_callee = binding.local_name if binding.aliased else "Provider"
 
@@ -1195,7 +1195,7 @@ class _LitestarConverter:
         if scope_literal is None:
             if not binding.aliased and isinstance(node.func, ast.Name):
                 func_start, func_end = self._index.span(node.func)
-                self._edits.append(_TextEdit(start=func_start, end=func_end, replacement=target_callee))
+                self._edits.append(TextEdit(start=func_start, end=func_end, replacement=target_callee))
             return
 
         parts: list[str] = [self._index.slice_node(arg) for arg in node.args]
@@ -1214,13 +1214,13 @@ class _LitestarConverter:
                 parts.append(f"{kw.arg}={self._index.slice_node(kw.value)}")
 
         start, end = self._index.span(node)
-        self._edits.append(_TextEdit(start=start, end=end, replacement=f"{target_callee}({', '.join(parts)})"))
+        self._edits.append(TextEdit(start=start, end=end, replacement=f"{target_callee}({', '.join(parts)})"))
 
     def _rewrite_parameter_call(self, node: ast.Call) -> None:
         self._parameter_call_count += 1
         self._handled_name_nodes.add(id(node.func))
 
-        location_kws = [kw for kw in node.keywords if kw.arg in _PARAM_LOCATION_TO_CLASS]
+        location_kws = [kw for kw in node.keywords if kw.arg in PARAM_LOCATION_TO_CLASS]
         if len(location_kws) != 1:
             self._has_unconverted_parameter_call = True
             if not location_kws:
@@ -1245,7 +1245,7 @@ class _LitestarConverter:
         if loc_kw.arg is None:
             self._has_unconverted_parameter_call = True
             return
-        target_class = _PARAM_LOCATION_TO_CLASS[loc_kw.arg]
+        target_class = PARAM_LOCATION_TO_CLASS[loc_kw.arg]
         self._needed_param_classes.add(target_class)
 
         parts: list[str] = [self._index.slice_node(loc_kw.value)]
@@ -1259,7 +1259,7 @@ class _LitestarConverter:
                 parts.append(f"{kw.arg}={self._index.slice_node(kw.value)}")
 
         start, end = self._index.span(node)
-        self._edits.append(_TextEdit(start=start, end=end, replacement=f"{target_class}({', '.join(parts)})"))
+        self._edits.append(TextEdit(start=start, end=end, replacement=f"{target_class}({', '.join(parts)})"))
 
     def _inspect_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         route_methods = self._extract_route_decorator_methods(node)
@@ -1278,11 +1278,11 @@ class _LitestarConverter:
         for dec in node.decorator_list:
             callee = dec.func if isinstance(dec, ast.Call) else dec
             binding = self._resolve_call_binding(callee)
-            if binding is not None and binding.original_name in _ROUTE_DECORATOR_NAMES:
+            if binding is not None and binding.original_name in ROUTE_DECORATOR_NAMES:
                 matched.append((binding.original_name, dec))
                 continue
             attr_info = self._resolve_module_attr_call(callee)
-            if attr_info is not None and attr_info[1] in _ROUTE_DECORATOR_NAMES:
+            if attr_info is not None and attr_info[1] in ROUTE_DECORATOR_NAMES:
                 matched.append((attr_info[1], dec))
         return matched
 
@@ -1305,7 +1305,7 @@ class _LitestarConverter:
         ):
             start, end = self._index.span(returns)
             self._handled_name_nodes.add(id(returns))
-            self._edits.append(_TextEdit(start=start, end=end, replacement="Response"))
+            self._edits.append(TextEdit(start=start, end=end, replacement="Response"))
             self._needed_native_symbols.add("Response")
             return
         if isinstance(returns, ast.Constant) and isinstance(returns.value, str):
@@ -1322,7 +1322,7 @@ class _LitestarConverter:
                 start, end = self._index.span(returns)
                 orig = self._index.slice_node(returns)
                 quote = orig[0] if orig and orig[0] in ("'", '"') else '"'
-                self._edits.append(_TextEdit(start=start, end=end, replacement=f"{quote}Response{quote}"))
+                self._edits.append(TextEdit(start=start, end=end, replacement=f"{quote}Response{quote}"))
                 self._needed_native_symbols.add("Response")
 
     def _inspect_route_handler(
@@ -1332,12 +1332,12 @@ class _LitestarConverter:
     ) -> None:
         has_body_method = False
         for method_name, dec in route_decorators:
-            if method_name in _BODY_ROUTE_DECORATOR_NAMES or (
-                method_name == "route" and _route_decorator_accepts_body(dec)
+            if method_name in BODY_ROUTE_DECORATOR_NAMES or (
+                method_name == "route" and route_decorator_accepts_body(dec)
             ):
                 has_body_method = True
 
-            if method_name == "post" and not _decorator_has_kwarg(dec, "status_code"):
+            if method_name == "post" and not decorator_has_kwarg(dec, "status_code"):
                 self._emit_diag(
                     dec,
                     code="VTB101",
@@ -1345,7 +1345,7 @@ class _LitestarConverter:
                     message="`@post(...)` defaults to HTTP 201 in Litestar but HTTP 200 in Vertebra.",
                     suggestion="Pass `status_code=201` explicitly if 201 Created is expected.",
                 )
-            elif method_name == "delete" and not _decorator_has_kwarg(dec, "status_code"):
+            elif method_name == "delete" and not decorator_has_kwarg(dec, "status_code"):
                 self._emit_diag(
                     dec,
                     code="VTB102",
@@ -1358,15 +1358,15 @@ class _LitestarConverter:
             self._rewrite_template_return_annotation(node.returns)
 
         handler_dto_name = self._find_handler_dto_name(node, route_decorators)
-        all_args = _collect_args_with_defaults(node.args)
+        all_args = collect_args_with_defaults(node.args)
         for arg, default_node in all_args:
-            if arg.annotation is None and arg.arg in _RESERVED_PARAM_SUGGESTIONS:
+            if arg.annotation is None and arg.arg in RESERVED_PARAM_SUGGESTIONS:
                 self._emit_diag(
                     arg,
                     code="VTB208",
                     severity="warning",
                     message=f"Unannotated reserved parameter `{arg.arg}` is not injected by name in Vertebra.",
-                    suggestion=_RESERVED_PARAM_SUGGESTIONS[arg.arg],
+                    suggestion=RESERVED_PARAM_SUGGESTIONS[arg.arg],
                 )
             if arg.annotation is not None and self._maybe_rewrite_custom_request_param(arg.annotation):
                 continue
@@ -1393,7 +1393,7 @@ class _LitestarConverter:
             replacement = repr(f"TypeDependency[{target_name}]")
         else:
             replacement = f"TypeDependency[{target_name}]"
-        self._edits.append(_TextEdit(start=start, end=end, replacement=replacement))
+        self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
         self._needed_vertebra_symbols.add("TypeDependency")
         return True
 
@@ -1409,7 +1409,7 @@ class _LitestarConverter:
             and self._is_bound_symbol(annotation.value, {"DTOData"}, ("litestar.dto",))
         ):
             return False
-        inner_name = _extract_simple_name(annotation.slice)
+        inner_name = extract_simple_name(annotation.slice)
         target_type: str | None = None
         if handler_dto_name is not None and handler_dto_name in self._dto_classes:
             dto_info = self._dto_classes[handler_dto_name]
@@ -1423,7 +1423,7 @@ class _LitestarConverter:
             self._needed_typing_any = True
 
         start, end = self._index.span(annotation)
-        self._edits.append(_TextEdit(start=start, end=end, replacement=f"RequestBody[{target_type}]"))
+        self._edits.append(TextEdit(start=start, end=end, replacement=f"RequestBody[{target_type}]"))
         self._needed_vertebra_symbols.add("RequestBody")
         return True
 
@@ -1444,16 +1444,16 @@ class _LitestarConverter:
         default_node: ast.expr | None,
         handler_dto_name: str | None = None,
     ) -> None:
-        if default_node is not None and _is_explicit_param_or_di_call(default_node):
+        if default_node is not None and is_explicit_param_or_di_call(default_node):
             return
-        if _annotation_skips_request_body(annotation):
+        if annotation_skips_request_body(annotation):
             return
 
         start, end = self._index.span(annotation)
         original = self._index.slice_node(annotation)
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
             inner = annotation.value.strip()
-            if _string_annotation_skips_request_body(inner):
+            if string_annotation_skips_request_body(inner):
                 return
             if handler_dto_name is not None and handler_dto_name in self._dto_classes:
                 dto_info = self._dto_classes[handler_dto_name]
@@ -1480,7 +1480,7 @@ class _LitestarConverter:
                     inner = handler_dto_name
             replacement = f"RequestBody[{inner}]"
 
-        self._edits.append(_TextEdit(start=start, end=end, replacement=replacement))
+        self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
         self._needed_vertebra_symbols.add("RequestBody")
 
     def _find_state_annotated_params(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -1494,8 +1494,8 @@ class _LitestarConverter:
             return set()
 
         matched: set[str] = set()
-        for arg, _ in _collect_args_with_defaults(node.args):
-            if arg.annotation is not None and _annotation_mentions_any(arg.annotation, state_local_names):
+        for arg, _ in collect_args_with_defaults(node.args):
+            if arg.annotation is not None and annotation_mentions_any(arg.annotation, state_local_names):
                 matched.add(arg.arg)
         return matched
 
@@ -1504,7 +1504,7 @@ class _LitestarConverter:
         func_node: ast.FunctionDef | ast.AsyncFunctionDef,
         state_params: set[str],
     ) -> None:
-        visitor = _StateAttributeVisitor(state_params)
+        visitor = StateAttributeVisitor(state_params)
         for stmt in func_node.body:
             visitor.visit(stmt)
         for attr_node, param_name, attr_name in visitor.hits:
@@ -1553,11 +1553,11 @@ class _LitestarConverter:
                 existing_deps_stmt = stmt
                 existing_deps_val = val
                 continue
-            if target_name not in _CONTROLLER_HANDLED_ATTRS:
+            if target_name not in CONTROLLER_HANDLED_ATTRS:
                 continue
 
             handled_stmts.append((target_name, stmt))
-            if target_name in _HOOK_KW_NAMES:
+            if target_name in HOOK_KW_NAMES:
                 if val is not None and not (isinstance(val, ast.Constant) and val.value is None):
                     hooks[target_name] = self._index.slice_node(val)
                     if target_name == "after_response":
@@ -1627,36 +1627,36 @@ class _LitestarConverter:
             line_start = self._index.offset(stmt.lineno, 0)
             line_end = self._index.line_end_offset(stmt.end_lineno or stmt.lineno)
             if id(stmt) in replaced_stmts:
-                self._edits.append(_TextEdit(start=line_start, end=line_end, replacement=replaced_stmts[id(stmt)]))
+                self._edits.append(TextEdit(start=line_start, end=line_end, replacement=replaced_stmts[id(stmt)]))
             elif body_would_be_empty and idx == len(handled_stmts) - 1 and remaining_unreplaced:
                 indent = self._index.line_indent(stmt.lineno)
-                self._edits.append(_TextEdit(start=line_start, end=line_end, replacement=f"{indent}pass\n"))
+                self._edits.append(TextEdit(start=line_start, end=line_end, replacement=f"{indent}pass\n"))
             else:
-                self._edits.append(_TextEdit(start=line_start, end=line_end, replacement=""))
+                self._edits.append(TextEdit(start=line_start, end=line_end, replacement=""))
 
     def _append_controller_list_attr(self, val: ast.expr, items: list[str]) -> None:
         if isinstance(val, ast.List):
             start, end = self._index.span(val)
             close_pos = end - 1
             if not val.elts:
-                self._edits.append(_TextEdit(start=start + 1, end=close_pos, replacement=", ".join(items)))
+                self._edits.append(TextEdit(start=start + 1, end=close_pos, replacement=", ".join(items)))
                 return
             last_end = self._index.span(val.elts[-1])[1]
-            self._edits.append(_TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}"))
+            self._edits.append(TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}"))
             return
         if isinstance(val, ast.Tuple):
             start, end = self._index.span(val)
             close_pos = end - 1
             if not val.elts:
                 body = f"{items[0]}," if len(items) == 1 else ", ".join(items)
-                self._edits.append(_TextEdit(start=start + 1, end=close_pos, replacement=body))
+                self._edits.append(TextEdit(start=start + 1, end=close_pos, replacement=body))
                 return
             last_end = self._index.span(val.elts[-1])[1]
-            self._edits.append(_TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}"))
+            self._edits.append(TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(items)}"))
             return
         start, end = self._index.span(val)
         self._edits.append(
-            _TextEdit(start=start, end=end, replacement=f"[*{self._index.slice_node(val)}, {', '.join(items)}]")
+            TextEdit(start=start, end=end, replacement=f"[*{self._index.slice_node(val)}, {', '.join(items)}]")
         )
 
     def _append_controller_dict_attr(self, val: ast.expr, entries: list[str]) -> None:
@@ -1664,14 +1664,14 @@ class _LitestarConverter:
             start, end = self._index.span(val)
             close_pos = end - 1
             if not val.values:
-                self._edits.append(_TextEdit(start=start + 1, end=close_pos, replacement=", ".join(entries)))
+                self._edits.append(TextEdit(start=start + 1, end=close_pos, replacement=", ".join(entries)))
                 return
             last_end = self._index.span(val.values[-1])[1]
-            self._edits.append(_TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(entries)}"))
+            self._edits.append(TextEdit(start=last_end, end=close_pos, replacement=f", {', '.join(entries)}"))
             return
         start, end = self._index.span(val)
         self._edits.append(
-            _TextEdit(start=start, end=end, replacement=f"{{**{self._index.slice_node(val)}, {', '.join(entries)}}}")
+            TextEdit(start=start, end=end, replacement=f"{{**{self._index.slice_node(val)}, {', '.join(entries)}}}")
         )
 
     def _phase_rewrite_definitions(self) -> None:
@@ -1693,7 +1693,7 @@ class _LitestarConverter:
         for resp_info in self._custom_response_classes.values():
             self._rewrite_custom_response_class(resp_info)
 
-    def _rewrite_dto_class(self, info: _DTOClassInfo) -> None:
+    def _rewrite_dto_class(self, info: DTOClassInfo) -> None:
         indent = self._index.line_indent(info.node.lineno)
         cls_start, cls_end = self._index.span(info.node)
         model_info = self._model_classes.get(info.model_name) if info.model_name is not None else None
@@ -1722,9 +1722,7 @@ class _LitestarConverter:
                 spec_args.append("forbid_unknown_fields=True")
 
             self._edits.append(
-                _TextEdit(
-                    start=cls_start, end=cls_end, replacement=f"{info.name} = _VtbDtoSpec({', '.join(spec_args)})"
-                )
+                TextEdit(start=cls_start, end=cls_end, replacement=f"{info.name} = _VtbDtoSpec({', '.join(spec_args)})")
             )
             return
 
@@ -1758,7 +1756,7 @@ class _LitestarConverter:
                 continue
             if field.name in exclude_set:
                 continue
-            rendered_field = _format_struct_field(
+            rendered_field = format_struct_field(
                 field,
                 rename_to=rename_map.get(field.name),
                 partial=info.config.partial,
@@ -1786,12 +1784,12 @@ class _LitestarConverter:
         if not body_lines:
             body_lines.append(f"{body_indent}pass")
 
-        self._edits.append(_TextEdit(start=cls_start, end=cls_end, replacement=f"{header}\n" + "\n".join(body_lines)))
+        self._edits.append(TextEdit(start=cls_start, end=cls_end, replacement=f"{header}\n" + "\n".join(body_lines)))
 
-    def _rewrite_custom_request_class(self, info: _CustomClassInfo) -> None:
+    def _rewrite_custom_request_class(self, info: CustomClassInfo) -> None:
         base_start, base_end = self._index.span(info.base_node)
         self._handled_name_nodes.add(id(info.base_node))
-        self._edits.append(_TextEdit(start=base_start, end=base_end, replacement="_VtbRequestWrapper"))
+        self._edits.append(TextEdit(start=base_start, end=base_end, replacement="_VtbRequestWrapper"))
 
         self._needed_request_wrapper = True
         self._needed_native_symbols.add("Request")
@@ -1803,7 +1801,7 @@ class _LitestarConverter:
             f"\n{indent}def _provide_{info.name}(request: Request) -> {info.name}:\n"
             f"{indent}    return {info.name}(request)\n"
         )
-        self._edits.append(_TextEdit(start=insert_pos, end=insert_pos, replacement=provider_fn))
+        self._edits.append(TextEdit(start=insert_pos, end=insert_pos, replacement=provider_fn))
 
         if info.has_complex_overrides:
             self._emit_diag(
@@ -1814,10 +1812,10 @@ class _LitestarConverter:
                 suggestion="Access native properties via `self._request` or inject dependencies via `Provider`.",
             )
 
-    def _rewrite_custom_response_class(self, info: _CustomClassInfo) -> None:
+    def _rewrite_custom_response_class(self, info: CustomClassInfo) -> None:
         base_start, base_end = self._index.span(info.base_node)
         self._handled_name_nodes.add(id(info.base_node))
-        self._edits.append(_TextEdit(start=base_start, end=base_end, replacement="_VtbResponseBase"))
+        self._edits.append(TextEdit(start=base_start, end=base_end, replacement="_VtbResponseBase"))
 
         self._needed_response_base = True
         self._needed_native_symbols.add("Response")
@@ -1845,16 +1843,16 @@ class _LitestarConverter:
         if not rename_map:
             return
 
-        visitor = _ReferenceRenameVisitor(rename_map, self._handled_name_nodes)
+        visitor = ReferenceRenameVisitor(rename_map, self._handled_name_nodes)
         visitor.visit(self._tree)
         for name_node, replacement in visitor.name_edits:
             start, end = self._index.span(name_node)
-            self._edits.append(_TextEdit(start=start, end=end, replacement=replacement))
+            self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
         for const_node, replacement in visitor.string_annotation_edits:
             start, end = self._index.span(const_node)
             original = self._index.slice_node(const_node)
             quote = original[0] if original and original[0] in ("'", '"') else '"'
-            self._edits.append(_TextEdit(start=start, end=end, replacement=f"{quote}{replacement}{quote}"))
+            self._edits.append(TextEdit(start=start, end=end, replacement=f"{quote}{replacement}{quote}"))
 
     def _phase_build_import_edits(self) -> None:
         if self._needed_msgspec_import:
@@ -1896,12 +1894,12 @@ class _LitestarConverter:
                     self._handle_parameter_import_alias(node, alias, grouped, kept_original)
                     continue
 
-                rule, diag_spec = _classify_import_symbol(module, alias.name)
+                rule, diag_spec = classify_import_symbol(module, alias.name)
                 if diag_spec is not None:
                     self._emit_spec(node, diag_spec)
 
                 if rule is not None:
-                    if rule.module == _CONVERTED_IMPORT_SENTINEL:
+                    if rule.module == CONVERTED_IMPORT_SENTINEL:
                         continue
                     dest_name = rule.target_name or alias.name
                     grouped.setdefault(rule.module, []).append((dest_name, alias.asname))
@@ -1924,7 +1922,7 @@ class _LitestarConverter:
             new_lines: list[str] = []
             for target_mod in sorted(grouped):
                 new_lines.append(
-                    _format_import_from(
+                    format_import_from(
                         target_mod,
                         grouped[target_mod],
                         indent,
@@ -1933,7 +1931,7 @@ class _LitestarConverter:
                 )
             if kept_original:
                 new_lines.append(
-                    _format_import_from(
+                    format_import_from(
                         module,
                         kept_original,
                         indent,
@@ -1948,10 +1946,10 @@ class _LitestarConverter:
                 line_start = self._index.offset(node.lineno, 0)
                 line_end = self._index.line_end_offset(node.end_lineno or node.lineno)
                 if start - line_start == len(indent) and self._index.source[end:line_end].strip() == "":
-                    self._edits.append(_TextEdit(start=line_start, end=line_end, replacement=""))
+                    self._edits.append(TextEdit(start=line_start, end=line_end, replacement=""))
                     continue
             if replacement != original_text:
-                self._edits.append(_TextEdit(start=start, end=end, replacement=replacement))
+                self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
 
         extra_import_lines: list[str] = [f"import {mod}" for mod in pending_plain]
 
@@ -1959,13 +1957,13 @@ class _LitestarConverter:
             if self._existing_typing_import_node is not None:
                 self._merge_into_existing_import(self._existing_typing_import_node, "typing", pending_typing)
             else:
-                extra_import_lines.append(_format_import_from("typing", [(s, None) for s in pending_typing], ""))
+                extra_import_lines.append(format_import_from("typing", [(s, None) for s in pending_typing], ""))
 
         if pending_jinja:
             if self._existing_jinja_import_node is not None:
                 self._merge_into_existing_import(self._existing_jinja_import_node, "jinja2", pending_jinja)
             else:
-                extra_import_lines.append(_format_import_from("jinja2", [(s, None) for s in pending_jinja], ""))
+                extra_import_lines.append(format_import_from("jinja2", [(s, None) for s in pending_jinja], ""))
 
         if pending_vertebra and not merged_vertebra:
             if self._existing_vertebra_import_node is not None:
@@ -1975,7 +1973,7 @@ class _LitestarConverter:
                     pending_vertebra,
                 )
             else:
-                extra_import_lines.append(_format_import_from("vertebra", [(s, None) for s in pending_vertebra], ""))
+                extra_import_lines.append(format_import_from("vertebra", [(s, None) for s in pending_vertebra], ""))
 
         if pending_native and not merged_native:
             if self._existing_native_import_node is not None:
@@ -1986,13 +1984,13 @@ class _LitestarConverter:
                 )
             else:
                 extra_import_lines.append(
-                    _format_import_from("vertebra._vertebra", [(s, None) for s in pending_native], "")
+                    format_import_from("vertebra._vertebra", [(s, None) for s in pending_native], "")
                 )
 
         if extra_import_lines:
-            insert_at = _find_import_insertion_offset(self._tree, self._index)
+            insert_at = find_import_insertion_offset(self._tree, self._index)
             self._edits.append(
-                _TextEdit(start=insert_at, end=insert_at, replacement="\n".join(extra_import_lines) + "\n")
+                TextEdit(start=insert_at, end=insert_at, replacement="\n".join(extra_import_lines) + "\n")
             )
 
     def _merge_into_existing_import(self, node: ast.ImportFrom, module: str, symbols: set[str]) -> None:
@@ -2000,9 +1998,9 @@ class _LitestarConverter:
         existing = {alias.name for alias in node.names if alias.asname is None}
         aliases.extend((sym, None) for sym in sorted(symbols - existing))
         indent = self._index.line_indent(node.lineno)
-        replacement = _format_import_from(module, aliases, indent, include_first_indent=False)
+        replacement = format_import_from(module, aliases, indent, include_first_indent=False)
         start, end = self._index.span(node)
-        self._edits.append(_TextEdit(start=start, end=end, replacement=replacement))
+        self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
 
     def _phase_emit_helpers(self) -> None:
         helper_blocks: list[str] = []
@@ -2028,14 +2026,14 @@ class _LitestarConverter:
         if not helper_blocks:
             return
 
-        insert_at = _find_helpers_insertion_offset(self._tree, self._index)
+        insert_at = find_helpers_insertion_offset(self._tree, self._index)
         after = self._index.source[insert_at:]
         prefix = "\n" if insert_at > 0 and not after.startswith("\n") else ""
         suffix = "\n\n" if not after.startswith("\n\n") else ""
         if after.startswith("\n") and not after.startswith("\n\n"):
             suffix = "\n"
         rendered = prefix + "\n\n\n".join(helper_blocks) + suffix
-        self._edits.append(_TextEdit(start=insert_at, end=insert_at, replacement=rendered))
+        self._edits.append(TextEdit(start=insert_at, end=insert_at, replacement=rendered))
 
     def _handle_parameter_import_alias(
         self,
@@ -2061,7 +2059,7 @@ class _LitestarConverter:
                 suggestion="Replace with `QueryParameter`, `HeaderParameter`, `CookieParameter`, or `PathParameter` from `vertebra`.",
             )
 
-    def _resolve_call_binding(self, expr: ast.expr) -> _ImportBinding | None:
+    def _resolve_call_binding(self, expr: ast.expr) -> ImportBinding | None:
         if isinstance(expr, ast.Name):
             return self._bindings.get(expr.id)
         return None

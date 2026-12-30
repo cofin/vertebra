@@ -10,9 +10,9 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     AsyncClaimableSqlQueueStore,
+    BaseSqlQueueStore,
     SqlQueueDialect,
     SyncClaimableSqlQueueStore,
-    _BaseSqlQueueStore,
     parse_table_identifier,
     row_to_queue_entry,
     serialize_headers,
@@ -33,7 +33,7 @@ __all__ = (
 )
 
 
-class _BaseOracleQueueStore(_BaseSqlQueueStore):
+class _BaseOracleQueueStore(BaseSqlQueueStore):
     """Shared SQL and parameter builders for synchronous and asynchronous Oracle queue stores."""
 
     __slots__ = ("_cancel_request_column", "_entry_columns", "_extra_columns", "_joined_entry_columns")

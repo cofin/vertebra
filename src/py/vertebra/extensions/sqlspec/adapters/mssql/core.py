@@ -37,10 +37,7 @@ from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.core import MSSQLCore
 from vertebra.db.cloud import AzureEntraTokenProvider
 from vertebra.db.rls import TenantPredicate, TenantScopeConfig
-from vertebra.extensions.sqlspec.driver._helpers import (
-    ensure_utc,
-    escape_sql_literal,
-)
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json

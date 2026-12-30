@@ -16,7 +16,7 @@ from vertebra.agent.mcp.client import (
     MCPClientError,
     MCPStreamableHttpClient,
 )
-from vertebra.agent.mcp.client.models import _events as _iter_mcp_sse_events
+from vertebra.agent.mcp.client.models import events as _iter_mcp_sse_events
 from vertebra.agent.mcp.stdio_bridge import PooledBridgeTransport
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient

@@ -10,31 +10,31 @@ import msgspec
 from vertebra._vertebra import Request, Response
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import HTTPException, WebSocketException
-from vertebra.framework.middleware.builtin import _split_host_and_port
+from vertebra.framework.middleware.builtin import split_host_and_port
 from vertebra.framework.routing.router import (
     WEBSOCKET_METHOD,
     ParamSpec,
     Route,
     WebSocketRouteOptions,
-    _coerce_param,
-    _split_path,
+    coerce_param,
     handler_id,
     is_servable_websocket_handler,
+    split_path,
 )
 from vertebra.framework.routing.websocket import (
     WEBSOCKET_AUTHORIZATION_STATE_KEY,
     WEBSOCKET_STATE_KEY,
     WebSocket,
-    _truncate_close_reason,
+    truncate_close_reason,
 )
-from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
+from vertebra.framework.security.plugin import SECURITY_CONTEXT_STATE_KEY, SecurityPlugin
 from vertebra.framework.security.policy import SecurityRuntimePlan
 from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,
 )
 from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
-from vertebra.server.realtime.sessions import _join_prefix, collect_realtime_mounts, ingress_eligible_mounts
+from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts, join_prefix
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -65,7 +65,7 @@ _EXCLUDED_WS_STATE_KEYS: Final = frozenset(
         "root_path",
         WEBSOCKET_STATE_KEY,
         WEBSOCKET_AUTHORIZATION_STATE_KEY,
-        _SECURITY_CONTEXT_STATE_KEY,
+        SECURITY_CONTEXT_STATE_KEY,
     }
 )
 
@@ -130,7 +130,7 @@ class WebSocketRouter:
             for route in owner.websocket_routes:
                 if not is_servable_websocket_handler(route.handler):
                     continue
-                full_path = _join_prefix(root_path, route.path) if root_path else route.path
+                full_path = join_prefix(root_path, route.path) if root_path else route.path
                 if full_path in seen:
                     msg = f"WebSocket route {full_path!r} is registered by more than one application"
                     raise ImproperConfigurationError(msg)
@@ -151,7 +151,7 @@ class WebSocketRouter:
                 entries.append(
                     _RouteEntry(
                         app=owner,
-                        segments=(*_split_path(root_path), *bound_route.segments),
+                        segments=(*split_path(root_path), *bound_route.segments),
                         route=bound_route,
                         options=cast("WebSocketRouteOptions", bound_route.websocket),
                         spec=spec,
@@ -180,7 +180,7 @@ class WebSocketRouter:
         Returns:
             The match, or ``None``.
         """
-        parts = _split_path(path)
+        parts = split_path(path)
         for entry in self._entries:
             params = entry.match(parts)
             if params is None:
@@ -325,7 +325,7 @@ class WebSocketRouteApp:
             except HTTPException as exc:
                 await _accept_and_close(send, security.close_codes.unauthorized, exc.detail)
                 return False
-        request.state[_SECURITY_CONTEXT_STATE_KEY] = context
+        request.state[SECURITY_CONTEXT_STATE_KEY] = context
         return True
 
     @staticmethod
@@ -412,7 +412,7 @@ class _RouteEntry:
                 return None
             value = parts[index]
             try:
-                typed[segment.name] = _coerce_param(segment.param_type, value)
+                typed[segment.name] = coerce_param(segment.param_type, value)
             except ValueError:
                 return None
             raw[segment.name] = value
@@ -435,7 +435,7 @@ def _walk_apps(
             opts = app.mount_options_at(index)
             base_ws = ws_middlewares if opts.inherit_websocket_middleware else ()
             child_ws = (*base_ws, *opts.websocket_middleware, *target.websocket_middleware)
-            joined = _join_prefix(root_path, prefix)
+            joined = join_prefix(root_path, prefix)
             yield from _walk_apps(target, "" if joined == "/" else joined, resolve_lazy, child_ws)
 
 
@@ -557,7 +557,7 @@ def _wrap_handshake_middleware(middleware: Any, next_app: Any) -> Any:
 async def _accept_and_close(send: AsgiSend, code: int, reason: str) -> None:
     """Complete the upgrade and close at once, so a browser client can read ``code``."""
     await send({"type": "websocket.accept", "headers": []})
-    await send({"type": "websocket.close", "code": code, "reason": _truncate_close_reason(reason)})
+    await send({"type": "websocket.close", "code": code, "reason": truncate_close_reason(reason)})
 
 
 def _close_code_for_status(status: int) -> int:
@@ -589,7 +589,7 @@ def _origin_allowed(scope: Mapping[str, Any], request: Request, options: WebSock
     host = request.headers.get("host")
     if origin_authority is None or host is None:
         return False
-    host_parts = _split_host_and_port(host)
+    host_parts = split_host_and_port(host)
     if host_parts is None:
         return False
     host_name, host_port = host_parts

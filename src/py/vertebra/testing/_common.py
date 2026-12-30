@@ -10,11 +10,10 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, cast
 
 import msgspec
 
-from vertebra._vertebra import Request, Response, Router
+from vertebra._vertebra import Request, Response, Router, normalize_request_path
 from vertebra.framework.exceptions import HTTPException, MethodNotAllowedException, NotFoundException
 from vertebra.framework.middleware.builtin import ProxyHeadersMiddleware
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
-from vertebra.framework.routing.router import _make_handler_id
 from vertebra.server.discovery import DiscoveryDocument, find_document
 from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
 from vertebra.server.dispatch.exceptions import (
@@ -28,42 +27,41 @@ from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_table
 from vertebra.server.dispatch.websocket import WebSocketRouteApp, WebSocketRouter
 from vertebra.server.offload import is_rust_offload_active
 from vertebra.server.protocols.rsgi.websocket import RsgiWebSocketApp
-from vertebra.server.responses import (
-    _RAW_BUFFER_TYPES,
-    _apply_background_overrides,
-    _direct_submit_status,
-    _dispatch_special_return,
-    _extract_unary_tuple_response,
-    _is_background_response,
-    _is_potential_special_return,
-    _notify_direct_submit,
-    _notify_direct_submit_async,
-    _run_background_tasks_async,
-    _run_background_tasks_sync,
-    _runs_before_send,
-    _stream_sync_iterable,
-    _to_str_header_pairs,
+from vertebra.server.responses.background import (
+    apply_background_overrides,
+    notify_direct_submit,
+    notify_direct_submit_async,
+    run_background_tasks_async,
+    run_background_tasks_sync,
 )
+from vertebra.server.responses.coercion import direct_submit_status, dispatch_special_return, runs_before_send
+from vertebra.server.responses.media import (
+    RAW_BUFFER_TYPES,
+    is_background_response,
+    is_potential_special_return,
+    to_str_header_pairs,
+)
+from vertebra.server.responses.streaming import extract_unary_tuple_response, stream_sync_iterable
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.server.worker import _build_exception_context, _resolve_app_middlewares
+from vertebra.server.routing.paths import make_handler_id
+from vertebra.server.worker import build_exception_context, resolve_app_middlewares
 from vertebra.testing._capture import (
-    _apply_route_content_type,
-    _CapturedDirectResult,
-    _CoroRunner,
-    _max_unread_frames,
-    _ResponseCapture,
+    CapturedDirectResult,
+    CoroRunner,
+    ResponseCapture,
+    apply_route_content_type,
+    max_unread_frames,
 )
 from vertebra.testing._ingress import IngressRealtimeHarness
 from vertebra.testing._mounts import (
     CompiledTestMount,
     MountHttpResult,
     MountLifespanManager,
-    _dispatch_wsgi_mount,
-    _mount_cache_key,
-    _normalize_mount_prefix,
-    _normalize_request_path,
     compile_test_mounts,
     dispatch_http_mount,
+    dispatch_wsgi_mount,
+    mount_cache_key,
+    normalize_mount_prefix,
 )
 from vertebra.testing._response import TestResponse, apply_set_cookies
 from vertebra.testing._websocket import (
@@ -80,17 +78,7 @@ if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import NextHandler
     from vertebra.framework.queues.background import BackgroundResponse
 
-__all__ = (
-    "_BaseTestClient",
-    "_BodyContentInput",
-    "_BodyRequestOptions",
-    "_CookiesInput",
-    "_FilesInput",
-    "_FormDataInput",
-    "_HeadersInput",
-    "_QueryParamsInput",
-    "_ReadRequestOptions",
-)
+__all__ = ()
 
 _DISCOVERY_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -132,43 +120,51 @@ type _HttpResolution = (
 )
 
 
-type _QueryParamsInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None
+type QueryParamsInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None
 
 
-type _HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
+type HeadersInput = Mapping[str, str] | Sequence[tuple[str, str]] | None
 
 
-type _CookiesInput = Mapping[str, str] | None
+type CookiesInput = Mapping[str, str] | None
 
 
-type _BodyContentInput = bytes | bytearray | memoryview | str | None
+type BodyContentInput = bytes | bytearray | memoryview | str | None
 
 
-type _FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
+type FormDataInput = Mapping[str, Any] | bytes | bytearray | memoryview | str | None
 
 
-type _FilesInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
+type FilesInput = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
 
 class _ReadRequestOptions(TypedDict, total=False):
     """Keyword options accepted by bodyless HTTP test client verbs."""
 
-    params: _QueryParamsInput
-    headers: _HeadersInput
-    cookies: _CookiesInput
+    params: QueryParamsInput
+    """Query string parameters appended to the request URL."""
+    headers: HeadersInput
+    """Additional request headers sent with the request."""
+    cookies: CookiesInput
+    """Cookies sent with the request."""
     client: tuple[str, int] | None
+    """Client ``(host, port)`` tuple recorded on the synthetic request."""
 
 
-class _BodyRequestOptions(_ReadRequestOptions, total=False):
+class BodyRequestOptions(_ReadRequestOptions, total=False):
     """Keyword options accepted by HTTP test client verbs carrying a request body."""
 
-    content: _BodyContentInput
-    data: _FormDataInput
+    content: BodyContentInput
+    """Raw request body bytes, string, or iterable."""
+    data: FormDataInput
+    """Form-encoded mapping or payload written as the request body."""
     json: Any
-    files: _FilesInput
+    """JSON-serializable value encoded as the request body."""
+    files: FilesInput
+    """Multipart file uploads attached to the request."""
 
 
-class _BaseTestClient:
+class BaseTestClient:
     """Shared compilation, URL/header/cookie assembly, and dispatch logic for test clients."""
 
     __slots__ = (
@@ -273,7 +269,7 @@ class _BaseTestClient:
         self._compiled_handlers: dict[int, HandlerSpec]
         self._compiled_mounts: tuple[CompiledTestMount, ...]
         self._discovery_docs: dict[str, DiscoveryDocument]
-        self._nested_clients: dict[int, _BaseTestClient]
+        self._nested_clients: dict[int, BaseTestClient]
         self._app_middleware_pipeline: NextHandler | None
         self._router: Router
         self._table_signature: tuple[int, int, int, int, bool, bool]
@@ -303,7 +299,7 @@ class _BaseTestClient:
     def _compile_tables(self) -> None:
         """Compile exception context, handler specs, mounts, middleware pipeline, and native PyO3 router."""
         offload_active = is_rust_offload_active()
-        self._exception_context = _build_exception_context(self._app, None)
+        self._exception_context = build_exception_context(self._app, None)
         self._compiled_handlers = compile_handler_table(
             self._app._handlers,
             exception_context=self._exception_context,
@@ -326,14 +322,14 @@ class _BaseTestClient:
         router = Router()
         for route in self._app.routes:
             method_upper = route.method.upper()
-            router.add_route(method_upper, route.path, _make_handler_id(method_upper, route.path))
+            router.add_route(method_upper, route.path, make_handler_id(method_upper, route.path))
         for mount_idx, mount in enumerate(self._compiled_mounts):
             router.add_mount(mount.prefix or "/", mount_idx)
         self._router = router
-        nested_clients: dict[int, _BaseTestClient] = {}
+        nested_clients: dict[int, BaseTestClient] = {}
         for mount in self._compiled_mounts:
             if mount.protocol == "vertebra":
-                nested_clients[id(mount)] = _BaseTestClient(
+                nested_clients[id(mount)] = BaseTestClient(
                     mount.target,
                     base_url=self._base_url,
                     client=self._client,
@@ -345,7 +341,7 @@ class _BaseTestClient:
                     _mounted_app=True,
                 )
         self._nested_clients = nested_clients
-        all_app_mw = _resolve_app_middlewares(
+        all_app_mw = resolve_app_middlewares(
             self._app,
             rust_offload_active=offload_active and not self._mounted_app,
         )
@@ -388,7 +384,7 @@ class _BaseTestClient:
         cache = self._mount_cache if parent is self._app else self._nested_mount_caches.get(id(parent))
         if cache is None:
             return None
-        entry = cache.get(_mount_cache_key(_normalize_mount_prefix(prefix), spec))
+        entry = cache.get(mount_cache_key(normalize_mount_prefix(prefix), spec))
         return entry.target if entry is not None else None
 
     async def _startup_lifespans(self) -> None:
@@ -454,7 +450,7 @@ class _BaseTestClient:
         doc = find_document(self._discovery_docs, raw_path)
         if doc is not None:
             return doc
-        normalized = _normalize_request_path(raw_path)
+        normalized = normalize_request_path(raw_path)
         if normalized != raw_path:
             return find_document(self._discovery_docs, normalized)
         return None
@@ -489,13 +485,13 @@ class _BaseTestClient:
         method: str,
         url: str,
         *,
-        params: "_QueryParamsInput" = None,
-        headers: "_HeadersInput" = None,
-        cookies: "_CookiesInput" = None,
-        content: "_BodyContentInput" = None,
-        data: "_FormDataInput" = None,
+        params: "QueryParamsInput" = None,
+        headers: "HeadersInput" = None,
+        cookies: "CookiesInput" = None,
+        content: "BodyContentInput" = None,
+        data: "FormDataInput" = None,
         json: Any = None,
-        files: "_FilesInput" = None,
+        files: "FilesInput" = None,
         client: tuple[str, int] | None = None,
     ) -> tuple[str, _HttpResolution, Request, str, str]:
         """Build the resolved route match, native ``Request``, and per-request URL authority."""
@@ -544,9 +540,9 @@ class _BaseTestClient:
         url: str,
         *,
         subprotocols: Sequence[str],
-        params: "_QueryParamsInput",
-        headers: "_HeadersInput",
-        cookies: "_CookiesInput",
+        params: "QueryParamsInput",
+        headers: "HeadersInput",
+        cookies: "CookiesInput",
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
     ) -> tuple[Any, dict[str, Any]]:
@@ -556,7 +552,7 @@ class _BaseTestClient:
         """
         self._refresh_tables_if_changed()
         scheme, netloc, raw_path, path_with_query = self._resolve_url(url, params=params)
-        normalized_path = _normalize_request_path(raw_path)
+        normalized_path = normalize_request_path(raw_path)
         harness = self._require_ingress("websocket_connect()") if self._realtime_transport == "ingress" else None
         ingress = harness.match(normalized_path) if harness is not None else None
         target: Any
@@ -618,9 +614,9 @@ class _BaseTestClient:
         url: str,
         *,
         subprotocols: Sequence[str],
-        params: "_QueryParamsInput",
-        headers: "_HeadersInput",
-        cookies: "_CookiesInput",
+        params: "QueryParamsInput",
+        headers: "HeadersInput",
+        cookies: "CookiesInput",
         client: tuple[str, int] | None,
         extensions: Mapping[str, Mapping[str, Any]] | None,
         handshake_timeout: float | None,
@@ -641,7 +637,7 @@ class _BaseTestClient:
             cookie_jar=self._cookies,
             raise_server_exceptions=self._raise_server_exceptions,
             handshake_timeout=handshake_timeout,
-            max_unread_frames=_max_unread_frames(target),
+            max_unread_frames=max_unread_frames(target),
         )
 
     def _apply_trusted_proxy_headers(
@@ -703,7 +699,7 @@ class _BaseTestClient:
         )
         return resolution, nested_request
 
-    def _resolve_url(self, url: str, *, params: "_QueryParamsInput") -> tuple[str, str, str, str]:
+    def _resolve_url(self, url: str, *, params: "QueryParamsInput") -> tuple[str, str, str, str]:
         """Resolve a relative or absolute URL against ``base_url`` and merge query parameters."""
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme:
@@ -733,8 +729,8 @@ class _BaseTestClient:
         self,
         *,
         netloc: str,
-        request_headers: "_HeadersInput",
-        request_cookies: "_CookiesInput",
+        request_headers: "HeadersInput",
+        request_cookies: "CookiesInput",
         default_content_type: str | None,
     ) -> list[tuple[str, str]]:
         """Combine host, default client headers, body content-type, cookies, and per-request headers."""
@@ -776,11 +772,11 @@ class _BaseTestClient:
 
     def _finalize_native_response(self, response: Response, *, method: str) -> TestResponse:
         """Convert a native ``Response`` into a ``TestResponse`` and update the cookie jar."""
-        str_headers = _to_str_header_pairs(response.headers)
+        str_headers = to_str_header_pairs(response.headers)
         body = b"" if method == "HEAD" else bytes(response.body)
         return self._build_test_response(response.status, str_headers, body, None)
 
-    def _finalize_capture(self, capture: "_ResponseCapture", *, method: str) -> TestResponse:
+    def _finalize_capture(self, capture: "ResponseCapture", *, method: str) -> TestResponse:
         """Convert an in-memory ``_ResponseCapture`` into a ``TestResponse`` and surface stream errors if configured."""
         if capture.errored and self._raise_server_exceptions:
             msg = "Streaming response terminated with an error"
@@ -848,7 +844,7 @@ class _BaseTestClient:
         scheme: str,
         parent_root_path: str,
         merged_params: dict[str, str],
-    ) -> tuple["_BaseTestClient", str, _HttpResolution, Request]:
+    ) -> tuple["BaseTestClient", str, _HttpResolution, Request]:
         """Prepare a nested ``Vertebra`` mount client, child root path, resolution, and stripped request."""
         nested_client = self._nested_clients[id(resolution.mount)]
         child_root_path = f"{parent_root_path}{resolution.concrete_prefix}"
@@ -946,7 +942,7 @@ class _BaseTestClient:
             if inspect.isawaitable(raw):
                 raw = await raw
             return await self._materialize_native_response_async(
-                _apply_route_content_type(raw, request, spec, effective_ctx),
+                apply_route_content_type(raw, request, spec, effective_ctx),
                 request=request,
                 status_code=spec.status_code,
                 effective_ctx=effective_ctx,
@@ -971,7 +967,7 @@ class _BaseTestClient:
     ) -> Response:
         """Materialize a handler return value directly into a native ``Response`` for middleware processing."""
         req_id = request.request_id
-        if _is_background_response(raw):
+        if is_background_response(raw):
             inner_response = await self._materialize_background_native_async(
                 raw,
                 request=request,
@@ -981,7 +977,7 @@ class _BaseTestClient:
             self._record_pending_background(req_id, raw.iter_tasks())
             return inner_response
 
-        if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
+        if not inspect.isgenerator(raw) and effective_ctx.before_send and runs_before_send(raw):
             materialized = self._coerce_buffered_response(
                 raw, req_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
             )
@@ -992,16 +988,16 @@ class _BaseTestClient:
         )
         if isinstance(pending, Response):
             return pending
-        if isinstance(pending, _CapturedDirectResult):
+        if isinstance(pending, CapturedDirectResult):
             if pending.direct_status is not None:
-                await _notify_direct_submit_async(effective_ctx, request, pending.direct_status)
+                await notify_direct_submit_async(effective_ctx, request, pending.direct_status)
             return self._capture_to_native_response(pending.capture, req_id)
         outcome, capture, status_box = pending
         try:
             await outcome
         finally:
             if effective_ctx.before_send:
-                await _notify_direct_submit_async(effective_ctx, request, status_box[0])
+                await notify_direct_submit_async(effective_ctx, request, status_box[0])
         return self._capture_to_native_response(capture, req_id)
 
     @staticmethod
@@ -1011,7 +1007,7 @@ class _BaseTestClient:
         return (
             raw.headers is None
             and not isinstance(inner, Response)
-            and (inspect.isgenerator(inner) or _is_potential_special_return(inner))
+            and (inspect.isgenerator(inner) or is_potential_special_return(inner))
         )
 
     async def _materialize_background_native_async(
@@ -1025,7 +1021,7 @@ class _BaseTestClient:
         """Materialize a ``BackgroundResponse`` inner payload into a native ``Response`` for middleware processing."""
         effective_status = raw.status_code if raw.status_code is not None else status_code
         inner = raw.content
-        if not inspect.isgenerator(inner) and effective_ctx.before_send and _runs_before_send(inner):
+        if not inspect.isgenerator(inner) and effective_ctx.before_send and runs_before_send(inner):
             materialized = self._coerce_background_response(
                 raw, request.request_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
             )
@@ -1038,10 +1034,10 @@ class _BaseTestClient:
             raw, request.request_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
         )
         if effective_ctx.before_send:
-            await _notify_direct_submit_async(effective_ctx, request, materialized.status)
+            await notify_direct_submit_async(effective_ctx, request, materialized.status)
         return materialized
 
-    def _capture_to_native_response(self, capture: "_ResponseCapture", request_id: int) -> Response:
+    def _capture_to_native_response(self, capture: "ResponseCapture", request_id: int) -> Response:
         """Convert an in-memory ``_ResponseCapture`` into a native ``Response``."""
         if capture.errored and self._raise_server_exceptions:
             msg = "Streaming response terminated with an error"
@@ -1098,7 +1094,7 @@ class _BaseTestClient:
                             coerce_response=self._coercer(self._exception_context),
                         ),
                     )
-                if _is_background_response(mw_response):
+                if is_background_response(mw_response):
                     self._record_pending_background(req_key, mw_response.iter_tasks())
                     mw_response = await self._materialize_background_native_async(
                         mw_response, request=request, status_code=200, effective_ctx=self._exception_context
@@ -1109,7 +1105,7 @@ class _BaseTestClient:
                 self._request_authority.pop(req_key, None)
                 self._pending_background.pop(req_key, None)
             if bg_tasks:
-                await _run_background_tasks_async(bg_tasks)
+                await run_background_tasks_async(bg_tasks)
             return test_response
 
         if isinstance(resolution, _DiscoveryDispatch):
@@ -1143,7 +1139,7 @@ class _BaseTestClient:
             if inspect.isawaitable(raw):
                 raw = await raw
             return await self._resolve_raw_result_async(
-                _apply_route_content_type(raw, request, spec, effective_ctx),
+                apply_route_content_type(raw, request, spec, effective_ctx),
                 request=request,
                 status_code=spec.status_code,
                 effective_ctx=effective_ctx,
@@ -1167,16 +1163,16 @@ class _BaseTestClient:
         method: str,
     ) -> TestResponse:
         """Materialize, stream, or unwrap a handler return value asynchronously into a ``TestResponse``."""
-        if _is_background_response(raw):
+        if is_background_response(raw):
             bg_tasks = raw.iter_tasks()
             test_response = await self._resolve_background_content_async(
                 raw, request=request, status_code=status_code, effective_ctx=effective_ctx, method=method
             )
             if bg_tasks:
-                await _run_background_tasks_async(bg_tasks)
+                await run_background_tasks_async(bg_tasks)
             return test_response
 
-        if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
+        if not inspect.isgenerator(raw) and effective_ctx.before_send and runs_before_send(raw):
             materialized = self._coerce_buffered_response(
                 raw, request.request_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
             )
@@ -1188,16 +1184,16 @@ class _BaseTestClient:
         )
         if isinstance(pending, Response):
             return self._finalize_native_response(pending, method=method)
-        if isinstance(pending, _CapturedDirectResult):
+        if isinstance(pending, CapturedDirectResult):
             if pending.direct_status is not None:
-                await _notify_direct_submit_async(effective_ctx, request, pending.direct_status)
+                await notify_direct_submit_async(effective_ctx, request, pending.direct_status)
             return self._finalize_capture(pending.capture, method=method)
         outcome, capture, status_box = pending
         try:
             await outcome
         finally:
             if effective_ctx.before_send:
-                await _notify_direct_submit_async(effective_ctx, request, status_box[0])
+                await notify_direct_submit_async(effective_ctx, request, status_box[0])
         return self._finalize_capture(capture, method=method)
 
     async def _resolve_background_content_async(
@@ -1213,7 +1209,7 @@ class _BaseTestClient:
         effective_status = raw.status_code if raw.status_code is not None else status_code
         inner = raw.content
         if not (
-            not inspect.isgenerator(inner) and effective_ctx.before_send and _runs_before_send(inner)
+            not inspect.isgenerator(inner) and effective_ctx.before_send and runs_before_send(inner)
         ) and self._should_delegate_background_inner(raw):
             return await self._resolve_raw_result_async(
                 inner, request=request, status_code=effective_status, effective_ctx=effective_ctx, method=method
@@ -1271,7 +1267,7 @@ class _BaseTestClient:
         resolution: _MountDispatch,
         method_upper: str,
         request: Request,
-        run_coro: "_CoroRunner",
+        run_coro: "CoroRunner",
         *,
         scheme: str,
         netloc: str,
@@ -1300,7 +1296,7 @@ class _BaseTestClient:
                 parent_path_params=merged_params or None,
             )
         if resolution.mount.protocol == "wsgi":
-            result = _dispatch_wsgi_mount(
+            result = dispatch_wsgi_mount(
                 resolution.mount,
                 request,
                 scheme=scheme,
@@ -1330,7 +1326,7 @@ class _BaseTestClient:
         method_upper: str,
         resolution: _HttpResolution,
         request: Request,
-        run_coro: "_CoroRunner",
+        run_coro: "CoroRunner",
         *,
         scheme: str,
         netloc: str,
@@ -1395,7 +1391,7 @@ class _BaseTestClient:
             raw = spec.invoker(request)
             if not inspect.isawaitable(raw):
                 return self._resolve_raw_result_sync(
-                    _apply_route_content_type(raw, request, spec, effective_ctx),
+                    apply_route_content_type(raw, request, spec, effective_ctx),
                     request=request,
                     status_code=spec.status_code,
                     effective_ctx=effective_ctx,
@@ -1414,7 +1410,7 @@ class _BaseTestClient:
             try:
                 resolved = await awaitable
                 return await self._resolve_raw_result_async(
-                    _apply_route_content_type(resolved, request, spec, effective_ctx),
+                    apply_route_content_type(resolved, request, spec, effective_ctx),
                     request=request,
                     status_code=spec.status_code,
                     effective_ctx=effective_ctx,
@@ -1438,10 +1434,10 @@ class _BaseTestClient:
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-        run_coro: "_CoroRunner",
+        run_coro: "CoroRunner",
     ) -> TestResponse:
         """Materialize, stream, or unwrap a synchronous handler return value into a ``TestResponse``."""
-        if _is_background_response(raw):
+        if is_background_response(raw):
             bg_tasks = raw.iter_tasks()
             test_response = self._resolve_background_content_sync(
                 raw,
@@ -1452,10 +1448,10 @@ class _BaseTestClient:
                 run_coro=run_coro,
             )
             if bg_tasks:
-                _run_background_tasks_sync(bg_tasks, coro_runner=run_coro)
+                run_background_tasks_sync(bg_tasks, coro_runner=run_coro)
             return test_response
 
-        if not inspect.isgenerator(raw) and effective_ctx.before_send and _runs_before_send(raw):
+        if not inspect.isgenerator(raw) and effective_ctx.before_send and runs_before_send(raw):
             materialized = self._coerce_buffered_response(
                 raw, request.request_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
             )
@@ -1467,16 +1463,16 @@ class _BaseTestClient:
         )
         if isinstance(pending, Response):
             return self._finalize_native_response(pending, method=method)
-        if isinstance(pending, _CapturedDirectResult):
+        if isinstance(pending, CapturedDirectResult):
             if pending.direct_status is not None:
-                _notify_direct_submit(effective_ctx, request, pending.direct_status, coro_runner=run_coro)
+                notify_direct_submit(effective_ctx, request, pending.direct_status, coro_runner=run_coro)
             return self._finalize_capture(pending.capture, method=method)
         outcome, capture, status_box = pending
         try:
             run_coro(outcome)
         finally:
             if effective_ctx.before_send:
-                _notify_direct_submit(effective_ctx, request, status_box[0], coro_runner=run_coro)
+                notify_direct_submit(effective_ctx, request, status_box[0], coro_runner=run_coro)
         return self._finalize_capture(capture, method=method)
 
     def _resolve_background_content_sync(
@@ -1487,12 +1483,12 @@ class _BaseTestClient:
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
         method: str,
-        run_coro: "_CoroRunner",
+        run_coro: "CoroRunner",
     ) -> TestResponse:
         """Build the inner ``TestResponse`` of a ``BackgroundResponse`` synchronously before background tasks run."""
         effective_status = raw.status_code if raw.status_code is not None else status_code
         inner = raw.content
-        if not inspect.isgenerator(inner) and effective_ctx.before_send and _runs_before_send(inner):
+        if not inspect.isgenerator(inner) and effective_ctx.before_send and runs_before_send(inner):
             materialized = self._coerce_background_response(
                 raw, request.request_id, status_code=status_code, type_encoders=effective_ctx.type_encoders
             )
@@ -1512,7 +1508,7 @@ class _BaseTestClient:
         )
         test_response = self._finalize_native_response(materialized, method=method)
         if effective_ctx.before_send:
-            _notify_direct_submit(effective_ctx, request, materialized.status, coro_runner=run_coro)
+            notify_direct_submit(effective_ctx, request, materialized.status, coro_runner=run_coro)
         return test_response
 
     def _materialize_raw_result(
@@ -1522,13 +1518,13 @@ class _BaseTestClient:
         request: Request,
         status_code: int,
         effective_ctx: ExceptionDispatchContext,
-    ) -> "Response | _CapturedDirectResult | tuple[Coroutine[Any, Any, None], _ResponseCapture, list[int]]":
+    ) -> "Response | CapturedDirectResult | tuple[Coroutine[Any, Any, None], ResponseCapture, list[int]]":
         """Materialize synchronous returns into ``Response`` or return capture/coroutine tuples for direct submits."""
         req_id = request.request_id
         if inspect.isgenerator(raw):
-            capture = _ResponseCapture(default_status=status_code)
+            capture = ResponseCapture(default_status=status_code)
             status_box = [status_code]
-            _stream_sync_iterable(
+            stream_sync_iterable(
                 req_id,
                 status_code,
                 [],
@@ -1538,7 +1534,7 @@ class _BaseTestClient:
                 request=request if effective_ctx.before_send else None,
                 on_status=lambda code: status_box.__setitem__(0, code),
             )
-            return _CapturedDirectResult(
+            return CapturedDirectResult(
                 capture=capture,
                 direct_status=status_box[0] if effective_ctx.before_send else None,
             )
@@ -1548,10 +1544,10 @@ class _BaseTestClient:
                 raw.request_id = req_id
             return raw
 
-        if _is_potential_special_return(raw):
-            capture = _ResponseCapture(default_status=status_code)
-            status_box = [_direct_submit_status(raw, status_code)]
-            outcome = _dispatch_special_return(
+        if is_potential_special_return(raw):
+            capture = ResponseCapture(default_status=status_code)
+            status_box = [direct_submit_status(raw, status_code)]
+            outcome = dispatch_special_return(
                 raw,
                 req_id,
                 capture.submit_response,
@@ -1563,7 +1559,7 @@ class _BaseTestClient:
                 type_encoders=effective_ctx.type_encoders,
             )
             if outcome is True:
-                return _CapturedDirectResult(
+                return CapturedDirectResult(
                     capture=capture,
                     direct_status=status_box[0] if effective_ctx.before_send else None,
                 )
@@ -1639,7 +1635,7 @@ class _BaseTestClient:
             status_code=effective_status,
             type_encoders=type_encoders,
         )
-        return _apply_background_overrides(
+        return apply_background_overrides(
             response,
             status_code=raw.status_code,
             headers=raw.headers,
@@ -1661,14 +1657,14 @@ class _BaseTestClient:
             return raw
         if isinstance(raw, bytes):
             return Response(status=status_code, body=raw, request_id=request_id)
-        if isinstance(raw, _RAW_BUFFER_TYPES):
+        if isinstance(raw, RAW_BUFFER_TYPES):
             return Response.from_buffer(status_code, raw, None, request_id)
         if isinstance(raw, str):
             return Response(status=status_code, body=raw.encode("utf-8"), request_id=request_id)
         if raw is None and status_code in {204, 304}:
             return Response(status=status_code, body=b"", request_id=request_id)
 
-        unary_tuple = _extract_unary_tuple_response(raw)
+        unary_tuple = extract_unary_tuple_response(raw)
         if unary_tuple is not None:
             tup_status, tup_headers, tup_body = unary_tuple
             return Response(status=tup_status, body=tup_body, headers=tup_headers or None, request_id=request_id)
@@ -1676,7 +1672,7 @@ class _BaseTestClient:
         special = serialize_fastpath_special_result(raw, default_status=status_code)
         if special is not None:
             sp_status, sp_headers, sp_body = special
-            sp_str_headers = _to_str_header_pairs(list(sp_headers)) if sp_headers else None
+            sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
             if isinstance(sp_body, memoryview):
                 return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
             return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
@@ -1692,17 +1688,17 @@ class _BaseTestClient:
     @staticmethod
     def _encode_request_body(
         *,
-        content: "_BodyContentInput",
-        data: "_FormDataInput",
+        content: "BodyContentInput",
+        data: "FormDataInput",
         json: Any,
-        files: "_FilesInput" = None,
+        files: "FilesInput" = None,
     ) -> tuple[bytes, str | None]:
         """Encode request body bytes and return an optional default ``content-type`` header."""
         if files is not None:
             if content is not None or json is not None:
                 msg = "Cannot combine 'files' with 'content' or 'json'"
                 raise ValueError(msg)
-            return _BaseTestClient._encode_multipart_body(data=data, files=files)
+            return BaseTestClient._encode_multipart_body(data=data, files=files)
         provided = sum(item is not None for item in (content, data, json))
         if provided > 1:
             msg = "Specify at most one of 'content', 'data', or 'json'"
@@ -1766,8 +1762,8 @@ class _BaseTestClient:
     @staticmethod
     def _encode_multipart_body(
         *,
-        data: "_FormDataInput",
-        files: "_FilesInput",
+        data: "FormDataInput",
+        files: "FilesInput",
     ) -> tuple[bytes, str]:
         """Encode ``data`` form fields and ``files`` parts into an RFC 7578 ``multipart/form-data`` payload."""
         boundary = f"----vertebra-{uuid.uuid4().hex}"
@@ -1780,7 +1776,7 @@ class _BaseTestClient:
                 raise ValueError(msg)
 
             for key, value in data.items():
-                escaped_name = _BaseTestClient._escape_multipart_param(str(key))
+                escaped_name = BaseTestClient._escape_multipart_param(str(key))
                 values = value if isinstance(value, (list, tuple)) else (value,)
                 for item in values:
                     chunks.append(boundary_line)
@@ -1800,13 +1796,13 @@ class _BaseTestClient:
                 file_entries.extend((str(field_name), spec) for field_name, spec in files)
 
             for field_name, spec in file_entries:
-                filename, file_bytes, content_type, extra_headers = _BaseTestClient._normalize_file_part(
+                filename, file_bytes, content_type, extra_headers = BaseTestClient._normalize_file_part(
                     spec, field_name
                 )
-                escaped_name = _BaseTestClient._escape_multipart_param(field_name)
+                escaped_name = BaseTestClient._escape_multipart_param(field_name)
                 chunks.append(boundary_line)
                 if filename is not None:
-                    escaped_filename = _BaseTestClient._escape_multipart_param(filename)
+                    escaped_filename = BaseTestClient._escape_multipart_param(filename)
                     chunks.append(
                         f'Content-Disposition: form-data; name="{escaped_name}"; filename="{escaped_filename}"\r\n'.encode()
                     )
@@ -1839,7 +1835,7 @@ class _BaseTestClient:
         return pairs
 
     @staticmethod
-    def _normalize_request_headers(headers: "_HeadersInput") -> list[tuple[str, str]]:
+    def _normalize_request_headers(headers: "HeadersInput") -> list[tuple[str, str]]:
         """Normalize a mapping or pair sequence of request headers into ``(name, value)`` string tuples."""
         if headers is None:
             return []

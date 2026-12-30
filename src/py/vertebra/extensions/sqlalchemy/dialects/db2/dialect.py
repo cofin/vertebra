@@ -8,11 +8,12 @@ from sqlalchemy.engine import reflection
 from sqlalchemy.engine.default import DefaultDialect, DefaultExecutionContext
 from sqlalchemy.sql.compiler import DDLCompiler, IdentifierPreparer, SQLCompiler
 
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _BaseReflectionMixin,
-    _inspect_driver_server_version,
-    _parse_version_tuple,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    AsyncDialectMixin,
+    BaseReflectionMixin,
+    SyncDialectMixin,
+    inspect_driver_server_version,
+    parse_version_tuple,
 )
 from vertebra.extensions.sqlalchemy.dialects.db2.compiler import (
     DB2Compiler,
@@ -102,7 +103,7 @@ class DB2ExecutionContext(DefaultExecutionContext):
         return 0
 
 
-class DB2ReflectionMixin(_BaseReflectionMixin):
+class DB2ReflectionMixin(BaseReflectionMixin):
     """IBM Db2 LUW catalog reflection methods querying ``SYSCAT.*`` views."""
 
     ischema_names: dict[str, Any]
@@ -508,7 +509,7 @@ class DB2ReflectionMixin(_BaseReflectionMixin):
 
     def _get_server_version_info(self, connection: "Connection") -> tuple[int, ...]:
         """Resolve Db2 LUW server version from driver metadata or ENV_GET_INST_INFO()."""
-        driver_ver = _inspect_driver_server_version(connection, _parse_db2_version, dialect=self)
+        driver_ver = inspect_driver_server_version(connection, _parse_db2_version, dialect=self)
         if driver_ver is not None:
             return driver_ver
         try:
@@ -641,14 +642,14 @@ class DB2DialectBase(DB2ReflectionMixin):
             cursor.close()
 
 
-class SyncDB2Dialect(DB2DialectBase, _SyncDialectMixin, DefaultDialect):
+class SyncDB2Dialect(DB2DialectBase, SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for IBM Db2 LUW (+vtb / +vertebra)."""
 
     driver = "vtb"
     supports_statement_cache = True
 
 
-class AsyncDB2Dialect(DB2DialectBase, _AsyncDialectMixin, DefaultDialect):
+class AsyncDB2Dialect(DB2DialectBase, AsyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 asynchronous dialect for IBM Db2 LUW (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"
@@ -658,7 +659,7 @@ class AsyncDB2Dialect(DB2DialectBase, _AsyncDialectMixin, DefaultDialect):
 
 def _parse_db2_version(raw: Any) -> tuple[int, ...] | None:
     if isinstance(raw, (tuple, list)):
-        return _parse_version_tuple(raw)
+        return parse_version_tuple(raw)
     if raw is None:
         return None
     match = _DB2_VERSION_RE.search(str(raw).strip())

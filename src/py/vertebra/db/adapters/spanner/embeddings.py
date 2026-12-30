@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from vertebra.embeddings._pushdown import _SQLVectorPushdown
+from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ class SpannerSelectPort(Protocol):
         ...
 
 
-class SpannerEmbeddingPushdown(_SQLVectorPushdown["AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort"]):
+class SpannerEmbeddingPushdown(SQLVectorPushdown["AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort"]):
     """Execute Spanner embedding SQL through a sync or async database driver."""
 
     _ENGINE_NAME = "Spanner"

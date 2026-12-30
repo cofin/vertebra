@@ -11,15 +11,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Self, cast, 
 from vertebra._vertebra import InterfaceError, NotFoundError, RawJsonResponse, RawMsgPackResponse
 from vertebra.db.adapters.duckdb.config import DuckDBConfig, DuckDBSecretConfig
 from vertebra.db.adapters.duckdb.core import DUCKDB_DIALECT_TAG, DuckDBCore
-from vertebra.db.arrow import (
-    ARROW_SHM_THRESHOLD_ROWS,
-    ArrowCursor,
-    _table_to_rows_and_cols,
-    is_arrow_bulk_input,
-)
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, is_arrow_bulk_input, table_to_rows_and_cols
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin, can_fetch_structs_schema
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module
@@ -259,7 +254,7 @@ class _DuckDBDriverBase(CommonDriverMixin[DuckDBConfig]):
             payload = data.buffer_view() if isinstance(data, ArrowCursor) and data.used_shm else data
             return payload, col_list
 
-        rows, cols = _table_to_rows_and_cols(data, columns)
+        rows, cols = table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
         if not rows or not cols:
@@ -1420,7 +1415,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
         self._initial_secrets_applied = True
 
 
-class SyncDuckDBPipeline(_SyncSQLPipelineBase[SyncDuckDBDriver]):
+class SyncDuckDBPipeline(SyncSQLPipelineBase[SyncDuckDBDriver]):
     """Synchronous delayed-commit query pipeline batching operations on `SyncDuckDBDriver`."""
 
     __slots__ = ()
@@ -1436,7 +1431,7 @@ class SyncDuckDBPipeline(_SyncSQLPipelineBase[SyncDuckDBDriver]):
         super().__init__(driver, transaction=transaction)
 
 
-class AsyncDuckDBPipeline(_AsyncSQLPipelineBase[AsyncDuckDBDriver]):
+class AsyncDuckDBPipeline(AsyncSQLPipelineBase[AsyncDuckDBDriver]):
     """Asynchronous delayed-commit query pipeline batching operations on `AsyncDuckDBDriver`."""
 
     __slots__ = ()

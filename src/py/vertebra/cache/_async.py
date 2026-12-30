@@ -2,15 +2,15 @@
 
 from typing import TYPE_CHECKING, Any, Self, cast
 
-from vertebra.cache import keys as _keys
-from vertebra.cache._sql import _AsyncSqlBackend, _build_async_sql_from_sync, _SyncSqlBackend
-from vertebra.cache._sync import SyncCacheStore, _BaseCacheStore
+from vertebra.cache import keys as cache_keys
+from vertebra.cache._sql import AsyncSqlBackend, SyncSqlBackend, build_async_sql_from_sync
+from vertebra.cache._sync import BaseCacheStore, SyncCacheStore
 from vertebra.cache.backends import (
-    _AsyncCacheBackend,
-    _AsyncMemoryBackend,
-    _AsyncObjectBackend,
-    _AsyncRespBackend,
-    _AsyncSharedBackend,
+    AsyncCacheBackend,
+    AsyncMemoryBackend,
+    AsyncObjectBackend,
+    AsyncRespBackend,
+    AsyncSharedBackend,
 )
 
 if TYPE_CHECKING:
@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 __all__ = ("AsyncCacheStore",)
 
 
-class AsyncCacheStore(_BaseCacheStore):
+class AsyncCacheStore(BaseCacheStore):
     """Framework-neutral asynchronous cache store supporting memory, SHM, Valkey, Redis, object storage, and SQL."""
 
     __slots__ = ("_backend", "_get", "_set")
 
-    _backend: _AsyncCacheBackend
+    _backend: AsyncCacheBackend
     _get: "Callable[[str], Awaitable[bytes | None]]"
     _set: "Callable[[str, bytes, float | None], Awaitable[None]]"
     _l1: "AsyncCacheStore | None"
@@ -122,7 +122,7 @@ class AsyncCacheStore(_BaseCacheStore):
             instance._bind_backend(instance._build_backend(scheme=scheme, url=url))
         else:
             instance._bind_backend(
-                _AsyncRespBackend(
+                AsyncRespBackend(
                     driver, key_prefix=prefix, default_ttl=default_ttl, capacity=capacity, is_valkey=is_valkey
                 )
             )
@@ -138,7 +138,7 @@ class AsyncCacheStore(_BaseCacheStore):
         driver: Any,
         *,
         l1_url: str | None = None,
-        table: str = _keys._DEFAULT_SQL_TABLE,
+        table: str = cache_keys._DEFAULT_SQL_TABLE,
         capacity: int = 2048,
         default_ttl: float | None = None,
         key_prefix: str = "vtb:cache:",
@@ -153,7 +153,7 @@ class AsyncCacheStore(_BaseCacheStore):
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
-            backend_cls=_AsyncSqlBackend,
+            backend_cls=AsyncSqlBackend,
         )
 
     def l1_snapshot(self) -> dict[str, tuple[bytes, float | None]]:
@@ -211,7 +211,7 @@ class AsyncCacheStore(_BaseCacheStore):
         """
         instance = cls.__new__(cls)
         l1_store = cls.from_sync(sync_store._l1) if sync_store._l1 is not None else None
-        if isinstance(sync_store._backend, _SyncSqlBackend):
+        if isinstance(sync_store._backend, SyncSqlBackend):
             instance._init_sql_from_sync(sync_store, sync_store._backend, l1_store=l1_store)
             return instance
         instance._init_store(
@@ -320,7 +320,7 @@ class AsyncCacheStore(_BaseCacheStore):
             hit = await self._backend.incr_existing(key, delta)
             return None if hit is None else hit[0]
         backend = self._backend
-        if type(backend) is _AsyncMemoryBackend:
+        if type(backend) is AsyncMemoryBackend:
             handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
             if handled:
                 return value
@@ -424,7 +424,7 @@ class AsyncCacheStore(_BaseCacheStore):
 
     async def stats(self) -> "CacheStats":
         """Return a snapshot of hit, miss, eviction, expiration, size, and capacity metrics."""
-        if isinstance(self._backend, _AsyncSqlBackend):
+        if isinstance(self._backend, AsyncSqlBackend):
             return await self._backend.astats()
         return self._backend.stats()
 
@@ -438,32 +438,32 @@ class AsyncCacheStore(_BaseCacheStore):
     @property
     def driver(self) -> "AsyncValkeyDriver | AsyncRedisDriver | None":
         """Return the configured Redis or Valkey driver, if any."""
-        return self._backend.driver if isinstance(self._backend, _AsyncRespBackend) else None
+        return self._backend.driver if isinstance(self._backend, AsyncRespBackend) else None
 
     @property
     def sql_driver(self) -> Any:
         """Return the configured asynchronous SQL database driver, if any."""
-        return self._backend.driver if isinstance(self._backend, _AsyncSqlBackend) else None
+        return self._backend.driver if isinstance(self._backend, AsyncSqlBackend) else None
 
     @property
     def _store(self) -> "AsyncObjectStore | None":
-        return self._backend.store if isinstance(self._backend, _AsyncObjectBackend) else None
+        return self._backend.store if isinstance(self._backend, AsyncObjectBackend) else None
 
     @_store.setter
     def _store(self, value: "AsyncObjectStore | None") -> None:
         if value is None:
             return
-        if isinstance(self._backend, _AsyncObjectBackend):
+        if isinstance(self._backend, AsyncObjectBackend):
             self._backend.replace_store(value)
             return
         self._bind_backend(
-            _AsyncObjectBackend(
+            AsyncObjectBackend(
                 value, ns_dir=self._ns_dir, default_ttl=self._default_ttl, capacity=self._capacity, clock=self._clock
             )
         )
 
     def _init_sql_from_sync(
-        self, sync_store: SyncCacheStore, sync_backend: _SyncSqlBackend, *, l1_store: "AsyncCacheStore | None"
+        self, sync_store: SyncCacheStore, sync_backend: SyncSqlBackend, *, l1_store: "AsyncCacheStore | None"
     ) -> None:
         _, validated_prefix = self._init_common(
             url=sync_store._url,
@@ -477,7 +477,7 @@ class AsyncCacheStore(_BaseCacheStore):
             l1_store=l1_store,
         )
         self._bind_backend(
-            _build_async_sql_from_sync(
+            build_async_sql_from_sync(
                 sync_backend,
                 key_prefix=validated_prefix,
                 default_ttl=sync_store._default_ttl,
@@ -486,22 +486,22 @@ class AsyncCacheStore(_BaseCacheStore):
             )
         )
 
-    def _build_backend(self, *, scheme: str, url: str) -> _AsyncCacheBackend:
+    def _build_backend(self, *, scheme: str, url: str) -> AsyncCacheBackend:
         return cast(
-            "_AsyncCacheBackend",
+            "AsyncCacheBackend",
             self._build_backend_for(
                 scheme=scheme,
                 url=url,
-                memory_cls=_AsyncMemoryBackend,
-                shared_cls=_AsyncSharedBackend,
-                resp_cls=_AsyncRespBackend,
-                object_cls=_AsyncObjectBackend,
-                sql_cls=_AsyncSqlBackend,
+                memory_cls=AsyncMemoryBackend,
+                shared_cls=AsyncSharedBackend,
+                resp_cls=AsyncRespBackend,
+                object_cls=AsyncObjectBackend,
+                sql_cls=AsyncSqlBackend,
                 is_async=True,
             ),
         )
 
-    def _bind_backend(self, backend: _AsyncCacheBackend) -> None:
+    def _bind_backend(self, backend: AsyncCacheBackend) -> None:
         self._backend = backend
         self._get = backend.get
         self._set = backend.set

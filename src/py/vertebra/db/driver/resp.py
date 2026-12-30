@@ -30,9 +30,6 @@ __all__ = (
     "ClusterRedirect",
     "PubSubMessage",
     "RESP3Error",
-    "_AsyncRESPDriverBase",
-    "_RESPDriverBase",
-    "_SyncRESPDriverBase",
     "crc16_xmodem",
     "hash_slot",
     "is_resp_auth_rejection",
@@ -749,7 +746,7 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         return None
 
 
-class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape](
+class SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape](
     _RESPDriverBase[ConfigT, ClientT],
 ):
     """Shared synchronous RESP driver operations for Redis and Valkey."""
@@ -1007,7 +1004,7 @@ class _SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape
         raise NotImplementedError(msg)
 
 
-class _AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientShape](
+class AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientShape](
     _RESPDriverBase[ConfigT, ClientT],
 ):
     """Shared asynchronous RESP driver operations for Redis and Valkey."""

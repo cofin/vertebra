@@ -3,10 +3,10 @@
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vertebra.db.driver.resp_notify import (
-    _AsyncRESPNotificationSource,
-    _RESPNotifyConfig,
-    _SubOpName,
-    _SyncRESPNotificationSource,
+    AsyncRESPNotificationSource,
+    RESPNotifyConfig,
+    SubOpName,
+    SyncRESPNotificationSource,
 )
 from vertebra.utils.module_loader import ensure_module
 
@@ -29,12 +29,12 @@ __all__ = (
 )
 
 
-class ValkeyNotifyConfig(_RESPNotifyConfig, frozen=True, gc=False, kw_only=True):
+class ValkeyNotifyConfig(RESPNotifyConfig, frozen=True, gc=False, kw_only=True):
     """Valkey Pub/Sub notification configuration."""
 
 
 class SyncValkeyNotificationSource(
-    _SyncRESPNotificationSource[
+    SyncRESPNotificationSource[
         "SyncValkeyDriver",
         ValkeyNotifyConfig,
         "SyncValkeyClient",
@@ -70,7 +70,7 @@ class SyncValkeyNotificationSource(
 
 
 class AsyncValkeyNotificationSource(
-    _AsyncRESPNotificationSource[
+    AsyncRESPNotificationSource[
         "AsyncValkeyDriver",
         ValkeyNotifyConfig,
         "AsyncValkeyClient",
@@ -130,7 +130,7 @@ class AsyncValkeyNotificationSource(
     async def _dispatch_listener_op(
         self,
         listener: "AsyncValkeyListener",
-        op_name: _SubOpName,
+        op_name: SubOpName,
         items: list[str],
     ) -> None:
         """Apply an asynchronous pub/sub mutation on ``AsyncValkeyListener``."""

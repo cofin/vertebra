@@ -23,31 +23,31 @@ import msgspec
 
 from vertebra._vertebra import AWSAuroraDSQLDialer, AWSRDSDialer, aws_rds_root_ca_pem
 from vertebra.db.cloud._common import (
-    _AWS_IPV6_METADATA_NETWORK,
+    AWS_IPV6_METADATA_NETWORK,
+    AsyncTokenDialerMixin,
+    BaseTokenDialerMixin,
+    CredentialResponseRejectedError,
     DatabaseTokenProvider,
+    SyncTokenDialerMixin,
+    TokenCacheSlot,
     TokenSnapshot,
-    _AsyncTokenDialerMixin,
-    _BaseTokenDialerMixin,
-    _CredentialResponseRejectedError,
-    _decode_json_mapping,
-    _fetch_credential_http_bytes,
-    _normalize_host,
-    _parse_iso8601_timestamp,
-    _read_secret_token_file,
-    _reject_awaitable,
-    _require_https_unless_loopback,
-    _resolve_snapshot_async,
-    _resolve_snapshot_sync,
-    _should_bypass_proxy,
-    _strip_url_scheme,
-    _SyncTokenDialerMixin,
-    _TokenCacheSlot,
-    _validate_http_url,
-    _validate_token_dialer_inputs,
     build_verify_full_tls_context,
+    decode_json_mapping,
+    fetch_credential_http_bytes,
     format_dialer_url_host,
     is_loopback_host,
+    normalize_host,
+    parse_iso8601_timestamp,
+    read_secret_token_file,
+    reject_awaitable,
+    require_https_unless_loopback,
+    resolve_snapshot_async,
+    resolve_snapshot_sync,
+    should_bypass_proxy,
+    strip_url_scheme,
     validate_dialer_non_empty,
+    validate_http_url,
+    validate_token_dialer_inputs,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
@@ -97,9 +97,9 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
 
     def resolve_sync(self, *, force_refresh: bool = False) -> str:
         """Synchronously return a cached or freshly signed AWS IAM database token."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
         fetch_fn = self._acquire_sync_forced if force_refresh else self._acquire_sync
-        return _resolve_snapshot_sync(
+        return resolve_snapshot_sync(
             slot,
             self.clock,
             self.refresh_margin_seconds,
@@ -109,9 +109,9 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
 
     async def resolve_async(self, *, force_refresh: bool = False) -> str:
         """Asynchronously return a cached or freshly signed AWS IAM database token without blocking the loop."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
         fetch_fn = self._acquire_async_forced if force_refresh else self._acquire_async
-        return await _resolve_snapshot_async(
+        return await resolve_snapshot_async(
             slot,
             self.clock,
             self.refresh_margin_seconds,
@@ -121,7 +121,7 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
 
     def invalidate(self) -> None:
         """Invalidate the cached AWS IAM token snapshot and resolved AWS signing credentials."""
-        slot: _TokenCacheSlot = self.__dict__["_cache_slot"]
+        slot: TokenCacheSlot = self.__dict__["_cache_slot"]
         slot.clear()
         creds_slot: _AWSCredentialCacheSlot = self.__dict__["_creds_slot"]
         creds_slot.clear()
@@ -156,7 +156,7 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
             normalized_sso = _validate_aws_https_url(self.sso_endpoint, field_name="sso_endpoint").rstrip("/")
             if normalized_sso != self.sso_endpoint:
                 msgspec.structs.force_setattr(self, "sso_endpoint", normalized_sso)
-        msgspec.structs.force_setattr(self, "_cache_slot", _TokenCacheSlot())
+        msgspec.structs.force_setattr(self, "_cache_slot", TokenCacheSlot())
         msgspec.structs.force_setattr(self, "_creds_slot", _AWSCredentialCacheSlot())
         msgspec.structs.force_setattr(
             self,
@@ -238,7 +238,7 @@ class _BaseAWSSigV4TokenProvider(msgspec.Struct, frozen=True, kw_only=True, dict
                 self._signer_context(now_ts),
                 plan=self.__dict__["_signer_plan"],
             )
-            _reject_awaitable(raw, "Async token signer cannot be used with resolve_sync(); use resolve_async()")
+            reject_awaitable(raw, "Async token signer cannot be used with resolve_sync(); use resolve_async()")
             return TokenSnapshot(token=_normalize_signed_token(raw), expires_at=now_ts + self.token_ttl_seconds)
         return self._mint_sigv4_snapshot(now_ts, force_refresh)
 
@@ -270,7 +270,7 @@ class AWSRDSIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_only=Tr
 
     def __post_init__(self) -> None:
         """Normalize host, validate RDS token bounds and endpoints, and initialize cache state."""
-        normalized_host = _normalize_host(self.endpoint_host, field_name="endpoint_host")
+        normalized_host = normalize_host(self.endpoint_host, field_name="endpoint_host")
         if normalized_host != self.endpoint_host:
             msgspec.structs.force_setattr(self, "endpoint_host", normalized_host)
         port: Any = self.port
@@ -318,7 +318,7 @@ class AWSAuroraDSQLIAMTokenProvider(_BaseAWSSigV4TokenProvider, frozen=True, kw_
 
     def __post_init__(self) -> None:
         """Normalize hostname, validate Aurora DSQL bounds and endpoints, and initialize cache state."""
-        normalized_host = _normalize_host(self.hostname, field_name="hostname")
+        normalized_host = normalize_host(self.hostname, field_name="hostname")
         if normalized_host != self.hostname:
             msgspec.structs.force_setattr(self, "hostname", normalized_host)
         self._init_aws_provider(max_ttl_seconds=_MAX_DSQL_IAM_TTL_SECONDS)
@@ -405,7 +405,7 @@ class _SignerDispatchPlan(msgspec.Struct, frozen=True, gc=False):
     single_positional_required: bool = False
 
 
-class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
+class _BaseAWSRDSDialer(BaseTokenDialerMixin):
     """Shared metadata, RDS Root CA `verify-full` TLS context, and SigV4 IAM token provider wrapper."""
 
     __slots__ = (
@@ -445,7 +445,7 @@ class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
         clock: Callable[[], float] | None = None,
         signer: Callable[..., Any] | None = None,
     ) -> None:
-        _validate_token_dialer_inputs(port, token_provider)
+        validate_token_dialer_inputs(port, token_provider)
 
         provisional_engine = self._normalize_rds_engine(engine, default_from_port=port) if engine is not None else None
         provider_user = getattr(token_provider, "username", None) if token_provider is not None else None
@@ -647,19 +647,19 @@ class _BaseAWSRDSDialer(_BaseTokenDialerMixin):
         return int(raw_port) if raw_port.isascii() and raw_port.isdigit() else None
 
 
-class SyncAWSRDSDialer(_SyncTokenDialerMixin, _BaseAWSRDSDialer):
+class SyncAWSRDSDialer(SyncTokenDialerMixin, _BaseAWSRDSDialer):
     """Synchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class AsyncAWSRDSDialer(_AsyncTokenDialerMixin, _BaseAWSRDSDialer):
+class AsyncAWSRDSDialer(AsyncTokenDialerMixin, _BaseAWSRDSDialer):
     """Asynchronous AWS RDS, Aurora, and RDS Proxy `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
+class _BaseAWSAuroraDSQLDialer(BaseTokenDialerMixin):
     """Shared metadata, WebPKI `verify-full` TLS context, and SigV4 `dsql` token provider wrapper."""
 
     __slots__ = (
@@ -698,7 +698,7 @@ class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
         clock: Callable[[], float] | None = None,
         signer: Callable[..., Any] | None = None,
     ) -> None:
-        _validate_token_dialer_inputs(port, token_provider)
+        validate_token_dialer_inputs(port, token_provider)
 
         provider_region = getattr(token_provider, "region", None) if token_provider is not None else None
         effective_admin = self._resolve_admin(admin, endpoint_host, token_provider)
@@ -850,13 +850,13 @@ class _BaseAWSAuroraDSQLDialer(_BaseTokenDialerMixin):
         return next(iter(declared.values()), False)
 
 
-class SyncAWSAuroraDSQLDialer(_SyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
+class SyncAWSAuroraDSQLDialer(SyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
     """Synchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
 
 
-class AsyncAWSAuroraDSQLDialer(_AsyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
+class AsyncAWSAuroraDSQLDialer(AsyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer):
     """Asynchronous AWS Aurora DSQL `verify-full` TLS and SigV4 IAM dialer."""
 
     __slots__ = ()
@@ -864,7 +864,7 @@ class AsyncAWSAuroraDSQLDialer(_AsyncTokenDialerMixin, _BaseAWSAuroraDSQLDialer)
 
 def _validate_aws_https_url(raw: str, *, field_name: str) -> str:
     """Validate an AWS endpoint URL, requiring HTTPS for non-loopback hosts."""
-    return _require_https_unless_loopback(_validate_http_url(raw, field_name=field_name), field_name=field_name)
+    return require_https_unless_loopback(validate_http_url(raw, field_name=field_name), field_name=field_name)
 
 
 def _is_aws_ipv6_metadata_host(host: str) -> bool:
@@ -873,16 +873,16 @@ def _is_aws_ipv6_metadata_host(host: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return isinstance(ip, ipaddress.IPv6Address) and ip in _AWS_IPV6_METADATA_NETWORK
+    return isinstance(ip, ipaddress.IPv6Address) and ip in AWS_IPV6_METADATA_NETWORK
 
 
 def _validate_ecs_credentials_url(raw_url: str) -> tuple[str, bool]:
     """Validate an AWS ECS / Pod Identity credentials URL against the host and HTTPS allowlist."""
-    normalized = _validate_http_url(raw_url, field_name="AWS_CONTAINER_CREDENTIALS_URI")
+    normalized = validate_http_url(raw_url, field_name="AWS_CONTAINER_CREDENTIALS_URI")
     parsed = urlsplit(normalized)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    bypass_proxy = _should_bypass_proxy(host)
+    bypass_proxy = should_bypass_proxy(host)
     if scheme == "https":
         return normalized, bypass_proxy
     if is_loopback_host(host) or host in _AWS_ECS_LINK_LOCAL_HOSTS or _is_aws_ipv6_metadata_host(host):
@@ -896,7 +896,7 @@ def _validate_ecs_credentials_url(raw_url: str) -> tuple[str, bool]:
 
 def _validate_aws_imds_base_url(raw_url: str, *, field_name: str) -> str:
     """Validate an EC2 IMDSv2 base URL against loopback, link-local IMDS, IPv6 metadata, or HTTPS."""
-    normalized = _validate_http_url(raw_url, field_name=field_name).rstrip("/")
+    normalized = validate_http_url(raw_url, field_name=field_name).rstrip("/")
     parsed = urlsplit(normalized)
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
@@ -1011,7 +1011,7 @@ def _parse_aws_credentials_json_bytes(
     require_version: int | None = None,
 ) -> _ResolvedAWSCredentials:
     """Decode an ECS, EC2 IMDSv2, or `credential_process` JSON credential payload via centralized `decode_json`."""
-    decoded = _decode_json_mapping(raw_bytes, source_label=source_label)
+    decoded = decode_json_mapping(raw_bytes, source_label=source_label)
     if require_version is not None:
         version_val = decoded.get("Version")
         if isinstance(version_val, bool) or version_val != require_version:
@@ -1036,7 +1036,7 @@ def _parse_aws_credentials_json_bytes(
             raise ImproperConfigurationError(msg)
         session_token = raw_token.strip() or None
     raw_exp = decoded.get("Expiration")
-    expires_at = _parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
+    expires_at = parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
     return _ResolvedAWSCredentials(
         access_key_id=raw_ak.strip(),
         secret_access_key=raw_sk.strip(),
@@ -1080,7 +1080,7 @@ def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _Resolve
         raise ImproperConfigurationError(msg)
     st = fields.get("SessionToken") or None
     raw_exp = fields.get("Expiration")
-    expires_at = _parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
+    expires_at = parse_iso8601_timestamp(raw_exp, field_name="Expiration") if raw_exp is not None else None
     return _ResolvedAWSCredentials(
         access_key_id=ak,
         secret_access_key=sk,
@@ -1220,10 +1220,10 @@ def _fetch_sts_assume_role_credentials(
     )
     req = urllib.request.Request(validated_url, data=body, headers=headers, method="POST")
     host = (urlsplit(validated_url).hostname or "").lower()
-    raw_xml = _fetch_credential_http_bytes(
+    raw_xml = fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
-        bypass_proxy=_should_bypass_proxy(host),
+        bypass_proxy=should_bypass_proxy(host),
         endpoint_label="AWS STS endpoint",
     )
     return _parse_sts_credentials_xml(raw_xml, action_label="AssumeRole")
@@ -1238,7 +1238,7 @@ def _fetch_sts_web_identity_credentials(
     sts_endpoint: str | None,
 ) -> _ResolvedAWSCredentials:
     """Re-read the Web Identity JWT token file and exchange it via AWS STS `AssumeRoleWithWebIdentity`."""
-    web_identity_token = _read_secret_token_file(token_file, label="AWS Web Identity token file")
+    web_identity_token = read_secret_token_file(token_file, label="AWS Web Identity token file")
     validated_url = _resolve_sts_endpoint_url(region=region, sts_endpoint=sts_endpoint)
     body = urlencode(
         {
@@ -1259,10 +1259,10 @@ def _fetch_sts_web_identity_credentials(
         method="POST",
     )
     host = (urlsplit(validated_url).hostname or "").lower()
-    raw_xml = _fetch_credential_http_bytes(
+    raw_xml = fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
-        bypass_proxy=_should_bypass_proxy(host),
+        bypass_proxy=should_bypass_proxy(host),
         endpoint_label="AWS STS endpoint",
     )
     return _parse_sts_credentials_xml(raw_xml, action_label="AssumeRoleWithWebIdentity")
@@ -1270,7 +1270,7 @@ def _fetch_sts_web_identity_credentials(
 
 def _parse_sso_role_credentials_json_bytes(raw_bytes: bytes) -> _ResolvedAWSCredentials:
     """Decode an AWS SSO Portal `GetRoleCredentials` JSON response without leaking payload details."""
-    decoded = _decode_json_mapping(raw_bytes, source_label="AWS SSO GetRoleCredentials")
+    decoded = decode_json_mapping(raw_bytes, source_label="AWS SSO GetRoleCredentials")
     role_creds = decoded.get("roleCredentials")
     if not isinstance(role_creds, Mapping):
         msg = "AWS SSO GetRoleCredentials response missing roleCredentials object"
@@ -1297,7 +1297,7 @@ def _parse_sso_role_credentials_json_bytes(raw_bytes: bytes) -> _ResolvedAWSCred
                 raise ImproperConfigurationError(msg)
             expires_at = exp_val / 1000.0 if exp_val > 1e11 else exp_val
         else:
-            expires_at = _parse_iso8601_timestamp(raw_exp, field_name="expiration")
+            expires_at = parse_iso8601_timestamp(raw_exp, field_name="expiration")
     return _ResolvedAWSCredentials(
         access_key_id=raw_ak.strip(),
         secret_access_key=raw_sk.strip(),
@@ -1348,7 +1348,7 @@ def _fetch_aws_sso_credentials(
         msg = f"AWS SSO token cache file for profile {profile_name!r} exceeds size limit"
         raise ImproperConfigurationError(msg)
 
-    cache_decoded = _decode_json_mapping(cache_bytes, source_label="AWS SSO token cache")
+    cache_decoded = decode_json_mapping(cache_bytes, source_label="AWS SSO token cache")
 
     raw_access_token = cache_decoded.get("accessToken")
     if not isinstance(raw_access_token, str) or not raw_access_token.strip():
@@ -1363,7 +1363,7 @@ def _fetch_aws_sso_credentials(
     if raw_expires_at is None:
         msg = f"AWS SSO token cache for profile {profile_name!r} is missing expiresAt"
         raise ImproperConfigurationError(msg)
-    token_expires_at = _parse_iso8601_timestamp(raw_expires_at, field_name="expiresAt")
+    token_expires_at = parse_iso8601_timestamp(raw_expires_at, field_name="expiresAt")
     if token_expires_at <= now_ts:
         msg = f"AWS SSO cached access token for profile {profile_name!r} is expired"
         raise ImproperConfigurationError(msg)
@@ -1392,10 +1392,10 @@ def _fetch_aws_sso_credentials(
         method="GET",
     )
     host = (parsed_base.hostname or "").lower()
-    raw_creds = _fetch_credential_http_bytes(
+    raw_creds = fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
-        bypass_proxy=_should_bypass_proxy(host),
+        bypass_proxy=should_bypass_proxy(host),
         endpoint_label="AWS SSO endpoint",
     )
     return _parse_sso_role_credentials_json_bytes(raw_creds)
@@ -1462,7 +1462,7 @@ def _fetch_ecs_container_credentials(
     auth_token_file = (os.environ.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") or "").strip()
     auth_token_env = (os.environ.get("AWS_CONTAINER_AUTHORIZATION_TOKEN") or "").strip()
     if auth_token_file:
-        auth_token = _read_secret_token_file(
+        auth_token = read_secret_token_file(
             auth_token_file,
             label="AWS container authorization token file",
         )
@@ -1477,7 +1477,7 @@ def _fetch_ecs_container_credentials(
         headers["Authorization"] = auth_token_env
 
     req = urllib.request.Request(validated_url, headers=headers, method="GET")
-    raw_bytes = _fetch_credential_http_bytes(
+    raw_bytes = fetch_credential_http_bytes(
         req,
         timeout=_DEFAULT_AWS_HTTP_TIMEOUT_SECONDS,
         bypass_proxy=bypass_proxy,
@@ -1506,13 +1506,13 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         method="PUT",
     )
     try:
-        imds_token_bytes = _fetch_credential_http_bytes(
+        imds_token_bytes = fetch_credential_http_bytes(
             token_req,
             timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
             bypass_proxy=True,
             endpoint_label="AWS EC2 IMDSv2 token endpoint",
         )
-    except _CredentialResponseRejectedError:
+    except CredentialResponseRejectedError:
         raise
     except ImproperConfigurationError as exc:
         msg = "AWS IAM database token signing requires AWS credentials or a custom signer"
@@ -1528,7 +1528,7 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         headers={"X-aws-ec2-metadata-token": imds_token},
         method="GET",
     )
-    role_list_bytes = _fetch_credential_http_bytes(
+    role_list_bytes = fetch_credential_http_bytes(
         role_list_req,
         timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
         bypass_proxy=True,
@@ -1553,7 +1553,7 @@ def _fetch_ec2_imdsv2_credentials(*, imds_endpoint: str | None) -> _ResolvedAWSC
         },
         method="GET",
     )
-    creds_bytes = _fetch_credential_http_bytes(
+    creds_bytes = fetch_credential_http_bytes(
         creds_req,
         timeout=_DEFAULT_AWS_IMDS_TIMEOUT_SECONDS,
         bypass_proxy=True,
@@ -1870,7 +1870,7 @@ def _normalize_signed_token(raw_token: Any) -> str:
     if not isinstance(raw_token, str):
         msg = f"Signed IAM token must be a string, got {type(raw_token).__name__}"
         raise ImproperConfigurationError(msg)
-    cleaned = _strip_url_scheme(raw_token)
+    cleaned = strip_url_scheme(raw_token)
     if not cleaned:
         msg = "Signed IAM token cannot be empty"
         raise ImproperConfigurationError(msg)

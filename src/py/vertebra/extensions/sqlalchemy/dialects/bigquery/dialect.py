@@ -9,12 +9,13 @@ from sqlalchemy.sql import compiler
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.sql.type_api import TypeEngine
 
-from vertebra.extensions.sqlalchemy.dialects import _AsyncDialectMixin, _SyncDialectMixin
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _DISCONNECT_SQLSTATES,
-    _GCP_DISCONNECT_PHRASES,
-    _ArraysizeExecutionContext,
-    _register_dialect_kw_args,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    DISCONNECT_SQLSTATES,
+    GCP_DISCONNECT_PHRASES,
+    ArraysizeExecutionContext,
+    AsyncDialectMixin,
+    SyncDialectMixin,
+    register_dialect_kw_args,
 )
 from vertebra.extensions.sqlalchemy.dialects.bigquery.compiler import (
     BigQueryCompiler,
@@ -36,7 +37,7 @@ __all__ = (
 )
 
 
-class BigQueryExecutionContext(_ArraysizeExecutionContext):
+class BigQueryExecutionContext(ArraysizeExecutionContext):
     """Execution context for Vertebra BigQuery dialects."""
 
 
@@ -101,8 +102,8 @@ class BigQueryDialectBase(BigQueryReflectionMixin):
 
     _json_serializer: Any
     _json_deserializer: Any
-    _disconnect_sqlstates = _DISCONNECT_SQLSTATES
-    _extra_disconnect_phrases = _GCP_DISCONNECT_PHRASES
+    _disconnect_sqlstates = DISCONNECT_SQLSTATES
+    _extra_disconnect_phrases = GCP_DISCONNECT_PHRASES
     _check_connection_closed = True
     _check_grpc_unavailable = True
     _guard_parent_dbapi = True
@@ -126,7 +127,7 @@ class BigQueryDialectBase(BigQueryReflectionMixin):
             self._json_deserializer = json_deserializer
 
 
-class SyncBigQueryDialect(BigQueryDialectBase, _SyncDialectMixin, DefaultDialect):
+class SyncBigQueryDialect(BigQueryDialectBase, SyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 synchronous dialect for Google BigQuery (+vtb / +vertebra)."""
 
     name = "bigquery"
@@ -134,7 +135,7 @@ class SyncBigQueryDialect(BigQueryDialectBase, _SyncDialectMixin, DefaultDialect
     supports_statement_cache = True
 
 
-class AsyncBigQueryDialect(BigQueryDialectBase, _AsyncDialectMixin, DefaultDialect):
+class AsyncBigQueryDialect(BigQueryDialectBase, AsyncDialectMixin, DefaultDialect):
     """SQLAlchemy 2.1 asynchronous dialect for Google BigQuery (+vtb_async / +vertebra_async)."""
 
     name = "bigquery"
@@ -143,4 +144,4 @@ class AsyncBigQueryDialect(BigQueryDialectBase, _AsyncDialectMixin, DefaultDiale
     supports_statement_cache = True
 
 
-_register_dialect_kw_args("bigquery", BigQueryDialectBase.construct_arguments)
+register_dialect_kw_args("bigquery", BigQueryDialectBase.construct_arguments)

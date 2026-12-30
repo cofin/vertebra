@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
-from vertebra.embeddings._pushdown import _SQLVectorPushdown
+from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
@@ -23,7 +23,7 @@ class BigQuerySelectPort(Protocol):
         ...
 
 
-class BigQueryEmbeddingPushdown(_SQLVectorPushdown["AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort"]):
+class BigQueryEmbeddingPushdown(SQLVectorPushdown["AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort"]):
     """Execute BigQuery embedding SQL through a sync or async database driver."""
 
     _ENGINE_NAME = "BigQuery"

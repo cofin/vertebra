@@ -39,29 +39,31 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
-    _record_exit_exception,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
+    record_exit_exception,
+)
+from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 
 if TYPE_CHECKING:
     from sqlspec.core import StatementConfig
 
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncOracleDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncOracleDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[OracleSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[OracleAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncOracleDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncOracleDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[OracleSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[OracleAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "OracleAccessToken",
@@ -378,13 +380,13 @@ class OracleSyncConnectionContext(_OracleConnectionContextMixin, _SyncConnection
                 reset_fn()
             except BaseException as exc:
                 _logger.debug("Oracle session reset failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle session reset failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "Oracle session reset failed")
         for sql, params in sql_ops:
             try:
                 OracleSyncConnectionContext._exec_sync(conn, sql, params)
             except BaseException as exc:
                 _logger.debug("Oracle release operation failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle release operation failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "Oracle release operation failed")
         if primary_exc is not None:
             raise primary_exc
 
@@ -465,13 +467,13 @@ class OracleAsyncConnectionContext(_OracleConnectionContextMixin, _AsyncConnecti
                     await shield_cleanup(res)
             except BaseException as exc:
                 _logger.debug("Oracle async session reset failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async session reset failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "Oracle async session reset failed")
         for sql, params in sql_ops:
             try:
                 await shield_cleanup(OracleAsyncConnectionContext._exec_async(conn, sql, params))
             except BaseException as exc:
                 _logger.debug("Oracle async release operation failed", exc_info=True)
-                primary_exc = _record_exit_exception(primary_exc, exc, "Oracle async release operation failed")
+                primary_exc = record_exit_exception(primary_exc, exc, "Oracle async release operation failed")
         if primary_exc is not None:
             raise primary_exc
 
@@ -508,17 +510,17 @@ class OracleSyncSessionContext(_OracleSessionContextMixin, _SyncSessionBase):
     """Synchronous session context manager yielding a fresh `OracleSyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = OracleSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = OracleSyncConnectionContext
 
 
 class OracleAsyncSessionContext(_OracleSessionContextMixin, _AsyncSessionBase):
     """Asynchronous session context manager yielding a fresh `OracleAsyncDriver` per entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = OracleAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = OracleAsyncConnectionContext
 
 
-class _OracleConfigMixin(_AdapterLifecycleMixin):
+class _OracleConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O Oracle configuration, parameter validation, and alias normalization helpers."""
 
     if not TYPE_CHECKING:

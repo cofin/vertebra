@@ -10,10 +10,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.email.base import EmailReceipt
-from vertebra.framework.email.providers import (
-    HttpTransportClient,
-    _RetryableRestTransport,
-)
+from vertebra.framework.email.providers import HttpTransportClient, RetryableRestTransport
 from vertebra.framework.email.smtp import SMTPEmailTransport
 from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -24,7 +21,7 @@ if TYPE_CHECKING:
 __all__ = ("SESEmailTransport",)
 
 
-class SESEmailTransport(_RetryableRestTransport):
+class SESEmailTransport(RetryableRestTransport):
     """Transactional email transport for AWS SES v2 REST API."""
 
     __slots__ = ("_endpoint_url", "_smtp_helper")

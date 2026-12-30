@@ -6,16 +6,13 @@ from vertebra.db.adapters.mongodb.queue import (
     AsyncMongoDBQueueStore,
     SyncMongoDBQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 
 __all__ = ("MongoDBQueueBackend",)
 
 
-class MongoDBQueueBackend(_SqlQueueBackendBase[AsyncMongoDBQueueStore, SyncMongoDBQueueStore]):
+class MongoDBQueueBackend(SqlQueueBackendBase[AsyncMongoDBQueueStore, SyncMongoDBQueueStore]):
     """MongoDB task queue backend using atomic findOneAndUpdate over native stores."""
 
     __slots__ = ("_mongodb_config",)

@@ -159,10 +159,10 @@ sources:
   resource: repo:src/py/vertebra/db/arrow.py::ArrowStreamView
   title: Arrow IPC cursor and ArrowStreamView / ArrowArrayView capsule proxies
 - id: bigquery-embeddings
-  resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
+  resource: repo:src/py/vertebra/db/driver/vector_pushdown.py::extract_vector
   title: BigQuery SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
 - id: spanner-embeddings
-  resource: repo:src/py/vertebra/embeddings/_pushdown.py::extract_vector
+  resource: repo:src/py/vertebra/db/driver/vector_pushdown.py::extract_vector
   title: Spanner SQL embedding pushdown, VERTEX_TASK_TYPES, and extract_vector helper
 - id: resp-driver-base
   resource: repo:src/py/vertebra/db/driver/resp.py::_RESPDriverBase

@@ -12,10 +12,10 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     BaseAsyncSqlQueueStore,
+    BaseSqlQueueStore,
     BaseSyncSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
-    _BaseSqlQueueStore,
     parse_headers,
     parse_metadata,
     parse_table_identifier,
@@ -38,7 +38,7 @@ __all__ = (
 )
 
 
-class _BaseSQLiteQueueStore(_BaseSqlQueueStore):
+class _BaseSQLiteQueueStore(BaseSqlQueueStore):
     """Shared SQL builders and row normalization for synchronous and asynchronous SQLite queue stores."""
 
     __slots__ = ("_dlq_table_name", "_events_table_name")

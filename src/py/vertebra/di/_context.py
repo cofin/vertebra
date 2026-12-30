@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, TypeVar,
 
 import msgspec
 
-from vertebra.di._helpers import _describe_callable, _describe_provider, _format_key, _format_scope_chain, _suggest_key
+from vertebra.di._helpers import describe_callable, describe_provider, format_key, format_scope_chain, suggest_key
 from vertebra.di.core import (
     DependencyKey,
     DIContextClosedError,
@@ -31,10 +31,10 @@ from vertebra.di.core import (
     MissingSeedError,
     Provider,
     ScopeMismatchError,
-    _extract_param_declaration,
+    extract_param_declaration,
     format_dependency_key,
 )
-from vertebra.di.registry import _REGISTRY_SEQUENCE, DIRegistry, ProviderPlan, check_divergence
+from vertebra.di.registry import REGISTRY_SEQUENCE, DIRegistry, ProviderPlan, check_divergence
 from vertebra.typing import Empty
 
 if TYPE_CHECKING:
@@ -91,8 +91,8 @@ class PreparedDIContext:
         if parent is not None and scopes != parent.registry.scopes:
             msg = (
                 f"Cannot nest a context resolving through registry {registry.name!r} inside {parent!r}: "
-                f"{registry.name!r} declares scopes {_format_scope_chain(scopes)}, but "
-                f"{parent.registry.name!r} declares {_format_scope_chain(parent.registry.scopes)}."
+                f"{registry.name!r} declares scopes {format_scope_chain(scopes)}, but "
+                f"{parent.registry.name!r} declares {format_scope_chain(parent.registry.scopes)}."
             )
             raise DIScopeError(msg)
         resolved_scope = _infer_scope(registry, scope, parent)
@@ -100,14 +100,14 @@ class PreparedDIContext:
         if scope_index is None:
             msg = (
                 f"Registry {registry.name!r} has no scope {resolved_scope!r}. "
-                f"Known scopes: {_format_scope_chain(scopes)}"
+                f"Known scopes: {format_scope_chain(scopes)}"
             )
             raise DIScopeError(msg)
         if parent is None:
             if resolved_scope != scopes[0]:
                 msg = (
                     f"A context without a parent has to use the outermost scope {scopes[0]!r}. "
-                    f"Got {resolved_scope!r}. Scope order: {_format_scope_chain(scopes)}"
+                    f"Got {resolved_scope!r}. Scope order: {format_scope_chain(scopes)}"
                 )
                 raise DIScopeError(msg)
         else:
@@ -121,7 +121,7 @@ class PreparedDIContext:
             if scope_index != parent_index + 1:
                 msg = (
                     f"Cannot enter scope {resolved_scope!r} out of order. {resolved_scope!r} does not directly follow "
-                    f"{parent.scope!r}. scope order: {_format_scope_chain(scopes)}"
+                    f"{parent.scope!r}. scope order: {format_scope_chain(scopes)}"
                 )
                 raise DIScopeError(msg)
         self.registry = registry
@@ -231,8 +231,8 @@ class DIContext:
             if parent is not None and scopes != parent._registry.scopes:
                 msg = (
                     f"Cannot nest a context resolving through registry {resolved_registry.name!r} inside {parent!r}: "
-                    f"{resolved_registry.name!r} declares scopes {_format_scope_chain(scopes)}, but "
-                    f"{parent._registry.name!r} declares {_format_scope_chain(parent._registry.scopes)}."
+                    f"{resolved_registry.name!r} declares scopes {format_scope_chain(scopes)}, but "
+                    f"{parent._registry.name!r} declares {format_scope_chain(parent._registry.scopes)}."
                 )
                 raise DIScopeError(msg)
             resolved_scope = _infer_scope(resolved_registry, scope, parent)
@@ -240,14 +240,14 @@ class DIContext:
             if validated_index is None:
                 msg = (
                     f"Registry {resolved_registry.name!r} has no scope {resolved_scope!r}. "
-                    f"Known scopes: {_format_scope_chain(scopes)}"
+                    f"Known scopes: {format_scope_chain(scopes)}"
                 )
                 raise DIScopeError(msg)
             if parent is None:
                 if resolved_scope != scopes[0]:
                     msg = (
                         f"A context without a parent has to use the outermost scope {scopes[0]!r}. "
-                        f"Got {resolved_scope!r}. Scope order: {_format_scope_chain(scopes)}"
+                        f"Got {resolved_scope!r}. Scope order: {format_scope_chain(scopes)}"
                     )
                     raise DIScopeError(msg)
             else:
@@ -259,7 +259,7 @@ class DIContext:
                 if validated_index != parent._scope_index + 1:
                     msg = (
                         f"Cannot enter scope {resolved_scope!r} out of order. {resolved_scope!r} does not directly "
-                        f"follow {parent.scope!r}. scope order: {_format_scope_chain(scopes)}"
+                        f"follow {parent.scope!r}. scope order: {format_scope_chain(scopes)}"
                     )
                     raise DIScopeError(msg)
             resolved_index = validated_index if scope_index is None else scope_index
@@ -277,7 +277,7 @@ class DIContext:
                     if resolved_index != 0:
                         msg = (
                             f"A context without a parent has to use the outermost scope {scopes[0]!r}. "
-                            f"Got {resolved_scope!r}. Scope order: {_format_scope_chain(scopes)}"
+                            f"Got {resolved_scope!r}. Scope order: {format_scope_chain(scopes)}"
                         )
                         raise DIScopeError(msg)
                 else:
@@ -285,14 +285,14 @@ class DIContext:
                         msg = (
                             f"Cannot nest a context resolving through registry {resolved_registry.name!r} "
                             f"inside {parent!r}: {resolved_registry.name!r} declares scopes "
-                            f"{_format_scope_chain(scopes)}, but {parent._registry.name!r} declares "
-                            f"{_format_scope_chain(parent._registry.scopes)}."
+                            f"{format_scope_chain(scopes)}, but {parent._registry.name!r} declares "
+                            f"{format_scope_chain(parent._registry.scopes)}."
                         )
                         raise DIScopeError(msg)
                     if resolved_index != parent._scope_index + 1:
                         msg = (
                             f"Cannot enter scope {resolved_scope!r} out of order. {resolved_scope!r} does not "
-                            f"directly follow {parent._scope!r}. scope order: {_format_scope_chain(scopes)}"
+                            f"directly follow {parent._scope!r}. scope order: {format_scope_chain(scopes)}"
                         )
                         raise DIScopeError(msg)
                     if resolved_registry is not parent._registry:
@@ -416,7 +416,7 @@ class DIContext:
                     raise self._seed_error(seeds, declared, self._registry, self._scope)
             overlap = [key for key in seeds if key in self._seeds]
             if overlap:
-                seeded = ", ".join(_format_key(key) for key in overlap)
+                seeded = ", ".join(format_key(key) for key in overlap)
                 msg = f"Cannot seed {self!r}: it has a value for {seeded}"
                 raise DIRegistrationError(msg)
             if not seeds:
@@ -636,8 +636,8 @@ class DIContext:
                         return cell._value
 
         msg = (
-            f"Cannot statically get {_format_key(dep_key)}. It has not been resolved in "
-            f"{self!r} or any of its parents. entered scopes: {_format_scope_chain(self._entered_scopes)}"
+            f"Cannot statically get {format_key(dep_key)}. It has not been resolved in "
+            f"{self!r} or any of its parents. entered scopes: {format_scope_chain(self._entered_scopes)}"
         )
         raise DIResolutionError(msg)
 
@@ -734,7 +734,7 @@ class DIContext:
         if not target._takes_any_keyword and not target._parameter_names.issuperset(supplied_set):
             undeclared = ", ".join(repr(name) for name in sorted(supplied_set - target._parameter_names))
             msg = (
-                f"Cannot solve the arguments of {_describe_callable(target.fn)}: 'supplied' names "
+                f"Cannot solve the arguments of {describe_callable(target.fn)}: 'supplied' names "
                 f"parameters it does not declare: {undeclared}"
             )
             raise DIResolutionError(msg)
@@ -782,7 +782,7 @@ class DIContext:
                 else:
                     msg = (
                         f"Missing request parameter {decl.param_key!r} for callable "
-                        f"{_describe_callable(target.fn)} parameter {binding.name!r}"
+                        f"{describe_callable(target.fn)} parameter {binding.name!r}"
                     )
                     raise DIScopeError(msg)
 
@@ -836,11 +836,11 @@ class DIContext:
             if not self._closed:
                 if not self._entered:
                     self._entered = True
-                    self._entered_at = next(_REGISTRY_SEQUENCE)
+                    self._entered_at = next(REGISTRY_SEQUENCE)
                 return
             self._closed = False
             self._entered = True
-            self._entered_at = next(_REGISTRY_SEQUENCE)
+            self._entered_at = next(REGISTRY_SEQUENCE)
 
     def close(self, exc: BaseException | None = None) -> None:
         """Run synchronous callbacks and then close synchronous generators in LIFO order."""
@@ -937,7 +937,7 @@ class DIContext:
         if self._parent is not None:
             self._parent._check_usable(allow_running_inside_provider=True)
         self._entered = True
-        self._entered_at = next(_REGISTRY_SEQUENCE)
+        self._entered_at = next(REGISTRY_SEQUENCE)
         parent = self._parent
         if parent is not None:
             with parent._ensure_lock():
@@ -999,7 +999,7 @@ class DIContext:
             target = f"'DIContext.{for_method}()' of " if for_method else ""
             target += repr(self)
             msg = (
-                f"{target} used from inside the provider producing {_format_key(current_provider.key)}. "
+                f"{target} used from inside the provider producing {format_key(current_provider.key)}. "
                 "A provider resolving dependencies dynamically may deadlock by creating a cycle. "
                 "Declare its dependencies as parameters instead"
             )
@@ -1052,7 +1052,7 @@ class DIContext:
             provider = registry._providers.get(key)
             if provider is None:
                 detail = (
-                    f"nothing is registered for it.{_suggest_key(key, declared)} "
+                    f"nothing is registered for it.{suggest_key(key, declared)} "
                     f"Declare it as Provider.seed({key!r}, scope={scope!r}), or drop the seed."
                 )
             elif provider.is_seed:
@@ -1061,10 +1061,10 @@ class DIContext:
                     f"with scope {provider.scope!r} instead."
                 )
             else:
-                detail = f"it is produced by provider {_describe_provider(provider)}."
-            listed = ", ".join(_format_key(k) for k in declared) or "nothing"
+                detail = f"it is produced by provider {describe_provider(provider)}."
+            listed = ", ".join(format_key(k) for k in declared) or "nothing"
             msg = (
-                f"Context for scope {scope!r} was seeded with {_format_key(key)}, which registry "
+                f"Context for scope {scope!r} was seeded with {format_key(key)}, which registry "
                 f"{registry.name!r} does not declare as a seed at scope {scope!r}: {detail} "
                 f"declared here: {listed}"
             )
@@ -1174,7 +1174,7 @@ class DIContext:
                     return cached
             value = self._instantiate_sync(plan, registry, owner)
             if owner._closed:
-                raise DIContextClosedError(f"{owner!r} was closed while resolving {_format_key(plan.key)}")
+                raise DIContextClosedError(f"{owner!r} was closed while resolving {format_key(plan.key)}")
             values = owner._values
             if values is None:
                 values = owner._ensure_values()
@@ -1351,8 +1351,8 @@ class DIContext:
             return dep(**kwargs) if kwargs else dep()
         except BaseException as exc:
             exc.add_note(
-                f"Raised while resolving dependency {_format_key(provider.key)}"
-                f" (scope={provider.scope!r}, provider={_describe_provider(provider)})."
+                f"Raised while resolving dependency {format_key(provider.key)}"
+                f" (scope={provider.scope!r}, provider={describe_provider(provider)})."
             )
             raise
         finally:
@@ -1477,8 +1477,8 @@ class DIContext:
             return dep(**kwargs) if kwargs else dep()
         except BaseException as exc:
             exc.add_note(
-                f"Raised while resolving dependency {_format_key(provider.key)}"
-                f" (scope={provider.scope!r}, provider={_describe_provider(provider)})."
+                f"Raised while resolving dependency {format_key(provider.key)}"
+                f" (scope={provider.scope!r}, provider={describe_provider(provider)})."
             )
             raise
         finally:
@@ -1655,8 +1655,8 @@ class DIContext:
             if cancelled_provider is not None:
                 failure.add_note(
                     "Takes precedence over cancellation delivered during teardown of "
-                    f"{_format_key(cancelled_provider.key)} "
-                    f"(scope={cancelled_provider.scope!r}, provider={_describe_provider(cancelled_provider)})."
+                    f"{format_key(cancelled_provider.key)} "
+                    f"(scope={cancelled_provider.scope!r}, provider={describe_provider(cancelled_provider)})."
                 )
             elif isinstance(exc, asyncio.CancelledError):
                 failure.add_note("Takes precedence over a cancellation of the cleanup task")
@@ -1951,8 +1951,8 @@ def _add_teardown_note(
 ) -> None:
     suffix = f": {detail}." if detail else "."
     exc.add_note(
-        f"{verb} while tearing down dependency {_format_key(provider.key)}"
-        f" (scope={provider.scope!r}, provider={_describe_provider(provider)}){suffix}"
+        f"{verb} while tearing down dependency {format_key(provider.key)}"
+        f" (scope={provider.scope!r}, provider={describe_provider(provider)}){suffix}"
     )
 
 
@@ -1963,13 +1963,13 @@ def _infer_scope(registry: DIRegistry, scope: str | None, parent: "DIContext | P
         return registry.scopes[0]
     parent_idx = registry._scope_indices.get(parent.scope)
     if parent_idx is None:
-        msg = f"Registry {registry.name!r} has no scope {parent.scope!r}. Known scopes: {_format_scope_chain(registry.scopes)}"
+        msg = f"Registry {registry.name!r} has no scope {parent.scope!r}. Known scopes: {format_scope_chain(registry.scopes)}"
         raise DIScopeError(msg)
     next_idx = parent_idx + 1
     if next_idx >= len(registry.scopes):
         msg = (
             f"Scope {parent.scope!r} is the innermost scope of registry {registry.name!r}. "
-            f"No scopes follow it. scope order: {_format_scope_chain(registry.scopes)}"
+            f"No scopes follow it. scope order: {format_scope_chain(registry.scopes)}"
         )
         raise DIScopeError(msg)
     return registry.scopes[next_idx]
@@ -2049,7 +2049,7 @@ def _get_cached_req_param_bindings(registry: DIRegistry, fn: Callable[..., Any])
     entries = {
         binding.name: (
             binding,
-            _extract_param_declaration(
+            extract_param_declaration(
                 binding.name,
                 binding.raw_annotation,
                 has_default=binding.has_default,
@@ -2214,7 +2214,7 @@ async def _step_async_teardown(
 
 
 def _raise_closed_while_resolving(owner: DIContext, key: DependencyKey, fn: Callable[..., Any] | None) -> NoReturn:
-    msg = f"{owner!r} was closed while resolving {_format_key(key)} from provider {_describe_callable(fn)}"
+    msg = f"{owner!r} was closed while resolving {format_key(key)} from provider {describe_callable(fn)}"
     raise DIContextClosedError(msg)
 
 

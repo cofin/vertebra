@@ -53,8 +53,8 @@ from vertebra.agent.mcp.models import (
     ToolCallOutput,
 )
 from vertebra.agent.mcp.mrtr import (
-    _CONFIRMATION_INPUT_KEY,
-    _CONFIRMATION_STATE_KEY,
+    CONFIRMATION_INPUT_KEY,
+    CONFIRMATION_STATE_KEY,
     CONTINUATION_CONTEXT_KEY,
     CacheMRTRStore,
     ElicitParameter,
@@ -567,10 +567,10 @@ class ToolHandlers(CoreBase):
                             timeout_s=self.config.confirmation_timeout_seconds,
                         )
                         if self._is_confirmation_continuation(fulfilled):
-                            response = fulfilled.input_responses.get(_CONFIRMATION_INPUT_KEY)
+                            response = fulfilled.input_responses.get(CONFIRMATION_INPUT_KEY)
                             self._assert_confirmation_accepted(tool_name, response)
                             raw_state = (
-                                fulfilled.state.get(_CONFIRMATION_STATE_KEY)
+                                fulfilled.state.get(CONFIRMATION_STATE_KEY)
                                 if isinstance(fulfilled.state, Mapping)
                                 else None
                             )
@@ -1117,7 +1117,7 @@ class ToolHandlers(CoreBase):
 
     @staticmethod
     def _is_confirmation_continuation(continuation: MCPStepContinuation) -> bool:
-        return isinstance(continuation.state, Mapping) and _CONFIRMATION_STATE_KEY in continuation.state
+        return isinstance(continuation.state, Mapping) and CONFIRMATION_STATE_KEY in continuation.state
 
     def _bind_confirmation_state(
         self,
@@ -1126,15 +1126,15 @@ class ToolHandlers(CoreBase):
         arguments: Mapping[str, Any],
         context: AgentContext | None,
     ) -> MCPInputRequired:
-        if not isinstance(required.state, Mapping) or _CONFIRMATION_STATE_KEY not in required.state:
+        if not isinstance(required.state, Mapping) or CONFIRMATION_STATE_KEY not in required.state:
             return required
-        raw_state = required.state[_CONFIRMATION_STATE_KEY]
+        raw_state = required.state[CONFIRMATION_STATE_KEY]
         bound_entry = dict(raw_state) if isinstance(raw_state, Mapping) else {}
         bound_entry["tool"] = tool_name
         bound_entry["arguments_digest"] = self._arguments_digest(arguments)
         bound_entry["owner"] = self.caller_owner(context)
         merged_state = dict(required.state)
-        merged_state[_CONFIRMATION_STATE_KEY] = bound_entry
+        merged_state[CONFIRMATION_STATE_KEY] = bound_entry
         return msgspec.structs.replace(required, state=merged_state)
 
     async def _issue_confirmation_continuation(
@@ -1152,9 +1152,9 @@ class ToolHandlers(CoreBase):
             msg = "MCP continuation manager could not be initialized"
             raise RuntimeError(msg)
         required = MCPInputRequired(
-            input_requests={_CONFIRMATION_INPUT_KEY: self._build_confirmation_input_request(tool_name, arguments)},
+            input_requests={CONFIRMATION_INPUT_KEY: self._build_confirmation_input_request(tool_name, arguments)},
             state={
-                _CONFIRMATION_STATE_KEY: {
+                CONFIRMATION_STATE_KEY: {
                     "tool": tool_name,
                     "arguments_digest": self._arguments_digest(arguments),
                     "owner": self.caller_owner(context),
@@ -1170,7 +1170,7 @@ class ToolHandlers(CoreBase):
         arguments: Mapping[str, Any],
         context: AgentContext | None,
     ) -> str | None:
-        raw_state = continuation.state.get(_CONFIRMATION_STATE_KEY) if isinstance(continuation.state, Mapping) else None
+        raw_state = continuation.state.get(CONFIRMATION_STATE_KEY) if isinstance(continuation.state, Mapping) else None
         if (
             not isinstance(raw_state, Mapping)
             or raw_state.get("tool") != tool_name
@@ -1180,7 +1180,7 @@ class ToolHandlers(CoreBase):
             raise JSONRPCException(
                 JSONRPCError(code=INVALID_PARAMS, message="MCP requestState is invalid, expired, or already used")
             )
-        response = continuation.input_responses.get(_CONFIRMATION_INPUT_KEY)
+        response = continuation.input_responses.get(CONFIRMATION_INPUT_KEY)
         self._assert_confirmation_accepted(tool_name, response)
         action_id = raw_state.get("confirmation_id")
         return action_id if isinstance(action_id, str) and action_id else None

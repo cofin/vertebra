@@ -99,16 +99,9 @@ from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteSyncConfig,
 )
 from vertebra.extensions.sqlspec.adapters.sqlite.driver import SQLiteSyncDriver
-from vertebra.extensions.sqlspec.driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    LazyStoreAttr,
-    _arrow_cursor_to_pyarrow,
-    _DriverAsyncRowSource,
-    _DriverSyncRowSource,
-    native_statement_config,
-)
-from vertebra.extensions.sqlspec.driver._helpers import _fn_accepts_param_cached, callable_accepts_param
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver, LazyStoreAttr, native_statement_config
+from vertebra.extensions.sqlspec.driver.base import _DriverAsyncRowSource, _DriverSyncRowSource, arrow_cursor_to_pyarrow
+from vertebra.extensions.sqlspec.driver.helpers import _fn_accepts_param_cached, callable_accepts_param
 from vertebra.extensions.sqlspec.native import _ActiveSessionHandle, _resolve_binding
 from vertebra.utils.module_loader import import_module
 
@@ -1290,24 +1283,24 @@ def test_driver_exception_mapping_and_arrow_helpers() -> None:
         def to_arrow_ipc(self) -> bytes:
             return ipc_bytes
 
-    ipc_table, ipc_rows = _arrow_cursor_to_pyarrow(_IpcCursor(), "table")
+    ipc_table, ipc_rows = arrow_cursor_to_pyarrow(_IpcCursor(), "table")
     assert isinstance(ipc_table, pa.Table)
     assert ipc_rows == 3
 
-    pylist_reader, pylist_rows = _arrow_cursor_to_pyarrow([{"id": 1}, {"id": 2}], "reader")
+    pylist_reader, pylist_rows = arrow_cursor_to_pyarrow([{"id": 1}, {"id": 2}], "reader")
     assert isinstance(pylist_reader, pa.RecordBatchReader)
     assert pylist_rows == 2
 
-    batches_out, batches_rows = _arrow_cursor_to_pyarrow(table, "batches")
+    batches_out, batches_rows = arrow_cursor_to_pyarrow(table, "batches")
     assert len(batches_out) == 1
     assert batches_rows == 3
 
-    batch_out, batch_rows = _arrow_cursor_to_pyarrow(table, "batch")
+    batch_out, batch_rows = arrow_cursor_to_pyarrow(table, "batch")
     assert isinstance(batch_out, pa.RecordBatch)
     assert batch_rows == 3
 
     empty_table = pa.table({"id": pa.array([], type=pa.int64())})
-    empty_batch, empty_rows = _arrow_cursor_to_pyarrow(empty_table, "batch")
+    empty_batch, empty_rows = arrow_cursor_to_pyarrow(empty_table, "batch")
     assert isinstance(empty_batch, pa.Table)
     assert empty_batch.num_rows == 0
     assert empty_rows == 0

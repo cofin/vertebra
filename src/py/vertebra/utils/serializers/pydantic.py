@@ -5,9 +5,9 @@ from types import GenericAlias
 from typing import Annotated, Any, ClassVar, Final, NewType, TypeAliasType, get_args, get_origin
 
 from vertebra.typing import PYDANTIC_INSTALLED, MissingDependencyError
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.type_guards import unwrap_type_alias
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 __all__ = (
     "get_pydantic_list_adapter",
@@ -26,7 +26,7 @@ _PYDANTIC_CLASS_ATTRS: Final[tuple[str, ...]] = (
     "__pydantic_complete__",
 )
 
-_NON_PYDANTIC_FAST_TYPES: Final[frozenset[type[Any]]] = frozenset(
+NON_PYDANTIC_FAST_TYPES: Final[frozenset[type[Any]]] = frozenset(
     (dict, list, str, int, float, bool, bytes, tuple, type(None)),
 )
 

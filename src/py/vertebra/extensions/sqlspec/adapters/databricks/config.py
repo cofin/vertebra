@@ -23,24 +23,26 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
 )
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncDatabricksDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncDatabricksDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[Any]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncDatabricksDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncDatabricksDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = AdapterAsyncSessionContext[Any]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "DatabricksAsyncConfig",
@@ -166,7 +168,7 @@ class DatabricksSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `DatabricksSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DatabricksSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = DatabricksSyncConnectionContext
     _engine_label: ClassVar[str] = "Databricks"
 
 
@@ -174,11 +176,11 @@ class DatabricksAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `DatabricksAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DatabricksAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = DatabricksAsyncConnectionContext
     _engine_label: ClassVar[str] = "Databricks"
 
 
-class _DatabricksConfigMixin(_AdapterLifecycleMixin):
+class _DatabricksConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O Databricks configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

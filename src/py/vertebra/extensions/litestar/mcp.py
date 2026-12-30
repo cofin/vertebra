@@ -6,7 +6,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vertebra.typing import MissingDependencyError
-from vertebra.utils import module_loader as _module_loader
+from vertebra.utils import module_loader
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -56,7 +56,7 @@ class JSONRPCFrameClassifier:
             ValueError: If the payload is not a JSON object or array, is invalid JSON,
                 repeats an envelope key, or carries an id that is not a string, number, or null.
         """
-        native_mod = _module_loader.ensure_module("vertebra._vertebra")
+        native_mod = module_loader.ensure_module("vertebra._vertebra")
         return cast("tuple[int, str | None, str | None]", native_mod.classify_jsonrpc_frame(payload))
 
     @staticmethod
@@ -207,10 +207,10 @@ class ObjectStoreSkillSource:
 
     @staticmethod
     async def _read(get: "Callable[..., Any]", *args: Any) -> Any:
-        inspect_mod = _module_loader.ensure_module("inspect")
+        inspect_mod = module_loader.ensure_module("inspect")
         if inspect_mod.iscoroutinefunction(get):
             return await get(*args)
-        conc_mod = _module_loader.ensure_module("vertebra.utils.concurrency")
+        conc_mod = module_loader.ensure_module("vertebra.utils.concurrency")
         value = await conc_mod.run_sync(get, *args)
         return await value if inspect_mod.isawaitable(value) else value
 
@@ -225,7 +225,7 @@ def create_shm_mcp_task_config(
 ) -> "MCPTaskConfig":
     """Create an MCPTaskConfig backed by Vertebra ResponseCacheStore."""
     litestar_mcp_mod = ensure_module("litestar_mcp", package="litestar-mcp")
-    store_mod = _module_loader.ensure_module("vertebra.extensions.litestar.store")
+    store_mod = module_loader.ensure_module("vertebra.extensions.litestar.store")
     resolved_store = store if store is not None else store_mod.ResponseCacheStore()
     return cast(
         "MCPTaskConfig",
@@ -300,7 +300,7 @@ def _join_route_path(prefix: str, path: str) -> str:
 
 
 def _controller_accepts_owner(controller_cls: type[Any]) -> bool:
-    inspect_mod = _module_loader.ensure_module("inspect")
+    inspect_mod = module_loader.ensure_module("inspect")
     try:
         params = inspect_mod.signature(controller_cls.__init__).parameters
     except (TypeError, ValueError):
@@ -388,8 +388,8 @@ def mcp_descriptor_handler(plugin: "LitestarMCP", path: str) -> Any:
     """Create a descriptor honoring the actual endpoint's filters and request context."""
     litestar = ensure_module("litestar", package="litestar")
     service = ensure_module("litestar_mcp.mcp.service", package="litestar-mcp")
-    models_mod = _module_loader.ensure_module("vertebra.agent.mcp.models")
-    routes_mod = _module_loader.ensure_module("vertebra.agent.mcp.routes")
+    models_mod = module_loader.ensure_module("vertebra.agent.mcp.models")
+    routes_mod = module_loader.ensure_module("vertebra.agent.mcp.routes")
     config = plugin.config
     opt = dict(config.route_opt or {})
     if config.auth is not None:
@@ -498,7 +498,7 @@ else:
             cached = globals().get("LitestarA2AMount")
             if isinstance(cached, type):
                 return cached
-            msgspec_mod = _module_loader.ensure_module("msgspec")
+            msgspec_mod = module_loader.ensure_module("msgspec")
 
             class LitestarA2AMount(msgspec_mod.Struct, frozen=True, kw_only=True):
                 """Configure an upstream A2A mount using its protoc-generated AgentCard."""
@@ -530,7 +530,7 @@ else:
             cached = globals().get("WellKnownAgentCardOffload")
             if isinstance(cached, type):
                 return cached
-            msgspec_mod = _module_loader.ensure_module("msgspec")
+            msgspec_mod = module_loader.ensure_module("msgspec")
 
             class WellKnownAgentCardOffload(msgspec_mod.Struct, frozen=True, gc=False, kw_only=True):
                 """Offload specification and pre-serialized bytes for /.well-known/agent-card.json."""
@@ -558,7 +558,7 @@ else:
                     elif isinstance(card, str):
                         payload = card.encode("utf-8")
                     else:
-                        serializers = _module_loader.ensure_module("vertebra.utils.serializers")
+                        serializers = module_loader.ensure_module("vertebra.utils.serializers")
                         payload = serializers.encode_json_bytes(
                             card if isinstance(card, dict) else getattr(card, "__dict__", {})
                         )
@@ -580,7 +580,7 @@ else:
                 ) -> Any:
                     """Construct an offload descriptor for canonical `/.well-known/mcp.json` discovery."""
                     ensure_module("litestar_mcp", package="litestar-mcp")
-                    routes_mod = _module_loader.ensure_module("vertebra.agent.mcp.routes")
+                    routes_mod = module_loader.ensure_module("vertebra.agent.mcp.routes")
                     payload = routes_mod.render_well_known_mcp_json(
                         config, registry, tool_names=tool_names, skill_names=skill_names
                     )
@@ -629,7 +629,7 @@ else:
         if name == "WellKnownAgentCardOffload":
             return _get_well_known_agent_card_offload_cls()
         if name == "version":
-            metadata_mod = _module_loader.ensure_module("importlib.metadata")
+            metadata_mod = module_loader.ensure_module("importlib.metadata")
             ver_fn = metadata_mod.version
             globals()["version"] = ver_fn
             return ver_fn

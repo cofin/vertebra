@@ -333,13 +333,13 @@ fn try_submit_native_special_checked<'py>(
         .map_err(SpecialSubmitError::BeforeSubmit)?
         .bind(py);
     let is_bg = dispatch_mod
-        .getattr(pyo3::intern!(py, "_is_background_response"))
+        .getattr(pyo3::intern!(py, "is_background_response"))
         .and_then(|f| f.call1((raw,)))
         .and_then(|v| v.is_truthy())
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     if !is_bg {
         let direct_types = dispatch_mod
-            .getattr(pyo3::intern!(py, "_DIRECT_SUBMIT_TYPES"))
+            .getattr(pyo3::intern!(py, "DIRECT_SUBMIT_TYPES"))
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         let is_direct = raw
             .is_instance(&direct_types)
@@ -423,7 +423,7 @@ fn try_submit_native_special_checked<'py>(
     }
 
     let dispatch_special_fn = dispatch_mod
-        .getattr(pyo3::intern!(py, "_dispatch_special_return"))
+        .getattr(pyo3::intern!(py, "dispatch_special_return"))
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     let res = match dispatch_special_fn.call((raw, request_id, tracked_submit), Some(&kwargs)) {
         Ok(res) => res,
@@ -662,9 +662,9 @@ pub(super) fn prepare_native_error_response_logged(
             let helper_fn =
                 FORMAT_DEFAULT_NATIVE_ERROR_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
                     let mod_responses =
-                        py.import(pyo3::intern!(py, "vertebra.server.responses"))?;
+                        py.import(pyo3::intern!(py, "vertebra.server.responses.coercion"))?;
                     Ok(mod_responses
-                        .getattr(pyo3::intern!(py, "_format_default_native_error"))?
+                        .getattr(pyo3::intern!(py, "format_default_native_error"))?
                         .unbind())
                 })?;
             let res = helper_fn

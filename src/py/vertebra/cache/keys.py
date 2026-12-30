@@ -8,31 +8,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_into
 
-__all__ = (
-    "_capped_driver_keys",
-    "_capped_head_key",
-    "_capped_slot_key",
-    "_decode_capped_head",
-    "_decode_capped_reply",
-    "_decode_envelope",
-    "_encode_envelope",
-    "_encode_shm_key",
-    "_escape_redis_glob",
-    "_escape_sql_like",
-    "_is_redis_int_error",
-    "_object_store_item_hex",
-    "_object_store_key",
-    "_object_store_ns_dir",
-    "_parse_int_bytes",
-    "_parse_shm_url",
-    "_parse_sql_url",
-    "_resolve_px_ms",
-    "_validate_key_prefix",
-    "_validate_shm_config",
-    "_validate_sql_table",
-    "parse_url_scheme",
-    "resolve_relative_key_prefix",
-)
+__all__ = ("parse_url_scheme", "resolve_relative_key_prefix")
 
 _SHM_MAX_KEY_BYTES = 128
 _SHM_INLINE_MAX_VALUE_BYTES = 856
@@ -94,7 +70,7 @@ def parse_url_scheme(url: str) -> str:
     return scheme
 
 
-def _validate_key_prefix(key_prefix: str) -> str:
+def validate_key_prefix(key_prefix: str) -> str:
     """Validate a cache namespace prefix, rejecting empty strings and glob wildcards."""
     if not key_prefix or not key_prefix.strip():
         msg = "key_prefix must not be empty"
@@ -105,7 +81,7 @@ def _validate_key_prefix(key_prefix: str) -> str:
     return key_prefix
 
 
-def _parse_shm_url(url: str) -> tuple[str, dict[str, int]]:
+def parse_shm_url(url: str) -> tuple[str, dict[str, int]]:
     """Extract a clean POSIX segment name and validated integer query parameters from a ``shm://`` URL."""
     parsed = urlsplit(url)
     if parsed.fragment:
@@ -134,7 +110,7 @@ def _parse_shm_url(url: str) -> tuple[str, dict[str, int]]:
     return segment, params
 
 
-def _validate_shm_config(
+def validate_shm_config(
     *,
     max_value_bytes: int | None,
     arena_bytes: int | None,
@@ -191,7 +167,7 @@ def _shm_namespace_prefix(key_prefix: str) -> bytes:
     return f"ns~{token}:".encode("ascii")
 
 
-def _encode_shm_key(key_prefix: str, key: str) -> bytes:
+def encode_shm_key(key_prefix: str, key: str) -> bytes:
     """Encode ``key_prefix + key`` to at most 128 UTF-8 bytes with BLAKE2b truncation."""
     ns_prefix = _shm_namespace_prefix(key_prefix)
     key_bytes = key.encode("utf-8")
@@ -204,13 +180,13 @@ def _encode_shm_key(key_prefix: str, key: str) -> bytes:
     return _utf8_prefix_slice(combined, max_slice) + _SHM_KEY_SEP + digest
 
 
-def _object_store_ns_dir(key_prefix: str) -> str:
+def object_store_ns_dir(key_prefix: str) -> str:
     """Return a deterministic directory namespace for object-storage cache keys."""
     digest = hashlib.blake2b(key_prefix.encode("utf-8"), digest_size=_SHM_DIGEST_BYTES).hexdigest()
     return f"vtb-cache/{digest}"
 
 
-def _object_store_key(ns_dir: str, key: str) -> str:
+def object_store_key(ns_dir: str, key: str) -> str:
     """Encode a logical cache key into a segment-bounded object-storage key."""
     hex_key = key.encode("utf-8").hex()
     if not hex_key:
@@ -219,7 +195,7 @@ def _object_store_key(ns_dir: str, key: str) -> str:
     return f"{ns_dir}/{'/'.join(chunks)}.vtb"
 
 
-def _object_store_item_hex(ns_dir: str, item_path: str) -> str | None:
+def object_store_item_hex(ns_dir: str, item_path: str) -> str | None:
     """Extract the raw UTF-8 hex key from an object-storage path under ``ns_dir``."""
     prefix = f"{ns_dir}/"
     if not item_path.startswith(prefix):
@@ -232,7 +208,7 @@ def _object_store_item_hex(ns_dir: str, item_path: str) -> str | None:
     return rel[:-4].replace("/", "")
 
 
-def _escape_redis_glob(text: str) -> str:
+def escape_redis_glob(text: str) -> str:
     """Escape Redis/Valkey ``SCAN MATCH`` glob metacharacters in literal key prefixes."""
     out: list[str] = []
     for ch in text:
@@ -242,7 +218,7 @@ def _escape_redis_glob(text: str) -> str:
     return "".join(out)
 
 
-def _escape_sql_like(text: str) -> str:
+def escape_sql_like(text: str) -> str:
     r"""Escape ``\\``, ``%``, and ``_`` metacharacters for SQL ``LIKE ... ESCAPE '\\'``."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -255,7 +231,7 @@ def _validate_sql_table(table: str) -> str:
     return table
 
 
-def _parse_sql_url(url: str) -> tuple[str, str]:
+def parse_sql_url(url: str) -> tuple[str, str]:
     """Extract the driver URL and validated ``table`` query parameter from a SQL cache URL."""
     base, q_sep, rest = url.partition("?")
     if not q_sep:
@@ -281,12 +257,12 @@ def _parse_sql_url(url: str) -> tuple[str, str]:
     return driver_url, table
 
 
-def _resolve_px_ms(ttl: float) -> int:
+def resolve_px_ms(ttl: float) -> int:
     """Convert a positive TTL in seconds to millisecond ``PX`` precision."""
     return max(1, math.ceil(ttl * 1000))
 
 
-def _parse_int_bytes(raw: bytes, key: str) -> int:
+def parse_int_bytes(raw: bytes, key: str) -> int:
     """Strictly parse UTF-8 ASCII integer bytes or raise ``ValueError``."""
     try:
         decoded = raw.decode("utf-8")
@@ -303,20 +279,20 @@ def _parse_int_bytes(raw: bytes, key: str) -> int:
     return int(text, 10)
 
 
-def _is_redis_int_error(exc: Exception) -> bool:
+def is_redis_int_error(exc: Exception) -> bool:
     """Return True when a Redis/Valkey exception reports a non-integer value."""
     msg = str(exc).lower()
     return "not an integer" in msg or "out of range" in msg or "wrongtype" in msg
 
 
-def _encode_envelope(value: bytes, deadline: float | None) -> bytes:
+def encode_envelope(value: bytes, deadline: float | None) -> bytes:
     """Encode an object-storage cache payload and optional deadline using centralized msgpack."""
     buf = bytearray(_ENVELOPE_MAGIC)
     encode_msgpack_into((deadline, value), buf, len(_ENVELOPE_MAGIC))
     return bytes(buf)
 
 
-def _decode_envelope(raw: bytes | bytearray | memoryview) -> tuple[float | None, bytes]:
+def decode_envelope(raw: bytes | bytearray | memoryview) -> tuple[float | None, bytes]:
     """Decode an object-storage cache envelope into ``(deadline, payload)``."""
     with memoryview(raw) as view:
         magic_len = len(_ENVELOPE_MAGIC)
@@ -326,28 +302,28 @@ def _decode_envelope(raw: bytes | bytearray | memoryview) -> tuple[float | None,
         return decode_msgpack(view[magic_len:], type=tuple[float | None, bytes])
 
 
-def _capped_driver_keys(driver_key: str) -> tuple[str, str]:
+def capped_driver_keys(driver_key: str) -> tuple[str, str]:
     """Return the log and sequence keys of a capped log, sharing one Redis hash tag."""
     return f"{{{driver_key}}}:log", f"{{{driver_key}}}:seq"
 
 
-def _capped_slot_key(key: str, seq: int) -> str:
+def capped_slot_key(key: str, seq: int) -> str:
     """Return the object-storage slot key for sequence ``seq`` of capped log ``key``."""
     return f"{key}:capped:{seq}"
 
 
-def _capped_head_key(key: str) -> str:
+def capped_head_key(key: str) -> str:
     """Return the object-storage head metadata key for capped log ``key``."""
     return f"{key}:capped:h"
 
 
-def _decode_capped_head(raw: bytes) -> tuple[int, int] | None:
+def decode_capped_head(raw: bytes) -> tuple[int, int] | None:
     """Decode ``"<seq>:<maxlen>"`` ASCII head metadata for an object-storage capped log."""
     seq, _, maxlen = raw.decode("ascii", "replace").partition(":")
     return (int(seq), int(maxlen)) if seq.isdigit() and maxlen.isdigit() else None
 
 
-def _decode_capped_reply(reply: Any) -> tuple[int, list[bytes]]:
+def decode_capped_reply(reply: Any) -> tuple[int, list[bytes]]:
     """Decode the ``[last_seq, entries]`` reply of the capped read script."""
     raw_seq, raw_entries = reply
     seq = int(raw_seq.decode("ascii") if isinstance(raw_seq, bytes | bytearray) else raw_seq)

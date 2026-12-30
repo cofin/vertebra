@@ -8,15 +8,7 @@ import msgspec
 
 from vertebra.typing import ImproperConfigurationError
 
-__all__ = (
-    "ParsedPostgresDSN",
-    "_normalize_unix_socket_path",
-    "_parse_bool",
-    "_parse_float",
-    "parse_libpq_conninfo",
-    "parse_postgres_dsn",
-    "parse_query_pairs_strict",
-)
+__all__ = ("ParsedPostgresDSN", "parse_libpq_conninfo", "parse_postgres_dsn", "parse_query_pairs_strict")
 
 
 class ParsedPostgresDSN(msgspec.Struct, frozen=True):
@@ -193,7 +185,7 @@ def parse_postgres_dsn(dsn: str) -> ParsedPostgresDSN:
     elif "hostaddr" in params and params["hostaddr"] != "":
         kv_hosts = tuple(item for item in params["hostaddr"].split(",") if item)
     if "port" in params and params["port"] != "":
-        kv_ports = tuple(_parse_int(p, field_name="port", minimum=1, maximum=65535) for p in params["port"].split(","))
+        kv_ports = tuple(parse_int(p, field_name="port", minimum=1, maximum=65535) for p in params["port"].split(","))
     return ParsedPostgresDSN(
         scheme=None,
         hosts=kv_hosts,
@@ -219,7 +211,7 @@ def _unquote_strict(raw: str, *, field_name: str) -> str:
         raise ImproperConfigurationError(f"Invalid UTF-8 percent-encoding in PostgreSQL {field_name}: {raw!r}") from exc
 
 
-def _parse_int(value: Any, *, field_name: str, minimum: int | None = None, maximum: int | None = None) -> int:
+def parse_int(value: Any, *, field_name: str, minimum: int | None = None, maximum: int | None = None) -> int:
     """Parse strict integer option rejecting booleans and out-of-range values."""
     if isinstance(value, bool):
         raise ImproperConfigurationError(f"{field_name} cannot be a boolean")
@@ -242,7 +234,7 @@ def _parse_int(value: Any, *, field_name: str, minimum: int | None = None, maxim
     return parsed
 
 
-def _parse_float(value: Any, *, field_name: str, positive: bool = False) -> float:
+def parse_float(value: Any, *, field_name: str, positive: bool = False) -> float:
     """Parse float duration option rejecting booleans and non-positive values when requested."""
     if isinstance(value, bool):
         raise ImproperConfigurationError(f"{field_name} cannot be a boolean")
@@ -255,7 +247,7 @@ def _parse_float(value: Any, *, field_name: str, positive: bool = False) -> floa
     return parsed
 
 
-def _parse_bool(value: Any, *, field_name: str) -> bool:
+def parse_bool(value: Any, *, field_name: str) -> bool:
     """Parse libpq boolean flag string or Python bool."""
     if isinstance(value, bool):
         return value
@@ -303,7 +295,7 @@ def _split_authority_hosts(host_section: str) -> list[tuple[str, int | None]]:
                 parsed.append((_unquote_strict(host_part, field_name="host"), None))
             elif rest.startswith(":"):
                 port_text = rest[1:]
-                port_val = _parse_int(port_text, field_name="port", minimum=1, maximum=65535)
+                port_val = parse_int(port_text, field_name="port", minimum=1, maximum=65535)
                 parsed.append((_unquote_strict(host_part, field_name="host"), port_val))
             else:
                 raise ImproperConfigurationError(f"Invalid authority suffix after IPv6 host: {raw_entry!r}")
@@ -311,14 +303,14 @@ def _split_authority_hosts(host_section: str) -> list[tuple[str, int | None]]:
             host_part, port_text = raw_entry.rsplit(":", 1)
             if ":" in host_part:
                 raise ImproperConfigurationError(f"IPv6 host must be enclosed in brackets: {raw_entry!r}")
-            port_val = _parse_int(port_text, field_name="port", minimum=1, maximum=65535)
+            port_val = parse_int(port_text, field_name="port", minimum=1, maximum=65535)
             parsed.append((_unquote_strict(host_part, field_name="host"), port_val))
         else:
             parsed.append((_unquote_strict(raw_entry, field_name="host"), None))
     return parsed
 
 
-def _normalize_unix_socket_path(directory_or_socket: str, port: int) -> str:
+def normalize_unix_socket_path(directory_or_socket: str, port: int) -> str:
     """Convert a Unix socket directory or full ``.s.PGSQL.<port>`` path into canonical socket path."""
     cleaned = directory_or_socket.rstrip("/") or "/"
     basename = posixpath.basename(cleaned)

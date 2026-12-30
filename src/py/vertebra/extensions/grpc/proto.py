@@ -15,10 +15,10 @@ import msgspec.inspect
 from msgspec.inspect import is_struct_type
 
 from vertebra.build.codegen.protobuf import (
-    _PROTO_MAX_TAG,
-    _PROTO_RESERVED_TAG_END,
-    _PROTO_RESERVED_TAG_START,
-    _VALID_PROTO_MAP_KEYS,
+    PROTO_MAX_TAG,
+    PROTO_RESERVED_TAG_END,
+    PROTO_RESERVED_TAG_START,
+    VALID_PROTO_MAP_KEYS,
     ProtobufGenerator,
     ProtoFieldSpec,
     ProtoMessageSpec,
@@ -270,10 +270,10 @@ class ProtobufSchemaGenerator:
 
         def _alloc_tag() -> int:
             nonlocal next_tag
-            while next_tag in reserved_tags or (_PROTO_RESERVED_TAG_START <= next_tag <= _PROTO_RESERVED_TAG_END):
+            while next_tag in reserved_tags or (PROTO_RESERVED_TAG_START <= next_tag <= PROTO_RESERVED_TAG_END):
                 next_tag = (
-                    _PROTO_RESERVED_TAG_END + 1
-                    if _PROTO_RESERVED_TAG_START <= next_tag <= _PROTO_RESERVED_TAG_END
+                    PROTO_RESERVED_TAG_END + 1
+                    if PROTO_RESERVED_TAG_START <= next_tag <= PROTO_RESERVED_TAG_END
                     else next_tag + 1
                 )
             tag = next_tag
@@ -298,7 +298,7 @@ class ProtobufSchemaGenerator:
 
             if isinstance(type_info, msgspec.inspect.DictType):
                 key_proto = self._scalar_or_message_type(type_info.key_type, type_names=type_names, context=ctx)
-                if key_proto not in _VALID_PROTO_MAP_KEYS:
+                if key_proto not in VALID_PROTO_MAP_KEYS:
                     raise ValueError(f"Illegal proto3 map key type {key_proto!r} for field {ctx}")
                 val_proto = self._scalar_or_message_type(type_info.value_type, type_names=type_names, context=ctx)
                 number = explicit_tag if explicit_tag is not None else _alloc_tag()
@@ -410,11 +410,9 @@ def _extract_proto_tag(raw_hint: Any, context: str) -> int | None:
                 raw_tag = meta["proto_tag"]
                 if isinstance(raw_tag, bool) or not isinstance(raw_tag, int):
                     raise ValueError(f"Invalid proto_tag {raw_tag!r} on {context}: expected positive integer")
-                if raw_tag < 1 or raw_tag > _PROTO_MAX_TAG:
-                    raise ValueError(
-                        f"Invalid proto_tag {raw_tag} on {context}: must be between 1 and {_PROTO_MAX_TAG}"
-                    )
-                if _PROTO_RESERVED_TAG_START <= raw_tag <= _PROTO_RESERVED_TAG_END:
+                if raw_tag < 1 or raw_tag > PROTO_MAX_TAG:
+                    raise ValueError(f"Invalid proto_tag {raw_tag} on {context}: must be between 1 and {PROTO_MAX_TAG}")
+                if PROTO_RESERVED_TAG_START <= raw_tag <= PROTO_RESERVED_TAG_END:
                     raise ValueError(f"Illegal reserved proto_tag {raw_tag} on {context} (19000..19999 is reserved)")
                 if found is not None and found != raw_tag:
                     raise ValueError(f"Conflicting proto_tag values {found} and {raw_tag} on {context}")

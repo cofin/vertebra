@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self
 
 import msgspec
 
-from vertebra._vertebra import ArrowCursor as _RustArrowCursor
+from vertebra._vertebra import ArrowCursor as RawArrowCursor
 from vertebra._vertebra import InterfaceError, NotSupportedError
 from vertebra.db.adapters.databricks.config import DATABRICKS_DIALECT_TAG, DatabricksConfig
 from vertebra.db.adapters.databricks.core import DatabricksCore
@@ -16,13 +16,13 @@ from vertebra.db.arrow import (
     ArrowArrayView,
     ArrowCursor,
     ArrowStreamView,
-    _table_to_rows_and_cols,
+    table_to_rows_and_cols,
     write_arrow_shm,
 )
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
@@ -389,7 +389,7 @@ class SyncDatabricksClientProtocol(Protocol):
         disposition: str | None = None,
         byte_limit: int | None = None,
         row_limit: int | None = None,
-    ) -> _RustArrowCursor | ArrowCursor:
+    ) -> RawArrowCursor | ArrowCursor:
         """Execute a statement synchronously and return an ``ArrowCursor``."""
         ...
 
@@ -902,7 +902,7 @@ class AsyncDatabricksClientProtocol(Protocol):
         disposition: str | None = None,
         byte_limit: int | None = None,
         row_limit: int | None = None,
-    ) -> Awaitable[_RustArrowCursor | ArrowCursor]:
+    ) -> Awaitable[RawArrowCursor | ArrowCursor]:
         """Execute a statement asynchronously and return an ``ArrowCursor``."""
         ...
 
@@ -1343,18 +1343,18 @@ def _coerce_databricks_arrow_source(
         if len(data) == 0:
             return [], tuple(columns or ()), None
         cursor_source = ArrowCursor(bytes(data))
-        rows, cols = _table_to_rows_and_cols(cursor_source, columns)
+        rows, cols = table_to_rows_and_cols(cursor_source, columns)
         return rows, cols, cursor_source if columns is None else None
     if hasattr(data, "read_all"):
         table = data.read_all()
-        rows, cols = _table_to_rows_and_cols(table, columns)
+        rows, cols = table_to_rows_and_cols(table, columns)
         return rows, cols, table if columns is None else None
     if not isinstance(data, ArrowCursor) and not hasattr(data, "to_pylist") and not hasattr(data, "to_dicts"):
         if hasattr(data, "__arrow_c_stream__") or type(data).__name__ == "PyCapsule":
             pa = ensure_module("pyarrow", package="pyarrow")
             stream_source = ArrowStreamView(data) if type(data).__name__ == "PyCapsule" else data
             table = pa.RecordBatchReader.from_stream(stream_source).read_all()
-            rows, cols = _table_to_rows_and_cols(table, columns)
+            rows, cols = table_to_rows_and_cols(table, columns)
             return rows, cols, table if columns is None else None
         if hasattr(data, "__arrow_c_array__") or (
             isinstance(data, tuple)
@@ -1365,13 +1365,13 @@ def _coerce_databricks_arrow_source(
             pa = ensure_module("pyarrow", package="pyarrow")
             array_source = ArrowArrayView(data) if isinstance(data, tuple) else data
             table = pa.table(array_source)
-            rows, cols = _table_to_rows_and_cols(table, columns)
+            rows, cols = table_to_rows_and_cols(table, columns)
             return rows, cols, table if columns is None else None
-    rows, cols = _table_to_rows_and_cols(data, columns)
+    rows, cols = table_to_rows_and_cols(data, columns)
     return rows, cols, data if (columns is None and isinstance(data, ArrowCursor)) else None
 
 
-class SyncDatabricksPipeline(_SyncSQLPipelineBase[SyncDatabricksDriver]):
+class SyncDatabricksPipeline(SyncSQLPipelineBase[SyncDatabricksDriver]):
     """Synchronous query pipeline batching operations on ``SyncDatabricksDriver``."""
 
     __slots__ = ()
@@ -1389,7 +1389,7 @@ class SyncDatabricksPipeline(_SyncSQLPipelineBase[SyncDatabricksDriver]):
         super().__init__(driver, transaction=transaction)
 
 
-class AsyncDatabricksPipeline(_AsyncSQLPipelineBase[AsyncDatabricksDriver]):
+class AsyncDatabricksPipeline(AsyncSQLPipelineBase[AsyncDatabricksDriver]):
     """Asynchronous query pipeline batching operations on ``AsyncDatabricksDriver``."""
 
     __slots__ = ()

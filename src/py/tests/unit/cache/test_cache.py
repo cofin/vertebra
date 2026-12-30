@@ -18,13 +18,8 @@ from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
 from vertebra._vertebra import LeaseBroker, SharedCache
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
-from vertebra.cache.backends import (
-    _INCR_WITH_TTL_SCRIPT,
-    _AsyncRespBackend,
-    _decode_envelope_deadline,
-    _SyncRespBackend,
-)
-from vertebra.cache.keys import _ENVELOPE_MAGIC, _INCR_EXISTING_SCRIPT, _decode_envelope, _encode_envelope
+from vertebra.cache.backends import _INCR_WITH_TTL_SCRIPT, AsyncRespBackend, SyncRespBackend, _decode_envelope_deadline
+from vertebra.cache.keys import _ENVELOPE_MAGIC, _INCR_EXISTING_SCRIPT, decode_envelope, encode_envelope
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError, PreconditionError, reset_dependency_cache
 from vertebra.utils.serializers import encode_msgpack_bytes
@@ -1436,7 +1431,7 @@ def test_cache_envelope_roundtrip_and_buffer_types(
     buffer_kind: str,
 ) -> None:
     """Envelope encoding writes magic plus msgpack in one buffer and decoding accepts memoryview inputs."""
-    encoded = _encode_envelope(payload, deadline)
+    encoded = encode_envelope(payload, deadline)
     assert encoded == _ENVELOPE_MAGIC + encode_msgpack_bytes((deadline, payload))
 
     raw_input: bytes | bytearray | memoryview
@@ -1449,7 +1444,7 @@ def test_cache_envelope_roundtrip_and_buffer_types(
     else:
         raw_input = memoryview(b"PAD" + encoded + b"END")[3 : 3 + len(encoded)]
 
-    decoded_deadline, decoded_payload = _decode_envelope(raw_input)
+    decoded_deadline, decoded_payload = decode_envelope(raw_input)
     assert decoded_deadline == deadline
     assert decoded_payload == payload
     if isinstance(raw_input, memoryview):
@@ -1470,7 +1465,7 @@ def test_cache_envelope_roundtrip_and_buffer_types(
 def test_cache_envelope_rejects_truncated_or_bad_magic(bad_frame: bytes | memoryview) -> None:
     """Truncated or bad-magic envelopes raise ``ValueError`` for bytes and memoryview inputs."""
     with pytest.raises(ValueError, match="Invalid cache object envelope magic or version"):
-        _decode_envelope(bad_frame)
+        decode_envelope(bad_frame)
 
 
 async def test_driver_cache_capacity_renewal_and_snapshot() -> None:
@@ -1820,7 +1815,7 @@ def test_shm_l1_invalidation_drains_burst_over_64_and_isolates_segments() -> Non
 
 
 def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
-    """_SyncRespBackend.get_with_ttl returns None on PTTL == -2, 0.0 on PTTL == 0, and None TTL on PTTL == -1."""
+    """SyncRespBackend.get_with_ttl returns None on PTTL == -2, 0.0 on PTTL == 0, and None TTL on PTTL == -1."""
 
     class _FakeSyncDriver:
         def __init__(self, pttl_value: int) -> None:
@@ -1837,7 +1832,7 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
         def execute_pipeline(self, commands: list[tuple[object, ...]]) -> list[object]:
             return [b"val" if cmd[0] == "GET" else self.pttl_value for cmd in commands]
 
-    expired_backend = _SyncRespBackend(
+    expired_backend = SyncRespBackend(
         cast("Any", _FakeSyncDriver(-2)),
         key_prefix="vtb:test:",
         default_ttl=None,
@@ -1847,7 +1842,7 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
     assert expired_backend._misses == 1
     assert expired_backend._hits == 0
 
-    zero_backend = _SyncRespBackend(
+    zero_backend = SyncRespBackend(
         cast("Any", _FakeSyncDriver(0)),
         key_prefix="vtb:test:",
         default_ttl=None,
@@ -1857,7 +1852,7 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
     assert zero_backend._hits == 1
     assert zero_backend._misses == 0
 
-    persistent_backend = _SyncRespBackend(
+    persistent_backend = SyncRespBackend(
         cast("Any", _FakeSyncDriver(-1)),
         key_prefix="vtb:test:",
         default_ttl=None,
@@ -1865,7 +1860,7 @@ def test_sync_resp_backend_get_with_ttl_treats_pttl_minus_two_as_miss() -> None:
     )
     assert persistent_backend.get_with_ttl("k") == (b"val", None)
 
-    ttl_backend = _SyncRespBackend(
+    ttl_backend = SyncRespBackend(
         cast("Any", _FakeSyncDriver(2500)),
         key_prefix="vtb:test:",
         default_ttl=None,
@@ -2021,7 +2016,7 @@ async def test_resp_pipelined_async_get_many_and_single_rtt_get_with_ttl() -> No
     driver.data["p:expired"] = (b"stale", -2)
     driver.data["p:immortal"] = (b"forever", -1)
 
-    async_backend = _AsyncRespBackend(
+    async_backend = AsyncRespBackend(
         cast("Any", driver), key_prefix="p:", default_ttl=None, capacity=32, is_valkey=False
     )
     keys = [f"k{idx}" for idx in range(10)]
@@ -2038,14 +2033,14 @@ async def test_resp_pipelined_async_get_many_and_single_rtt_get_with_ttl() -> No
     assert driver.pttl_calls == 0
 
     sync_expired = _PipelinedSyncDriver([b"val", -2])
-    sync_backend_expired = _SyncRespBackend(cast("Any", sync_expired), key_prefix="p:", default_ttl=None, capacity=16)
+    sync_backend_expired = SyncRespBackend(cast("Any", sync_expired), key_prefix="p:", default_ttl=None, capacity=16)
     assert sync_backend_expired.get_with_ttl("k") is None
     assert sync_expired.pipeline_calls == 1
     assert sync_expired.get_calls == 0
     assert sync_expired.pttl_calls == 0
 
     sync_live = _PipelinedSyncDriver([b"val", 2500])
-    sync_backend_live = _SyncRespBackend(cast("Any", sync_live), key_prefix="p:", default_ttl=None, capacity=16)
+    sync_backend_live = SyncRespBackend(cast("Any", sync_live), key_prefix="p:", default_ttl=None, capacity=16)
     assert sync_backend_live.get_with_ttl("k") == (b"val", 2.5)
     assert sync_live.pipeline_calls == 1
 
@@ -2304,7 +2299,7 @@ async def test_resp_backend_incr_existing_uses_lua_script_and_maps_errors() -> N
             return super().eval_script(script, keys, args)
 
     sync_drv = _ScriptDriver(False)
-    sync_be = _SyncRespBackend(cast("Any", sync_drv), key_prefix="p:", default_ttl=None, capacity=16)
+    sync_be = SyncRespBackend(cast("Any", sync_drv), key_prefix="p:", default_ttl=None, capacity=16)
     assert sync_be.incr_existing("k", 1) is None
     sync_drv.reply = [12, 2500]
     assert sync_be.incr_existing("k", 0) == (12, 2.5)
@@ -2487,8 +2482,8 @@ async def test_resp_incr_uses_atomic_lua_and_object_delete_removes_expired_objec
             calls.append((script, keys, args))
             return 8
 
-    sync_be = _SyncRespBackend(cast("Any", _SyncIncrDriver()), key_prefix="p:", default_ttl=2.5, capacity=16)
-    async_be = _AsyncRespBackend(
+    sync_be = SyncRespBackend(cast("Any", _SyncIncrDriver()), key_prefix="p:", default_ttl=2.5, capacity=16)
+    async_be = AsyncRespBackend(
         cast("Any", _AsyncIncrDriver()), key_prefix="p:", default_ttl=2.5, capacity=16, is_valkey=False
     )
     assert sync_be.incr("hits", 5) == (5, 2.5)

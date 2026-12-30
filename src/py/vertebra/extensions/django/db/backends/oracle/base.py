@@ -9,7 +9,7 @@ from vertebra.db.adapters.oracle import OracleConfig
 from vertebra.db.dbapi import SyncDBAPIConnection, SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _NamedFormatCursorWrapper,
+    NamedFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import build_field_info, make_constraint_entry
@@ -52,7 +52,7 @@ else:
 __all__ = ("DatabaseWrapper", "OracleCursorWrapper")
 
 
-class OracleCursorWrapper(_NamedFormatCursorWrapper):
+class OracleCursorWrapper(NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Oracle ``:arg0`` named binds."""
 
     __slots__ = ()

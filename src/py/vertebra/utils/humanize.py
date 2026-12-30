@@ -2,30 +2,13 @@
 
 import math
 
+from vertebra import _vertebra
 from vertebra._vertebra import (
     humanize,
     ordinalize,
     pluralize,
     singularize,
     titleize,
-)
-from vertebra._vertebra import (
-    humanize_bytes as _native_humanize_bytes,
-)
-from vertebra._vertebra import (
-    humanize_duration as _native_humanize_duration,
-)
-from vertebra._vertebra import (
-    humanize_number as _native_humanize_number,
-)
-from vertebra._vertebra import (
-    humanize_rate as _native_humanize_rate,
-)
-from vertebra._vertebra import (
-    parse_bytes as _native_parse_bytes,
-)
-from vertebra._vertebra import (
-    parse_duration as _native_parse_duration,
 )
 
 __all__ = (
@@ -46,7 +29,7 @@ __all__ = (
 def humanize_bytes(num_bytes: int | float, *, binary: bool = True, precision: int = 1) -> str:
     """Format a byte count using IEC binary (``KiB``, ``MiB``, ``GiB``) or SI decimal (``KB``, ``MB``, ``GB``) units."""
     non_negative = max(0, round(num_bytes))
-    return _native_humanize_bytes(non_negative, binary=binary, precision=precision)
+    return _vertebra.humanize_bytes(non_negative, binary=binary, precision=precision)
 
 
 def parse_bytes(value: str | int) -> int:
@@ -56,12 +39,12 @@ def parse_bytes(value: str | int) -> int:
             msg = f"Byte size must be non-negative: {value}"
             raise ValueError(msg)
         return value
-    return int(_native_parse_bytes(str(value)))
+    return int(_vertebra.parse_bytes(str(value)))
 
 
 def humanize_duration(seconds: float | int, *, precision: int = 1) -> str:
     """Format a duration in seconds into human-readable units (``ns``, ``µs``, ``ms``, ``s``, ``m``, ``h``, ``d``)."""
-    return _native_humanize_duration(float(seconds), precision=precision)
+    return _vertebra.humanize_duration(float(seconds), precision=precision)
 
 
 def parse_duration(value: str | float | int) -> float:
@@ -72,12 +55,12 @@ def parse_duration(value: str | float | int) -> float:
             msg = f"Duration must be non-negative: {value}"
             raise ValueError(msg)
         return val_f
-    return float(_native_parse_duration(str(value)))
+    return float(_vertebra.parse_duration(str(value)))
 
 
 def humanize_number(value: int | float, *, precision: int = 1) -> str:
     """Format a number with compact magnitude suffixes (``K``, ``M``, ``B``, ``T``)."""
-    return _native_humanize_number(float(value), precision=precision)
+    return _vertebra.humanize_number(float(value), precision=precision)
 
 
 def humanize_rate(
@@ -88,4 +71,4 @@ def humanize_rate(
     precision: int = 1,
 ) -> str:
     """Format a throughput rate (``count / seconds``) with compact magnitude suffix (``123.8K req/s``)."""
-    return _native_humanize_rate(float(count), float(seconds), unit=unit, precision=precision)
+    return _vertebra.humanize_rate(float(count), float(seconds), unit=unit, precision=precision)

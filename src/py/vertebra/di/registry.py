@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra.di._helpers import _describe_provider, _format_key, _format_scope_chain
+from vertebra.di._helpers import describe_provider, format_key, format_scope_chain
 from vertebra.di.core import (
-    _DEFAULT_SCOPE,
+    DEFAULT_SCOPE,
     DEFAULT_SCOPES,
     CaptiveDependencyError,
     CircularDependencyError,
@@ -26,10 +26,10 @@ from vertebra.di.core import (
     MissingProviderError,
     Provider,
     ProviderKind,
-    _extract_param_declaration,
-    _is_di_context_annotation,
+    extract_param_declaration,
     format_dependency_key,
     inspect_callable_bindings,
+    is_di_context_annotation,
     unwrap_optional_type,
 )
 
@@ -46,7 +46,7 @@ __all__ = (
 
 type _Predecessors = frozenset[Provider]
 
-_REGISTRY_SEQUENCE: "itertools.count[int]" = itertools.count()
+REGISTRY_SEQUENCE: "itertools.count[int]" = itertools.count()
 _EMPTY_SEED_SET: frozenset[DependencyKey] = frozenset()
 
 
@@ -72,24 +72,24 @@ class ValueGraphDivergence(msgspec.Struct, frozen=True):
             ours += " (this registry)"
             theirs += " (a different registry with the same name)"
         message = (
-            f"Provider {_format_key(self.key)} has different predecessors in registry "
+            f"Provider {format_key(self.key)} has different predecessors in registry "
             f"{ours} than in registry {theirs}. Resolution would implicitly create two "
             f"distinct values for this key in the same scope ({self.provider.scope!r})."
         )
         message += "\n  Differing predecessors:"
-        for dependency_key in sorted(self.bindings, key=_format_key):
+        for dependency_key in sorted(self.bindings, key=format_key):
             first, this = self.bindings[dependency_key]
             message += (
-                f"\n    {_format_key(dependency_key)}:"
+                f"\n    {format_key(dependency_key)}:"
                 f"\n      in {ours}: {self._describe_binding(this)}"
                 f"\n      in {theirs}: {self._describe_binding(first)}"
             )
-        message += f"\n  provider: {_describe_provider(self.provider)}"
+        message += f"\n  provider: {describe_provider(self.provider)}"
         message += (
             "\n  If this is acceptable, you can ignore it: "
             f"check_divergence(..., ignore=[{self.key!r}]). "
             f"Otherwise bind these dependencies identically, or declare a distinct "
-            f"provider for {_format_key(self.key)}."
+            f"provider for {format_key(self.key)}."
         )
         return message
 
@@ -97,7 +97,7 @@ class ValueGraphDivergence(msgspec.Struct, frozen=True):
     def _describe_binding(binding: Provider | None) -> str:
         if binding is None:
             return "<without provider>"
-        return _describe_provider(binding)
+        return describe_provider(binding)
 
 
 class ProviderPlan(msgspec.Struct, frozen=True):
@@ -170,7 +170,7 @@ class DIRegistry:
         )
         self.name = name
         self.scopes = resolved_scopes
-        self._created_at: int = next(_REGISTRY_SEQUENCE) if _created_at is None else _created_at
+        self._created_at: int = next(REGISTRY_SEQUENCE) if _created_at is None else _created_at
         self._scope_indices: dict[str, int] = {scope_name: idx for idx, scope_name in enumerate(resolved_scopes)}
         self._scope_seeds: dict[int, frozenset[DependencyKey]] = {}
         self._seeds: dict[DependencyKey, Provider] = {}
@@ -255,9 +255,9 @@ class DIRegistry:
         existing = self._providers.get(key)
         if existing is not None and not override:
             msg = (
-                f"Cannot register provider {_describe_provider(provider)} at registry "
-                f"{self.name!r} for key {_format_key(key)}. Another provider is already "
-                f"registered for this key: {_describe_provider(existing)}. "
+                f"Cannot register provider {describe_provider(provider)} at registry "
+                f"{self.name!r} for key {format_key(key)}. Another provider is already "
+                f"registered for this key: {describe_provider(existing)}. "
                 "If you wish to override the existing provider, explicitly set 'override=True'"
             )
             raise DIRegistrationError(msg)
@@ -277,7 +277,7 @@ class DIRegistry:
         """Wrap ``fn`` in a ``Provider`` and register it under ``key``."""
         provider = Provider(
             fn,
-            scope=_DEFAULT_SCOPE if scope is None else scope,
+            scope=DEFAULT_SCOPE if scope is None else scope,
             key=key,
             sync_to_thread=sync_to_thread,
         )
@@ -347,8 +347,8 @@ class DIRegistry:
         for key, provider in self._providers.items():
             if provider.key != key:
                 msg = (
-                    f"Provider key mismatch. Provider {_describe_provider(provider)} with key "
-                    f"{_format_key(provider.key)} registered for {_format_key(key)} in registry {self.name!r}."
+                    f"Provider key mismatch. Provider {describe_provider(provider)} with key "
+                    f"{format_key(provider.key)} registered for {format_key(key)} in registry {self.name!r}."
                 )
                 raise DIRegistrationError(msg)
 
@@ -513,7 +513,7 @@ class DIRegistry:
         """Validate scope ordering and seed-scope ownership, returning the numeric scope index."""
         scope_index = self._scope_indices.get(scope)
         if scope_index is None:
-            msg = f"Registry {self.name!r} has no scope {scope!r}. Known scopes: {_format_scope_chain(self.scopes)}"
+            msg = f"Registry {self.name!r} has no scope {scope!r}. Known scopes: {format_scope_chain(self.scopes)}"
             raise DIScopeError(msg)
 
         if parent_scope is not None:
@@ -521,13 +521,13 @@ class DIRegistry:
             if parent_index is None:
                 msg = (
                     f"Registry {self.name!r} has no parent scope {parent_scope!r}. "
-                    f"Known scopes: {_format_scope_chain(self.scopes)}"
+                    f"Known scopes: {format_scope_chain(self.scopes)}"
                 )
                 raise DIScopeError(msg)
             if scope_index <= parent_index:
                 msg = (
                     f"Cannot enter scope {scope!r} out of order after {parent_scope!r}. "
-                    f"scope order: {_format_scope_chain(self.scopes)}"
+                    f"scope order: {format_scope_chain(self.scopes)}"
                 )
                 raise DIScopeError(msg)
 
@@ -606,8 +606,8 @@ class DIRegistry:
         if provider.scope not in self._scope_indices:
             msg = (
                 f"Unknown scope {provider.scope!r}. Cannot register provider "
-                f"{_describe_provider(provider)} with scope {provider.scope!r} on "
-                f"registry {self.name!r} with declared scopes {_format_scope_chain(self.scopes)}"
+                f"{describe_provider(provider)} with scope {provider.scope!r} on "
+                f"registry {self.name!r} with declared scopes {format_scope_chain(self.scopes)}"
             )
             raise DIRegistrationError(msg)
 
@@ -636,15 +636,15 @@ class DIRegistry:
 
         for binding in bindings:
             if binding.is_variadic:
-                msg = f"Provider {_format_key(key)} cannot declare variadic parameter {binding.name!r}"
+                msg = f"Provider {format_key(key)} cannot declare variadic parameter {binding.name!r}"
                 raise DIRegistrationError(msg)
 
             if binding.is_bound_partial:
                 continue
 
-            if binding.marker is None and _is_di_context_annotation(binding.annotation):
+            if binding.marker is None and is_di_context_annotation(binding.annotation):
                 if context_param is not None:
-                    msg = f"Provider {_format_key(key)} declares more than one DIContext parameter"
+                    msg = f"Provider {format_key(key)} declares more than one DIContext parameter"
                     raise DIRegistrationError(msg)
                 context_param = binding.name
                 continue
@@ -652,7 +652,7 @@ class DIRegistry:
             if binding.marker is not None:
                 if binding.is_positional_only:
                     msg = (
-                        f"Parameter {binding.name!r} of provider {_format_key(key)} is marked as a dependency "
+                        f"Parameter {binding.name!r} of provider {format_key(key)} is marked as a dependency "
                         "but is positional-only."
                     )
                     raise DIRegistrationError(msg)
@@ -663,7 +663,7 @@ class DIRegistry:
                             default_params.append((binding.name, binding.default))
                         continue
                     msg = (
-                        f"Provider {_format_key(key)} parameter {binding.name!r} "
+                        f"Provider {format_key(key)} parameter {binding.name!r} "
                         "declares a TypeDependency marker without a concrete type annotation"
                     )
                     raise DIRegistrationError(msg)
@@ -685,14 +685,14 @@ class DIRegistry:
                 graph_deps.append(dep_key)
                 continue
 
-            seed_key = _match_seed_key(binding.annotation, self._providers)
+            seed_key = match_seed_key(binding.annotation, self._providers)
             if seed_key is not None:
                 seed_params.append((binding.name, seed_key))
                 seed_specs.append(self._build_seed_spec(binding, seed_key))
                 graph_deps.append(seed_key)
                 continue
 
-            param_decl = _extract_param_declaration(
+            param_decl = extract_param_declaration(
                 binding.name,
                 binding.raw_annotation,
                 has_default=binding.has_default,
@@ -715,7 +715,7 @@ class DIRegistry:
                 continue
 
             msg = (
-                f"Parameter {binding.name!r} of provider {_describe_provider(provider)} is not marked as a dependency. "
+                f"Parameter {binding.name!r} of provider {describe_provider(provider)} is not marked as a dependency. "
                 f"Mark it as '{binding.name}: NamedDependency[...]', '{binding.name}: TypeDependency[...]', "
                 f"or '{binding.name}: FromQuery[...]'"
             )
@@ -764,7 +764,7 @@ class DIRegistry:
                 raise DIRegistrationError(msg)
             if scope_name in seen:
                 msg = (
-                    f"Registry {registry_name!r} has duplicate scopes in {_format_scope_chain(scope_tuple)}. "
+                    f"Registry {registry_name!r} has duplicate scopes in {format_scope_chain(scope_tuple)}. "
                     "Scope names must be unique."
                 )
                 raise DIRegistrationError(msg)
@@ -910,7 +910,7 @@ def _rekey_provider(
     )
 
 
-def _match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]) -> DependencyKey | None:
+def match_seed_key(annotation: Any, providers: Mapping[DependencyKey, Provider]) -> DependencyKey | None:
     candidate = unwrap_optional_type(annotation)
     if isinstance(candidate, type):
         provider = providers.get(candidate)

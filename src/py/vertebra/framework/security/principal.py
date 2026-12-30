@@ -14,8 +14,8 @@ from vertebra.framework.exceptions import (
     ServiceUnavailableException,
 )
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.validation import FrozenDict
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 if TYPE_CHECKING:
     from typing_extensions import TypeVar as _TypeVar
@@ -39,7 +39,6 @@ __all__ = (
     "Principal",
     "ResourcePermission",
     "SecurityContext",
-    "_principal_from_claims",
     "requires_all_of",
     "requires_any_of",
     "requires_assurance",
@@ -979,7 +978,7 @@ def _normalize_tenant_roles(raw_tenant_roles: Mapping[Any, Any]) -> FrozenDict[s
     )
 
 
-def _principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:
+def principal_from_claims(claims: dict[str, Any]) -> AuthenticatedPrincipal:
     """Build an AuthenticatedPrincipal from decoded JWT claims."""
     sub = str(claims.get("sub", ""))
     raw_scopes = claims.get("scope") or claims.get("scopes") or ()

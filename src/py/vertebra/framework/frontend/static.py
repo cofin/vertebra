@@ -22,7 +22,7 @@ from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route
 from vertebra.server.offload import StaticMountOffloadSpec, register_middleware_stream_response
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra

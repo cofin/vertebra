@@ -25,11 +25,6 @@ from vertebra import typing as vertebra_typing_mod
 from vertebra._typing import _FallbackBaseModel
 from vertebra.typing import NUMPY_INSTALLED, CamelizedBaseStruct, MissingDependencyError
 from vertebra.utils import module_loader as module_loader_mod
-from vertebra.utils._weak_cache import (
-    CopyOnWriteBoundedCache,
-    WeakIdentityCache,
-    callable_cache_target,
-)
 from vertebra.utils.config_tools import (
     find_pyproject_toml,
     get_env,
@@ -67,6 +62,7 @@ from vertebra.utils.type_guards import (
     is_msgspec_struct_type,
     unwrap_type_alias,
 )
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache, WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
     from vertebra.agent.core.sse_hub import StreamBody
@@ -591,8 +587,8 @@ def test_thread_encoder_pool_keys_reuses_isolates_caps_and_handles_unhashable() 
             get_thread_msgpack_encoder(enc_hook=_make_hook(idx))
         cap_results.append(
             (
-                len(schema_serializer_mod._THREAD_ENCODER_POOL.json_encoders),
-                len(schema_serializer_mod._THREAD_ENCODER_POOL.msgpack_encoders),
+                len(schema_serializer_mod.THREAD_ENCODER_POOL.json_encoders),
+                len(schema_serializer_mod.THREAD_ENCODER_POOL.msgpack_encoders),
             ),
         )
 
@@ -614,7 +610,7 @@ def test_json_serializer_decimal_uuid_formats_and_thread_local_default_encoder()
     default_serializer = JSONSerializer.default()
     assert default_serializer.encode_bytes(sample_decimal) == b'"1.5"'
     assert default_serializer.encode_bytes(sample_uuid) == b'"12345678-1234-5678-1234-567812345678"'
-    assert schema_serializer_mod._THREAD_ENCODER_POOL.default_json_encoder is not None
+    assert schema_serializer_mod.THREAD_ENCODER_POOL.default_json_encoder is not None
     assert default_serializer.encode_sorted({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
 
     custom_serializer = JSONSerializer(decimal_format="number", uuid_format="hex")

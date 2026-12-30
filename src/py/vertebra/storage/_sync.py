@@ -5,9 +5,9 @@ from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequ
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
 
-import vertebra.storage as _storage
+import vertebra.storage as storage_pkg
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage._common import _arrow, _BaseObjectStore
+from vertebra.storage._common import BaseObjectStore, arrow
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import SyncReadableFile, SyncWritableFile
 
@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 __all__ = ("SyncObjectStore",)
 
 
-class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
+class SyncObjectStore(BaseObjectStore["NativeSyncObjectStore"]):
     """Synchronous object store supporting zero-copy buffers, blocking I/O, and multi-cloud URL signing."""
 
     __slots__ = ()
@@ -55,7 +55,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
     def to_async(self) -> "AsyncObjectStore":
         """Return an equivalent AsyncObjectStore instance sharing the underlying storage engine."""
         native = self._require_native()
-        return _storage.AsyncObjectStore(
+        return storage_pkg.AsyncObjectStore(
             self._source_config_or_uri,
             options=self._source_options,
             signing=self._signer.config if self._signer is not None else None,
@@ -410,7 +410,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         """
         return cast(
             "PutResult",
-            _arrow().write_batches_sync(
+            arrow().write_batches_sync(
                 self, key, data, file_format="arrow-ipc", batch_size=batch_size, options=options
             ),
         )
@@ -434,7 +434,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         """
         return cast(
             "PutResult",
-            _arrow().write_batches_sync(
+            arrow().write_batches_sync(
                 self,
                 key,
                 batches,
@@ -454,7 +454,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         """
         return cast(
             "Generator[Any, None, None]",
-            _arrow().iter_batches_sync(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options),
+            arrow().iter_batches_sync(self, key, file_format="arrow-ipc", batch_size=batch_size, options=options),
         )
 
     def iter_parquet_batches(
@@ -472,7 +472,7 @@ class SyncObjectStore(_BaseObjectStore["NativeSyncObjectStore"]):
         """
         return cast(
             "Generator[Any, None, None]",
-            _arrow().iter_batches_sync(
+            arrow().iter_batches_sync(
                 self, key, file_format="parquet", batch_size=batch_size, columns=columns, options=options
             ),
         )

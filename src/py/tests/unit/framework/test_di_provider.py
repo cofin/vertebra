@@ -41,7 +41,7 @@ from vertebra.di import (
 )
 from vertebra.di._context import _TeardownEntry
 from vertebra.di.registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
-from vertebra.framework.app.offload import _RouteLayers
+from vertebra.framework.app.offload import RouteLayers
 from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy
 from vertebra.framework.auth.accounts.models import _LocalAccountStateBase
 from vertebra.framework.auth.api_keys import APIKeyConfig
@@ -51,7 +51,7 @@ from vertebra.framework.email.base import EmailMessage, EmailReceipt, WebhookEve
 from vertebra.framework.email.providers import HttpResponseData
 from vertebra.framework.frontend.htmx import HTMXResponse
 from vertebra.framework.params import FromQuery, SkipValidation
-from vertebra.framework.params.markers import _SkipValidation
+from vertebra.framework.params.markers import SkipValidationMarker
 from vertebra.framework.plugins import FieldDefinition, MsgspecDIPlugin
 from vertebra.framework.problem_details import ProblemDetailsConfig
 from vertebra.framework.realtime.auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
@@ -78,10 +78,10 @@ class CustomState(dict[str, Any]):
 
 
 class SkipValidationLookalike(msgspec.Struct, frozen=True, gc=False):
-    """Unrelated metadata that must not be mistaken for the framework _SkipValidation metadata."""
+    """Unrelated metadata that must not be mistaken for the framework SkipValidationMarker metadata."""
 
 
-SkipValidationLookalike.__name__ = "_SkipValidation"
+SkipValidationLookalike.__name__ = "SkipValidationMarker"
 
 
 type AliasNamedService = Annotated[SampleService, Dependency("aliased_svc")]
@@ -368,7 +368,7 @@ def test_dependency_marker_invalid_raises(kwargs: dict[str, Any]) -> None:
             Dependency(kind="type"),
             False,
         ),
-        (Annotated[SampleService, _SkipValidation], SampleService, None, True),
+        (Annotated[SampleService, SkipValidationMarker], SampleService, None, True),
         (Annotated[SampleService, SkipValidationLookalike()], SampleService, None, False),
         (Annotated[SampleService, SkipValidationLookalike], SampleService, None, False),
         (SampleService, SampleService, None, False),
@@ -1169,7 +1169,7 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
 @pytest.mark.parametrize(
     "struct_cls",
     [
-        _RouteLayers,
+        RouteLayers,
         FieldDefinition,
         Route,
         PasswordPolicy,

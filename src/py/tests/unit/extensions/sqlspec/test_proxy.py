@@ -83,10 +83,10 @@ from vertebra.extensions.sqlspec.provider import (
     SQLSpecAsyncProvider,
     SQLSpecSyncProvider,
     SyncBrokerLeaseSource,
-    _unlink_arrow_shm,
+    unlink_arrow_shm,
 )
 from vertebra.extensions.sqlspec.provider import arrow as provider_arrow
-from vertebra.extensions.sqlspec.provider.arrow import _write_vtbarrow_cursor
+from vertebra.extensions.sqlspec.provider.arrow import write_vtbarrow_cursor
 from vertebra.extensions.sqlspec.proxy import (
     ProxyAsyncDriver,
     ProxyAsyncSessionContext,
@@ -95,10 +95,10 @@ from vertebra.extensions.sqlspec.proxy import (
 )
 from vertebra.extensions.sqlspec.proxy._common import (
     _SQLSPEC_ERROR_MAP,
-    _TUPLE_ROWS,
-    _BaseProxyDriverMixin,
-    _Projection,
-    _raise_for_error,
+    TUPLE_ROWS,
+    BaseProxyDriverMixin,
+    Projection,
+    raise_for_error,
 )
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
@@ -586,7 +586,7 @@ def test_proxy_raise_for_error_mapping(error_type: str, expected_cls: type[Excep
         error_type=error_type,
         error_message="remote failure",
     )
-    for raise_fn in (_raise_for_error, ProxySyncDriver._raise_for_error, ProxyAsyncDriver._raise_for_error):
+    for raise_fn in (raise_for_error, ProxySyncDriver._raise_for_error, ProxyAsyncDriver._raise_for_error):
         with pytest.raises(expected_cls) as exc_info:
             raise_fn(resp)
         if isinstance(exc_info.value, LeaseQuarantinedError):
@@ -1875,7 +1875,7 @@ def test_provider_select_one_response_normalization(
 @pytest.mark.parametrize("row_format", ["tuple", "dict"])
 def test_proxy_projection_preserves_columns_order_and_empty_arrow(row_format: Literal["tuple", "dict"]) -> None:
     """Verify _Projection.inline, _Projection.arrow, and _coerce_inline_arrow_table keep columns and order."""
-    proj = _Projection(row_format=row_format)
+    proj = Projection(row_format=row_format)
     empty_inline = BrokerRPCResponse(columns=["id", "name"], rows=[])
     assert proj.inline(empty_inline) == ([], ["id", "name"])
 
@@ -1888,18 +1888,18 @@ def test_proxy_projection_preserves_columns_order_and_empty_arrow(row_format: Li
         assert inline_rows == [{"name": "alpha", "id": 1}]
         assert list(inline_rows[0].keys()) == ["name", "id"]
 
-    empty_table = _BaseProxyDriverMixin._coerce_inline_arrow_table([], columns=["name", "id"])
+    empty_table = BaseProxyDriverMixin._coerce_inline_arrow_table([], columns=["name", "id"])
     assert empty_table.schema.names == ["name", "id"]
     assert empty_table.num_rows == 0
 
-    reordered_table = _BaseProxyDriverMixin._coerce_inline_arrow_table(
+    reordered_table = BaseProxyDriverMixin._coerce_inline_arrow_table(
         [{"id": 1, "name": "alpha"}],
         columns=["name", "id"],
     )
     assert reordered_table.schema.names == ["name", "id"]
     assert reordered_table.to_pylist() == [{"name": "alpha", "id": 1}]
 
-    empty_cursor = _write_vtbarrow_cursor(empty_table, columns=["name", "id"])
+    empty_cursor = write_vtbarrow_cursor(empty_table, columns=["name", "id"])
     try:
         arrow_empty_resp = BrokerRPCResponse(
             columns=["name", "id"],
@@ -1910,9 +1910,9 @@ def test_proxy_projection_preserves_columns_order_and_empty_arrow(row_format: Li
         )
         assert proj.arrow(arrow_empty_resp) == ([], ["name", "id"])
     finally:
-        _unlink_arrow_shm(empty_cursor.shm_name, empty_cursor)
+        unlink_arrow_shm(empty_cursor.shm_name, empty_cursor)
 
-    data_cursor = _write_vtbarrow_cursor([{"name": "alpha", "id": 1}], columns=["name", "id"])
+    data_cursor = write_vtbarrow_cursor([{"name": "alpha", "id": 1}], columns=["name", "id"])
     try:
         arrow_data_resp = BrokerRPCResponse(
             columns=["name", "id"],
@@ -1929,7 +1929,7 @@ def test_proxy_projection_preserves_columns_order_and_empty_arrow(row_format: Li
             assert arrow_rows == [{"name": "alpha", "id": 1}]
             assert list(arrow_rows[0].keys()) == ["name", "id"]
     finally:
-        _unlink_arrow_shm(data_cursor.shm_name, data_cursor)
+        unlink_arrow_shm(data_cursor.shm_name, data_cursor)
 
 
 def test_proxy_raise_for_error_covers_all_sqlspec_subclasses_validation_and_stack() -> None:
@@ -1945,13 +1945,13 @@ def test_proxy_raise_for_error_covers_all_sqlspec_subclasses_validation_and_stac
     for name, cls in expected_subclasses.items():
         resp = BrokerRPCResponse(request_id=1, ok=False, error_type=name, error_message=f"{name} msg")
         with pytest.raises(cls) as exc_info:
-            _raise_for_error(resp)
+            raise_for_error(resp)
         assert type(exc_info.value) is cls
 
     for val_type, val_cls in (("ValueError", ValueError), ("TypeError", TypeError)):
         resp = BrokerRPCResponse(request_id=2, ok=False, error_type=val_type, error_message="bad statement param")
         with pytest.raises(val_cls, match="bad statement param"):
-            _raise_for_error(resp)
+            raise_for_error(resp)
 
     stack_payload = encode_json_bytes(
         {
@@ -1968,7 +1968,7 @@ def test_proxy_raise_for_error_covers_all_sqlspec_subclasses_validation_and_stac
         error_message=stack_payload,
     )
     with pytest.raises(StackExecutionError) as stack_exc_info:
-        _raise_for_error(stack_resp)
+        raise_for_error(stack_resp)
     stack_err = stack_exc_info.value
     assert stack_err.operation_index == 3
     assert stack_err.sql == "INSERT INTO items VALUES (1, 'dup')"
@@ -2182,11 +2182,11 @@ async def test_proxy_config_copies_driver_features_and_strips_cache_holder_on_ov
 def test_projection_materialize_skips_tuple_copy_for_tuple_rows() -> None:
     """Verify _Projection._materialize returns tuple rows without copying when json_positions is empty."""
     rows = [(1, "alpha"), (2, "beta")]
-    materialized, cols = _TUPLE_ROWS._materialize(rows, ["id", "name"], None)
+    materialized, cols = TUPLE_ROWS._materialize(rows, ["id", "name"], None)
     assert materialized is rows
     assert cols == ["id", "name"]
 
-    materialized_empty_pos, _ = _TUPLE_ROWS._materialize(rows, ["id", "name"], [])
+    materialized_empty_pos, _ = TUPLE_ROWS._materialize(rows, ["id", "name"], [])
     assert materialized_empty_pos is rows
 
 
@@ -2331,7 +2331,7 @@ def test_proxy_projection_normalizes_mixed_tuple_and_list_rows() -> None:
         rows=cast("Any", [(1, "alpha"), [2, "beta"], (3, "gamma")]),
         rowcount=3,
     )
-    rows, cols = _TUPLE_ROWS.inline(resp)
+    rows, cols = TUPLE_ROWS.inline(resp)
     assert cols == ["id", "name"]
     assert rows == [(1, "alpha"), (2, "beta"), (3, "gamma")]
     assert all(type(row) is tuple for row in rows)

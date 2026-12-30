@@ -446,7 +446,7 @@ async def test_session_get_returns_marker_with_cursor_limit_and_rejection(hub: A
 
 async def test_listen_marker_prelude_and_detach_remove_registration(hub: Any) -> None:
     """A listen stream's marker carries the acknowledgement as prelude; its detach drops the registration."""
-    from vertebra._vertebra import _sse_push_detached
+    from vertebra._vertebra import sse_push_detached
     from vertebra.agent.mcp.models import MCPHttpRequest, ResourceEntry
 
     core = _native_core()
@@ -481,7 +481,7 @@ async def test_listen_marker_prelude_and_detach_remove_registration(hub: Any) ->
     published = [f for f in hub.frames() if f["op"] == "event"]
     assert [f["topic"] for f in published] == [marker.topic]
     assert b"notifications/resources/updated" in published[0]["data"]
-    _sse_push_detached(marker.topic)
+    sse_push_detached(marker.topic)
     core.stream_broker.reap()
     assert stream_id not in core._listen_registrations
     assert [f["op"] for f in hub.frames()] == ["close"]

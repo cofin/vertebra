@@ -20,10 +20,10 @@ from vertebra.agent.mcp.stdio_bridge import run_stdio_http_bridge
 from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import is_acp_initialize_frame
 from vertebra.cli.ai._helpers import (
-    _state_attr,
     find_mcp_target,
     remote_options,
     resolve_mcp_target,
+    state_attr,
     validate_exclusive_ai_sources,
 )
 from vertebra.cli.ai.inspect import inspect
@@ -448,7 +448,7 @@ def _resolve_skill_catalog(app: object) -> SkillCatalog | None:
     target = find_mcp_target(app)
     if target is not None and target[0].skill_catalog is not None:
         return target[0].skill_catalog
-    candidate = _state_attr(app, "skill_catalog")
+    candidate = state_attr(app, "skill_catalog")
     if isinstance(candidate, SkillCatalog):
         return candidate
     return None

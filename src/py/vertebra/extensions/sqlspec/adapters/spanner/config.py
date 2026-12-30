@@ -34,13 +34,15 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _record_exit_exception,
     callable_accepts_param,
 )
-from vertebra.extensions.sqlspec.driver._helpers import extract_url_alias
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterSyncConnectionContext,
+    record_exit_exception,
+)
+from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
@@ -48,11 +50,11 @@ from vertebra.utils.concurrency import shield_cleanup
 if TYPE_CHECKING:
     from uuid import UUID
 
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncSpannerDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncSpannerDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncSpannerDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncSpannerDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
 
 __all__ = (
     "SpangresAsyncConfig",
@@ -411,7 +413,7 @@ class SpannerSyncSessionContext(_SpannerSessionContextBase):
                     close_streams_fn(error=exc_type is not None)
                 except BaseException as close_exc:
                     _logger.debug("Spanner stream close failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, close_exc, "Spanner stream close failed")
+                    primary_exc = record_exit_exception(primary_exc, close_exc, "Spanner stream close failed")
             if driver is not None and driver.in_transaction:
                 if self._transaction:
                     is_err = exc_type is not None or primary_exc is not None
@@ -423,7 +425,7 @@ class SpannerSyncSessionContext(_SpannerSessionContextBase):
                     except BaseException as tx_exc:
                         _logger.debug("Spanner transaction exit failed", exc_info=True)
                         label = "Spanner transaction rollback failed" if is_err else "Spanner transaction commit failed"
-                        primary_exc = _record_exit_exception(primary_exc, tx_exc, label)
+                        primary_exc = record_exit_exception(primary_exc, tx_exc, label)
                     finally:
                         _clear_driver_tx_state(driver)
                 elif self._should_rollback_exit(exc_type, primary_exc, conn_ctx):
@@ -431,7 +433,7 @@ class SpannerSyncSessionContext(_SpannerSessionContextBase):
                         driver.rollback()
                     except BaseException as rb_exc:
                         _logger.debug("Spanner session rollback failed", exc_info=True)
-                        primary_exc = _record_exit_exception(primary_exc, rb_exc, "Spanner session rollback failed")
+                        primary_exc = record_exit_exception(primary_exc, rb_exc, "Spanner session rollback failed")
                     finally:
                         _clear_driver_tx_state(driver)
             if snap_ctx is not None:
@@ -439,13 +441,13 @@ class SpannerSyncSessionContext(_SpannerSessionContextBase):
                     snap_ctx.__exit__(*_exit_triplet(primary_exc, exc_type, exc_val, exc_tb))
                 except BaseException as snap_exc:
                     _logger.debug("Spanner snapshot close failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner snapshot close failed")
+                    primary_exc = record_exit_exception(primary_exc, snap_exc, "Spanner snapshot close failed")
             if conn_ctx is not None:
                 try:
                     suppressed = conn_ctx.__exit__(*_exit_triplet(primary_exc, exc_type, exc_val, exc_tb))
                 except BaseException as rel_exc:
                     _logger.debug("Spanner connection context exit failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, rel_exc, "Spanner connection context exit failed")
+                    primary_exc = record_exit_exception(primary_exc, rel_exc, "Spanner connection context exit failed")
         finally:
             self._finalize_close(driver)
         if primary_exc is not None and primary_exc is not exc_val:
@@ -514,7 +516,7 @@ class SpannerAsyncSessionContext(_SpannerSessionContextBase):
                         await res
                 except BaseException as close_exc:
                     _logger.debug("Spanner async stream close failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, close_exc, "Spanner async stream close failed")
+                    primary_exc = record_exit_exception(primary_exc, close_exc, "Spanner async stream close failed")
             if driver is not None and driver.in_transaction:
                 if self._transaction:
                     is_err = exc_type is not None or primary_exc is not None
@@ -532,7 +534,7 @@ class SpannerAsyncSessionContext(_SpannerSessionContextBase):
                             if is_err
                             else "Spanner async transaction commit failed"
                         )
-                        primary_exc = _record_exit_exception(primary_exc, tx_exc, label)
+                        primary_exc = record_exit_exception(primary_exc, tx_exc, label)
                     finally:
                         _clear_driver_tx_state(driver)
                 elif self._should_rollback_exit(exc_type, primary_exc, conn_ctx):
@@ -540,7 +542,7 @@ class SpannerAsyncSessionContext(_SpannerSessionContextBase):
                         await shield_cleanup(driver.rollback())
                     except BaseException as rb_exc:
                         _logger.debug("Spanner async session rollback failed", exc_info=True)
-                        primary_exc = _record_exit_exception(
+                        primary_exc = record_exit_exception(
                             primary_exc, rb_exc, "Spanner async session rollback failed"
                         )
                     finally:
@@ -550,13 +552,13 @@ class SpannerAsyncSessionContext(_SpannerSessionContextBase):
                     await shield_cleanup(snap_ctx.__aexit__(*_exit_triplet(primary_exc, exc_type, exc_val, exc_tb)))
                 except BaseException as snap_exc:
                     _logger.debug("Spanner async snapshot close failed", exc_info=True)
-                    primary_exc = _record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
+                    primary_exc = record_exit_exception(primary_exc, snap_exc, "Spanner async snapshot close failed")
             if conn_ctx is not None:
                 try:
                     suppressed = await conn_ctx.__aexit__(*_exit_triplet(primary_exc, exc_type, exc_val, exc_tb))
                 except BaseException as rel_exc:
                     _logger.debug("Spanner async connection context exit failed", exc_info=True)
-                    primary_exc = _record_exit_exception(
+                    primary_exc = record_exit_exception(
                         primary_exc, rel_exc, "Spanner async connection context exit failed"
                     )
         finally:
@@ -584,7 +586,7 @@ class _ConfigDialectDescriptor:
         instance._dialect_value = str(value)
 
 
-class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](_AdapterLifecycleMixin):
+class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](AdapterLifecycleMixin):
     """Shared no-I/O Cloud Spanner configuration, initialization steps, and pool derivation helpers."""
 
     if not TYPE_CHECKING:

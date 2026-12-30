@@ -10,7 +10,7 @@ from vertebra.db.adapters.spanner import SpannerConfig
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _NamedFormatCursorWrapper,
+    NamedFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import (
@@ -627,7 +627,7 @@ class SpannerSchemaEditor(BaseDatabaseSchemaEditor):
         return getattr(self.connection, "dialect", "googlesql") == "spangres"
 
 
-class SpannerCursorWrapper(_NamedFormatCursorWrapper):
+class SpannerCursorWrapper(NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to Spanner GoogleSQL ``@p0`` named binds."""
 
     __slots__ = ()
@@ -638,7 +638,7 @@ class SpannerCursorWrapper(_NamedFormatCursorWrapper):
         return _format_to_spanner(query)
 
 
-class SpangresCursorWrapper(_NamedFormatCursorWrapper):
+class SpangresCursorWrapper(NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to 1-based Spangres ``$1`` binds."""
 
     __slots__ = ()

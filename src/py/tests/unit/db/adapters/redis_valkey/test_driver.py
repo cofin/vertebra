@@ -1852,7 +1852,7 @@ def test_resp_adapters_forward_tls_profile_to_native_clients() -> None:
     redis_cfg = RedisConfig(url="rediss://cache.internal:6380/0", tls_profile="strict")
     assert redis_core_mod.build_redis_client_kwargs(redis_cfg)["tls_profile"] == "strict"
     valkey_cfg = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict")
-    native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    native_cfg = valkey_core_mod.build_valkey_client_config(native_valkey, valkey_cfg)
     assert native_cfg.tls_profile == "strict"
 
 
@@ -2291,7 +2291,7 @@ def test_resp_adapters_forward_sentinel_credentials_to_native_configs(
         sentinel_username="sentinel-user",
         sentinel_password="test-token-placeholder",
     )
-    native_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    native_cfg = valkey_core_mod.build_valkey_client_config(native_valkey, valkey_cfg)
     assert isinstance(native_cfg, native_valkey.ValkeyClientConfig)
     assert native_cfg.sentinel_service_name == "mymaster"
 
@@ -2522,7 +2522,7 @@ def test_redis_routing_flags_native_construction_pool_key_and_valkey_isolation()
     assert not hasattr(valkey_cfg, "read_from_replicas")
     assert not hasattr(valkey_cfg, "enable_capa_redirect")
     assert valkey_cfg.pool_key() == ("valkey", "valkey://127.0.0.1:6379/0")
-    native_valkey_cfg = valkey_core_mod._build_valkey_client_config(native_valkey, valkey_cfg)
+    native_valkey_cfg = valkey_core_mod.build_valkey_client_config(native_valkey, valkey_cfg)
     assert isinstance(native_valkey_cfg, native_valkey.ValkeyClientConfig)
     with pytest.raises(TypeError):
         ValkeyConfig(url="valkey://127.0.0.1:6379/0", **cast("Any", {"read_from_replicas": True}))

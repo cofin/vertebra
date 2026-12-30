@@ -25,13 +25,13 @@ import msgspec
 from msgspec.inspect import is_struct_type
 
 from vertebra.di._helpers import (
-    _bounded_repr,
-    _describe_callable,
-    _describe_provider,
-    _format_key,
-    _format_key_chain,
-    _format_scope_chain,
-    _suggest_key,
+    bounded_repr,
+    describe_callable,
+    describe_provider,
+    format_key,
+    format_key_chain,
+    format_scope_chain,
+    suggest_key,
 )
 from vertebra.typing import Empty, VertebraError
 
@@ -79,7 +79,7 @@ type DependencyKey = str | type[Any]
 type Scope = Literal["app", "request", "handler"]
 
 DEFAULT_SCOPES: Final[tuple[str, ...]] = ("app", "request", "handler")
-_DEFAULT_SCOPE: Final[str] = "handler"
+DEFAULT_SCOPE: Final[str] = "handler"
 _INJECTION_TARGET_CACHE_ATTR: Final[str] = "__vertebra_injection_target__"
 
 _PARAM_EXTRACTOR: Callable[..., Any] | None = None
@@ -169,12 +169,12 @@ class MissingProviderError(DIGraphError):
         subject = (
             "No provider is registered" if registry_name is None else f"Registry {registry_name!r} has no provider"
         )
-        message = f"{subject} for dependency {_format_key(key)}."
+        message = f"{subject} for dependency {format_key(key)}."
         if required_by is not None and required_by.fn is not None:
-            message += f"\n  required by: {_describe_callable(required_by.fn)}"
+            message += f"\n  required by: {describe_callable(required_by.fn)}"
         if len(path) > 1:
-            message += f"\n  dependency path: {_format_key_chain(path)}"
-        message += _suggest_key(key, known_keys)
+            message += f"\n  dependency path: {format_key_chain(path)}"
+        message += suggest_key(key, known_keys)
         super().__init__(message)
 
 
@@ -188,7 +188,7 @@ class CircularDependencyError(DIGraphError):
         """Initialize the cycle error with the ordered cycle path."""
         self.cycle = tuple(cycle)
         self.registry_name = registry_name
-        message = f"Circular dependency detected: {_format_key_chain(self.cycle)}."
+        message = f"Circular dependency detected: {format_key_chain(self.cycle)}."
         message += "\n  Every provider in this cycle depends on itself, directly or indirectly,"
         message += "\n  so none of them can ever be resolved. Break the cycle by removing one of"
         message += "\n  these dependencies."
@@ -217,15 +217,15 @@ class CaptiveDependencyError(DIGraphError):
         self.dependency_key = dependency_key
         self.registry_name = registry_name
         message = (
-            f"Provider {_format_key(key)} with scope {provider.scope!r} depends on "
-            f"{_format_key(dependency_key)} with scope {dependency_provider.scope!r}. "
+            f"Provider {format_key(key)} with scope {provider.scope!r} depends on "
+            f"{format_key(dependency_key)} with scope {dependency_provider.scope!r}. "
             f"Since scope {dependency_provider.scope!r} descends from scope {provider.scope!r}, "
             f"providers with scope {provider.scope!r} cannot depend on values from "
             f"scope {dependency_provider.scope!r}"
         )
-        message += f"\n  provider:   {_describe_provider(provider)}"
-        message += f"\n  dependency: {_describe_provider(dependency_provider)}"
-        message += f"\n  scope order: {_format_scope_chain(scopes)}"
+        message += f"\n  provider:   {describe_provider(provider)}"
+        message += f"\n  dependency: {describe_provider(dependency_provider)}"
+        message += f"\n  scope order: {format_scope_chain(scopes)}"
         message += f"\n  registry: {registry_name!r}"
         super().__init__(message)
 
@@ -273,13 +273,13 @@ class ScopeMismatchError(DIResolutionError):
         self.context_scope = context_scope
         self.entered_scopes = entered_scopes
         message = (
-            f"Cannot resolve dependency {_format_key(key)} through scope {context_scope!r}. "
+            f"Cannot resolve dependency {format_key(key)} through scope {context_scope!r}. "
             f"Its scope {provider.scope!r} does not match that of the current context, "
             "or any of its parents."
         )
-        message += f"\n  provider: {_describe_provider(provider)}"
-        message += f"\n  entered scopes: {_format_scope_chain(entered_scopes)}"
-        message += f"\n  scope order: {_format_scope_chain(scopes)}"
+        message += f"\n  provider: {describe_provider(provider)}"
+        message += f"\n  entered scopes: {format_scope_chain(entered_scopes)}"
+        message += f"\n  scope order: {format_scope_chain(scopes)}"
         message += f"\n  registry: {registry_name!r}"
         super().__init__(message)
 
@@ -304,9 +304,9 @@ class MissingSeedError(DIResolutionError):
         self.key = key
         self.provider = provider
         self.registry_name = registry_name
-        seeded_labels = [_format_key(seeded_key) for seeded_key in seeded]
+        seeded_labels = [format_key(seeded_key) for seeded_key in seeded]
         message = (
-            f"Registry {registry_name!r} declares {_format_key(key)} as a seed at scope"
+            f"Registry {registry_name!r} declares {format_key(key)} as a seed at scope"
             f" {provider.scope!r}, but context {owner} was not provided the value."
             f" (seeded={seeded_labels})"
         )
@@ -451,7 +451,7 @@ class Provider:
         self,
         fn: Callable[..., Any] | None,
         kind: DependencyKind | None = None,
-        scope: str = _DEFAULT_SCOPE,
+        scope: str = DEFAULT_SCOPE,
         key: DependencyKey | None = None,
         sync_to_thread: bool | None = None,
         signature: inspect.Signature | None = None,
@@ -469,7 +469,7 @@ class Provider:
             raise DIRegistrationError(msg)
 
         def _subject() -> str:
-            return _describe_callable(fn) if fn is not None else f"seed {_format_key(key)}"
+            return describe_callable(fn) if fn is not None else f"seed {format_key(key)}"
 
         self.kind: ProviderKind = (
             Dependency._validate_key_and_kind(key, kind, subject=lambda: f"Provider {_subject()}") or ProviderKind.NAMED
@@ -540,7 +540,7 @@ class Provider:
                 inspect.markcoroutinefunction(self)
 
     @classmethod
-    def seed(cls, key: DependencyKey, scope: str = _DEFAULT_SCOPE) -> "Provider":
+    def seed(cls, key: DependencyKey, scope: str = DEFAULT_SCOPE) -> "Provider":
         """Create a seed provider whose value is supplied externally at context creation."""
         return cls(None, scope=scope, key=key)
 
@@ -618,7 +618,7 @@ class Provider:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Invoke the underlying factory callable directly."""
         if self.is_seed or self.fn is None:
-            msg = f"Dependency {_format_key(self.key)} is declared as a seed and has no callable"
+            msg = f"Dependency {format_key(self.key)} is declared as a seed and has no callable"
             raise DIResolutionError(msg)
         return self.fn(*args, **kwargs)
 
@@ -627,7 +627,7 @@ class Provider:
         name = type(self).__name__
         if self._form is _CallableForm.SEED:
             return f"{name}.seed({self._explicit_key!r}, scope={self.scope!r})"
-        arguments = [_bounded_repr.repr(self.fn), f"kind={self.kind.value!r}", f"scope={self.scope!r}"]
+        arguments = [bounded_repr.repr(self.fn), f"kind={self.kind.value!r}", f"scope={self.scope!r}"]
         cached_key = vars(self).get("key", self._explicit_key)
         if cached_key is not None:
             arguments.append(f"key={cached_key!r}")
@@ -642,7 +642,7 @@ class Provider:
             name = getattr(target, "__name__", None)
             if not isinstance(name, str) or not name or name == "<lambda>":
                 msg = (
-                    f"Cannot infer a name key for {_describe_callable(self.fn)}: it has no '__name__'."
+                    f"Cannot infer a name key for {describe_callable(self.fn)}: it has no '__name__'."
                     "\n  Pass an explicit key, e.g. provide(key='my_dependency')."
                 )
                 raise DIRegistrationError(msg)
@@ -654,7 +654,7 @@ class Provider:
         ret = self._read_return_annotation()
         if ret is inspect.Parameter.empty or ret is Empty:
             msg = (
-                f"Cannot infer a type key for {_describe_callable(self.fn)}: it has no return "
+                f"Cannot infer a type key for {describe_callable(self.fn)}: it has no return "
                 "annotation. Annotate the return type, or pass an explicit key, e.g. "
                 "'provide(kind='type', key=Database)'."
             )
@@ -670,21 +670,20 @@ class Provider:
                 kind_label = "async" if is_async else "sync"
                 msg = (
                     f"Cannot infer a type key for {kind_label} generator provider "
-                    f"{_describe_callable(self.fn)}: missing type parameter for its return annotation {ret!r}."
+                    f"{describe_callable(self.fn)}: missing type parameter for its return annotation {ret!r}."
                 )
                 raise DIRegistrationError(msg)
             base_ret, _, _ = extract_dependency_marker(args[0])
 
         if base_ret is None or base_ret is type(None) or base_ret is Any or isinstance(base_ret, (bool, int, str)):
             msg = (
-                f"Cannot infer a type key for {_describe_callable(self.fn)} "
-                f"with constant return annotation {base_ret!r}"
+                f"Cannot infer a type key for {describe_callable(self.fn)} with constant return annotation {base_ret!r}"
             )
             raise DIRegistrationError(msg)
         origin = get_origin(base_ret)
         if origin is Union or origin is types.UnionType:
             msg = (
-                f"Cannot infer a type key for {_describe_callable(self.fn)} with union return annotation: "
+                f"Cannot infer a type key for {describe_callable(self.fn)} with union return annotation: "
                 f"{base_ret!r}. A provider can only provide one key."
             )
             raise DIRegistrationError(msg)
@@ -758,7 +757,7 @@ class InjectionTarget:
                 if not binding.is_bound_partial
                 and not binding.is_variadic
                 and binding.marker is None
-                and _is_di_context_annotation(binding.annotation)
+                and is_di_context_annotation(binding.annotation)
             )
             if self.non_di_parameters
             else ()
@@ -766,7 +765,7 @@ class InjectionTarget:
         try:
             active_sig = signature if signature is not None else inspect.signature(fn)
         except (TypeError, ValueError) as exc:
-            msg = f"Cannot inspect the signature of {_describe_callable(fn)}: {exc!r}"
+            msg = f"Cannot inspect the signature of {describe_callable(fn)}: {exc!r}"
             raise DIRegistrationError(msg) from exc
         if isinstance(fn, functools.partial) and signature is not None:
             active_sig = _shape_signature_to_partial(fn, signature)
@@ -798,7 +797,7 @@ class InjectionTarget:
 
     def __repr__(self) -> str:
         """Return a diagnostic representation of this target."""
-        return f"{type(self).__name__}({_bounded_repr.repr(self._fn)})"
+        return f"{type(self).__name__}({bounded_repr.repr(self._fn)})"
 
     async def _call(self, args: tuple[Any, ...], kwargs: dict[str, Any], *, sync_to_thread: bool | None) -> Any:
         """Invoke the target callable with resolved keyword arguments."""
@@ -832,7 +831,7 @@ class InjectionTarget:
 
 
 def provide(
-    scope: str = _DEFAULT_SCOPE,
+    scope: str = DEFAULT_SCOPE,
     kind: DependencyKind | None = None,
     key: DependencyKey | None = None,
     sync_to_thread: bool | None = None,
@@ -867,7 +866,7 @@ def extract_dependency_marker(annotation: Any) -> tuple[Any, Dependency | None, 
 
 def format_dependency_key(key: DependencyKey) -> str:
     """Format a dependency key for human-readable error messages."""
-    return _format_key(key)
+    return format_key(key)
 
 
 def unwrap_optional_type(annotation: Any) -> Any:
@@ -983,7 +982,7 @@ _ASYNC_GENERATOR_ORIGINS: Final[frozenset[Any]] = frozenset(
 _GENERATOR_ORIGINS: Final[frozenset[Any]] = _SYNC_GENERATOR_ORIGINS | _ASYNC_GENERATOR_ORIGINS
 
 
-def _extract_param_declaration(
+def extract_param_declaration(
     name: str,
     raw_annotation: Any,
     *,
@@ -1056,7 +1055,7 @@ def _shape_signature_to_partial(fn: functools.partial[Any], signature: inspect.S
     try:
         shape = inspect.signature(fn)
     except (TypeError, ValueError) as exc:
-        msg = f"Cannot inspect the signature of {_describe_callable(fn)}: {exc!r}"
+        msg = f"Cannot inspect the signature of {describe_callable(fn)}: {exc!r}"
         raise DIRegistrationError(msg) from exc
     return inspect.Signature(
         parameters=[
@@ -1220,7 +1219,7 @@ def _resolve_binding_dependency(
     return name, ProviderKind.NAMED
 
 
-def _is_di_context_annotation(annotation: Any) -> bool:
+def is_di_context_annotation(annotation: Any) -> bool:
     """Return True when ``annotation`` resolves to a ``DIContext`` class."""
     inner = unwrap_optional_type(annotation)
     return isinstance(inner, type) and getattr(inner, "__vertebra_di_context__", False) is True
@@ -1242,13 +1241,13 @@ def _injection_parameters_from_fn(
         if binding.is_variadic:
             if strict:
                 msg = (
-                    f"Provider {_describe_callable(fn)} declares variadic parameter {binding.name!r}. "
+                    f"Provider {describe_callable(fn)} declares variadic parameter {binding.name!r}. "
                     "A provider cannot declare *args or **kwargs."
                 )
                 raise DIRegistrationError(msg)
             if binding.marker is not None:
                 msg = (
-                    f"Parameter {binding.name!r} of {_describe_callable(fn)} is marked as a dependency "
+                    f"Parameter {binding.name!r} of {describe_callable(fn)} is marked as a dependency "
                     "but is variadic, so it could never be filled"
                 )
                 raise DIRegistrationError(msg)
@@ -1261,21 +1260,21 @@ def _injection_parameters_from_fn(
         if binding.marker is not None:
             if binding.is_positional_only:
                 msg = (
-                    f"Parameter {binding.name!r} of {_describe_callable(fn)} is marked as a dependency "
+                    f"Parameter {binding.name!r} of {describe_callable(fn)} is marked as a dependency "
                     "but is a positional-only parameter. Dependencies are always passed as keyword arguments."
                 )
                 raise DIRegistrationError(msg)
             dep_key = binding.dependency_key
             if dep_key is None:
                 msg = (
-                    f"Parameter {binding.name!r} of {_describe_callable(fn)} declares a TypeDependency marker "
+                    f"Parameter {binding.name!r} of {describe_callable(fn)} declares a TypeDependency marker "
                     "without a concrete type annotation"
                 )
                 raise DIRegistrationError(msg)
             dep_kind = binding.dependency_kind or (
                 ProviderKind.TYPE if isinstance(dep_key, type) else ProviderKind.NAMED
             )
-            decl = _extract_param_declaration(
+            decl = extract_param_declaration(
                 binding.name,
                 binding.raw_annotation,
                 has_default=binding.has_default,
@@ -1285,7 +1284,7 @@ def _injection_parameters_from_fn(
             )
             if decl is not None:
                 msg = (
-                    f"Parameter {binding.name!r} of {_describe_callable(fn)} is marked as both a dependency "
+                    f"Parameter {binding.name!r} of {describe_callable(fn)} is marked as both a dependency "
                     "and a request parameter. A parameter may only declare one dependency"
                 )
                 raise DIRegistrationError(msg)
@@ -1299,7 +1298,7 @@ def _injection_parameters_from_fn(
             )
             continue
 
-        decl = _extract_param_declaration(
+        decl = extract_param_declaration(
             binding.name,
             binding.raw_annotation,
             has_default=binding.has_default,
@@ -1478,7 +1477,7 @@ def _get_type_hints_with_status(target: Any, *, strict: bool) -> tuple[dict[str,
         return typing.get_type_hints(unwrapped, globalns=globalns, localns=localns, include_extras=True), True
     except (NameError, TypeError, AttributeError, ValueError, SyntaxError, KeyError) as exc:
         if strict:
-            msg = f"Cannot resolve type annotations for {_describe_callable(target)}: {exc}"
+            msg = f"Cannot resolve type annotations for {describe_callable(target)}: {exc}"
             raise DIRegistrationError(msg) from exc
         raw = getattr(unwrapped, "__annotations__", getattr(target, "__annotations__", None))
         return (dict(raw) if isinstance(raw, Mapping) else {}), False

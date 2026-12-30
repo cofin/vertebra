@@ -17,7 +17,6 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.frontend import ssr as ssr_module
 from vertebra.framework.frontend.ssr import (
     AsyncSidecarSSRClient,
@@ -42,6 +41,7 @@ from vertebra.framework.frontend.ssr import (
     render_page_shell,
 )
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 
 
 def test_create_ssr_client_native_mode_fallback_on_import_error() -> None:
@@ -188,7 +188,7 @@ async def test_ssr_plugin_registers_embedded_client_di_and_stops_on_shutdown(tmp
     assert app.dependency_context.solve_sync(SSRConfig) is cfg
     sync_client = app.dependency_context.solve_sync("ssr_client")
     assert sync_client is app.dependency_context.solve_sync(SyncSSRClient)
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/ssr-check")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/ssr-check")])
     assert spec.invoker(Request.from_parts("GET", "/ssr-check", b"")) == "<main>Landing</main>"
 
     await app.shutdown()

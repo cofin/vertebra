@@ -47,7 +47,7 @@ __all__ = (
 )
 
 
-class _RouteConflictError(RouteNameCollisionError, ValueError):
+class RouteConflictError(RouteNameCollisionError, ValueError):
     """Route name or path conflict error compatible with both RouteNameCollisionError and ValueError."""
 
 
@@ -179,7 +179,7 @@ class RouteCollector:
             else:
                 collected = []
         deduped = self._deduplicate_collected(collected)
-        filtered = _filter_routes(deduped, only_routes=only_routes, exclude_routes=exclude_routes)
+        filtered = filter_routes(deduped, only_routes=only_routes, exclude_routes=exclude_routes)
         return normalize_components(filtered)
 
     @staticmethod
@@ -188,21 +188,21 @@ class RouteCollector:
         deduped: list[RouteMetadata] = []
         index_by_route: dict[tuple[str, str, str], int] = {}
         for route in routes:
-            key = (route.protocol, route.method.upper(), _normalize_route_path(route.path))
+            key = (route.protocol, route.method.upper(), normalize_route_path(route.path))
             existing_idx = index_by_route.get(key)
             if existing_idx is None:
                 index_by_route[key] = len(deduped)
                 deduped.append(route)
             else:
                 existing = deduped[existing_idx]
-                if not _same_handler(existing.handler_fn, route.handler_fn):
+                if not same_handler(existing.handler_fn, route.handler_fn):
                     msg = (
                         f"Conflicting routes for {route.method.upper()} {key[2]!r} "
                         f"between handlers {existing.handler_name!r} ({existing.path!r}) "
                         f"and {route.handler_name!r} ({route.path!r})"
                     )
-                    raise _RouteConflictError(msg)
-                if _is_trailing_slash_path(existing.path) and not _is_trailing_slash_path(route.path):
+                    raise RouteConflictError(msg)
+                if is_trailing_slash_path(existing.path) and not is_trailing_slash_path(route.path):
                     deduped[existing_idx] = route
 
         explicit_routes: dict[str, RouteMetadata] = {}
@@ -215,7 +215,7 @@ class RouteCollector:
                         f"between {existing_explicit.handler_name!r} ({existing_explicit.method} {existing_explicit.path!r}) "
                         f"and {route.handler_name!r} ({route.method} {route.path!r})"
                     )
-                    raise _RouteConflictError(msg)
+                    raise RouteConflictError(msg)
                 explicit_routes[route.operation_id] = route
 
         result: list[RouteMetadata] = []
@@ -239,11 +239,11 @@ class RouteCollector:
     def _collect_vertebra(self, app: Vertebra, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:
         selected_routes: list[tuple[Route, bool, str | None, bool]] = []
         for route in (*app.routes, *app.websocket_routes):
-            if _is_type_gen_disabled(route.opt):
+            if is_type_gen_disabled(route.opt):
                 continue
             is_schema_hidden = (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
-            opt_name = _extract_opt_route_name(route.opt)
-            opted_in = _is_type_gen_opted_in(route.opt)
+            opt_name = extract_opt_route_name(route.opt)
+            opted_in = is_type_gen_opted_in(route.opt)
             if is_schema_hidden and not opted_in:
                 continue
             selected_routes.append((route, not is_schema_hidden, opt_name, opted_in))
@@ -262,12 +262,12 @@ class RouteCollector:
         ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
         for ws_route in ws_routes:
             opt = getattr(ws_route, "opt", None)
-            if _is_type_gen_disabled(opt):
+            if is_type_gen_disabled(opt):
                 continue
             ws_include = getattr(ws_route, "include_in_schema", True)
             is_schema_hidden = (not ws_include) or (isinstance(opt, Mapping) and bool(opt.get("exclude_from_schema")))
-            opt_name = _extract_opt_route_name(opt)
-            opted_in = _is_type_gen_opted_in(opt)
+            opt_name = extract_opt_route_name(opt)
+            opted_in = is_type_gen_opted_in(opt)
             if is_schema_hidden and not opted_in:
                 continue
             handler = getattr(ws_route, "handler", ws_route)
@@ -304,17 +304,17 @@ class RouteCollector:
                 opt_map: Mapping[str, Any] = opt if isinstance(opt, Mapping) else {}
                 include_in_schema = bool(getattr(handler_obj, "include_in_schema", True))
                 is_schema_hidden = (not include_in_schema) or bool(opt_map.get("exclude_from_schema"))
-                opted_in = _is_type_gen_opted_in(opt_map)
+                opted_in = is_type_gen_opted_in(opt_map)
                 if (
                     fn_name in _INTERNAL_WS_HANDLER_NAMES
-                    or _is_type_gen_disabled(opt_map)
+                    or is_type_gen_disabled(opt_map)
                     or opt_map.get("_internal_ws")
                     or (is_schema_hidden and not opted_in)
                 ):
                     continue
                 raw_name = getattr(handler_obj, "name", None)
                 explicit_handler_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
-                opt_name = _extract_opt_route_name(opt_map)
+                opt_name = extract_opt_route_name(opt_map)
                 preferred_name = opt_name or explicit_handler_name
                 collected.append(
                     self._from_websocket_handler(
@@ -339,12 +339,12 @@ class RouteCollector:
                     opt_map = handler_opt if isinstance(handler_opt, Mapping) else {}
                     include_in_schema = bool(getattr(handler_obj, "include_in_schema", True))
                     is_schema_hidden = (not include_in_schema) or bool(opt_map.get("exclude_from_schema"))
-                    opted_in = _is_type_gen_opted_in(opt_map)
-                    if _is_type_gen_disabled(opt_map) or (is_schema_hidden and not opted_in):
+                    opted_in = is_type_gen_opted_in(opt_map)
+                    if is_type_gen_disabled(opt_map) or (is_schema_hidden and not opted_in):
                         continue
                     raw_name = getattr(handler_obj, "name", None)
                     explicit_handler_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else None
-                    opt_name = _extract_opt_route_name(opt_map)
+                    opt_name = extract_opt_route_name(opt_map)
                     explicit_id = opt_name or explicit_handler_name
                     fn = getattr(handler_obj, "fn", handler_obj)
                     if method_str == "WEBSOCKET":
@@ -371,7 +371,7 @@ class RouteCollector:
                                 method_str,
                                 route_path,
                                 fn,
-                                component=_extract_opt_component(opt_map),
+                                component=extract_opt_component(opt_map),
                                 explicit_id=explicit_id,
                                 include_in_schema=not is_schema_hidden,
                                 codegen_opt_in=opted_in,
@@ -472,8 +472,8 @@ class RouteCollector:
         opt_name: str | None = None,
         codegen_opt_in: bool | None = None,
     ) -> RouteMetadata:
-        resolved_opt_name = opt_name if opt_name is not None else _extract_opt_route_name(route.opt)
-        resolved_opt_in = _is_type_gen_opted_in(route.opt) if codegen_opt_in is None else codegen_opt_in
+        resolved_opt_name = opt_name if opt_name is not None else extract_opt_route_name(route.opt)
+        resolved_opt_in = is_type_gen_opted_in(route.opt) if codegen_opt_in is None else codegen_opt_in
         is_schema_hidden = (
             (not route.include_in_schema) or bool(route.opt.get("exclude_from_schema"))
             if include_in_schema is None
@@ -525,7 +525,7 @@ class RouteCollector:
             protocol="http",
             include_in_schema=not is_schema_hidden,
             explicit_name=bool(explicit_id),
-            component=_extract_opt_component(route.opt),
+            component=extract_opt_component(route.opt),
             codegen_opt_in=resolved_opt_in,
             media_type=route.media_type,
         )
@@ -886,7 +886,7 @@ def normalize_components(routes: Iterable[RouteMetadata]) -> list[RouteMetadata]
     return normalized
 
 
-def _same_handler(first: Any, second: Any) -> bool:
+def same_handler(first: Any, second: Any) -> bool:
     """Return True when two route handler callables refer to the same underlying function."""
     if first is second:
         return True
@@ -979,7 +979,7 @@ def _is_external_framework_seed(annotation: Any) -> bool:
     return False
 
 
-def _extract_opt_route_name(opt: Any) -> str | None:
+def extract_opt_route_name(opt: Any) -> str | None:
     """Return a non-blank explicit route name from ``opt['vertebra_route']``, or None."""
     if not isinstance(opt, Mapping):
         return None
@@ -989,7 +989,7 @@ def _extract_opt_route_name(opt: Any) -> str | None:
     return None
 
 
-def _extract_opt_component(opt: Any) -> str | None:
+def extract_opt_component(opt: Any) -> str | None:
     """Return a non-blank Inertia component name from ``opt['component']`` or ``opt['page']``."""
     if not isinstance(opt, Mapping):
         return None
@@ -999,16 +999,16 @@ def _extract_opt_component(opt: Any) -> str | None:
     return None
 
 
-def _is_type_gen_disabled(opt: Any) -> bool:
+def is_type_gen_disabled(opt: Any) -> bool:
     """Return True when route options explicitly set ``opt['type_gen'] = False``."""
     return isinstance(opt, Mapping) and opt.get("type_gen") is False
 
 
-def _is_type_gen_opted_in(opt: Any) -> bool:
+def is_type_gen_opted_in(opt: Any) -> bool:
     """Return True when route options explicitly opt into codegen via ``vertebra_route`` or ``type_gen=True``."""
     if not isinstance(opt, Mapping):
         return False
-    return bool(_extract_opt_route_name(opt)) or opt.get("type_gen") is True
+    return bool(extract_opt_route_name(opt)) or opt.get("type_gen") is True
 
 
 def _matches_pattern(candidate: str, pattern: str) -> bool:
@@ -1020,12 +1020,12 @@ def _matches_pattern(candidate: str, pattern: str) -> bool:
     return pattern in candidate
 
 
-def _matches_route_patterns(candidates: Sequence[str], patterns: Sequence[str]) -> bool:
+def matches_route_patterns(candidates: Sequence[str], patterns: Sequence[str]) -> bool:
     """Return True when any candidate string matches any pattern in ``patterns``."""
     return any(_matches_pattern(candidate, pattern) for pattern in patterns for candidate in candidates)
 
 
-def _filter_routes(
+def filter_routes(
     routes: Sequence[RouteMetadata],
     *,
     only_routes: Sequence[str] = (),
@@ -1034,18 +1034,18 @@ def _filter_routes(
     """Filter collected routes by ``only_routes`` and ``exclude_routes`` against operation ID and path."""
     result = list(routes)
     if only_routes:
-        result = [r for r in result if _matches_route_patterns((r.operation_id, r.path), only_routes)]
+        result = [r for r in result if matches_route_patterns((r.operation_id, r.path), only_routes)]
     if exclude_routes:
-        result = [r for r in result if not _matches_route_patterns((r.operation_id, r.path), exclude_routes)]
+        result = [r for r in result if not matches_route_patterns((r.operation_id, r.path), exclude_routes)]
     return result
 
 
-def _normalize_route_path(path: str) -> str:
+def normalize_route_path(path: str) -> str:
     """Strip trailing slashes from non-root route paths."""
     return path.rstrip("/") or "/"
 
 
-def _is_trailing_slash_path(path: str) -> bool:
+def is_trailing_slash_path(path: str) -> bool:
     """Return True when ``path`` is a non-root path ending with ``/``."""
     return len(path) > 1 and path.endswith("/")
 

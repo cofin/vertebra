@@ -13,30 +13,30 @@ from vertebra import __version__
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_non_negative_int, require_positive_finite, require_positive_int
 from vertebra.agent.mcp.client.models import (
-    _INPUT_METHODS,
-    _MAX_PAGINATION_PAGES,
-    _SKILLS,
-    _STATELESS_ERRORS,
-    _TASKS,
+    INPUT_METHODS,
     MAX_OUTPUT_SCHEMA_CHARS,
+    MAX_PAGINATION_PAGES,
+    SKILLS,
+    STATELESS_ERRORS,
+    TASKS,
+    InputHandler,
     MCPClientError,
     MCPInputPending,
     MCPMode,
     MCPTask,
+    Observer,
     RootsSpec,
-    _build_handlers_and_capabilities,
-    _build_listen_notifications,
-    _dispatch_client_notification,
-    _events,
-    _header,
-    _InputHandler,
-    _invoke_server_request_handler,
-    _Observer,
-    _read_all_bytes,
-    _response_envelope,
-    _result,
-    _transport_accepts_http_method,
+    build_handlers_and_capabilities,
+    build_listen_notifications,
+    dispatch_client_notification,
+    events,
+    header,
+    invoke_server_request_handler,
     mcp_request_headers,
+    read_all_bytes,
+    response_envelope,
+    result,
+    transport_accepts_http_method,
     validate_mcp_server_url,
 )
 from vertebra.agent.mcp.models import (
@@ -51,7 +51,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
-from vertebra.agent.mcp.transports._mixin import MAX_SERVER_REQUEST_TASKS, _MCPTransportMethodsMixin
+from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS, MCPTransportMethodsMixin
 from vertebra.utils.concurrency import fail_after, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -62,7 +62,7 @@ __all__ = ("MCPStreamableHttpClient",)
 logger = logging.getLogger(__name__)
 
 
-class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
+class MCPStreamableHttpClient(MCPTransportMethodsMixin):
     """Call stateless MCP by default and negotiate session revisions explicitly.
 
     Without ``transport`` or ``client`` the instance owns one native pooled HTTP client shared by
@@ -123,17 +123,17 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         client: AsyncHttpClient | None = None,
         client_info: Mapping[str, Any] | None = None,
         client_capabilities: Mapping[str, Any] | None = None,
-        input_handlers: Mapping[str, _InputHandler] | None = None,
+        input_handlers: Mapping[str, InputHandler] | None = None,
         max_input_rounds: int = 10,
-        on_notification: _Observer | None = None,
+        on_notification: Observer | None = None,
         token_provider: Callable[[], str | Awaitable[str | None] | None] | None = None,
         headers: Mapping[str, str] | None = None,
-        sampling_handler: _InputHandler | None = None,
-        elicitation_handler: _InputHandler | None = None,
+        sampling_handler: InputHandler | None = None,
+        elicitation_handler: InputHandler | None = None,
         roots: RootsSpec | None = None,
-        log_handler: _Observer | None = None,
-        progress_handler: _Observer | None = None,
-        event_handler: _Observer | None = None,
+        log_handler: Observer | None = None,
+        progress_handler: Observer | None = None,
+        event_handler: Observer | None = None,
         enable_get_sse: bool | None = None,
         allowed_hosts: Sequence[str] | None = None,
         allow_private_addresses: bool = True,
@@ -169,7 +169,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         self.bearer_token = bearer_token
         self.timeout_s = validated_timeout
         self.transport = transport
-        self._transport_accepts_method = _transport_accepts_http_method(transport)
+        self._transport_accepts_method = transport_accepts_http_method(transport)
         self.session_id = session_id if self._session_mode else None
         self._client = client
         self._owned_client: AsyncHttpClient | None = None
@@ -179,7 +179,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         self._client_info = (
             dict(client_info) if client_info is not None else {"name": "vertebra", "version": __version__}
         )
-        self._handlers, self._capabilities = _build_handlers_and_capabilities(
+        self._handlers, self._capabilities = build_handlers_and_capabilities(
             client_capabilities=client_capabilities,
             input_handlers=input_handlers,
             sampling_handler=sampling_handler,
@@ -319,7 +319,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         event_subscriptions: Sequence[str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Open a stateless ``subscriptions/listen`` SSE stream and yield decoded notification frames."""
-        filter_payload = _build_listen_notifications(
+        filter_payload = build_listen_notifications(
             notifications,
             resource_subscriptions=resource_subscriptions,
             tools_list_changed=tools_list_changed,
@@ -626,7 +626,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             raw = await self._invoke_transport("POST", headers, body)
             status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
             result = await self._read(content, status, response_headers, req_id)
-            return result, _header(response_headers, "mcp-session-id")
+            return result, header(response_headers, "mcp-session-id")
         http_client = self._long_read_http_client() if use_long_read else self._http_client()
         return await self._request_stream(http_client, headers, body, req_id)
 
@@ -653,7 +653,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         async with await client.stream("POST", self.base_url, headers=headers, body=body) as response:
             response_headers = dict(response.headers)
             result = await self._read(response, response.status, response_headers, req_id)
-            return result, _header(response_headers, "mcp-session-id")
+            return result, header(response_headers, "mcp-session-id")
 
     def _record_event_id(self, event_id: str | None) -> None:
         self._last_event_id = event_id
@@ -665,7 +665,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         headers: Mapping[str, str],
         req_id: str | int | None,
     ) -> dict[str, Any]:
-        return await _result(
+        return await result(
             response,
             status=status,
             headers=headers,
@@ -676,7 +676,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         )
 
     async def _dispatch_notification(self, frame: dict[str, Any]) -> None:
-        await _dispatch_client_notification(
+        await dispatch_client_notification(
             frame,
             log_handler=self._log_handler,
             progress_handler=self._progress_handler,
@@ -685,7 +685,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         )
 
     async def _handle_server_request(self, frame: dict[str, Any]) -> None:
-        response_envelope = await _invoke_server_request_handler(frame, self._handlers, self._capabilities)
+        response_envelope = await invoke_server_request_handler(frame, self._handlers, self._capabilities)
         await self._post_client_response(response_envelope)
 
     async def _post_client_response(self, response_envelope: Mapping[str, Any]) -> None:
@@ -752,10 +752,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                 status, response_headers, content = raw if isinstance(raw, tuple) else (200, {}, raw)
                 if ready is not None:
                     ready.set()
-                if (
-                    status != 200
-                    or "text/event-stream" not in (_header(response_headers, "content-type") or "").lower()
-                ):
+                if status != 200 or "text/event-stream" not in (header(response_headers, "content-type") or "").lower():
                     return
                 await self._drain_get_sse_events(content)
                 return
@@ -766,7 +763,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                     ready.set()
                 if (
                     response.status != 200
-                    or "text/event-stream" not in (_header(response_headers, "content-type") or "").lower()
+                    or "text/event-stream" not in (header(response_headers, "content-type") or "").lower()
                 ):
                     return
                 await self._drain_get_sse_events(response)
@@ -801,7 +798,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             logger.warning("MCP GET SSE server-request callback failed", exc_info=True)
 
     async def _drain_get_sse_events(self, response: bytes | HttpResponseStream | AsyncIterable[bytes]) -> None:
-        async for _, event in _events(response, on_event_id=self._record_event_id):
+        async for _, event in events(response, on_event_id=self._record_event_id):
             if not event.strip():
                 continue
             try:
@@ -822,27 +819,27 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         headers: Mapping[str, str],
         req_id: str,
     ) -> AsyncIterator[dict[str, Any]]:
-        content_type = (_header(headers, "content-type") or "").lower()
+        content_type = (header(headers, "content-type") or "").lower()
         if "text/event-stream" not in content_type:
-            body = await _read_all_bytes(response)
+            body = await read_all_bytes(response)
             try:
                 envelope = decode_json(body)
             except ValueError:
                 raise MCPClientError(f"MCP subscriptions/listen failed with HTTP {status}", status=status) from None
-            _response_envelope(envelope, status, req_id)
+            response_envelope(envelope, status, req_id)
             return
 
         if not 200 <= status < 300:
             raise MCPClientError(f"MCP subscriptions/listen failed with HTTP {status}", status=status)
 
-        async for _, event in _events(response):
+        async for _, event in events(response):
             if not event.strip():
                 continue
             frame = decode_json(event)
             if not isinstance(frame, dict):
                 continue
             if "error" in frame:
-                _response_envelope(frame, status, req_id)
+                response_envelope(frame, status, req_id)
                 return
             if "method" in frame:
                 yield frame
@@ -871,7 +868,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                     )
                     if error.code == -32022 and session_version:
                         self.protocol_version = session_version
-                    elif error.status == 400 and error.code not in _STATELESS_ERRORS:
+                    elif error.status == 400 and error.code not in STATELESS_ERRORS:
                         self.protocol_version = MCP_SESSION_PROTOCOL_VERSION
                     else:
                         raise
@@ -964,10 +961,10 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                 elif method == "server/discover":
                     self._set_server_capabilities(result, discovery=True)
                 return result
-            if kind == "task" and self._has_client_extension(_TASKS):
+            if kind == "task" and self._has_client_extension(TASKS):
                 self._task_record(result)
                 return result
-            if kind != "input_required" or method not in _INPUT_METHODS or self._session_mode:
+            if kind != "input_required" or method not in INPUT_METHODS or self._session_mode:
                 raise MCPClientError("Unexpected MCP result type")
             if not drive_inputs:
                 return result
@@ -1026,7 +1023,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
             self._tool_headers.pop(name, None)
         cursor: str | None = None
         seen: set[str] = set()
-        for _ in range(_MAX_PAGINATION_PAGES):
+        for _ in range(MAX_PAGINATION_PAGES):
             page, _ = await self._exchange("tools/list", {"cursor": cursor} if cursor else {}, secrets.token_hex(8))
             self._remember_tools(page)
             if name in self._tool_headers:
@@ -1038,7 +1035,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
                 raise MCPClientError("Cyclic pagination cursor detected")
             seen.add(next_cursor)
             cursor = next_cursor
-        raise MCPClientError(f"Pagination exceeded maximum of {_MAX_PAGINATION_PAGES} pages")
+        raise MCPClientError(f"Pagination exceeded maximum of {MAX_PAGINATION_PAGES} pages")
 
     def _set_server_capabilities(self, result: dict[str, Any], *, discovery: bool = False) -> None:
         versions = result.get("supportedVersions")
@@ -1090,7 +1087,7 @@ class MCPStreamableHttpClient(_MCPTransportMethodsMixin):
         if self._server_capabilities is None:
             await self.discover()
         extensions = (self._server_capabilities or {}).get("extensions")
-        if not isinstance(extensions, dict) or not isinstance(extensions.get(_SKILLS), dict):
+        if not isinstance(extensions, dict) or not isinstance(extensions.get(SKILLS), dict):
             raise MCPClientError("The MCP peer did not advertise the Skills extension")
 
     @staticmethod

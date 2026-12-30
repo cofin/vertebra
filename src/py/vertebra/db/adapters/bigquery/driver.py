@@ -8,9 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self
 
 import msgspec
 
-from vertebra._vertebra import (
-    ArrowCursor as _RustArrowCursor,
-)
+from vertebra._vertebra import ArrowCursor as RawArrowCursor
 from vertebra._vertebra import (
     LeaseBroker,
     NotFoundError,
@@ -30,7 +28,7 @@ from vertebra.db.driver import DatabaseError
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.db.staging import ObjectStoreStaging
 from vertebra.telemetry.db_propagation import SqlTracePropagator
 from vertebra.utils.concurrency import shield_cleanup
@@ -322,7 +320,7 @@ class SyncBigQueryClientProtocol(Protocol):
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
-    ) -> _RustArrowCursor:
+    ) -> RawArrowCursor:
         """Stream a BigQuery table into a zero-copy ``ArrowCursor``."""
         ...
 
@@ -1014,7 +1012,7 @@ class AsyncBigQueryClientProtocol(Protocol):
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
-    ) -> Awaitable[_RustArrowCursor]:
+    ) -> Awaitable[RawArrowCursor]:
         """Stream a BigQuery table asynchronously into a zero-copy ``ArrowCursor``."""
         ...
 
@@ -1647,7 +1645,7 @@ def _client_supports_create_session(client: Any) -> bool:
         )
 
 
-class SyncBigQueryPipeline(_SyncSQLPipelineBase[SyncBigQueryDriver]):
+class SyncBigQueryPipeline(SyncSQLPipelineBase[SyncBigQueryDriver]):
     """Synchronous query pipeline batching operations on ``SyncBigQueryDriver``."""
 
     __slots__ = ()
@@ -1665,7 +1663,7 @@ class SyncBigQueryPipeline(_SyncSQLPipelineBase[SyncBigQueryDriver]):
         super().__init__(driver, transaction=transaction)
 
 
-class AsyncBigQueryPipeline(_AsyncSQLPipelineBase[AsyncBigQueryDriver]):
+class AsyncBigQueryPipeline(AsyncSQLPipelineBase[AsyncBigQueryDriver]):
     """Asynchronous query pipeline batching operations on ``AsyncBigQueryDriver``."""
 
     __slots__ = ()

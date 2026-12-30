@@ -29,8 +29,8 @@ from vertebra.framework._openapi_pydantic import (
     build_pydantic_json_schemas,
     is_pydantic_schema_type,
 )
-from vertebra.framework.app import State, Vertebra, _make_handler_id
-from vertebra.framework.app.routing import _join_mount_prefix, _join_route_path, _normalize_mount_prefix
+from vertebra.framework.app import State, Vertebra
+from vertebra.framework.app.routing import join_mount_prefix, join_route_path, normalize_mount_prefix
 from vertebra.framework.frontend.assets import escape_html_json
 from vertebra.framework.params import (
     BodyKwarg,
@@ -41,7 +41,7 @@ from vertebra.framework.params import (
     extract_param_declaration,
     merge_parameter_kwargs,
 )
-from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.framework.params.declaration import attach_merged_meta
 from vertebra.framework.plugins import (
     DIPlugin,
     FieldDefinition,
@@ -58,17 +58,18 @@ from vertebra.framework.routing.router import (
     ResponseSpec,
     Route,
     Router,
-    _compile_path_template,
+    compile_path_template,
     get_path_converter,
     normalize_path,
 )
 from vertebra.framework.security import AuthorizationSnapshot, Principal, SecurityContext
-from vertebra.framework.security.guards import _compile_guard_plans
+from vertebra.framework.security.guards import compile_guard_plans
 from vertebra.framework.security.policy import (
     RUNTIME_PLAN_OPT_KEY,
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.typing import Empty
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json, format_json, schema_components
@@ -634,7 +635,7 @@ class OpenAPISpecBuilder:
             if spec.request_body_schema is not None:
                 body_meta = spec.request_body_kwarg._msgspec_meta() if spec.request_body_kwarg is not None else None
                 schema_targets.append(
-                    _attach_merged_meta(spec.request_body_schema, body_meta)
+                    attach_merged_meta(spec.request_body_schema, body_meta)
                     if body_meta is not None
                     else spec.request_body_schema
                 )
@@ -699,7 +700,7 @@ class OpenAPISpecBuilder:
             return None
         if route.method.upper() == "QUERY" and _openapi_version_tuple(self._config.openapi_version) < (3, 2):
             return None
-        effective_path = _join_route_path(path_prefix, route.path) if path_prefix else route.path
+        effective_path = join_route_path(path_prefix, route.path) if path_prefix else route.path
         effective_excluded = _excluded_paths_for_config(self._config) if excluded_paths is None else excluded_paths
         if normalize_path(effective_path) in effective_excluded:
             return None
@@ -816,7 +817,7 @@ class OpenAPISpecBuilder:
                     request_body_required = not binding.has_default
 
         if route.guards:
-            _, guard_decls, guard_keys = _compile_guard_plans(
+            _, guard_decls, guard_keys = compile_guard_plans(
                 route.guards,
                 bound_route=route,
                 route_registry=effective_registry,
@@ -1093,10 +1094,10 @@ class OpenAPISpecBuilder:
             sub_app = _resolve_mounted_vertebra(target)
             if sub_app is None or id(sub_app) in ancestor_ids:
                 continue
-            normalized_rel = _normalize_mount_prefix(raw_prefix)
-            joined_prefix = _join_mount_prefix(prefix, normalized_rel)
+            normalized_rel = normalize_mount_prefix(raw_prefix)
+            joined_prefix = join_mount_prefix(prefix, normalized_rel)
             mount_converters = {**parent.path_converters, **sub_app.path_converters}
-            rel_segments = _compile_path_template(normalized_rel, converters=mount_converters) if normalized_rel else ()
+            rel_segments = compile_path_template(normalized_rel, converters=mount_converters) if normalized_rel else ()
             joined_segments = (*prefix_segments, *rel_segments)
             joined_tags = tuple(dict.fromkeys((*tags, *mount_opts.tags)))
             scheme_names = _register_security_schemes(overlay, sub_app.state.get("security_plugin"))
@@ -1266,7 +1267,7 @@ class OpenAPISpecBuilder:
 
         body_meta = request_body_kwarg._msgspec_meta() if request_body_kwarg is not None else None
         body_target = (
-            _attach_merged_meta(request_body_schema, body_meta) if body_meta is not None else request_body_schema
+            attach_merged_meta(request_body_schema, body_meta) if body_meta is not None else request_body_schema
         )
         resolved_body = self._resolve_schema_object(
             body_target,
@@ -1539,7 +1540,7 @@ class OpenAPISpecBuilder:
         """Return the effective parameter annotation with ``msgspec.Meta`` constraints applied."""
         constraints = decl.constraints
         meta = constraints._msgspec_meta() if constraints is not None else None
-        return _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
+        return attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
 
     def _resolve_parameter_schema(
         self,
@@ -1566,7 +1567,7 @@ class OpenAPISpecBuilder:
                     else str
                 )
                 meta_schema = self._resolve_schema_object(
-                    _attach_merged_meta(base_py_type, meta),
+                    attach_merged_meta(base_py_type, meta),
                     schema_plugins=schema_plugins,
                     default_name=decl.wire_name,
                     mode="validation",
@@ -1579,7 +1580,7 @@ class OpenAPISpecBuilder:
                             continue
                         resolved[key] = val
         else:
-            constrained_type = _attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
+            constrained_type = attach_merged_meta(decl.annotation, meta) if meta is not None else decl.annotation
             resolved = self._resolve_schema_object(
                 constrained_type,
                 schema_plugins=schema_plugins,
@@ -2224,7 +2225,7 @@ def _resolve_mounted_vertebra(target: Any) -> Vertebra | None:
 
 def _resolve_app_route_registry(app: Vertebra, route: Route) -> DIRegistry:
     """Return the effective frozen ``DIRegistry`` for a route registered on ``app``."""
-    handler_fn = app._handlers.get(_make_handler_id(route.method, route.path))
+    handler_fn = app._handlers.get(make_handler_id(route.method, route.path))
     attached: DIRegistry | None = getattr(handler_fn, "__vertebra_di_registry__", None)
     if attached is not None:
         return attached

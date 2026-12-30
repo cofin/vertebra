@@ -12,7 +12,6 @@ import pytest
 from vertebra._vertebra import Request
 from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.realtime import auth as realtime_auth
 from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
@@ -26,6 +25,7 @@ from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDelt
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.protocols.asgi import run_asgi_websocket
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, create_memory_channel
 from vertebra.utils.serializers import decode_msgpack
 
@@ -639,7 +639,7 @@ def test_live_state_plugin_mounts_at_normalized_prefix_and_registers_rooms_and_d
     assert app.state["live_state_rooms"]["team:counter"] is room
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync("live_state_mount") is mount
-    check_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/live-check")])
+    check_spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/live-check")])
     assert check_spec.invoker(Request.from_parts("GET", "/live-check", b"")) is True
     assert [(mounted_prefix, target) for mounted_prefix, target, _ in app.mounts] == [("/_live", mount)]
 

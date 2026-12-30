@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 from uuid import uuid4
 
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
-from vertebra.extensions.sqlspec.driver import _build_companion_index
+from vertebra.extensions.sqlspec.driver.config import build_companion_index
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -71,7 +71,7 @@ class AdapterEventQueueStore[ConfigT: DatabaseConfigProtocol[Any, Any, Any]](Bas
         if statement is None:
             return []
         schema_name, bare_table = self._split_table_name()
-        return [_build_companion_index(name=self._index_name(), table=bare_table, schema=schema_name, ddl=statement)]
+        return [build_companion_index(name=self._index_name(), table=bare_table, schema=schema_name, ddl=statement)]
 
     def _column_types(self) -> tuple[str, str, str]:
         return self._column_types_spec
@@ -111,7 +111,7 @@ class AdapterEventQueueStore[ConfigT: DatabaseConfigProtocol[Any, Any, Any]](Bas
         return SchemaTarget.from_ddl(bare_table, self._schema_target_ddl(), schema=schema_name, dialect=parse_dialect)
 
 
-class _SyncNotifyPumpMixin:
+class SyncNotifyPumpMixin:
     """Shared background-thread notification pump and wait loop for sync event backends."""
 
     if not TYPE_CHECKING:
@@ -214,7 +214,7 @@ class _SyncNotifyPumpMixin:
                 self._raw_queues.clear()
 
 
-class _AsyncNotifyPumpMixin:
+class AsyncNotifyPumpMixin:
     """Shared asyncio task notification pump and wait loop for async event backends."""
 
     if not TYPE_CHECKING:
@@ -438,7 +438,7 @@ class _ChangeFeedEventsBase:
         self._subscribed_channels.clear()
 
 
-class ChangeFeedSyncEventsBackend(_ChangeFeedEventsBase, _SyncNotifyPumpMixin):
+class ChangeFeedSyncEventsBackend(_ChangeFeedEventsBase, SyncNotifyPumpMixin):
     """Synchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``."""
 
     __slots__ = ("_cond", "_pump_done", "_pump_error", "_pump_stop", "_pump_thread", "_raw_queues")
@@ -686,7 +686,7 @@ class ChangeFeedSyncEventsBackend(_ChangeFeedEventsBase, _SyncNotifyPumpMixin):
         self._schema_ready = True
 
 
-class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, _AsyncNotifyPumpMixin):
+class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, AsyncNotifyPumpMixin):
     """Asynchronous SQLSpec event backend wrapping ``vertebra.db.cdc.ChangeFeed``."""
 
     __slots__ = ("_channel_queues", "_pump_error", "_pump_stop", "_pump_task", "_queue_events")

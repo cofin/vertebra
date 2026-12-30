@@ -14,12 +14,12 @@ from vertebra._vertebra import AsgiScope
 from vertebra.extensions.litestar.router import (
     ExtractedRoute,
     RouterTable,
-    _unpack_route_handler_map_entry,
     convert_path_params,
     extract_routes,
     normalize_path_for_matchit,
     resolve_controller_typevar_map,
     substitute_controller_type_params,
+    unpack_route_handler_map_entry,
 )
 
 
@@ -191,10 +191,10 @@ def test_unpack_route_handler_map_entry_supports_v2_and_v3() -> None:
     handler_obj = SimpleNamespace(name="v3_handler")
     kwargs_model_obj = SimpleNamespace(name="v2_kwargs")
 
-    unpacked_v2 = _unpack_route_handler_map_entry((handler_obj, kwargs_model_obj))
+    unpacked_v2 = unpack_route_handler_map_entry((handler_obj, kwargs_model_obj))
     assert unpacked_v2 == (handler_obj, kwargs_model_obj)
 
-    unpacked_v3 = _unpack_route_handler_map_entry(handler_obj)
+    unpacked_v3 = unpack_route_handler_map_entry(handler_obj)
     assert unpacked_v3 == (handler_obj, None)
 
 

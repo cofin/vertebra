@@ -13,10 +13,10 @@ from litestar_vite import ViteConfig as LitestarViteConfig
 from vertebra.extensions.litestar.asyncapi import create_asyncapi_plugin
 from vertebra.extensions.litestar.htmx import create_htmx_plugin
 from vertebra.extensions.litestar.vite import (
+    StaticAfterRequestHook,
+    StaticBeforeRequestHook,
     ViteBridge,
     ViteConfig,
-    _StaticAfterRequestHook,
-    _StaticBeforeRequestHook,
     create_vite_plugin,
     get_vertebra_client_path,
     get_vertebra_client_vite_aliases,
@@ -84,8 +84,8 @@ def test_missing_dependency_errors(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_vite_plugin_and_hooks_litestar_roundtrip() -> None:
     """VitePlugin and static asset hooks serve requests cleanly on a real Litestar app."""
-    before_hook = _StaticBeforeRequestHook(asset_url="/static/")
-    after_hook = _StaticAfterRequestHook(max_age=3600)
+    before_hook = StaticBeforeRequestHook(asset_url="/static/")
+    after_hook = StaticAfterRequestHook(max_age=3600)
     bridge = ViteBridge(ViteConfig(dev_mode=True, dev_server_url="http://localhost:5173"))
 
     @get("/static/app.js", before_request=before_hook, after_request=after_hook, sync_to_thread=False)
@@ -162,12 +162,12 @@ def test_frontend_and_mcp_modules_import_with_host_packages_blocked(module_name:
 
 
 def test_vite_static_before_request_hook_enforces_prefix_boundary() -> None:
-    """_StaticBeforeRequestHook only strips asset_url on a slash segment boundary."""
+    """StaticBeforeRequestHook only strips asset_url on a slash segment boundary."""
     from types import SimpleNamespace
 
-    from vertebra.extensions.litestar.vite import _StaticBeforeRequestHook
+    from vertebra.extensions.litestar.vite import StaticBeforeRequestHook
 
-    hook = _StaticBeforeRequestHook(asset_url="/static/")
+    hook = StaticBeforeRequestHook(asset_url="/static/")
     req_sibling = SimpleNamespace(path="/static2/app.js", url=SimpleNamespace(path="/static2/app.js"))
     assert hook(req_sibling) is None
     req_meta = SimpleNamespace(path="/static/manifest.json", url=SimpleNamespace(path="/static/manifest.json"))

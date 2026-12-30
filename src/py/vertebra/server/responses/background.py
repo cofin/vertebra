@@ -15,35 +15,17 @@ from vertebra._vertebra import (
     Request,
     Response,
 )
-from vertebra.framework.exceptions import _AsyncErrorStub
+from vertebra.framework.exceptions import AsyncErrorStub
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.loops import spawn_loop_task
-from vertebra.server.responses.media import _to_str_header_pairs
+from vertebra.server.responses.media import to_str_header_pairs
 from vertebra.typing import UnsupportedBackendError
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.background import QueuedBackgroundTask
     from vertebra.server.loops import EventLoopPool
 
-__all__ = (
-    "_AsyncErrorStub",
-    "_apply_background_overrides",
-    "_await_stream_then_background",
-    "_await_with_completion",
-    "_invoke_on_complete",
-    "_is_queued_background_task",
-    "_notify_direct_submit",
-    "_notify_direct_submit_async",
-    "_notify_direct_submit_from_box",
-    "_run_after_special_dispatch",
-    "_run_background_tasks_async",
-    "_run_background_tasks_sync",
-    "_run_or_schedule_coro",
-    "_schedule_coros",
-    "_set_status_box",
-    "get_worker_executor",
-    "shutdown_worker_executor",
-)
+__all__ = ("get_worker_executor", "shutdown_worker_executor")
 log = logging.getLogger(__name__)
 _EXECUTOR_LOCK = threading.Lock()
 
@@ -72,7 +54,7 @@ def shutdown_worker_executor(wait: bool = True) -> None:
         pool.shutdown(wait=wait)
 
 
-def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, Any]]) -> None:
+def schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, Any]]) -> None:
     """Schedule coroutines onto an EventLoopPool with a single cross-thread wake."""
     if not coros:
         return
@@ -80,7 +62,7 @@ def _schedule_coros(scheduler: "EventLoopPool", coros: list[Coroutine[Any, Any, 
     ctx.run(scheduler.spawn_batch, coros)
 
 
-def _is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
+def is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
     """Return True when ``task`` is a ``QueuedBackgroundTask`` without eagerly importing queues."""
     bg_mod = sys.modules.get("vertebra.framework.queues.background")
     if bg_mod is None:
@@ -89,7 +71,7 @@ def _is_queued_background_task(task: Any) -> TypeGuard["QueuedBackgroundTask"]:
     return isinstance(task_cls, type) and isinstance(task, task_cls)
 
 
-def _apply_background_overrides(
+def apply_background_overrides(
     response: Response,
     *,
     status_code: int | None,
@@ -102,7 +84,7 @@ def _apply_background_overrides(
     if status_code is None and not headers:
         return response
     effective_status = status_code if status_code is not None else response.status
-    existing = _to_str_header_pairs(response.headers)
+    existing = to_str_header_pairs(response.headers)
     if headers:
         override_keys = {k.lower() for k in headers}
         merged = [(k, v) for k, v in existing if k.lower() not in override_keys]
@@ -119,7 +101,7 @@ def _apply_background_overrides(
     )
 
 
-def _run_or_schedule_coro(coro: Coroutine[Any, Any, Any]) -> None:
+def run_or_schedule_coro(coro: Coroutine[Any, Any, Any]) -> None:
     """Run ``coro`` inline via ``asyncio.run`` or schedule it onto the active running event loop."""
     ctx = contextvars.copy_context()
     try:
@@ -146,7 +128,7 @@ async def _run_awaitable_in_context(awaitable: Any, ctx: contextvars.Context) ->
     await task
 
 
-async def _run_background_tasks_async(
+async def run_background_tasks_async(
     tasks: Sequence[Any],
     *,
     context: contextvars.Context | None = None,
@@ -179,10 +161,10 @@ async def _run_background_tail_async(
     except Exception:
         log.exception("Background task %r failed after response submission", first_task)
     if remaining_tasks:
-        await _run_background_tasks_async(remaining_tasks, context=base_ctx)
+        await run_background_tasks_async(remaining_tasks, context=base_ctx)
 
 
-def _run_background_tasks_sync(
+def run_background_tasks_sync(
     tasks: Sequence[Any],
     *,
     scheduler: "EventLoopPool | None" = None,
@@ -193,7 +175,7 @@ def _run_background_tasks_sync(
     for idx, task in enumerate(tasks):
         task_ctx = base_ctx.copy()
         try:
-            if _is_queued_background_task(task):
+            if is_queued_background_task(task):
                 try:
                     task_ctx.run(task.run_sync)
                 except UnsupportedBackendError:
@@ -213,9 +195,9 @@ def _run_background_tasks_sync(
                 if coro_runner is not None:
                     base_ctx.run(coro_runner, coro)
                 elif scheduler is not None:
-                    base_ctx.run(_schedule_coros, scheduler, [coro])
+                    base_ctx.run(schedule_coros, scheduler, [coro])
                 else:
-                    base_ctx.run(_run_or_schedule_coro, coro)
+                    base_ctx.run(run_or_schedule_coro, coro)
                 return
         except Exception:
             log.exception("Background task %r failed after response submission", task)
@@ -225,7 +207,7 @@ async def _notify_direct_submit_tail_async(
     first_awaitable: Any,
     first_hook: Any,
     remaining_hooks: Sequence[Any],
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     status_code: int,
 ) -> None:
     """Await an in-flight async ``on_direct_submit`` hook and continue notifying remaining hooks."""
@@ -245,9 +227,9 @@ async def _notify_direct_submit_tail_async(
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
 
 
-async def _notify_direct_submit_async(
+async def notify_direct_submit_async(
     ctx: ExceptionDispatchContext,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     status_code: int,
 ) -> None:
     """Notify ``before_send`` hooks on direct-submit completion, awaiting async hooks cleanly."""
@@ -263,9 +245,9 @@ async def _notify_direct_submit_async(
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
 
 
-def _notify_direct_submit(
+def notify_direct_submit(
     ctx: ExceptionDispatchContext,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     status_code: int,
     *,
     scheduler: "EventLoopPool | None" = None,
@@ -289,32 +271,32 @@ def _notify_direct_submit(
                 if coro_runner is not None:
                     coro_runner(coro)
                 elif scheduler is not None:
-                    _schedule_coros(scheduler, [coro])
+                    schedule_coros(scheduler, [coro])
                 else:
-                    _run_or_schedule_coro(coro)
+                    run_or_schedule_coro(coro)
                 return
         except Exception:
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
 
 
-def _set_status_box(box: list[int], status_code: int) -> None:
+def set_status_box(box: list[int], status_code: int) -> None:
     """Update a mutable single-item status box for deferred direct-submit completion."""
     box[0] = status_code
 
 
-def _notify_direct_submit_from_box(
+def notify_direct_submit_from_box(
     ctx: ExceptionDispatchContext,
-    request: Request | _AsyncErrorStub,
+    request: Request | AsyncErrorStub,
     status_box: list[int],
     *,
     scheduler: "EventLoopPool | None" = None,
     coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
 ) -> None:
     """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
-    _notify_direct_submit(ctx, request, status_box[0], scheduler=scheduler, coro_runner=coro_runner)
+    notify_direct_submit(ctx, request, status_box[0], scheduler=scheduler, coro_runner=coro_runner)
 
 
-def _invoke_on_complete(
+def invoke_on_complete(
     on_complete: Callable[[], Any] | None,
     *,
     scheduler: "EventLoopPool | None" = None,
@@ -325,7 +307,7 @@ def _invoke_on_complete(
     if (
         scheduler is not None
         and isinstance(on_complete, functools.partial)
-        and on_complete.func in (_notify_direct_submit, _notify_direct_submit_from_box)
+        and on_complete.func in (notify_direct_submit, notify_direct_submit_from_box)
         and "scheduler" not in on_complete.keywords
     ):
         on_complete(scheduler=scheduler)
@@ -334,36 +316,36 @@ def _invoke_on_complete(
     if inspect.isawaitable(res):
         coro = _await_coro_discard(res)
         if scheduler is not None:
-            _schedule_coros(scheduler, [coro])
+            schedule_coros(scheduler, [coro])
         else:
-            _run_or_schedule_coro(coro)
+            run_or_schedule_coro(coro)
 
 
 async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
     """Invoke a completion callback asynchronously, awaiting direct-submit notification partials directly."""
     if isinstance(on_complete, functools.partial):
-        if on_complete.func is _notify_direct_submit:
+        if on_complete.func is notify_direct_submit:
             args = on_complete.args
             kwargs = on_complete.keywords
             ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
-            req: Request | _AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
+            req: Request | AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
             st: int = args[2] if len(args) > 2 else kwargs["status_code"]
-            await _notify_direct_submit_async(ctx, req, st)
+            await notify_direct_submit_async(ctx, req, st)
             return
-        if on_complete.func is _notify_direct_submit_from_box:
+        if on_complete.func is notify_direct_submit_from_box:
             args = on_complete.args
             kwargs = on_complete.keywords
             ctx = args[0] if len(args) > 0 else kwargs["ctx"]
             req = args[1] if len(args) > 1 else kwargs["request"]
             status_box: list[int] = args[2] if len(args) > 2 else kwargs["status_box"]
-            await _notify_direct_submit_async(ctx, req, status_box[0])
+            await notify_direct_submit_async(ctx, req, status_box[0])
             return
     res = on_complete()
     if inspect.isawaitable(res):
         await res
 
 
-async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], Any]) -> None:
+async def await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Callable[[], Any]) -> None:
     """Await a streaming response coroutine and invoke ``on_complete`` when it finishes."""
     try:
         await coro
@@ -371,7 +353,7 @@ async def _await_with_completion(coro: Coroutine[Any, Any, Any], on_complete: Ca
         await _invoke_on_complete_async(on_complete)
 
 
-async def _await_stream_then_background(
+async def await_stream_then_background(
     coro: Coroutine[Any, Any, Any],
     on_complete: Callable[[], Any] | None,
     background_tasks: tuple[Any, ...],
@@ -383,14 +365,14 @@ async def _await_stream_then_background(
         if on_complete is not None:
             await _invoke_on_complete_async(on_complete)
         if background_tasks:
-            await _run_background_tasks_async(background_tasks)
+            await run_background_tasks_async(background_tasks)
 
 
-async def _run_after_special_dispatch(
+async def run_after_special_dispatch(
     coro: Coroutine[Any, Any, None],
     bg_tasks: Sequence[Any],
 ) -> None:
     """Await a special response coroutine and execute trailing background tasks."""
     await coro
     if bg_tasks:
-        await _run_background_tasks_async(bg_tasks)
+        await run_background_tasks_async(bg_tasks)

@@ -36,7 +36,7 @@ _STATIC_DETACH_PLSQL = (
 )
 
 
-def _validate_apex_ident(value: str, label: str) -> None:
+def validate_apex_ident(value: str, label: str) -> None:
     if not _APEX_ITEM_RE.match(value):
         raise ValueError(f"Invalid {label}: {value!r}")
 
@@ -87,11 +87,11 @@ class ApexSessionContext(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         for item_name in self.page_items:
-            _validate_apex_ident(item_name, "APEX page item identifier")
+            validate_apex_ident(item_name, "APEX page item identifier")
         for namespace, attrs in self.vpd_context.items():
-            _validate_apex_ident(namespace, "Oracle VPD context namespace")
+            validate_apex_ident(namespace, "Oracle VPD context namespace")
             for attr_name in attrs:
-                _validate_apex_ident(attr_name, "Oracle VPD context attribute")
+                validate_apex_ident(attr_name, "Oracle VPD context attribute")
 
 
 class ApexHandoffClaims(msgspec.Struct, frozen=True, kw_only=True):
@@ -243,9 +243,9 @@ class OracleSessionManager:
         ctx_idx = 0
         vpd_proc = context_package_proc or "DBMS_SESSION.SET_CONTEXT"
         for namespace, attrs in context.vpd_context.items():
-            _validate_apex_ident(namespace, "Oracle VPD context namespace")
+            validate_apex_ident(namespace, "Oracle VPD context namespace")
             for attr_name, attr_val in attrs.items():
-                _validate_apex_ident(attr_name, "Oracle VPD context attribute")
+                validate_apex_ident(attr_name, "Oracle VPD context attribute")
                 ns_k, attr_k, val_k = f"vpd_ns_{ctx_idx}", f"vpd_attr_{ctx_idx}", f"vpd_val_{ctx_idx}"
                 statements.append(f"{vpd_proc}(:{ns_k}, :{attr_k}, :{val_k});")
                 binds[ns_k], binds[attr_k], binds[val_k] = namespace, attr_name, attr_val
@@ -254,7 +254,7 @@ class OracleSessionManager:
             "APEX_SESSION.ATTACH(p_app_id => :app_id, p_page_id => :page_id, p_session_id => :session_id);"
         )
         for idx, (item_name, item_val) in enumerate(context.page_items.items()):
-            _validate_apex_ident(item_name, "APEX page item identifier")
+            validate_apex_ident(item_name, "APEX page item identifier")
             k_bind, v_bind = f"item_k_{idx}", f"item_v_{idx}"
             statements.append(f"APEX_UTIL.SET_SESSION_STATE(:{k_bind}, :{v_bind});")
             binds[k_bind], binds[v_bind] = item_name, item_val

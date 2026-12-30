@@ -19,10 +19,10 @@ from vertebra._vertebra import (
     encode_sse_message,
 )
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
-from vertebra.server.dispatch.batch import _run_worker_middleware_request
+from vertebra.server.dispatch.batch import run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, apply_before_send_async
 from vertebra.server.loops import get_loop_task_set, spawn_loop_task
-from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.mounts.spec import AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_HIGH_WATERMARK,
     AsgiProtocolError,
@@ -99,7 +99,7 @@ class MiddlewareMountRunner:
             self._rsgi: RsgiAdapter = inner
             endpoint = self._rsgi_endpoint
         else:
-            self._asgi: AsgiRunner = inner.runner if isinstance(inner, _AsgiMountRunner) else inner
+            self._asgi: AsgiRunner = inner.runner if isinstance(inner, AsgiMountRunner) else inner
             endpoint = self._asgi_endpoint
         if context.before_send:
             base_endpoint = endpoint
@@ -174,7 +174,7 @@ class MiddlewareMountRunner:
     ) -> None:
         """Run ``request`` through the chain, submit the result, and close any stream middleware dropped."""
         async with mount_stream_scope(buffered=buffered):
-            await _run_worker_middleware_request(self._chain, request, self._context, submit)
+            await run_worker_middleware_request(self._chain, request, self._context, submit)
 
     async def _asgi_endpoint(self, request: Request) -> Response:
         """Drive the ASGI app on an eager task and return its response."""

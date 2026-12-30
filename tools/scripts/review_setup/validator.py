@@ -484,6 +484,9 @@ class ReviewSetupValidator:
         }
 
         py_files = sorted(list(pkg_root.rglob("*.py")) + list(pkg_root.rglob("*.pyi")))
+        allowed_cross_dir_modules = frozenset({"_sync", "_async", "_common", "_typing"})
+        known_modules = self._collect_known_modules(py_files, pkg_root.parent)
+
         for py_file in py_files:
             rel_file = py_file.relative_to(self.repo_root).as_posix()
             try:
@@ -497,6 +500,24 @@ class ReviewSetupValidator:
                 rel_file.startswith("src/py/vertebra/storage/") or rel_file in storage_extension_files
             )
             exported_names = self._extract_module_exports(tree)
+            rel_mod = py_file.relative_to(pkg_root.parent).with_suffix("")
+            rel_mod_parts = list(rel_mod.parts)
+            is_package_init = bool(rel_mod_parts and rel_mod_parts[-1] == "__init__")
+            current_module = ".".join(rel_mod_parts[:-1] if is_package_init else rel_mod_parts)
+            current_dir_pkg = current_module if is_package_init else current_module.rsplit(".", 1)[0]
+            current_scope = self._top_package_scope(current_module)
+
+            if exported_names is not None:
+                issues.extend(
+                    ReviewIssue(
+                        "python_imports",
+                        rel_file,
+                        1,
+                        f"__all__ must not export single-underscore symbol '{exported}'",
+                    )
+                    for exported in sorted(exported_names)
+                    if self._is_single_underscore(exported)
+                )
 
             def _is_forbidden_alias(name: str, *, stub_file: bool = is_stub) -> bool:
                 return (
@@ -645,6 +666,46 @@ class ReviewSetupValidator:
                                 f"class '{cls_name}' uses forbidden 'AsyncAdapt_vertebra_*' prefix; use a clean domain name (PY-07)",
                             )
                         )
+                elif isinstance(node, ast.Assert) and not is_stub:
+                    issues.append(
+                        ReviewIssue(
+                            "python_imports",
+                            rel_file,
+                            node.lineno,
+                            "production module must not use 'assert'; raise an explicit exception instead",
+                        )
+                    )
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "vertebra" or alias.name.startswith("vertebra."):
+                            self._check_module_visibility(
+                                target_mod=alias.name,
+                                current_module=current_module,
+                                current_dir_pkg=current_dir_pkg,
+                                current_scope=current_scope,
+                                rel_file=rel_file,
+                                lineno=node.lineno,
+                                allowed_cross_dir_modules=allowed_cross_dir_modules,
+                                issues=issues,
+                            )
+                            self._check_import_alias(
+                                imported_name=alias.name.rsplit(".", 1)[-1],
+                                asname=alias.asname,
+                                rel_file=rel_file,
+                                lineno=node.lineno,
+                                issues=issues,
+                            )
+                elif isinstance(node, ast.ImportFrom):
+                    self._check_import_from_node(
+                        node=node,
+                        current_module=current_module,
+                        current_dir_pkg=current_dir_pkg,
+                        current_scope=current_scope,
+                        rel_file=rel_file,
+                        allowed_cross_dir_modules=allowed_cross_dir_modules,
+                        known_modules=known_modules,
+                        issues=issues,
+                    )
                 elif in_storage_async_plane and (
                     (isinstance(node, ast.Attribute) and node.attr == "to_thread")
                     or (isinstance(node, ast.Name) and node.id == "to_thread")
@@ -659,3 +720,192 @@ class ReviewSetupValidator:
                     )
 
         return issues
+
+    @staticmethod
+    def _is_single_underscore(name: str) -> bool:
+        """Return True when name starts with a single leading underscore."""
+        return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+    @staticmethod
+    def _top_package_scope(module_name: str) -> str:
+        """Return the top-level package or extension scope for a module name."""
+        parts = module_name.split(".")
+        if len(parts) >= 3 and parts[1] == "extensions":
+            return ".".join(parts[:3])
+        if len(parts) >= 2:
+            return ".".join(parts[:2])
+        return module_name
+
+    @staticmethod
+    def _collect_known_modules(py_files: list[Path], src_root: Path) -> set[str]:
+        """Build the set of dotted module names present under the package root."""
+        known_modules: set[str] = set()
+        for candidate in py_files:
+            rel_candidate = candidate.relative_to(src_root).with_suffix("")
+            mod_parts = list(rel_candidate.parts)
+            if mod_parts and mod_parts[-1] == "__init__":
+                mod_parts = mod_parts[:-1]
+            if mod_parts:
+                known_modules.add(".".join(mod_parts))
+        return known_modules
+
+    @staticmethod
+    def _resolve_import_from(node: ast.ImportFrom, current_dir_pkg: str) -> str | None:
+        """Resolve an absolute or relative ``ImportFrom`` statement to a dotted module."""
+        if node.level == 0:
+            return node.module
+        parts = current_dir_pkg.split(".")
+        up = node.level - 1
+        if up > len(parts):
+            return None
+        base_parts = parts[: len(parts) - up]
+        if node.module:
+            base_parts.append(node.module)
+        return ".".join(base_parts) if base_parts else None
+
+    @classmethod
+    def _check_module_visibility(
+        cls,
+        *,
+        target_mod: str,
+        current_module: str,
+        current_dir_pkg: str,
+        current_scope: str,
+        rel_file: str,
+        lineno: int,
+        allowed_cross_dir_modules: frozenset[str],
+        issues: list[ReviewIssue],
+    ) -> None:
+        """Validate underscore-module visibility for a resolved ``vertebra`` module path."""
+        if target_mod == "vertebra._typing" or target_mod.startswith("vertebra._typing."):
+            if current_module != "vertebra.typing":
+                issues.append(
+                    ReviewIssue(
+                        "python_imports",
+                        rel_file,
+                        lineno,
+                        "import from 'vertebra.typing' instead of 'vertebra._typing'",
+                    )
+                )
+            return
+        segments = target_mod.split(".")
+        for idx, seg in enumerate(segments):
+            if not cls._is_single_underscore(seg) or seg in {"_vertebra", "_native"}:
+                continue
+            parent_pkg = ".".join(segments[:idx])
+            sub_pkg = ".".join(segments[: idx + 1])
+            if current_dir_pkg == sub_pkg or current_dir_pkg.startswith(f"{sub_pkg}."):
+                continue
+            if seg in allowed_cross_dir_modules:
+                if cls._top_package_scope(target_mod) != current_scope:
+                    issues.append(
+                        ReviewIssue(
+                            "python_imports",
+                            rel_file,
+                            lineno,
+                            f"cross-package import of private module '{target_mod}' is forbidden",
+                        )
+                    )
+                    return
+                continue
+            if current_dir_pkg != parent_pkg:
+                issues.append(
+                    ReviewIssue(
+                        "python_imports",
+                        rel_file,
+                        lineno,
+                        f"cross-directory import of underscore module '{target_mod}' is forbidden",
+                    )
+                )
+                return
+
+    @classmethod
+    def _check_import_alias(
+        cls,
+        *,
+        imported_name: str,
+        asname: str | None,
+        rel_file: str,
+        lineno: int,
+        issues: list[ReviewIssue],
+    ) -> None:
+        """Reject forbidden native-marker aliases and plain-to-underscore renames."""
+        if asname is None:
+            return
+        if asname.startswith(("_Rust", "_Native")):
+            issues.append(
+                ReviewIssue(
+                    "python_imports",
+                    rel_file,
+                    lineno,
+                    f"import alias '{imported_name} as {asname}' uses forbidden prefix",
+                )
+            )
+        elif not imported_name.startswith("_") and cls._is_single_underscore(asname):
+            issues.append(
+                ReviewIssue(
+                    "python_imports",
+                    rel_file,
+                    lineno,
+                    f"import alias '{imported_name} as {asname}' must not rename a plain symbol to an underscore name",
+                )
+            )
+
+    @classmethod
+    def _check_import_from_node(
+        cls,
+        *,
+        node: ast.ImportFrom,
+        current_module: str,
+        current_dir_pkg: str,
+        current_scope: str,
+        rel_file: str,
+        allowed_cross_dir_modules: frozenset[str],
+        known_modules: set[str],
+        issues: list[ReviewIssue],
+    ) -> None:
+        """Validate module visibility, aliases, and imported symbols for ``ImportFrom``."""
+        target_mod = cls._resolve_import_from(node, current_dir_pkg)
+        if not target_mod or not (target_mod == "vertebra" or target_mod.startswith("vertebra.")):
+            return
+        cls._check_module_visibility(
+            target_mod=target_mod,
+            current_module=current_module,
+            current_dir_pkg=current_dir_pkg,
+            current_scope=current_scope,
+            rel_file=rel_file,
+            lineno=node.lineno,
+            allowed_cross_dir_modules=allowed_cross_dir_modules,
+            issues=issues,
+        )
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            cls._check_import_alias(
+                imported_name=alias.name,
+                asname=alias.asname,
+                rel_file=rel_file,
+                lineno=node.lineno,
+                issues=issues,
+            )
+            candidate_mod = f"{target_mod}.{alias.name}"
+            if candidate_mod in known_modules or candidate_mod == "vertebra._typing":
+                cls._check_module_visibility(
+                    target_mod=candidate_mod,
+                    current_module=current_module,
+                    current_dir_pkg=current_dir_pkg,
+                    current_scope=current_scope,
+                    rel_file=rel_file,
+                    lineno=node.lineno,
+                    allowed_cross_dir_modules=allowed_cross_dir_modules,
+                    issues=issues,
+                )
+            elif cls._is_single_underscore(alias.name) and alias.name not in {"_vertebra", "_native"}:
+                issues.append(
+                    ReviewIssue(
+                        "python_imports",
+                        rel_file,
+                        node.lineno,
+                        f"cross-module import of underscore symbol '{candidate_mod}' is forbidden",
+                    )
+                )

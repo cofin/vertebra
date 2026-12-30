@@ -14,24 +14,26 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
 )
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[SyncMSSQLDriver]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[AsyncMSSQLDriver]
-    _SyncSessionBase = _AdapterSyncSessionContext[MSSQLSyncDriver]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[MSSQLAsyncDriver]
+    _SyncConnectionBase = AdapterSyncConnectionContext[SyncMSSQLDriver]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[AsyncMSSQLDriver]
+    _SyncSessionBase = AdapterSyncSessionContext[MSSQLSyncDriver]
+    _AsyncSessionBase = AdapterAsyncSessionContext[MSSQLAsyncDriver]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "MSSQLAsyncConfig",
@@ -233,7 +235,7 @@ class MSSQLSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `MSSQLSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = MSSQLSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = MSSQLSyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
 
 
@@ -241,11 +243,11 @@ class MSSQLAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `MSSQLAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = MSSQLAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = MSSQLAsyncConnectionContext
     _engine_label: ClassVar[str] = "MSSQL"
 
 
-class _MSSQLConfigMixin(_AdapterLifecycleMixin):
+class _MSSQLConfigMixin(AdapterLifecycleMixin):
     """Shared no-I/O SQL Server configuration, replica derivation, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

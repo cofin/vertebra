@@ -12,19 +12,19 @@ import msgspec
 from vertebra.framework.cookies import parse_cookies
 from vertebra.framework.exceptions import PayloadTooLargeException
 from vertebra.framework.params._multipart import compile_multipart_plan, is_multipart_upload_annotation
-from vertebra.framework.params.declaration import _attach_merged_meta
+from vertebra.framework.params.declaration import attach_merged_meta
 from vertebra.framework.params.markers import (
-    _DEFAULT_BODY_MEDIA_TYPE,
+    DEFAULT_BODY_MEDIA_TYPE,
     ParamConflictError,
     ParamValidationError,
     RawBody,
-    _allows_none,
-    _build_body_validation_error,
-    _constraint_signature,
-    _extract_pydantic_validation_entries,
-    _is_sequence_type,
-    _parse_msgspec_error,
-    _pydantic_dec_hook,
+    allows_none,
+    build_body_validation_error,
+    constraint_signature,
+    extract_pydantic_validation_entries,
+    is_sequence_type,
+    parse_msgspec_error,
+    pydantic_dec_hook,
 )
 from vertebra.utils.serializers import TypeCodecRegistry
 from vertebra.utils.serializers.pydantic import is_pydantic_schema_type
@@ -38,11 +38,7 @@ if TYPE_CHECKING:
 type TypeDecoderEntry = tuple[Callable[[Any], bool], Callable[[Any, Any], Any]]
 type TypeDecodersInput = Sequence[TypeDecoderEntry] | Mapping[Any, Callable[[Any], Any]] | None
 
-__all__ = (
-    "RequestParams",
-    "_lookup_request_content_type",
-    "compile_request_params",
-)
+__all__ = ("RequestParams", "compile_request_params")
 
 _EMPTY_MAPPING: Final[Mapping[str, Any]] = MappingProxyType({})
 _DIRECT_HEADER_LOOKUP_LIMIT: Final[int] = 4
@@ -119,12 +115,12 @@ class RequestParams:
             if decl.location == "path":
                 path_decls.append((decl.wire_name, key, field_name, decl))
             elif decl.location == "query":
-                is_seq = _is_sequence_type(decl.annotation)
+                is_seq = is_sequence_type(decl.annotation)
                 if is_seq:
                     has_sequence_query = True
                 query_raw_decls.append((decl.wire_name, key, field_name, decl, is_seq))
             elif decl.location == "header":
-                header_decls.append((decl.wire_name, key, field_name, decl, _is_sequence_type(decl.annotation)))
+                header_decls.append((decl.wire_name, key, field_name, decl, is_sequence_type(decl.annotation)))
             elif decl.location == "cookie":
                 cookie_decls.append((decl.wire_name, key, field_name, decl))
 
@@ -155,7 +151,7 @@ class RequestParams:
                 is_static_multipart_media=bool(
                     body_declaration.media_type and "multipart/form-data" in body_declaration.media_type.lower()
                 ),
-                allows_none_body=_allows_none(target_type),
+                allows_none_body=allows_none(target_type),
             )
         else:
             self._body_decoder = None
@@ -449,10 +445,10 @@ def compile_request_params(
         field_type = _build_constrained_field_type(decl.annotation, decl.constraints)
 
         if decl.has_default:
-            if decl.default is None and decl.default_factory is None and not _allows_none(decl.annotation):
+            if decl.default is None and decl.default_factory is None and not allows_none(decl.annotation):
                 field_type = field_type | None
             struct_fields.append(_make_struct_field(field_name, field_type, decl.default, decl.default_factory))
-        elif _allows_none(decl.annotation):
+        elif allows_none(decl.annotation):
             struct_fields.append((field_name, field_type, None))
         else:
             struct_fields.append((field_name, field_type))
@@ -561,7 +557,7 @@ def _compile_body_decoder(
             except (ParamValidationError, PayloadTooLargeException):
                 raise
             except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
-                raise _build_body_validation_error(exc) from exc
+                raise build_body_validation_error(exc) from exc
 
         return _decode_static
 
@@ -569,7 +565,7 @@ def _compile_body_decoder(
 
     def _decode_dynamic(request: "Request") -> Any:
         raw_ct = request.headers.get("content-type")
-        request_ct = raw_ct or _DEFAULT_BODY_MEDIA_TYPE
+        request_ct = raw_ct or DEFAULT_BODY_MEDIA_TYPE
         effective_media = static_media or request_ct
         ct_lower = raw_ct.lower() if raw_ct else ""
         is_multipart = "multipart/form-data" in ct_lower
@@ -590,7 +586,7 @@ def _compile_body_decoder(
         except (ParamValidationError, PayloadTooLargeException):
             raise
         except (msgspec.ValidationError, msgspec.DecodeError, ValueError, TypeError, UnicodeDecodeError) as exc:
-            raise _build_body_validation_error(exc) from exc
+            raise build_body_validation_error(exc) from exc
 
     return _decode_dynamic
 
@@ -812,7 +808,7 @@ def _merge_compatible_declarations(
         )
         raise ParamConflictError(msg)
 
-    if _constraint_signature(existing.constraints) != _constraint_signature(incoming.constraints):
+    if constraint_signature(existing.constraints) != constraint_signature(incoming.constraints):
         msg = (
             f"Conflicting constraints for {key[0]} parameter {key[1]!r}: "
             f"{existing.constraints!r} vs {incoming.constraints!r}"
@@ -836,8 +832,8 @@ def _merge_compatible_declarations(
         raise ParamConflictError(msg)
 
     if existing.location == "body":
-        existing_mt = existing.media_type or _DEFAULT_BODY_MEDIA_TYPE
-        incoming_mt = incoming.media_type or _DEFAULT_BODY_MEDIA_TYPE
+        existing_mt = existing.media_type or DEFAULT_BODY_MEDIA_TYPE
+        incoming_mt = incoming.media_type or DEFAULT_BODY_MEDIA_TYPE
         if existing_mt != incoming_mt:
             msg = f"Conflicting body media types: {existing_mt!r} vs {incoming_mt!r}"
             raise ParamConflictError(msg)
@@ -875,7 +871,7 @@ def _build_constrained_field_type(annotation: Any, marker: "ParameterKwarg | Non
     """Attach cached ``msgspec.Meta`` validation constraints onto annotation when present."""
     if marker is None:
         return annotation
-    return _attach_merged_meta(annotation, marker._msgspec_meta())
+    return attach_merged_meta(annotation, marker._msgspec_meta())
 
 
 def _build_dec_hook(type_decoders: TypeDecodersInput) -> Callable[[type[Any], Any], Any]:
@@ -900,7 +896,7 @@ def _build_dec_hook(type_decoders: TypeDecodersInput) -> Callable[[type[Any], An
                 if predicate(target_type):
                     return decoder(target_type, obj)
 
-        return _pydantic_dec_hook(target_type, obj)
+        return pydantic_dec_hook(target_type, obj)
 
     return _dec_hook
 
@@ -960,7 +956,7 @@ def _resolve_missing_skip_validation(decl: "ParamDeclaration") -> Any:
     """Return default/None for an absent SkipValidation parameter or raise ParamValidationError."""
     if decl.has_default:
         return decl.default if decl.default_factory is None else decl.default_factory()
-    if _allows_none(decl.annotation):
+    if allows_none(decl.annotation):
         return None
     message = f"Missing required {decl.location} parameter {decl.wire_name!r}"
     raise ParamValidationError(
@@ -976,7 +972,7 @@ def _build_param_validation_error(
 ) -> ParamValidationError:
     """Convert a msgspec.ValidationError from the compiled struct into a structured ParamValidationError."""
     raw_message = str(exc)
-    clean_message, parsed_key = _parse_msgspec_error(raw_message)
+    clean_message, parsed_key = parse_msgspec_error(raw_message)
 
     if parsed_key is not None:
         root_match = _SYNTHETIC_FIELD_RE.match(parsed_key)
@@ -986,7 +982,7 @@ def _build_param_validation_error(
                 location, wire_name = field_keys_by_name[field_name]
                 resolved_key = f"{wire_name}{subpath}"
                 if exc.__cause__ is not None:
-                    pydantic_entries = _extract_pydantic_validation_entries(
+                    pydantic_entries = extract_pydantic_validation_entries(
                         exc.__cause__,
                         source=location,
                         prefix=resolved_key,
@@ -1050,8 +1046,8 @@ def _parse_query_multi_dict(raw_query: str | None) -> dict[str, list[str]]:
     return out
 
 
-def _lookup_request_content_type(request: "Request | None") -> str:
+def lookup_request_content_type(request: "Request | None") -> str:
     """Return the request Content-Type header or the default ``application/json`` media type."""
     if request is None:
-        return _DEFAULT_BODY_MEDIA_TYPE
-    return request.headers.get("content-type") or _DEFAULT_BODY_MEDIA_TYPE
+        return DEFAULT_BODY_MEDIA_TYPE
+    return request.headers.get("content-type") or DEFAULT_BODY_MEDIA_TYPE

@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from vertebra.build.packaging.standalone import (
-    _ZERO_ARGUMENT_PREDICATE,
+    ZERO_ARGUMENT_PREDICATE,
     EntryKind,
-    _is_vertebra_repo_root,
-    _stage_app_tree,
+    is_vertebra_repo_root,
+    stage_app_tree,
 )
 from vertebra.build.packaging.targets import SUPPORTED_PYTHON_VERSIONS, BuildTarget
 from vertebra.utils.module_loader import ensure_module
@@ -36,7 +36,7 @@ _ENTRY_PROBE = (
     "import inspect\n"
     "import os\n"
     "import sys\n\n\n"
-    f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+    f"{ZERO_ARGUMENT_PREDICATE}\n\n"
     "app_dir = os.getcwd()\n"
     'extra_site = os.environ.get("VERTEBRA_PROBE_SITE_PACKAGES") or os.path.join(os.path.dirname(app_dir), "site-packages")\n'
     "sys.path[:0] = [app_dir, extra_site]\n"
@@ -92,7 +92,7 @@ class PackagingPlugin:
     def configure(self, config: Any) -> Any:
         """Validate packaging safety guards before staging."""
         project = self.project_dir or getattr(config, "project", None)
-        if self.include_agent_skills and project is not None and _is_vertebra_repo_root(Path(project).resolve()):
+        if self.include_agent_skills and project is not None and is_vertebra_repo_root(Path(project).resolve()):
             msg = "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
             raise ValueError(msg)
         return config
@@ -130,14 +130,14 @@ class PackagingPlugin:
             project_root = Path(project).resolve()
             if getattr(ctx.config, "project", None) is None:
                 excluded = self._collect_excluded_paths(ctx, staging_dir)
-                agent_skills_staged = _stage_app_tree(
+                agent_skills_staged = stage_app_tree(
                     project_root,
                     staging_dir / "app",
                     include_agent_skills=self.include_agent_skills,
                     excluded=excluded,
                 )
             elif self.include_agent_skills:
-                if _is_vertebra_repo_root(project_root):
+                if is_vertebra_repo_root(project_root):
                     msg = (
                         "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
                     )
@@ -456,7 +456,7 @@ def _render_onefile_bootstrap(
         "import inspect\n"
         "import os\n"
         "import sys\n\n\n"
-        f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+        f"{ZERO_ARGUMENT_PREDICATE}\n\n"
         "def main() -> int:\n"
         "    root = os.path.dirname(os.path.abspath(__file__))\n"
         f"{app_line}"

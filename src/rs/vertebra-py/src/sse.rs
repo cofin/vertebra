@@ -441,7 +441,7 @@ static CAPTURED: Mutex<Vec<ResponseStreamFrame>> = Mutex::new(Vec::new());
 ///
 /// With `record=False` the sink accepts frames without keeping them, for benchmarks.
 #[pyfunction]
-#[pyo3(name = "_sse_capture", signature = (enabled=true, *, record=true))]
+#[pyo3(name = "sse_capture", signature = (enabled=true, *, record=true))]
 pub fn sse_capture(enabled: bool, record: bool) -> PyResult<()> {
     let bridge = BatchBridge::get().ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err(
@@ -536,7 +536,7 @@ fn describe_frame<'py>(
 
 /// Take the frames recorded since `_sse_capture`, decoded into dictionaries.
 #[pyfunction]
-#[pyo3(name = "_sse_captured")]
+#[pyo3(name = "sse_captured")]
 pub fn sse_captured(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
     let frames: Vec<ResponseStreamFrame> = CAPTURED
         .lock()
@@ -550,7 +550,7 @@ pub fn sse_captured(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
 
 /// Queue an embedded detach notice for `topic`, as the ingress does when a subscriber leaves.
 #[pyfunction]
-#[pyo3(name = "_sse_push_detached")]
+#[pyo3(name = "sse_push_detached")]
 pub fn sse_push_detached(topic: &str) -> PyResult<()> {
     let bridge = BatchBridge::get().ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err(

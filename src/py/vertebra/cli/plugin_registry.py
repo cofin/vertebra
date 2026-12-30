@@ -30,12 +30,10 @@ if TYPE_CHECKING:
     from vertebra.cli.errors import CLIError
     from vertebra.framework.plugins import CLIPlugin, CLIPluginProtocol
     from vertebra.supervisor.integration import (
-        _extract_offload_config_json as _extract_offload_config_json,
-    )
-    from vertebra.supervisor.integration import (
         ensure_vertebra_integration,
         enter_app_server_lifespan,
     )
+    from vertebra.supervisor.integration import extract_offload_config_json as extract_offload_config_json
 
 __all__ = (
     "AUTODISCOVER_PATHS",
@@ -84,7 +82,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CLIPluginProtocol": ("vertebra.framework.plugins", "CLIPluginProtocol"),
     "ensure_vertebra_integration": ("vertebra.supervisor.integration", "ensure_vertebra_integration"),
     "enter_app_server_lifespan": ("vertebra.supervisor.integration", "enter_app_server_lifespan"),
-    "_extract_offload_config_json": ("vertebra.supervisor.integration", "_extract_offload_config_json"),
 }
 
 _CLI_PLUGINS_GROUP = "vertebra.cli.plugins"
@@ -495,7 +492,7 @@ def _register_builtin_app_cli_plugin(cli_group: click.Group, plugin: Any) -> boo
     """Mount built-in CLI command groups for recognized application plugins."""
     compiled_mod = ensure_module("vertebra.server.routing.compiled")
     for ep_name, plugin_mod, plugin_cls_name, cli_mod, cli_attr in _APP_CLI_PLUGIN_SPECS:
-        if not compiled_mod._is_loaded_instance(plugin, plugin_mod, plugin_cls_name):
+        if not compiled_mod.is_loaded_instance(plugin, plugin_mod, plugin_cls_name):
             continue
         registrar = _resolve_cli_plugin_entry_point(ep_name)
         if registrar is None:
@@ -506,7 +503,7 @@ def _register_builtin_app_cli_plugin(cli_group: click.Group, plugin: Any) -> boo
 
 
 def _is_flask_application(app: Any) -> bool:
-    return bool(ensure_module("vertebra.supervisor.integration")._is_flask_app(app))
+    return bool(ensure_module("vertebra.supervisor.integration").is_flask_app(app))
 
 
 def _resolve_cli_plugin_entry_point(name: str) -> "Callable[[click.Group], Any] | None":

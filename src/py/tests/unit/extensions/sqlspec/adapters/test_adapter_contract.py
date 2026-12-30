@@ -458,11 +458,11 @@ from vertebra.extensions.sqlspec.adapters.sybase.data_dictionary import (
     _rewrite_sybase_cross_joins,
 )
 from vertebra.extensions.sqlspec.adapters.sybase.driver import SybaseAsyncDriver, SybaseSyncDriver
-from vertebra.extensions.sqlspec.driver import _helpers as helpers_mod
+from vertebra.extensions.sqlspec.driver import helpers as helpers_mod
 from vertebra.extensions.sqlspec.driver import native_statement_config
-from vertebra.extensions.sqlspec.driver._helpers import map_native_database_exception as shared_mapper
 from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.helpers import map_native_database_exception as shared_mapper
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
 from vertebra.storage import MemoryConfig, SyncObjectStore
@@ -1967,8 +1967,8 @@ def test_gcp_adapter_signature_namespace_and_zero_shim_aliases(
 @pytest.mark.parametrize(
     ("module_path", "canonical_name", "retired_prefix", "suffix"),
     [
-        ("vertebra.extensions.sqlspec.driver.contexts", "_DriverSyncCursorContext", "_Native", "SyncCursorContext"),
-        ("vertebra.extensions.sqlspec.driver.contexts", "_DriverAsyncCursorContext", "_Native", "AsyncCursorContext"),
+        ("vertebra.extensions.sqlspec.driver.contexts", "DriverSyncCursorContext", "_Native", "SyncCursorContext"),
+        ("vertebra.extensions.sqlspec.driver.contexts", "DriverAsyncCursorContext", "_Native", "AsyncCursorContext"),
         ("vertebra.extensions.sqlspec.driver.base", "_DriverSyncRowSource", "_Vertebra", "SyncRowSource"),
         ("vertebra.extensions.sqlspec.driver.base", "_DriverAsyncRowSource", "_Vertebra", "AsyncRowSource"),
     ],
@@ -1984,8 +1984,8 @@ def test_driver_internal_cursor_and_row_source_names_have_zero_aliases(
     defining_mod = import_module(module_path)
     retired_name = f"{retired_prefix}{suffix}"
 
-    canonical_cls = getattr(defining_mod, canonical_name)
-    assert getattr(driver_pkg, canonical_name) is canonical_cls
+    assert getattr(defining_mod, canonical_name) is not None
+    assert not hasattr(driver_pkg, canonical_name)
     assert not hasattr(defining_mod, retired_name)
     assert not hasattr(driver_pkg, retired_name)
 

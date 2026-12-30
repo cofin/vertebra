@@ -151,10 +151,10 @@ from vertebra.extensions.sqlalchemy.dialects import (
     SyncMSSQLDialect,
     SyncSybaseDialect,
 )
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _DeclarativeTypeCompiler,
-    _extract_vendor_code,
-    _NamedBindSQLCompiler,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    DeclarativeTypeCompiler,
+    NamedBindSQLCompiler,
+    extract_vendor_code,
 )
 from vertebra.extensions.sqlalchemy.dialects.databricks import (
     MAP,
@@ -2366,13 +2366,13 @@ def test_extract_vendor_code_strict_ascii_signed_integers(raw_code: str, expecte
     """_extract_vendor_code rejects malformed signs and non-ASCII Unicode digits."""
     exc = RuntimeError("vendor failure")
     cast("Any", exc).vendor_code = raw_code
-    assert _extract_vendor_code(exc) == expected
+    assert extract_vendor_code(exc) == expected
 
 
 def test_declarative_type_compiler_two_level_subclass_preserves_override() -> None:
     """A grandchild of _DeclarativeTypeCompiler does not overwrite a parent's explicit visit_* override."""
 
-    class _BaseTypes(_DeclarativeTypeCompiler):
+    class _BaseTypes(DeclarativeTypeCompiler):
         _STATIC_TYPES = {"WIDGET": "BASE_WIDGET", "GADGET": "BASE_GADGET"}
 
     class _ChildTypes(_BaseTypes):
@@ -5541,7 +5541,7 @@ def test_sybase_batched_index_reflection_avoids_n_plus_one() -> None:
 
 def test_named_bind_sql_compiler_normalizes_invalid_name_preserving_escaped_from() -> None:
     """_NamedBindSQLCompiler normalizes invalid bind names while keeping an explicit escaped_from key."""
-    compiled = _NamedBindSQLCompiler(DefaultDialect(paramstyle="named"), None)
+    compiled = NamedBindSQLCompiler(DefaultDialect(paramstyle="named"), None)
     rendered = compiled.bindparam_string("1bad-name", escaped_from="orig_col")
     assert rendered == "@_1bad_name"
     assert dict(compiled.escaped_bind_names) == {"orig_col": "_1bad_name"}

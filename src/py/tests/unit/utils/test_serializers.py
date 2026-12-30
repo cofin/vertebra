@@ -1050,8 +1050,8 @@ def test_type_codec_registry_concurrent_barrier_uses_calling_thread_pooled_encod
             assert decode_msgpack(_zero_copy_mod._encode_zero_copy_msgpack(nested_list)) == [
                 {"item_id": tid, "token": "test-token-placeholder"}
             ]
-        json_pool = _schema_mod._THREAD_ENCODER_POOL.json_encoders
-        mp_pool = _schema_mod._THREAD_ENCODER_POOL.msgpack_encoders
+        json_pool = _schema_mod.THREAD_ENCODER_POOL.json_encoders
+        mp_pool = _schema_mod.THREAD_ENCODER_POOL.msgpack_encoders
         json_key = (_zero_copy_mod._default_zero_copy_json_enc_hook, "string", "canonical", None)
         mp_key = (_zero_copy_mod._default_zero_copy_msgpack_enc_hook, "string", "canonical")
         assert (
@@ -1509,17 +1509,17 @@ def test_json_serializer_isolates_thread_local_default_encoders() -> None:
     serializer = JSONSerializer.default()
 
     assert serializer.encode_bytes({"ok": True}) == b'{"ok":true}'
-    main_encoder = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+    main_encoder = _schema_mod.THREAD_ENCODER_POOL.default_json_encoder
     assert main_encoder is not None
     assert serializer.encode_bytes({"ok": False}) == b'{"ok":false}'
-    assert _schema_mod._THREAD_ENCODER_POOL.default_json_encoder is main_encoder
+    assert _schema_mod.THREAD_ENCODER_POOL.default_json_encoder is main_encoder
 
     worker_encoder_ids: list[int] = []
     custom_outputs: list[bytes] = []
 
     def _worker(idx: int) -> None:
         assert serializer.encode_bytes({"worker": idx}) == f'{{"worker":{idx}}}'.encode()
-        enc = _schema_mod._THREAD_ENCODER_POOL.default_json_encoder
+        enc = _schema_mod.THREAD_ENCODER_POOL.default_json_encoder
         assert enc is not None
         worker_encoder_ids.append(id(enc))
         encoded_custom = encode_json_bytes_with_encoders(

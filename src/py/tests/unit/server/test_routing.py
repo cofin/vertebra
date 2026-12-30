@@ -10,12 +10,11 @@ from vertebra._vertebra import Response as NativeResponse
 from vertebra._vertebra import Router as NativeRouter
 from vertebra._vertebra import normalize_request_path
 from vertebra.db.arrow import ArrowCursor
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.routing.router import (
     ParamSpec,
     Router,
-    _compile_path_extractor,
+    compile_path_extractor,
     delete,
     extract_path_params,
     get,
@@ -517,7 +516,7 @@ def test_compile_path_extractor_converter_mismatch_raises_not_found(
     """_compile_path_extractor maps path converter ValueError to 404 while extract_path_params raises ValueError."""
     from vertebra._vertebra import Request
 
-    extractor = _compile_path_extractor(segments)
+    extractor = compile_path_extractor(segments)
     for path_params in (None, raw_params):
         with pytest.raises(NotFoundException) as exc_info:
             extractor(Request.from_parts("GET", path, None, 1, path_params=path_params))
@@ -689,11 +688,11 @@ def test_fastpath_core_delete_body_quart_exclusion_converters_and_http_exception
 )
 def test_handler_id_cross_language(method: str, path: str, expected: int) -> None:
     """Verify Python handler IDs match Rust reference values."""
-    assert _make_handler_id(method, path) == expected
+    assert make_handler_id(method, path) == expected
 
 
 def test_handler_id_cross_language_routing_module_matches() -> None:
-    assert handler_id("GET", "/hello") == _make_handler_id("GET", "/hello")
+    assert handler_id("GET", "/hello") == make_handler_id("GET", "/hello")
 
 
 def _build_native_router() -> NativeRouter:

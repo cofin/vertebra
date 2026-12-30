@@ -7,17 +7,11 @@ from typing import Any, ClassVar, Literal, NoReturn
 
 import msgspec
 
-from vertebra._vertebra import Router
+from vertebra._vertebra import Router, normalize_request_path
 from vertebra.framework.exceptions import WebSocketDisconnect
-from vertebra.framework.routing.router import ParamSpec, _coerce_param
+from vertebra.framework.routing.router import ParamSpec, coerce_param
 from vertebra.server.dispatch.websocket import WebSocketRouteMatch, WebSocketRouter
-from vertebra.testing._mounts import (
-    CompiledTestMount,
-    _build_mount_router,
-    _normalize_request_path,
-    _split_matched_prefix,
-    parse_server_tuple,
-)
+from vertebra.testing._mounts import CompiledTestMount, build_mount_router, parse_server_tuple, split_matched_prefix
 from vertebra.testing._response import ResponseHeaders, TestResponse, apply_set_cookies
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -131,7 +125,7 @@ def _coerce_websocket_params(
             typed[segment.name] = value
             continue
         try:
-            typed[segment.name] = _coerce_param(segment.param_type, value)
+            typed[segment.name] = coerce_param(segment.param_type, value)
         except ValueError:
             return None
     return typed
@@ -156,7 +150,7 @@ def _resolve_entry_root_prefix(
     prefix_match = mount_router.resolve("GET", normalized_path)
     if prefix_match.kind != "found" or not prefix_match.is_mount:
         return None
-    concrete_root, stripped = _split_matched_prefix(normalized_path, prefix_match.matched_prefix_len or 0)
+    concrete_root, stripped = split_matched_prefix(normalized_path, prefix_match.matched_prefix_len or 0)
     return concrete_root, stripped, dict(prefix_match.params)
 
 
@@ -171,13 +165,13 @@ def _resolve_websocket_mount_recursive(
     """Walk precompiled mounts via PyO3 ``Router`` to locate a leaf ASGI or RSGI WebSocket target."""
     if not mounts:
         return None
-    active_router = router if router is not None else _build_mount_router(mounts)
+    active_router = router if router is not None else build_mount_router(mounts)
     match = active_router.resolve("GET", path)
     if match.kind != "found" or not match.is_mount or match.mount_index is None:
         return None
     mount = mounts[match.mount_index]
-    normalized = _normalize_request_path(path)
-    concrete_prefix, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
+    normalized = normalize_request_path(path)
+    concrete_prefix, stripped = split_matched_prefix(normalized, match.matched_prefix_len or 0)
     full_root_path = f"{parent_root_path}{concrete_prefix}"
     merged_params = {**parent_params, **dict(match.params)} if match.params else dict(parent_params)
     if mount.protocol in {"asgi", "rsgi"}:
@@ -223,12 +217,12 @@ class WebSocketTestRouter:
         for mount_idx, mount in enumerate(self._mounts):
             router.add_mount(mount.prefix or "/", mount_idx)
         self._router: Router = router
-        self._mount_router: Router | None = _build_mount_router(self._mounts) if self._mounts else None
+        self._mount_router: Router | None = build_mount_router(self._mounts) if self._mounts else None
         self._root_prefix_routers: dict[str, Router] = root_prefix_routers
 
     def resolve(self, raw_path: str) -> WebSocketResolvedRoute | WebSocketMountMatch | None:
         """Resolve ``raw_path`` against native WebSocket routes and mounted ASGI or RSGI targets."""
-        normalized = _normalize_request_path(raw_path)
+        normalized = normalize_request_path(raw_path)
         match = self._router.resolve("GET", raw_path)
         if match.kind != "found":
             return None
@@ -252,7 +246,7 @@ class WebSocketTestRouter:
             return _resolve_websocket_mount_recursive(self._mounts, raw_path, "", {}, router=self._mount_router)
         if match.is_mount and match.mount_index is not None:
             mount = self._mounts[match.mount_index]
-            concrete_prefix, stripped = _split_matched_prefix(normalized, match.matched_prefix_len or 0)
+            concrete_prefix, stripped = split_matched_prefix(normalized, match.matched_prefix_len or 0)
             mount_params = dict(match.params)
             if mount.protocol in {"asgi", "rsgi"}:
                 return WebSocketMountMatch(

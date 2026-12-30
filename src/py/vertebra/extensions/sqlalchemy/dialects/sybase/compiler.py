@@ -12,7 +12,7 @@ from sqlalchemy.sql.compiler import (
     SQLCompiler,
 )
 
-from vertebra.extensions.sqlalchemy.dialects._base import _DeclarativeTypeCompiler
+from vertebra.extensions.sqlalchemy.dialects.base import DeclarativeTypeCompiler
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -104,7 +104,7 @@ class SybaseIdentifierPreparer(IdentifierPreparer):
         return self.quote(schema)
 
 
-class SybaseTypeCompiler(_DeclarativeTypeCompiler):
+class SybaseTypeCompiler(DeclarativeTypeCompiler):
     """SQLAlchemy type compiler targeting SAP ASE / Sybase column types."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {

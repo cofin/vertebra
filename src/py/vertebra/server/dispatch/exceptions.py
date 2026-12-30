@@ -27,15 +27,15 @@ from vertebra.framework.exceptions import (
     create_exception_response,
     get_exception_handler,
 )
-from vertebra.framework.params.markers import ParamValidationError, _parse_msgspec_error
+from vertebra.framework.params.markers import ParamValidationError, parse_msgspec_error
 from vertebra.telemetry.otel import TraceContext
-from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 if TYPE_CHECKING:
-    from vertebra.server.responses import _AsyncErrorStub
+    from vertebra.framework.exceptions import AsyncErrorStub
 
 __all__ = (
     "ExceptionDispatchContext",
@@ -230,7 +230,7 @@ def classify_exception_logging(
 
 def log_exception_event(
     exc: Exception,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     *,
     status_code: int,
     mode: ExceptionLogMode,
@@ -265,7 +265,7 @@ def log_exception_event(
 
 def apply_before_send_sync(
     response: Any,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in synchronous dispatch, preserving request_id."""
@@ -284,7 +284,7 @@ def apply_before_send_sync(
 
 async def apply_before_send_async(
     response: Any,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run before_send hooks sequentially in asynchronous dispatch, preserving request_id."""
@@ -318,7 +318,7 @@ def has_async_direct_before_send(hooks: Sequence[BeforeSendHookHandler]) -> bool
 
 def apply_direct_before_send_sync(
     response: Any,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run header-mutating before_send hooks on a direct-submit or streaming carrier synchronously.
@@ -350,7 +350,7 @@ def apply_direct_before_send_sync(
 
 async def apply_direct_before_send_async(
     response: Any,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     hooks: Sequence[BeforeSendHookHandler],
 ) -> Any:
     """Run header-mutating before_send hooks on a direct-submit or streaming carrier asynchronously."""
@@ -377,7 +377,7 @@ async def apply_direct_before_send_async(
 
 
 def apply_observation_before_send_sync(
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     status: int,
     hooks: Sequence[BeforeSendHookHandler],
 ) -> bytes | None:
@@ -409,7 +409,7 @@ def apply_observation_before_send_sync(
 
 
 async def apply_observation_before_send_async(
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     status: int,
     hooks: Sequence[BeforeSendHookHandler],
 ) -> bytes | None:
@@ -442,7 +442,7 @@ async def apply_observation_before_send_async(
 
 def handle_exception_sync(
     exc: Exception,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -512,7 +512,7 @@ def handle_exception_sync(
 
 async def handle_exception_async(
     exc: Exception,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     ctx: ExceptionDispatchContext | None = None,
     *,
     coerce_response: Callable[..., Any] | None = None,
@@ -667,7 +667,7 @@ def _finalize_before_send_step(current: Any, updated: Any, req_id: int, status_c
 
 def _prepare_exception_dispatch(
     exc: Exception,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     ctx: ExceptionDispatchContext | None,
 ) -> _PreparedExceptionDispatch:
     """Collapse, normalize, and match an exception handler without performing any I/O."""
@@ -701,7 +701,7 @@ def _prepare_exception_dispatch(
 
 def _enter_exception_dispatch(
     exc: Exception,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     ctx: ExceptionDispatchContext | None,
     *,
     logger: logging.Logger,
@@ -728,7 +728,7 @@ def _enter_exception_dispatch(
 def _finalize_or_fallback_500(
     raw_response: Any,
     prepared: _PreparedExceptionDispatch,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     *,
     effective_matched: ExceptionHandler | None,
     already_logged: bool,
@@ -759,7 +759,7 @@ def _finalize_or_fallback_500(
 def _finalize_exception_response(
     raw_response: Any,
     prepared: _PreparedExceptionDispatch,
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     *,
     effective_matched: ExceptionHandler | None,
     already_logged: bool,
@@ -798,7 +798,7 @@ def _normalize_validation_error(
     exc: Exception,
     exception_handlers: Mapping[int | type[Exception], ExceptionHandler],
     *,
-    request: "Request | _AsyncErrorStub | None" = None,
+    request: "Request | AsyncErrorStub | None" = None,
 ) -> Exception:
     """Wrap unmapped ParamValidationError and msgspec.ValidationError into ValidationException."""
     if not isinstance(exc, msgspec.ValidationError):
@@ -821,7 +821,7 @@ def _normalize_validation_error(
             status_code=int(exc.status_code),
             extra=raw_errors,
         )
-    clean_message, key = _parse_msgspec_error(str(exc))
+    clean_message, key = parse_msgspec_error(str(exc))
     entry: dict[str, Any] = {"message": clean_message}
     if key is not None:
         entry["key"] = key
@@ -855,7 +855,7 @@ def _resolve_sync_awaitable(awaitable: Any, label: str) -> Any:
 
 
 def _safe_fallback_500(
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     exc: Exception,
     *,
     debug: bool,
@@ -871,7 +871,7 @@ def _safe_fallback_500(
 
 
 def _build_fallback_500(
-    request: "Request | _AsyncErrorStub",
+    request: "Request | AsyncErrorStub",
     exc: Exception,
     *,
     debug: bool,
@@ -1040,7 +1040,7 @@ def _default_coerce_response(
     """Convert a Response, bytes, str, or JSON-serializable payload into a Response with request_id preserved."""
     coercer = cast(
         "_MiddlewareCoercer",
-        import_module("vertebra.server.responses.coercion")._coerce_middleware_response,
+        import_module("vertebra.server.responses.coercion").coerce_middleware_response,
     )
     return coercer(
         raw,
@@ -1051,7 +1051,7 @@ def _default_coerce_response(
     )
 
 
-def _extract_request_context(request: "Request | _AsyncErrorStub") -> tuple[str, str, int, str]:
+def _extract_request_context(request: "Request | AsyncErrorStub") -> tuple[str, str, int, str]:
     """Extract (method, path, request_id, trace_suffix) for structured exception logging."""
     method = request.method or "-"
     path = request.path or "-"
@@ -1061,7 +1061,7 @@ def _extract_request_context(request: "Request | _AsyncErrorStub") -> tuple[str,
     return method, path, request_id, trace_suffix
 
 
-def _extract_trace_id(request: "Request | _AsyncErrorStub") -> str | None:
+def _extract_trace_id(request: "Request | AsyncErrorStub") -> str | None:
     """Extract an active trace identifier from Vertebra TraceContext, OpenTelemetry, or request headers."""
     active_ctx = TraceContext.current()
     if active_ctx is not None and active_ctx.trace_id:

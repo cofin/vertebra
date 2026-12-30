@@ -12,7 +12,7 @@ from sqlalchemy.sql.compiler import (
     SQLCompiler,
 )
 
-from vertebra.extensions.sqlalchemy.dialects._base import _DeclarativeTypeCompiler
+from vertebra.extensions.sqlalchemy.dialects.base import DeclarativeTypeCompiler
 from vertebra.extensions.sqlalchemy.dialects.db2.types import DECFLOAT
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ class DB2IdentifierPreparer(IdentifierPreparer):
     reserved_words = _DB2_RESERVED_WORDS
 
 
-class DB2TypeCompiler(_DeclarativeTypeCompiler):
+class DB2TypeCompiler(DeclarativeTypeCompiler):
     """SQLAlchemy type compiler targeting IBM Db2 LUW column types."""
 
     _STATIC_TYPES: ClassVar[Mapping[str, str]] = {

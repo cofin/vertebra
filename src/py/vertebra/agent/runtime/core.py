@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import msgspec
 
-from vertebra.agent import confirmation as _confirmation
+from vertebra.agent import confirmation as confirmation_module
 from vertebra.agent.agents import (
     TRANSFER_TOOL_NAME,
     Agent,
@@ -32,7 +32,7 @@ from vertebra.agent.hooks import (
     ModelCallRequest,
     ModelCallResponse,
     RuntimeHook,
-    _bind_turn_consultation_scope,
+    bind_turn_consultation_scope,
 )
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime._authorization import (
@@ -59,20 +59,20 @@ from vertebra.agent.runtime._hooks import (
 from vertebra.agent.runtime._relay import (
     GENERATION_OPTIONS_CONTEXT_KEY,
     AgentStreamFrame,
+    AsyncClosable,
     BatchedModelProvider,
     GenerationOptions,
     ModelAttempt,
     ModelDelta,
     ModelProvider,
     RetryPolicy,
+    SyncClosable,
     ToolApprovalHandler,
     TurnCancelled,
+    TurnRelay,
     TurnRequest,
     TurnResponse,
     TurnState,
-    _AsyncClosable,
-    _SyncClosable,
-    _TurnRelay,
 )
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.telemetry.genai import GenAiUsage
@@ -91,7 +91,7 @@ class AgentRuntime:
         self,
         agent: Agent | AgentGroup | None = None,
         model_provider: ModelProvider | BatchedModelProvider | None = None,
-        confirmation_gate: _confirmation.AsyncConfirmationGate | None = None,
+        confirmation_gate: confirmation_module.AsyncConfirmationGate | None = None,
         retry_policy: RetryPolicy | None = None,
         default_budget: TurnBudget | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
@@ -107,7 +107,7 @@ class AgentRuntime:
         self.model_provider = model_provider
         self.model_providers = dict(model_providers or {})
         self.confirmation_gate = (
-            confirmation_gate if confirmation_gate is not None else _confirmation.AsyncConfirmationGate()
+            confirmation_gate if confirmation_gate is not None else confirmation_module.AsyncConfirmationGate()
         )
         self.retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self.default_budget = default_budget if default_budget is not None else TurnBudget()
@@ -122,7 +122,7 @@ class AgentRuntime:
             return
         self._closed = True
         seen: set[int] = set()
-        unique_closables: list[_AsyncClosable | _SyncClosable] = []
+        unique_closables: list[AsyncClosable | SyncClosable] = []
         for resource in (self.model_provider, *self.model_providers.values(), *self.hooks):
             if resource is None:
                 continue
@@ -130,13 +130,13 @@ class AgentRuntime:
             if resource_id in seen:
                 continue
             seen.add(resource_id)
-            if isinstance(resource, (_AsyncClosable, _SyncClosable)):
+            if isinstance(resource, (AsyncClosable, SyncClosable)):
                 unique_closables.append(resource)
 
         async def _close_all() -> None:
             async with AsyncExitStack() as stack:
                 for closable in reversed(unique_closables):
-                    if isinstance(closable, _AsyncClosable):
+                    if isinstance(closable, AsyncClosable):
                         stack.push_async_callback(closable.aclose)
                     else:
                         stack.callback(closable.close)
@@ -171,7 +171,7 @@ class AgentRuntime:
         approval_handler: ToolApprovalHandler | None = None,
     ) -> AsyncGenerator[AgentStreamFrame]:
         """Stream a turn and await persistence before emitting its terminal frame."""
-        relay = _TurnRelay()
+        relay = TurnRelay()
         resolved_context = context or AgentContext.current()
         initial_ctx = build_hook_context(
             request,
@@ -241,7 +241,7 @@ class AgentRuntime:
         self,
         request: TurnRequest,
         context: AgentContext | None,
-        relay: _TurnRelay | None,
+        relay: TurnRelay | None,
         *,
         streaming: bool = False,
         extra_tools: tuple[Tool, ...] = (),
@@ -260,7 +260,7 @@ class AgentRuntime:
         if ctx_box is not None:
             ctx_box[0] = active_ctx
         state: TurnState | None = None
-        with _bind_turn_consultation_scope():
+        with bind_turn_consultation_scope():
             try:
                 request = await run_before_run_hooks(self.hooks, request, active_ctx)
                 state = self._start_turn(
@@ -344,7 +344,7 @@ class AgentRuntime:
         self,
         request: TurnRequest,
         context: AgentContext | None,
-        relay: _TurnRelay | None,
+        relay: TurnRelay | None,
         *,
         extra_tools: tuple[Tool, ...] = (),
         approval_handler: ToolApprovalHandler | None = None,
@@ -783,7 +783,7 @@ class AgentRuntime:
         deadline: float,
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
-        relay: _TurnRelay | None,
+        relay: TurnRelay | None,
         *,
         generation_options: GenerationOptions | None = None,
         service_tier: ServiceTier | None = None,
@@ -861,7 +861,7 @@ class AgentRuntime:
         attempt: ModelAttempt,
         observation: dict[str, Any],
         on_delta: Callable[[ModelDelta], None],
-        relay: _TurnRelay | None,
+        relay: TurnRelay | None,
     ) -> None:
         stream: AsyncIterator[Any] = (
             cast("Any", cast("ModelProvider", provider).stream_chat)(messages, tools, instruction, **call_kwargs)

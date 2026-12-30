@@ -15,10 +15,10 @@ from vertebra.extensions.alchemy.cache import (
 from vertebra.extensions.alchemy.config import (
     AsyncAlchemyConfig,
     SyncAlchemyConfig,
-    _guard_and_attach_broker,
-    _normalize_routing_config,
-    _register_config_storage,
+    guard_and_attach_broker,
     normalize_alchemy_url,
+    normalize_routing_config,
+    register_config_storage,
 )
 from vertebra.extensions.alchemy.storage import ObjectStoreBackend
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
@@ -460,7 +460,7 @@ def _create_framework_extension(
         raise ValueError(msg)
     mod = _import_framework_extension(framework)
     if storage_backend is not None:
-        _register_config_storage(storage_backend, storage_key)
+        register_config_storage(storage_backend, storage_key)
     cfg_arg: Any = configs[0] if len(configs) == 1 else list(configs)
     return cast("Callable[..., object]", getattr(mod, attr))(config=cfg_arg, **kwargs)
 
@@ -555,7 +555,7 @@ def _build_alchemy_config[ConfigT](
 
     resolved_url = normalize_alchemy_url(normalized_conn, is_async=is_async) if normalized_conn is not None else None
     resolved_routing = (
-        _normalize_routing_config(routing_config, is_async=is_async) if routing_config is not None else None
+        normalize_routing_config(routing_config, is_async=is_async) if routing_config is not None else None
     )
     probe_url = _resolve_probe_url(resolved_url, resolved_routing, engine_instance)
     _prepare_engine_config(
@@ -569,7 +569,7 @@ def _build_alchemy_config[ConfigT](
         is_async=is_async,
     )
     if storage_backend is not None:
-        _register_config_storage(storage_backend, storage_key)
+        register_config_storage(storage_backend, storage_key)
     _prepare_cache_config(cache_config, kwargs)
 
     if resolved_url is not None:
@@ -621,7 +621,7 @@ def _prepare_engine_config(
         if cfg.pool_recycle is Empty:
             cfg.pool_recycle = 1800
 
-    _guard_and_attach_broker(
+    guard_and_attach_broker(
         connection_string=connection_string,
         routing_config=routing_config,
         engine_instance=engine_instance,

@@ -2,39 +2,21 @@
 
 from typing import Final
 
-from vertebra.cli._convert.models import _DiagSpec, _ImportRule
+from vertebra.cli._convert.models import DiagSpec, ImportRule
 
-__all__ = (
-    "_BODY_ROUTE_DECORATOR_NAMES",
-    "_CONTROLLER_HANDLED_ATTRS",
-    "_CONVERTED_IMPORT_SENTINEL",
-    "_DICT_ATTRS",
-    "_DTO_CONVERTIBLE_SYMBOLS",
-    "_HOOK_KW_NAMES",
-    "_KW_DIAGNOSTICS",
-    "_NON_BODY_MARKER_NAMES",
-    "_NON_BODY_TYPE_NAMES",
-    "_PARAM_LOCATION_TO_CLASS",
-    "_RESERVED_PARAM_SUGGESTIONS",
-    "_ROUTE_DECORATOR_NAMES",
-    "_TEMPLATE_WARNING_ENGINES",
-    "_WEBSOCKET_SYMBOLS",
-    "_classify_import_symbol",
-    "_is_tracked_source_module",
-    "_match_module_diagnostic",
-)
+__all__ = ()
 
-_CONVERTED_IMPORT_SENTINEL: Final[str] = "__vertebra_converted__"
+CONVERTED_IMPORT_SENTINEL: Final[str] = "__vertebra_converted__"
 
-_HOOK_KW_NAMES: Final[frozenset[str]] = frozenset({"after_request", "after_response", "before_request"})
+HOOK_KW_NAMES: Final[frozenset[str]] = frozenset({"after_request", "after_response", "before_request"})
 
 _DTO_CONVERTIBLE_SYMBOLS: Final[frozenset[str]] = frozenset(
     {"DTOConfig", "DTOData", "DTOField", "DataclassDTO", "Mark", "MsgspecDTO", "RenameStrategy", "dto_field"}
 )
 
-_TEMPLATE_WARNING_ENGINES: Final[frozenset[str]] = frozenset({"MakoTemplateEngine", "MiniJinjaTemplateEngine"})
+TEMPLATE_WARNING_ENGINES: Final[frozenset[str]] = frozenset({"MakoTemplateEngine", "MiniJinjaTemplateEngine"})
 
-_CONTROLLER_HANDLED_ATTRS: Final[frozenset[str]] = frozenset(
+CONTROLLER_HANDLED_ATTRS: Final[frozenset[str]] = frozenset(
     {
         "after_request",
         "after_response",
@@ -127,20 +109,20 @@ _ECOSYSTEM_PACKAGE_MAP: Final[dict[str, str]] = {
     "litestar_vite": "vertebra.framework.frontend.vite",
 }
 
-_PARAM_LOCATION_TO_CLASS: Final[dict[str, str]] = {
+PARAM_LOCATION_TO_CLASS: Final[dict[str, str]] = {
     "cookie": "CookieParameter",
     "header": "HeaderParameter",
     "path": "PathParameter",
     "query": "QueryParameter",
 }
 
-_ROUTE_DECORATOR_NAMES: Final[frozenset[str]] = frozenset(
+ROUTE_DECORATOR_NAMES: Final[frozenset[str]] = frozenset(
     {"delete", "get", "head", "options", "patch", "post", "put", "route"}
 )
 
-_BODY_ROUTE_DECORATOR_NAMES: Final[frozenset[str]] = frozenset({"patch", "post", "put"})
+BODY_ROUTE_DECORATOR_NAMES: Final[frozenset[str]] = frozenset({"patch", "post", "put"})
 
-_NON_BODY_TYPE_NAMES: Final[frozenset[str]] = frozenset(
+NON_BODY_TYPE_NAMES: Final[frozenset[str]] = frozenset(
     {
         "JSONBody",
         "MsgPackBody",
@@ -154,7 +136,7 @@ _NON_BODY_TYPE_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_NON_BODY_MARKER_NAMES: Final[frozenset[str]] = frozenset(
+NON_BODY_MARKER_NAMES: Final[frozenset[str]] = frozenset(
     {
         "Body",
         "BodyKwarg",
@@ -173,7 +155,7 @@ _NON_BODY_MARKER_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_RESERVED_PARAM_SUGGESTIONS: Final[dict[str, str]] = {
+RESERVED_PARAM_SUGGESTIONS: Final[dict[str, str]] = {
     "body": "Annotate as `body: RawBody` or `body: RequestBody[...]` imported from `vertebra`.",
     "cookies": "Read cookies via `request: Request` (`request.cookies`) or `CookieParameter(...)`.",
     "headers": "Read headers via `request: Request` (`request.headers`) or `HeaderParameter(...)`.",
@@ -182,22 +164,22 @@ _RESERVED_PARAM_SUGGESTIONS: Final[dict[str, str]] = {
     "state": "Annotate explicitly as `state: State` imported from `vertebra`.",
 }
 
-_DICT_ATTRS: Final[frozenset[str]] = frozenset(dir(dict))
+DICT_ATTRS: Final[frozenset[str]] = frozenset(dir(dict))
 
-_KW_DIAGNOSTICS: Final[dict[str, _DiagSpec]] = {
-    "lifespan": _DiagSpec(
+KW_DIAGNOSTICS: Final[dict[str, DiagSpec]] = {
+    "lifespan": DiagSpec(
         code="VTB203",
         severity="warning",
         message="Litestar `lifespan=` context manager list requires review in Vertebra.",
         suggestion="Migrate lifespan startup/teardown logic to `on_startup=[...]` and `on_shutdown=[...]` hooks.",
     ),
-    "logging_config": _DiagSpec(
+    "logging_config": DiagSpec(
         code="VTB205",
         severity="warning",
         message="Litestar `logging_config=` kwarg requires manual wiring in Vertebra.",
         suggestion="Configure `LoggingConfig` from `vertebra.telemetry.logger` or `[tool.vertebra.logging]`.",
     ),
-    "static_files_config": _DiagSpec(
+    "static_files_config": DiagSpec(
         code="VTB204",
         severity="warning",
         message="Litestar `static_files_config=` requires manual migration in Vertebra.",
@@ -205,10 +187,10 @@ _KW_DIAGNOSTICS: Final[dict[str, _DiagSpec]] = {
     ),
 }
 
-_UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
+_UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, DiagSpec], ...]] = (
     (
         "litestar.handlers.websocket_handlers",
-        _DiagSpec(
+        DiagSpec(
             code="VTB306",
             severity="unconvertible",
             message="Litestar WebSocket handlers (`litestar.handlers.websocket_handlers`) cannot be converted automatically.",
@@ -217,7 +199,7 @@ _UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.security.jwt",
-        _DiagSpec(
+        DiagSpec(
             code="VTB307",
             severity="unconvertible",
             message="Litestar JWT security (`litestar.security.jwt`) cannot be converted automatically.",
@@ -226,7 +208,7 @@ _UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.background_tasks",
-        _DiagSpec(
+        DiagSpec(
             code="VTB309",
             severity="unconvertible",
             message="Litestar background tasks (`litestar.background_tasks`) cannot be converted automatically.",
@@ -235,10 +217,10 @@ _UNCONVERTIBLE_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
 )
 
-_WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
+_WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, DiagSpec], ...]] = (
     (
         "litestar.contrib.mako",
-        _DiagSpec(
+        DiagSpec(
             code="VTB302",
             severity="warning",
             message="Litestar Mako template engine (`litestar.contrib.mako`) requires manual engine wiring in Vertebra.",
@@ -247,7 +229,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.contrib.minijinja",
-        _DiagSpec(
+        DiagSpec(
             code="VTB302",
             severity="warning",
             message="Litestar MiniJinja template engine (`litestar.contrib.minijinja`) requires manual engine wiring in Vertebra.",
@@ -256,7 +238,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.status_codes",
-        _DiagSpec(
+        DiagSpec(
             code="VTB209",
             severity="warning",
             message="Litestar `litestar.status_codes` constants require manual migration.",
@@ -265,7 +247,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.static_files",
-        _DiagSpec(
+        DiagSpec(
             code="VTB204",
             severity="warning",
             message="Litestar static file helpers (`litestar.static_files`) require manual migration.",
@@ -274,7 +256,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.config.static_files",
-        _DiagSpec(
+        DiagSpec(
             code="VTB204",
             severity="warning",
             message="Litestar `StaticFilesConfig` requires manual migration.",
@@ -283,7 +265,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
     ),
     (
         "litestar.channels.backends",
-        _DiagSpec(
+        DiagSpec(
             code="VTB211",
             severity="warning",
             message="Litestar channel backends (`MemoryChannelsBackend`/`RedisChannelsBackend`) require manual migration.",
@@ -294,7 +276,7 @@ _WARNING_MODULE_PREFIXES: Final[tuple[tuple[str, _DiagSpec], ...]] = (
 
 _SPECIAL_RESPONSE_SYMBOLS: Final[frozenset[str]] = frozenset({"File", "Redirect", "Stream"})
 
-_WEBSOCKET_SYMBOLS: Final[frozenset[str]] = frozenset({"WebsocketListener", "websocket", "websocket_listener"})
+WEBSOCKET_SYMBOLS: Final[frozenset[str]] = frozenset({"WebsocketListener", "websocket", "websocket_listener"})
 
 _MIDDLEWARE_UNCONVERTIBLE_SYMBOLS: Final[frozenset[str]] = frozenset({"AbstractMiddleware", "DefineMiddleware"})
 
@@ -305,7 +287,7 @@ _CHANNEL_BACKEND_SYMBOLS: Final[frozenset[str]] = frozenset({"MemoryChannelsBack
 _ALCHEMY_PLUGIN_SYMBOLS: Final[frozenset[str]] = frozenset({"SQLAlchemyInitPlugin", "SQLAlchemyPlugin"})
 
 
-def _is_tracked_source_module(module: str) -> bool:
+def is_tracked_source_module(module: str) -> bool:
     if module == "litestar" or module.startswith("litestar."):
         return True
     if module == "advanced_alchemy.extensions.litestar" or module.startswith("advanced_alchemy.extensions.litestar."):
@@ -314,7 +296,7 @@ def _is_tracked_source_module(module: str) -> bool:
     return root in _ECOSYSTEM_PACKAGE_MAP
 
 
-def _match_module_diagnostic(module: str) -> _DiagSpec | None:
+def match_module_diagnostic(module: str) -> DiagSpec | None:
     for prefix, spec in _UNCONVERTIBLE_MODULE_PREFIXES:
         if module == prefix or module.startswith(f"{prefix}."):
             return spec
@@ -324,40 +306,40 @@ def _match_module_diagnostic(module: str) -> _DiagSpec | None:
     return None
 
 
-def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None, _DiagSpec | None]:
+def classify_import_symbol(module: str, name: str) -> tuple[ImportRule | None, DiagSpec | None]:
     root = module.split(".", maxsplit=1)[0]
     if root in _ECOSYSTEM_PACKAGE_MAP:
         if module == "litestar_vite.inertia" or module.startswith("litestar_vite.inertia."):
-            return _ImportRule(module="vertebra.framework.frontend.inertia"), None
-        return _ImportRule(module=_ECOSYSTEM_PACKAGE_MAP[root]), None
+            return ImportRule(module="vertebra.framework.frontend.inertia"), None
+        return ImportRule(module=_ECOSYSTEM_PACKAGE_MAP[root]), None
 
     if module == "advanced_alchemy.extensions.litestar" or module.startswith("advanced_alchemy.extensions.litestar."):
         if name in _ALCHEMY_PLUGIN_SYMBOLS:
-            return _ImportRule(module="vertebra.extensions.alchemy", target_name="AlchemyPlugin"), None
+            return ImportRule(module="vertebra.extensions.alchemy", target_name="AlchemyPlugin"), None
         return None, None
 
     if (module == "litestar.testing" or module.startswith("litestar.testing.")) and name in _VERTEBRA_TESTING_SYMBOLS:
         if name == "TestClient":
-            return _ImportRule(module="vertebra.testing", target_name="SyncTestClient"), None
-        return _ImportRule(module="vertebra.testing"), None
+            return ImportRule(module="vertebra.testing", target_name="SyncTestClient"), None
+        return ImportRule(module="vertebra.testing"), None
 
     if module == "litestar.channels" or module.startswith("litestar.channels."):
         if name == "ChannelsPlugin":
-            return _ImportRule(module="vertebra.framework.realtime.channels"), None
+            return ImportRule(module="vertebra.framework.realtime.channels"), None
         if name in _CHANNEL_BACKEND_SYMBOLS or module.startswith("litestar.channels.backends"):
-            return None, _DiagSpec(
+            return None, DiagSpec(
                 code="VTB211",
                 severity="warning",
                 message=f"Litestar channel backend `{name}` requires manual migration.",
                 suggestion="Use `ChannelsBackend.from_url(...)` or `create_channels_backend(...)` from `vertebra.framework.realtime.channels`.",
             )
 
-    module_diag = _match_module_diagnostic(module)
+    module_diag = match_module_diagnostic(module)
     if module_diag is not None:
         return None, module_diag
 
-    if name in _WEBSOCKET_SYMBOLS:
-        return None, _DiagSpec(
+    if name in WEBSOCKET_SYMBOLS:
+        return None, DiagSpec(
             code="VTB306",
             severity="unconvertible",
             message=f"Litestar WebSocket symbol `{name}` cannot be converted automatically.",
@@ -365,7 +347,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if name in _MIDDLEWARE_UNCONVERTIBLE_SYMBOLS:
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB305",
             severity="unconvertible",
             message=f"Litestar middleware construct `{name}` cannot be converted automatically.",
@@ -373,7 +355,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if name in _JWT_UNCONVERTIBLE_SYMBOLS:
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB307",
             severity="unconvertible",
             message=f"Litestar security class `{name}` cannot be converted automatically.",
@@ -381,7 +363,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if name == "UploadFile":
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB308",
             severity="unconvertible",
             message="Litestar `UploadFile` cannot be converted automatically.",
@@ -389,7 +371,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if name in ("BackgroundTask", "BackgroundTasks"):
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB309",
             severity="unconvertible",
             message=f"Litestar `{name}` cannot be converted automatically.",
@@ -397,7 +379,7 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if name in {"create_static_files_router", "StaticFilesConfig"}:
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB204",
             severity="warning",
             message=f"Litestar `{name}` requires manual migration.",
@@ -405,13 +387,13 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if (module == "litestar.dto" or module.startswith("litestar.dto.")) and name in _DTO_CONVERTIBLE_SYMBOLS:
-        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+        return ImportRule(module=CONVERTED_IMPORT_SENTINEL), None
 
     if (module == "litestar.dto" or module.startswith("litestar.dto.")) and name in (
         "AbstractDTO",
         "DTOFieldDefinition",
     ):
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB301",
             severity="warning",
             message=f"Custom Litestar DTO construct `{name}` requires manual review in Vertebra.",
@@ -419,18 +401,18 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
         )
 
     if (module == "litestar.template" or module.startswith("litestar.template.")) and name == "TemplateConfig":
-        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+        return ImportRule(module=CONVERTED_IMPORT_SENTINEL), None
 
     if (module == "litestar.contrib.jinja" or module.startswith("litestar.contrib.jinja.")) and (
         name == "JinjaTemplateEngine"
     ):
-        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+        return ImportRule(module=CONVERTED_IMPORT_SENTINEL), None
 
     if (module == "litestar.response" or module.startswith("litestar.response.")) and name == "Template":
-        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+        return ImportRule(module=CONVERTED_IMPORT_SENTINEL), None
 
     if (module == "litestar.response" or module.startswith("litestar.response.")) and name in _SPECIAL_RESPONSE_SYMBOLS:
-        return None, _DiagSpec(
+        return None, DiagSpec(
             code="VTB210",
             severity="warning",
             message=f"Litestar response class `litestar.response.{name}` requires manual migration.",
@@ -440,12 +422,12 @@ def _classify_import_symbol(module: str, name: str) -> tuple[_ImportRule | None,
     return _classify_convertible_litestar_symbol(module, name)
 
 
-def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_ImportRule | None, _DiagSpec | None]:
+def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[ImportRule | None, DiagSpec | None]:
     if name in ("TemplateConfig", "Template") and module == "litestar":
-        return _ImportRule(module=_CONVERTED_IMPORT_SENTINEL), None
+        return ImportRule(module=CONVERTED_IMPORT_SENTINEL), None
 
     if name == "Litestar" and module in ("litestar", "litestar.app"):
-        return _ImportRule(module="vertebra", target_name="Vertebra"), None
+        return ImportRule(module="vertebra", target_name="Vertebra"), None
 
     if name in _VERTEBRA_CORE_SYMBOLS and (
         module
@@ -458,7 +440,7 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_Impo
         )
         or module.startswith("litestar.handlers")
     ):
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name in ("Request", "Response") and (
         module
@@ -470,39 +452,39 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_Impo
             "litestar.response.base",
         )
     ):
-        return _ImportRule(module="vertebra._vertebra"), None
+        return ImportRule(module="vertebra._vertebra"), None
 
     if name == "Provide" and module in ("litestar.di", "litestar"):
-        return _ImportRule(module="vertebra", target_name="Provider"), None
+        return ImportRule(module="vertebra", target_name="Provider"), None
 
     if name in ("Provider", "provide") and module in ("litestar.di", "litestar"):
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name in ("NamedDependency", "TypeDependency") and module in ("litestar.di", "litestar.params", "litestar"):
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name in ("Body", "Dependency", "FromPath", "FromQuery", "RequestBody") and module in (
         "litestar.params",
         "litestar",
     ):
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name == "ImproperlyConfiguredException" and module in (
         "litestar.exceptions",
         "litestar.exceptions.base_exceptions",
         "litestar",
     ):
-        return _ImportRule(module="vertebra.typing", target_name="ImproperConfigurationError"), None
+        return ImportRule(module="vertebra.typing", target_name="ImproperConfigurationError"), None
 
     if name in _VERTEBRA_EXCEPTION_SYMBOLS and (
         module in ("litestar.exceptions", "litestar") or module.startswith("litestar.exceptions.")
     ):
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name == "ServerSideSessionConfig" and (
         module in ("litestar", "litestar.middleware.session", "litestar.middleware.session.server_side")
     ):
-        return _ImportRule(module="vertebra"), _DiagSpec(
+        return ImportRule(module="vertebra"), DiagSpec(
             code="VTB103",
             severity="info",
             message="`ServerSideSessionConfig` requires registering `SessionPlugin(config)` in Vertebra.",
@@ -510,27 +492,27 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[_Impo
         )
 
     if name in _VERTEBRA_CONFIG_SYMBOLS:
-        return _ImportRule(module="vertebra"), None
+        return ImportRule(module="vertebra"), None
 
     if name == "OpenAPIConfig" and module in ("litestar.openapi", "litestar.openapi.config", "litestar"):
-        return _ImportRule(module="vertebra.framework.openapi"), None
+        return ImportRule(module="vertebra.framework.openapi"), None
 
     if name == "LoggingConfig" and module in ("litestar.logging", "litestar.logging.config", "litestar"):
-        return _ImportRule(module="vertebra.telemetry.logger"), None
+        return ImportRule(module="vertebra.telemetry.logger"), None
 
     if name == "LoggingMiddlewareConfig" and module in (
         "litestar.middleware.logging",
         "litestar.middleware",
         "litestar",
     ):
-        return _ImportRule(module="vertebra", target_name="RequestLoggingConfig"), None
+        return ImportRule(module="vertebra", target_name="RequestLoggingConfig"), None
 
     if name in ("MemoryStore", "RedisStore") and (
         module in ("litestar.stores", "litestar.stores.memory", "litestar.stores.redis")
     ):
-        return _ImportRule(module="vertebra.framework.stores"), None
+        return ImportRule(module="vertebra.framework.stores"), None
 
-    return None, _DiagSpec(
+    return None, DiagSpec(
         code="VTB212",
         severity="warning",
         message=f"Symbol `{name}` imported from `{module}` has no automatic Vertebra mapping and was left unchanged.",

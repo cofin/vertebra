@@ -11,8 +11,8 @@ import pytest
 from vertebra._vertebra import (
     STREAM_FLAG_FINAL,
     STREAM_FLAG_STREAMING,
-    _set_stream_sink,
     init_transport,
+    set_stream_sink,
     submit_stream_frame,
 )
 from vertebra.framework.app import Vertebra
@@ -726,7 +726,7 @@ async def test_session_end_submits_final_streaming_frame_through_native_transpor
         delivered.append((req_id, flags, bytes(body)))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         registry = AsgiWebSocketRegistry(
             root_target=AsgiWebSocketTarget(app=app),
@@ -740,7 +740,7 @@ async def test_session_end_submits_final_streaming_frame_through_native_transpor
         await _settle(lambda: any(flags & STREAM_FLAG_FINAL for _, flags, _ in delivered))
         await registry.close_all()
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
     assert {req_id for req_id, _, _ in delivered} == {7}
     assert all(flags & STREAM_FLAG_STREAMING for _, flags, _ in delivered)

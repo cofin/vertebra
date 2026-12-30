@@ -418,5 +418,5 @@ def test_security_plugin_is_excluded_path_normalization(
     expected: bool,
 ) -> None:
     """Normalized exclude-path matching collapses redundant slashes and dot segments."""
-    compiled = security_surface_mod._normalize_exclude_patterns(patterns)
-    assert security_surface_mod._matches_excluded_path(path, compiled) is expected
+    compiled = security_surface_mod.normalize_exclude_patterns(patterns)
+    assert security_surface_mod.matches_excluded_path(path, compiled) is expected

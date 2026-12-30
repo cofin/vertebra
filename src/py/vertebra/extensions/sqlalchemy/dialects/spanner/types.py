@@ -8,15 +8,15 @@ from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.sql import sqltypes
 from sqlalchemy.sql.type_api import TypeEngine
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _GoogleSQLArray,
-    _GoogleSQLBinary,
-    _GoogleSQLDate,
-    _GoogleSQLJSONIndexType,
-    _GoogleSQLJSONIntIndexType,
-    _GoogleSQLJSONPathType,
-    _GoogleSQLJSONStrIndexType,
-    _GoogleSQLString,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    GoogleSQLArray,
+    GoogleSQLBinary,
+    GoogleSQLDate,
+    GoogleSQLJSONIndexType,
+    GoogleSQLJSONIntIndexType,
+    GoogleSQLJSONPathType,
+    GoogleSQLJSONStrIndexType,
+    GoogleSQLString,
     quote_googlesql_string_literal,
 )
 
@@ -43,15 +43,15 @@ def _format_spanner_timestamp(value: Any) -> str:
     return f"TIMESTAMP {quote_spanner_string_literal(rendered)}"
 
 
-class SpannerString(_GoogleSQLString):
+class SpannerString(GoogleSQLString):
     """Cloud Spanner String type rendering GoogleSQL escaped single-quoted string literals."""
 
 
-class SpannerBinary(_GoogleSQLBinary):
+class SpannerBinary(GoogleSQLBinary):
     """Cloud Spanner Binary type rendering bytes, bytearray, and memoryview literals cleanly."""
 
 
-class SpannerDate(_GoogleSQLDate):
+class SpannerDate(GoogleSQLDate):
     """Cloud Spanner Date type rendering GoogleSQL DATE literals."""
 
 
@@ -73,23 +73,23 @@ class SpannerTimestamp(sqltypes.TIMESTAMP):
         return _format_spanner_timestamp
 
 
-class SpannerArray(_GoogleSQLArray):
+class SpannerArray(GoogleSQLArray):
     """Cloud Spanner ARRAY type rendering bracketed GoogleSQL array literals."""
 
 
-class SpannerJSONIndexType(_GoogleSQLJSONIndexType):
+class SpannerJSONIndexType(GoogleSQLJSONIndexType):
     """Cloud Spanner JSON index type rendering GoogleSQL JSONPath expressions."""
 
 
-class SpannerJSONIntIndexType(_GoogleSQLJSONIntIndexType):
+class SpannerJSONIntIndexType(GoogleSQLJSONIntIndexType):
     """Cloud Spanner JSON integer index type rendering GoogleSQL JSONPath array lookups."""
 
 
-class SpannerJSONStrIndexType(_GoogleSQLJSONStrIndexType):
+class SpannerJSONStrIndexType(GoogleSQLJSONStrIndexType):
     """Cloud Spanner JSON string index type rendering GoogleSQL JSONPath key lookups."""
 
 
-class SpannerJSONPathType(_GoogleSQLJSONPathType):
+class SpannerJSONPathType(GoogleSQLJSONPathType):
     """Cloud Spanner JSON path type converting path tuples into GoogleSQL JSONPath strings."""
 
 

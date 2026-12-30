@@ -52,30 +52,9 @@ __all__ = (
     "DEFAULT_CONNECTOR_RETRY_DELAY",
     "DEFAULT_CONNECTOR_RETRY_MAX_DELAY",
     "VALID_GCP_IP_TYPES",
-    "_AWS_IPV6_METADATA_NETWORK",
     "DatabaseTokenProvider",
     "EphemeralCertBundle",
     "TokenSnapshot",
-    "_AsyncTokenDialerMixin",
-    "_BaseGCPDialer",
-    "_BaseTokenDialerMixin",
-    "_CredentialResponseRejectedError",
-    "_SyncTokenDialerMixin",
-    "_TokenCacheSlot",
-    "_decode_json_mapping",
-    "_fetch_credential_http_bytes",
-    "_normalize_host",
-    "_parse_iso8601_timestamp",
-    "_read_credential_response",
-    "_read_secret_token_file",
-    "_reject_awaitable",
-    "_require_https_unless_loopback",
-    "_resolve_snapshot_async",
-    "_resolve_snapshot_sync",
-    "_should_bypass_proxy",
-    "_strip_url_scheme",
-    "_validate_http_url",
-    "_validate_token_dialer_inputs",
     "build_verify_full_tls_context",
     "calculate_connector_backoff_seconds",
     "format_dialer_url_host",
@@ -106,7 +85,7 @@ _MAX_CREDENTIAL_RESPONSE_BYTES: Final[int] = 1024 * 1024
 _DEFAULT_CREDENTIAL_HTTP_RETRIES: Final[int] = 2
 _DEFAULT_CREDENTIAL_RETRY_DELAY_SECONDS: Final[float] = 0.05
 _DEFAULT_CREDENTIAL_RETRY_MAX_DELAY_SECONDS: Final[float] = 0.25
-_AWS_IPV6_METADATA_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd00:ec2::/32")
+AWS_IPV6_METADATA_NETWORK: Final[ipaddress.IPv6Network] = ipaddress.IPv6Network("fd00:ec2::/32")
 
 _SYSTEM_RANDOM: Final[secrets.SystemRandom] = secrets.SystemRandom()
 _MAX_CONNECTOR_ERROR_DEPTH: Final[int] = 8
@@ -221,7 +200,7 @@ class DatabaseTokenProvider(Protocol):
         ...
 
 
-class _TokenCacheSlot:
+class TokenCacheSlot:
     """Cached token snapshot plus refresh serialization shared by one frozen token provider.
 
     `state_lock` guards only the cached-snapshot read and write and is never held across I/O or an
@@ -275,12 +254,12 @@ class _TokenCacheSlot:
         return lock
 
 
-_LOOP_REFRESH_LOCKS: Final[SyncLoopShardedResource[weakref.WeakKeyDictionary[_TokenCacheSlot, asyncio.Lock]]] = (
+_LOOP_REFRESH_LOCKS: Final[SyncLoopShardedResource[weakref.WeakKeyDictionary[TokenCacheSlot, asyncio.Lock]]] = (
     SyncLoopShardedResource(weakref.WeakKeyDictionary)
 )
 
 
-def _reject_awaitable(raw: object, msg: str) -> None:
+def reject_awaitable(raw: object, msg: str) -> None:
     """Close a rejected coroutine and raise `ImproperConfigurationError` when `raw` is awaitable."""
     if not inspect.isawaitable(raw):
         return
@@ -290,8 +269,8 @@ def _reject_awaitable(raw: object, msg: str) -> None:
     raise ImproperConfigurationError(msg)
 
 
-def _resolve_snapshot_sync(
-    slot: _TokenCacheSlot,
+def resolve_snapshot_sync(
+    slot: TokenCacheSlot,
     clock: Callable[[], float] | None,
     refresh_margin_seconds: float,
     fetch_fn: Callable[[float], TokenSnapshot],
@@ -317,8 +296,8 @@ def _resolve_snapshot_sync(
         return snapshot.token
 
 
-async def _resolve_snapshot_async(
-    slot: _TokenCacheSlot,
+async def resolve_snapshot_async(
+    slot: TokenCacheSlot,
     clock: Callable[[], float] | None,
     refresh_margin_seconds: float,
     fetch_fn: Callable[[float], Awaitable[TokenSnapshot]],
@@ -363,7 +342,7 @@ def is_loopback_host(host: str) -> bool:
     return isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
 
 
-class _CredentialResponseRejectedError(ImproperConfigurationError):
+class CredentialResponseRejectedError(ImproperConfigurationError):
     """Raised when a credential endpoint answers with a redirect or an oversized body."""
 
 
@@ -387,10 +366,10 @@ class _RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
         error_msg = (
             f"{self._endpoint_label} answered with an HTTP {code} redirect; credential requests never follow redirects"
         )
-        raise _CredentialResponseRejectedError(error_msg)
+        raise CredentialResponseRejectedError(error_msg)
 
 
-def _strip_url_scheme(raw: str) -> str:
+def strip_url_scheme(raw: str) -> str:
     """Strip an `https://` or `http://` scheme prefix without modifying the remainder."""
     stripped = raw.strip()
     lowered = stripped.lower()
@@ -401,16 +380,16 @@ def _strip_url_scheme(raw: str) -> str:
     return stripped
 
 
-def _normalize_host(raw: str, *, field_name: str) -> str:
+def normalize_host(raw: str, *, field_name: str) -> str:
     """Normalize a hostname by stripping URL scheme prefixes and trailing slashes."""
-    host = _strip_url_scheme(raw).rstrip("/")
+    host = strip_url_scheme(raw).rstrip("/")
     if not host or "/" in host:
         msg = f"{field_name} must be a non-empty hostname without path segments"
         raise ImproperConfigurationError(msg)
     return host
 
 
-def _should_bypass_proxy(host: str) -> bool:
+def should_bypass_proxy(host: str) -> bool:
     """Return True when `host` is a loopback, link-local, or EC2 IPv6 metadata address."""
     if is_loopback_host(host):
         return True
@@ -423,10 +402,10 @@ def _should_bypass_proxy(host: str) -> bool:
         return False
     if ip.is_link_local:
         return True
-    return isinstance(ip, ipaddress.IPv6Address) and ip in _AWS_IPV6_METADATA_NETWORK
+    return isinstance(ip, ipaddress.IPv6Address) and ip in AWS_IPV6_METADATA_NETWORK
 
 
-def _validate_http_url(raw: str, *, field_name: str) -> str:
+def validate_http_url(raw: str, *, field_name: str) -> str:
     """Validate and normalize an HTTP or HTTPS endpoint URL."""
     normalized = raw.strip()
     parsed = urlsplit(normalized)
@@ -436,7 +415,7 @@ def _validate_http_url(raw: str, *, field_name: str) -> str:
     return normalized
 
 
-def _require_https_unless_loopback(normalized: str, *, field_name: str) -> str:
+def require_https_unless_loopback(normalized: str, *, field_name: str) -> str:
     """Reject a plain-HTTP URL whose host is not a local loopback endpoint."""
     parsed = urlsplit(normalized)
     if parsed.scheme.lower() == "http" and not is_loopback_host((parsed.hostname or "").lower()):
@@ -445,7 +424,7 @@ def _require_https_unless_loopback(normalized: str, *, field_name: str) -> str:
     return normalized
 
 
-def _read_secret_token_file(file_path: str, *, label: str) -> str:
+def read_secret_token_file(file_path: str, *, label: str) -> str:
     """Read a non-empty bearer or federated assertion token from disk without caching or leaking contents."""
     try:
         raw = Path(file_path).expanduser().read_text(encoding="utf-8")
@@ -459,7 +438,7 @@ def _read_secret_token_file(file_path: str, *, label: str) -> str:
     return cleaned
 
 
-def _parse_iso8601_timestamp(raw: Any, *, field_name: str) -> float:
+def parse_iso8601_timestamp(raw: Any, *, field_name: str) -> float:
     """Parse an ISO-8601 UTC timestamp string or positive epoch number into a finite UTC epoch float."""
     if isinstance(raw, bool):
         msg = f"Credential response field '{field_name}' must be a valid timestamp"
@@ -511,7 +490,7 @@ def _read_credential_response(
         try:
             with opener.open(req, timeout=timeout) as resp:
                 raw_bytes = bytes(resp.read(_MAX_CREDENTIAL_RESPONSE_BYTES + 1))
-        except _CredentialResponseRejectedError:
+        except CredentialResponseRejectedError:
             raise
         except urllib.error.HTTPError as exc:
             if attempt >= max_retries or exc.code not in _TRANSIENT_HTTP_STATUS_CODES:
@@ -523,7 +502,7 @@ def _read_credential_response(
         else:
             if len(raw_bytes) > _MAX_CREDENTIAL_RESPONSE_BYTES:
                 msg = f"{endpoint_label} response exceeds the {_MAX_CREDENTIAL_RESPONSE_BYTES}-byte limit"
-                raise _CredentialResponseRejectedError(msg)
+                raise CredentialResponseRejectedError(msg)
             return raw_bytes
 
         delay = calculate_connector_backoff_seconds(attempt, retry_delay, retry_max_delay)
@@ -532,7 +511,7 @@ def _read_credential_response(
         attempt += 1
 
 
-def _fetch_credential_http_bytes(
+def fetch_credential_http_bytes(
     req: urllib.request.Request,
     *,
     timeout: float,
@@ -560,7 +539,7 @@ def _fetch_credential_http_bytes(
         raise ImproperConfigurationError(msg) from exc
 
 
-def _decode_json_mapping(raw_bytes: bytes, *, source_label: str) -> Mapping[str, Any]:
+def decode_json_mapping(raw_bytes: bytes, *, source_label: str) -> Mapping[str, Any]:
     """Decode a credential JSON response and assert it is a mapping without leaking payload details."""
     try:
         decoded = decode_json(raw_bytes)
@@ -573,7 +552,7 @@ def _decode_json_mapping(raw_bytes: bytes, *, source_label: str) -> Mapping[str,
     return decoded
 
 
-def _validate_token_dialer_inputs(port: int | None, token_provider: Any) -> None:
+def validate_token_dialer_inputs(port: int | None, token_provider: Any) -> None:
     """Validate optional TCP port and `DatabaseTokenProvider` contract for cloud token dialers."""
     if port is not None:
         validate_dialer_port(port)
@@ -795,7 +774,7 @@ def generate_ephemeral_keypair() -> tuple[str, str]:
     return CloudSQLDialer("p:r:i").generate_ephemeral_keypair()
 
 
-class _BaseGCPDialer:
+class BaseGCPDialer:
     """Shared TLS 1.3 context construction, IAM token caching, and Admin HTTP helpers."""
 
     _connector_name: ClassVar[str] = "gcp"
@@ -916,7 +895,7 @@ class _BaseGCPDialer:
         return _read_credential_response(
             req,
             timeout=10.0,
-            bypass_proxy=_should_bypass_proxy(host),
+            bypass_proxy=should_bypass_proxy(host),
             endpoint_label="GCP Admin API",
             max_retries=0,
         )
@@ -1287,7 +1266,7 @@ def _next_connector_error_causes(error: BaseException) -> list[BaseException]:
     return causes
 
 
-class _BaseTokenDialerMixin:
+class BaseTokenDialerMixin:
     """Shared TLS context, CA PEM, and token-provider accessors for AWS/Azure dialers."""
 
     __slots__ = ()
@@ -1353,7 +1332,7 @@ class _BaseTokenDialerMixin:
         return target_host, target_port, tls_hostname, self._ssl_context if ssl_context is None else ssl_context
 
 
-class _SyncTokenDialerMixin(_BaseTokenDialerMixin):
+class SyncTokenDialerMixin(BaseTokenDialerMixin):
     """Shared synchronous token resolution, TLS connection, and lifecycle helpers."""
 
     __slots__ = ()
@@ -1403,7 +1382,7 @@ class _SyncTokenDialerMixin(_BaseTokenDialerMixin):
         )
 
 
-class _AsyncTokenDialerMixin(_BaseTokenDialerMixin):
+class AsyncTokenDialerMixin(BaseTokenDialerMixin):
     """Shared asynchronous token resolution, TLS stream connection, and lifecycle helpers."""
 
     __slots__ = ()

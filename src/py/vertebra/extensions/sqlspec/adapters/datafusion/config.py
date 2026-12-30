@@ -20,26 +20,28 @@ from vertebra.extensions.sqlspec.driver import (
     InitializedConnections,
     LazyStoreAttr,
     SyncAdapterConfig,
-    _AdapterAsyncConnectionContext,
-    _AdapterAsyncSessionContext,
-    _AdapterLifecycleMixin,
-    _AdapterSyncConnectionContext,
-    _AdapterSyncSessionContext,
+)
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.contexts import (
+    AdapterAsyncConnectionContext,
+    AdapterAsyncSessionContext,
+    AdapterSyncConnectionContext,
+    AdapterSyncSessionContext,
 )
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 
 if TYPE_CHECKING:
-    _SyncConnectionBase = _AdapterSyncConnectionContext[DataFusionEngine]
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext[DataFusionEngine]
-    _SyncSessionBase = _AdapterSyncSessionContext[Any]
-    _AsyncSessionBase = _AdapterAsyncSessionContext[Any]
+    _SyncConnectionBase = AdapterSyncConnectionContext[DataFusionEngine]
+    _AsyncConnectionBase = AdapterAsyncConnectionContext[DataFusionEngine]
+    _SyncSessionBase = AdapterSyncSessionContext[Any]
+    _AsyncSessionBase = AdapterAsyncSessionContext[Any]
 else:
-    _SyncConnectionBase = _AdapterSyncConnectionContext
-    _AsyncConnectionBase = _AdapterAsyncConnectionContext
-    _SyncSessionBase = _AdapterSyncSessionContext
-    _AsyncSessionBase = _AdapterAsyncSessionContext
+    _SyncConnectionBase = AdapterSyncConnectionContext
+    _AsyncConnectionBase = AdapterAsyncConnectionContext
+    _SyncSessionBase = AdapterSyncSessionContext
+    _AsyncSessionBase = AdapterAsyncSessionContext
 
 __all__ = (
     "DataFusionAsyncConfig",
@@ -133,7 +135,7 @@ class DataFusionSyncSessionContext(_SyncSessionBase):
     """Synchronous session context manager building a fresh `DataFusionSyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterSyncConnectionContext[Any]]] = DataFusionSyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterSyncConnectionContext[Any]]] = DataFusionSyncConnectionContext
     _engine_label: ClassVar[str] = "DataFusion"
 
 
@@ -141,11 +143,11 @@ class DataFusionAsyncSessionContext(_AsyncSessionBase):
     """Asynchronous session context manager building a fresh `DataFusionAsyncDriver` per session entry."""
 
     __slots__ = ()
-    _connection_context_type: ClassVar[type[_AdapterAsyncConnectionContext[Any]]] = DataFusionAsyncConnectionContext
+    _connection_context_type: ClassVar[type[AdapterAsyncConnectionContext[Any]]] = DataFusionAsyncConnectionContext
     _engine_label: ClassVar[str] = "DataFusion"
 
 
-class _DataFusionConfigMixin(_AdapterLifecycleMixin):
+class _DataFusionConfigMixin(AdapterLifecycleMixin):
     """Shared DataFusion configuration, source registration, and signature namespace helpers."""
 
     if not TYPE_CHECKING:

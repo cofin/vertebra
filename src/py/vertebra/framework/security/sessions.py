@@ -19,7 +19,7 @@ import msgspec
 
 from vertebra.framework.cookies import find_cookie
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
-from vertebra.framework.security.operations import _KeyedAsyncLocks
+from vertebra.framework.security.operations import KeyedAsyncLocks
 from vertebra.framework.security.policy import (
     Authenticated,
     AuthenticationMechanism,
@@ -33,14 +33,14 @@ from vertebra.framework.security.principal import (
     Principal,
 )
 from vertebra.framework.security.revocation import (
-    _AMORTIZED_PRUNE_LIMIT,
-    _aware_utc,
-    _encode_b64url,
-    _ExpiryHeap,
-    _is_strict_text,
-    _resolve_sqlspec_store,
-    _utc_now,
-    _valid_security_epoch,
+    AMORTIZED_PRUNE_LIMIT,
+    ExpiryHeap,
+    aware_utc,
+    encode_b64url,
+    is_strict_text,
+    resolve_sqlspec_store,
+    utc_now,
+    valid_security_epoch,
 )
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
@@ -113,12 +113,12 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             msg = "SessionBindingConfig requires secure=True when same_site='none'"
             raise ImproperConfigurationError(msg)
 
-        if not _is_strict_text(self.cookie_name) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in self.cookie_name):
+        if not is_strict_text(self.cookie_name) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in self.cookie_name):
             msg = "SessionBindingConfig.cookie_name must be a valid HTTP cookie token"
             raise ImproperConfigurationError(msg)
 
         if (
-            not _is_strict_text(self.path)
+            not is_strict_text(self.path)
             or not self.path.startswith("/")
             or any(ch in _COOKIE_ATTR_FORBIDDEN for ch in self.path)
         ):
@@ -126,7 +126,7 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ImproperConfigurationError(msg)
 
         if self.domain is not None and (
-            not _is_strict_text(self.domain) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in self.domain)
+            not is_strict_text(self.domain) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in self.domain)
         ):
             msg = "SessionBindingConfig.domain must be strict printable text without whitespace or ';'"
             raise ImproperConfigurationError(msg)
@@ -153,7 +153,7 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         if (
             len(frozenset(raw_preserved)) != len(raw_preserved)
             or SESSION_AUTH_KEY in raw_preserved
-            or any(not isinstance(key, str) or not _is_strict_text(key) for key in raw_preserved)
+            or any(not isinstance(key, str) or not is_strict_text(key) for key in raw_preserved)
         ):
             msg = "SessionBindingConfig.preserve_session_keys must contain unique non-security strings"
             raise ImproperConfigurationError(msg)
@@ -164,8 +164,8 @@ class SessionBindingConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         entropy: Callable[[int], bytes] = secrets.token_bytes,
     ) -> tuple[str, str, bytes]:
         """Generate a fresh ``(binding_id, raw_cookie_token, hmac_digest)`` triple."""
-        binding_id = _BINDING_PREFIX + _encode_b64url(entropy(_BINDING_ID_BYTES))
-        secret_part = _encode_b64url(entropy(_BINDING_SECRET_BYTES))
+        binding_id = _BINDING_PREFIX + encode_b64url(entropy(_BINDING_ID_BYTES))
+        secret_part = encode_b64url(entropy(_BINDING_SECRET_BYTES))
         token = f"{binding_id}.{secret_part}"
         digest = self.compute_digest(binding_id, secret_part)
         return binding_id, token, digest
@@ -228,22 +228,22 @@ class SessionAuthentication(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate identifiers, epoch, timestamps, and immutable assurance fields."""
-        if not _is_strict_text(self.session_id) or not _is_strict_text(self.account_id):
+        if not is_strict_text(self.session_id) or not is_strict_text(self.account_id):
             msg = "SessionAuthentication.session_id and account_id must be non-empty strict text"
             raise ValueError(msg)
-        if not _valid_security_epoch(self.security_epoch):
+        if not valid_security_epoch(self.security_epoch):
             msg = "SessionAuthentication.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
-        auth_utc = _aware_utc(self.authenticated_at)
-        exp_utc = _aware_utc(self.expires_at)
+        auth_utc = aware_utc(self.authenticated_at)
+        exp_utc = aware_utc(self.expires_at)
         if exp_utc <= auth_utc:
             msg = "SessionAuthentication.expires_at must be after authenticated_at"
             raise ValueError(msg)
-        assurance_utc = _aware_utc(self.assurance_expires_at) if self.assurance_expires_at is not None else None
+        assurance_utc = aware_utc(self.assurance_expires_at) if self.assurance_expires_at is not None else None
         if assurance_utc is not None and assurance_utc <= auth_utc:
             msg = "SessionAuthentication.assurance_expires_at must be after authenticated_at"
             raise ValueError(msg)
-        if self.binding_id is not None and not _is_strict_text(self.binding_id):
+        if self.binding_id is not None and not is_strict_text(self.binding_id):
             msg = "SessionAuthentication.binding_id must be non-empty strict text when set"
             raise ValueError(msg)
         msgspec.structs.force_setattr(self, "authenticated_at", auth_utc)
@@ -329,16 +329,16 @@ class AuthSession(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         """Validate identifiers, epoch, UTC timestamps, optional binding digest, and metadata."""
-        if not _is_strict_text(self.session_id) or not _is_strict_text(self.account_id):
+        if not is_strict_text(self.session_id) or not is_strict_text(self.account_id):
             msg = "AuthSession.session_id and account_id must be non-empty strict text"
             raise ValueError(msg)
-        if not _valid_security_epoch(self.security_epoch):
+        if not valid_security_epoch(self.security_epoch):
             msg = "AuthSession.security_epoch must be a non-negative 64-bit integer"
             raise ValueError(msg)
-        created_utc = _aware_utc(self.created_at)
-        auth_utc = _aware_utc(self.authenticated_at)
-        last_seen_utc = _aware_utc(self.last_seen_at)
-        exp_utc = _aware_utc(self.expires_at)
+        created_utc = aware_utc(self.created_at)
+        auth_utc = aware_utc(self.authenticated_at)
+        last_seen_utc = aware_utc(self.last_seen_at)
+        exp_utc = aware_utc(self.expires_at)
         if not (created_utc <= last_seen_utc < exp_utc) or auth_utc > exp_utc:
             msg = "AuthSession timestamps violate created_at <= last_seen_at < expires_at"
             raise ValueError(msg)
@@ -418,17 +418,17 @@ class MemorySessionStore:
 
     def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
         """Initialize an empty in-memory session store with an optional UTC clock."""
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._sessions: dict[str, AuthSession] = {}
         self._by_account: dict[str, set[str]] = {}
-        self._expiry_heap: _ExpiryHeap[str, datetime] = _ExpiryHeap()
+        self._expiry_heap: ExpiryHeap[str, datetime] = ExpiryHeap()
         self._lock = threading.Lock()
 
     async def create(self, session: AuthSession) -> AuthSession:
         """Persist ``session``, rejecting duplicate active session identifiers."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         with self._lock:
-            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            self._prune_locked(now, limit=AMORTIZED_PRUNE_LIMIT)
             existing = self._sessions.get(session.session_id)
             if existing is not None:
                 if existing.expires_at <= now:
@@ -441,7 +441,7 @@ class MemorySessionStore:
 
     async def get(self, session_id: str) -> AuthSession | None:
         """Return the active unexpired session for ``session_id`` or None."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         with self._lock:
             record = self._sessions.get(session_id)
             if record is None:
@@ -453,7 +453,7 @@ class MemorySessionStore:
 
     async def list_for_account(self, account_id: str) -> tuple[AuthSession, ...]:
         """Return all active unexpired sessions owned by ``account_id``."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         with self._lock:
             session_ids = self._by_account.get(account_id)
             if not session_ids:
@@ -471,7 +471,7 @@ class MemorySessionStore:
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Advance ``last_seen_at`` to ``now`` for an active unexpired session."""
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         with self._lock:
             record = self._sessions.get(session_id)
             if record is None:
@@ -516,9 +516,9 @@ class MemorySessionStore:
 
     async def rebind(self, prior_session_id: str, replacement: AuthSession) -> AuthSession | None:
         """Atomically replace ``prior_session_id`` with ``replacement`` under the store lock."""
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         with self._lock:
-            self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+            self._prune_locked(now, limit=AMORTIZED_PRUNE_LIMIT)
             prior = self._sessions.get(prior_session_id)
             if prior is None:
                 return None
@@ -539,7 +539,7 @@ class MemorySessionStore:
 
     async def purge_expired(self, *, now: datetime | None = None) -> int:
         """Remove all expired sessions and return the count pruned."""
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         with self._lock:
             return self._prune_locked(current)
 
@@ -596,7 +596,7 @@ class KVSessionStore:
         lease_backoff_max: float = 0.05,
     ) -> None:
         """Wrap ``store`` as an ``AuthSession`` store with atomic per-account index locking."""
-        if not _is_strict_text(key_prefix):
+        if not is_strict_text(key_prefix):
             msg = "KVSessionStore.key_prefix must be non-empty without control characters"
             raise ImproperConfigurationError(msg)
         if type(lease_ttl_seconds) is not int or lease_ttl_seconds < 1:
@@ -621,12 +621,12 @@ class KVSessionStore:
             raise ImproperConfigurationError(msg)
         self._store = store
         self._key_prefix = key_prefix.strip(":")
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._lease_ttl_seconds = lease_ttl_seconds
         self._lease_max_attempts = lease_max_attempts
         self._lease_backoff_base = float(lease_backoff_base)
         self._lease_backoff_max = float(lease_backoff_max)
-        self._locks = _KeyedAsyncLocks()
+        self._locks = KeyedAsyncLocks()
 
     @property
     def store(self) -> "KeyValueStoreProtocol":
@@ -651,7 +651,7 @@ class KVSessionStore:
         if raw is None:
             return None
         record = _decode_auth_session(raw)
-        if record is None or record.expires_at <= _aware_utc(self._clock()):
+        if record is None or record.expires_at <= aware_utc(self._clock()):
             await self._store.delete(self._session_key(session_id))
             return None
         return record
@@ -685,7 +685,7 @@ class KVSessionStore:
 
     async def touch(self, session_id: str, *, now: datetime) -> AuthSession | None:
         """Update ``last_seen_at`` for an active session in the backing store."""
-        now_utc = _aware_utc(now)
+        now_utc = aware_utc(now)
         while True:
             record = await self.get(session_id)
             if record is None or record.expires_at <= now_utc:
@@ -798,7 +798,7 @@ class KVSessionStore:
         return f"{self._key_prefix}:al:{digest}"
 
     def _remaining_ttl(self, expires_at: datetime, *, now: datetime | None = None) -> int:
-        current = _aware_utc(self._clock() if now is None else now)
+        current = aware_utc(self._clock() if now is None else now)
         remaining = (expires_at - current).total_seconds()
         if remaining <= 0:
             return 0
@@ -901,7 +901,7 @@ class KVSessionStore:
         return entries
 
     async def _save_account_index(self, account_id: str, entries: Mapping[str, float]) -> None:
-        now_ts = _aware_utc(self._clock()).timestamp()
+        now_ts = aware_utc(self._clock()).timestamp()
         unexpired = {sid: exp_ts for sid, exp_ts in entries.items() if exp_ts > now_ts}
         if not unexpired:
             await self._store.delete(self._account_key(account_id))
@@ -941,7 +941,7 @@ class SQLSpecSessionStore(KVSessionStore):
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         """Initialize a SQLSpec-backed session store for a sync or async SQLSpec config."""
-        backing_store: TableBackedStoreProtocol = _resolve_sqlspec_store(config, table_name=table_name)
+        backing_store: TableBackedStoreProtocol = resolve_sqlspec_store(config, table_name=table_name)
         super().__init__(backing_store, key_prefix=key_prefix, clock=clock)
 
     async def create_table(self) -> None:
@@ -991,10 +991,10 @@ class SessionAuthMechanism:
         events: SecurityEventSink | None = None,
     ) -> None:
         """Initialize the session authentication mechanism."""
-        if not _is_strict_text(name):
+        if not is_strict_text(name):
             msg = "SessionAuthMechanism.name must be non-empty strict text"
             raise ImproperConfigurationError(msg)
-        if not _is_strict_text(session_cookie) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in session_cookie):
+        if not is_strict_text(session_cookie) or any(ch in _COOKIE_NAME_FORBIDDEN for ch in session_cookie):
             msg = "SessionAuthMechanism.session_cookie must be a valid HTTP cookie token"
             raise ImproperConfigurationError(msg)
         if type(max_age) is not int or max_age < 1:
@@ -1012,7 +1012,7 @@ class SessionAuthMechanism:
         self._max_age = binding.max_age if binding is not None else max_age
         self._touch_interval = binding.touch_interval if binding is not None else touch_interval
         self._participates_by_default = bool(participates_by_default)
-        self._clock: Callable[[], datetime] = clock or _utc_now
+        self._clock: Callable[[], datetime] = clock or utc_now
         self._entropy = entropy
         self._events = events
 
@@ -1103,7 +1103,7 @@ class SessionAuthMechanism:
         if self._binding is not None and (not raw_binding or auth.binding_id is None):
             return InvalidCredentials(code="invalid_session_binding", detail="Missing session binding cookie")
 
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         if auth.expires_at <= now:
             _clear_auth_key(session)
             return InvalidCredentials(code="session_expired", detail="Session has expired")
@@ -1204,7 +1204,7 @@ class SessionAuthMechanism:
     ) -> tuple[AuthSession, str | None]:
         """Establish or rebind an authenticated session, rotating the transport session ID to prevent fixation."""
         session = _require_request_session(request)
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         epoch = (
             security_epoch
             if security_epoch is not None
@@ -1212,7 +1212,7 @@ class SessionAuthMechanism:
         )
         prior_auth = SessionAuthentication.from_payload(session.get(SESSION_AUTH_KEY))
 
-        new_session_id = _encode_b64url(self._entropy(_SESSION_ID_BYTES))
+        new_session_id = encode_b64url(self._entropy(_SESSION_ID_BYTES))
         binding_id: str | None = None
         binding_digest: bytes | None = None
         binding_header: str | None = None
@@ -1316,7 +1316,7 @@ class SessionAuthMechanism:
                 outcome="revoked",
                 account_id=prior_auth.account_id,
                 session_id=prior_auth.session_id,
-                now=_aware_utc(self._clock()),
+                now=aware_utc(self._clock()),
             )
         return revoked
 
@@ -1427,7 +1427,7 @@ def _freeze_display_metadata(raw: Mapping[str, str]) -> FrozenDict[str, str]:
     total_bytes = 0
     cleaned: dict[str, str] = {}
     for key, val in raw.items():
-        if not _is_strict_text(key):
+        if not is_strict_text(key):
             msg = "AuthSession.display_metadata must map strict text keys to strings"
             raise ValueError(msg)
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):

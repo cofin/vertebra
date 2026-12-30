@@ -21,8 +21,8 @@ from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.app import Vertebra
 from vertebra.framework.routing.response_cache import (
     CACHE_FOREVER,
+    CachedResponseEnvelope,
     ResponseCacheConfig,
-    _CachedResponseEnvelope,
     decode_cached_response,
     default_cache_key_builder,
     default_cache_response_filter,
@@ -648,7 +648,7 @@ async def test_cached_response_envelope_msgpack_roundtrip_in_memory_store() -> N
     assert raw is not None
 
     decoded = decode_cached_response(raw)
-    assert isinstance(decoded, _CachedResponseEnvelope)
+    assert isinstance(decoded, CachedResponseEnvelope)
     assert decoded.status == 200
     assert decoded.headers == (("content-type", "application/json"), ("x-cache", "miss"))
     assert decoded.body == b'{"ok":true}'

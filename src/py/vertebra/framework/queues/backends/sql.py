@@ -176,7 +176,7 @@ class _HasIdentityCapable(Protocol):
     def has_identity(self, key: str) -> Any: ...
 
 
-class _SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
+class SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
     """Shared store-backed operations across SQL and document task queue backends."""
 
     __slots__ = (
@@ -1028,4 +1028,4 @@ def _entry_to_task_record(entry: QueueEntry, *, status_override: str | None = No
 
 
 if TYPE_CHECKING:
-    _ = _SqlQueueBackendBase
+    _ = SqlQueueBackendBase

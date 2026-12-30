@@ -32,7 +32,6 @@ from tests.async_helpers import wait_all_tasks_blocked
 from vertebra._vertebra import Request
 from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import PasskeyPlugin, PasskeySignupResult
 from vertebra.framework.auth.passkeys import (
     MemoryPasskeyStore,
@@ -49,6 +48,7 @@ from vertebra.framework.auth.passkeys import (
 from vertebra.framework.auth.passkeys import PasskeySignupResult as DirectPasskeySignupResult
 from vertebra.framework.security import Principal
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.concurrency import TaskGroup, run_sync, shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -352,7 +352,7 @@ async def test_passkey_plugin_wires_service_config_di_and_leaves_caller_store_op
     assert plugin.service.store is store
     assert app.dependency_context is not None
     assert app.dependency_context.solve_sync("passkeys") is plugin.service
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/passkeys/rp")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/passkeys/rp")])
     assert spec.invoker(Request.from_parts("GET", "/passkeys/rp", b"")) == {"rp_id": RP_ID, "rp_name": "Inventory"}
 
     key = ec.generate_private_key(ec.SECP256R1())

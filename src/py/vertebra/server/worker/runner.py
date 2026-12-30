@@ -14,12 +14,11 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
-from vertebra._vertebra import DISCOVERY_HANDLER_ID as _DISCOVERY_HANDLER_ID
-from vertebra._vertebra import Request as _NativeRequest
 from vertebra._vertebra import (
+    DISCOVERY_HANDLER_ID,
+    Request,
     RequestBatch,
     Response,
-    _handle_webtransport_request,
     cancel_and_clear_request_sleep,
     cancel_request_sleep,
     drive_asgi_batch,
@@ -27,27 +26,28 @@ from vertebra._vertebra import (
     drive_rsgi_batch,
     drive_wsgi_batch,
     get_batch,
+    handle_webtransport_request,
+    normalize_request_path,
     prepare_request_sleep,
     submit_batch_raw,
     submit_stream_frame,
     try_get_batch,
 )
-from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import NotFoundException
 from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
-    _REALTIME_HANDLER_ID,
-    _WEBSOCKET_HANDLER_ID,
-    _WEBTRANSPORT_HANDLER_ID,
-    _ZPAGES_HANDLER_ID,
-    _discovery_response,
-    _make_async_item_coro,
-    _make_native_async_item,
-    _run_worker_middleware_request,
+    REALTIME_HANDLER_ID,
+    WEBSOCKET_HANDLER_ID,
+    WEBTRANSPORT_HANDLER_ID,
+    ZPAGES_HANDLER_ID,
+    discovery_response,
     dispatch_batch,
     dispatch_sync_native_batch,
+    make_async_item_coro,
+    make_native_async_item,
     partition_batch,
+    run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
@@ -56,11 +56,8 @@ from vertebra.server.dispatch.exceptions import (
 from vertebra.server.dispatch.handlers import HandlerSpec
 from vertebra.server.dispatch.websocket import WebSocketRouter
 from vertebra.server.gil_audit import GilAuditReport
-from vertebra.server.loops import (
-    _TASKZ_PROBE_TASK_NAME,
-    EventLoopPool,
-)
-from vertebra.server.mounts.runners import _build_exception_context, _collect_websocket_targets, _WebSocketMountTarget
+from vertebra.server.loops import TASKZ_PROBE_TASK_NAME, EventLoopPool
+from vertebra.server.mounts.runners import WebSocketMountTarget, build_exception_context, collect_websocket_targets
 from vertebra.server.mounts.spec import WorkerStartupError
 from vertebra.server.platform import (
     LameDuckController,
@@ -79,27 +76,27 @@ from vertebra.server.realtime.sessions import (
     RealtimeConnections,
     RealtimeRequest,
 )
-from vertebra.server.responses import (
-    _JSON_CONTENT_TYPE_COMPACT,
-    _has_custom_not_found,
-    _schedule_coros,
-    _submit_exception,
-    _submit_with_before_send,
-    submit_response,
-    submit_response_raw,
+from vertebra.server.responses import submit_response, submit_response_raw
+from vertebra.server.responses.background import schedule_coros
+from vertebra.server.responses.coercion import (
+    dispatch_sync_native_result,
+    has_custom_not_found,
+    observe_native_coro,
+    submit_exception,
+    submit_with_before_send,
 )
-from vertebra.server.responses.coercion import _dispatch_sync_native_result, _observe_native_coro
+from vertebra.server.responses.media import JSON_CONTENT_TYPE_COMPACT
 from vertebra.server.worker import runtime as worker_runtime
 from vertebra.server.worker.runtime import (
-    _log_ws_future_error,
-    _WorkerRuntime,
+    WorkerRuntime,
+    log_ws_future_error,
     setup_worker_runtime,
     shutdown_worker_runtime,
     start_runtime_mounts,
 )
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.lifecycle import _TrackedCoroutine
+from vertebra.utils.lifecycle import TrackedCoroutine
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -115,11 +112,11 @@ _LOOP_POOL_ZPAGES_NAME = "worker"
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _RESERVED_HANDLER_IDS = frozenset(
     {
-        _ZPAGES_HANDLER_ID,
-        _REALTIME_HANDLER_ID,
-        _WEBSOCKET_HANDLER_ID,
-        _DISCOVERY_HANDLER_ID,
-        _WEBTRANSPORT_HANDLER_ID,
+        ZPAGES_HANDLER_ID,
+        REALTIME_HANDLER_ID,
+        WEBSOCKET_HANDLER_ID,
+        DISCOVERY_HANDLER_ID,
+        WEBTRANSPORT_HANDLER_ID,
     }
 )
 
@@ -243,8 +240,8 @@ class Worker:
 
         self._mounts: list[tuple[str, Any, str]] = list(mounts) if mounts else []
         self._batch_timeout_ms = batch_timeout_ms
-        self._exception_context: ExceptionDispatchContext = _build_exception_context(app_obj, error_handler)
-        self._has_custom_not_found: bool = _has_custom_not_found(self._exception_context)
+        self._exception_context: ExceptionDispatchContext = build_exception_context(app_obj, error_handler)
+        self._has_custom_not_found: bool = has_custom_not_found(self._exception_context)
         self._discovery_documents: Mapping[str, DiscoveryDocument] = (
             app_obj._discovery_documents if isinstance(app_obj, Vertebra) else {}
         )
@@ -368,11 +365,11 @@ class Worker:
         if self._stop_event is not None and hasattr(self._stop_event, "set"):
             self._stop_event.set()
 
-    def _setup_runtime(self) -> _WorkerRuntime:
+    def _setup_runtime(self) -> WorkerRuntime:
         """Validate environment, initialize transport, compile handlers, resolve mounts, and create loop pool and executor."""
         return setup_worker_runtime(self)
 
-    def _start_runtime_mounts(self, runtime: _WorkerRuntime) -> None:
+    def _start_runtime_mounts(self, runtime: WorkerRuntime) -> None:
         """Start the root app, enter mount lifespans, build mount runners, start co-located workers, and mark ready.
 
         Each ``Vertebra`` app's discovery documents are activated at its joined prefixes before its
@@ -381,7 +378,7 @@ class Worker:
         start_runtime_mounts(self, runtime)
 
     @staticmethod
-    def _build_dispatch_config(runtime: _WorkerRuntime, *, inline_loop: bool) -> _BatchDispatchConfig:
+    def _build_dispatch_config(runtime: WorkerRuntime, *, inline_loop: bool) -> _BatchDispatchConfig:
         """Pack the immutable batch dispatch configuration once from a started runtime."""
         return _BatchDispatchConfig(
             compiled_handlers=runtime.compiled_handlers,
@@ -414,14 +411,14 @@ class Worker:
             batch = None
             batches_processed += 1
 
-    def _shutdown_runtime(self, runtime: _WorkerRuntime) -> None:
+    def _shutdown_runtime(self, runtime: WorkerRuntime) -> None:
         """Stop co-located workers and WebSocket bridges, join executors, then shut down lifespans and the loop pool."""
         shutdown_worker_runtime(self, runtime)
 
     @staticmethod
     def _loop_telemetry_interval() -> float:
         """Return `VERTEBRA_LOOP_TELEMETRY_INTERVAL` in seconds, or `1.0` when unset or not a positive finite number."""
-        return worker_runtime._loop_telemetry_interval()
+        return worker_runtime.loop_telemetry_interval()
 
     def _should_stop(self, batches_processed: int) -> bool:
         if self._sigterm_pending:
@@ -746,7 +743,7 @@ class Worker:
                     self._handle_reserved_request(req, loop_pool)
                     continue
                 mw_coros.append(
-                    _run_worker_middleware_request(
+                    run_worker_middleware_request(
                         app_middleware_pipeline,
                         req,
                         self._exception_context,
@@ -787,7 +784,7 @@ class Worker:
                     if raw_items:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
-                    _submit_exception(NotFoundException(), req, base_ctx, submit_response, loop_pool)
+                    submit_exception(NotFoundException(), req, base_ctx, submit_response, loop_pool)
                 elif base_ctx.has_observation_before_send:
                     obs_headers = apply_observation_before_send_sync(req, 404, base_ctx.observation_before_send)
                     append_raw((req_id, 404, b"not found", obs_headers) if obs_headers else (req_id, 404, b"not found"))
@@ -808,7 +805,7 @@ class Worker:
                     if raw_items:
                         submit_batch_raw(raw_items)
                         raw_items.clear()
-                    _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
+                    submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
                     continue
                 use_default_native = (
                     drive_native_enabled
@@ -820,15 +817,15 @@ class Worker:
                     if async_native_items is None:
                         async_native_items = []
                     if effective_ctx.observation_before_send:
-                        coro = _observe_native_coro(coro, req, spec.status_code, effective_ctx.observation_before_send)
+                        coro = observe_native_coro(coro, req, spec.status_code, effective_ctx.observation_before_send)
                     async_native_items.append(
-                        _make_native_async_item(req_id, coro, spec.status_code, req, spec.content_type)
+                        make_native_async_item(req_id, coro, spec.status_code, req, spec.content_type)
                     )
                 else:
                     if async_coros is None:
                         async_coros = []
                     async_coros.append(
-                        _make_async_item_coro(
+                        make_async_item_coro(
                             coro,
                             req_id,
                             req,
@@ -855,7 +852,7 @@ class Worker:
                         else (req_id, spec.status_code, body, raw_header)
                     )
                 else:
-                    _dispatch_sync_native_result(
+                    dispatch_sync_native_result(
                         raw,
                         req,
                         req_id,
@@ -873,7 +870,7 @@ class Worker:
                 if raw_items:
                     submit_batch_raw(raw_items)
                     raw_items.clear()
-                _submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
+                submit_exception(exc, req, effective_ctx, submit_response, loop_pool)
         if raw_items:
             submit_batch_raw(raw_items)
         if async_native_items:
@@ -932,7 +929,7 @@ class Worker:
                 contextvars.copy_context().run(loop_pool._create_tracked_tasks, 0, coros, None, track_fn)
                 return
         tracked = self._lame_duck.track_coros(coros)
-        _schedule_coros(loop_pool, tracked)
+        schedule_coros(loop_pool, tracked)
 
     def _spawn_tracked_coro(self, loop_pool: EventLoopPool, coro: Coroutine[Any, Any, None], *, name: str) -> None:
         """Spawn one tracked coroutine and release its slot if scheduling fails before it starts."""
@@ -940,36 +937,36 @@ class Worker:
         try:
             loop_pool.spawn(tracked, name=name)
         except BaseException:
-            if isinstance(tracked, _TrackedCoroutine):
+            if isinstance(tracked, TrackedCoroutine):
                 tracked.close_if_unstarted()
             raise
 
-    def _handle_reserved_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+    def _handle_reserved_request(self, req: Request, loop_pool: EventLoopPool) -> None:
         """Route a reserved-handler request to discovery, WebTransport, WebSocket, realtime, or z-page handlers."""
         handler_id = req.handler_id
-        if handler_id == _DISCOVERY_HANDLER_ID:
+        if handler_id == DISCOVERY_HANDLER_ID:
             self._handle_discovery_request(req, loop_pool)
-        elif handler_id == _WEBTRANSPORT_HANDLER_ID:
+        elif handler_id == WEBTRANSPORT_HANDLER_ID:
             self._handle_webtransport_request(req)
-        elif handler_id == _WEBSOCKET_HANDLER_ID:
+        elif handler_id == WEBSOCKET_HANDLER_ID:
             self._handle_websocket_request(req, loop_pool)
-        elif handler_id == _REALTIME_HANDLER_ID:
+        elif handler_id == REALTIME_HANDLER_ID:
             self._handle_realtime_request(req, loop_pool)
         else:
             self._handle_zpage_request(req, loop_pool)
 
-    def _handle_webtransport_request(self, req: _NativeRequest) -> None:
+    def _handle_webtransport_request(self, req: Request) -> None:
         """Forward an SHM WebTransport session request into the native SHM session bridge."""
-        _handle_webtransport_request(req)
+        handle_webtransport_request(req)
 
-    def _handle_discovery_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+    def _handle_discovery_request(self, req: Request, loop_pool: EventLoopPool) -> None:
         """Serve a worker-fallback discovery request routed via ``DISCOVERY_HANDLER_ID``."""
-        norm_path = _normalize_request_path(req.path)
+        norm_path = normalize_request_path(req.path)
         document = find_document(self._discovery_documents, norm_path) if req.method in _DISCOVERY_METHODS else None
         if document is not None and (req.method != "OPTIONS" or document.preflight_headers):
-            response = _discovery_response(document, req)
+            response = discovery_response(document, req)
             if self._exception_context.before_send:
-                _submit_with_before_send(
+                submit_with_before_send(
                     response,
                     req,
                     req.request_id,
@@ -982,7 +979,7 @@ class Worker:
                 submit_response(response)
             return
         if self._has_custom_not_found:
-            _submit_exception(NotFoundException(), req, self._exception_context, submit_response, loop_pool)
+            submit_exception(NotFoundException(), req, self._exception_context, submit_response, loop_pool)
             return
         if self._exception_context.has_observation_before_send:
             obs_headers = apply_observation_before_send_sync(
@@ -1026,9 +1023,9 @@ class Worker:
                 websocket_router = WebSocketRouter.from_app(self._app_obj, resolve_lazy=_resolve_lazy) or None
             except ImproperConfigurationError as exc:
                 raise WorkerStartupError("/", "websocket") from exc
-        targets: list[_WebSocketMountTarget] = []
+        targets: list[WebSocketMountTarget] = []
         blocked_prefixes: list[str] = []
-        _collect_websocket_targets(mount_runners, targets, blocked_prefixes)
+        collect_websocket_targets(mount_runners, targets, blocked_prefixes)
         root_entries = [entry for entry in targets if entry.prefix == ""]
         if len(root_entries) > 1 and any(entry.parent_prefix is not None for entry in root_entries):
             labels = [entry.label for entry in root_entries]
@@ -1059,7 +1056,7 @@ class Worker:
             websocket_router=websocket_router,
         )
 
-    def _handle_websocket_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+    def _handle_websocket_request(self, req: Request, loop_pool: EventLoopPool) -> None:
         """Schedule a WebSocket bridge operation on the worker's primary event loop."""
         req_id = req.request_id
         bridge = self._ws_bridge
@@ -1090,10 +1087,10 @@ class Worker:
             self._lame_duck.track_task(task)
             return
         fut = asyncio.run_coroutine_threadsafe(coro, loop_pool.primary_loop)
-        fut.add_done_callback(_log_ws_future_error)
+        fut.add_done_callback(log_ws_future_error)
         self._lame_duck.track_task(fut)
 
-    def _handle_realtime_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+    def _handle_realtime_request(self, req: Request, loop_pool: EventLoopPool) -> None:
         """Schedule a realtime operation from the ingress and reply with its status and records."""
         req_id = req.request_id
         realtime = self._realtime
@@ -1118,7 +1115,7 @@ class Worker:
         status, body = await realtime.handle(operation)
         submit_response_raw(request_id, status, body)
 
-    def _handle_zpage_request(self, req: _NativeRequest, loop_pool: EventLoopPool) -> None:
+    def _handle_zpage_request(self, req: Request, loop_pool: EventLoopPool) -> None:
         """Render a diagnostic z-page request without blocking background or remote event loops."""
         req_id = req.request_id
         path, _, embedded_query = req.path.partition("?")
@@ -1130,48 +1127,48 @@ class Worker:
                     if self._zpages.has_remote_loops(running_loop):
                         task = running_loop.create_task(
                             self._submit_taskz_async(req_id),
-                            name=_TASKZ_PROBE_TASK_NAME,
+                            name=TASKZ_PROBE_TASK_NAME,
                         )
                         self._zpage_tasks.add(task)
                         task.add_done_callback(self._zpage_tasks.discard)
                         self._lame_duck.track_task(task)
                         return
                     payload = self._zpages.get_tasks_payload()
-                    submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
+                    submit_response_raw(req_id, 200, encode_json_bytes(payload), JSON_CONTENT_TYPE_COMPACT)
                     return
                 if not loop_pool._inline_single:
                     self._spawn_tracked_coro(
                         loop_pool,
                         self._submit_taskz_async(req_id),
-                        name=_TASKZ_PROBE_TASK_NAME,
+                        name=TASKZ_PROBE_TASK_NAME,
                     )
                     return
                 payload = self._zpages.get_tasks_payload()
-                submit_response_raw(req_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
+                submit_response_raw(req_id, 200, encode_json_bytes(payload), JSON_CONTENT_TYPE_COMPACT)
                 return
             status, body = self._zpages.handle_zpage(path, query=query)
-            submit_response_raw(req_id, status, body, _JSON_CONTENT_TYPE_COMPACT)
+            submit_response_raw(req_id, status, body, JSON_CONTENT_TYPE_COMPACT)
         except Exception:
             logger.exception("Failed to render z-page for path %r", path)
             submit_response_raw(
                 req_id,
                 500,
                 encode_json_bytes({"error": "zpages_internal_error"}),
-                _JSON_CONTENT_TYPE_COMPACT,
+                JSON_CONTENT_TYPE_COMPACT,
             )
 
     async def _submit_taskz_async(self, request_id: int) -> None:
         """Collect /taskz asynchronously across shards and submit the JSON response."""
         try:
             payload = await self._zpages.get_tasks_payload_async()
-            submit_response_raw(request_id, 200, encode_json_bytes(payload), _JSON_CONTENT_TYPE_COMPACT)
+            submit_response_raw(request_id, 200, encode_json_bytes(payload), JSON_CONTENT_TYPE_COMPACT)
         except Exception:
             logger.exception("Failed to collect async /taskz payload for request %d", request_id)
             submit_response_raw(
                 request_id,
                 500,
                 encode_json_bytes({"error": "zpages_internal_error"}),
-                _JSON_CONTENT_TYPE_COMPACT,
+                JSON_CONTENT_TYPE_COMPACT,
             )
 
 

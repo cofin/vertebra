@@ -8,13 +8,7 @@ from typing import Any
 import pytest
 from google.protobuf import wrappers_pb2
 
-from vertebra._vertebra import (
-    STREAM_FLAG_TRAILERS,
-    GrpcResponseStream,
-    Request,
-    _set_stream_sink,
-    init_transport,
-)
+from vertebra._vertebra import STREAM_FLAG_TRAILERS, GrpcResponseStream, Request, init_transport, set_stream_sink
 from vertebra.extensions.grpc.framing import DEFAULT_MAX_MESSAGE_BYTES, decode_lpm_frames, encode_lpm_frame
 from vertebra.framework.routing.grpc import grpc_stream_route, grpc_unary_route
 from vertebra.utils.grpc import GrpcStatus
@@ -56,9 +50,9 @@ def native_capture() -> Any:
     """Install a fresh embedded stream sink for native route tests."""
     init_transport()
     capture = _NativeSinkCapture()
-    _set_stream_sink(capture)
+    set_stream_sink(capture)
     yield capture
-    _set_stream_sink(None)
+    set_stream_sink(None)
 
 
 def _native_request(

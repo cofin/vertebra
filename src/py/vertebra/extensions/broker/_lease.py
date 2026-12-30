@@ -39,7 +39,7 @@ class AsyncBrokerLeaseSource(Protocol):
         """Quarantine ``lease`` so its slot stays reserved until explicit disposal."""
 
 
-class _BaseConnectionLease:
+class BaseConnectionLease:
     """Shared base representation for connection leases."""
 
     __slots__ = (
@@ -130,7 +130,7 @@ class _BaseConnectionLease:
             self._released = True
 
 
-class SyncConnectionLease(_BaseConnectionLease):
+class SyncConnectionLease(BaseConnectionLease):
     """Synchronous connection lease context manager."""
 
     def renew(self) -> None:
@@ -154,7 +154,7 @@ class SyncConnectionLease(_BaseConnectionLease):
             self.release()
 
 
-class AsyncConnectionLease(_BaseConnectionLease):
+class AsyncConnectionLease(BaseConnectionLease):
     """Asynchronous connection lease context manager."""
 
     _transport: "AsyncBrokerTransport | None"

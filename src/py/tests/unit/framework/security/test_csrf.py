@@ -10,7 +10,7 @@ import pytest
 from tests._support.http import CSRF_SECRET, status_route
 from vertebra._vertebra import Request
 from vertebra.framework import get, post
-from vertebra.framework.app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra
 from vertebra.framework.security import (
     AuthSession,
     CsrfConfig,
@@ -26,6 +26,7 @@ from vertebra.framework.security import (
 from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
 from vertebra.framework.stores import MemoryStore, StoresPlugin
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json
@@ -199,14 +200,14 @@ def test_exclude_auth_policy_preserves_csrf_enforcement_on_state_changing_routes
         return {"ok": True}
 
     assert plugin.csrf_middleware is not None
-    spec_csrf = compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth-excluded")])
+    spec_csrf = compile_handler_spec(app._handlers[make_handler_id("POST", "/auth-excluded")])
     with pytest.raises(PermissionDeniedError):
         spec_csrf.invoker(
             Request.from_parts(
                 "POST",
                 "/auth-excluded",
                 b"{}",
-                handler_id=_make_handler_id("POST", "/auth-excluded"),
+                handler_id=make_handler_id("POST", "/auth-excluded"),
             )
         )
 
@@ -215,18 +216,18 @@ def test_exclude_auth_policy_preserves_csrf_enforcement_on_state_changing_routes
         "POST",
         "/auth-excluded",
         b"{}",
-        handler_id=_make_handler_id("POST", "/auth-excluded"),
+        handler_id=make_handler_id("POST", "/auth-excluded"),
         headers=[("x-csrf-token", token), ("cookie", f"vtb_csrf={token}")],
     )
     assert spec_csrf.invoker(ok_req) == {"ok": True}
 
-    spec_no_csrf = compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth-and-csrf-excluded")])
+    spec_no_csrf = compile_handler_spec(app._handlers[make_handler_id("POST", "/auth-and-csrf-excluded")])
     assert spec_no_csrf.invoker(
         Request.from_parts(
             "POST",
             "/auth-and-csrf-excluded",
             b"{}",
-            handler_id=_make_handler_id("POST", "/auth-and-csrf-excluded"),
+            handler_id=make_handler_id("POST", "/auth-and-csrf-excluded"),
         )
     ) == {"ok": True}
 
@@ -248,7 +249,7 @@ def _cookieless_exempt_route() -> tuple[CsrfMiddleware, Any]:
         return {"status": "ok"}
 
     assert plugin.csrf_middleware is not None
-    return plugin.csrf_middleware, compile_handler_spec(app._handlers[_make_handler_id("POST", "/auth/refresh")])
+    return plugin.csrf_middleware, compile_handler_spec(app._handlers[make_handler_id("POST", "/auth/refresh")])
 
 
 @pytest.mark.parametrize(
@@ -279,7 +280,7 @@ def test_cookieless_exempt_route_skips_csrf_only_without_security_cookies(
         "POST",
         "/auth/refresh",
         b"{}",
-        handler_id=_make_handler_id("POST", "/auth/refresh"),
+        handler_id=make_handler_id("POST", "/auth/refresh"),
         headers=_csrf_headers(middleware, templates),
     )
     if allowed:
@@ -329,12 +330,12 @@ def test_security_plugin_csrf_treats_query_as_safe_and_enforces_post(method: str
     def search_post(request: Request) -> dict[str, str]:
         return {"method": request.method, "body": (request.body or b"").decode("utf-8")}
 
-    spec = compile_handler_spec(app._handlers[_make_handler_id(method, "/search")])
+    spec = compile_handler_spec(app._handlers[make_handler_id(method, "/search")])
     raw_request = Request.from_parts(
         method,
         "/search",
         b'{"q":"widget"}',
-        handler_id=_make_handler_id(method, "/search"),
+        handler_id=make_handler_id(method, "/search"),
     )
     if expected_status == 200:
         assert spec.invoker(raw_request) == {"method": "QUERY", "body": '{"q":"widget"}'}

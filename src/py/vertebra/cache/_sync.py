@@ -7,8 +7,8 @@ import time
 import weakref
 from typing import TYPE_CHECKING, Any, Final, Self, cast
 
-from vertebra.cache import keys as _keys
-from vertebra.cache._memory import _MemoryState, _SyncMemoryBackend
+from vertebra.cache import keys as cache_keys
+from vertebra.cache._memory import MemoryState, SyncMemoryBackend
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from vertebra._vertebra import LeaseBroker
     from vertebra.cache._types import CacheStats
-    from vertebra.cache.backends import _SyncCacheBackend
+    from vertebra.cache.backends import SyncCacheBackend
     from vertebra.db.adapters.redis import SyncRedisDriver
     from vertebra.db.adapters.valkey import SyncValkeyDriver
     from vertebra.storage import SyncObjectStore
@@ -53,7 +53,7 @@ def _import_required_backend(native_module: str, package: str, extra: str, modul
     return mod
 
 
-class _BaseCacheStore:
+class BaseCacheStore:
     """Shared cache metadata and initialization logic."""
 
     __slots__ = (
@@ -112,31 +112,33 @@ class _BaseCacheStore:
         max_value_bytes: int | None = None,
         arena_bytes: int | None = None,
         broker: "LeaseBroker | None" = None,
-        shared_state: _MemoryState | None = None,
+        shared_state: MemoryState | None = None,
         l1_store: Any = None,
         min_capacity: int = 1,
     ) -> tuple[str, str]:
         if type(capacity) is not int or capacity < min_capacity:
             raise ValueError(f"capacity must be >= {min_capacity}, got {capacity}")
-        scheme = _keys.parse_url_scheme(url)
-        if l1_url is not None and _keys.parse_url_scheme(l1_url) == "shm":
-            _, l1_params = _keys._parse_shm_url(l1_url)
-            _keys._validate_shm_config(
+        scheme = cache_keys.parse_url_scheme(url)
+        if l1_url is not None and cache_keys.parse_url_scheme(l1_url) == "shm":
+            _, l1_params = cache_keys.parse_shm_url(l1_url)
+            cache_keys.validate_shm_config(
                 max_value_bytes=max_value_bytes if max_value_bytes is not None else l1_params.get("max_value_bytes"),
                 arena_bytes=arena_bytes if arena_bytes is not None else l1_params.get("arena_bytes"),
                 capacity=l1_params.get("capacity", capacity),
             )
         if scheme != "shm" and (max_value_bytes is not None or arena_bytes is not None):
             if max_value_bytes is not None:
-                _keys._validate_shm_config(max_value_bytes=max_value_bytes, arena_bytes=arena_bytes, capacity=capacity)
+                cache_keys.validate_shm_config(
+                    max_value_bytes=max_value_bytes, arena_bytes=arena_bytes, capacity=capacity
+                )
             elif (
                 isinstance(arena_bytes, bool)
                 or arena_bytes is None
                 or arena_bytes < 0
-                or arena_bytes > _keys._SHM_MAX_ARENA_BYTES
+                or arena_bytes > cache_keys._SHM_MAX_ARENA_BYTES
             ):
-                raise ValueError(f"arena_bytes must be between 0 and {_keys._SHM_MAX_ARENA_BYTES}")
-        validated_prefix = _keys._validate_key_prefix(key_prefix)
+                raise ValueError(f"arena_bytes must be between 0 and {cache_keys._SHM_MAX_ARENA_BYTES}")
+        validated_prefix = cache_keys.validate_key_prefix(key_prefix)
         self._url = url
         self._l1_url = l1_url
         self._scheme = scheme
@@ -147,33 +149,33 @@ class _BaseCacheStore:
         self._arena_bytes = arena_bytes
         self._raw_clock = clock
         default_clock = (
-            time.time if (scheme in _keys._OBJECT_SCHEMES or scheme in _keys._SQL_SCHEMES) else time.monotonic
+            time.time if (scheme in cache_keys._OBJECT_SCHEMES or scheme in cache_keys._SQL_SCHEMES) else time.monotonic
         )
         self._clock: Callable[[], float] = clock if clock is not None else default_clock
-        self._state: _MemoryState | None = None
+        self._state: MemoryState | None = None
         self._shm: Any = None
         self._broker: Any = None
         self._pending_shm_invalidations: collections.deque[bytes] = collections.deque()
         self._shm_name: str | None = None
-        self._shm_max_value_bytes = _keys._SHM_DEFAULT_MAX_VALUE_BYTES
+        self._shm_max_value_bytes = cache_keys._SHM_DEFAULT_MAX_VALUE_BYTES
         self._shm_arena_bytes = 0
-        self._shm_ns_prefix = _keys._shm_namespace_prefix(validated_prefix)
-        self._ns_dir = _keys._object_store_ns_dir(validated_prefix)
+        self._shm_ns_prefix = cache_keys._shm_namespace_prefix(validated_prefix)
+        self._ns_dir = cache_keys.object_store_ns_dir(validated_prefix)
         self._l1 = l1_store
         if scheme == "memory":
             self._state = (
-                shared_state if shared_state is not None else _MemoryState(capacity=capacity, clock=self._clock)
+                shared_state if shared_state is not None else MemoryState(capacity=capacity, clock=self._clock)
             )
         elif scheme == "shm":
-            segment, shm_params = _keys._parse_shm_url(url)
+            segment, shm_params = cache_keys.parse_shm_url(url)
             effective_capacity = shm_params.get("capacity", capacity)
             req_max_value = max_value_bytes if max_value_bytes is not None else shm_params.get("max_value_bytes")
             req_arena = arena_bytes if arena_bytes is not None else shm_params.get("arena_bytes")
-            resolved_max_value, resolved_arena = _keys._validate_shm_config(
+            resolved_max_value, resolved_arena = cache_keys.validate_shm_config(
                 max_value_bytes=req_max_value, arena_bytes=req_arena, capacity=effective_capacity
             )
-            if effective_capacity > _keys._SHM_MAX_CAPACITY:
-                raise ValueError(f"capacity must be between 1 and {_keys._SHM_MAX_CAPACITY} for shm:// stores")
+            if effective_capacity > cache_keys._SHM_MAX_CAPACITY:
+                raise ValueError(f"capacity must be between 1 and {cache_keys._SHM_MAX_CAPACITY} for shm:// stores")
             self._capacity = effective_capacity
             self._shm_name = segment
             self._shm = _load_shared_cache_cls()(
@@ -217,7 +219,7 @@ class _BaseCacheStore:
         if not isinstance(raw_dialect, str):
             raise ValueError("SQL driver must expose a string 'dialect' attribute")
         dialect = _load_sql_mod().get_sql_dialect(raw_dialect)
-        validated_table = _keys._validate_sql_table(table)
+        validated_table = cache_keys._validate_sql_table(table)
         instance = cls.__new__(cls)
         _, validated_prefix = instance._init_common(
             url=f"{dialect.name}://from-driver?table={validated_table}",
@@ -262,7 +264,7 @@ class _BaseCacheStore:
         listener_key = (self._shm_name, self._key_prefix)
         with _SHM_FANOUT_LOCK:
             bucket = _SHM_LISTENERS.setdefault(listener_key, [])
-            alive: list[weakref.ref[_BaseCacheStore]] = []
+            alive: list[weakref.ref[BaseCacheStore]] = []
             already_registered = False
             for ref in bucket:
                 target = ref()
@@ -321,17 +323,17 @@ class _BaseCacheStore:
             return
         state = self._l1._state
         with state.lock:
-            for k in [k for k in state.entries if _keys._encode_shm_key(self._key_prefix, k) == shm_key]:
+            for k in [k for k in state.entries if cache_keys.encode_shm_key(self._key_prefix, k) == shm_key]:
                 del state.entries[k]
 
-    def _incr_existing_memory_with_local_l1(self, state: _MemoryState, key: str, delta: int) -> tuple[bool, int | None]:
+    def _incr_existing_memory_with_local_l1(self, state: MemoryState, key: str, delta: int) -> tuple[bool, int | None]:
         """Atomically increment ``state`` and update a memory or SHM L1 tier inside ``state.lock``."""
         l1 = self._l1
         raw_l1_state = l1._state
-        mem_l1: _MemoryState | None = raw_l1_state if raw_l1_state is not None and raw_l1_state is not state else None
+        mem_l1: MemoryState | None = raw_l1_state if raw_l1_state is not None and raw_l1_state is not state else None
         l1_backend = l1._backend
         shm_l1 = (
-            l1_backend if mem_l1 is None and isinstance(l1_backend, _load_backends_mod()._BaseSharedBackend) else None
+            l1_backend if mem_l1 is None and isinstance(l1_backend, _load_backends_mod().BaseSharedBackend) else None
         )
         if mem_l1 is None and shm_l1 is None:
             return False, None
@@ -367,7 +369,7 @@ class _BaseCacheStore:
         backend: Any = getattr(self, "_backend", None)
         drain_fn = (
             backend.drain_invalidations
-            if backend is not None and isinstance(backend, _load_backends_mod()._BaseSharedBackend)
+            if backend is not None and isinstance(backend, _load_backends_mod().BaseSharedBackend)
             else self._shm.drain_invalidations
         )
         with _SHM_FANOUT_LOCK:
@@ -403,7 +405,7 @@ class _BaseCacheStore:
                 continue
             if frame.startswith(self._shm_ns_prefix):
                 logical_key = frame[len(self._shm_ns_prefix) :].decode("utf-8", errors="ignore")
-                if not self._evict_l1_key(logical_key) and len(frame) == _keys._SHM_MAX_KEY_BYTES:
+                if not self._evict_l1_key(logical_key) and len(frame) == cache_keys._SHM_MAX_KEY_BYTES:
                     self._evict_l1_hashed_key(frame)
 
     def _init_store(
@@ -418,7 +420,7 @@ class _BaseCacheStore:
         arena_bytes: int | None,
         broker: "LeaseBroker | None",
         clock: "Callable[[], float] | None",
-        shared_state: _MemoryState | None = None,
+        shared_state: MemoryState | None = None,
         l1_store: Any = None,
     ) -> None:
         scheme, validated_prefix = self._init_common(
@@ -435,11 +437,7 @@ class _BaseCacheStore:
             l1_store=l1_store,
         )
         backend = self._build_backend(scheme=scheme, url=url)
-        if (
-            scheme == "shm"
-            and self._broker is not None
-            and isinstance(backend, _load_backends_mod()._BaseSharedBackend)
-        ):
+        if scheme == "shm" and self._broker is not None and isinstance(backend, _load_backends_mod().BaseSharedBackend):
             backend.attach_lease_table(self._broker)
         self._bind_backend(backend)
         if l1_url is not None and self._l1 is None:
@@ -483,7 +481,7 @@ class _BaseCacheStore:
                 default_ttl=self._default_ttl,
                 capacity=self._capacity,
             )
-        if scheme in _keys._VALKEY_SCHEMES:
+        if scheme in cache_keys._VALKEY_SCHEMES:
             mod = _import_required_backend(
                 "vertebra.db.adapters.valkey._native", "vertebra-core[valkey]", "valkey", "vertebra.db.adapters.valkey"
             )
@@ -496,7 +494,7 @@ class _BaseCacheStore:
             if is_async:
                 kwargs["is_valkey"] = True
             return resp_cls(driver, **kwargs)
-        if scheme in _keys._REDIS_SCHEMES:
+        if scheme in cache_keys._REDIS_SCHEMES:
             mod = _import_required_backend(
                 "vertebra.db.adapters.redis._native", "vertebra-core[redis]", "redis", "vertebra.db.adapters.redis"
             )
@@ -509,7 +507,7 @@ class _BaseCacheStore:
             if is_async:
                 kwargs["is_valkey"] = False
             return resp_cls(driver, **kwargs)
-        if scheme in _keys._OBJECT_SCHEMES:
+        if scheme in cache_keys._OBJECT_SCHEMES:
             mod = _import_required_backend(
                 "vertebra.storage._native", "vertebra-core[storage]", "storage", "vertebra.storage"
             )
@@ -517,8 +515,8 @@ class _BaseCacheStore:
             return object_cls(
                 store, ns_dir=self._ns_dir, default_ttl=self._default_ttl, capacity=self._capacity, clock=self._clock
             )
-        if scheme in _keys._SQL_SCHEMES:
-            driver, dialect, table = _load_sql_mod()._open_sql_driver(scheme, url, is_async=is_async)
+        if scheme in cache_keys._SQL_SCHEMES:
+            driver, dialect, table = _load_sql_mod().open_sql_driver(scheme, url, is_async=is_async)
             return sql_cls(
                 driver,
                 dialect=dialect,
@@ -537,12 +535,12 @@ class _BaseCacheStore:
         raise NotImplementedError
 
 
-class SyncCacheStore(_BaseCacheStore):
+class SyncCacheStore(BaseCacheStore):
     """Framework-neutral synchronous cache store supporting memory, SHM, Valkey, Redis, object storage, and SQL."""
 
     __slots__ = ("_backend", "_get", "_set")
 
-    _backend: "_SyncCacheBackend"
+    _backend: "SyncCacheBackend"
     _get: "Callable[[str], bytes | None]"
     _set: "Callable[[str, bytes, float | None], None]"
     _l1: "SyncCacheStore | None"
@@ -609,7 +607,7 @@ class SyncCacheStore(_BaseCacheStore):
         driver: Any,
         *,
         l1_url: str | None = None,
-        table: str = _keys._DEFAULT_SQL_TABLE,
+        table: str = cache_keys._DEFAULT_SQL_TABLE,
         capacity: int = 2048,
         default_ttl: float | None = None,
         key_prefix: str = "vtb:cache:",
@@ -624,7 +622,7 @@ class SyncCacheStore(_BaseCacheStore):
             default_ttl=default_ttl,
             key_prefix=key_prefix,
             clock=_clock,
-            backend_cls=_load_sql_mod()._SyncSqlBackend,
+            backend_cls=_load_sql_mod().SyncSqlBackend,
         )
 
     def get(self, key: str) -> bytes | None:
@@ -723,7 +721,7 @@ class SyncCacheStore(_BaseCacheStore):
             hit = self._backend.incr_existing(key, delta)
             return None if hit is None else hit[0]
         backend = self._backend
-        if type(backend) is _SyncMemoryBackend:
+        if type(backend) is SyncMemoryBackend:
             handled, value = self._incr_existing_memory_with_local_l1(backend._state, key, delta)
             if handled:
                 return value
@@ -843,39 +841,39 @@ class SyncCacheStore(_BaseCacheStore):
     @property
     def sql_driver(self) -> Any:
         """Return the configured synchronous SQL database driver, if any."""
-        if self._scheme not in _keys._SQL_SCHEMES:
+        if self._scheme not in cache_keys._SQL_SCHEMES:
             return None
         backend: Any = self._backend
-        return backend.driver if isinstance(backend, _load_sql_mod()._SyncSqlBackend) else None
+        return backend.driver if isinstance(backend, _load_sql_mod().SyncSqlBackend) else None
 
     @property
     def _driver(self) -> "SyncValkeyDriver | SyncRedisDriver | None":
-        if self._scheme not in _keys._VALKEY_SCHEMES and self._scheme not in _keys._REDIS_SCHEMES:
+        if self._scheme not in cache_keys._VALKEY_SCHEMES and self._scheme not in cache_keys._REDIS_SCHEMES:
             return None
         backend: Any = self._backend
-        return backend.driver if isinstance(backend, _load_backends_mod()._SyncRespBackend) else None
+        return backend.driver if isinstance(backend, _load_backends_mod().SyncRespBackend) else None
 
     @_driver.setter
     def _driver(self, value: "SyncValkeyDriver | SyncRedisDriver | None") -> None:
         if value is not None:
             self._bind_backend(
-                _load_backends_mod()._SyncRespBackend(
+                _load_backends_mod().SyncRespBackend(
                     value, key_prefix=self._key_prefix, default_ttl=self._default_ttl, capacity=self._capacity
                 )
             )
 
     @property
     def _store(self) -> "SyncObjectStore | None":
-        if self._scheme not in _keys._OBJECT_SCHEMES:
+        if self._scheme not in cache_keys._OBJECT_SCHEMES:
             return None
         backend: Any = self._backend
-        return backend.store if isinstance(backend, _load_backends_mod()._SyncObjectBackend) else None
+        return backend.store if isinstance(backend, _load_backends_mod().SyncObjectBackend) else None
 
     @_store.setter
     def _store(self, value: "SyncObjectStore | None") -> None:
         if value is None:
             return
-        object_cls = _load_backends_mod()._SyncObjectBackend
+        object_cls = _load_backends_mod().SyncObjectBackend
         backend: Any = self._backend
         if isinstance(backend, object_cls):
             backend.replace_store(value)
@@ -886,36 +884,36 @@ class SyncCacheStore(_BaseCacheStore):
             )
         )
 
-    def _build_backend(self, *, scheme: str, url: str) -> "_SyncCacheBackend":
+    def _build_backend(self, *, scheme: str, url: str) -> "SyncCacheBackend":
         if scheme == "memory":
             if self._state is None:
                 raise RuntimeError("Memory cache state is not initialized")
-            return _SyncMemoryBackend(self._state, default_ttl=self._default_ttl, clock=self._clock)
+            return SyncMemoryBackend(self._state, default_ttl=self._default_ttl, clock=self._clock)
         backends_mod = _load_backends_mod()
-        sql_mod = _load_sql_mod() if scheme in _keys._SQL_SCHEMES else None
+        sql_mod = _load_sql_mod() if scheme in cache_keys._SQL_SCHEMES else None
         return cast(
-            "_SyncCacheBackend",
+            "SyncCacheBackend",
             self._build_backend_for(
                 scheme=scheme,
                 url=url,
-                memory_cls=_SyncMemoryBackend,
-                shared_cls=backends_mod._SyncSharedBackend,
-                resp_cls=backends_mod._SyncRespBackend,
-                object_cls=backends_mod._SyncObjectBackend,
-                sql_cls=sql_mod._SyncSqlBackend if sql_mod is not None else object,
+                memory_cls=SyncMemoryBackend,
+                shared_cls=backends_mod.SyncSharedBackend,
+                resp_cls=backends_mod.SyncRespBackend,
+                object_cls=backends_mod.SyncObjectBackend,
+                sql_cls=sql_mod.SyncSqlBackend if sql_mod is not None else object,
                 is_async=False,
             ),
         )
 
-    def _bind_backend(self, backend: "_SyncCacheBackend") -> None:
+    def _bind_backend(self, backend: "SyncCacheBackend") -> None:
         self._backend = backend
         self._get = backend.get
-        self._set = backend._state.set if type(backend) is _SyncMemoryBackend else backend.set
+        self._set = backend._state.set if type(backend) is SyncMemoryBackend else backend.set
 
 
 _logger = logging.getLogger(__name__)
 _SHM_FANOUT_LOCK = threading.Lock()
-_SHM_LISTENERS: dict[tuple[str, str], list[weakref.ref[_BaseCacheStore]]] = {}
+_SHM_LISTENERS: dict[tuple[str, str], list[weakref.ref[BaseCacheStore]]] = {}
 _MAX_PENDING_SHM_INVALIDATIONS: Final[int] = 4096
 
 
@@ -929,10 +927,10 @@ def _enqueue_pending_shm_frames(queue: collections.deque[bytes], frames: "Sequen
     queue.extend(frames)
 
 
-def _fanout_shm_frames_locked(source: _BaseCacheStore, frames: list[bytes]) -> None:
+def _fanout_shm_frames_locked(source: BaseCacheStore, frames: list[bytes]) -> None:
     empty_keys: list[tuple[str, str]] = []
     for key, bucket in _SHM_LISTENERS.items():
-        alive: list[weakref.ref[_BaseCacheStore]] = []
+        alive: list[weakref.ref[BaseCacheStore]] = []
         for ref in bucket:
             target = ref()
             if target is None:

@@ -4,9 +4,9 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self
 
 from vertebra.db.adapters.oracle.core import OracleCore
-from vertebra.db.arrow import _hydrate_rows_with_schema
+from vertebra.db.arrow import hydrate_rows_with_schema
 from vertebra.db.driver import InterfaceError
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _QueuedOp, _SQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, QueuedOp, SQLPipelineBase, SyncSQLPipelineBase
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
@@ -17,7 +17,7 @@ __all__ = (
 )
 
 
-class _OraclePipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
+class _OraclePipelineMixin[DriverT](SQLPipelineBase[DriverT]):
     """Shared outcome tracking, batch preparation, and hydration for Oracle pipelines."""
 
     __slots__ = ("_entered", "_flushed", "_outcomes")
@@ -44,7 +44,7 @@ class _OraclePipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
         self._driver._pipe_savepoint_seq += 1
         return f"_vtb_pipe_{self._driver._pipe_savepoint_seq}"
 
-    def _build_batch_payload(self, queued: list[_QueuedOp]) -> tuple[list[tuple[str, Any, bool]], Any]:
+    def _build_batch_payload(self, queued: list[QueuedOp]) -> tuple[list[tuple[str, Any, bool]], Any]:
         features = self._driver.config.driver_features
         batch_payload: list[tuple[str, Any, bool]] = []
         for kind, sql, params, _ in queued:
@@ -55,7 +55,7 @@ class _OraclePipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
 
     def _finalize_outcomes(
         self,
-        queued: list[_QueuedOp],
+        queued: list[QueuedOp],
         raw_outcomes: tuple[Any, ...],
         features: Any,
     ) -> list[Any]:
@@ -69,14 +69,14 @@ class _OraclePipelineMixin[DriverT](_SQLPipelineBase[DriverT]):
         for (kind, _, _, _), outcome in zip(queued, raw_outcomes, strict=True):
             if kind == "select":
                 rows, cols = OracleCore.coerce_result_rows_and_cols(outcome.result, features=features)
-                hydrated.append(_hydrate_rows_with_schema(rows, cols, None) if rows else [])
+                hydrated.append(hydrate_rows_with_schema(rows, cols, None) if rows else [])
             else:
                 rc = int(outcome.result.rowcount) if outcome.result is not None else 0
                 hydrated.append(max(rc, 0))
         return hydrated
 
 
-class SyncOraclePipeline(_OraclePipelineMixin["SyncOracleDriver"], _SyncSQLPipelineBase["SyncOracleDriver"]):
+class SyncOraclePipeline(_OraclePipelineMixin["SyncOracleDriver"], SyncSQLPipelineBase["SyncOracleDriver"]):
     """Delayed-commit synchronous query pipeline bound to a `SyncOracleDriver`."""
 
     __slots__ = ()
@@ -130,7 +130,7 @@ class SyncOraclePipeline(_OraclePipelineMixin["SyncOracleDriver"], _SyncSQLPipel
         return self._finalize_outcomes(ops, raw_outcomes, features)
 
 
-class AsyncOraclePipeline(_OraclePipelineMixin["AsyncOracleDriver"], _AsyncSQLPipelineBase["AsyncOracleDriver"]):
+class AsyncOraclePipeline(_OraclePipelineMixin["AsyncOracleDriver"], AsyncSQLPipelineBase["AsyncOracleDriver"]):
     """Delayed-commit asynchronous query pipeline bound to an `AsyncOracleDriver`."""
 
     __slots__ = ()

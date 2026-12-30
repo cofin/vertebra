@@ -8,22 +8,14 @@ from typing import TYPE_CHECKING, Any, Literal
 import msgspec
 
 from vertebra._vertebra import IntegrityError
-from vertebra.cache import keys as _keys
+from vertebra.cache import keys as cache_keys
 from vertebra.cache._types import CacheStats
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Sequence
 
-__all__ = (
-    "_AsyncSqlBackend",
-    "_SqlAdapterSpec",
-    "_SqlDialect",
-    "_SyncSqlBackend",
-    "_build_async_sql_from_sync",
-    "_open_sql_driver",
-    "get_sql_dialect",
-)
+__all__ = ("get_sql_dialect",)
 
 _BATCH_CHUNK_SIZE = 500
 _INCR_MAX_RETRIES = 4
@@ -309,8 +301,8 @@ def get_sql_dialect(name: str) -> _SqlDialect:
     return _DIALECTS[canonical]
 
 
-def _open_sql_driver(scheme: str, url: str, *, is_async: bool) -> tuple[Any, _SqlDialect, str]:
-    driver_url, table = _keys._parse_sql_url(url)
+def open_sql_driver(scheme: str, url: str, *, is_async: bool) -> tuple[Any, _SqlDialect, str]:
+    driver_url, table = cache_keys.parse_sql_url(url)
     spec = _SQL_ADAPTER_SPECS[scheme]
     ensure_module(spec.native_module, package=spec.package, extra=spec.extra)
     mod = import_optional(spec.adapter_module)
@@ -394,14 +386,14 @@ class _BaseSqlBackend:
         driver: Any,
         *,
         dialect: _SqlDialect,
-        table: str = _keys._DEFAULT_SQL_TABLE,
+        table: str = cache_keys._DEFAULT_SQL_TABLE,
         key_prefix: str,
         default_ttl: float | None,
         capacity: int,
         clock: "Callable[[], float]",
         owns_driver: bool = True,
     ) -> None:
-        validated_table = _keys._validate_sql_table(table)
+        validated_table = cache_keys._validate_sql_table(table)
         meta_table = f"{validated_table}_capped_meta"
         items_table = f"{validated_table}_capped_items"
         self._driver = driver
@@ -491,7 +483,7 @@ class _BaseSqlBackend:
         return f"{self._key_prefix}{key}"
 
     def _like_pattern(self, prefix: str) -> str:
-        return f"{_keys._escape_sql_like(self._driver_key(prefix))}%"
+        return f"{cache_keys.escape_sql_like(self._driver_key(prefix))}%"
 
     def _deadline_for_ttl(self, effective_ttl: float | None, now: float) -> float | None:
         return (now + effective_ttl) if effective_ttl is not None else None
@@ -538,7 +530,7 @@ class _BaseSqlBackend:
         return result, expired_dkeys
 
 
-class _SyncSqlBackend(_BaseSqlBackend):
+class SyncSqlBackend(_BaseSqlBackend):
     """Synchronous SQL cache backend delegating to a ``SyncDatabaseDriver``."""
 
     __slots__ = ("_schema_lock",)
@@ -548,7 +540,7 @@ class _SyncSqlBackend(_BaseSqlBackend):
         driver: Any,
         *,
         dialect: _SqlDialect,
-        table: str = _keys._DEFAULT_SQL_TABLE,
+        table: str = cache_keys._DEFAULT_SQL_TABLE,
         key_prefix: str,
         default_ttl: float | None,
         capacity: int,
@@ -652,7 +644,7 @@ class _SyncSqlBackend(_BaseSqlBackend):
                             self._driver.execute(self._sql_del_expired, (dkey, now))
                             self._expirations += 1
                         else:
-                            new_val = _keys._parse_int_bytes(_to_bytes(raw_val), key) + delta
+                            new_val = cache_keys.parse_int_bytes(_to_bytes(raw_val), key) + delta
                             self._driver.execute(self._sql_upd_value, (str(new_val).encode("utf-8"), dkey))
                             return new_val, self._remaining_ttl(expires_at, now)
                     if self._default_ttl is not None and self._default_ttl <= 0:
@@ -690,7 +682,7 @@ class _SyncSqlBackend(_BaseSqlBackend):
                         self._expirations += expired
                     return None
                 raw_bytes = _to_bytes(raw_val)
-                current = _keys._parse_int_bytes(raw_bytes, key)
+                current = cache_keys.parse_int_bytes(raw_bytes, key)
                 if delta == 0:
                     return current, self._remaining_ttl(expires_at, now)
                 new_val = current + delta
@@ -885,7 +877,7 @@ class _SyncSqlBackend(_BaseSqlBackend):
         return _to_bytes(raw_val), expires_at
 
 
-class _AsyncSqlBackend(_BaseSqlBackend):
+class AsyncSqlBackend(_BaseSqlBackend):
     """Asynchronous SQL cache backend delegating to an ``AsyncDatabaseDriver``."""
 
     __slots__ = ("_schema_lock",)
@@ -895,7 +887,7 @@ class _AsyncSqlBackend(_BaseSqlBackend):
         driver: Any,
         *,
         dialect: _SqlDialect,
-        table: str = _keys._DEFAULT_SQL_TABLE,
+        table: str = cache_keys._DEFAULT_SQL_TABLE,
         key_prefix: str,
         default_ttl: float | None,
         capacity: int,
@@ -1007,7 +999,7 @@ class _AsyncSqlBackend(_BaseSqlBackend):
                             await self._driver.execute(self._sql_del_expired, (dkey, now))
                             self._expirations += 1
                         else:
-                            new_val = _keys._parse_int_bytes(_to_bytes(raw_val), key) + delta
+                            new_val = cache_keys.parse_int_bytes(_to_bytes(raw_val), key) + delta
                             await self._driver.execute(self._sql_upd_value, (str(new_val).encode("utf-8"), dkey))
                             return new_val, self._remaining_ttl(expires_at, now)
                     if self._default_ttl is not None and self._default_ttl <= 0:
@@ -1045,7 +1037,7 @@ class _AsyncSqlBackend(_BaseSqlBackend):
                         self._expirations += expired
                     return None
                 raw_bytes = _to_bytes(raw_val)
-                current = _keys._parse_int_bytes(raw_bytes, key)
+                current = cache_keys.parse_int_bytes(raw_bytes, key)
                 if delta == 0:
                     return current, self._remaining_ttl(expires_at, now)
                 new_val = current + delta
@@ -1261,14 +1253,14 @@ class _AsyncSqlBackend(_BaseSqlBackend):
         return _to_bytes(raw_val), expires_at
 
 
-def _build_async_sql_from_sync(
-    sync_backend: _SyncSqlBackend,
+def build_async_sql_from_sync(
+    sync_backend: SyncSqlBackend,
     *,
     key_prefix: str,
     default_ttl: float | None,
     capacity: int,
     clock: "Callable[[], float]",
-) -> _AsyncSqlBackend:
+) -> AsyncSqlBackend:
     """Create an ``_AsyncSqlBackend`` sharing or mirroring ``sync_backend``."""
     dialect = sync_backend.dialect
     sync_driver = sync_backend.driver
@@ -1289,7 +1281,7 @@ def _build_async_sql_from_sync(
         owns_driver = False
     else:
         async_driver = async_driver_cls(sync_driver.config)
-    return _AsyncSqlBackend(
+    return AsyncSqlBackend(
         async_driver,
         dialect=dialect,
         table=sync_backend.table,

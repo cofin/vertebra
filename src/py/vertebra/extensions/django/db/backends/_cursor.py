@@ -4,12 +4,7 @@ import functools
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Self
 
-__all__ = (
-    "_FormatCursorWrapper",
-    "_NamedFormatCursorWrapper",
-    "_QmarkFormatCursorWrapper",
-    "bind_named_args",
-)
+__all__ = ("bind_named_args",)
 
 
 def bind_named_args(args: Any, count: int, prefix: str, *, start: int = 0) -> Any:
@@ -24,7 +19,7 @@ def bind_named_args(args: Any, count: int, prefix: str, *, start: int = 0) -> An
     return args
 
 
-class _FormatCursorWrapper:
+class FormatCursorWrapper:
     """Base cursor wrapper delegating DBAPI protocol methods to an underlying cursor."""
 
     __slots__ = ("cursor",)
@@ -80,7 +75,7 @@ class _FormatCursorWrapper:
         self.cursor.close()
 
 
-class _QmarkFormatCursorWrapper(_FormatCursorWrapper):
+class QmarkFormatCursorWrapper(FormatCursorWrapper):
     """Base cursor wrapper translating Django ``%s`` placeholders to ``?`` placeholders."""
 
     __slots__ = ()
@@ -102,7 +97,7 @@ class _QmarkFormatCursorWrapper(_FormatCursorWrapper):
         raise NotImplementedError
 
 
-class _NamedFormatCursorWrapper(_FormatCursorWrapper):
+class NamedFormatCursorWrapper(FormatCursorWrapper):
     """Base cursor wrapper translating ``%s`` placeholders to indexed named parameter bindings."""
 
     __slots__ = ()

@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver import OperationalError, SerializationFailure
 from vertebra.db.driver.change_stream import (
-    _AsyncPollingChangeStreamSource,
-    _BasePollingChangeStreamSource,
-    _lookup_field,
-    _SyncMemoryCASCheckpointStore,
-    _SyncPollingChangeStreamSource,
-    _validate_int_min,
-    _validate_non_negative_float,
+    AsyncPollingChangeStreamSource,
+    BasePollingChangeStreamSource,
+    SyncMemoryCASCheckpointStore,
+    SyncPollingChangeStreamSource,
+    lookup_field,
+    validate_int_min,
+    validate_non_negative_float,
 )
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.text import validate_identifier
@@ -91,9 +91,9 @@ class OracleChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
         if self.schema is not None:
             validate_identifier(self.schema, "schema", allow_dots=False)
         if self.start_scn is not None:
-            _validate_int_min(self.start_scn, "start_scn", 0)
-        _validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
-        _validate_int_min(self.max_rows_per_poll, "max_rows_per_poll", 1)
+            validate_int_min(self.start_scn, "start_scn", 0)
+        validate_non_negative_float(self.poll_interval_seconds, "poll_interval_seconds")
+        validate_int_min(self.max_rows_per_poll, "max_rows_per_poll", 1)
 
     @property
     def table_key(self) -> str:
@@ -120,9 +120,9 @@ class OracleCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
         """Validate table key and monotone SCN/event/version counters."""
         if not self.table_key.strip():
             raise ValueError("table_key must not be empty")
-        _validate_int_min(self.scn, "scn", 0, error_cls=ValueError)
-        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
-        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
+        validate_int_min(self.scn, "scn", 0, error_cls=ValueError)
+        validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, scn: int, next_event_id: int) -> "OracleCheckpoint":
         """Return the next monotone checkpoint increment with ``version + 1``."""
@@ -156,7 +156,7 @@ class OracleCheckpointStore(Protocol):
         ...
 
 
-class MemoryOracleCheckpointStore(_SyncMemoryCASCheckpointStore[str, OracleCheckpoint]):
+class MemoryOracleCheckpointStore(SyncMemoryCASCheckpointStore[str, OracleCheckpoint]):
     """In-memory optimistic CAS checkpoint store enforcing single-writer fencing."""
 
     __slots__ = ()
@@ -211,7 +211,7 @@ class _AsyncOracleSelectDriver(Protocol):
 
 
 class _OracleChangeStreamBase[DriverT](
-    _BasePollingChangeStreamSource[DriverT, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore]
+    BasePollingChangeStreamSource[DriverT, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore]
 ):
     """Shared Flashback SQL builder, row decoder, and ChangeFeed state for Oracle CDC sources."""
 
@@ -332,16 +332,16 @@ class _OracleChangeStreamBase[DriverT](
         if not isinstance(row, Mapping):
             msg = f"Expected mapping row from Oracle Flashback query, got {type(row).__name__}"
             raise OperationalError(msg)
-        raw_op = _lookup_field(row, "versions_operation")
+        raw_op = lookup_field(row, "versions_operation")
         op_code = str(raw_op).strip().upper() if raw_op is not None else ""
         operation = _OPERATION_MAP.get(op_code)
         if operation is None:
             msg = f"Unsupported Oracle VERSIONS_OPERATION value: {raw_op!r}"
             raise OperationalError(msg)
 
-        start_scn_raw = _lookup_field(row, "versions_startscn")
-        end_scn_raw = _lookup_field(row, "versions_endscn")
-        xid_raw = _lookup_field(row, "versions_xid")
+        start_scn_raw = lookup_field(row, "versions_startscn")
+        end_scn_raw = lookup_field(row, "versions_endscn")
+        xid_raw = lookup_field(row, "versions_xid")
         start_scn = int(start_scn_raw) if start_scn_raw is not None else None
         end_scn = int(end_scn_raw) if end_scn_raw is not None else None
 
@@ -363,7 +363,7 @@ class _OracleChangeStreamBase[DriverT](
 
 class SyncOracleChangeStreamSource(
     _OracleChangeStreamBase[_SyncOracleSelectDriver],
-    _SyncPollingChangeStreamSource[
+    SyncPollingChangeStreamSource[
         _SyncOracleSelectDriver, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore, tuple[int, int]
     ],
 ):
@@ -396,7 +396,7 @@ class SyncOracleChangeStreamSource(
 
 class AsyncOracleChangeStreamSource(
     _OracleChangeStreamBase[_AsyncOracleSelectDriver],
-    _AsyncPollingChangeStreamSource[
+    AsyncPollingChangeStreamSource[
         _AsyncOracleSelectDriver, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore, tuple[int, int]
     ],
 ):
@@ -434,7 +434,7 @@ def _extract_current_scn(rows: Sequence[Any]) -> int:
     first = rows[0]
     raw_value: Any
     if isinstance(first, Mapping):
-        raw_value = _lookup_field(first, "current_scn")
+        raw_value = lookup_field(first, "current_scn")
         if raw_value is None and first:
             raw_value = next(iter(first.values()))
     elif isinstance(first, Sequence) and not isinstance(first, str | bytes):

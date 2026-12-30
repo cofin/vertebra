@@ -5,11 +5,7 @@ from typing import Any
 from sqlalchemy import exc
 from sqlalchemy.dialects.mysql.base import MySQLDialect as BaseMySQLDialect
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _AsyncDialectMixin,
-    _extract_vendor_code,
-    _SyncDialectMixin,
-)
+from vertebra.extensions.sqlalchemy.dialects.base import AsyncDialectMixin, SyncDialectMixin, extract_vendor_code
 
 __all__ = (
     "AsyncMySQLDialect",
@@ -60,7 +56,7 @@ class _MySQLDialectMixin:
         current: BaseException | None = exception
         while current is not None and id(current) not in seen:
             seen.add(id(current))
-            vendor_code = _extract_vendor_code(current)
+            vendor_code = extract_vendor_code(current)
             if vendor_code is not None:
                 return vendor_code
             args = current.args
@@ -78,7 +74,7 @@ class _MySQLDialectMixin:
         return self._extract_error_code(e)
 
 
-class SyncMySQLDialect(_MySQLDialectMixin, _SyncDialectMixin, BaseMySQLDialect):
+class SyncMySQLDialect(_MySQLDialectMixin, SyncDialectMixin, BaseMySQLDialect):
     """SQLAlchemy 2.1 synchronous dialect for MySQL (+vtb / +vertebra)."""
 
     driver = "vtb"
@@ -87,7 +83,7 @@ class SyncMySQLDialect(_MySQLDialectMixin, _SyncDialectMixin, BaseMySQLDialect):
     paramstyle = "qmark"
 
 
-class AsyncMySQLDialect(_MySQLDialectMixin, _AsyncDialectMixin, BaseMySQLDialect):
+class AsyncMySQLDialect(_MySQLDialectMixin, AsyncDialectMixin, BaseMySQLDialect):
     """SQLAlchemy 2.1 asynchronous dialect for MySQL (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"

@@ -17,12 +17,8 @@ from vertebra.extensions.litestar.fastpath import (
     compile_fastpath_routes,
 )
 from vertebra.extensions.litestar.mcp import LitestarA2AMount, configure_app_mcp
-from vertebra.extensions.litestar.offload import (
-    OffloadPlan,
-    _has_app_blocking_middleware,
-    offload_middlewares,
-)
-from vertebra.extensions.litestar.router import _claim_autowire_plugins, extract_routes
+from vertebra.extensions.litestar.offload import OffloadPlan, has_app_blocking_middleware, offload_middlewares
+from vertebra.extensions.litestar.router import claim_autowire_plugins, extract_routes
 from vertebra.extensions.litestar.store import swap_response_cache_store
 from vertebra.framework import stores as framework_stores
 from vertebra.server.offload import is_rust_offload_active
@@ -171,7 +167,7 @@ class VertebraPlugin:
         app_config.state["vertebra_config"] = self._config
         app_config.state["vertebra_plugin"] = self
 
-        blocked_by_middleware = _has_app_blocking_middleware(app_config)
+        blocked_by_middleware = has_app_blocking_middleware(app_config)
         if (
             self._config.offload_compression
             and app_config.compression_config is not None
@@ -234,7 +230,7 @@ class VertebraPlugin:
             )
             agent_plugin.on_app_init(app_config)
 
-        for raw_plugin, original_on_init in _claim_autowire_plugins(app_config):
+        for raw_plugin, original_on_init in claim_autowire_plugins(app_config):
             with contextlib.suppress(AttributeError, TypeError):
                 raw_plugin.on_app_init = lambda cfg: cfg
             app_config = original_on_init(app_config)

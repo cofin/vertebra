@@ -31,7 +31,7 @@ from vertebra.telemetry import (
     TraceContext,
 )
 from vertebra.telemetry.otel import DbPoolMetricSample, DbPoolRecorder
-from vertebra.testing._capture import _CapturedDirectResult
+from vertebra.testing._capture import CapturedDirectResult
 from vertebra.utils.module_loader import reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -548,7 +548,7 @@ def test_trace_context_generate_splits_one_entropy_read_into_both_ids(monkeypatc
         (SpanData, True),
         (TelemetryConfig, True),
         (ObjectType, True),
-        (_CapturedDirectResult, True),
+        (CapturedDirectResult, True),
         (TraceContext, False),
     ],
 )

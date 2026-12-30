@@ -2,21 +2,17 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from vertebra.framework.queues.backends.resp import (
-    _PROMOTE_SCHEDULED_LUA as _PROMOTE_SCHEDULED_LUA,
-)
-from vertebra.framework.queues.backends.resp import (
-    _RENEW_LEASE_LUA as _RENEW_LEASE_LUA,
-)
+from vertebra.framework.queues.backends.resp import PROMOTE_SCHEDULED_LUA as PROMOTE_SCHEDULED_LUA
 from vertebra.framework.queues.backends.resp import (
     REDIS_QUEUE_DIALECT,
     AsyncRESPStreamClient,
+    BaseAsyncRESPStreamAdapter,
+    BaseSyncRESPStreamAdapter,
     RESPQueueDialect,
     RESPStreamQueueBackend,
     SyncRESPStreamClient,
-    _BaseAsyncRESPStreamAdapter,
-    _BaseSyncRESPStreamAdapter,
 )
+from vertebra.framework.queues.backends.resp import RENEW_LEASE_LUA as RENEW_LEASE_LUA
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.redis.notify import (
@@ -66,7 +62,7 @@ class RedisQueueBackend(RESPStreamQueueBackend):
         return _SyncRedisStreamAdapter(client)
 
 
-class _AsyncRedisStreamAdapter(_BaseAsyncRESPStreamAdapter):
+class _AsyncRedisStreamAdapter(BaseAsyncRESPStreamAdapter):
     """Adapter bridging AsyncRedisClient to the AsyncRESPStreamClient protocol."""
 
     __slots__ = ()
@@ -77,7 +73,7 @@ class _AsyncRedisStreamAdapter(_BaseAsyncRESPStreamAdapter):
     _ASYNC_CLOSE: ClassVar[bool] = False
 
 
-class _SyncRedisStreamAdapter(_BaseSyncRESPStreamAdapter):
+class _SyncRedisStreamAdapter(BaseSyncRESPStreamAdapter):
     """Adapter bridging SyncRedisClient to the SyncRESPStreamClient protocol."""
 
     __slots__ = ()

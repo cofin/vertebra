@@ -16,8 +16,8 @@ from sqlalchemy.sql.visitors import InternalTraversal
 from sqlalchemy.types import JSON, TypeDecorator, UserDefinedType
 
 from vertebra import _vertebra
-from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.serializers import decode_json, encode_json
+from vertebra.utils.weak_cache import WeakIdentityCache
 
 if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import Dialect

@@ -286,13 +286,13 @@ class ResponseCachingMiddleware(MCPMiddleware):
                 expires_at, value = stored
                 if expires_at > now:
                     self._entries.move_to_end(cache_key)
-                    return _clone_json(value)
+                    return clone_json(value)
                 self._entries.pop(cache_key, None)
 
         result = await call_next(context, params)
         if _is_cacheable_result(result):
             expires_at = self._clock() + self.ttl_seconds
-            snapshot = _clone_json(result)
+            snapshot = clone_json(result)
             with self._lock:
                 self._entries[cache_key] = (expires_at, snapshot)
                 self._entries.move_to_end(cache_key)
@@ -321,13 +321,13 @@ class ResponseCachingMiddleware(MCPMiddleware):
         return encode_json_sorted({"owner": list(owner_scope), "method": method, "params": semantic_params})
 
 
-def _clone_json(value: Any) -> Any:
+def clone_json(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _clone_json(v) for k, v in value.items()}
+        return {k: clone_json(v) for k, v in value.items()}
     if isinstance(value, list):
-        return [_clone_json(item) for item in value]
+        return [clone_json(item) for item in value]
     if isinstance(value, tuple):
-        return tuple(_clone_json(item) for item in value)
+        return tuple(clone_json(item) for item in value)
     return value
 
 

@@ -39,7 +39,7 @@ from vertebra.framework.auth.accounts.tokens import (
     NotificationCommand,
     PurposeTokenCodec,
     PurposeTokenProof,
-    _approved_return_url,
+    approved_return_url,
 )
 from vertebra.framework.security.events import (
     NoOpSecurityEventSink,
@@ -55,27 +55,15 @@ from vertebra.framework.security.operations import (
     VERIFICATION_RESEND,
     OperationRateLimitGuard,
     RateLimited,
-    _check_rate_limit,
+    check_rate_limit,
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security.revocation import (
-    _MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH,
-)
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_text as is_strict_text,
-)
-from vertebra.framework.security.revocation import (
-    _new_event_id,
-)
-from vertebra.framework.security.revocation import (
-    _utc_now as utc_now,
-)
-from vertebra.framework.security.revocation import (
-    _valid_security_epoch as valid_security_epoch,
-)
+from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import is_strict_text as is_strict_text
+from vertebra.framework.security.revocation import new_event_id
+from vertebra.framework.security.revocation import utc_now as utc_now
+from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 
@@ -129,7 +117,7 @@ class RegistrationService:
         if verification_lifetime <= timedelta(0):
             msg = "RegistrationService.verification_lifetime must be positive"
             raise ImproperConfigurationError(msg)
-        if verification_return_url is not None and not _approved_return_url(verification_return_url):
+        if verification_return_url is not None and not approved_return_url(verification_return_url):
             msg = "RegistrationService.verification_return_url must be an approved HTTP(S) URL"
             raise ImproperConfigurationError(msg)
         self._store = store
@@ -146,7 +134,7 @@ class RegistrationService:
         self._on_notification = on_notification
         self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     @property
     def mode(self) -> RegistrationMode:
@@ -192,7 +180,7 @@ class RegistrationService:
             return LifecycleRejected()
         if not is_strict_text(normalized):
             return LifecycleRejected()
-        limited = await _check_rate_limit(self._rate_limits, REGISTRATION, client_key=client_key, identifier=normalized)
+        limited = await check_rate_limit(self._rate_limits, REGISTRATION, client_key=client_key, identifier=normalized)
         if limited is not None:
             return limited
         try:
@@ -315,7 +303,7 @@ class VerificationTokenService:
         if lifetime <= timedelta(0):
             msg = "VerificationTokenService.lifetime must be positive"
             raise ImproperConfigurationError(msg)
-        if return_url is not None and not _approved_return_url(return_url):
+        if return_url is not None and not approved_return_url(return_url):
             msg = "VerificationTokenService.return_url must be an approved HTTP(S) URL"
             raise ImproperConfigurationError(msg)
         self._accounts = accounts
@@ -329,7 +317,7 @@ class VerificationTokenService:
         self._on_notification = on_notification
         self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     async def resend(
         self,
@@ -346,7 +334,7 @@ class VerificationTokenService:
             return LifecycleAccepted()
         if not is_strict_text(normalized):
             return LifecycleAccepted()
-        limited = await _check_rate_limit(
+        limited = await check_rate_limit(
             self._rate_limits, VERIFICATION_RESEND, client_key=client_key, identifier=normalized
         )
         if limited is not None:
@@ -398,7 +386,7 @@ class VerificationTokenService:
             occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return VerificationOutcome(VerificationStatus.INVALID)
-        limited = await _check_rate_limit(
+        limited = await check_rate_limit(
             self._rate_limits, VERIFICATION_CONSUME, client_key=client_key, identifier=None
         )
         if limited is not None:
@@ -476,7 +464,7 @@ class RecoveryTokenService:
         if lifetime <= timedelta(0):
             msg = "RecoveryTokenService.lifetime must be positive"
             raise ImproperConfigurationError(msg)
-        if return_url is not None and not _approved_return_url(return_url):
+        if return_url is not None and not approved_return_url(return_url):
             msg = "RecoveryTokenService.return_url must be an approved HTTP(S) URL"
             raise ImproperConfigurationError(msg)
         self._accounts = accounts
@@ -493,7 +481,7 @@ class RecoveryTokenService:
         self._on_sessions_revoked = on_sessions_revoked
         self._clock: Callable[[], datetime] = clock or utc_now
         self._normalizer = normalizer
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     async def request_recovery(
         self,
@@ -510,7 +498,7 @@ class RecoveryTokenService:
             return LifecycleAccepted()
         if not is_strict_text(normalized):
             return LifecycleAccepted()
-        limited = await _check_rate_limit(self._rate_limits, RECOVERY, client_key=client_key, identifier=normalized)
+        limited = await check_rate_limit(self._rate_limits, RECOVERY, client_key=client_key, identifier=normalized)
         if limited is not None:
             return limited
         try:
@@ -562,7 +550,7 @@ class RecoveryTokenService:
             occurred_at = aware_utc(self._clock() if now is None else now)
         except (AttributeError, TypeError, ValueError):
             return PasswordResetOutcome(PasswordResetStatus.INVALID)
-        limited = await _check_rate_limit(
+        limited = await check_rate_limit(
             self._rate_limits, PASSWORD_RESET, client_key=client_key, identifier=normalized_identifier
         )
         if limited is not None:
@@ -653,7 +641,7 @@ class PasswordChangeService:
         self._events: SecurityEventSink = events if events is not None else NoOpSecurityEventSink()
         self._on_sessions_revoked = on_sessions_revoked
         self._clock: Callable[[], datetime] = clock or utc_now
-        self._event_ids: Callable[[], str] = event_ids or _new_event_id
+        self._event_ids: Callable[[], str] = event_ids or new_event_id
 
     async def change(
         self,

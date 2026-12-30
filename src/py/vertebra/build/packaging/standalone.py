@@ -41,7 +41,7 @@ _EMBEDDED_SERVER_ENV = (
     "    except ImportError:\n"
     "        pass\n"
 )
-_ZERO_ARGUMENT_PREDICATE = (
+ZERO_ARGUMENT_PREDICATE = (
     "def _accepts_zero_positional_args(fn: object) -> bool:\n"
     "    if not callable(fn) or hasattr(fn, '__rsgi__'):\n"
     "        return False\n"
@@ -204,7 +204,7 @@ class StandaloneBuilder:
         )
         if packages and emit_warnings:
             warnings.warn(
-                _format_freethreaded_sdist_warning(packages, self.target),
+                format_freethreaded_sdist_warning(packages, self.target),
                 UserWarning,
                 stacklevel=stacklevel,
             )
@@ -226,7 +226,7 @@ class StandaloneBuilder:
         dist_root = output_dir.resolve()
         if dist_root.exists():
             shutil.rmtree(dist_root)
-        agent_skills_staged = _stage_app_tree(
+        agent_skills_staged = stage_app_tree(
             self.project_dir,
             dist_root / "app",
             include_agent_skills=self.include_agent_skills,
@@ -273,7 +273,7 @@ class StandaloneBuilder:
         if not project_root.exists():
             msg = f"Project directory does not exist: {project_root}"
             raise FileNotFoundError(msg)
-        if self.include_agent_skills and _is_vertebra_repo_root(project_root):
+        if self.include_agent_skills and is_vertebra_repo_root(project_root):
             msg = "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
             raise ValueError(msg)
         return project_root
@@ -341,7 +341,7 @@ class StandaloneBuilder:
             "from pathlib import Path\n"
             "import subprocess\n"
             "import sys\n\n\n"
-            f"{_ZERO_ARGUMENT_PREDICATE}\n\n"
+            f"{ZERO_ARGUMENT_PREDICATE}\n\n"
             "def _launch_server_for_app(app_dir: Path, entrypoint_spec: str) -> int:\n"
             '    server_bin = os.environ.get("VERTEBRA_SERVER_BINARY", "")\n'
             "    if not server_bin:\n"
@@ -382,14 +382,14 @@ class StandaloneBuilder:
         )
 
 
-def _is_vertebra_repo_root(project_root: Path) -> bool:
+def is_vertebra_repo_root(project_root: Path) -> bool:
     """Return True when ``project_root`` is Vertebra's own framework source repository."""
     return (project_root / "src" / "rs" / "vertebra-core").exists() and (
         project_root / "src" / "py" / "vertebra"
     ).exists()
 
 
-def _stage_app_tree(
+def stage_app_tree(
     project_dir: Path,
     dest_app_dir: Path,
     *,
@@ -401,7 +401,7 @@ def _stage_app_tree(
     if not project_root.exists():
         msg = f"Project directory does not exist: {project_root}"
         raise FileNotFoundError(msg)
-    if include_agent_skills and _is_vertebra_repo_root(project_root):
+    if include_agent_skills and is_vertebra_repo_root(project_root):
         msg = "Refusing to bundle Vertebra repository's own .agents/skills into an application distribution."
         raise ValueError(msg)
     dest_app_dir.mkdir(parents=True, exist_ok=True)
@@ -441,7 +441,7 @@ def _freethreaded_abi_tag(python_version: str) -> str:
     return f"cp{major}{minor}t"
 
 
-def _format_freethreaded_sdist_warning(packages: tuple[str, ...], target: BuildTarget) -> str:
+def format_freethreaded_sdist_warning(packages: tuple[str, ...], target: BuildTarget) -> str:
     pkg_list = ", ".join(packages)
     return (
         f"Free-threaded Python {target.python_version} ({target.rust_triple}) has no compatible pre-built wheels "

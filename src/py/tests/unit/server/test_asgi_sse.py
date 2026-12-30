@@ -14,9 +14,9 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     Request,
     Response,
-    _set_stream_sink,
     drive_native_batch,
     init_transport,
+    set_stream_sink,
 )
 from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
@@ -25,7 +25,7 @@ from vertebra.server.dispatch.batch import (
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi._sse import SseEvent, SseResponse, extract_last_event_id
-from vertebra.server.responses import _await_async_item, _submit_coerced
+from vertebra.server.responses.coercion import await_async_item, submit_coerced
 from vertebra.storage import AsyncObjectStore, MemoryConfig, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -180,10 +180,10 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
     headers_in = {"content-type": "text/event-stream", "cache-control": "no-cache"}
     expected_hdrs = [(b"content-type", b"text/event-stream"), (b"cache-control", b"no-cache")]
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         if stream_kind == "sync":
-            _submit_coerced(
+            submit_coerced(
                 (200, headers_in, sync_stream()),
                 777,
                 unary_calls.append,
@@ -193,7 +193,7 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
             async def async_handler() -> tuple[int, dict[str, str], AsyncIterator[bytes]]:
                 return 200, headers_in, async_stream()
 
-            await _await_async_item(
+            await await_async_item(
                 async_handler(),
                 777,
                 Request.from_parts(method="GET", path="/stream", request_id=777),
@@ -201,7 +201,7 @@ async def test_native_dispatch_tuple_streaming_modes(stream_kind: str, scenario:
                 None,
             )
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
     assert unary_calls == []
     assert closed_cleanly == [True]
@@ -269,7 +269,7 @@ def test_drive_native_batch_streams_async_generator_before_gate_release() -> Non
     plan = BatchDispatchPlan(async_native=[(0, req, spec)])
     pool = EventLoopPool(size=1)
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         dispatch_batch(plan, [], pool)
         assert first_chunk_event.wait(timeout=1.0)
@@ -290,7 +290,7 @@ def test_drive_native_batch_streams_async_generator_before_gate_release() -> Non
         assert frames[-2] == (790, 200, STREAM_FLAG_STREAMING, [], b"data: second\n\n")
         assert frames[-1] == (790, 200, STREAM_FLAG_STREAMING | STREAM_FLAG_FINAL, [], b"")
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
         pool.stop()
 
 
@@ -303,7 +303,7 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
         frames.append((rid, st, fl, hd, bd))
         return True
 
-    _set_stream_sink(_sink)
+    set_stream_sink(_sink)
     pool = EventLoopPool(size=1, inline_single_loop=True)
     try:
 
@@ -331,7 +331,7 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
 
             return 200, [("x-mode", "inline")], gen()
 
-        _submit_coerced(
+        submit_coerced(
             sync_returning_async_stream(),
             992,
             lambda _r: None,
@@ -340,7 +340,7 @@ def test_stopped_inline_loop_and_suspended_native_async_stream_complete_fully() 
         assert [f[4] for f in frames if f[0] == 992] == [b"", b"sync-to-async", b""]
         assert (frames[-1][2] & STREAM_FLAG_FINAL) != 0
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
         pool.stop()
 
 
@@ -359,7 +359,7 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
         total_size=len(b"sync-payload"),
         content_type="text/plain",
     )
-    _submit_coerced(sync_desc, 995, submitted_responses.append, submit_raw=lambda *_: None)
+    submit_coerced(sync_desc, 995, submitted_responses.append, submit_raw=lambda *_: None)
     (sync_response,) = submitted_responses
     assert (sync_response.request_id, sync_response.status, bytes(sync_response.body)) == (995, 200, b"sync-payload")
 
@@ -374,7 +374,7 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
     async def async_storage_handler() -> StreamingStorageResponse:
         return async_desc
 
-    await _await_async_item(
+    await await_async_item(
         async_storage_handler(),
         996,
         Request.from_parts(method="GET", path="/storage", request_id=996),
@@ -396,7 +396,7 @@ async def test_native_special_returns_support_storage_response_and_body_iterator
             self.body_iterator = iter([b"chunk-a", b"chunk-b"])
 
     stream_frames: list[tuple[int, int, int, list[tuple[bytes, bytes]], bytes]] = []
-    _submit_coerced(
+    submit_coerced(
         BodyIteratorResponse(),
         997,
         submitted_responses.append,

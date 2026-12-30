@@ -221,7 +221,7 @@ async def test_asgi_trailers_forwarded_to_native_response(monkeypatch: pytest.Mo
     ) -> None:
         submitted.append((request_id, status, flags, headers, body))
 
-    monkeypatch.setattr(runner_module, "_native_submit_stream_frame", fake_submit_stream_frame)
+    monkeypatch.setattr(runner_module, "submit_stream_frame", fake_submit_stream_frame)
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         resp = TrailerResponse(

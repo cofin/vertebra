@@ -13,7 +13,7 @@ from litestar.testing import TestClient
 
 import vertebra
 from vertebra._vertebra import Request, Response, init_transport
-from vertebra.framework.exceptions import _UnrenderableMediaTypeError, create_exception_response
+from vertebra.framework.exceptions import UnrenderableMediaTypeError, create_exception_response
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.server import responses
 from vertebra.server import worker as worker_mod
@@ -23,12 +23,9 @@ from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.responses import (
-    ResponseContentType,
-    _await_async_item,
-    _encode_content_type_header,
-    _media_type_content_type,
-)
+from vertebra.server.responses import ResponseContentType
+from vertebra.server.responses.coercion import await_async_item
+from vertebra.server.responses.media import _encode_content_type_header, media_type_content_type
 from vertebra.server.worker import Worker
 from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_msgpack_bytes_with_encoders
@@ -506,7 +503,7 @@ def test_create_exception_response_unrenderable_media_type_allowlist(
     expected_content_type: str,
 ) -> None:
     """``create_exception_response`` only echoes text/plain and JSON content types on 500 errors."""
-    exc = _UnrenderableMediaTypeError("cannot render", response_content_type=response_content_type)
+    exc = UnrenderableMediaTypeError("cannot render", response_content_type=response_content_type)
     response = create_exception_response(None, exc, debug=False)
 
     assert response.status == 500
@@ -565,7 +562,7 @@ async def test_await_async_item_applies_explicit_content_type(
 
     req = Request.from_parts("GET", "/async-ct", request_id=77)
     ctx = ExceptionDispatchContext(type_encoders=type_encoders)
-    await _await_async_item(
+    await await_async_item(
         coro(),
         77,
         req,
@@ -573,7 +570,7 @@ async def test_await_async_item_applies_explicit_content_type(
         None,
         status_code=200,
         exception_context=ctx,
-        content_type=_media_type_content_type(media_type),
+        content_type=media_type_content_type(media_type),
     )
 
     assert len(submitted) == 1
@@ -595,7 +592,7 @@ async def test_await_async_item_without_content_type_uses_ctx_type_encoders(use_
 
     req = Request.from_parts("GET", "/async-json", request_id=78)
     ctx = ExceptionDispatchContext(type_encoders={_CustomId: str})
-    await _await_async_item(
+    await await_async_item(
         coro(),
         78,
         req,
@@ -831,7 +828,7 @@ def test_async_route_with_route_middleware_applies_content_type(
 @pytest.mark.parametrize("media_type", ["application/x-msgpack", "application/vnd.msgpack"])
 def test_msgpack_media_types_encode_response_body(media_type: str) -> None:
     """Both ``application/x-msgpack`` and ``application/vnd.msgpack`` encode dict responses as MessagePack."""
-    content_type = _media_type_content_type(media_type)
+    content_type = media_type_content_type(media_type)
     assert content_type.raw == media_type
     assert content_type.encoded_header == _encode_content_type_header(media_type)
     assert decode_msgpack(content_type.encode_body({"ok": True}, None)) == {"ok": True}

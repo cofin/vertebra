@@ -11,15 +11,13 @@ from typing import TYPE_CHECKING, Annotated, Any, Generic, TypeAliasType, TypeVa
 from vertebra.server.routing.paths import (
     BaseRouteCompiler,
     RouterTable,
-    _compile_match_regex,
-    _extract_param_types_from_path,
+    compile_match_regex,
     convert_path_params,
+    extract_param_types_from_path,
     make_handler_id,
     normalize_path_for_matchit,
 )
-from vertebra.server.routing.paths import (
-    ExtractedRoute as _BaseExtractedRoute,
-)
+from vertebra.server.routing.paths import ExtractedRoute as BaseExtractedRoute
 from vertebra.utils.type_guards import unwrap_type_alias
 
 if TYPE_CHECKING:
@@ -43,7 +41,7 @@ __all__ = (
 _EXECUTED_AUTOWIRE_PLUGINS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
-class ExtractedRoute(_BaseExtractedRoute, frozen=True, kw_only=True):
+class ExtractedRoute(BaseExtractedRoute, frozen=True, kw_only=True):
     """Pre-compiled Litestar route entry indexed by stable uint64 handler_id."""
 
     route: Any = None
@@ -60,7 +58,7 @@ class RouteCompiler(BaseRouteCompiler):
     def compile(self, app: Any) -> RouterTable:
         """Compile all HTTP routes on the given Litestar application into a RouterTable."""
         if hasattr(app, "route_handlers"):
-            for _plugin, on_init in _claim_autowire_plugins(app):
+            for _plugin, on_init in claim_autowire_plugins(app):
                 on_init(app)
         return extract_routes(app)
 
@@ -78,12 +76,12 @@ def extract_routes(app: Any) -> RouterTable:
         if not isinstance(path_template, str) or not isinstance(handler_map, dict):
             continue
         matchit_path = normalize_path_for_matchit(path_template)
-        param_types = _extract_param_types_from_path(path_template)
-        regex_pattern = _compile_match_regex(path_template)
+        param_types = extract_param_types_from_path(path_template)
+        regex_pattern = compile_match_regex(path_template)
 
         for method, raw_entry in handler_map.items():
             method_upper = str(method).upper()
-            route_handler, kwargs_model = _unpack_route_handler_map_entry(raw_entry)
+            route_handler, kwargs_model = unpack_route_handler_map_entry(raw_entry)
             injection_setup = getattr(route_handler, "_injection_setup", None)
             if kwargs_model is None and hasattr(route_handler, "_get_kwargs_model_for_route"):
                 path_parameters = getattr(route, "path_parameters", ())
@@ -326,7 +324,7 @@ def _has_leading_self_parameter(fn: "Callable[..., Any]") -> bool:
     )
 
 
-def _claim_autowire_plugins(target: Any) -> "Iterator[tuple[Any, Callable[[Any], Any]]]":
+def claim_autowire_plugins(target: Any) -> "Iterator[tuple[Any, Callable[[Any], Any]]]":
     """Yield each unexecuted AutowirePlugin and its on_app_init hook after marking it executed."""
     raw_plugins = getattr(target, "plugins", None)
     plugins = getattr(raw_plugins, "plugins", raw_plugins) or ()
@@ -349,5 +347,5 @@ def _claim_autowire_plugins(target: Any) -> "Iterator[tuple[Any, Callable[[Any],
         yield plugin, on_init
 
 
-def _unpack_route_handler_map_entry(entry: Any) -> tuple[Any, Any]:
+def unpack_route_handler_map_entry(entry: Any) -> tuple[Any, Any]:
     return entry if isinstance(entry, tuple) else (entry, None)

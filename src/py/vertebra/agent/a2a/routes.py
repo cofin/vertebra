@@ -228,13 +228,13 @@ class A2AHttpHandler:
 
         rest_templates = frozenset(
             (method, self._rest_prefix + tenant + path)
-            for method, path in _REST_MOUNTS
+            for method, path in REST_MOUNTS
             for tenant in ("", "/{tenant}")
             if self._rest_prefix is not None and self.request_handler is not None
         )
         v03_rest_templates = frozenset(
             (method, self._rest_prefix + path)
-            for method, path in _REST_V03_MOUNTS
+            for method, path in REST_V03_MOUNTS
             if self._rest_prefix is not None and self.request_handler is not None
         )
         card_opt = dict(self.config.agent_card_route_opt)
@@ -276,10 +276,10 @@ class A2AHttpHandler:
         if self._v03_path is not None:
             mounts.add(("POST", self._v03_path))
         if self._rest_prefix is not None:
-            for method, path in _REST_MOUNTS:
+            for method, path in REST_MOUNTS:
                 mounts.add((method, self._rest_prefix + path))
                 mounts.add((method, self._rest_prefix + "/{tenant}" + path))
-            for method, path in _REST_V03_MOUNTS:
+            for method, path in REST_V03_MOUNTS:
                 mounts.add((method, self._rest_prefix + path))
         mounts.update(("OPTIONS", path) for _, path in tuple(mounts))
         return tuple(sorted(mounts))
@@ -295,7 +295,7 @@ class A2AHttpHandler:
             return current
         client = scope.get("client")
         peer = client[0] if client else None
-        raw_path = _scope_raw_path(scope)
+        raw_path = scope_raw_path(scope)
         resolved_source = None
         if identity_source is not None:
             resolved_source = ResolvedIdentitySource(
@@ -1407,7 +1407,7 @@ class A2AHttpHandler:
         return False
 
 
-def _scope_raw_path(scope: Mapping[str, Any]) -> str | None:
+def scope_raw_path(scope: Mapping[str, Any]) -> str | None:
     """Extract a non-empty wire path from an ASGI/native scope, falling back to ``path``."""
     decoded = AgentContext._decode_raw_path(scope.get("raw_path"))
     if decoded:
@@ -1598,7 +1598,7 @@ _REST_V03_CONFIGS = {
     ("GET", 4): "GetTaskPushNotificationConfig",
     ("DELETE", 4): "DeleteTaskPushNotificationConfig",
 }
-_REST_V03_MOUNTS = (
+REST_V03_MOUNTS = (
     ("POST", "/v1/message:send"),
     ("POST", "/v1/message:stream"),
     ("GET", "/v1/tasks/{task_segment}"),
@@ -1609,7 +1609,7 @@ _REST_V03_MOUNTS = (
     ("DELETE", "/v1/tasks/{task_id}/pushNotificationConfigs/{config_id}"),
     ("GET", "/v1/card"),
 )
-_REST_MOUNTS = (
+REST_MOUNTS = (
     ("POST", "/message:send"),
     ("POST", "/message:stream"),
     ("GET", "/tasks"),

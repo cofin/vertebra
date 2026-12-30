@@ -48,7 +48,7 @@ from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
 from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.extensions.broker import BrokerConfig, BrokerHost
-from vertebra.extensions.sqlspec.driver.config import _AdapterLifecycleMixin
+from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
 from vertebra.typing import reset_dependency_cache
 
 
@@ -934,17 +934,17 @@ def test_database_registry_default_broker_eperm_fallback(
 
 def test_sqlspec_resolve_share_pool_memory_defaults() -> None:
     """In-memory SQLSpec connection targets default share_pool to False unless explicitly enabled."""
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"path": ":memory:"}) is False
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "file::memory:"}) is False
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"url": "file::memory:?cache=shared"}) is False
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///:memory:"}) is False
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"dsn": "duckdb:///:memory:"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"path": ":memory:"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"database": "file::memory:"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"url": "file::memory:?cache=shared"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"url": "sqlite:///:memory:"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"dsn": "duckdb:///:memory:"}) is False
 
-    assert _AdapterLifecycleMixin._resolve_share_pool(True, {"database": ":memory:"}) is True
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:", "share_pool": True}) is True
-    assert _AdapterLifecycleMixin._resolve_share_pool(None, {"database": "/tmp/app.db"}) is True
-    assert _AdapterLifecycleMixin._resolve_share_pool(False, {"database": "/tmp/app.db"}) is False
+    assert AdapterLifecycleMixin._resolve_share_pool(True, {"database": ":memory:"}) is True
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"database": ":memory:", "share_pool": True}) is True
+    assert AdapterLifecycleMixin._resolve_share_pool(None, {"database": "/tmp/app.db"}) is True
+    assert AdapterLifecycleMixin._resolve_share_pool(False, {"database": "/tmp/app.db"}) is False
 
 
 @pytest.mark.parametrize(

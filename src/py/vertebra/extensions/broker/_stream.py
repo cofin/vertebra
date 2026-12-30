@@ -13,11 +13,11 @@ from vertebra.extensions.broker.dbrpc import (
     DBRPCOp,
     DBRPCRequest,
     DBRPCResponse,
-    _raise_dbrpc_response_error,
-    _validate_sqlstate,
     checked_response,
     decode_dbrpc_response,
     encode_dbrpc_request,
+    raise_dbrpc_response_error,
+    validate_sqlstate,
 )
 from vertebra.extensions.broker.errors import LeaseQuarantinedError
 from vertebra.utils.concurrency import SyncPool
@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Iterator
     from types import TracebackType
 
-    from vertebra.extensions.broker._lease import _BaseConnectionLease
-    from vertebra.extensions.broker.transport import _BaseBrokerTransport
+    from vertebra.extensions.broker._lease import BaseConnectionLease
+    from vertebra.extensions.broker.transport import BaseBrokerTransport
 
 __all__ = (
     "AsyncBrokerStream",
@@ -61,13 +61,13 @@ class _BaseBrokerStream:
 
     def __init__(
         self,
-        transport: "_BaseBrokerTransport",
+        transport: "BaseBrokerTransport",
         dialect_tag: int,
         engine_pool_id: int | None,
         sql: str = "",
         *,
         params: tuple[Any, ...] | list[Any] | dict[str, Any] = (),
-        lease: "_BaseConnectionLease | None" = None,
+        lease: "BaseConnectionLease | None" = None,
         chunk_size: int = 1024,
         chunk_source: "Iterable[DBRPCResponse | bytes | str] | Callable[[], Iterator[DBRPCResponse | bytes | str]] | None" = None,
         on_cancel: "Callable[[], None] | None" = None,
@@ -102,7 +102,7 @@ class _BaseBrokerStream:
             return self._cancelled
 
     @property
-    def lease(self) -> "_BaseConnectionLease | None":
+    def lease(self) -> "BaseConnectionLease | None":
         """Return the broker lease bound to this stream, if any."""
         return self._lease
 
@@ -144,7 +144,7 @@ class _BaseBrokerStream:
             if chunk.version != DBRPC_VERSION:
                 raise DataError(f"Malformed DBRPC response frame: unsupported version {chunk.version}")
             try:
-                _validate_sqlstate(chunk.sqlstate)
+                validate_sqlstate(chunk.sqlstate)
             except ValueError as exc:
                 raise DataError(f"Malformed DBRPC response frame: {exc}") from exc
             if self._source_request_id is None:
@@ -155,7 +155,7 @@ class _BaseBrokerStream:
                     f"(expected {self._source_request_id}, got {chunk.request_id})"
                 )
             if chunk.status != 0:
-                _raise_dbrpc_response_error(chunk)
+                raise_dbrpc_response_error(chunk)
             resp = chunk
         elif self._source_request_id is None:
             try:
@@ -164,7 +164,7 @@ class _BaseBrokerStream:
                 raise DataError(f"Malformed DBRPC response frame: {exc}") from exc
             self._source_request_id = resp.request_id
             if resp.status != 0:
-                _raise_dbrpc_response_error(resp)
+                raise_dbrpc_response_error(resp)
         else:
             resp = checked_response(chunk, self._source_request_id)
 

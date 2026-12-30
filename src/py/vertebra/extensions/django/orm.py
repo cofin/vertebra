@@ -36,7 +36,7 @@ def model_to_struct[T](
     no_lazy_load: bool = True,
 ) -> T:
     """Project a single Django Model instance or mapping into ``struct_type`` via ``PyObject_Vectorcall``."""
-    field_names = tuple(fields) if fields is not None else _struct_fields(struct_type)
+    field_names = tuple(fields) if fields is not None else struct_fields(struct_type)
     vectorcall_ok = can_vectorcall_hydrate_schema(struct_type)
     target_cls: Any = struct_type
     if isinstance(instance, Mapping):
@@ -95,7 +95,7 @@ def models_to_structs[T](
     no_lazy_load: bool = True,
 ) -> list[T]:
     """Project an iterable of Django Model instances into a list of ``struct_type``."""
-    field_names = tuple(fields) if fields is not None else _struct_fields(struct_type)
+    field_names = tuple(fields) if fields is not None else struct_fields(struct_type)
     items = instances if isinstance(instances, (list, tuple)) else list(instances)
     if not items:
         return []
@@ -139,7 +139,7 @@ def rows_to_structs[T](
     if not rows:
         return []
     first = rows[0]
-    field_names = tuple(columns) if columns is not None else _struct_fields(struct_type)
+    field_names = tuple(columns) if columns is not None else struct_fields(struct_type)
     if can_vectorcall_hydrate_schema(struct_type):
         if isinstance(first, (tuple, list, Mapping)):
             return hydrate_rows_vectorcall(struct_type, rows, field_names)
@@ -222,7 +222,7 @@ class ORMBridge:
         return rows_to_structs(rows, struct_type, columns=columns)
 
 
-def _struct_fields(struct_type: type[Any]) -> tuple[str, ...]:
+def struct_fields(struct_type: type[Any]) -> tuple[str, ...]:
     """Return the ordered field names of a Struct, Pydantic model, dataclass, or attrs class."""
     if hasattr(struct_type, "__struct_fields__"):
         return tuple(struct_type.__struct_fields__)

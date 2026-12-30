@@ -6,7 +6,6 @@ import msgspec
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework.app import _make_handler_id
 from vertebra.framework.auth import (
     APIKeyConfig,
     APIKeyService,
@@ -36,6 +35,7 @@ from vertebra.framework.security import (
     public,
     required,
 )
+from vertebra.server.routing.paths import make_handler_id
 
 _TEST_PEPPER = b"0123456789abcdef0123456789abcdef"
 _TEST_JWT_SECRET = "test-jwt-signing-secret-material-32b"
@@ -242,7 +242,7 @@ def test_openapi_plugin_emits_security_schemes_and_policies_regardless_of_order(
     assert isinstance(plugin, OpenAPIPlugin)
     _assert_security_spec(plugin.builder.build(), expected_session_cookie="__Host-custom-binding")
 
-    schema_id = _make_handler_id("GET", "/openapi.json")
+    schema_id = make_handler_id("GET", "/openapi.json")
     live_spec = app._handlers[schema_id]()
     _assert_security_spec(live_spec, expected_session_cookie="__Host-custom-binding")
 
@@ -271,7 +271,7 @@ def test_openapi_plugin_late_registered_route_syncs_security_when_openapi_preced
     ]
     assert "security" not in builder_spec["paths"]["/late-public"]["get"]
 
-    live_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+    live_spec = app._handlers[make_handler_id("GET", "/openapi.json")]()
     assert live_spec["paths"]["/late-protected"]["get"]["security"] == [
         {"bearer": ["scope:a"]},
         {"APIKey": []},
@@ -309,7 +309,7 @@ def test_session_capable_mechanism_without_explicit_scheme_uses_session_cookie()
         plugins=[sec_plugin],
     )
     from_app_spec = OpenAPISpecBuilder.from_app(app).build()
-    plugin_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+    plugin_spec = app._handlers[make_handler_id("GET", "/openapi.json")]()
 
     for spec in (from_app_spec, plugin_spec):
         assert spec["components"]["securitySchemes"] == {
@@ -349,7 +349,7 @@ def test_framework_seed_parameters_do_not_leak_into_openapi_schema() -> None:
         plugins=[_make_security_plugin()],
     )
     from_app_spec = OpenAPISpecBuilder.from_app(app).build()
-    live_spec = app._handlers[_make_handler_id("GET", "/openapi.json")]()
+    live_spec = app._handlers[make_handler_id("GET", "/openapi.json")]()
 
     for spec in (from_app_spec, live_spec):
         seed_op = spec["paths"]["/seed-injected"]["get"]

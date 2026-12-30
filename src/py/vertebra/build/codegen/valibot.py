@@ -3,7 +3,7 @@
 import re
 from collections.abc import Sequence
 
-from vertebra.build.codegen._emitter import _BaseValidatorEmitter
+from vertebra.build.codegen._emitter import BaseValidatorEmitter
 from vertebra.build.codegen._ir import LiteralType, ObjectType, PrimitiveType, UnionType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.utils.serializers import encode_json
@@ -46,7 +46,7 @@ _VALIBOT_FORMATS: dict[tuple[str, str], str] = {
 """Valibot v1 validators for formatted scalars; aware and naive msgspec datetimes and times both validate."""
 
 
-class ValibotGenerator(_BaseValidatorEmitter):
+class ValibotGenerator(BaseValidatorEmitter):
     """Generate Valibot v1 schemas from RouteMetadata, TypeNode IR, or JSON Schema dictionaries."""
 
     __slots__ = ()

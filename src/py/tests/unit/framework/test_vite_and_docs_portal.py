@@ -25,8 +25,8 @@ from vertebra.build import (
 )
 from vertebra.extensions.litestar.openapi import build_docs_route_handlers
 from vertebra.extensions.litestar.vite import (
-    _StaticAfterRequestHook,
-    _StaticBeforeRequestHook,
+    StaticAfterRequestHook,
+    StaticBeforeRequestHook,
 )
 from vertebra.framework import Vertebra
 from vertebra.framework.frontend.inertia import AsyncInertiaMiddleware, InertiaConfig, SyncInertiaMiddleware, inertia
@@ -163,7 +163,7 @@ def test_escape_html_json_and_inertia_early_hints_and_static_hooks() -> None:
     assert is_fingerprinted_asset("assets/app-12345678.js") is True
     assert is_fingerprinted_asset("assets/app.js") is False
 
-    before_hook = _StaticBeforeRequestHook("/static/")
+    before_hook = StaticBeforeRequestHook("/static/")
 
     class _BlockedReq:
         path = "/static/.vite/manifest.json"
@@ -172,7 +172,7 @@ def test_escape_html_json_and_inertia_early_hints_and_static_hooks() -> None:
     assert blocked_resp is not None
     assert blocked_resp.status_code == 404
 
-    after_hook = _StaticAfterRequestHook()
+    after_hook = StaticAfterRequestHook()
 
     class _StaticResp:
         file_path = "/var/www/static/assets/index-AbCdEf12.js"

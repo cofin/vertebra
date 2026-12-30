@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.extensions.django.db.backends import BackendPoolerConfig, DatabaseWrapperMixin
-from vertebra.extensions.django.orm import _struct_fields, models_to_structs, rows_to_structs
+from vertebra.extensions.django.orm import models_to_structs, rows_to_structs, struct_fields
 from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ class ArrowQuerySetMixin:
 
     def to_schema[T](self, schema_type: type[T], *, fields: "Sequence[str] | None" = None) -> list[T]:
         """Project QuerySet rows directly into ``schema_type`` bypassing Django Model instantiation."""
-        target_fields = tuple(fields) if fields is not None else _struct_fields(schema_type)
+        target_fields = tuple(fields) if fields is not None else struct_fields(schema_type)
         values_list_fn = getattr(self, "values_list", None)
         if callable(values_list_fn) and target_fields:
             raw_rows = list(cast("Iterable[Any]", values_list_fn(*target_fields)))

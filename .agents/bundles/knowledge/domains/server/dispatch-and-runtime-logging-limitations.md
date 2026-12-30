@@ -66,7 +66,7 @@ sources:
   resource: repo:src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer
   title: Pre-bound response coercer validation and weak-identity arity caches
 - id: vtb-weak-cache
-  resource: repo:src/py/vertebra/utils/_weak_cache.py::WeakIdentityCache
+  resource: repo:src/py/vertebra/utils/weak_cache.py::WeakIdentityCache
   title: Cycle-free re-entrant WeakIdentityCache and callable_cache_target
 - id: vtb-telemetry-logging-setup
   resource: repo:src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env
@@ -172,5 +172,5 @@ sources:
 [^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
 [^vtb-cli-banner]: `src/py/vertebra/cli/banner/renderer.py::inspect_app_summary` — Startup banner route count and plugin inspection.
 [^vtb-dispatch-exceptions]: `src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.
-[^vtb-weak-cache]: `src/py/vertebra/utils/_weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
+[^vtb-weak-cache]: `src/py/vertebra/utils/weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
 [^vtb-telemetry-logging-setup]: `src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env` — Zero-dependency root logging setup (`auto`, `plain`, `json`, `pretty`).

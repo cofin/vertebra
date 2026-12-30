@@ -6,10 +6,7 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
 from typing import Any
 
-from vertebra.extensions.litestar.offload import (
-    _is_default_local_filesystem,
-    _is_empty_sentinel,
-)
+from vertebra.extensions.litestar.offload import is_default_local_filesystem, is_empty_sentinel
 from vertebra.extensions.web.asgi_headers import set_content_length
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json_bytes
@@ -41,10 +38,10 @@ def can_pathsend_file_response(asgi_response: Any, *, scope: Any, method: str) -
         return False
     if getattr(asgi_response, "etag", None) is not None or getattr(asgi_response, "background", None) is not None:
         return False
-    if not _is_default_local_filesystem(getattr(asgi_response, "file_system", None)):
+    if not is_default_local_filesystem(getattr(asgi_response, "file_system", None)):
         return False
     adapter = getattr(asgi_response, "adapter", None)
-    if adapter is not None and not _is_default_local_filesystem(adapter):
+    if adapter is not None and not is_default_local_filesystem(adapter):
         return False
     raw_headers = scope.get("headers")
     if raw_headers:
@@ -116,8 +113,7 @@ def has_scope_upload_files(scope: Any) -> bool:
     if conn_state is None:
         return False
     return not (
-        _is_empty_sentinel(getattr(conn_state, "_form", Empty))
-        and _is_empty_sentinel(getattr(conn_state, "form", Empty))
+        is_empty_sentinel(getattr(conn_state, "_form", Empty)) and is_empty_sentinel(getattr(conn_state, "form", Empty))
     )
 
 
@@ -133,7 +129,7 @@ async def close_scope_upload_files(scope: Any) -> None:
     seen_ids: set[int] = set()
     for form_attr in ("_form", "form"):
         form_data = getattr(conn_state, form_attr, Empty)
-        if _is_empty_sentinel(form_data):
+        if is_empty_sentinel(form_data):
             continue
         values: Iterable[Any]
         if isinstance(form_data, dict):

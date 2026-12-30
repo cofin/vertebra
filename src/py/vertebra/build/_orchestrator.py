@@ -27,7 +27,7 @@ from vertebra.build.config import BuildConfig
 from vertebra.build.executor import PackageManager, build_node_path_env, build_vite_argv
 from vertebra.build.import_map import ImportMapGenerator
 from vertebra.build.npm import install_js_dependencies
-from vertebra.build.spa import _sdk_aliases, export_static_spa
+from vertebra.build.spa import export_static_spa, sdk_aliases
 from vertebra.utils.module_loader import ensure_module, import_app
 from vertebra.utils.serializers import encode_json, format_json
 
@@ -378,7 +378,7 @@ class BuildOrchestrator:
         ]
         aliases: dict[str, str] = {}
         if self._frontend_base is None and not (frontend_root / "node_modules" / "@vertebra" / "client").is_dir():
-            aliases = _sdk_aliases(ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra"))
+            aliases = sdk_aliases(ImportMapGenerator.sync_wheel_client(self.project_dir / ".vertebra"))
         bundle_config = bundler_mod.BundleConfig(
             entry=primary_entry,
             outdir=str(self.project_dir / self.config.outdir),

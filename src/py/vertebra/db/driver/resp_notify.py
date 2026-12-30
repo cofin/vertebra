@@ -17,15 +17,9 @@ if TYPE_CHECKING:
 
     from vertebra.db.cdc import ChangeFeed
 
-__all__ = (
-    "_AsyncRESPNotificationSource",
-    "_RESPNotifyConfig",
-    "_SyncRESPNotificationSource",
-    "_hydrate_payload",
-    "_require_channel_list",
-)
+__all__ = ()
 
-type _SubOpName = Literal[
+type SubOpName = Literal[
     "subscribe",
     "psubscribe",
     "ssubscribe",
@@ -100,7 +94,7 @@ class _AsyncRESPNotifyClientProtocol[ListenerT](Protocol):
         ...
 
 
-class _RESPNotifyConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
+class RESPNotifyConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
     """Shared RESP Pub/Sub notification configuration for Redis and Valkey."""
 
     channels: tuple[str, ...] = ()
@@ -118,7 +112,7 @@ class _RESPNotifyConfig(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
 
 class _RESPNotificationSourceBase[
     DriverT,
-    ConfigT: _RESPNotifyConfig,
+    ConfigT: RESPNotifyConfig,
     ClientT,
     ListenerT,
 ]:
@@ -250,9 +244,9 @@ class _RESPNotificationSourceBase[
         )
 
 
-class _SyncRESPNotificationSource[
+class SyncRESPNotificationSource[
     DriverT,
-    ConfigT: _RESPNotifyConfig,
+    ConfigT: RESPNotifyConfig,
     ClientT: _SyncRESPNotifyClientProtocol[Any],
     ListenerT: _SyncRESPListenerProtocol[Any],
     ItemT,
@@ -372,9 +366,9 @@ class _SyncRESPNotificationSource[
         raise NotImplementedError(msg)
 
 
-class _AsyncRESPNotificationSource[
+class AsyncRESPNotificationSource[
     DriverT,
-    ConfigT: _RESPNotifyConfig,
+    ConfigT: RESPNotifyConfig,
     ClientT: _AsyncRESPNotifyClientProtocol[Any],
     ListenerT,
 ](
@@ -476,7 +470,7 @@ class _AsyncRESPNotificationSource[
     async def _dispatch_listener_op(
         self,
         listener: ListenerT,
-        op_name: _SubOpName,
+        op_name: SubOpName,
         items: list[str],
     ) -> None:
         """Apply an asynchronous pub/sub subscription mutation to ``listener``."""

@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, Self, cast, 
 from vertebra._vertebra import InterfaceError
 from vertebra.db.adapters.db2.config import DB2Config, resolve_driver_config
 from vertebra.db.adapters.db2.core import DB2_DIALECT_TAG, DB2Core
-from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, _table_to_rows_and_cols
+from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS, ArrowCursor, table_to_rows_and_cols
 from vertebra.db.driver._async import AsyncDatabaseDriver
 from vertebra.db.driver._common import CommonDriverMixin
 from vertebra.db.driver._sync import SyncDatabaseDriver
-from vertebra.db.driver.pipeline import _AsyncSQLPipelineBase, _SyncSQLPipelineBase
+from vertebra.db.driver.pipeline import AsyncSQLPipelineBase, SyncSQLPipelineBase
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.schema import to_value_type
 from vertebra.utils.text import validate_identifier
@@ -547,7 +547,7 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         if columns is not None:
             for col in columns:
                 validate_identifier(str(col), "column", allow_dots=False)
-        rows, cols = _table_to_rows_and_cols(data, columns)
+        rows, cols = table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
         if not rows or not cols:
@@ -939,7 +939,7 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
         if columns is not None:
             for col in columns:
                 validate_identifier(str(col), "column", allow_dots=False)
-        rows, cols = _table_to_rows_and_cols(data, columns)
+        rows, cols = table_to_rows_and_cols(data, columns)
         for col in cols:
             validate_identifier(str(col), "column", allow_dots=False)
         if not rows or not cols:
@@ -1018,7 +1018,7 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
         return client
 
 
-class SyncDB2Pipeline(_SyncSQLPipelineBase[SyncDB2Driver]):
+class SyncDB2Pipeline(SyncSQLPipelineBase[SyncDB2Driver]):
     """Synchronous IBM Db2 query pipeline with delayed commit and savepoint nesting."""
 
     __slots__ = ()
@@ -1030,7 +1030,7 @@ class SyncDB2Pipeline(_SyncSQLPipelineBase[SyncDB2Driver]):
         super().__init__(driver)
 
 
-class AsyncDB2Pipeline(_AsyncSQLPipelineBase[AsyncDB2Driver]):
+class AsyncDB2Pipeline(AsyncSQLPipelineBase[AsyncDB2Driver]):
     """Asynchronous IBM Db2 query pipeline with delayed commit and savepoint nesting."""
 
     __slots__ = ()

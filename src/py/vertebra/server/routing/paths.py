@@ -37,7 +37,7 @@ _SEGMENT_PARAM_RE = re.compile(r"^\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9
 _INLINE_PARAM_RE = re.compile(r"\{(\*?)([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z0-9_-]+))?\}")
 _GENERIC_PARAM_TYPES: frozenset[str] = frozenset({"str", "string", "slug"})
 _NONNEG_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
-_PARAM_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_-]+$")
+PARAM_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_-]+$")
 
 
 class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
@@ -59,7 +59,7 @@ class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         """Normalize the converter name, validate callables and policy, and compile regex eagerly."""
         norm_name = self.name.strip().lower()
-        if not norm_name or _PARAM_TYPE_RE.fullmatch(norm_name) is None:
+        if not norm_name or PARAM_TYPE_RE.fullmatch(norm_name) is None:
             msg = f"invalid path converter name: {self.name!r}"
             raise ValueError(msg)
         if norm_name != self.name:
@@ -103,7 +103,7 @@ class PathParamConverter(msgspec.Struct, frozen=True, kw_only=True):
         return None
 
 
-_GLOBAL_PATH_CONVERTERS: dict[str, PathParamConverter] = {}
+GLOBAL_PATH_CONVERTERS: dict[str, PathParamConverter] = {}
 
 
 def register_path_converter(
@@ -116,7 +116,7 @@ def register_path_converter(
     on_error: Literal["not_found", "validation_error"] = "not_found",
 ) -> PathParamConverter:
     """Register a global custom path parameter converter available to all routers and apps."""
-    converter = _coerce_path_converter(
+    converter = coerce_path_converter(
         name,
         parser,
         regex=regex,
@@ -124,18 +124,18 @@ def register_path_converter(
         openapi_schema=openapi_schema,
         on_error=on_error,
     )
-    _GLOBAL_PATH_CONVERTERS[converter.name] = converter
+    GLOBAL_PATH_CONVERTERS[converter.name] = converter
     return converter
 
 
 def unregister_path_converter(name: str) -> PathParamConverter | None:
     """Remove a globally registered custom path parameter converter by name, if present."""
-    return _GLOBAL_PATH_CONVERTERS.pop(name.strip().lower(), None)
+    return GLOBAL_PATH_CONVERTERS.pop(name.strip().lower(), None)
 
 
 def get_path_converter(name: str) -> PathParamConverter | None:
     """Return a globally registered custom path parameter converter by name, or ``None``."""
-    return _GLOBAL_PATH_CONVERTERS.get(name.strip().lower())
+    return GLOBAL_PATH_CONVERTERS.get(name.strip().lower())
 
 
 def parse_timedelta(raw: str) -> timedelta:
@@ -277,8 +277,8 @@ class RouterTable:
             method=normalized_method,
             path_template=normalized_path,
             matchit_path=normalize_path_for_matchit(normalized_path),
-            param_types=_extract_param_types_from_path(normalized_path),
-            regex_pattern=_compile_match_regex(normalized_path),
+            param_types=extract_param_types_from_path(normalized_path),
+            regex_pattern=compile_match_regex(normalized_path),
             name=name,
             handler=handler,
         )
@@ -386,7 +386,7 @@ class BaseRouteCompiler:
 
     def extract_param_types(self, path: str) -> dict[str, str]:
         """Extract parameter name to type-name mappings from a route template."""
-        return _extract_param_types_from_path(path)
+        return extract_param_types_from_path(path)
 
     def convert_params(self, raw_params: dict[str, str], param_types: dict[str, str]) -> dict[str, Any]:
         """Convert raw string path parameters using ``PARAM_CONVERTERS``."""
@@ -412,7 +412,7 @@ class BaseRouteCompiler:
             path_template=normalized_path,
             matchit_path=matchit_path,
             param_types=self.extract_param_types(normalized_path),
-            regex_pattern=_compile_match_regex(normalized_path),
+            regex_pattern=compile_match_regex(normalized_path),
             name=name,
             handler=handler,
         )
@@ -484,7 +484,7 @@ def _fnv1a_write(h: int, data: bytes) -> int:
     return h
 
 
-def _extract_param_types_from_path(path: str) -> dict[str, str]:
+def extract_param_types_from_path(path: str) -> dict[str, str]:
     param_types: dict[str, str] = {}
     for segment in path.split("/"):
         matched = _SEGMENT_PARAM_RE.match(segment)
@@ -499,7 +499,7 @@ def _extract_param_types_from_path(path: str) -> dict[str, str]:
     return param_types
 
 
-def _compile_match_regex(path_template: str) -> re.Pattern[str]:
+def compile_match_regex(path_template: str) -> re.Pattern[str]:
     parts: list[str] = []
     for segment in path_template.split("/"):
         matched = _SEGMENT_PARAM_RE.match(segment)
@@ -651,7 +651,7 @@ def _match_trie(
     return None
 
 
-def _coerce_path_converter(
+def coerce_path_converter(
     name: str | PathParamConverter,
     parser: Callable[[str], Any] | None = None,
     *,

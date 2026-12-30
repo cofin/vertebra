@@ -33,7 +33,7 @@ if TYPE_CHECKING:
         provide,
     )
     from vertebra.embeddings import Embedder, VectorBatchView, VectorView
-    from vertebra.framework.app import HandlerInfo, State, Vertebra, _make_handler_id
+    from vertebra.framework.app import HandlerInfo, State, Vertebra
     from vertebra.framework.config import AppConfig, CrossOriginIsolationPolicy
     from vertebra.framework.exceptions import (
         BadGatewayException,
@@ -255,7 +255,6 @@ __all__ = (
     "WebSocketException",
     "WebSocketRouteOptions",
     "__version__",
-    "_make_handler_id",
     "check_divergence",
     "compile_middleware_chain",
     "default_cache_key_builder",
@@ -300,7 +299,7 @@ __lazy_modules__ = [
 
 _LAZY_EXPORT_MANIFEST: tuple[tuple[str, bool, tuple[str, ...]], ...] = (
     ("vertebra._vertebra", False, ("RawJsonResponse", "RawMsgPackResponse")),
-    ("vertebra.framework.app", True, ("HandlerInfo", "State", "Vertebra", "_make_handler_id")),
+    ("vertebra.framework.app", True, ("HandlerInfo", "State", "Vertebra")),
     (
         "vertebra.framework.routing.response_cache",
         True,

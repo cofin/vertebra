@@ -18,34 +18,34 @@ from vertebra._vertebra import SyncHttpClient
 from vertebra.agent.core.validation import resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.models import (
-    _BEARER_TOKEN_RE,
-    _DCR_AUTH_METHODS,
+    BEARER_TOKEN_RE,
+    DCR_AUTH_METHODS,
     PKCE_METHOD_S256,
+    AuthorizeHandler,
+    ClientAuthMethod,
+    DnsResolver,
     OAuthTokenSet,
     PKCEAuthorizationRequest,
-    _append_query_params,
-    _assert_safe_remote_url,
-    _AuthorizeHandler,
-    _build_requester,
-    _ClientAuthMethod,
-    _DnsResolver,
-    _format_basic_auth,
-    _get_loop_lock,
-    _matches_audiences,
-    _normalize_scopes,
-    _parse_expires_at,
-    _parse_scope_field,
-    _parse_single_value_params,
-    _resolve_secret,
-    _SecretValue,
-    _sha256_digest,
-    _UpstreamAuthMethod,
-    _validate_client_redirect_uri,
-    _validate_endpoint_url,
-    _validate_remote_url_host,
-    _validate_resolved_ips,
+    SecretValue,
+    UpstreamAuthMethod,
+    append_query_params,
+    assert_safe_remote_url,
+    build_requester,
     derive_pkce_challenge,
+    format_basic_auth,
     generate_pkce_verifier,
+    get_loop_lock,
+    matches_audiences,
+    normalize_scopes,
+    parse_expires_at,
+    parse_scope_field,
+    parse_single_value_params,
+    resolve_secret,
+    sha256_digest,
+    validate_client_redirect_uri,
+    validate_endpoint_url,
+    validate_remote_url_host,
+    validate_resolved_ips,
 )
 from vertebra.framework.security import AuthenticatedPrincipal
 from vertebra.utils.serializers import decode_json
@@ -102,20 +102,20 @@ class IntrospectionTokenVerifier:
         *,
         introspection_endpoint: str,
         client_id: str,
-        client_secret: _SecretValue,
+        client_secret: SecretValue,
         issuer: str | None = None,
         audience: str | Sequence[str] | None = None,
         required_scopes: Sequence[str] = (),
-        auth_method: _UpstreamAuthMethod = "client_secret_basic",
+        auth_method: UpstreamAuthMethod = "client_secret_basic",
         token_type_hint: str | None = "access_token",
         ttl_seconds: float = 60.0,
         max_cache_entries: int = 1024,
         allow_insecure_localhost: bool = False,
         client: "AsyncHttpRequester | None" = None,
-        dns_resolver: _DnsResolver | None = None,
+        dns_resolver: DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        _validate_endpoint_url(
+        validate_endpoint_url(
             introspection_endpoint,
             allow_insecure_localhost=allow_insecure_localhost,
             label="IntrospectionTokenVerifier.introspection_endpoint",
@@ -144,13 +144,13 @@ class IntrospectionTokenVerifier:
             if audience is not None
             else None
         )
-        self._required_scopes = _normalize_scopes(tuple(required_scopes))
-        self._auth_method: _UpstreamAuthMethod = auth_method
+        self._required_scopes = normalize_scopes(tuple(required_scopes))
+        self._auth_method: UpstreamAuthMethod = auth_method
         self._token_type_hint = token_type_hint
         self._ttl_seconds = float(ttl_seconds)
         self._max_cache_entries = max_cache_entries
         self._allow_insecure_localhost = allow_insecure_localhost
-        self._client, self._uses_native_client = _build_requester(
+        self._client, self._uses_native_client = build_requester(
             client,
             allow_insecure_localhost=allow_insecure_localhost,
         )
@@ -190,7 +190,7 @@ class IntrospectionTokenVerifier:
         if not token or contains_control_or_whitespace(token):
             raise MCPAuthError("Invalid bearer token for introspection")
 
-        digest = _sha256_digest(token)
+        digest = sha256_digest(token)
         now = self._clock()
         if self._ttl_seconds > 0:
             with self._lock:
@@ -199,7 +199,7 @@ class IntrospectionTokenVerifier:
                     return cached[1]
                 self._cache.pop(digest, None)
 
-        await _assert_safe_remote_url(
+        await assert_safe_remote_url(
             self._endpoint,
             allow_insecure_localhost=self._allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
@@ -207,7 +207,7 @@ class IntrospectionTokenVerifier:
             native_public_client=self._native_public_client,
             label="introspection_endpoint",
         )
-        secret = await _resolve_secret(self._client_secret)
+        secret = await resolve_secret(self._client_secret)
         headers: dict[str, str] = {
             "Accept": "application/json",
             "Content-Type": "application/x-www-form-urlencoded",
@@ -216,7 +216,7 @@ class IntrospectionTokenVerifier:
         if self._token_type_hint:
             form["token_type_hint"] = self._token_type_hint
         if self._auth_method == "client_secret_basic":
-            headers["Authorization"] = _format_basic_auth(self._client_id, secret)
+            headers["Authorization"] = format_basic_auth(self._client_id, secret)
         else:
             form["client_id"] = self._client_id
             form["client_secret"] = secret
@@ -261,12 +261,12 @@ class IntrospectionTokenVerifier:
             raise MCPAuthError("Introspected token issuer does not match")
 
         if self._audiences is not None:
-            aud_match = _matches_audiences(document.get("aud"), self._audiences)
-            res_match = _matches_audiences(document.get("resource"), self._audiences)
+            aud_match = matches_audiences(document.get("aud"), self._audiences)
+            res_match = matches_audiences(document.get("resource"), self._audiences)
             if not aud_match and not res_match:
                 raise MCPAuthError("Introspected token audience does not match")
 
-        scopes = _parse_scope_field(document.get("scope"))
+        scopes = parse_scope_field(document.get("scope"))
         if self._required_scopes and not set(self._required_scopes).issubset(scopes):
             raise MCPAuthError("Introspected token lacks required scopes")
 
@@ -291,7 +291,7 @@ class IntrospectionTokenVerifier:
             if token is None:
                 self._cache.clear()
             else:
-                self._cache.pop(_sha256_digest(token), None)
+                self._cache.pop(sha256_digest(token), None)
 
 
 class OAuthPKCETokenProvider:
@@ -334,35 +334,35 @@ class OAuthPKCETokenProvider:
         redirect_uri: str,
         resource: str | None = None,
         scopes: Sequence[str] = (),
-        client_secret: _SecretValue | None = None,
-        auth_method: _ClientAuthMethod = "none",
-        authorize_handler: _AuthorizeHandler | None = None,
+        client_secret: SecretValue | None = None,
+        auth_method: ClientAuthMethod = "none",
+        authorize_handler: AuthorizeHandler | None = None,
         client: "AsyncHttpRequester | None" = None,
-        dns_resolver: _DnsResolver | None = None,
+        dns_resolver: DnsResolver | None = None,
         allow_insecure_localhost: bool = False,
         refresh_leeway_seconds: float = 30.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        _validate_endpoint_url(
+        validate_endpoint_url(
             authorization_endpoint,
             allow_insecure_localhost=allow_insecure_localhost,
             label="OAuthPKCETokenProvider.authorization_endpoint",
         )
-        _validate_endpoint_url(
+        validate_endpoint_url(
             token_endpoint,
             allow_insecure_localhost=allow_insecure_localhost,
             label="OAuthPKCETokenProvider.token_endpoint",
         )
         if resource is not None:
-            _validate_endpoint_url(
+            validate_endpoint_url(
                 resource,
                 allow_insecure_localhost=allow_insecure_localhost,
                 label="OAuthPKCETokenProvider.resource",
             )
         if not client_id.strip() or contains_control_or_whitespace(client_id):
             raise MCPAuthError("OAuthPKCETokenProvider.client_id must be non-empty")
-        _validate_client_redirect_uri(redirect_uri)
-        if auth_method not in _DCR_AUTH_METHODS:
+        validate_client_redirect_uri(redirect_uri)
+        if auth_method not in DCR_AUTH_METHODS:
             raise MCPAuthError("Unsupported OAuthPKCETokenProvider auth_method")
         if auth_method != "none" and client_secret is None:
             raise MCPAuthError("Confidential OAuthPKCETokenProvider requires client_secret")
@@ -374,12 +374,12 @@ class OAuthPKCETokenProvider:
         self._client_id = client_id
         self._redirect_uri = redirect_uri
         self._resource = resource
-        self._scopes = _normalize_scopes(tuple(scopes))
+        self._scopes = normalize_scopes(tuple(scopes))
         self._client_secret = client_secret
-        self._auth_method: _ClientAuthMethod = auth_method
+        self._auth_method: ClientAuthMethod = auth_method
         self._authorize_handler = authorize_handler
         self._allow_insecure_localhost = allow_insecure_localhost
-        self._client, self._uses_native_client = _build_requester(
+        self._client, self._uses_native_client = build_requester(
             client,
             allow_insecure_localhost=allow_insecure_localhost,
         )
@@ -425,7 +425,7 @@ class OAuthPKCETokenProvider:
         extra_params: Mapping[str, str] | None = None,
     ) -> PKCEAuthorizationRequest:
         """Create and record an Authorization Code + PKCE S256 request."""
-        effective_scopes = _normalize_scopes(tuple(scopes)) if scopes is not None else self._scopes
+        effective_scopes = normalize_scopes(tuple(scopes)) if scopes is not None else self._scopes
         verifier = code_verifier if code_verifier is not None else generate_pkce_verifier()
         challenge = derive_pkce_challenge(verifier)
         resolved_state = state if state is not None else secrets.token_urlsafe(24)
@@ -450,7 +450,7 @@ class OAuthPKCETokenProvider:
                     query_params[key] = value
 
         auth_req = PKCEAuthorizationRequest(
-            authorization_url=_append_query_params(self._authorization_endpoint, query_params),
+            authorization_url=append_query_params(self._authorization_endpoint, query_params),
             state=resolved_state,
             code_verifier=verifier,
             code_challenge=challenge,
@@ -498,7 +498,7 @@ class OAuthPKCETokenProvider:
     async def handle_callback_url(self, callback_url: str) -> OAuthTokenSet:
         """Parse an authorization callback URL, verify state, and exchange its code."""
         parts = urlsplit(callback_url)
-        params = _parse_single_value_params(parts.query)
+        params = parse_single_value_params(parts.query)
         if params.get("error"):
             raise MCPAuthError("OAuth authorization callback returned an error")
         code = params.get("code", "")
@@ -519,7 +519,7 @@ class OAuthPKCETokenProvider:
         if self._resource is not None:
             form["resource"] = self._resource
         if scopes is not None:
-            normalized = _normalize_scopes(tuple(scopes))
+            normalized = normalize_scopes(tuple(scopes))
             if normalized:
                 form["scope"] = " ".join(normalized)
         token_set = await self._request_tokens(form, fallback_refresh_token=current.refresh_token)
@@ -536,7 +536,7 @@ class OAuthPKCETokenProvider:
         cached = self._token_set
         if cached is not None and (cached.expires_at - self._refresh_leeway) > self._clock():
             return cached.access_token
-        async with _get_loop_lock(self._locks):
+        async with get_loop_lock(self._locks):
             cached = self._token_set
             if cached is not None and (cached.expires_at - self._refresh_leeway) > self._clock():
                 return cached.access_token
@@ -574,7 +574,7 @@ class OAuthPKCETokenProvider:
         *,
         fallback_refresh_token: str | None,
     ) -> OAuthTokenSet:
-        await _assert_safe_remote_url(
+        await assert_safe_remote_url(
             self._token_endpoint,
             allow_insecure_localhost=self._allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
@@ -592,9 +592,9 @@ class OAuthPKCETokenProvider:
         else:
             if self._client_secret is None:
                 raise MCPAuthError("Missing OAuth client_secret")
-            secret = await _resolve_secret(self._client_secret)
+            secret = await resolve_secret(self._client_secret)
             if self._auth_method == "client_secret_basic":
-                headers["Authorization"] = _format_basic_auth(self._client_id, secret)
+                headers["Authorization"] = format_basic_auth(self._client_id, secret)
             else:
                 payload["client_id"] = self._client_id
                 payload["client_secret"] = secret
@@ -624,17 +624,17 @@ class OAuthPKCETokenProvider:
             not isinstance(token_type, str)
             or token_type.lower() != "bearer"
             or not isinstance(access_token, str)
-            or not _BEARER_TOKEN_RE.fullmatch(access_token)
+            or not BEARER_TOKEN_RE.fullmatch(access_token)
         ):
             raise MCPAuthError("OAuth token endpoint did not return a usable Bearer token")
 
         now = self._clock()
-        expires_at = _parse_expires_at(document.get("expires_in"), now)
+        expires_at = parse_expires_at(document.get("expires_in"), now)
         if expires_at is None:
             expires_at = now + 3600.0
         raw_refresh = document.get("refresh_token")
         refresh_token = raw_refresh if isinstance(raw_refresh, str) and raw_refresh else fallback_refresh_token
-        scopes = _parse_scope_field(document.get("scope")) or self._scopes
+        scopes = parse_scope_field(document.get("scope")) or self._scopes
         return OAuthTokenSet(
             access_token=access_token,
             token_type="Bearer",
@@ -688,10 +688,10 @@ class TokenInfoVerifier:
         allow_insecure_localhost: bool = False,
         client: "AsyncHttpRequester | None" = None,
         sync_client: "SyncHttpRequester | None" = None,
-        dns_resolver: _DnsResolver | None = None,
+        dns_resolver: DnsResolver | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        _validate_endpoint_url(
+        validate_endpoint_url(
             endpoint,
             allow_insecure_localhost=allow_insecure_localhost,
             label="TokenInfoVerifier.endpoint",
@@ -714,13 +714,13 @@ class TokenInfoVerifier:
         self._endpoint = endpoint
         self._audiences = audiences
         self._issuer = issuer
-        self._required_scopes = _normalize_scopes(tuple(required_scopes))
+        self._required_scopes = normalize_scopes(tuple(required_scopes))
         self._require_email_verified = require_email_verified
         self._use_bearer_header = use_bearer_header
         self._ttl_seconds = float(ttl_seconds)
         self._max_cache_entries = max_cache_entries
         self._allow_insecure_localhost = allow_insecure_localhost
-        self._client, self._uses_native_client = _build_requester(
+        self._client, self._uses_native_client = build_requester(
             client,
             allow_insecure_localhost=allow_insecure_localhost,
         )
@@ -782,7 +782,7 @@ class TokenInfoVerifier:
         if (cached := self._lookup_cache(digest, self._clock())) is not None:
             return cached
 
-        await _assert_safe_remote_url(
+        await assert_safe_remote_url(
             self._endpoint,
             allow_insecure_localhost=self._allow_insecure_localhost,
             dns_resolver=self._dns_resolver,
@@ -830,12 +830,12 @@ class TokenInfoVerifier:
             if token is None:
                 self._cache.clear()
             else:
-                self._cache.pop(_sha256_digest(token), None)
+                self._cache.pop(sha256_digest(token), None)
 
     def _validate_and_hash_token(self, token: str) -> bytes:
         if not token or contains_control_or_whitespace(token):
             raise MCPAuthError("Invalid bearer token for verification")
-        return _sha256_digest(token)
+        return sha256_digest(token)
 
     def _lookup_cache(self, digest: bytes, now: float) -> AuthenticatedPrincipal | None:
         if self._ttl_seconds <= 0:
@@ -877,7 +877,7 @@ class TokenInfoVerifier:
         native_public_client: bool,
     ) -> str:
         label = "tokeninfo_endpoint"
-        validated, host = _validate_remote_url_host(
+        validated, host = validate_remote_url_host(
             self._endpoint,
             allow_insecure_localhost=self._allow_insecure_localhost,
             label=label,
@@ -906,7 +906,7 @@ class TokenInfoVerifier:
         else:
             return validated
 
-        _validate_resolved_ips(
+        validate_resolved_ips(
             resolved_ips,
             allow_insecure_localhost=self._allow_insecure_localhost,
             label=label,
@@ -929,8 +929,8 @@ class TokenInfoVerifier:
         sub = raw_sub.strip()
 
         if self._audiences is not None:
-            aud_match = _matches_audiences(document.get("aud"), self._audiences)
-            azp_match = not aud_match and _matches_audiences(document.get("azp"), self._audiences)
+            aud_match = matches_audiences(document.get("aud"), self._audiences)
+            azp_match = not aud_match and matches_audiences(document.get("azp"), self._audiences)
             if not aud_match and not azp_match:
                 raise MCPAuthError("Verified token audience does not match")
 
@@ -962,7 +962,7 @@ class TokenInfoVerifier:
             if not is_verified:
                 raise MCPAuthError("Verified token email is not verified")
 
-        scopes = _parse_scope_field(document.get("scope"))
+        scopes = parse_scope_field(document.get("scope"))
         if self._required_scopes and not set(self._required_scopes).issubset(scopes):
             raise MCPAuthError("Verified token lacks required scopes")
 

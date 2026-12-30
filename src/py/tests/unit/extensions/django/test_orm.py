@@ -47,11 +47,7 @@ from vertebra.extensions.django import (
 )
 from vertebra.extensions.django import orm as django_orm_module
 from vertebra.extensions.django.db import ArrowModel
-from vertebra.extensions.django.db.backends._cursor import (
-    _named_param_keys,
-    _NamedFormatCursorWrapper,
-    bind_named_args,
-)
+from vertebra.extensions.django.db.backends._cursor import NamedFormatCursorWrapper, _named_param_keys, bind_named_args
 from vertebra.extensions.django.db.backends.bigquery import DatabaseWrapper as BigQueryDatabaseWrapper
 from vertebra.extensions.django.db.backends.bigquery.base import (
     BigQueryClient,
@@ -1375,7 +1371,7 @@ def test_bind_named_args_caches_key_tuples_and_handles_edge_inputs(
         def close(self) -> None:
             return None
 
-    class _TestNamedCursorWrapper(_NamedFormatCursorWrapper):
+    class _TestNamedCursorWrapper(NamedFormatCursorWrapper):
         __slots__ = ()
         _param_prefix: ClassVar[str] = "p"
 

@@ -20,19 +20,19 @@ from vertebra._vertebra import (
     STREAM_FLAG_STREAMING,
     Headers,
     Request,
+    RequestTask,
     RsgiHttpProtocol,
     RsgiScope,
     RsgiTransport,
-    _RequestTask,
-    _set_stream_sink,
     drive_rsgi_batch,
     init_transport,
+    set_stream_sink,
 )
 from vertebra._vertebra import TestResponseSink as NativeSink
 from vertebra.cli import cli
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.mounts.spec import _instantiate_mount_runners
+from vertebra.server.mounts.spec import instantiate_mount_runners
 from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.protocols.rsgi import RsgiAdapter, is_rsgi_app
 
@@ -317,7 +317,7 @@ def test_native_worker_mount_dispatch_for_rsgi() -> None:
 
     pool = EventLoopPool(size=1)
     try:
-        mounts = _instantiate_mount_runners([("", app, "rsgi")], pool)
+        mounts = instantiate_mount_runners([("", app, "rsgi")], pool)
         assert len(mounts) == 1
         assert mounts[0][2] == "rsgi"
         assert app.initialized_with_loop is pool.primary_loop
@@ -432,7 +432,7 @@ async def test_rsgi_http_protocol_direct_submit_and_drive_rsgi_batch() -> None:
         streamed_frames.append((req_id, status, flags, headers, body))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     create_task_attr = "create_task"
     setattr(loop, create_task_attr, tracked_create_task)
     try:
@@ -449,12 +449,12 @@ async def test_rsgi_http_protocol_direct_submit_and_drive_rsgi_batch() -> None:
         inline_mixed = drive_rsgi_batch(app, mixed_reqs, loop_obj=loop)
         assert inline_mixed == 2
         assert len(created_tasks) == 0
-        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, RequestTask)]
         assert len(pending) == 1
         await asyncio.gather(*pending)
     finally:
         setattr(loop, create_task_attr, orig_create_task)
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
     assert executed == ["/a", "/b", "/c", "/slow"]
     assert streamed_frames == [
@@ -521,7 +521,7 @@ async def test_rsgi_http_protocol_progressive_flush_error_and_disconnect(send_ki
 
     loop = asyncio.get_running_loop()
     app = ProgressiveRsgiApp()
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         if scenario == "live":
             drive_rsgi_batch(
@@ -614,7 +614,7 @@ async def test_rsgi_http_protocol_progressive_flush_error_and_disconnect(send_ki
             await asyncio.sleep(0)
             assert frames == []
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 @pytest.mark.parametrize(

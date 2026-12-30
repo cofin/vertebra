@@ -38,21 +38,17 @@ from vertebra.framework.routing.response_cache import (
 )
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.routing.paths import (
-    _GLOBAL_PATH_CONVERTERS,
-    _PARAM_TYPE_RE,
+    GLOBAL_PATH_CONVERTERS,
     PARAM_CONVERTERS,
+    PARAM_TYPE_RE,
     PathParamConverter,
     get_path_converter,
+    make_handler_id,
     normalize_path,
     register_path_converter,
     unregister_path_converter,
 )
-from vertebra.server.routing.paths import (
-    _coerce_path_converter as _paths_coerce_path_converter,
-)
-from vertebra.server.routing.paths import (
-    make_handler_id as _paths_make_handler_id,
-)
+from vertebra.server.routing.paths import coerce_path_converter as paths_coerce_path_converter
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -227,7 +223,7 @@ class Route(msgspec.Struct, frozen=True):
         elif self.websocket is not None:
             msg = f"WebSocket options require method {WEBSOCKET_METHOD!r}, not {norm_method!r}"
             raise ValueError(msg)
-        norm_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
+        norm_path = normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if norm_path != self.path:
             msgspec.structs.force_setattr(self, "path", norm_path)
         if norm_method == WEBSOCKET_METHOD and norm_path.startswith(_RESERVED_WEBSOCKET_PREFIX):
@@ -246,7 +242,7 @@ class Route(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(
                 self,
                 "segments",
-                _compile_path_template(norm_path, converters=self.path_converters),
+                compile_path_template(norm_path, converters=self.path_converters),
             )
         raw_deps: Any = self.dependencies
         if raw_deps:
@@ -283,7 +279,7 @@ class Route(msgspec.Struct, frozen=True):
             msgspec.structs.force_setattr(self, "middleware", ())
         raw_responses: Any = self.responses
         if raw_responses or type(raw_responses) is not dict:
-            msgspec.structs.force_setattr(self, "responses", _coerce_responses(raw_responses))
+            msgspec.structs.force_setattr(self, "responses", coerce_responses(raw_responses))
         validate_cache_expiration(self.cache)
         validate_cache_key_builder(self.cache_key_builder)
         if norm_method == WEBSOCKET_METHOD and self.cache is not False:
@@ -312,7 +308,7 @@ class Route(msgspec.Struct, frozen=True):
     ) -> "Route":
         """Return a copy of this Route merging parent prefix, dependencies, guards, middleware, and metadata."""
         normalized_prefix = normalize_prefix(prefix)
-        normalized_path = _normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
+        normalized_path = normalize_path(self.path, preserve_trailing_slash=self.preserve_trailing_slash)
         if normalized_prefix:
             new_path = normalized_prefix if normalized_path == "/" else f"{normalized_prefix}{normalized_path}"
         else:
@@ -328,7 +324,7 @@ class Route(msgspec.Struct, frozen=True):
             dict(exception_handlers) if exception_handlers else {}
         )
         merged_exc.update(self.exception_handlers)
-        parent_opt = _merge_layer_auth_opt(opt, auth, layer="Route.with_context") if (opt or auth is not None) else None
+        parent_opt = merge_layer_auth_opt(opt, auth, layer="Route.with_context") if (opt or auth is not None) else None
         merged_opt: dict[str, Any] = {**parent_opt, **self.opt} if parent_opt else dict(self.opt)
         merged_params = self.parameters.over(parameters) if parameters else self.parameters
         merged_encoders: dict[Any, Callable[[Any], Any]] = (
@@ -349,7 +345,7 @@ class Route(msgspec.Struct, frozen=True):
             method=self.method,
             path=new_path,
             handler=handler if handler is not None else self.handler,
-            segments=_compile_path_template(new_path, converters=merged_converters),
+            segments=compile_path_template(new_path, converters=merged_converters),
             sync_to_thread=resolved_sync,
             dependencies=merged_deps,
             guards=merged_guards,
@@ -410,7 +406,7 @@ class Route(msgspec.Struct, frozen=True):
         if custom is None and converters is not None:
             custom = converters.get(param_type)
         if custom is None:
-            custom = _GLOBAL_PATH_CONVERTERS.get(param_type)
+            custom = GLOBAL_PATH_CONVERTERS.get(param_type)
         if custom is not None:
             return cls._format_custom_param(spec, value, custom)
         if param_type in {"int", "i64", "u64"}:
@@ -599,7 +595,7 @@ class Controller:
         typevar_map = _resolve_controller_typevar_map(cls)
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance, typevar_map=typevar_map)
         ctrl_params = coerce_layer_parameters(cls.parameters)
-        ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
+        ctrl_opt = merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Route] = []
         for base in reversed(cls.__mro__):
             if base is object or base is Controller:
@@ -641,7 +637,7 @@ class Controller:
         """Collect and bind all RPC Procedure definitions declared on this Controller."""
         typevar_map = _resolve_controller_typevar_map(cls)
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance, typevar_map=typevar_map)
-        ctrl_opt = _merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
+        ctrl_opt = merge_layer_auth_opt(cls.opt, cls.auth, layer=f"Controller {cls.__qualname__}")
         collected: list[Procedure] = []
         for base in reversed(cls.__mro__):
             if base is object or base is Controller:
@@ -835,7 +831,7 @@ class Router:
         self.exception_handlers: dict[int | type[Exception], ExceptionHandler] = (
             dict(exception_handlers) if exception_handlers else {}
         )
-        self.opt: dict[str, Any] = _merge_layer_auth_opt(opt, auth, layer="Router")
+        self.opt: dict[str, Any] = merge_layer_auth_opt(opt, auth, layer="Router")
         self.auth: AuthenticationPolicy | None = self.opt.get("auth")
         self.parameters: LayerParameters = coerce_layer_parameters(parameters)
         self.type_encoders: dict[Any, Callable[[Any], Any]] = dict(type_encoders) if type_encoders else {}
@@ -953,16 +949,16 @@ class Router:
             raise ValueError(msg)
         validate_cache_expiration(cache)
         validate_cache_key_builder(cache_key_builder)
-        normalized_path = _normalize_path(path)
-        segments = _compile_path_template(normalized_path)
+        normalized_path = normalize_path(path)
+        segments = compile_path_template(normalized_path)
         coerced_deps = coerce_dependencies(dependencies)
         coerced_exc: dict[int | type[Exception], ExceptionHandler] = (
             dict(exception_handlers) if exception_handlers else {}
         )
-        coerced_opt = _merge_layer_auth_opt(opt, auth, layer="Router.query")
+        coerced_opt = merge_layer_auth_opt(opt, auth, layer="Router.query")
         coerced_params = coerce_layer_parameters(parameters)
         coerced_encoders = dict(type_encoders) if type_encoders else {}
-        coerced_responses = _coerce_responses(responses)
+        coerced_responses = coerce_responses(responses)
         resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
         def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -1010,7 +1006,7 @@ class Router:
             include_in_schema=self.include_in_schema,
             path_converters=self._path_converters,
         )
-        return _bind_route_path_converters(bound, converters=self._path_converters)
+        return bind_route_path_converters(bound, converters=self._path_converters)
 
     def _bind_procedure(self, proc: Procedure) -> Procedure:
         """Layer this Router's dependencies, guards, and metadata around ``proc``."""
@@ -1057,14 +1053,14 @@ def route(
             raise RouteNameCollisionError(msg)
     validate_cache_expiration(cache)
     validate_cache_key_builder(cache_key_builder)
-    normalized_path = _normalize_path(path)
-    segments = _compile_path_template(normalized_path)
+    normalized_path = normalize_path(path)
+    segments = compile_path_template(normalized_path)
     coerced_deps = coerce_dependencies(dependencies)
     coerced_exc: dict[int | type[Exception], ExceptionHandler] = dict(exception_handlers) if exception_handlers else {}
-    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="route")
+    coerced_opt = merge_layer_auth_opt(opt, auth, layer="route")
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
-    coerced_responses = _coerce_responses(responses)
+    coerced_responses = coerce_responses(responses)
     resolved_media_type: str | None = getattr(media_type, "value", media_type)
 
     def decorator(handler: Callable[..., Any]) -> Callable[..., Any]:
@@ -1510,7 +1506,7 @@ def websocket(
         ValueError: `path` is under the reserved `/__vertebra/ws/` prefix.
         ImproperConfigurationError: `ws_security` sets an unsupported field or lacks a token store.
     """
-    build = _websocket_route_builder(
+    build = websocket_route_builder(
         path,
         name=name,
         include_in_schema=include_in_schema,
@@ -1592,7 +1588,7 @@ def handler_id(method: str, path: str) -> int:
     Returns:
         Stable uint64 integer.
     """
-    return _make_handler_id(method, _normalize_path(path))
+    return make_handler_id(method, normalize_path(path))
 
 
 def extract_path_params(
@@ -1602,8 +1598,8 @@ def extract_path_params(
     converters: Mapping[str, PathParamConverter] | None = None,
 ) -> dict[str, Any]:
     """Extract and coerce params from a path based on a typed template."""
-    segments = _compile_path_template(_normalize_path(template), converters=converters, validate_converters=True)
-    return _extract_params_from_segments(segments, _normalize_path(path), converters=converters)
+    segments = compile_path_template(normalize_path(template), converters=converters, validate_converters=True)
+    return _extract_params_from_segments(segments, normalize_path(path), converters=converters)
 
 
 def normalize_prefix(prefix: str) -> str:
@@ -1622,12 +1618,7 @@ _SUPPORTED_PARAM_TYPES = {"str", "string", "int", "i64", "u64", "float", "f64", 
 _I64_MIN = -(2**63)
 _I64_MAX = 2**63 - 1
 _U64_MAX = 2**64 - 1
-_normalize_path = normalize_path
-_coerce_path_converter = _paths_coerce_path_converter
-
-
-def _make_handler_id(method: str, path: str, name: str | None = None) -> int:
-    return _paths_make_handler_id(method, path, name)
+_coerce_path_converter = paths_coerce_path_converter
 
 
 class _PathParamConversionError(ValueError):
@@ -1664,7 +1655,7 @@ def _validate_response_key(key: Any) -> str:
     raise TypeError(msg)
 
 
-def _coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec]:
+def coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec]:
     """Validate and copy a mapping of status codes, ranges, or ``'default'`` to ResponseSpec."""
     raw_responses: Any = responses
     if raw_responses is None:
@@ -1690,7 +1681,7 @@ def _coerce_responses(responses: ResponsesInput) -> dict[int | str, ResponseSpec
     return coerced
 
 
-def _merge_layer_auth_opt(
+def merge_layer_auth_opt(
     opt: Mapping[str, Any] | None,
     auth: Any,
     *,
@@ -1706,7 +1697,7 @@ def _merge_layer_auth_opt(
     return merged
 
 
-def _websocket_route_builder(
+def websocket_route_builder(
     path: str,
     *,
     name: str | None,
@@ -1732,10 +1723,10 @@ def _websocket_route_builder(
         receives=receives,
         sends=sends,
     )
-    normalized_path = _normalize_path(path)
+    normalized_path = normalize_path(path)
     validate_websocket_options(options)
     coerced_deps = coerce_dependencies(dependencies)
-    coerced_opt = _merge_layer_auth_opt(opt, auth, layer="websocket")
+    coerced_opt = merge_layer_auth_opt(opt, auth, layer="websocket")
     coerced_params = coerce_layer_parameters(parameters)
     coerced_encoders = dict(type_encoders) if type_encoders else {}
 
@@ -1762,14 +1753,14 @@ def _websocket_route_builder(
     return build
 
 
-def _split_path(path: str) -> list[str]:
+def split_path(path: str) -> list[str]:
     """Split a URL path into non-empty path segments."""
     if not path or path == "/":
         return []
     return [segment for segment in path.strip("/").split("/") if segment]
 
 
-def _bind_route_path_converters(
+def bind_route_path_converters(
     target_route: Route,
     *,
     converters: Mapping[str, PathParamConverter] | None = None,
@@ -1780,7 +1771,7 @@ def _bind_route_path_converters(
         if converters
         else dict(target_route.path_converters)
     )
-    compiled_segments = _compile_path_template(
+    compiled_segments = compile_path_template(
         target_route.path,
         converters=merged,
         validate_converters=True,
@@ -1794,14 +1785,14 @@ def _bind_route_path_converters(
     )
 
 
-def _compile_path_template(
+def compile_path_template(
     path: str,
     *,
     converters: Mapping[str, PathParamConverter] | None = None,
     validate_converters: bool = False,
 ) -> tuple[str | ParamSpec, ...]:
     """Compile a URL path template into static segments and ParamSpec items."""
-    template_segments = _split_path(path)
+    template_segments = split_path(path)
     compiled: list[str | ParamSpec] = []
 
     for index, segment in enumerate(template_segments):
@@ -1817,7 +1808,7 @@ def _compile_path_template(
             raise ValueError(msg)
         resolved_converter = converters.get(param_type) if converters is not None else None
         if resolved_converter is None:
-            resolved_converter = _GLOBAL_PATH_CONVERTERS.get(param_type)
+            resolved_converter = GLOBAL_PATH_CONVERTERS.get(param_type)
         if validate_converters and resolved_converter is None and param_type not in _SUPPORTED_PARAM_TYPES:
             msg = f"unsupported param type: {param_type}"
             raise ValueError(msg)
@@ -1843,7 +1834,7 @@ def _parse_param_segment(segment: str) -> tuple[str, str] | None:
         name, param_type = inner.split(":", 1)
         name = name.strip()
         param_type = param_type.strip()
-        if not param_type or _PARAM_TYPE_RE.fullmatch(param_type) is None:
+        if not param_type or PARAM_TYPE_RE.fullmatch(param_type) is None:
             msg = f"invalid param type: {param_type!r}"
             raise ValueError(msg)
     else:
@@ -1863,7 +1854,7 @@ def _extract_params_from_segments(
     converters: Mapping[str, PathParamConverter] | None = None,
 ) -> dict[str, Any]:
     """Extract and coerce typed path parameters from compiled path segments."""
-    path_segments = _split_path(path)
+    path_segments = split_path(path)
     params: dict[str, Any] = {}
     seg_index = 0
 
@@ -1887,7 +1878,7 @@ def _extract_params_from_segments(
             msg = "path does not match template"
             raise ValueError(msg)
 
-        params[segment.name] = _coerce_param(
+        params[segment.name] = coerce_param(
             segment.param_type,
             path_segments[seg_index],
             converter=segment.converter,
@@ -1933,7 +1924,7 @@ def _param_converter(
     if resolved is None and converters is not None:
         resolved = converters.get(norm_type)
     if resolved is None:
-        resolved = _GLOBAL_PATH_CONVERTERS.get(norm_type)
+        resolved = GLOBAL_PATH_CONVERTERS.get(norm_type)
     if resolved is not None:
         return functools.partial(_invoke_custom_converter, resolved)
     if norm_type in {"str", "string"}:
@@ -1952,7 +1943,7 @@ def _param_converter(
     raise ValueError(msg)
 
 
-def _compile_path_extractor(
+def compile_path_extractor(
     segments: tuple[str | ParamSpec, ...],
     *,
     converters: Mapping[str, PathParamConverter] | None = None,
@@ -2038,7 +2029,7 @@ def _compile_path_extractor(
     return extract
 
 
-def _coerce_param(
+def coerce_param(
     param_type: str,
     value: str,
     *,
@@ -2051,7 +2042,7 @@ def _coerce_param(
     if resolved is None and converters is not None:
         resolved = converters.get(norm_type)
     if resolved is None:
-        resolved = _GLOBAL_PATH_CONVERTERS.get(norm_type)
+        resolved = GLOBAL_PATH_CONVERTERS.get(norm_type)
     if resolved is not None:
         return _invoke_custom_converter(resolved, value)
     if norm_type in {"str", "string", "path"}:
@@ -2279,4 +2270,4 @@ def _specialize_bound_callable(
 
 
 if TYPE_CHECKING:
-    _ = _compile_path_extractor
+    _ = compile_path_extractor

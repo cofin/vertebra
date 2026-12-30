@@ -14,10 +14,7 @@ from vertebra.build.packaging import (
     OnefileResult,
     StandaloneBuilder,
 )
-from vertebra.build.packaging.standalone import (
-    _format_freethreaded_sdist_warning,
-    detect_freethreaded_sdist_packages,
-)
+from vertebra.build.packaging.standalone import detect_freethreaded_sdist_packages, format_freethreaded_sdist_warning
 from vertebra.build.tauri import TauriConfig, export_tauri_spa
 from vertebra.cli.errors import CLIError
 from vertebra.cli.theme import console
@@ -664,7 +661,7 @@ def _warn_freethreaded_sdist_packages(project_dir: Path, target: BuildTarget) ->
         return ()
     sdist_packages = detect_freethreaded_sdist_packages(project_dir, target)
     if sdist_packages:
-        console.warning(_format_freethreaded_sdist_warning(sdist_packages, target))
+        console.warning(format_freethreaded_sdist_warning(sdist_packages, target))
     return sdist_packages
 
 

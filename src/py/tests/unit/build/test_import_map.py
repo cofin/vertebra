@@ -9,7 +9,7 @@ from vertebra import __version__ as vertebra_version
 from vertebra.build import JsConfig
 from vertebra.build.import_map import (
     _CLIENT_SUBPATHS,
-    _FALLBACK_CLIENT_SUBPATHS,
+    FALLBACK_CLIENT_SUBPATHS,
     ImportMapGenerator,
     _resolve_client_version,
     load_client_subpaths,
@@ -157,7 +157,7 @@ def test_resolve_client_version_fallback_when_package_json_absent(
 ) -> None:
     """_resolve_client_version falls back to installed distribution metadata or vertebra.__version__."""
     missing = (tmp_path / "missing_a" / "package.json", tmp_path / "missing_b" / "package.json")
-    monkeypatch.setattr("vertebra.build.import_map._client_package_json_candidates", lambda: missing)
+    monkeypatch.setattr("vertebra.build.import_map.client_package_json_candidates", lambda: missing)
     monkeypatch.setattr("importlib.metadata.version", lambda _dist: "9.8.7")
     assert _resolve_client_version() == "9.8.7"
 
@@ -187,11 +187,11 @@ def test_client_subpaths_derived_dynamically_from_package_json(tmp_path: Path) -
 
 
 def test_fallback_client_subpaths_match_package_json_and_sync_csrf(tmp_path: Path) -> None:
-    """_FALLBACK_CLIENT_SUBPATHS stays synchronized with package.json exports including ./csrf."""
+    """FALLBACK_CLIENT_SUBPATHS stays synchronized with package.json exports including ./csrf."""
     ts_pkg = Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json"
     expected_subpaths = load_client_subpaths(ts_pkg)
-    assert ("./csrf", "./csrf.js", "./csrf.d.ts") in _FALLBACK_CLIENT_SUBPATHS
-    assert expected_subpaths == _FALLBACK_CLIENT_SUBPATHS
+    assert ("./csrf", "./csrf.js", "./csrf.d.ts") in FALLBACK_CLIENT_SUBPATHS
+    assert expected_subpaths == FALLBACK_CLIENT_SUBPATHS
 
     client_dir = ImportMapGenerator.sync_wheel_client(tmp_path)
     assert client_dir is not None

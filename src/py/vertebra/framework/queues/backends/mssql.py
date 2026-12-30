@@ -3,15 +3,12 @@
 from vertebra.db.adapters.mssql import AsyncMSSQLDriver, SyncMSSQLDriver
 from vertebra.db.adapters.mssql.config import MSSQLConfig
 from vertebra.db.adapters.mssql.queue import (
-    _INSERTED_ENTRY_COLUMNS,
+    INSERTED_ENTRY_COLUMNS,
     AsyncMSSQLQueueStore,
+    BaseMSSQLQueueStore,
     SyncMSSQLQueueStore,
-    _BaseMSSQLQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 
 __all__ = (
@@ -20,7 +17,7 @@ __all__ = (
     "MSSQLQueueBackend",
 )
 
-MSSQL_QUEUE_DDL = "\n".join(stmt.strip() for stmt in _BaseMSSQLQueueStore._schema_statements("vertebra_queue_jobs"))
+MSSQL_QUEUE_DDL = "\n".join(stmt.strip() for stmt in BaseMSSQLQueueStore._schema_statements("vertebra_queue_jobs"))
 
 CLAIM_MSSQL_JOBS_SQL = f"""
 WITH next_jobs AS (
@@ -40,13 +37,13 @@ SET status = 'claimed',
     attempt = CASE WHEN u.status = 'claimed' THEN u.attempt + 1 ELSE u.attempt END,
     cancel_requested = 0,
     updated_at_ms = @now_ms
-OUTPUT {_INSERTED_ENTRY_COLUMNS}
+OUTPUT {INSERTED_ENTRY_COLUMNS}
 FROM vertebra_queue_jobs u
 INNER JOIN next_jobs ON u.job_id = next_jobs.job_id;
 """
 
 
-class MSSQLQueueBackend(_SqlQueueBackendBase[AsyncMSSQLQueueStore, SyncMSSQLQueueStore]):
+class MSSQLQueueBackend(SqlQueueBackendBase[AsyncMSSQLQueueStore, SyncMSSQLQueueStore]):
     """SQL Server queue backend using UPDLOCK/READPAST/ROWLOCK over native stores."""
 
     __slots__ = ("_mssql_config",)

@@ -12,16 +12,6 @@ __all__ = (
     "ConversionReport",
     "DiagnosticSeverity",
     "FileConversionResult",
-    "_CustomClassInfo",
-    "_DTOClassInfo",
-    "_DTOConfigSpec",
-    "_DiagSpec",
-    "_ImportBinding",
-    "_ImportRule",
-    "_ModelClassInfo",
-    "_ModelFieldInfo",
-    "_SourceIndex",
-    "_TextEdit",
 )
 
 
@@ -106,7 +96,7 @@ class ConversionReport(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Per-file conversion results in deterministic path order."""
 
 
-class _TextEdit(msgspec.Struct, frozen=True, gc=False):
+class TextEdit(msgspec.Struct, frozen=True, gc=False):
     """Replacement span indexed by character offsets in the original source."""
 
     start: int
@@ -117,7 +107,7 @@ class _TextEdit(msgspec.Struct, frozen=True, gc=False):
     """Replacement text spliced into ``source[start:end]``."""
 
 
-class _ImportRule(msgspec.Struct, frozen=True, gc=False):
+class ImportRule(msgspec.Struct, frozen=True, gc=False):
     """Target Vertebra module and optional renamed symbol for a Litestar import."""
 
     module: str
@@ -126,7 +116,7 @@ class _ImportRule(msgspec.Struct, frozen=True, gc=False):
     """Replacement symbol name, or ``None`` when the symbol name is preserved."""
 
 
-class _DiagSpec(msgspec.Struct, frozen=True, gc=False):
+class DiagSpec(msgspec.Struct, frozen=True, gc=False):
     """Static diagnostic specification for an import, keyword argument, or construct."""
 
     code: str
@@ -139,7 +129,7 @@ class _DiagSpec(msgspec.Struct, frozen=True, gc=False):
     """Optional remediation suggestion."""
 
 
-class _ImportBinding(msgspec.Struct, frozen=True, gc=False):
+class ImportBinding(msgspec.Struct, frozen=True, gc=False):
     """Tracked local name imported from a Litestar or ecosystem module."""
 
     local_name: str
@@ -156,7 +146,7 @@ class _ImportBinding(msgspec.Struct, frozen=True, gc=False):
     """Mapped Vertebra symbol name when renamed."""
 
 
-class _DTOConfigSpec(msgspec.Struct, frozen=True, gc=False):
+class DTOConfigSpec(msgspec.Struct, frozen=True, gc=False):
     """Statically extracted ``DTOConfig`` options for a ``MsgspecDTO`` or ``DataclassDTO`` subclass."""
 
     exclude: tuple[str, ...] = ()
@@ -175,7 +165,7 @@ class _DTOConfigSpec(msgspec.Struct, frozen=True, gc=False):
     """Whether ``DTOConfig`` contained non-literal expressions."""
 
 
-class _ModelFieldInfo(msgspec.Struct, frozen=True, gc=False):
+class ModelFieldInfo(msgspec.Struct, frozen=True, gc=False):
     """Annotated field metadata extracted from a model class definition."""
 
     name: str
@@ -192,16 +182,16 @@ class _ModelFieldInfo(msgspec.Struct, frozen=True, gc=False):
     """Optional Litestar DTO mark (``'read-only'``, ``'write-only'``, ``'private'``)."""
 
 
-class _ModelClassInfo(msgspec.Struct, frozen=True, gc=False):
+class ModelClassInfo(msgspec.Struct, frozen=True, gc=False):
     """Class fields discovered on a local model definition."""
 
     name: str
     """Class identifier."""
-    fields: tuple[_ModelFieldInfo, ...] = ()
+    fields: tuple[ModelFieldInfo, ...] = ()
     """Ordered annotated fields."""
 
 
-class _DTOClassInfo(msgspec.Struct, frozen=True):
+class DTOClassInfo(msgspec.Struct, frozen=True):
     """Metadata for a ``MsgspecDTO`` or ``DataclassDTO`` subclass."""
 
     name: str
@@ -210,7 +200,7 @@ class _DTOClassInfo(msgspec.Struct, frozen=True):
     """Original DTO base class (``'MsgspecDTO'`` or ``'DataclassDTO'``)."""
     model_name: str | None
     """Wrapped model class name when subscripted."""
-    config: _DTOConfigSpec
+    config: DTOConfigSpec
     """Extracted ``DTOConfig`` settings."""
     node: ast.ClassDef
     """Class definition AST node."""
@@ -218,7 +208,7 @@ class _DTOClassInfo(msgspec.Struct, frozen=True):
     """Optional ``config = DTOConfig(...)`` statement inside the class body."""
 
 
-class _CustomClassInfo(msgspec.Struct, frozen=True):
+class CustomClassInfo(msgspec.Struct, frozen=True):
     """Metadata for a local ``Request`` or ``Response`` subclass."""
 
     name: str
@@ -233,7 +223,7 @@ class _CustomClassInfo(msgspec.Struct, frozen=True):
     """Whether the subclass overrides methods needing manual review."""
 
 
-class _SourceIndex:
+class SourceIndex:
     """UTF-8 byte-column to Python character-offset mapper for a source string."""
 
     __slots__ = ("_line_bytes", "_line_starts", "_lines", "_source")

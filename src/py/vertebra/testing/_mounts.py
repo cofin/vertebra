@@ -12,7 +12,6 @@ from typing import Any, Literal, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response, Router
-from vertebra._vertebra import normalize_request_path as _normalize_request_path
 from vertebra.framework.app import Vertebra
 from vertebra.server.dispatch.batch import split_mount_prefix_as_sent
 from vertebra.server.mounts.spec import resolve_mount_target
@@ -20,13 +19,11 @@ from vertebra.server.protocols.asgi.queues import AsgiReceive, AsgiSend
 from vertebra.server.protocols.asgi.runner import AsgiLifespan
 from vertebra.server.protocols.detect import detect_interface
 from vertebra.server.protocols.wsgi.adapter import WsgiAdapter
-from vertebra.server.responses import _to_str_header_pairs
+from vertebra.server.responses.media import to_str_header_pairs
 
 __all__ = (
     "CompiledTestMount",
     "MountLifespanManager",
-    "_normalize_request_path",
-    "_split_matched_prefix",
     "compile_test_mounts",
     "dispatch_http_mount",
     "parse_server_tuple",
@@ -37,7 +34,7 @@ type MountProtocol = Literal["vertebra", "asgi", "wsgi", "rsgi"]
 type MountHttpResult = tuple[int, list[tuple[str, str]], bytes, list[bytes] | None]
 
 
-def _split_matched_prefix(normalized_path: str, matched_prefix_len: int) -> tuple[str, str]:
+def split_matched_prefix(normalized_path: str, matched_prefix_len: int) -> tuple[str, str]:
     """Split ``normalized_path`` at ``matched_prefix_len`` UTF-8 bytes into ``(concrete_prefix, child_path)``."""
     if matched_prefix_len <= 0:
         return "", normalized_path or "/"
@@ -58,7 +55,7 @@ class CompiledTestMount(msgspec.Struct, frozen=True):
     child_router: Router | None = None
 
 
-def _build_mount_router(mounts: Sequence[CompiledTestMount]) -> Router:
+def build_mount_router(mounts: Sequence[CompiledTestMount]) -> Router:
     """Build a PyO3 ``Router`` registering every mount prefix by sequence index."""
     router = Router()
     for mount_idx, mount in enumerate(mounts):
@@ -75,7 +72,7 @@ def _compile_mount_router(prefixes: tuple[str, ...]) -> Router:
     return router
 
 
-def _normalize_mount_prefix(prefix: str) -> str:
+def normalize_mount_prefix(prefix: str) -> str:
     """Normalize a mount prefix to ``""`` for root or ``"/segment"`` without a trailing slash."""
     cleaned = prefix.strip()
     if not cleaned or cleaned == "/":
@@ -85,7 +82,7 @@ def _normalize_mount_prefix(prefix: str) -> str:
     return cleaned.rstrip("/")
 
 
-def _mount_cache_key(prefix: str, raw_target: Any) -> tuple[str, Any]:
+def mount_cache_key(prefix: str, raw_target: Any) -> tuple[str, Any]:
     """Return the stable cache key for a mount entry before lazy target resolution."""
     if isinstance(raw_target, str):
         return (prefix, raw_target)
@@ -121,8 +118,8 @@ def compile_test_mounts(
     """
     compiled: list[CompiledTestMount] = []
     for raw_prefix, raw_target, raw_protocol in app.mounts:
-        prefix = _normalize_mount_prefix(raw_prefix)
-        cache_key = _mount_cache_key(prefix, raw_target)
+        prefix = normalize_mount_prefix(raw_prefix)
+        cache_key = mount_cache_key(prefix, raw_target)
         prior = existing_mounts.get(cache_key) if existing_mounts is not None else None
         if prior is not None:
             target = prior.target
@@ -172,7 +169,7 @@ def compile_test_mounts(
             protocol=resolved_protocol,
             lifespan_state=lifespan_state,
             children=children,
-            child_router=_build_mount_router(children) if children else None,
+            child_router=build_mount_router(children) if children else None,
         )
         if _cache_out is not None:
             _cache_out[cache_key] = entry
@@ -293,7 +290,7 @@ def _error_response_tuple() -> MountHttpResult:
     return 500, [("content-type", "text/plain")], b"Internal Server Error", None
 
 
-def _dispatch_wsgi_mount(
+def dispatch_wsgi_mount(
     mount: CompiledTestMount,
     request: Request,
     *,
@@ -325,7 +322,7 @@ def _dispatch_wsgi_mount(
         if raise_server_exceptions:
             raise
         return _error_response_tuple()
-    return response.status, _to_str_header_pairs(response.headers), bytes(response.body), None
+    return response.status, to_str_header_pairs(response.headers), bytes(response.body), None
 
 
 async def dispatch_http_mount(
@@ -361,7 +358,7 @@ async def dispatch_http_mount(
     """
     concrete_prefix = mount.prefix if matched_prefix is None else matched_prefix
     if mount.protocol == "wsgi":
-        return _dispatch_wsgi_mount(
+        return dispatch_wsgi_mount(
             mount,
             request,
             scheme=scheme,
@@ -439,7 +436,7 @@ async def dispatch_http_mount(
                 body_bytes = file_bytes[start:end]
             else:
                 body_bytes = file_bytes
-        return rsgi_response.status, _to_str_header_pairs(rsgi_response.headers), body_bytes, None
+        return rsgi_response.status, to_str_header_pairs(rsgi_response.headers), body_bytes, None
 
     msg = f"Unsupported HTTP mount protocol {mount.protocol!r} for prefix {mount.prefix or '/'!r}"
     raise ValueError(msg)

@@ -16,12 +16,8 @@ from vertebra.extensions.sqlspec.adapters.datafusion.data_dictionary import (
     DataFusionAsyncDataDictionary,
     DataFusionSyncDataDictionary,
 )
-from vertebra.extensions.sqlspec.driver import (
-    BaseAsyncDriver,
-    BaseSyncDriver,
-    _DriverAsyncCursorContext,
-    _DriverSyncCursorContext,
-)
+from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver
+from vertebra.extensions.sqlspec.driver.contexts import DriverAsyncCursorContext, DriverSyncCursorContext
 from vertebra.utils.concurrency import run_sync
 
 if TYPE_CHECKING:
@@ -129,7 +125,7 @@ class DataFusionSyncDriver(_DataFusionDriverMixin, BaseSyncDriver):
     def with_cursor(self, connection: Any) -> AbstractContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionSyncCursor`."""
         if callable(getattr(connection, "cursor", None)):
-            return _DriverSyncCursorContext(connection)
+            return DriverSyncCursorContext(connection)
         return _DataFusionSyncCursorContext(connection)
 
     def select_to_arrow(
@@ -218,7 +214,7 @@ class DataFusionAsyncDriver(_DataFusionDriverMixin, BaseAsyncDriver):
     def with_cursor(self, connection: Any) -> AbstractAsyncContextManager[Any]:
         """Delegate to `connection.cursor()` when present, otherwise yield `_DataFusionAsyncCursor`."""
         if callable(getattr(connection, "cursor", None)):
-            return _DriverAsyncCursorContext(connection)
+            return DriverAsyncCursorContext(connection)
         return _DataFusionAsyncCursorContext(connection)
 
     async def select_to_arrow(

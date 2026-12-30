@@ -20,6 +20,7 @@ from vertebra.extensions.alchemy.storage import ObjectStoreBackend
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
 from vertebra.framework.exceptions import (
+    AsyncErrorStub,
     ConflictException,
     HTTPException,
     NotFoundException,
@@ -39,11 +40,11 @@ from vertebra.framework.problem_details import (
 from vertebra.framework.queues.base import TaskEnvelope
 from vertebra.framework.queues.runner import _invoke_backend_heartbeat
 from vertebra.framework.security import PermissionDeniedError
-from vertebra.framework.security.guards import _GuardPlan
+from vertebra.framework.security.guards import GuardPlan
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses as _responses_mod
 from vertebra.server.dispatch import handlers as _handler_spec
-from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, compile_flattened_mount_spec
+from vertebra.server.dispatch.batch import compile_flattened_mount_spec, compile_worker_middleware_pipeline
 from vertebra.server.dispatch.exceptions import (
     _DIRECT_COERCER_CACHE,
     _PREPARED_COERCERS,
@@ -66,8 +67,7 @@ from vertebra.server.dispatch.exceptions import (
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.mounts.runners import MountedAppRunner
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin
-from vertebra.server.responses import _AsyncErrorStub, _coerce_response, _format_default_native_error
-from vertebra.server.responses.coercion import _coerce_middleware_response
+from vertebra.server.responses.coercion import coerce_middleware_response, coerce_response, format_default_native_error
 from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.serializers import decode_json
 
@@ -862,7 +862,7 @@ async def test_async_error_stub_logs_method_path_and_request_id(
 ) -> None:
     """_AsyncErrorStub carries method, path, and request_id directly on the async error path."""
     logger = logging.getLogger(f"{_TEST_LOGGER_NAME}.async_stub")
-    stub = _AsyncErrorStub(request_id=303, method="PATCH", path="/orders/303")
+    stub = AsyncErrorStub(request_id=303, method="PATCH", path="/orders/303")
     exc = _raised_error(RuntimeError("stub boom"))
 
     with caplog.at_level(logging.DEBUG, logger=logger.name):
@@ -896,14 +896,14 @@ async def test_async_error_stub_logs_method_path_and_request_id(
         pytest.param(lambda: RuntimeError("unexpected crash"), "PUT", "/crash", True, id="generic-exception"),
     ],
 )
-def test_format_default_native_error_matches_handle_exception_sync(
+def testformat_default_native_error_matches_handle_exception_sync(
     exc_factory: Any,
     method: str,
     path: str,
     expect_error_log: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """_format_default_native_error produces identical responses and logging to handle_exception_sync."""
+    """format_default_native_error produces identical responses and logging to handle_exception_sync."""
     req = _make_request(method=method, path=path, request_id=404)
     exc_a = _raised_error(exc_factory())
     exc_b = _raised_error(exc_factory())
@@ -912,7 +912,7 @@ def test_format_default_native_error_matches_handle_exception_sync(
         expected = handle_exception_sync(exc_a, req, ExceptionDispatchContext())
         expected_records = [r for r in caplog.records if r.name == "vertebra.server.exceptions"]
         caplog.clear()
-        actual = _format_default_native_error(exc_b, req.request_id, method, path)
+        actual = format_default_native_error(exc_b, req.request_id, method, path)
         actual_records = [r for r in caplog.records if r.name == "vertebra.server.exceptions"]
 
     assert actual.status == expected.status
@@ -944,7 +944,7 @@ def test_normalize_validation_error_placeholder_stub_detail(
     expected_detail: str,
 ) -> None:
     """_normalize_validation_error omits method/path from detail when given placeholder '-' metadata."""
-    stub = _AsyncErrorStub(request_id=505, method=method, path=path)
+    stub = AsyncErrorStub(request_id=505, method=method, path=path)
     normalized = _normalize_validation_error(ParamValidationError("bad input"), {}, request=stub)
     assert isinstance(normalized, ValidationException)
     assert normalized.detail == expected_detail
@@ -1283,17 +1283,17 @@ async def test_prepared_middleware_partials_skip_inspection_and_do_not_retain_re
     bag_ref = weakref.ref(bag)
     req = _make_request(path="/partial-mw", request_id=820)
     ctx = ExceptionDispatchContext(exception_handlers={ConflictException: lambda r, e: {"ok": False}})
-    coercer = functools.partial(_coerce_middleware_response, type_encoders=None, background_tasks=bag)
+    coercer = functools.partial(coerce_middleware_response, type_encoders=None, background_tasks=bag)
     nested_coercer = functools.partial(coercer, type_encoders=None)
 
     if use_async:
         resp_one = await handle_exception_async(ConflictException("m1"), req, ctx, coerce_response=coercer)
         resp_two = await handle_exception_async(ConflictException("m2"), req, ctx, coerce_response=nested_coercer)
-        resp_core = await handle_exception_async(ConflictException("m3"), req, ctx, coerce_response=_coerce_response)
+        resp_core = await handle_exception_async(ConflictException("m3"), req, ctx, coerce_response=coerce_response)
     else:
         resp_one = handle_exception_sync(ConflictException("m1"), req, ctx, coerce_response=coercer)
         resp_two = handle_exception_sync(ConflictException("m2"), req, ctx, coerce_response=nested_coercer)
-        resp_core = handle_exception_sync(ConflictException("m3"), req, ctx, coerce_response=_coerce_response)
+        resp_core = handle_exception_sync(ConflictException("m3"), req, ctx, coerce_response=coerce_response)
 
     for resp in (resp_one, resp_two, resp_core):
         assert resp.status == 409
@@ -1496,7 +1496,7 @@ async def test_mixed_batch_and_mounted_child_statuses_dispatch_without_inspectio
             child_specs[hid] = compile_handler_spec(handler)
             path_to_hid[full_path] = hid
 
-    worker_pipeline = _compile_worker_middleware_pipeline((), child_specs, ExceptionDispatchContext(), None)
+    worker_pipeline = compile_worker_middleware_pipeline((), child_specs, ExceptionDispatchContext(), None)
     mounted_runner = MountedAppRunner(
         child,
         prefix="/child",
@@ -1555,8 +1555,8 @@ async def test_mixed_batch_and_mounted_child_statuses_dispatch_without_inspectio
 
 async def test_hot_path_signature_caches_and_guard_plan_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     """Queue heartbeats, alchemy async readers, and object-store CAS cache signatures; dead _GuardPlan fields are gone."""
-    assert "security_ctx_di_key" not in _GuardPlan.__struct_fields__
-    assert "principal_di_key" not in _GuardPlan.__struct_fields__
+    assert "security_ctx_di_key" not in GuardPlan.__struct_fields__
+    assert "principal_di_key" not in GuardPlan.__struct_fields__
 
     class _TaskIdsBackend:
         def __init__(self) -> None:
@@ -1867,5 +1867,5 @@ async def test_observe_native_coro_reports_400_on_msgspec_validation_error() -> 
     hook = mark_observation_before_send(_Recorder())
     req = Request.from_parts("POST", "/items", request_id=404)
     with pytest.raises(msgspec.ValidationError, match="bad payload"):
-        await _responses_mod.coercion._observe_native_coro(_invalid(), req, 200, (hook,))
+        await _responses_mod.coercion.observe_native_coro(_invalid(), req, 200, (hook,))
     assert observed == [400]

@@ -70,7 +70,7 @@ class _ThreadEncoderPool(threading.local):
         self.msgpack_encoders = {}
 
 
-_THREAD_ENCODER_POOL: Final[_ThreadEncoderPool] = _ThreadEncoderPool()
+THREAD_ENCODER_POOL: Final[_ThreadEncoderPool] = _ThreadEncoderPool()
 
 
 def get_thread_json_encoder(
@@ -81,7 +81,7 @@ def get_thread_json_encoder(
     order: EncoderOrder = None,
 ) -> msgspec.json.Encoder:
     """Return a thread-local msgspec JSON encoder for the requested configuration."""
-    pool = _THREAD_ENCODER_POOL.json_encoders
+    pool = THREAD_ENCODER_POOL.json_encoders
     key: tuple[Any, Any, str, EncoderOrder] = (enc_hook, decimal_format, uuid_format, order)
     try:
         encoder = pool.get(key)
@@ -113,7 +113,7 @@ def get_thread_msgpack_encoder(
     uuid_format: MsgPackUuidFormat = "canonical",
 ) -> msgspec.msgpack.Encoder:
     """Return a thread-local msgspec MsgPack encoder for the requested configuration."""
-    pool = _THREAD_ENCODER_POOL.msgpack_encoders
+    pool = THREAD_ENCODER_POOL.msgpack_encoders
     key: tuple[Any, Any, str] = (enc_hook, decimal_format, uuid_format)
     try:
         encoder = pool.get(key)

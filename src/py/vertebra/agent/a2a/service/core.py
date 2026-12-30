@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import msgspec
 
-from vertebra.agent.a2a import config as _a2a_config
-from vertebra.agent.a2a import push as _a2a_push
+from vertebra.agent.a2a import config as a2a_config
+from vertebra.agent.a2a import push as a2a_push
 from vertebra.agent.a2a.models import (
     TERMINAL_A2A_STATES,
     A2APushConfigPage,
@@ -134,9 +134,9 @@ class A2AService(StreamHostMixin):
 
     def __init__(
         self,
-        config: _a2a_config.A2AConfig | None = None,
+        config: a2a_config.A2AConfig | None = None,
         task_store: A2ATaskStore | None = None,
-        push_dispatcher: _a2a_push.PushNotificationDispatcher | None = None,
+        push_dispatcher: a2a_push.PushNotificationDispatcher | None = None,
         stream_broker: SseStreamBroker | None = None,
         telemetry: AgentTelemetryRecorder | None = None,
         executor: A2AExecutorCallable | None = None,
@@ -148,7 +148,7 @@ class A2AService(StreamHostMixin):
         a2ui_accept_inline_catalogs: bool = False,
         a2ui_required: bool = False,
     ) -> None:
-        self.config = config if config is not None else _a2a_config.A2AConfig()
+        self.config = config if config is not None else a2a_config.A2AConfig()
         self._owned_sync_cache = None
         self._owned_task_store: CacheA2ATaskStore | None = None
         self._owns_push_dispatcher = False
@@ -177,7 +177,7 @@ class A2AService(StreamHostMixin):
         if resolved_push is None:
             if self.config.cache_url is not None:
                 sync_cache = self._ensure_owned_sync_cache(self.config.cache_url)
-                resolved_push = _a2a_push.PushNotificationDispatcher(
+                resolved_push = a2a_push.PushNotificationDispatcher(
                     allow_insecure_webhooks=self.config.allow_insecure_webhooks,
                     store=sync_cache,
                     key_prefix="vtb:a2a:push:",
@@ -185,11 +185,11 @@ class A2AService(StreamHostMixin):
                 )
                 self._owns_push_dispatcher = True
             else:
-                resolved_push = _a2a_push.PushNotificationDispatcher(
+                resolved_push = a2a_push.PushNotificationDispatcher(
                     allow_insecure_webhooks=self.config.allow_insecure_webhooks,
                 )
         self._built_push_dispatcher = push_dispatcher is None and self.config.push_dispatcher is None
-        self.push_dispatcher: _a2a_push.PushNotificationDispatcher = resolved_push
+        self.push_dispatcher: a2a_push.PushNotificationDispatcher = resolved_push
 
         resolved_broker = stream_broker if stream_broker is not None else self.config.stream_broker
         if resolved_broker is None:

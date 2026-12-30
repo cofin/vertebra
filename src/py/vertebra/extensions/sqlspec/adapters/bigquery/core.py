@@ -39,12 +39,7 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryCore
 from vertebra.db.arrow import ArrowCursor
-from vertebra.extensions.sqlspec.driver._helpers import (
-    parse_utc_timestamp as _parse_utc_timestamp,
-)
-from vertebra.extensions.sqlspec.driver._helpers import (
-    positive_int_or_none as _positive_int_or_none,
-)
+from vertebra.extensions.sqlspec.driver import helpers as driver_helpers
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
@@ -184,7 +179,7 @@ def is_compound_googlesql_script(sql: str) -> bool:
 def positive_int_or_none(value: Any, key: str) -> int | None:
     """Validate optional positive integer configuration values cleanly."""
     try:
-        return _positive_int_or_none(value, key)
+        return driver_helpers.positive_int_or_none(value, key)
     except ValueError as exc:
         msg = f"BigQuery option '{key}' must be a positive integer"
         raise ImproperConfigurationError(msg) from exc
@@ -350,7 +345,7 @@ def parse_utc_timestamp(value: Any) -> datetime:
     if value is None:
         return datetime.now(UTC)
     try:
-        return _parse_utc_timestamp(value)
+        return driver_helpers.parse_utc_timestamp(value)
     except TypeError as exc:
         msg = f"Unsupported BigQuery timestamp value: {value!r}"
         raise DataError(msg) from exc

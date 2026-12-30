@@ -26,18 +26,18 @@ from vertebra.extensions.sqlspec.provider import (
     BrokerRPCRequest,
     BrokerRPCResponse,
     SQLSpecSyncProvider,
-    _unlink_arrow_shm,
+    unlink_arrow_shm,
 )
 from vertebra.extensions.sqlspec.proxy._common import (
-    _RAW_ROWS,
-    _TUPLE_ROWS,
-    _BaseProxyDriverMixin,
-    _BaseProxySessionContext,
-    _detect_transport_mode,
-    _Projection,
-    _unwrap_typed_value,
+    RAW_ROWS,
+    TUPLE_ROWS,
+    BaseProxyDriverMixin,
+    BaseProxySessionContext,
+    Projection,
+    detect_transport_mode,
+    unwrap_typed_value,
 )
-from vertebra.extensions.sqlspec.proxy.streaming import _BrokerChunkSyncRowSource
+from vertebra.extensions.sqlspec.proxy.streaming import BrokerChunkSyncRowSource
 from vertebra.utils.serializers import encode_msgpack_bytes
 
 if TYPE_CHECKING:
@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 __all__ = ("ProxySyncDriver", "ProxySyncSessionContext")
 
 
-class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
+class ProxySyncDriver(BaseProxyDriverMixin, SyncProjection):
     """Synchronous SQLSpec proxy driver executing queries through SQLSpecSyncProvider and SHM leases.
 
     Struct projections trust the database column types. They call the struct constructor
@@ -213,7 +213,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             resp = self._send_rpc(request)
             self._raise_for_error(resp)
             if returns_rows or resp.rows or resp.columns or resp.is_arrow_shm:
-                rows, columns = self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
+                rows, columns = self._read_projection(resp, RAW_ROWS if mode == "raw" else TUPLE_ROWS)
                 return self._build_select_execution_result(cursor, rows, columns)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
@@ -234,7 +234,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
 
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> SyncRowStream[dict[str, Any]]:
         """Return a chunked RPC row stream backed by stream_open, stream_fetch, and stream_close."""
-        return SyncRowStream(_BrokerChunkSyncRowSource(self, statement, chunk_size))
+        return SyncRowStream(BrokerChunkSyncRowSource(self, statement, chunk_size))
 
     def handle_database_exceptions(self) -> BaseSyncExceptionHandler:
         """Return sync exception handler for proxy driver operations."""
@@ -386,7 +386,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             if auto_acquired and not self._context_entered and not self._in_tx:
                 self.release_lease()
 
-    def _read_projection(self, resp: BrokerRPCResponse, projection: _Projection) -> Any:
+    def _read_projection(self, resp: BrokerRPCResponse, projection: Projection) -> Any:
         if not resp.is_arrow_shm:
             return projection.inline(resp)
         try:
@@ -397,16 +397,16 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
     def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], list[str]]:
         self._check_open()
         with self._operation_lease():
-            binds = self._coerce_rpc_params(_unwrap_typed_value(params))
+            binds = self._coerce_rpc_params(unwrap_typed_value(params))
             resp = self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
             self._raise_for_error(resp)
-            rows, columns = self._read_projection(resp, _TUPLE_ROWS)
+            rows, columns = self._read_projection(resp, TUPLE_ROWS)
             return rows, columns
 
     def _rpc_cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, None]:
         self._check_open()
         with self._operation_lease():
-            binds = self._coerce_rpc_params(_unwrap_typed_value(params))
+            binds = self._coerce_rpc_params(unwrap_typed_value(params))
             resp = self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
             self._raise_for_error(resp)
             return resp.rowcount, None
@@ -429,7 +429,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
                 return result
             return wire_response(result.get_data() if result.data else [], return_format, status)
         response: RawJsonResponse | RawMsgPackResponse = self._project_statement(
-            statement, parameters, statement_config, kwargs, _Projection(format=return_format, status=status)
+            statement, parameters, statement_config, kwargs, Projection(format=return_format, status=status)
         )
         return response
 
@@ -450,7 +450,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             result = self.execute(statement, *parameters, statement_config=config, json_decode_mode=mode, **kwargs)
             return hydrate_result(result, schema_type, one=one, optional=optional)
         return self._project_statement(
-            statement, parameters, config, kwargs, _Projection(schema_type=schema_type, one=one, optional=optional)
+            statement, parameters, config, kwargs, Projection(schema_type=schema_type, one=one, optional=optional)
         )
 
     def _project_statement(
@@ -459,7 +459,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
         parameters: tuple[Any, ...],
         config: StatementConfig | None,
         kwargs: dict[str, Any],
-        projection: _Projection,
+        projection: Projection,
     ) -> Any:
         self._check_open()
         with self._operation_lease():
@@ -482,7 +482,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
             )
             self._raise_for_error(resp)
             if is_query or resp.rows or resp.columns or resp.is_arrow_shm:
-                rows, columns = self._read_projection(resp, _TUPLE_ROWS)
+                rows, columns = self._read_projection(resp, TUPLE_ROWS)
                 exec_result = self._build_select_execution_result(self, rows, columns)
             else:
                 exec_result = self.create_execution_result(self, rowcount_override=int(resp.rowcount))
@@ -503,7 +503,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
         """Dispatch a BrokerRPCRequest over the configured provider or raw transport."""
         mode = self._transport_mode
         if mode is None:
-            mode = _detect_transport_mode(self._transport_fn)
+            mode = detect_transport_mode(self._transport_fn)
             self._transport_mode = mode
         res = self._transport_fn(encode_msgpack_bytes(request)) if mode == "raw" else self._transport_fn(request)
         return self._decode_rpc_frame(res, record_last=record_last)
@@ -523,7 +523,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
                 record_last=False,
             )
         finally:
-            _unlink_arrow_shm(shm_name)
+            unlink_arrow_shm(shm_name)
 
     def _acquire_broker_lease(self) -> Any:
         """Acquire a lease from self.broker via shared lease helpers unless shared with provider."""
@@ -551,7 +551,7 @@ class ProxySyncDriver(_BaseProxyDriverMixin, SyncProjection):
         )
 
 
-class ProxySyncSessionContext(_BaseProxySessionContext[ProxySyncDriver]):
+class ProxySyncSessionContext(BaseProxySessionContext[ProxySyncDriver]):
     """Synchronous session context manager yielding a lease-pinned ProxySyncDriver."""
 
     __slots__ = ()

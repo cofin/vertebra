@@ -12,10 +12,7 @@ from vertebra.db.driver import (
     OperationalError,
     SerializationFailure,
 )
-from vertebra.db.driver.change_stream import (
-    _AsyncMemoryCASCheckpointStore,
-    _BaseChangeStreamSource,
-)
+from vertebra.db.driver.change_stream import AsyncMemoryCASCheckpointStore, BaseChangeStreamSource
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 from vertebra.utils.text import validate_identifier
@@ -217,7 +214,7 @@ class PostgresCheckpointStore(Protocol):
         ...
 
 
-class MemoryPostgresCheckpointStore(_AsyncMemoryCASCheckpointStore[IdentityKey, PostgresCheckpoint]):
+class MemoryPostgresCheckpointStore(AsyncMemoryCASCheckpointStore[IdentityKey, PostgresCheckpoint]):
     """In-memory optimistic CAS checkpoint store enforcing single-writer fencing."""
 
     __slots__ = ()
@@ -434,7 +431,7 @@ class SQLPostgresCheckpointStore:
         return int(row[0])
 
 
-class AsyncPostgresChangeStreamSource(_BaseChangeStreamSource["PostgresReplicationDriver"], AsyncChangeSource):
+class AsyncPostgresChangeStreamSource(BaseChangeStreamSource["PostgresReplicationDriver"], AsyncChangeSource):
     """Durable PostgreSQL logical replication change source backed by ChangeFeed.
 
     Guarantees save-before-wire-ack semantics using single-flight shielded

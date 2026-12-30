@@ -29,14 +29,14 @@ from vertebra.framework.app import Vertebra
 from vertebra.framework.middleware import NextHandler
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.server import responses
-from vertebra.server.dispatch.batch import _compile_worker_middleware_pipeline, _run_worker_middleware_request
+from vertebra.server.dispatch.batch import compile_worker_middleware_pipeline, run_worker_middleware_request
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.mounts import middleware as _mount_pipeline
 from vertebra.server.mounts.middleware import MiddlewareMountRunner, _StreamHolder
 from vertebra.server.mounts.runners import MountedAppRunner
-from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.mounts.spec import AsgiMountRunner
 from vertebra.server.protocols.asgi.queues import DEFAULT_STREAM_HIGH_WATERMARK
 from vertebra.server.protocols.asgi.runner import AsgiRunner
 from vertebra.server.protocols.rsgi import RsgiAdapter
@@ -135,7 +135,7 @@ async def add_root_header(request: Request, call_next: NextHandler) -> Response:
 def _inner(kind: str, app: AsgiApp, pool: EventLoopPool) -> Any:
     """Build the ASGI mount runner the worker would hold for ``app`` at ``/api``."""
     if kind == "sharded":
-        return _AsgiMountRunner(app, pool, mount_prefix="/api")
+        return AsgiMountRunner(app, pool, mount_prefix="/api")
     return AsgiRunner(app, loop=pool.primary_loop, mount_prefix="/api")
 
 
@@ -1334,14 +1334,14 @@ async def test_worker_middleware_stream_wrapping_and_abandoned_generator_cleanup
         resp.append_header("x-outer", "outer-ok")
         return resp
 
-    pipeline = _compile_worker_middleware_pipeline(
+    pipeline = compile_worker_middleware_pipeline(
         [mw_outer, mw_inner],
         compiled,
         ExceptionDispatchContext(),
         None,
     )
     req = Request.from_parts("GET", "/events", handler_id=hid, request_id=812)
-    await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+    await run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
 
     if mode == "short-circuit-body":
         assert frames == []
@@ -1498,9 +1498,9 @@ async def test_worker_middleware_empty_2xx_replacement_is_not_treated_as_stream_
         _ = await call_next(request)
         return Response(empty_status, b"", [("x-replaced", "empty")], request.request_id)
 
-    pipeline = _compile_worker_middleware_pipeline([replace_empty], compiled, ExceptionDispatchContext(), None)
+    pipeline = compile_worker_middleware_pipeline([replace_empty], compiled, ExceptionDispatchContext(), None)
     req = Request.from_parts("GET", "/events", handler_id=hid, request_id=915)
-    await _run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
+    await run_worker_middleware_request(pipeline, req, ExceptionDispatchContext(), submitted.append)
 
     assert closed is True
     assert frames == []
@@ -1545,7 +1545,7 @@ async def test_dispatch_stream_topic_subscription_applies_before_send_direct_hea
     sub = TopicSubscription("updates")
     req = Request.from_parts("GET", "/topic", request_id=444)
     ctx = ExceptionDispatchContext(before_send=(hook,))
-    res = streaming_mod._dispatch_stream(
+    res = streaming_mod.dispatch_stream(
         (201, [("x-initial", "yes")], sub),
         444,
         lambda _resp: None,

@@ -7,13 +7,7 @@ if TYPE_CHECKING:
 
     from vertebra._vertebra import Request
 
-__all__ = (
-    "MCPSurfaceMiddleware",
-    "_decode_request_raw_path",
-    "_forwarded_hop",
-    "_matches_excluded_path",
-    "_normalize_exclude_patterns",
-)
+__all__ = ("MCPSurfaceMiddleware",)
 
 
 class MCPSurfaceMiddleware:
@@ -112,10 +106,10 @@ type _AsgiScope = MutableMapping[str, Any]
 type _AsgiReceive = Callable[[], Awaitable[MutableMapping[str, Any]]]
 type _AsgiSend = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 type _AsgiApp = Callable[[_AsgiScope, _AsgiReceive, _AsgiSend], Awaitable[None]]
-type _NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
+type NormalizedExcludePatterns = tuple[frozenset[str], tuple[str, ...]]
 
 
-def _normalize_exclude_patterns(patterns: "Iterable[str]") -> _NormalizedExcludePatterns:
+def normalize_exclude_patterns(patterns: "Iterable[str]") -> NormalizedExcludePatterns:
     """Pre-normalize exact and ``*``-wildcard exclude paths into an O(1) lookup set and prefix tuple."""
     exact: set[str] = set()
     prefixes: list[str] = []
@@ -127,7 +121,7 @@ def _normalize_exclude_patterns(patterns: "Iterable[str]") -> _NormalizedExclude
     return frozenset(exact), tuple(dict.fromkeys(prefixes))
 
 
-def _matches_excluded_path(path: str, patterns: _NormalizedExcludePatterns) -> bool:
+def matches_excluded_path(path: str, patterns: NormalizedExcludePatterns) -> bool:
     """Return True when normalized ``path`` matches a pre-normalized exact path or ``*`` prefix."""
     exact, prefixes = patterns
     if not path or (not exact and not prefixes):
@@ -158,7 +152,7 @@ def _normalize_request_path(path: str) -> str:
     return f"{joined}/" if trailing_slash else joined
 
 
-def _decode_request_raw_path(request: "Request") -> str | None:
+def decode_request_raw_path(request: "Request") -> str | None:
     """Extract ASCII ``raw_path`` from a native ``Request``, falling back to ``None`` if non-ASCII."""
     try:
         return request.raw_path.decode("ascii")
@@ -166,7 +160,7 @@ def _decode_request_raw_path(request: "Request") -> str | None:
         return None
 
 
-def _forwarded_hop(field_lines: list[str], trusted_hops: int) -> str | None:
+def forwarded_hop(field_lines: list[str], trusted_hops: int) -> str | None:
     """Return the hop ``trusted_hops`` from the right of a forwarded-for field, or None when it has too few.
 
     Repeated field lines are read as one comma-separated list and empty

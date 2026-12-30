@@ -34,6 +34,7 @@ from vertebra._vertebra import (
     Request,
     RequestBatch,
     RequestBatchIterator,
+    RequestTask,
     Response,
     RouteMatchResult,
     Router,
@@ -43,10 +44,8 @@ from vertebra._vertebra import (
     TaskPanicError,
     WsgiEnviron,
     WsgiEnvironIterator,
-    _active_request_tasks,
-    _RequestTask,
-    _set_stream_sink,
-    _WsgiStartResponse,
+    WsgiStartResponse,
+    active_request_tasks,
     cancel_request_sleep,
     discovery_withdraw,
     drive_asgi_batch,
@@ -59,6 +58,7 @@ from vertebra._vertebra import (
     max_stream_frame_payload,
     normalize_request_path,
     prepare_request_sleep,
+    set_stream_sink,
     submit_batch_raw,
     submit_stream_frame,
 )
@@ -225,7 +225,7 @@ def test_submit_stream_frame_rejects_missing_streaming_flag(invalid_flags: int) 
 def test_submit_stream_frame_missing_sink_raises_runtime_error() -> None:
     """Verify submit_stream_frame raises RuntimeError when no stream sink is registered."""
     init_transport()
-    _set_stream_sink(None)
+    set_stream_sink(None)
     with pytest.raises(RuntimeError, match="stream"):
         submit_stream_frame(
             1,
@@ -283,7 +283,7 @@ def test_submit_stream_frame_embedded_delivery_and_closed_client(
         delivered.append((req_id, status, flags, headers, body))
         return accept
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         if accept:
             submit_stream_frame(55, 200, flags_in, headers_in, body_in)
@@ -293,7 +293,7 @@ def test_submit_stream_frame_embedded_delivery_and_closed_client(
                 submit_stream_frame(55, 200, flags_in, headers_in, body_in)
             assert len(delivered) == 1
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 def test_submit_stream_frame_splits_payload_above_max_stream_frame_payload() -> None:
@@ -314,7 +314,7 @@ def test_submit_stream_frame_splits_payload_above_max_stream_frame_payload() -> 
         delivered.append((req_id, status, flags, headers, body))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         submit_stream_frame(
             88,
@@ -332,7 +332,7 @@ def test_submit_stream_frame_splits_payload_above_max_stream_frame_payload() -> 
         assert delivered[2][3] == []
         assert b"".join(item[4] for item in delivered) == payload
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 def test_msgspec_decoder_cache_collects_dynamic_struct_class() -> None:
@@ -392,7 +392,7 @@ def test_request_task_breaks_self_referential_cycle_on_gc() -> None:
     marker_ref = _spawn_cyclic_request_task()
     gc.collect()
     assert marker_ref() is None
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0
 
 
 async def test_request_task_full_asyncio_contract() -> None:
@@ -406,7 +406,7 @@ async def test_request_task_full_asyncio_contract() -> None:
 
     async def _cancel_before_wait() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         captured.append(task)
         assert task.get_loop() is loop
         assert task.done() is False
@@ -430,7 +430,7 @@ async def test_request_task_full_asyncio_contract() -> None:
 
     async def _inspect_and_finish() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         captured.append(task)
         task.set_name(12345)
         assert task.get_name() == "12345"
@@ -452,7 +452,7 @@ async def test_request_task_full_asyncio_contract() -> None:
         drive_native_batch([(501, _cancel_before_wait(), 200), (502, _inspect_and_finish(), 200)], loop_obj=loop)
         await asyncio.wait_for(started.wait(), timeout=2.0)
         inspect_task = captured[1]
-        assert _active_request_tasks() >= 1
+        assert active_request_tasks() >= 1
         assert inspect_task in asyncio.all_tasks(loop) - before
         stack = inspect_task.get_stack()
         assert len(stack) >= 1
@@ -470,7 +470,7 @@ async def test_request_task_full_asyncio_contract() -> None:
         assert inspect_task.exception() is None
     await asyncio.sleep(0)
     assert callback_events == ["done"]
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0
     responses = sink.raw_responses
     assert any(req_id == 502 and body == b"ok" for req_id, _, _, body in responses)
 
@@ -517,7 +517,7 @@ def test_request_task_cancelled_cycle_is_collected_by_gc() -> None:
     gc.collect()
     assert marker_ref() is None
     assert task_ref() is None
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0
 
 
 async def test_request_task_self_await_callback_context_and_remove_safety() -> None:
@@ -533,7 +533,7 @@ async def test_request_task_self_await_callback_context_and_remove_safety() -> N
 
     async def _self_awaiter() -> bytes:
         current: object = asyncio.current_task()
-        assert isinstance(current, _RequestTask)
+        assert isinstance(current, RequestTask)
         try:
             await current
         except RuntimeError as exc:
@@ -542,7 +542,7 @@ async def test_request_task_self_await_callback_context_and_remove_safety() -> N
 
     async def _callback_holder() -> bytes:
         current: object = asyncio.current_task()
-        assert isinstance(current, _RequestTask)
+        assert isinstance(current, RequestTask)
         captured.append(current)
         started.set()
         await gate.wait()
@@ -557,7 +557,7 @@ async def test_request_task_self_await_callback_context_and_remove_safety() -> N
 
     async def _inline_cancel() -> bytes:
         current: object = asyncio.current_task()
-        assert isinstance(current, _RequestTask)
+        assert isinstance(current, RequestTask)
         captured.append(current)
         current.cancel("inline-stop")
         return b"ignored"
@@ -588,7 +588,7 @@ async def test_request_task_self_await_callback_context_and_remove_safety() -> N
     assert "Task cannot await on itself" in self_await_errors[0]
     assert cb_seen == [("first", "caller-ctx"), ("exploding", "caller-ctx"), ("second", "caller-ctx")]
     assert captured[1].cancelled() is True
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0
 
 
 def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
@@ -626,7 +626,7 @@ def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
         bodies = {req_id: body for req_id, _, _, body in sink.raw_responses}
         assert bodies == {601: b"native", 602: b"asgi", 603: b"rsgi"}
         assert observed == [("native", True), ("asgi", True), ("rsgi", True)]
-        assert _active_request_tasks() == 0
+        assert active_request_tasks() == 0
     finally:
         loop.close()
 
@@ -719,7 +719,7 @@ def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(
         mutable[:] = mutated
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         submit_stream_frame(
             901,
@@ -735,7 +735,7 @@ def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(
         assert delivered[0][3] == [(b"x-mode", b"mutable")]
         assert b"".join(item[4] for item in delivered) == original
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
     batch_mutable = bytearray(b"batch-mutable-payload")
     batch_arg: bytearray | memoryview = memoryview(batch_mutable) if as_memoryview else batch_mutable
@@ -755,7 +755,7 @@ def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(
         AsgiScopeIterator,
         WsgiEnviron,
         WsgiEnvironIterator,
-        _WsgiStartResponse,
+        WsgiStartResponse,
         RsgiTransport,
         ReadyAwaitable,
     ],
@@ -808,9 +808,9 @@ def stream_capture() -> Any:
     """Install a recording embedded stream sink for one test."""
     init_transport()
     capture = StreamCapture()
-    _set_stream_sink(capture)
+    set_stream_sink(capture)
     yield capture
-    _set_stream_sink(None)
+    set_stream_sink(None)
 
 
 def _lpm(payload: bytes) -> bytes:
@@ -870,7 +870,7 @@ def test_grpc_response_stream_concurrent_first_sends_put_headers_first(stream_ca
         recorded.append((req_id, status, flags, dict(headers), body))
         return True
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     stream.send(b"first")
     racer.join(5)
     assert [(frame[2], frame[4]) for frame in recorded] == [
@@ -976,7 +976,7 @@ def test_grpc_response_stream_closed_returns_false_when_finished_during_probe(
             return False
         return True
 
-    _set_stream_sink(finish_on_probe)
+    set_stream_sink(finish_on_probe)
     assert not stream.closed
     assert stream.finished
     assert not stream.closed
@@ -1021,27 +1021,27 @@ def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
 @pytest.mark.parametrize("data", [b"payload", "payload", memoryview(b"payload"), bytearray(b"payload")])
 def test_sse_publish_accepts_str_bytes_and_memoryview(data: str | bytes | bytearray | memoryview) -> None:
     """``sse_publish`` sends one flagged stream frame whose control block decodes to the call."""
-    from vertebra._vertebra import STREAM_FLAG_STREAMING, _sse_capture, _sse_captured, sse_hub_ready, sse_publish
+    from vertebra._vertebra import STREAM_FLAG_STREAMING, sse_capture, sse_captured, sse_hub_ready, sse_publish
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         assert sse_hub_ready()
         sse_publish("a2a:t1", "", "status", data, pause=True, assign_id=True)
-        (frame,) = _sse_captured()
+        (frame,) = sse_captured()
         assert frame["flags"] & STREAM_FLAG_STREAMING
         assert frame["request_id"] == 0
         assert (frame["op"], frame["topic"], frame["event"], frame["data"]) == ("event", "a2a:t1", "status", b"payload")
         assert frame["pause"] is True and frame["assign_id"] is True
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 def test_sse_topic_control_ops_reach_stream_sink() -> None:
     """Open, terminal publish, end, and close each submit one decodable control frame in order."""
     from vertebra._vertebra import (
-        _sse_capture,
-        _sse_captured,
+        sse_capture,
+        sse_captured,
         sse_close_topic,
         sse_end_topic,
         sse_open_topic,
@@ -1049,55 +1049,50 @@ def test_sse_topic_control_ops_reach_stream_sink() -> None:
     )
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         sse_open_topic("t", owner="o", replay_capacity=8, idle_ttl_ms=500)
         sse_publish("t", "1", "", b"x", terminal=True, seq=9)
         sse_end_topic("t")
         sse_close_topic("t")
-        frames = _sse_captured()
+        frames = sse_captured()
         assert [frame["op"] for frame in frames] == ["configure", "terminal", "end", "close"]
         assert (frames[0]["owner"], frames[0]["replay_capacity"], frames[0]["idle_ttl_ms"]) == ("o", 8, 500)
         assert frames[1]["seq"] == 9
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 def test_sse_publish_rejects_bad_topics_and_embedded_frames_skip_the_slot_limit() -> None:
     """An empty topic raises ``ValueError``; an embedded publish larger than one ring slot is still delivered."""
-    from vertebra._vertebra import _sse_capture, _sse_captured, sse_publish
+    from vertebra._vertebra import sse_capture, sse_captured, sse_publish
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         with pytest.raises(ValueError, match="empty"):
             sse_publish("", "", "", b"x")
-        assert _sse_captured() == []
+        assert sse_captured() == []
         large = b"x" * (max_stream_frame_payload() + 1)
         sse_publish("t", "", "", large)
-        (frame,) = _sse_captured()
+        (frame,) = sse_captured()
         assert frame["data"] == large
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 def test_submit_topic_subscription_sets_attach_flags_and_merges_headers() -> None:
     """The attach frame is first and final, carries the request id, and argument headers win per name."""
-    from vertebra._vertebra import (
-        TopicSubscription,
-        _sse_capture,
-        _sse_captured,
-        submit_topic_subscription,
-    )
+    from vertebra._vertebra import TopicSubscription, sse_capture, sse_captured, submit_topic_subscription
 
     init_transport()
-    _sse_capture()
+    sse_capture()
     try:
         subscription = TopicSubscription(
             "t", headers=[("x-a", "1"), ("X-B", "2")], rejection=(503, b"{}"), notify_detach=True
         )
         submit_topic_subscription(7, subscription, 201, [(b"x-b", b"3")])
-        (frame,) = _sse_captured()
+        (frame,) = sse_captured()
         assert frame["op"] == "attach"
         assert frame["flags"] == STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT | STREAM_FLAG_FINAL | (1 << 7)
         assert (frame["request_id"], frame["status"]) == (7, 201)
@@ -1105,33 +1100,33 @@ def test_submit_topic_subscription_sets_attach_flags_and_merges_headers() -> Non
         assert (frame["reject_status"], frame["reject_body"]) == (503, b"{}")
         assert frame["detach_channel"] == "__vtb_sse_detach__embedded"
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 def test_sse_drain_detached_returns_bridge_notices() -> None:
     """Embedded detach notices drain in order and once."""
-    from vertebra._vertebra import _sse_push_detached, sse_drain_detached
+    from vertebra._vertebra import sse_drain_detached, sse_push_detached
 
     init_transport()
     sse_drain_detached()
-    _sse_push_detached("a")
-    _sse_push_detached("b")
+    sse_push_detached("a")
+    sse_push_detached("b")
     assert sse_drain_detached() == ["a", "b"]
     assert sse_drain_detached() == []
 
 
 def test_sse_hub_ready_reflects_stream_sink_registration() -> None:
     """The hub transport is ready only while an embedded stream sink exists."""
-    from vertebra._vertebra import _sse_capture, sse_hub_ready
+    from vertebra._vertebra import sse_capture, sse_hub_ready
 
     init_transport()
-    _sse_capture(False)
+    sse_capture(False)
     assert sse_hub_ready() is False
-    _sse_capture()
+    sse_capture()
     try:
         assert sse_hub_ready() is True
     finally:
-        _sse_capture(False)
+        sse_capture(False)
 
 
 @pytest.mark.parametrize(
@@ -1297,25 +1292,25 @@ async def test_request_task_scope_reuse_isolation() -> None:
 
     async def _untouched() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         untouched_ids.append(id(task))
         return b"ok"
 
     async def _keep_strong() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         strong_tasks.append(task)
         return b"ok"
 
     async def _keep_weak() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         weak_refs.append(weakref.ref(task))
         return b"ok"
 
     async def _observe_after_weak() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         weak_peer_tasks.append(task)
         return b"ok"
 
@@ -1328,7 +1323,7 @@ async def test_request_task_scope_reuse_isolation() -> None:
 
     async def _share_with_thread() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         thread = threading.Thread(target=_hold_on_thread, args=(task,))
         thread.start()
         holder_thread.append(thread)
@@ -1337,7 +1332,7 @@ async def test_request_task_scope_reuse_isolation() -> None:
 
     async def _observe_after_thread() -> bytes:
         task: object = asyncio.current_task()
-        assert isinstance(task, _RequestTask)
+        assert isinstance(task, RequestTask)
         cross_thread_peer_tasks.append(task)
         return b"ok"
 
@@ -1377,7 +1372,7 @@ async def test_request_task_scope_reuse_isolation() -> None:
     assert strong_tasks[0].result() is None
     assert strong_tasks[1].done() is True
     assert weak_refs[0]() is not weak_peer_tasks[0]
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0
 
 
 async def test_request_task_remove_done_callback_reentrant_completion(
@@ -1465,4 +1460,4 @@ async def test_request_task_remove_done_callback_reentrant_completion(
         assert any(isinstance(exc, RuntimeError) and "schedule boom" in str(exc) for exc in unraisable)
         assert err_called == ["c2"]
 
-    assert _active_request_tasks() == 0
+    assert active_request_tasks() == 0

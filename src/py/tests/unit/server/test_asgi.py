@@ -28,17 +28,17 @@ from vertebra._vertebra import (
     Headers,
     ReadyAwaitable,
     Request,
+    RequestTask,
     Response,
     RsgiMountProtocol,
     ValueAwaitable,
     WsgiFileWrapper,
     WsgiMountCapture,
-    _RequestTask,
-    _set_stream_sink,
     drive_asgi_batch,
     drive_native_batch,
     encode_sse_message,
     init_transport,
+    set_stream_sink,
 )
 from vertebra.framework.exceptions import NotFoundException
 from vertebra.framework.params import ParamValidationError
@@ -48,7 +48,7 @@ from vertebra.framework.security import PermissionDeniedError
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, handle_exception_sync
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.loops import EventLoopPool
-from vertebra.server.mounts.spec import _AsgiMountRunner
+from vertebra.server.mounts.spec import AsgiMountRunner
 from vertebra.server.protocols.asgi._wire import (
     HeaderFilter,
     compile_guard_pattern,
@@ -62,8 +62,8 @@ from vertebra.server.protocols.asgi.queues import (
 )
 from vertebra.server.protocols.asgi.runner import AsgiLifespan, AsgiRunner
 from vertebra.server.protocols.wsgi.adapter import WsgiError
-from vertebra.server.responses import _await_async_item
 from vertebra.server.responses import coercion as _responses_mod
+from vertebra.server.responses.coercion import await_async_item
 from vertebra.server.routing.compiled import (
     FASTPATH_ATTR,
     CompiledRouteBase,
@@ -719,7 +719,7 @@ async def test_drive_asgi_batch_unary_zero_task_and_suspending_fallback() -> Non
         inline_mixed = drive_asgi_batch(mixed_app, mixed_reqs, loop_obj=loop)
         assert inline_mixed == 2
         assert len(task_creations) == 0
-        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, RequestTask)]
         assert len(pending) == 1
         release_sleep.set()
         await asyncio.gather(*pending)
@@ -873,7 +873,7 @@ async def test_drive_native_batch_and_flattened_compile_handler_spec() -> None:
         )
         assert inline == 1
         assert len(task_creations) == 0
-        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, _RequestTask)]
+        pending = [t for t in cast("set[Any]", asyncio.all_tasks(loop) - before_tasks) if isinstance(t, RequestTask)]
         assert len(pending) == 1
         release_slow.set()
         await asyncio.gather(*pending)
@@ -954,7 +954,7 @@ async def test_rust_asgi_protocol_flushes_progressive_chunks_before_gate_release
         await send(second_msg)
 
     loop = asyncio.get_running_loop()
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         drive_asgi_batch(
             streaming_app,
@@ -983,7 +983,7 @@ async def test_rust_asgi_protocol_flushes_progressive_chunks_before_gate_release
             expected_second,
         )
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 @pytest.mark.parametrize("scenario", ["trailers", "mid_stream_error", "disconnect"])
@@ -1006,7 +1006,7 @@ async def test_rust_asgi_protocol_trailers_error_and_disconnect(scenario: str) -
             terminal_flushed.set()
         return accept_client
 
-    _set_stream_sink(sink)
+    set_stream_sink(sink)
     try:
         if scenario == "trailers":
             proto_trailers = AsgiProtocol(b"", request_id=910, direct_submit=True)
@@ -1069,7 +1069,7 @@ async def test_rust_asgi_protocol_trailers_error_and_disconnect(scenario: str) -
             disc_event = await asyncio.wait_for(disc_fut, timeout=1.0)
             assert disc_event == {"type": "http.disconnect"}
     finally:
-        _set_stream_sink(None)
+        set_stream_sink(None)
 
 
 @pytest.mark.parametrize(
@@ -1174,8 +1174,8 @@ async def test_python_asgi_execute_and_submit_streaming_and_errors(
         if outcome == "disconnect":
             raise ConnectionResetError("peer closed")
 
-    monkeypatch.setattr("vertebra.server.protocols.asgi.runner._native_submit_stream_frame", fake_stream_submit)
-    monkeypatch.setattr("vertebra.server.protocols.asgi.runner._native_submit_response", unary_calls.append)
+    monkeypatch.setattr("vertebra.server.protocols.asgi.runner.submit_stream_frame", fake_stream_submit)
+    monkeypatch.setattr("vertebra.server.protocols.asgi.runner.submit_response", unary_calls.append)
     monkeypatch.setattr("vertebra.server.mounts.spec.submit_stream_frame", fake_stream_submit)
     monkeypatch.setattr("vertebra.server.mounts.spec.submit_response", unary_calls.append)
 
@@ -1200,7 +1200,7 @@ async def test_python_asgi_execute_and_submit_streaming_and_errors(
     else:
         pool = EventLoopPool(size=2)
         try:
-            mount_runner = _AsgiMountRunner(app, pool)
+            mount_runner = AsgiMountRunner(app, pool)
             await mount_runner._execute_and_submit(req)
         finally:
             pool.stop()
@@ -1629,7 +1629,7 @@ async def test_await_async_item_lazy_error_stub_and_placeholder_validation_detai
     async def failing_coro() -> Any:
         raise ParamValidationError("bad")
 
-    await _await_async_item(
+    await await_async_item(
         failing_coro(),
         9701,
         None,
@@ -1653,7 +1653,7 @@ async def test_await_async_item_lazy_error_stub_and_placeholder_validation_detai
     async def bg_coro() -> BackgroundResponse:
         return BackgroundResponse(content={"ok": True}, background=())
 
-    await _await_async_item(
+    await await_async_item(
         bg_coro(),
         9702,
         None,

@@ -261,9 +261,9 @@ def test_provider_passes_existing_ipc_directly_to_shm(monkeypatch: pytest.Monkey
     def unexpected_table(*args: Any, **kwargs: Any) -> None:
         pytest.fail("existing IPC should be copied directly into shared memory")
 
-    monkeypatch.setattr(provider_arrow, "_coerce_pyarrow_table", unexpected_table)
+    monkeypatch.setattr(provider_arrow, "coerce_pyarrow_table", unexpected_table)
     original = ArrowCursor(data, row_count=2, columns=["id"])
-    with provider_arrow._write_vtbarrow_cursor(original) as result:
+    with provider_arrow.write_vtbarrow_cursor(original) as result:
         assert result.buffer_view().cast("B") == memoryview(data).cast("B")
         assert result.row_count == 2
         assert result.columns == ["id"]
@@ -276,7 +276,7 @@ def test_provider_positional_rows_preserve_schema(rows: list[tuple[int, str]], m
         pytest.fail("rectangular positional rows should feed Arrow arrays directly")
 
     monkeypatch.setattr(provider_arrow, "_coerce_dict_rows", unexpected_dicts)
-    with provider_arrow._write_vtbarrow_cursor(rows, columns=["id", "name"]) as result:
+    with provider_arrow.write_vtbarrow_cursor(rows, columns=["id", "name"]) as result:
         assert result.columns == ["id", "name"]
         assert result.to_pylist() == [{"id": i, "name": name} for i, name in rows]
 
@@ -284,9 +284,9 @@ def test_provider_positional_rows_preserve_schema(rows: list[tuple[int, str]], m
 def test_arrow_segment_regex_precompiled_and_unlink_runs_without_dev_shm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _ARROW_SEGMENT_RE is precompiled and _unlink_arrow_shm calls native release even without /dev/shm."""
     assert isinstance(provider_arrow._ARROW_SEGMENT_RE, re.Pattern)
-    assert provider_arrow._is_arrow_segment_name("/vtb-arrow-123-4")
-    assert provider_arrow._is_arrow_segment_name("vtb-arrow-123-4")
-    assert not provider_arrow._is_arrow_segment_name("/tmp/vtb-arrow-123-4")
+    assert provider_arrow.is_arrow_segment_name("/vtb-arrow-123-4")
+    assert provider_arrow.is_arrow_segment_name("vtb-arrow-123-4")
+    assert not provider_arrow.is_arrow_segment_name("/tmp/vtb-arrow-123-4")
 
     released_names: list[tuple[str, int]] = []
 
@@ -302,7 +302,7 @@ def test_arrow_segment_regex_precompiled_and_unlink_runs_without_dev_shm(monkeyp
     monkeypatch.setattr(provider_arrow, "NativeArrowCursor", _FakeNativeCursor)
     monkeypatch.setattr(Path, "exists", lambda _self: False)
 
-    assert provider_arrow._unlink_arrow_shm("/vtb-arrow-999-1") is True
+    assert provider_arrow.unlink_arrow_shm("/vtb-arrow-999-1") is True
     assert released_names == [("/vtb-arrow-999-1", 0)]
 
 
@@ -323,7 +323,7 @@ def test_write_vtbarrow_cursor_eperm_fallback_at_both_sites(monkeypatch: pytest.
         writer.write_table(table)
     original = ArrowCursor(sink.getvalue(), row_count=2, columns=["id", "name"])
 
-    fallback_from_cursor = provider_arrow._write_vtbarrow_cursor(original)
+    fallback_from_cursor = provider_arrow.write_vtbarrow_cursor(original)
     assert fallback_from_cursor.used_shm is False
     assert fallback_from_cursor.row_count == 2
     assert fallback_from_cursor.columns == ["id", "name"]
@@ -331,7 +331,7 @@ def test_write_vtbarrow_cursor_eperm_fallback_at_both_sites(monkeypatch: pytest.
     assert fallback_from_cursor.to_pylist() == [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
     fallback_from_cursor.release()
 
-    fallback_from_rows = provider_arrow._write_vtbarrow_cursor([(3, "gamma"), (4, "delta")], columns=["id", "name"])
+    fallback_from_rows = provider_arrow.write_vtbarrow_cursor([(3, "gamma"), (4, "delta")], columns=["id", "name"])
     assert fallback_from_rows.used_shm is False
     assert fallback_from_rows.row_count == 2
     assert fallback_from_rows.columns == ["id", "name"]

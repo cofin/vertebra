@@ -103,7 +103,7 @@ pub fn standard_method_tag(method: &str) -> u8 {
     }
 }
 
-/// Compute a stable `HandlerId` for a (method, path_pattern) pair matching Python `_make_handler_id`.
+/// Compute a stable `HandlerId` for a (method, path_pattern) pair matching Python `make_handler_id`.
 #[inline]
 pub fn handler_id(method: &str, path: &str) -> HandlerId {
     let mut h = FnvHasher::default();

@@ -17,15 +17,11 @@ from vertebra._vertebra import (
     pack_grpc_lpm_frame,
 )
 from vertebra.typing import PYDANTIC_INSTALLED
-from vertebra.utils.serializers._json import _init_default_json_encoder, _write_bytes_into
-from vertebra.utils.serializers._msgpack import _normalize_msgpack_enc_value
-from vertebra.utils.serializers._schema import (
-    _THREAD_ENCODER_POOL,
-    get_thread_json_encoder,
-    get_thread_msgpack_encoder,
-)
+from vertebra.utils.serializers._json import init_default_json_encoder, write_bytes_into
+from vertebra.utils.serializers._msgpack import normalize_msgpack_enc_value
+from vertebra.utils.serializers._schema import THREAD_ENCODER_POOL, get_thread_json_encoder, get_thread_msgpack_encoder
 from vertebra.utils.serializers.pydantic import (
-    _NON_PYDANTIC_FAST_TYPES,
+    NON_PYDANTIC_FAST_TYPES,
     get_pydantic_serializer,
     get_pydantic_type_adapter,
     is_pydantic_schema_type,
@@ -73,15 +69,15 @@ def encode_json_into_arena(
     buf = _acquire_writable_arena_buf("json_buf", offset)
     if enc_hook is None:
         if (
-            type(value) not in _NON_PYDANTIC_FAST_TYPES
+            type(value) not in NON_PYDANTIC_FAST_TYPES
             and not isinstance(value, (msgspec.Struct, type))
             and (pydantic_ser := get_pydantic_serializer(value)) is not None
         ):
-            _write_bytes_into(buf, cast("bytes", pydantic_ser.to_json(value)), offset)
+            write_bytes_into(buf, cast("bytes", pydantic_ser.to_json(value)), offset)
             return memoryview(buf)
-        enc = _THREAD_ENCODER_POOL.default_json_encoder
+        enc = THREAD_ENCODER_POOL.default_json_encoder
         if enc is None:
-            enc = _init_default_json_encoder()
+            enc = init_default_json_encoder()
     else:
         enc = get_thread_json_encoder(enc_hook=enc_hook)
     enc.encode_into(value, buf, offset)
@@ -95,7 +91,7 @@ def encode_msgpack_into_arena(
     offset: int = 0,
 ) -> memoryview:
     """Encode value into the thread-local MsgPack bytearray arena at offset and return a memoryview."""
-    active_hook = _normalize_msgpack_enc_value if enc_hook is None else enc_hook
+    active_hook = normalize_msgpack_enc_value if enc_hook is None else enc_hook
     buf = _acquire_writable_arena_buf("msgpack_buf", offset)
     enc = get_thread_msgpack_encoder(enc_hook=active_hook)
     enc.encode_into(value, buf, offset)
@@ -131,7 +127,7 @@ def encode_grpc_frame_into(
 
     if (
         "json" in format
-        and type(value) not in _NON_PYDANTIC_FAST_TYPES
+        and type(value) not in NON_PYDANTIC_FAST_TYPES
         and not isinstance(value, (msgspec.Struct, type))
         and (pydantic_ser := get_pydantic_serializer(value)) is not None
     ):
@@ -600,7 +596,7 @@ def _default_zero_copy_json_enc_hook(val: Any) -> Any:
     """Fallback JSON encoder hook emitting ``msgspec.Raw`` for Pydantic v2 values, attrs, and table types."""
     val_type = type(val)
     if (
-        val_type not in _NON_PYDANTIC_FAST_TYPES
+        val_type not in NON_PYDANTIC_FAST_TYPES
         and not isinstance(val, (msgspec.Struct, type))
         and (pydantic_ser := get_pydantic_serializer(val)) is not None
     ):
@@ -616,7 +612,7 @@ def _default_zero_copy_msgpack_enc_hook(val: Any) -> Any:
     """Fallback MessagePack encoder hook converting Pydantic v2 values without ``msgspec.Raw``, attrs, and table types."""
     val_type = type(val)
     if (
-        val_type not in _NON_PYDANTIC_FAST_TYPES
+        val_type not in NON_PYDANTIC_FAST_TYPES
         and not isinstance(val, (msgspec.Struct, type))
         and (pydantic_ser := get_pydantic_serializer(val)) is not None
     ):

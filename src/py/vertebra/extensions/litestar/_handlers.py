@@ -6,10 +6,7 @@ import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from vertebra.extensions.litestar.offload import (
-    _is_empty_sentinel,
-    _supports_v2_layer_resolution,
-)
+from vertebra.extensions.litestar.offload import is_empty_sentinel, supports_v2_layer_resolution
 from vertebra.typing import Empty
 from vertebra.utils.module_loader import import_optional
 
@@ -30,21 +27,21 @@ _DEFAULT_LITESTAR_CODECS: tuple[dict[Any, Any], tuple[Any, ...]] | None = None
 
 def has_lifecycle_hook(handler: Any, app: Any, attr_name: str, resolve_name: str) -> bool:
     """Return True when the handler, its ownership layers, or the app defines the lifecycle hook."""
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, resolve_name, None)
         if callable(resolve_fn):
             val = resolve_fn()
-            return not _is_empty_sentinel(val) and bool(val)
+            return not is_empty_sentinel(val) and bool(val)
         for layer in getattr(handler, "ownership_layers", ()) or ():
             layer_val = getattr(layer, attr_name, None)
-            if not _is_empty_sentinel(layer_val) and bool(layer_val):
+            if not is_empty_sentinel(layer_val) and bool(layer_val):
                 return True
     raw = getattr(handler, attr_name, None)
-    if not _is_empty_sentinel(raw) and bool(raw):
+    if not is_empty_sentinel(raw) and bool(raw):
         return True
     if app is not None:
         app_val = getattr(app, attr_name, None)
-        return not _is_empty_sentinel(app_val) and bool(app_val)
+        return not is_empty_sentinel(app_val) and bool(app_val)
     return False
 
 
@@ -54,21 +51,21 @@ def resolve_max_body_size(handler: Any, app: Any) -> int | None:
         raw = handler.request_max_body_size
         if raw is None:
             return None
-        if not _is_empty_sentinel(raw) and isinstance(raw, int):
+        if not is_empty_sentinel(raw) and isinstance(raw, int):
             return raw
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_request_max_body_size", None)
         if callable(resolve_fn):
             resolved = resolve_fn()
             if resolved is None:
                 return None
-            if not _is_empty_sentinel(resolved) and isinstance(resolved, int):
+            if not is_empty_sentinel(resolved) and isinstance(resolved, int):
                 return resolved
     if app is not None and hasattr(app, "request_max_body_size"):
         app_max = app.request_max_body_size
         if app_max is None:
             return None
-        if not _is_empty_sentinel(app_max) and isinstance(app_max, int):
+        if not is_empty_sentinel(app_max) and isinstance(app_max, int):
             return app_max
     return None
 
@@ -76,13 +73,13 @@ def resolve_max_body_size(handler: Any, app: Any) -> int | None:
 def resolve_sync_to_thread(handler: Any) -> bool:
     """Resolve whether a synchronous handler should execute in a worker thread."""
     raw = getattr(handler, "sync_to_thread", Empty)
-    if not _is_empty_sentinel(raw):
+    if not is_empty_sentinel(raw):
         return bool(raw)
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_sync_to_thread", None)
         if callable(resolve_fn):
             resolved = resolve_fn()
-            if not _is_empty_sentinel(resolved):
+            if not is_empty_sentinel(resolved):
                 return bool(resolved)
     return False
 
@@ -113,29 +110,29 @@ def handler_has_dependencies_or_dto(handler: Any) -> bool:
     setup = getattr(handler, "_injection_setup", None)
     if setup is not None and getattr(setup, "fn_has_dependencies_to_resolve", False):
         return True
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_deps = getattr(handler, "resolve_dependencies", None)
         if callable(resolve_deps) and resolve_deps():
             return True
     raw_deps = getattr(handler, "dependencies", None)
-    if not _is_empty_sentinel(raw_deps) and bool(raw_deps):
+    if not is_empty_sentinel(raw_deps) and bool(raw_deps):
         return True
 
     for dto_attr, resolve_attr in (("dto", "resolve_data_dto"), ("return_dto", "resolve_return_dto")):
-        if _supports_v2_layer_resolution(handler):
+        if supports_v2_layer_resolution(handler):
             resolve_dto = getattr(handler, resolve_attr, None)
             if callable(resolve_dto):
-                if not _is_empty_sentinel(resolve_dto()):
+                if not is_empty_sentinel(resolve_dto()):
                     return True
                 continue
-        if not _is_empty_sentinel(getattr(handler, dto_attr, None)):
+        if not is_empty_sentinel(getattr(handler, dto_attr, None)):
             return True
     return False
 
 
 def handler_has_custom_response_metadata(handler: Any) -> bool:
     """Return True when the handler or its layers define custom headers, cookies, codecs, or response class."""
-    v2_layers = _supports_v2_layer_resolution(handler)
+    v2_layers = supports_v2_layer_resolution(handler)
     for attr_name, resolve_name in (
         ("response_headers", "resolve_response_headers"),
         ("response_cookies", "resolve_response_cookies"),
@@ -144,15 +141,15 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
             resolve_fn = getattr(handler, resolve_name, None)
             if callable(resolve_fn):
                 resolved_val = resolve_fn()
-                if not _is_empty_sentinel(resolved_val) and bool(resolved_val):
+                if not is_empty_sentinel(resolved_val) and bool(resolved_val):
                     return True
                 continue
             for layer in getattr(handler, "ownership_layers", ()) or ():
                 layer_val = getattr(layer, attr_name, None)
-                if not _is_empty_sentinel(layer_val) and bool(layer_val):
+                if not is_empty_sentinel(layer_val) and bool(layer_val):
                     return True
         raw_val = getattr(handler, attr_name, None)
-        if not _is_empty_sentinel(raw_val) and bool(raw_val):
+        if not is_empty_sentinel(raw_val) and bool(raw_val):
             return True
 
     for codec_attr, resolve_codec in (
@@ -161,7 +158,7 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
     ):
         raw_codec = getattr(handler, codec_attr, None)
         if (
-            not _is_empty_sentinel(raw_codec)
+            not is_empty_sentinel(raw_codec)
             and bool(raw_codec)
             and (v2_layers or _has_custom_litestar_app_codecs(handler, codec_attr))
         ):
@@ -175,33 +172,33 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
                         return True
                     continue
                 layer_val = getattr(layer, codec_attr, None)
-                if not _is_empty_sentinel(layer_val) and bool(layer_val):
+                if not is_empty_sentinel(layer_val) and bool(layer_val):
                     return True
                 if resolve_codec in getattr(layer, "__dict__", {}):
                     return True
 
     for direct_attr in ("etag", "cache_control", "background"):
         val = getattr(handler, direct_attr, None)
-        if not _is_empty_sentinel(val) and bool(val):
+        if not is_empty_sentinel(val) and bool(val):
             return True
         if v2_layers:
             for layer in getattr(handler, "ownership_layers", ()) or ():
                 layer_val = getattr(layer, direct_attr, None)
-                if not _is_empty_sentinel(layer_val) and bool(layer_val):
+                if not is_empty_sentinel(layer_val) and bool(layer_val):
                     return True
 
     resp_cls = getattr(handler, "response_class", None)
-    if v2_layers and _is_empty_sentinel(resp_cls):
+    if v2_layers and is_empty_sentinel(resp_cls):
         resolve_resp_cls = getattr(handler, "resolve_response_class", None)
         if callable(resolve_resp_cls):
             resp_cls = resolve_resp_cls()
         else:
             for layer in reversed(tuple(getattr(handler, "ownership_layers", ()) or ())):
                 candidate_cls = getattr(layer, "response_class", None)
-                if not _is_empty_sentinel(candidate_cls):
+                if not is_empty_sentinel(candidate_cls):
                     resp_cls = candidate_cls
                     break
-    return bool(not _is_empty_sentinel(resp_cls) and getattr(resp_cls, "__name__", "Response") != "Response")
+    return bool(not is_empty_sentinel(resp_cls) and getattr(resp_cls, "__name__", "Response") != "Response")
 
 
 def _get_default_litestar_codecs() -> tuple[dict[Any, Any], tuple[Any, ...]]:

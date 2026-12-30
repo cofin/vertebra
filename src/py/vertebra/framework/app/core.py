@@ -36,8 +36,8 @@ from vertebra.framework.routing.router import (
     Route,
     Router,
     TypeEncodersInput,
-    _bind_route_path_converters,
-    _merge_layer_auth_opt,
+    bind_route_path_converters,
+    merge_layer_auth_opt,
 )
 from vertebra.typing import LifecycleHook
 from vertebra.utils.module_loader import import_module
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     import re
 
     from vertebra._vertebra import Request
-    from vertebra.framework.app.offload import _RouteLayers
+    from vertebra.framework.app.offload import RouteLayers
     from vertebra.framework.exceptions import ExceptionHandler
     from vertebra.framework.middleware.config import (
         AllowedHostsConfig,
@@ -312,7 +312,7 @@ class Vertebra:
     ) -> None:
         """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
         initial_parameters = list(coerce_layer_parameters(parameters))
-        initial_opt = _merge_layer_auth_opt(opt, auth, layer="Vertebra")
+        initial_opt = merge_layer_auth_opt(opt, auth, layer="Vertebra")
         app_config = AppConfig(
             route_handlers=list(route_handlers),
             dependencies=coerce_dependencies(dependencies),
@@ -390,7 +390,7 @@ class Vertebra:
         self._stores: dict[str, Any] = dict(app_config.stores)
         self._handler_index: dict[int, HandlerInfo] = {}
         self._handlers: dict[int, Callable[..., Any]] = {}
-        self._route_layers: dict[int, _RouteLayers] = {}
+        self._route_layers: dict[int, RouteLayers] = {}
         self._mounts: list[tuple[str, Any, str]] = []
         self._mount_options: list[MountOptions] = []
         self._discovery_documents: dict[str, DiscoveryDocument] = {}
@@ -821,7 +821,7 @@ class Vertebra:
             RouteNameCollisionError: If the route name is already registered.
             ImproperConfigurationError: If the HTTP method and path, or the WebSocket path, is already registered.
         """
-        bound_route = _bind_route_path_converters(route, converters=self._router._path_converters)
+        bound_route = bind_route_path_converters(route, converters=self._router._path_converters)
         import_module("vertebra.framework.app.routing").add_route(self, bound_route)
 
     def register(self, target: Any) -> Any:

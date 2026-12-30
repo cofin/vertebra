@@ -69,13 +69,13 @@ class AllowedHostsMiddleware:
                 allow_all = True
             elif trimmed.startswith("*"):
                 suffix_raw = trimmed[1:]
-                parsed_suffix = _split_host_and_port(suffix_raw) if ":" in suffix_raw else (suffix_raw, None)
+                parsed_suffix = split_host_and_port(suffix_raw) if ":" in suffix_raw else (suffix_raw, None)
                 if parsed_suffix is not None:
                     suffix_host, suffix_port = parsed_suffix
                     if suffix_host.startswith(".") and len(suffix_host) > 1:
                         wildcard_suffixes.append((suffix_host.lower(), suffix_port))
             else:
-                parsed_entry = _split_host_and_port(trimmed)
+                parsed_entry = split_host_and_port(trimmed)
                 if parsed_entry is not None:
                     entry_host, entry_port = parsed_entry
                     lowered = entry_host.lower()
@@ -102,7 +102,7 @@ class AllowedHostsMiddleware:
         raw_host = request.headers.get("host")
         if raw_host is None:
             return _bad_host_response(request.request_id)
-        parsed = _split_host_and_port(raw_host)
+        parsed = split_host_and_port(raw_host)
         if parsed is None:
             return _bad_host_response(request.request_id)
         host, port = parsed
@@ -643,7 +643,7 @@ def _has_valid_host_chars(value: str) -> bool:
     return all(0x21 <= ord(ch) <= 0x7E and ch not in _INVALID_HOST_CHARS for ch in value)
 
 
-def _split_host_and_port(raw: str) -> tuple[str, str | None] | None:
+def split_host_and_port(raw: str) -> tuple[str, str | None] | None:
     trimmed = raw.strip()
     if not trimmed or not _has_valid_host_chars(trimmed):
         return None

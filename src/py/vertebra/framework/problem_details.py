@@ -7,12 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 import msgspec
 
 from vertebra._vertebra import Request, Response
-from vertebra.framework.exceptions import (
-    ExceptionHandler,
-    HTTPException,
-    _AsyncErrorStub,
-    log_traceback_opt_in,
-)
+from vertebra.framework.exceptions import AsyncErrorStub, ExceptionHandler, HTTPException, log_traceback_opt_in
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
 
@@ -87,7 +82,7 @@ class ProblemDetailsConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def create_problem_details_response(
-    request: "Request | _AsyncErrorStub | None",
+    request: "Request | AsyncErrorStub | None",
     exc: ProblemDetailsException,
     *,
     type_encoders: Mapping[Any, Callable[[Any], Any]] | None = None,
@@ -136,7 +131,7 @@ class ProblemDetailsPlugin(InitPlugin):
         extra_headers = dict(self._config.extra_headers) if self._config.extra_headers else None
 
         def _problem_details_handler(
-            request: "Request | _AsyncErrorStub | None", exc: ProblemDetailsException
+            request: "Request | AsyncErrorStub | None", exc: ProblemDetailsException
         ) -> Response:
             return create_problem_details_response(
                 request,
@@ -149,7 +144,7 @@ class ProblemDetailsPlugin(InitPlugin):
 
         if self._config.enable_for_all_http_exceptions:
 
-            def _http_exception_handler(request: "Request | _AsyncErrorStub | None", exc: HTTPException) -> Response:
+            def _http_exception_handler(request: "Request | AsyncErrorStub | None", exc: HTTPException) -> Response:
                 if isinstance(exc, ProblemDetailsException):
                     return create_problem_details_response(
                         request,
@@ -218,7 +213,7 @@ class ProblemDetailsPlugin(InitPlugin):
     ) -> ExceptionHandler:
         """Build a Problem Details handler for a mapped domain exception."""
 
-        def _mapped_handler(request: "Request | _AsyncErrorStub | None", exc: Any) -> Response:
+        def _mapped_handler(request: "Request | AsyncErrorStub | None", exc: Any) -> Response:
             problem = converter(exc)
             return create_problem_details_response(
                 request,

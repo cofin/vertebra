@@ -7,8 +7,8 @@ from typing import Any, Literal
 
 import msgspec
 
-from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.serializers import decode_json
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 __all__ = (
     "PROTECTED_METADATA_FILENAMES",
@@ -42,7 +42,7 @@ _WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset(
     | {f"{prefix}{digit}" for prefix in ("com", "lpt") for digit in "123456789\u00b9\u00b2\u00b3"}
 )
 _FINGERPRINTED_RE = re.compile(r"-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
-_FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
+FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
     (".", "./index.js", "./index.d.ts"),
     ("./csrf", "./csrf.js", "./csrf.d.ts"),
     ("./vite", "./vite/index.js", "./vite/index.d.ts"),
@@ -131,15 +131,15 @@ def is_fingerprinted_asset(path: str) -> bool:
 
 def load_client_subpaths(package_json_path: Path | None = None) -> tuple[tuple[str, str, str], ...]:
     """Derive ``(subpath, js_rel, types_rel)`` tuples from ``@vertebra/client`` ``package.json`` ``exports``."""
-    candidates = (package_json_path,) if package_json_path is not None else _client_package_json_candidates()
+    candidates = (package_json_path,) if package_json_path is not None else client_package_json_candidates()
     pkg_file = next((p for p in candidates if p.is_file()), None)
     if pkg_file is None:
-        return _FALLBACK_CLIENT_SUBPATHS
+        return FALLBACK_CLIENT_SUBPATHS
 
     raw = decode_json(pkg_file.read_text(encoding="utf-8"))
     exports_obj = raw.get("exports") if isinstance(raw, dict) else None
     if not isinstance(exports_obj, dict):
-        return _FALLBACK_CLIENT_SUBPATHS
+        return FALLBACK_CLIENT_SUBPATHS
 
     entries: list[tuple[str, str, str]] = []
     for subpath, target in exports_obj.items():
@@ -153,7 +153,7 @@ def load_client_subpaths(package_json_path: Path | None = None) -> tuple[tuple[s
         norm_types = "./" + types_path.removeprefix("./").removeprefix("dist/")
         entries.append((str(subpath), norm_import, norm_types))
 
-    return tuple(entries) if entries else _FALLBACK_CLIENT_SUBPATHS
+    return tuple(entries) if entries else FALLBACK_CLIENT_SUBPATHS
 
 
 class ManifestEntry(
@@ -469,7 +469,7 @@ def _format_link_header(href: str, rel: str, as_kind: str, crossorigin: str | No
     return base
 
 
-def _client_package_json_candidates() -> tuple[Path, ...]:
+def client_package_json_candidates() -> tuple[Path, ...]:
     """Return candidate paths to the ``@vertebra/client`` ``package.json`` manifest."""
     return (
         Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json",

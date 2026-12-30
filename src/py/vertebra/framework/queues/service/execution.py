@@ -29,7 +29,7 @@ from vertebra.framework.queues.base import (
 )
 from vertebra.framework.queues.events import TaskExecutionContext, bind_task_context
 from vertebra.framework.queues.service import identity
-from vertebra.framework.queues.service.identity import _ClaimIdCapable
+from vertebra.framework.queues.service.identity import ClaimIdCapable
 
 if TYPE_CHECKING:
     from vertebra.di import DependencyKey, DIRegistry
@@ -419,7 +419,7 @@ async def run_next(
 
 def create_execution_context(service: "QueueService", envelope: TaskEnvelope) -> TaskExecutionContext:
     """Identify the worker by its backend claim or the configured consumer name."""
-    claim_id = service._backend.claim_id if isinstance(service._backend, _ClaimIdCapable) else None
+    claim_id = service._backend.claim_id if isinstance(service._backend, ClaimIdCapable) else None
     worker_id = str(claim_id or service._config.consumer_name)
     return TaskExecutionContext(
         task_id=envelope.task_id,

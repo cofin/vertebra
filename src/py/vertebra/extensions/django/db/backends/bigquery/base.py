@@ -10,7 +10,7 @@ from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
 from vertebra.db.dbapi import SyncDBAPIModule
 from vertebra.extensions.django.db.backends import (
     DatabaseWrapperMixin,
-    _NamedFormatCursorWrapper,
+    NamedFormatCursorWrapper,
     translate_format_placeholders,
 )
 from vertebra.extensions.django.db.backends._common import (
@@ -508,7 +508,7 @@ class BigQuerySchemaEditor(BaseDatabaseSchemaEditor):
         return self.sql_alter_column_null % {"column": self.quote_name(new_field.column)}, []
 
 
-class BigQueryCursorWrapper(_NamedFormatCursorWrapper):
+class BigQueryCursorWrapper(NamedFormatCursorWrapper):
     """Cursor wrapper translating Django ``%s`` placeholders to BigQuery ``@p0`` named binds."""
 
     __slots__ = ()

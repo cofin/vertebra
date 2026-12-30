@@ -27,11 +27,7 @@ from vertebra.framework.security.principal import (
     Principal,
     SecurityContext,
 )
-from vertebra.framework.security.surface import (
-    _decode_request_raw_path,
-    _forwarded_hop,
-    _matches_excluded_path,
-)
+from vertebra.framework.security.surface import decode_request_raw_path, forwarded_hop, matches_excluded_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.type_guards import is_coroutine_callable
@@ -41,10 +37,6 @@ if TYPE_CHECKING:
     from vertebra.framework.security.plugin.core import SecurityPlugin
 
 __all__ = (
-    "_is_async_callable",
-    "_ordered_participant_names",
-    "_provider_takes_request",
-    "_resolver_takes_request",
     "apply_authorization_resolver_async",
     "apply_authorization_resolver_sync",
     "apply_identity_resolver_async",
@@ -74,7 +66,7 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
-_PRESENTED_MECHANISMS_STATE_KEY: Final[str] = "_vertebra_presented_mechanisms"
+PRESENTED_MECHANISMS_STATE_KEY: Final[str] = "_vertebra_presented_mechanisms"
 type _HeadersLike = Mapping[str, str] | Headers
 
 
@@ -100,7 +92,7 @@ def evaluate_mechanisms_sync(
         if _record_mechanism_outcome(name, outcome, outcomes, presented):
             any_invalid = True
 
-    request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
+    request.state[PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
     return select_alternative(plugin, alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
 
 
@@ -133,7 +125,7 @@ async def evaluate_mechanisms_async(
         if _record_mechanism_outcome(name, outcome, outcomes, presented):
             any_invalid = True
 
-    request.state[_PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
+    request.state[PRESENTED_MECHANISMS_STATE_KEY] = frozenset(presented)
     return select_alternative(plugin, alternatives, outcomes, any_invalid=any_invalid, excluded=excluded, plan=plan)
 
 
@@ -476,7 +468,7 @@ def extract_client_ip(plugin: "SecurityPlugin", request: Request) -> str:
     peer_ip = peer[0] if isinstance(peer, tuple) and peer and isinstance(peer[0], str) and peer[0] else "127.0.0.1"
     forwarded = request.headers.get_all("x-forwarded-for")
     if forwarded:
-        return _forwarded_hop(forwarded, plugin._client_hops) or peer_ip
+        return forwarded_hop(forwarded, plugin._client_hops) or peer_ip
     return peer_ip
 
 
@@ -490,8 +482,8 @@ def materialize_headers(plugin: "SecurityPlugin", request: Request) -> dict[str,
 def read_request_context(plugin: "SecurityPlugin", request: Request) -> tuple[_HeadersLike, str, bool, str | None]:
     """Extract request header view, trusted client IP, exclusion status, and ASCII raw path without copying headers."""
     client_ip = extract_client_ip(plugin, request)
-    excluded = _matches_excluded_path(request.path, plugin._exclude_patterns)
-    raw_path = _decode_request_raw_path(request)
+    excluded = matches_excluded_path(request.path, plugin._exclude_patterns)
+    raw_path = decode_request_raw_path(request)
     return request.headers, client_ip, excluded, raw_path
 
 
@@ -602,7 +594,7 @@ def _resolve_plan_participants(
     plan: SecurityRuntimePlan | None,
 ) -> tuple[tuple[tuple[MechanismRequirement, ...], ...], tuple[str, ...]]:
     if plan is not None and plan.alternatives:
-        names = plan.participant_names or _ordered_participant_names(plan.alternatives, plugin._mechanisms)
+        names = plan.participant_names or ordered_participant_names(plan.alternatives, plugin._mechanisms)
         return plan.alternatives, names
     return plugin._default_alternatives, plugin._default_participant_names
 
@@ -748,7 +740,7 @@ async def _verify_jwt_async(
     return NoCredentials()
 
 
-def _is_async_callable(obj: Any) -> bool:
+def is_async_callable(obj: Any) -> bool:
     return obj is not None and is_coroutine_callable(obj)
 
 
@@ -772,7 +764,7 @@ def _principal_from_iap_identity(identity: Any) -> Principal[Any]:
     )
 
 
-def _ordered_participant_names(
+def ordered_participant_names(
     alternatives: tuple[tuple[MechanismRequirement, ...], ...],
     mechanisms: tuple[AuthenticationMechanism, ...],
 ) -> tuple[str, ...]:
@@ -820,11 +812,11 @@ def _callable_accepts_positional(fn: Callable[..., Any] | None, *, min_positiona
     return any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params) or positional >= min_positional
 
 
-def _resolver_takes_request(resolver: Callable[..., Any] | None) -> bool:
+def resolver_takes_request(resolver: Callable[..., Any] | None) -> bool:
     return _callable_accepts_positional(resolver, min_positional=2, fallback=True)
 
 
-def _provider_takes_request(provider: Callable[..., Any] | None) -> bool:
+def provider_takes_request(provider: Callable[..., Any] | None) -> bool:
     return _callable_accepts_positional(provider, min_positional=1, fallback=False)
 
 

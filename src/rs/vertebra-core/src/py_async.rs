@@ -107,13 +107,13 @@ fn is_request_task(py: Python<'_>, cb: &Bound<'_, PyAny>) -> bool {
         return false;
     }
     let name_bytes = unsafe { std::ffi::CStr::from_ptr(tp_name).to_bytes() };
-    if !name_bytes.ends_with(b"_RequestTask") {
+    if !name_bytes.ends_with(b"RequestTask") {
         return false;
     }
     if let Ok(sys) = py.import(intern!(py, "sys"))
         && let Ok(modules) = sys.getattr(intern!(py, "modules"))
         && let Ok(core_mod) = modules.get_item(intern!(py, "vertebra._vertebra"))
-        && let Ok(attr) = core_mod.getattr(intern!(py, "_RequestTask"))
+        && let Ok(attr) = core_mod.getattr(intern!(py, "RequestTask"))
         && let Ok(ty) = attr.cast_into::<PyType>()
     {
         let matched = cb.get_type().is(&ty);

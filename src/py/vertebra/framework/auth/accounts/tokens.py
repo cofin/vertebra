@@ -12,24 +12,12 @@ import msgspec
 
 from vertebra.framework.auth.accounts.models import DEFAULT_TOKEN_ATTEMPTS, PurposeTokenGenerationError, TokenPurpose
 from vertebra.framework.email.base import EmailMessage
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _decode_b64url as decode_b64url,
-)
-from vertebra.framework.security.revocation import (
-    _encode_b64url as encode_b64url,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_text as is_strict_text,
-)
-from vertebra.framework.security.revocation import (
-    _read_entropy,
-)
-from vertebra.framework.security.revocation import (
-    _valid_security_epoch as valid_security_epoch,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import decode_b64url as decode_b64url
+from vertebra.framework.security.revocation import encode_b64url as encode_b64url
+from vertebra.framework.security.revocation import is_strict_text as is_strict_text
+from vertebra.framework.security.revocation import read_entropy
+from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -39,8 +27,6 @@ __all__ = (
     "PurposeTokenDelivery",
     "PurposeTokenProof",
     "TokenIssue",
-    "_StoredPurposeToken",
-    "_approved_return_url",
 )
 
 _logger = logging.getLogger(__name__)
@@ -158,7 +144,7 @@ class NotificationCommand(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         utc_expiry = aware_utc(self.expires_at)
         if utc_expiry is not self.expires_at:
             msgspec.structs.force_setattr(self, "expires_at", utc_expiry)
-        if self.return_url is not None and not _approved_return_url(self.return_url):
+        if self.return_url is not None and not approved_return_url(self.return_url):
             msg = "NotificationCommand.return_url must be an absolute HTTP(S) URL without credentials or fragments"
             raise ValueError(msg)
 
@@ -367,7 +353,7 @@ class PurposeTokenCodec:
         return "PurposeTokenCodec(pepper=<redacted>)"
 
     def _read_entropy(self, length: int) -> bytes:
-        return _read_entropy(
+        return read_entropy(
             self._entropy,
             length,
             error_cls=PurposeTokenGenerationError,
@@ -399,7 +385,7 @@ _DEFAULT_NOTIFICATION_SUBJECTS: dict[str, str] = {
 }
 
 
-class _StoredPurposeToken:
+class StoredPurposeToken:
     """Mutable internal storage slot for one in-memory purpose token."""
 
     __slots__ = (
@@ -463,7 +449,7 @@ def _validate_token_issue_fields(issue: PendingTokenIssue | TokenIssue) -> None:
         raise ValueError(msg)
 
 
-def _approved_return_url(value: object) -> bool:
+def approved_return_url(value: object) -> bool:
     if not is_strict_text(value):
         return False
     text = value

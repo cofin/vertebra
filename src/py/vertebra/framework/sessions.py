@@ -13,10 +13,7 @@ from vertebra.framework.cookies import find_cookie
 from vertebra.framework.middleware.pipeline import NextHandler
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security.crypto import KeyRing
-from vertebra.framework.security.surface import (
-    _matches_excluded_path,
-    _normalize_exclude_patterns,
-)
+from vertebra.framework.security.surface import matches_excluded_path, normalize_exclude_patterns
 from vertebra.framework.stores import KeyValueStoreProtocol
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -24,7 +21,7 @@ from vertebra.utils.serializers import decode_json, encode_json_bytes
 if TYPE_CHECKING:
     from vertebra.framework.app import Vertebra
     from vertebra.framework.config import AppConfig
-    from vertebra.framework.security.surface import _NormalizedExcludePatterns
+    from vertebra.framework.security.surface import NormalizedExcludePatterns
 
 __all__ = (
     "ServerSideSessionConfig",
@@ -297,7 +294,7 @@ class ServerSideSessionMiddleware:
         base_ring = KeyRing(config.secret, config.fallback_secrets, min_length=1)
         self._key_ring: KeyRing = base_ring.derive(_SESSION_COOKIE_HKDF_INFO) if config.use_hkdf else base_ring
         self._key_prefix: str = config.key_prefix
-        self._exclude_patterns: _NormalizedExcludePatterns = _normalize_exclude_patterns(config.exclude_paths)
+        self._exclude_patterns: NormalizedExcludePatterns = normalize_exclude_patterns(config.exclude_paths)
         self._cookie_suffix: str = self._build_cookie_suffix(config)
         self._expired_cookie_header: str = self._build_expired_cookie(self._cookie_name, config)
         self._store_resolver: Callable[[], KeyValueStoreProtocol] | None = store_resolver
@@ -315,7 +312,7 @@ class ServerSideSessionMiddleware:
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Load the signed session on inbound, attach it to ``request.state``, and persist changes on outbound."""
-        if _matches_excluded_path(request.path, self._exclude_patterns):
+        if matches_excluded_path(request.path, self._exclude_patterns):
             return await call_next(request)
 
         store = self._resolve_store()

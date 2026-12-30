@@ -5,7 +5,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.agent.a2a.routes import _REST_MOUNTS, _REST_V03_MOUNTS
+from vertebra.agent.a2a.routes import REST_MOUNTS, REST_V03_MOUNTS
 from vertebra.agent.bots.router import BotRouter
 from vertebra.agent.bots.types import BotAdapter
 from vertebra.agent.core.awaitables import aclose_quietly
@@ -479,9 +479,9 @@ def _mount_litestar_a2a(plugin: AgentPlugin, litestar: Any, app_config: Any) -> 
         occupied.update(route_paths(getattr(host_plugin, "_dynamic_handlers", ()) or ()))
         if config.enable_http_json:
             host_prefix = host_path.rstrip("/")
-            occupied.update(f"{host_prefix}{subpath}" for _, subpath in _REST_MOUNTS)
-            occupied.update(f"{host_prefix}/{{tenant}}{subpath}" for _, subpath in _REST_MOUNTS)
-            occupied.update(f"{host_prefix}{subpath}" for _, subpath in _REST_V03_MOUNTS)
+            occupied.update(f"{host_prefix}{subpath}" for _, subpath in REST_MOUNTS)
+            occupied.update(f"{host_prefix}/{{tenant}}{subpath}" for _, subpath in REST_MOUNTS)
+            occupied.update(f"{host_prefix}{subpath}" for _, subpath in REST_V03_MOUNTS)
             if (
                 handler.bindings is not None
                 and handler.bindings.http_json_path

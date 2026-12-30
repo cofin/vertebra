@@ -20,7 +20,7 @@ import msgspec
 
 from vertebra.framework.app import Vertebra
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
-from vertebra.server.routing.compiled import _is_loaded_instance
+from vertebra.server.routing.compiled import is_loaded_instance
 from vertebra.supervisor import EXIT_STARTUP_FAILURE
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import (
@@ -32,12 +32,7 @@ from vertebra.utils.module_loader import (
 from vertebra.utils.serializers import decode_json, encode_json
 from vertebra.utils.type_guards import is_coroutine_callable
 
-__all__ = (
-    "EXIT_STARTUP_FAILURE",
-    "_extract_offload_config_json",
-    "ensure_vertebra_integration",
-    "enter_app_server_lifespan",
-)
+__all__ = ("EXIT_STARTUP_FAILURE", "ensure_vertebra_integration", "enter_app_server_lifespan")
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +72,7 @@ def ensure_vertebra_integration(app: Any, *, native: bool = True) -> Any:
         _ensure_asgi_plugin_integration(app, "vertebra.extensions.web.asgi_plugin", native=native)
     elif _is_django_app(app, cls_name, mod_name):
         _ensure_django_integration(app, native=native)
-    elif _is_flask_app(app):
+    elif is_flask_app(app):
         _ensure_flask_integration(app, native=native)
 
     return app
@@ -116,7 +111,7 @@ def enter_app_server_lifespan(
 
     with contextlib.ExitStack() as stack:
         _enter_framework_lifespans(stack, resolved_app, app_path=resolved_path)
-        offload_json = _extract_offload_config_json(resolved_app) or os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
+        offload_json = extract_offload_config_json(resolved_app) or os.environ.get("VERTEBRA_OFFLOAD_CONFIG")
         if isinstance(resolved_app, Vertebra):
             offload_json = _attach_frontend_policy(resolved_app, offload_json)
             offload_json = _attach_realtime_mounts(resolved_app, offload_json)
@@ -200,7 +195,7 @@ def _is_quart_app(app: Any, cls_name: str, mod_name: str) -> bool:
     """Return True when ``app`` is a Quart ASGI application rather than a Flask WSGI app."""
     if cls_name == "Quart" or mod_name == "quart" or mod_name.startswith("quart."):
         return True
-    if _is_loaded_instance(app, "quart", "Quart"):
+    if is_loaded_instance(app, "quart", "Quart"):
         return True
     return bool(
         hasattr(app, "url_map")
@@ -217,7 +212,7 @@ def _is_django_app(app: Any, cls_name: str, mod_name: str) -> bool:
         return True
     if mod_name.startswith("django.core.handlers."):
         return True
-    return _is_loaded_instance(app, "django.core.handlers.wsgi", "WSGIHandler") or _is_loaded_instance(
+    return is_loaded_instance(app, "django.core.handlers.wsgi", "WSGIHandler") or is_loaded_instance(
         app, "django.core.handlers.asgi", "ASGIHandler"
     )
 
@@ -400,7 +395,7 @@ def _attach_realtime_mounts(app: Vertebra, raw: str | None) -> str | None:
     return encode_json(config)
 
 
-def _extract_offload_config_json(app: Any) -> str | None:
+def extract_offload_config_json(app: Any) -> str | None:
     if isinstance(app, Vertebra):
         native_offload = app._vertebra_offload_config_json
         if isinstance(native_offload, str) and native_offload:
@@ -408,7 +403,7 @@ def _extract_offload_config_json(app: Any) -> str | None:
         for _prefix, mounted_app, _protocol in app.mounts:
             if isinstance(mounted_app, str):
                 continue
-            nested = _extract_offload_config_json(mounted_app)
+            nested = extract_offload_config_json(mounted_app)
             if nested:
                 return nested
         return None
@@ -468,7 +463,7 @@ def _set_state_attr(state: Any, key: str, value: Any) -> None:
             state[key] = value
 
 
-def _is_flask_app(candidate: Any) -> bool:
+def is_flask_app(candidate: Any) -> bool:
     """Return True when ``candidate`` is a Flask WSGI application rather than a Quart ASGI app."""
     if candidate is None or isinstance(candidate, type):
         return False
@@ -582,7 +577,7 @@ def _resolve_from_loaded_module(module: Any, attr_expr: str | None, *, raw_targe
             if candidate is not None and not isinstance(candidate, type) and not inspect.isfunction(candidate):
                 return candidate, f"{mod_name}:{attr_name}", False
         flask_matches = [
-            (key, val) for key, val in vars(module).items() if not key.startswith("_") and _is_flask_app(val)
+            (key, val) for key, val in vars(module).items() if not key.startswith("_") and is_flask_app(val)
         ]
         if len(flask_matches) == 1:
             attr_name, app_obj = flask_matches[0]

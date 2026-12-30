@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from vertebra.db.adapters.db2.config import _normalize_secmec, _normalize_security_option
+from vertebra.db.adapters.db2.config import normalize_secmec, normalize_security_option
 from vertebra.db.driver._common import DB2_DIALECT_TAG, normalize_tls_profile
 from vertebra.utils.module_loader import ensure_module
 
@@ -32,12 +32,12 @@ class DB2Core:
     @staticmethod
     def normalize_security_option(value: str | None) -> str:
         """Return the canonical IBM security token (``none``, ``ssl``, ``kerberos``, or ``kerberos+ssl``)."""
-        return _normalize_security_option(value)
+        return normalize_security_option(value)
 
     @staticmethod
     def normalize_secmec(value: str | int | None) -> str:
         """Return the canonical DRDA SECMEC token (``auto``, ``usridpwd``, ``usrencpwd``, or ``eusridpwd``)."""
-        return _normalize_secmec(value)
+        return normalize_secmec(value)
 
     @staticmethod
     def normalize_tls_profile(value: object) -> str:

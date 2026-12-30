@@ -88,9 +88,9 @@ fn encode_wsgi_headers_into(
 
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(name = "_WsgiStartResponse", freelist = 128, immutable_type)
+    pyclass(name = "WsgiStartResponse", freelist = 128, immutable_type)
 )]
-#[cfg_attr(Py_GIL_DISABLED, pyclass(name = "_WsgiStartResponse", immutable_type))]
+#[cfg_attr(Py_GIL_DISABLED, pyclass(name = "WsgiStartResponse", immutable_type))]
 #[derive(Default)]
 pub struct WsgiStartResponse {
     state: Mutex<StartResponseState>,

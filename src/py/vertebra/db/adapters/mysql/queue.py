@@ -11,10 +11,10 @@ from vertebra.db.driver.capabilities import (
 )
 from vertebra.db.driver.sql_queue import (
     AsyncClaimableSqlQueueStore,
+    BaseSqlQueueStore,
     SqlQueueDialect,
     SqlStatement,
     SyncClaimableSqlQueueStore,
-    _BaseSqlQueueStore,
     parse_table_identifier,
     row_to_reservation,
     serialize_headers,
@@ -30,7 +30,7 @@ __all__ = (
 )
 
 
-class _BaseMySQLQueueStore(_BaseSqlQueueStore):
+class BaseMySQLQueueStore(BaseSqlQueueStore):
     """Shared SQL and parameter builders for synchronous and asynchronous MySQL and MariaDB queue stores."""
 
     __slots__ = ()
@@ -43,7 +43,7 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
         return _is_ignored_ddl_error(exc)
 
     def _select_entry_columns(self) -> str:
-        return _ENTRY_SELECT_COLUMNS
+        return ENTRY_SELECT_COLUMNS
 
     @staticmethod
     def _schema_statements(
@@ -333,7 +333,7 @@ class _BaseMySQLQueueStore(_BaseSqlQueueStore):
         return int(lowered["expires_at_ms"]) <= now_ms or str(lowered["owner_id"]) == owner_id
 
 
-class SyncMySQLQueueStore(_BaseMySQLQueueStore, SyncClaimableSqlQueueStore, SyncQueueReleaseCapable):
+class SyncMySQLQueueStore(BaseMySQLQueueStore, SyncClaimableSqlQueueStore, SyncQueueReleaseCapable):
     """Synchronous MySQL and MariaDB queue store backed by FOR UPDATE SKIP LOCKED."""
 
     __slots__ = ()
@@ -418,7 +418,7 @@ class SyncMySQLQueueStore(_BaseMySQLQueueStore, SyncClaimableSqlQueueStore, Sync
         return False
 
 
-class AsyncMySQLQueueStore(_BaseMySQLQueueStore, AsyncClaimableSqlQueueStore, AsyncQueueReleaseCapable):
+class AsyncMySQLQueueStore(BaseMySQLQueueStore, AsyncClaimableSqlQueueStore, AsyncQueueReleaseCapable):
     """Asynchronous MySQL and MariaDB queue store backed by FOR UPDATE SKIP LOCKED."""
 
     __slots__ = ()
@@ -505,7 +505,7 @@ class AsyncMySQLQueueStore(_BaseMySQLQueueStore, AsyncClaimableSqlQueueStore, As
         return False
 
 
-_ENTRY_SELECT_COLUMNS = (
+ENTRY_SELECT_COLUMNS = (
     "job_id, queue, task_name, payload, attempt, max_attempts, status, "
     "lease_until_ms, scheduled_at_ms, headers, metadata, priority, expires_at_ms, "
     "completed_at_ms, worker_id, heartbeat_at_ms, result, error, last_error"

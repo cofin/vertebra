@@ -17,9 +17,9 @@ from vertebra.framework.middleware.builtin import build_builtin_middlewares
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
 from vertebra.server.discovery import find_document
 from vertebra.server.dispatch.batch import (
-    _compile_worker_middleware_pipeline,
-    _discovery_response,
-    _run_worker_middleware_request,
+    compile_worker_middleware_pipeline,
+    discovery_response,
+    run_worker_middleware_request,
     split_mount_prefix_as_sent,
 )
 from vertebra.server.dispatch.exceptions import (
@@ -38,10 +38,10 @@ from vertebra.server.mounts.middleware import (
     mount_stream_scope,
 )
 from vertebra.server.mounts.spec import (
+    AsgiMountRunner,
     WorkerStartupError,
-    _AsgiMountRunner,
-    _instantiate_mount_runners,
-    _normalize_mount_prefix,
+    instantiate_mount_runners,
+    normalize_mount_prefix,
     resolve_mount_target,
 )
 from vertebra.server.offload import is_rust_offload_active
@@ -50,26 +50,17 @@ from vertebra.server.protocols.asgi.ws_bridge import AsgiWebSocketTarget
 from vertebra.server.protocols.detect import InterfaceMode, detect_interface
 from vertebra.server.protocols.rsgi.adapter import RsgiAdapter
 from vertebra.server.protocols.rsgi.websocket import RsgiWebSocketApp
-from vertebra.server.responses import PendingStream, _coerce_middleware_response
+from vertebra.server.responses import PendingStream
+from vertebra.server.responses.coercion import coerce_middleware_response
 from vertebra.utils.module_loader import ensure_module, import_module
 
 if TYPE_CHECKING:
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, NextHandler
     from vertebra.server.discovery import DiscoveryDocument
     from vertebra.server.worker.runner import Worker
-    from vertebra.server.worker.runtime import _WorkerRuntime
+    from vertebra.server.worker.runtime import WorkerRuntime
 
-__all__ = (
-    "MountedAppRunner",
-    "_WebSocketMountTarget",
-    "_build_exception_context",
-    "_collect_mount_tree",
-    "_collect_websocket_targets",
-    "_resolve_app_middlewares",
-    "build_mount_runners",
-    "enter_mount_lifespans",
-    "lifespan_loop",
-)
+__all__ = ("MountedAppRunner", "build_mount_runners", "enter_mount_lifespans", "lifespan_loop")
 
 _logger = logging.getLogger(__name__)
 _DISCOVERY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -155,12 +146,12 @@ class MountedAppRunner:
             router.add_mount(rel_prefix, idx)
         self._router = router
         self._handlers = compile_handler_table(app._handlers, exception_context=context)
-        self._endpoint: NextHandler = _compile_worker_middleware_pipeline((), self._handlers, context, executor)
+        self._endpoint: NextHandler = compile_worker_middleware_pipeline((), self._handlers, context, executor)
         self._pipeline: NextHandler = (
             compile_middleware_chain(middlewares, self._dispatch_endpoint) if middlewares else self._dispatch_endpoint
         )
         self._coercer = prepare_response_coercer(
-            functools.partial(_coerce_middleware_response, type_encoders=context.type_encoders)
+            functools.partial(coerce_middleware_response, type_encoders=context.type_encoders)
         )
         self._outer: NextHandler = (
             compile_middleware_chain(parent_middlewares, self.handle) if parent_middlewares else self.handle
@@ -179,7 +170,7 @@ class MountedAppRunner:
             submit: Callable that receives the final response.
         """
         async with mount_stream_scope(buffered=False):
-            await _run_worker_middleware_request(self._outer, request, self._parent_context, submit)
+            await run_worker_middleware_request(self._outer, request, self._parent_context, submit)
 
     async def handle(self, request: Request) -> Response:
         """Serve ``request`` through the mounted app.
@@ -280,7 +271,7 @@ class MountedAppRunner:
             return await self._endpoint(request)
         doc = self._find_discovery_document(request)
         if doc is not None:
-            response = _discovery_response(doc, request)
+            response = discovery_response(doc, request)
             if self._context.before_send:
                 response = cast(
                     "Response",
@@ -331,7 +322,7 @@ class MountedAppRunner:
             child_request.state["root_path"] = root_path
         try:
             if protocol == "asgi":
-                asgi_runner = runner._runner if isinstance(runner, _AsgiMountRunner) else runner
+                asgi_runner = runner._runner if isinstance(runner, AsgiMountRunner) else runner
                 response = await drive_asgi_mount(asgi_runner, child_request)
             elif protocol == "rsgi":
                 response = await drive_rsgi_mount(runner, child_request)
@@ -385,7 +376,7 @@ def _resolve_mounts(
     return resolved
 
 
-def _collect_mount_tree(
+def collect_mount_tree(
     parent_key: int,
     parent_prefix: str,
     mounts: Sequence[tuple[str, Any, str]],
@@ -421,9 +412,9 @@ def _collect_mount_tree(
         if isinstance(target, Vertebra):
             children.append((prefix, target, "vertebra"))
             if id(target) not in mount_tree:
-                _collect_mount_tree(
+                collect_mount_tree(
                     id(target),
-                    f"{parent_prefix}{_normalize_mount_prefix(prefix)}",
+                    f"{parent_prefix}{normalize_mount_prefix(prefix)}",
                     target.mounts,
                     native=native,
                     configured=configured,
@@ -436,21 +427,17 @@ def _collect_mount_tree(
     return resolved
 
 
-class _WebSocketMountTarget(msgspec.Struct, frozen=True):
-    """One ASGI or RSGI mount that serves WebSockets under its joined prefix.
-
-    Attributes:
-        prefix: Joined mount prefix; empty for the root.
-        target: Bridge target serving the mount.
-        label: Description of the mounted application for startup errors.
-        parent_prefix: Joined prefix of the mounted ``Vertebra`` app the mount belongs to, or
-            ``None`` for a top-level mount.
-    """
+class WebSocketMountTarget(msgspec.Struct, frozen=True):
+    """One ASGI or RSGI mount that serves WebSockets under its joined prefix."""
 
     prefix: str
+    """Joined mount prefix; empty for the root."""
     target: AsgiWebSocketTarget
+    """Bridge target serving the mount."""
     label: str
+    """Description of the mounted application for startup errors."""
     parent_prefix: str | None = None
+    """Joined prefix of the mounted ``Vertebra`` app the mount belongs to, or ``None`` for a top-level mount."""
 
 
 def _describe_mounted_app(app: Any, parent_prefix: str | None) -> str:
@@ -463,9 +450,9 @@ def _describe_mounted_app(app: Any, parent_prefix: str | None) -> str:
     return f"{label} (in the Vertebra app mounted at {parent_prefix or '/'})"
 
 
-def _collect_websocket_targets(
+def collect_websocket_targets(
     entries: Iterable[tuple[str, Any, str]],
-    targets: list[_WebSocketMountTarget],
+    targets: list[WebSocketMountTarget],
     blocked_prefixes: list[str],
     parent_prefix: str | None = None,
 ) -> None:
@@ -485,7 +472,7 @@ def _collect_websocket_targets(
         elif protocol == "vertebra":
             if prefix:
                 blocked_prefixes.append(prefix)
-            _collect_websocket_targets(
+            collect_websocket_targets(
                 ((joined, child, child_protocol) for _relative, joined, child, child_protocol in runner.children),
                 targets,
                 blocked_prefixes,
@@ -497,7 +484,7 @@ def _collect_websocket_targets(
             if ws_mws:
                 ws_app = wrap_websocket_app(ws_mws, ws_app)
             targets.append(
-                _WebSocketMountTarget(
+                WebSocketMountTarget(
                     prefix=prefix,
                     target=AsgiWebSocketTarget(app=ws_app, root_path=prefix),
                     label=_describe_mounted_app(runner._app, parent_prefix),
@@ -505,14 +492,14 @@ def _collect_websocket_targets(
                 )
             )
         elif protocol == "asgi":
-            asgi_runner = runner._runner if isinstance(runner, _AsgiMountRunner) else runner
+            asgi_runner = runner._runner if isinstance(runner, AsgiMountRunner) else runner
             if isinstance(asgi_runner, AsgiRunner):
                 ws_app = asgi_runner.dispatch_app
                 ws_mws = getattr(runner, "_ws_middlewares", ()) or getattr(asgi_runner, "_ws_middlewares", ())
                 if ws_mws:
                     ws_app = wrap_websocket_app(ws_mws, ws_app)
                 targets.append(
-                    _WebSocketMountTarget(
+                    WebSocketMountTarget(
                         prefix=prefix,
                         target=AsgiWebSocketTarget(
                             app=ws_app,
@@ -525,7 +512,7 @@ def _collect_websocket_targets(
                 )
 
 
-def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
+def build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | None) -> ExceptionDispatchContext:
     """Build the worker exception context from a Vertebra app, or an error_handler-only context for other targets.
 
     Foreign framework apps (Litestar, FastAPI, Flask) expose same-named ``exception_handlers``, ``after_exception``,
@@ -544,7 +531,7 @@ def _build_exception_context(app_obj: Any, error_handler: Callable[..., Any] | N
     )
 
 
-def _resolve_app_middlewares(
+def resolve_app_middlewares(
     app_obj: Any,
     *,
     rust_offload_active: bool | None = None,
@@ -583,7 +570,7 @@ def _resolve_app_middlewares(
 
 def build_mount_runners(
     worker: "Worker",
-    runtime: "_WorkerRuntime",
+    runtime: "WorkerRuntime",
     parent: Any,
     *,
     parent_joined: str,
@@ -624,10 +611,10 @@ def build_mount_runners(
         child_ws_middlewares = (*base_ws, *opts.websocket_middleware)
         if isinstance(target, Vertebra) and target.websocket_middleware:
             child_ws_middlewares = (*child_ws_middlewares, *target.websocket_middleware)
-        relative = _normalize_mount_prefix(prefix)
+        relative = normalize_mount_prefix(prefix)
         joined = f"{parent_joined}{relative}"
         if protocol == "vertebra":
-            context = _build_exception_context(target, parent_context.error_handler)
+            context = build_exception_context(target, parent_context.error_handler)
             children = build_mount_runners(
                 worker,
                 runtime,
@@ -644,7 +631,7 @@ def build_mount_runners(
                 prefix=relative,
                 joined_prefix=joined,
                 context=context,
-                middlewares=_resolve_app_middlewares(target, rust_offload_active=False),
+                middlewares=resolve_app_middlewares(target, rust_offload_active=False),
                 children=children,
                 parent_middlewares=parent_middlewares,
                 parent_context=parent_context,
@@ -661,14 +648,14 @@ def build_mount_runners(
         else:
             runner_prefix = joined
             state = runtime.nested_lifespan_states.get(id(target))
-        [(_, runner, resolved)] = _instantiate_mount_runners(
+        [(_, runner, resolved)] = instantiate_mount_runners(
             [(runner_prefix, target, protocol)],
             runtime.loop_pool,
             lifespan_states={runner_prefix: state} if state is not None else None,
         )
-        if lifespan_states is None and isinstance(runner, _AsgiMountRunner):
+        if lifespan_states is None and isinstance(runner, AsgiMountRunner):
             runner = runner.runner
-        if isinstance(runner, _AsgiMountRunner):
+        if isinstance(runner, AsgiMountRunner):
             runner._inherit_before_send = opts.inherit_before_send
             runner._inherit_state = opts.inherit_state
             runner._ws_middlewares = child_ws_middlewares
@@ -686,7 +673,7 @@ def build_mount_runners(
 
 def enter_mount_lifespans(
     worker: "Worker",
-    runtime: "_WorkerRuntime",
+    runtime: "WorkerRuntime",
     parent_key: int,
     lifespan_states: dict[str, dict[str, Any]] | None,
     *,
@@ -712,12 +699,12 @@ def enter_mount_lifespans(
     Raises:
         WorkerStartupError: A child lifespan failed; ``prefix`` is its joined prefix.
     """
-    enter_shared_lifespan = import_module("vertebra.server.worker.lifespan")._enter_shared_lifespan
+    enter_shared_lifespan = import_module("vertebra.server.worker.lifespan").enter_shared_lifespan
     loop = lifespan_loop(worker, runtime)
     for prefix, target, protocol in runtime.mount_tree[parent_key]:
         if protocol not in {"vertebra", "asgi"}:
             continue
-        joined_prefix = f"{parent_joined}{_normalize_mount_prefix(prefix)}"
+        joined_prefix = f"{parent_joined}{normalize_mount_prefix(prefix)}"
         if protocol == "vertebra":
             target._activate_discovery(joined_prefix, ancestors=ancestors)
         try:
@@ -734,7 +721,7 @@ def enter_mount_lifespans(
             )
 
 
-def lifespan_loop(worker: "Worker", runtime: "_WorkerRuntime") -> asyncio.AbstractEventLoop | None:
+def lifespan_loop(worker: "Worker", runtime: "WorkerRuntime") -> asyncio.AbstractEventLoop | None:
     """Return this worker's primary loop for single-worker runs, or ``None`` for a shared lifespan loop."""
     if worker._worker_count > 1:
         return None

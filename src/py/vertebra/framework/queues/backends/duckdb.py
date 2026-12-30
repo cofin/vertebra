@@ -9,10 +9,7 @@ from vertebra.db.adapters.duckdb.queue import (
     AsyncDuckDBQueueStore,
     SyncDuckDBQueueStore,
 )
-from vertebra.framework.queues.backends.sql import (
-    _SqlQueueBackendBase,
-    unpack_queue_settings,
-)
+from vertebra.framework.queues.backends.sql import SqlQueueBackendBase, unpack_queue_settings
 from vertebra.framework.queues.base import QueueBackendSettings, QueueConfig
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
@@ -69,7 +66,7 @@ CREATE TABLE IF NOT EXISTS vertebra_queue_unique_keys (
 """
 
 
-class DuckDBQueueBackend(_SqlQueueBackendBase[AsyncDuckDBQueueStore, SyncDuckDBQueueStore]):
+class DuckDBQueueBackend(SqlQueueBackendBase[AsyncDuckDBQueueStore, SyncDuckDBQueueStore]):
     """DuckDB task queue backend over ``SyncDuckDBQueueStore`` and ``AsyncDuckDBQueueStore``."""
 
     __slots__ = ("_dsn", "_duckdb_config", "_owned_sync_driver")

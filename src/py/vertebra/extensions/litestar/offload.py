@@ -4,7 +4,8 @@ import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from vertebra.extensions.litestar.router import _unpack_route_handler_map_entry
+from vertebra.extensions.litestar.router import unpack_route_handler_map_entry
+from vertebra.server import offload as server_offload
 from vertebra.server.offload import (
     CompressionOffloadSpec,
     CorsOffloadSpec,
@@ -14,9 +15,6 @@ from vertebra.server.offload import (
     evaluate_cors_response_headers,
     evaluate_openapi_cache_request,
     is_rust_offload_active,
-)
-from vertebra.server.offload import (
-    evaluate_cors_preflight as _server_evaluate_cors_preflight,
 )
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
@@ -58,7 +56,7 @@ def offload_middlewares(
     enable_static = True if cfg is None else cfg.offload_static_files
     enable_openapi = True if cfg is None else cfg.offload_openapi
 
-    blocked_by_middleware = _has_app_blocking_middleware(app)
+    blocked_by_middleware = has_app_blocking_middleware(app)
     compression_spec = _extract_compression_config(app) if enable_compression and not blocked_by_middleware else None
     should_rebuild = False
     if (
@@ -106,7 +104,7 @@ def evaluate_cors_preflight(
     access_control_request_headers: str | None = None,
 ) -> tuple[int, list[tuple[str, str]]]:
     """Evaluate an OPTIONS CORS preflight request against CorsOffloadSpec."""
-    result = _server_evaluate_cors_preflight(
+    result = server_offload.evaluate_cors_preflight(
         spec,
         headers,
         method=method,
@@ -117,11 +115,11 @@ def evaluate_cors_preflight(
     return (400, []) if result is None else result
 
 
-def _supports_v2_layer_resolution(handler: Any) -> bool:
+def supports_v2_layer_resolution(handler: Any) -> bool:
     return hasattr(handler, "ownership_layers")
 
 
-def _is_empty_sentinel(value: Any) -> bool:
+def is_empty_sentinel(value: Any) -> bool:
     if value is None:
         return True
     type_name = getattr(type(value), "__name__", "")
@@ -130,31 +128,31 @@ def _is_empty_sentinel(value: Any) -> bool:
 
 
 def _resolve_handler_layer_seq(handler: Any, attr: str, resolve_attr: str) -> tuple[Any, ...]:
-    if _supports_v2_layer_resolution(handler):
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, resolve_attr, None)
         if callable(resolve_fn):
             return tuple(cast("Iterable[Any]", resolve_fn()))
     raw = getattr(handler, attr, None)
-    return () if raw is None or _is_empty_sentinel(raw) else tuple(raw)
+    return () if raw is None or is_empty_sentinel(raw) else tuple(raw)
 
 
-def _get_handler_guards(handler: Any) -> tuple[Any, ...]:
+def get_handler_guards(handler: Any) -> tuple[Any, ...]:
     return _resolve_handler_layer_seq(handler, "guards", "resolve_guards")
 
 
-def _get_handler_middleware(handler: Any) -> tuple[Any, ...]:
+def get_handler_middleware(handler: Any) -> tuple[Any, ...]:
     return _resolve_handler_layer_seq(handler, "middleware", "resolve_middleware")
 
 
-def _get_handler_opt(handler: Any) -> dict[str, Any]:
-    if _supports_v2_layer_resolution(handler):
+def get_handler_opt(handler: Any) -> dict[str, Any]:
+    if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, "resolve_opts", None)
         if callable(resolve_fn):
             resolved = resolve_fn()
             if isinstance(resolved, dict):
                 return dict(resolved)
     raw = getattr(handler, "opt", None)
-    return {} if _is_empty_sentinel(raw) or not isinstance(raw, dict) else dict(raw)
+    return {} if is_empty_sentinel(raw) or not isinstance(raw, dict) else dict(raw)
 
 
 def _get_app_or_state_config(app: Any, attr: str, state_key: str) -> Any:
@@ -219,8 +217,8 @@ def _extract_compression_config(app: Any) -> CompressionOffloadSpec | None:
             if not isinstance(route_path, str) or not isinstance(handler_map, dict):
                 continue
             for raw_entry in handler_map.values():
-                handler, _ = _unpack_route_handler_map_entry(raw_entry)
-                if _get_handler_opt(handler).get(exclude_opt_key):
+                handler, _ = unpack_route_handler_map_entry(raw_entry)
+                if get_handler_opt(handler).get(exclude_opt_key):
                     excluded_paths.append(route_path)
                     break
 
@@ -257,7 +255,7 @@ def _extract_cors_config(app: Any) -> CorsOffloadSpec | None:
     )
 
 
-def _is_default_local_filesystem(fs: Any) -> bool:
+def is_default_local_filesystem(fs: Any) -> bool:
     """Return True only for Litestar's default local OS filesystem or an adapter wrapping one."""
     if fs is None:
         return True
@@ -327,10 +325,10 @@ def _middleware_targets_http(middleware: Any) -> bool:
     return any(str(getattr(scope, "value", scope)).strip().lower() == "http" for scope in scope_items)
 
 
-def _has_app_blocking_middleware(app: Any) -> bool:
+def has_app_blocking_middleware(app: Any) -> bool:
     """Return True when app-level HTTP middleware (including ``ASGIMiddleware``) could be bypassed by offload."""
     raw_middleware = getattr(app, "middleware", None)
-    if _is_empty_sentinel(raw_middleware) or not raw_middleware:
+    if is_empty_sentinel(raw_middleware) or not raw_middleware:
         return False
     try:
         items = tuple(raw_middleware)
@@ -341,11 +339,11 @@ def _has_app_blocking_middleware(app: Any) -> bool:
 
 def _has_app_static_blocking_hooks(app: Any) -> bool:
     """Return True when app-level request, send hooks, or HTTP middleware must execute for static file requests."""
-    if _has_app_blocking_middleware(app):
+    if has_app_blocking_middleware(app):
         return True
     for attr in ("before_request", "after_request", "before_send"):
         val = getattr(app, attr, None)
-        if not _is_empty_sentinel(val) and bool(val):
+        if not is_empty_sentinel(val) and bool(val):
             return True
     return False
 
@@ -365,7 +363,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
         path_prefix = getattr(cfg, "path", None)
         directories = getattr(cfg, "directories", None)
         fs = getattr(cfg, "file_system", None)
-        if not path_prefix or not directories or not _is_default_local_filesystem(fs):
+        if not path_prefix or not directories or not is_default_local_filesystem(fs):
             continue
         if (
             getattr(cfg, "guards", None)
@@ -392,12 +390,12 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
         if not isinstance(handler_map, dict):
             continue
         for raw_entry in handler_map.values():
-            handler, _ = _unpack_route_handler_map_entry(raw_entry)
+            handler, _ = unpack_route_handler_map_entry(raw_entry)
             if (
-                _get_handler_guards(handler)
-                or any(_middleware_targets_http(mw) for mw in _get_handler_middleware(handler))
-                or (not _is_empty_sentinel(getattr(handler, "before_request", None)) and bool(handler.before_request))
-                or (not _is_empty_sentinel(getattr(handler, "after_request", None)) and bool(handler.after_request))
+                get_handler_guards(handler)
+                or any(_middleware_targets_http(mw) for mw in get_handler_middleware(handler))
+                or (not is_empty_sentinel(getattr(handler, "before_request", None)) and bool(handler.before_request))
+                or (not is_empty_sentinel(getattr(handler, "after_request", None)) and bool(handler.after_request))
             ):
                 continue
             raw_fn = getattr(handler, "fn", None)
@@ -421,7 +419,7 @@ def _extract_static_mounts(app: Any) -> tuple[StaticMountOffloadSpec, ...]:
                 headers = dict(freevars.get("headers") or {})
                 fs = freevars.get("file_system")
                 follow_symlinks = bool(freevars.get("allow_symlinks_outside_directory", False))
-            if not resolved_dirs or not _is_default_local_filesystem(fs):
+            if not resolved_dirs or not is_default_local_filesystem(fs):
                 continue
             route_path = str(getattr(route, "path", ""))
             prefix = route_path.split("{", 1)[0].rstrip("/") or "/"
@@ -462,8 +460,8 @@ def _extract_openapi_schema_payload(app: Any) -> OpenApiOffloadSpec | None:
         handler_map = getattr(route, "route_handler_map", None)
         if isinstance(handler_map, dict):
             for raw_entry in handler_map.values():
-                handler, _ = _unpack_route_handler_map_entry(raw_entry)
-                if _get_handler_guards(handler) or _get_handler_middleware(handler):
+                handler, _ = unpack_route_handler_map_entry(raw_entry)
+                if get_handler_guards(handler) or get_handler_middleware(handler):
                     return None
     try:
         schema_obj = getattr(app, "openapi_schema", None)

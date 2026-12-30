@@ -10,11 +10,11 @@ from vertebra._vertebra import OperationalError, SerializationFailure
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
 from vertebra.db.driver.change_stream import (
-    _BaseChangeStreamSource,
-    _compute_backoff_delay,
-    _SyncMemoryCASCheckpointStore,
-    _validate_int_min,
-    _validate_non_negative_float,
+    BaseChangeStreamSource,
+    SyncMemoryCASCheckpointStore,
+    compute_backoff_delay,
+    validate_int_min,
+    validate_non_negative_float,
 )
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 
@@ -125,11 +125,11 @@ class MongoDBChangeConfig(FrozenBaseStruct, frozen=True):
         if self.resume_after is not None and self.start_after is not None:
             msg = "resume_after and start_after are mutually exclusive"
             raise ImproperConfigurationError(msg)
-        _validate_int_min(self.max_await_time_ms, "max_await_time_ms", 0)
-        _validate_int_min(self.batch_size, "batch_size", 1)
-        _validate_int_min(self.max_reconnect_attempts, "max_reconnect_attempts", 0)
-        _validate_non_negative_float(self.reconnect_backoff_seconds, "reconnect_backoff_seconds")
-        _validate_non_negative_float(self.max_reconnect_backoff_seconds, "max_reconnect_backoff_seconds")
+        validate_int_min(self.max_await_time_ms, "max_await_time_ms", 0)
+        validate_int_min(self.batch_size, "batch_size", 1)
+        validate_int_min(self.max_reconnect_attempts, "max_reconnect_attempts", 0)
+        validate_non_negative_float(self.reconnect_backoff_seconds, "reconnect_backoff_seconds")
+        validate_non_negative_float(self.max_reconnect_backoff_seconds, "max_reconnect_backoff_seconds")
         if self.max_reconnect_backoff_seconds < self.reconnect_backoff_seconds:
             msg = "max_reconnect_backoff_seconds must be >= reconnect_backoff_seconds"
             raise ImproperConfigurationError(msg)
@@ -166,8 +166,8 @@ class MongoDBCheckpoint(FrozenBaseStruct, frozen=True):
         if not self.resume_token:
             msg = "resume_token must not be empty"
             raise ValueError(msg)
-        _validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
-        _validate_int_min(self.version, "version", 1, error_cls=ValueError)
+        validate_int_min(self.next_event_id, "next_event_id", 1, error_cls=ValueError)
+        validate_int_min(self.version, "version", 1, error_cls=ValueError)
 
     def advance(self, *, resume_token: Mapping[str, Any], next_event_id: int) -> "MongoDBCheckpoint":
         """Return the next monotonic checkpoint with ``version + 1``."""
@@ -200,7 +200,7 @@ class MongoDBCheckpointStore(Protocol):
         ...
 
 
-class MemoryMongoDBCheckpointStore(_SyncMemoryCASCheckpointStore[str, MongoDBCheckpoint]):
+class MemoryMongoDBCheckpointStore(SyncMemoryCASCheckpointStore[str, MongoDBCheckpoint]):
     """Thread-safe in-memory optimistic CAS checkpoint store for MongoDB change streams."""
 
     __slots__ = ()
@@ -232,7 +232,7 @@ class MemoryMongoDBCheckpointStore(_SyncMemoryCASCheckpointStore[str, MongoDBChe
         )
 
 
-class _BaseMongoDBChangeStreamSource[DriverT](_BaseChangeStreamSource[DriverT]):
+class _BaseMongoDBChangeStreamSource[DriverT](BaseChangeStreamSource[DriverT]):
     """Shared MongoDB ``$changeStream`` pipeline assembly, checkpoint state, and ``ChangeFeed`` bridge."""
 
     __slots__ = (
@@ -354,7 +354,7 @@ class _BaseMongoDBChangeStreamSource[DriverT](_BaseChangeStreamSource[DriverT]):
         return self._checkpoint.resume_token == resolved_token and resolved_next_id <= self._checkpoint.next_event_id
 
     def _reconnect_delay(self, attempt: int) -> float:
-        return _compute_backoff_delay(
+        return compute_backoff_delay(
             attempt,
             self._config.reconnect_backoff_seconds,
             self._config.max_reconnect_backoff_seconds,

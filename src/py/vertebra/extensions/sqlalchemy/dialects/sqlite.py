@@ -7,11 +7,11 @@ from sqlalchemy.dialects.sqlite.base import SQLiteDialect as BaseSQLiteDialect
 from sqlalchemy.engine.url import URL
 from sqlalchemy.pool import AsyncAdaptedQueuePool, Pool, QueuePool, StaticPool
 
-from vertebra.extensions.sqlalchemy.dialects._base import (
-    _AsyncDialectMixin,
-    _CommonDialectMixin,
-    _resolve_broker_pool_class,
-    _SyncDialectMixin,
+from vertebra.extensions.sqlalchemy.dialects.base import (
+    AsyncDialectMixin,
+    CommonDialectMixin,
+    SyncDialectMixin,
+    resolve_broker_pool_class,
 )
 
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ class _SQLiteDialectMixin:
             or query.get("broker") in {"true", "1", "yes"}
             or query.get("broker_pool") in {"true", "1", "yes"}
         ):
-            return _resolve_broker_pool_class(url, is_async=is_async)
+            return resolve_broker_pool_class(url, is_async=is_async)
         if not cls._is_url_file_db(url):
             return StaticPool
         return AsyncAdaptedQueuePool if is_async else QueuePool
@@ -56,7 +56,7 @@ class _SQLiteDialectMixin:
         max_readers_keys = [key for key in url.query if key.lower() == "max_readers"]
         raw_max_readers = url.query[max_readers_keys[-1]] if max_readers_keys else None
         clean_url = url.difference_update_query(max_readers_keys) if max_readers_keys else url
-        args, kwargs = _CommonDialectMixin.create_connect_args(cast("Any", self), clean_url)
+        args, kwargs = CommonDialectMixin.create_connect_args(cast("Any", self), clean_url)
         if raw_max_readers is not None:
             resolved = raw_max_readers[-1] if isinstance(raw_max_readers, tuple) else raw_max_readers
             kwargs["max_readers"] = int(resolved)
@@ -131,7 +131,7 @@ class _SQLiteDialectMixin:
     _extra_disconnect_phrases = _SQLITE_DISCONNECT_PHRASES
 
 
-class SyncSQLiteDialect(_SQLiteDialectMixin, _SyncDialectMixin, BaseSQLiteDialect):
+class SyncSQLiteDialect(_SQLiteDialectMixin, SyncDialectMixin, BaseSQLiteDialect):
     """SQLAlchemy 2.1 synchronous dialect for SQLite (+vtb / +vertebra)."""
 
     driver = "vtb"
@@ -139,7 +139,7 @@ class SyncSQLiteDialect(_SQLiteDialectMixin, _SyncDialectMixin, BaseSQLiteDialec
     server_version_info: tuple[int, ...] = (3, 45, 0)
 
 
-class AsyncSQLiteDialect(_SQLiteDialectMixin, _AsyncDialectMixin, BaseSQLiteDialect):
+class AsyncSQLiteDialect(_SQLiteDialectMixin, AsyncDialectMixin, BaseSQLiteDialect):
     """SQLAlchemy 2.1 asynchronous dialect for SQLite (+vtb_async / +vertebra_async)."""
 
     driver = "vtb_async"

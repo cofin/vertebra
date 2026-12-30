@@ -28,27 +28,27 @@ from vertebra.di import (
     inspect_callable_bindings,
 )
 from vertebra.extensions.litestar.queues._records import (
-    _build_task_record,
-    _dispatch_repair_sort_key,
-    _dt_to_ms,
-    _ensure_utc,
-    _filter_completed_by_task,
-    _filter_due_pending_records,
-    _fmt_dt,
-    _is_dispatch_repair_candidate,
-    _lq_base,
-    _ms_to_dt,
-    _mutate_fenced_execution_ref,
-    _mutate_finalize_external_dispatch,
-    _mutate_release_external_dispatch,
-    _mutate_scheduled_execution_ref,
-    _now_ms,
-    _paginate_task_records,
-    _parse_dt,
-    _record_to_dict,
-    _set_execution_fields,
-    _utc_now,
+    build_task_record,
+    dispatch_repair_sort_key,
+    dt_to_ms,
+    ensure_utc,
+    filter_completed_by_task,
+    filter_due_pending_records,
+    fmt_dt,
+    is_dispatch_repair_candidate,
+    lq_base,
+    ms_to_dt,
+    mutate_fenced_execution_ref,
+    mutate_finalize_external_dispatch,
+    mutate_release_external_dispatch,
+    mutate_scheduled_execution_ref,
+    paginate_task_records,
+    parse_dt,
+    record_to_dict,
+    set_execution_fields,
+    utc_now,
 )
+from vertebra.extensions.litestar.queues._records import now_ms as current_time_ms
 from vertebra.framework.queues.backends.sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, lazy_exports
@@ -278,7 +278,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Bulk-enqueue task requests into the backing store."""
         if not requests:
             return []
-        now = _utc_now()
+        now = utc_now()
         records: list[QueuedTaskRecord] = []
         entries: list[QueueEntry] = []
         for req in requests:
@@ -322,7 +322,7 @@ class StoreQueueBackend(BaseQueueBackend):
             target_id,
             worker_id,
             expected_attempt,
-            _now_ms() + int(self._lease_seconds * 1000),
+            current_time_ms() + int(self._lease_seconds * 1000),
         )
         entry = await self._store.get_entry(target_id)
         if entry is None:
@@ -361,7 +361,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 entry.job_id,
                 entry.worker_id or self._claim_id,
                 entry.attempt,
-                entry.lease_until_ms or (_now_ms() + int(self._lease_seconds * 1000)),
+                entry.lease_until_ms or (current_time_ms() + int(self._lease_seconds * 1000)),
             )
         return [_entry_to_record(e, store_status="claimed") for e in entries]
 
@@ -396,7 +396,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 claimed_entry.job_id,
                 claimed_entry.worker_id or self._claim_id,
                 claimed_entry.attempt,
-                claimed_entry.lease_until_ms or (_now_ms() + int(self._lease_seconds * 1000)),
+                claimed_entry.lease_until_ms or (current_time_ms() + int(self._lease_seconds * 1000)),
             )
             return _entry_to_record(claimed_entry, store_status="claimed")
 
@@ -408,7 +408,7 @@ class StoreQueueBackend(BaseQueueBackend):
             existing = await self._store.get_entry(target_id)
         if existing is None or (expected_attempt is not None and existing.attempt != expected_attempt):
             return None
-        if existing.scheduled_at_ms is not None and existing.scheduled_at_ms > _now_ms():
+        if existing.scheduled_at_ms is not None and existing.scheduled_at_ms > current_time_ms():
             return None
         ready = await self._store.list_entries(existing.queue, status="ready", limit=100)
         target_idx = next((idx for idx, item in enumerate(ready) if item.job_id == target_id), None)
@@ -432,7 +432,7 @@ class StoreQueueBackend(BaseQueueBackend):
             matched.job_id,
             matched.worker_id or self._claim_id,
             matched.attempt,
-            matched.lease_until_ms or (_now_ms() + int(self._lease_seconds * 1000)),
+            matched.lease_until_ms or (current_time_ms() + int(self._lease_seconds * 1000)),
         )
         return _entry_to_record(matched, store_status="claimed")
 
@@ -532,7 +532,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if not retry:
             delay_s: float | None = None
         elif retry_at is not None:
-            delay_s = max(0.0, (_ensure_utc(retry_at) - _utc_now()).total_seconds())
+            delay_s = max(0.0, (ensure_utc(retry_at) - utc_now()).total_seconds())
         else:
             delay_s = 0.0
         nacked = await self._store.nack(
@@ -552,7 +552,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Extend visibility leases and heartbeat timestamps with one batched renewal per worker."""
         if not touches:
             return HeartbeatTouchResult()
-        now_ms = _now_ms()
+        now_ms = current_time_ms()
         touched_ids: set[UUID] = set()
         missed_ids: set[UUID] = set()
         by_worker: dict[str, list[HeartbeatTouch]] = {}
@@ -664,7 +664,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Recover running tasks whose lease expired or whose heartbeat is older than stale_after."""
         if limit is not None and limit <= 0:
             return StaleTaskRecoveryResult()
-        now_ms = _now_ms()
+        now_ms = current_time_ms()
         cutoff_ms = now_ms - int(stale_after.total_seconds() * 1000)
         fetch_limit = max(limit * 10, 1000) if limit is not None else 1000
         claimed_entries = await self._list_all_store_entries(None, store_status="claimed", initial_limit=fetch_limit)
@@ -723,7 +723,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def expire_overdue(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Transition overdue pending or scheduled records to expired."""
-        now_ms = _now_ms()
+        now_ms = current_time_ms()
         ready_entries = await self._store.list_entries(queue=None, status="ready", limit=max(limit or 1000, 1000))
         overdue = sorted(
             (e for e in ready_entries if e.expires_at_ms is not None and e.expires_at_ms <= now_ms),
@@ -745,7 +745,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     async def cleanup_terminal(self, before: datetime, *, limit: int | None = None) -> int:
         """Clean up terminal queue records older than before."""
-        return await self._store.cleanup_terminal(before_ms=_dt_to_ms(before) or 0, limit=limit)
+        return await self._store.cleanup_terminal(before_ms=dt_to_ms(before) or 0, limit=limit)
 
     async def get_task(self, task_id: UUID) -> QueuedTaskRecord | None:
         """Retrieve a task record by UUID."""
@@ -818,7 +818,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 ):
                     seen_ids.add(record.id)
                     matched.append(record)
-        return _paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
+        return paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
 
     async def cancel_task(
         self,
@@ -842,7 +842,7 @@ class StoreQueueBackend(BaseQueueBackend):
                 return False
             if not include_running and (
                 (store_status is not None and _is_running_status(store_status))
-                or (store_status is None and entry.lease_until_ms > _now_ms())
+                or (store_status is None and entry.lease_until_ms > current_time_ms())
             ):
                 return False
         cancelled = await self._store.cancel(target_id)
@@ -865,7 +865,7 @@ class StoreQueueBackend(BaseQueueBackend):
             return None
         store_status = await self._get_entry_status(target_id)
         if (store_status is not None and not _is_running_status(store_status)) or (
-            store_status is None and entry.lease_until_ms <= _now_ms()
+            store_status is None and entry.lease_until_ms <= current_time_ms()
         ):
             return None
         if not await self._store.interrupt_task(target_id):
@@ -875,7 +875,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if updated is None:
             return None
         record = _entry_to_record(updated, store_status=await self._get_entry_status(target_id))
-        record.queued_at = _ensure_utc(queued_at)
+        record.queued_at = ensure_utc(queued_at)
         return record
 
     async def cancel_tasks(
@@ -917,7 +917,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if limit <= 0:
             return []
         entries = await self._store.list_entries(queue, status="ready", limit=max(limit * 10, 100))
-        return _filter_due_pending_records(
+        return filter_due_pending_records(
             (_entry_to_record(entry, store_status="ready") for entry in entries),
             queue=queue,
             execution_backend=execution_backend,
@@ -935,7 +935,7 @@ class StoreQueueBackend(BaseQueueBackend):
         if limit <= 0:
             return []
         entries = await self._store.list_entries(queue=None, status="completed", limit=max(limit * 10, 1000))
-        return _filter_completed_by_task(
+        return filter_completed_by_task(
             (_entry_to_record(entry, store_status="completed") for entry in entries),
             task_name,
             since=since,
@@ -953,7 +953,7 @@ class StoreQueueBackend(BaseQueueBackend):
             raise QueueConfigurationError("Dispatch repair limit must be non-negative.")
         if limit == 0:
             return DispatchRepairCandidates()
-        now = _utc_now()
+        now = utc_now()
         fetch_limit = max(limit * 10, 1000)
         candidates: list[tuple[QueueEntry, QueuedTaskRecord]] = []
         seen_ids: set[str] = set()
@@ -963,9 +963,9 @@ class StoreQueueBackend(BaseQueueBackend):
                     continue
                 seen_ids.add(entry.job_id)
                 record = _entry_to_record(entry, store_status=store_status)
-                if _is_dispatch_repair_candidate(record, execution_backend, now):
+                if is_dispatch_repair_candidate(record, execution_backend, now):
                     candidates.append((entry, record))
-        candidates.sort(key=lambda item: _dispatch_repair_sort_key(item[1]))
+        candidates.sort(key=lambda item: dispatch_repair_sort_key(item[1]))
         payload_store = self._store if isinstance(self._store, AsyncQueuePayloadCapable) else None
         if payload_store is None:
             self._warn_missing_payload_cas()
@@ -987,7 +987,7 @@ class StoreQueueBackend(BaseQueueBackend):
             selected.append(record)
         return cast(
             "DispatchRepairCandidates",
-            _lq_base().DispatchRepairCandidates(tuple(selected), len(selected), len(selected) == limit),
+            lq_base().DispatchRepairCandidates(tuple(selected), len(selected), len(selected) == limit),
         )
 
     async def reserve_scheduled_execution_ref(
@@ -1002,7 +1002,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Atomically reserve an unexpired pending or scheduled attempt for external dispatch."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _mutate_scheduled_execution_ref(
+            lambda record: mutate_scheduled_execution_ref(
                 record,
                 execution_backend,
                 execution_ref,
@@ -1031,7 +1031,7 @@ class StoreQueueBackend(BaseQueueBackend):
             return None
         store_status = await self._get_entry_status(target_id)
         record = _entry_to_record(entry, store_status=store_status)
-        now = _utc_now()
+        now = utc_now()
         if (
             record.status not in {"pending", "scheduled"}
             or not record.is_due
@@ -1040,9 +1040,9 @@ class StoreQueueBackend(BaseQueueBackend):
         ):
             return None
         if record.expires_at is not None and record.expires_at <= now:
-            await self._store.expire_overdue(now_ms=_now_ms(), limit=None)
+            await self._store.expire_overdue(now_ms=current_time_ms(), limit=None)
             return None
-        _set_execution_fields(record, execution_backend, execution_profile, reservation_ref)
+        set_execution_fields(record, execution_backend, execution_profile, reservation_ref)
         new_payload = encode_json_bytes(_apply_record_execution_fields(_entry_payload_dict(entry, record), record))
         updated = await self._store.replace_payload(
             target_id,
@@ -1062,7 +1062,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Clear a fenced execution_ref on a pending or scheduled task and wake dispatchers."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
+            lambda record: mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
             status_scope="unclaimed",
             notify=True,
         )
@@ -1077,7 +1077,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Atomically rotate a fenced execution_ref on a pending or scheduled task."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _mutate_fenced_execution_ref(
+            lambda record: mutate_fenced_execution_ref(
                 record, expected_retry_count, expected_execution_ref, execution_ref
             ),
             status_scope="unclaimed",
@@ -1094,7 +1094,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Release a provisional external-dispatch reservation back to the queue."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _mutate_release_external_dispatch(
+            lambda record: mutate_release_external_dispatch(
                 record, reservation_ref, execution_backend, execution_profile=execution_profile
             ),
             status_scope="unclaimed",
@@ -1113,7 +1113,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Commit the concrete provider execution_ref for a dispatch reservation."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _mutate_finalize_external_dispatch(
+            lambda record: mutate_finalize_external_dispatch(
                 record, reservation_ref, execution_backend, execution_ref, execution_profile=execution_profile
             ),
             status_scope="unclaimed",
@@ -1130,7 +1130,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Persist an external execution reference on a queued task."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _set_execution_fields(record, execution_backend, execution_profile, execution_ref),
+            lambda record: set_execution_fields(record, execution_backend, execution_profile, execution_ref),
             max_attempts=4,
         )
 
@@ -1144,7 +1144,7 @@ class StoreQueueBackend(BaseQueueBackend):
         """Update a task's execution backend and clear its execution_ref."""
         return await self._cas_payload_record(
             task_id,
-            lambda record: _set_execution_fields(record, execution_backend, execution_profile, None),
+            lambda record: set_execution_fields(record, execution_backend, execution_profile, None),
             max_attempts=4,
             notify=True,
         )
@@ -1186,7 +1186,7 @@ class StoreQueueBackend(BaseQueueBackend):
             )
         ready_entries = await self._list_all_store_entries(queue, store_status="ready", initial_limit=1000)
         scheduled_entries = await self._list_all_store_entries(queue, store_status="scheduled", initial_limit=1000)
-        now_ms = _now_ms()
+        now_ms = current_time_ms()
         seen_unclaimed: set[str] = set()
         pending_count = 0
         scheduled_count = 0
@@ -1281,7 +1281,7 @@ class StoreQueueBackend(BaseQueueBackend):
 
     def _remember_claim(self, job_id: str, owner: str, attempt: int, lease_until_ms: int) -> None:
         if len(self._claimed_state) >= 4096:
-            now_ms = _now_ms()
+            now_ms = current_time_ms()
             expired_ids = [jid for jid, state in self._claimed_state.items() if state[2] <= now_ms]
             for jid in expired_ids:
                 self._claimed_state.pop(jid, None)
@@ -1575,7 +1575,7 @@ def _apply_record_execution_fields(
     else:
         updated.pop("execution_ref", None)
     if record.dispatch_checked_at is not None:
-        updated["dispatch_checked_at"] = _fmt_dt(record.dispatch_checked_at)
+        updated["dispatch_checked_at"] = fmt_dt(record.dispatch_checked_at)
     else:
         updated.pop("dispatch_checked_at", None)
     return updated
@@ -1586,7 +1586,7 @@ def _entry_payload_dict(entry: QueueEntry, record: QueuedTaskRecord) -> dict[str
     decoded = decode_json(entry.payload) if entry.payload else None
     if isinstance(decoded, dict):
         return decoded
-    return _record_to_dict(record, full=False)
+    return record_to_dict(record, full=False)
 
 
 def _is_running_status(store_status: str) -> bool:
@@ -1595,7 +1595,7 @@ def _is_running_status(store_status: str) -> bool:
 
 def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -> TaskStatus:
     """Derive litestar-queues TaskStatus from QueueEntry lease/schedule fields and optional store status."""
-    now_ms = _now_ms()
+    now_ms = current_time_ms()
     if store_status is not None:
         mapped = _STORE_STATUS_MAP.get(store_status.strip().lower())
         if mapped is not None:
@@ -1610,17 +1610,17 @@ def _resolve_record_status(entry: QueueEntry, store_status: str | None = None) -
 
 def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> QueuedTaskRecord:
     """Decode a QueueEntry into a QueuedTaskRecord using authoritative QueueEntry attempt and schedule state."""
-    sched = _ms_to_dt(entry.scheduled_at_ms)
-    expires_at = _ms_to_dt(entry.expires_at_ms)
-    completed_at = _ms_to_dt(entry.completed_at_ms)
-    heartbeat_at = _ms_to_dt(entry.heartbeat_at_ms)
+    sched = ms_to_dt(entry.scheduled_at_ms)
+    expires_at = ms_to_dt(entry.expires_at_ms)
+    completed_at = ms_to_dt(entry.completed_at_ms)
+    heartbeat_at = ms_to_dt(entry.heartbeat_at_ms)
     retry_count = max(0, entry.attempt - 1)
     max_retries = max(0, entry.max_attempts - 1)
     status = _resolve_record_status(entry, store_status)
     decoded_result = decode_queue_result(entry.result)
     data = decode_json(entry.payload) if entry.payload else None
     if isinstance(data, dict):
-        created_at = _parse_dt(data.get("created_at")) or _utc_now()
+        created_at = parse_dt(data.get("created_at")) or utc_now()
         return QueuedTaskRecord(
             task_name=data.get("task_name", entry.task_name),
             id=UUID(data["id"]) if "id" in data else UUID(entry.job_id),
@@ -1635,17 +1635,17 @@ def _entry_to_record(entry: QueueEntry, *, store_status: str | None = None) -> Q
             priority=entry.priority if entry.priority != 0 else int(data.get("priority", 0)),
             max_retries=max_retries,
             retry_count=retry_count,
-            scheduled_at=sched if sched is not None else _parse_dt(data.get("scheduled_at")),
-            expires_at=_parse_dt(data.get("expires_at")) or expires_at,
+            scheduled_at=sched if sched is not None else parse_dt(data.get("scheduled_at")),
+            expires_at=parse_dt(data.get("expires_at")) or expires_at,
             created_at=created_at,
-            queued_at=_parse_dt(data.get("queued_at")) or created_at,
-            completed_at=completed_at if completed_at is not None else _parse_dt(data.get("completed_at")),
+            queued_at=parse_dt(data.get("queued_at")) or created_at,
+            completed_at=completed_at if completed_at is not None else parse_dt(data.get("completed_at")),
             heartbeat_at=heartbeat_at,
             result=decoded_result if entry.result is not None else data.get("result"),
             error=entry.error if entry.error is not None else data.get("error"),
             key=data.get("key") or entry.headers.get("key"),
             metadata={**data.get("metadata", {}), **entry.metadata},
-            dispatch_checked_at=_parse_dt(data.get("dispatch_checked_at")),
+            dispatch_checked_at=parse_dt(data.get("dispatch_checked_at")),
         )
     return QueuedTaskRecord(
         task_name=entry.task_name,
@@ -1685,7 +1685,7 @@ def _build_record_and_entry(
     now: datetime | None = None,
 ) -> tuple[QueuedTaskRecord, QueueEntry]:
     """Construct a QueuedTaskRecord and matching QueueEntry from enqueue arguments."""
-    record = _build_task_record(
+    record = build_task_record(
         task_name,
         args=args,
         kwargs=kwargs,
@@ -1706,13 +1706,13 @@ def _build_record_and_entry(
         job_id=str(record.id),
         queue=queue,
         task_name=task_name,
-        payload=encode_json_bytes(_record_to_dict(record, full=False)),
+        payload=encode_json_bytes(record_to_dict(record, full=False)),
         attempt=1,
         max_attempts=max_retries + 1,
-        scheduled_at_ms=_dt_to_ms(record.scheduled_at),
+        scheduled_at_ms=dt_to_ms(record.scheduled_at),
         headers={"key": key} if key is not None else {},
         priority=priority,
-        expires_at_ms=_dt_to_ms(record.expires_at),
+        expires_at_ms=dt_to_ms(record.expires_at),
         metadata=dict(record.metadata),
     )
     return record, entry
@@ -1724,7 +1724,7 @@ def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReser
         key=reservation.key,
         task_id=UUID(reservation.job_id),
         task_name=reservation.task_name,
-        created_at=_ms_to_dt(reservation.created_at_ms) or _utc_now(),
+        created_at=ms_to_dt(reservation.created_at_ms) or utc_now(),
     )
 
 

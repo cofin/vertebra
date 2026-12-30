@@ -21,12 +21,12 @@ from vertebra.framework.security.principal import (
     SecurityContext,
 )
 from vertebra.framework.security.revocation import (
-    _aware_utc,
-    _decode_b64url,
-    _encode_b64url,
-    _is_strict_text,
-    _read_entropy,
-    _utc_now,
+    aware_utc,
+    decode_b64url,
+    encode_b64url,
+    is_strict_text,
+    read_entropy,
+    utc_now,
 )
 from vertebra.utils.validation import FrozenDict
 
@@ -100,9 +100,9 @@ class WebSocketConnectAuthorization(msgspec.Struct, frozen=True, kw_only=True):
     def __post_init__(self) -> None:
         """Validate identifiers, origin syntax, epoch, and timezone-aware timestamps."""
         if (
-            not _is_strict_text(self.token_id)
-            or not _is_strict_text(self.subject_id)
-            or not _is_strict_text(self.route_name)
+            not is_strict_text(self.token_id)
+            or not is_strict_text(self.subject_id)
+            or not is_strict_text(self.route_name)
             or self.security_epoch.__class__ is not int
             or self.security_epoch < 0
         ):
@@ -113,12 +113,12 @@ class WebSocketConnectAuthorization(msgspec.Struct, frozen=True, kw_only=True):
                 self.origin,
                 native=not self.origin.lower().startswith(_HTTP_ORIGIN_PREFIXES),
             )
-        normalized_expires = _aware_utc(self.expires_at)
+        normalized_expires = aware_utc(self.expires_at)
         msgspec.structs.force_setattr(self, "expires_at", normalized_expires)
         if self.credential_expires_at is not None:
-            msgspec.structs.force_setattr(self, "credential_expires_at", _aware_utc(self.credential_expires_at))
+            msgspec.structs.force_setattr(self, "credential_expires_at", aware_utc(self.credential_expires_at))
         if self.issued_at is not None:
-            normalized_issued = _aware_utc(self.issued_at)
+            normalized_issued = aware_utc(self.issued_at)
             if normalized_expires <= normalized_issued:
                 msg = "WebSocket connect token expires_at must be after issued_at"
                 raise ValueError(msg)
@@ -255,7 +255,7 @@ class WebSocketSecurityConfig(msgspec.Struct, frozen=True, kw_only=True):
                 close_code=codes.unauthenticated,
                 reason="WebSocket authorization is missing",
             )
-        current = _aware_utc(now if now is not None else (self.clock() if self.clock is not None else _utc_now()))
+        current = aware_utc(now if now is not None else (self.clock() if self.clock is not None else utc_now()))
         credential_expiry = getattr(authorization, "credential_expires_at", None)
         if credential_expiry is not None and _is_timestamp_expired(credential_expiry, current):
             return WebSocketHandshakeResult(
@@ -344,7 +344,7 @@ class MemoryWebSocketConnectTokenStore:
         now: datetime,
     ) -> WebSocketConnectAuthorization | None:
         """Atomically verify digest, prune expired entries, and delete one matching record."""
-        current = _aware_utc(now)
+        current = aware_utc(now)
         with self._lock:
             self._prune_expired_locked(current)
             entry = self._entries.get(token_id)
@@ -382,7 +382,7 @@ class WebSocketConnectTokenService:
             raise ValueError(msg)
         self._config = config
         self._store = resolved_store
-        self._clock = clock if clock is not None else (config.clock if config.clock is not None else _utc_now)
+        self._clock = clock if clock is not None else (config.clock if config.clock is not None else utc_now)
         self._entropy = entropy
 
     @property
@@ -409,7 +409,7 @@ class WebSocketConnectTokenService:
         claims: Mapping[str, Any] | None = None,
     ) -> IssuedWebSocketConnectToken:
         """Mint one single-use ``wsct.<id>.<secret>`` connect token bound to route and origin."""
-        if not _is_strict_text(subject_id) or not _is_strict_text(route_name):
+        if not is_strict_text(subject_id) or not is_strict_text(route_name):
             msg = "WebSocket connect token subject_id and route_name must be non-empty text"
             raise ValueError(msg)
         if security_epoch.__class__ is not int or security_epoch < 0:
@@ -428,16 +428,16 @@ class WebSocketConnectTokenService:
         elif allowed:
             msg = "WebSocket connect token requires an allowed origin"
             raise ValueError(msg)
-        now = _aware_utc(self._clock())
+        now = aware_utc(self._clock())
         expires_at = now + effective_ttl
-        normalized_credential_expiry = _aware_utc(credential_expires_at) if credential_expires_at is not None else None
+        normalized_credential_expiry = aware_utc(credential_expires_at) if credential_expires_at is not None else None
         if normalized_credential_expiry is not None:
             if normalized_credential_expiry <= now:
                 msg = "Cannot issue WebSocket connect token for an expired credential"
                 raise ValueError(msg)
             expires_at = min(expires_at, normalized_credential_expiry)
-        token_id = _encode_b64url(self._read_entropy(_TOKEN_ID_BYTES))
-        secret = _encode_b64url(self._read_entropy(_TOKEN_SECRET_BYTES))
+        token_id = encode_b64url(self._read_entropy(_TOKEN_ID_BYTES))
+        secret = encode_b64url(self._read_entropy(_TOKEN_SECRET_BYTES))
         digest = _connect_token_digest(token_id, secret)
         authorization = WebSocketConnectAuthorization(
             token_id=token_id,
@@ -477,7 +477,7 @@ class WebSocketConnectTokenService:
                 reason="Invalid WebSocket connect token",
             )
         token_id, digest = proof
-        current = _aware_utc(now if now is not None else self._clock())
+        current = aware_utc(now if now is not None else self._clock())
         try:
             authorization = await self._store_consume(token_id, digest, now=current)
         except WebSocketConnectTokenUnavailableError:
@@ -531,7 +531,7 @@ class WebSocketConnectTokenService:
         )
 
     def _read_entropy(self, length: int) -> bytes:
-        return _read_entropy(
+        return read_entropy(
             self._entropy,
             length,
             error_cls=ValueError,
@@ -784,7 +784,7 @@ _DIGEST_BYTES = hashlib.sha256().digest_size
 
 def _is_timestamp_expired(value: Any, current: datetime) -> bool:
     if isinstance(value, datetime):
-        return _aware_utc(value) <= current
+        return aware_utc(value) <= current
     if isinstance(value, int | float) and not isinstance(value, bool):
         return float(value) <= current.timestamp()
     return True
@@ -950,7 +950,7 @@ def _is_canonical_origin(value: str, *, native: bool) -> bool:
 
 
 def _decode_token_segment(value: str, *, expected_bytes: int, expected_chars: int) -> bytes | None:
-    return _decode_b64url(value, expected_bytes=expected_bytes, expected_chars=expected_chars)
+    return decode_b64url(value, expected_bytes=expected_bytes, expected_chars=expected_chars)
 
 
 def _connect_token_digest(token_id: str, secret: str) -> bytes:

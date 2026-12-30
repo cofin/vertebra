@@ -6,15 +6,15 @@ from typing import TYPE_CHECKING, Any, Final
 
 from vertebra.framework.params.declaration import ParamDeclaration
 from vertebra.framework.params.markers import (
-    _CONSTRAINT_FIELDS,
-    _DOC_FIELDS,
+    CONSTRAINT_FIELDS,
+    DOC_FIELDS,
     CookieParameter,
     HeaderParameter,
     ParamConflictError,
     ParameterKwarg,
     PathParameter,
     QueryParameter,
-    _ascii_lower,
+    ascii_lower,
 )
 from vertebra.typing import Empty
 
@@ -61,7 +61,7 @@ class LayerParameters:
             if not item.name:
                 msg = f"Layer {item.param_type} parameter requires an explicit non-empty name"
                 raise ParamConflictError(msg)
-            key = (item.param_type, _ascii_lower(item.name) if item.param_type == "header" else item.name)
+            key = (item.param_type, ascii_lower(item.name) if item.param_type == "header" else item.name)
             if key in by_key:
                 msg = f"Duplicate layer {key[0]} parameter {item.name!r}"
                 raise ParamConflictError(msg)
@@ -95,7 +95,7 @@ class LayerParameters:
 
     def get(self, location: "ParameterLocation", wire_name: str) -> ParameterKwarg | None:
         """Look up a layer parameter by ``(location, wire_name)`` using ASCII case-folding for headers."""
-        key = (location, _ascii_lower(wire_name) if location == "header" else wire_name)
+        key = (location, ascii_lower(wire_name) if location == "header" else wire_name)
         return self._by_key.get(key)
 
     def as_tuple(self) -> tuple[ParameterKwarg, ...]:
@@ -117,7 +117,7 @@ class LayerParameters:
     def __contains__(self, key: object) -> bool:
         """Return True when a ``ParamKey`` exists in this layer."""
         if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str) and isinstance(key[1], str):
-            norm_key = (key[0], _ascii_lower(key[1]) if key[0] == "header" else key[1])
+            norm_key = (key[0], ascii_lower(key[1]) if key[0] == "header" else key[1])
             return norm_key in self._by_key
         return False
 
@@ -182,7 +182,7 @@ def merge_parameter_kwargs(base: ParameterKwarg, override: ParameterKwarg) -> Pa
         "include_in_schema": resolved_include,
         "documentation_only": resolved_doc_only,
     }
-    for field in (*_CONSTRAINT_FIELDS, *_DOC_FIELDS):
+    for field in (*CONSTRAINT_FIELDS, *DOC_FIELDS):
         override_val = getattr(override, field)
         kwargs[field] = override_val if override_val is not None else getattr(base, field)
 

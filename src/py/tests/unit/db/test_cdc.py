@@ -65,10 +65,7 @@ from vertebra.db.adapters.spanner.change_stream import (
 )
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
 from vertebra.db.driver.capabilities import AsyncChangeSource, SyncChangeSource
-from vertebra.db.driver.change_stream import (
-    _AsyncMemoryCASCheckpointStore,
-    _compute_backoff_delay,
-)
+from vertebra.db.driver.change_stream import AsyncMemoryCASCheckpointStore, compute_backoff_delay
 from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import ImproperConfigurationError
@@ -112,7 +109,7 @@ class _TestCheckpoint(msgspec.Struct, frozen=True):
     next_event_id: int
 
 
-class _TestAsyncCheckpointStore(_AsyncMemoryCASCheckpointStore[str, _TestCheckpoint]):
+class _TestAsyncCheckpointStore(AsyncMemoryCASCheckpointStore[str, _TestCheckpoint]):
     """Concrete async in-memory CAS checkpoint store for cross-loop tests."""
 
     async def load(self, key: str) -> _TestCheckpoint | None:
@@ -716,7 +713,7 @@ def test_compute_backoff_delay_caps_huge_attempts_without_overflow(
     expected: float,
 ) -> None:
     """Verify _compute_backoff_delay caps arbitrarily large attempt counts at max_seconds."""
-    assert _compute_backoff_delay(attempt, initial_seconds, max_seconds) == expected
+    assert compute_backoff_delay(attempt, initial_seconds, max_seconds) == expected
 
 
 def test_async_memory_cas_checkpoint_store_is_safe_across_loops_and_threads() -> None:

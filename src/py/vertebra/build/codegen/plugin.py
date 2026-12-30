@@ -14,14 +14,14 @@ from vertebra.agent.core.schema import Tool
 from vertebra.build.codegen._manifest import ManifestGenerator
 from vertebra.build.codegen.asyncapi import AsyncAPIGenerator, render_channels_ts
 from vertebra.build.codegen.inertia import (
-    _build_inertia_pages_payload,
-    _extract_shared_props_from_app,
-    _resolve_inertia_config,
+    build_inertia_pages_payload,
     extract_inertia_pages,
+    extract_shared_props_from_app,
     render_inertia_dts,
     render_page_props_ts,
+    resolve_inertia_config,
 )
-from vertebra.build.codegen.metadata import RouteMetadata, _filter_routes
+from vertebra.build.codegen.metadata import RouteMetadata, filter_routes
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.build.codegen.procedures import (
     ProcedureClientGenerator,
@@ -369,7 +369,7 @@ class CodegenPlugin(InitPlugin):
         out.mkdir(parents=True, exist_ok=True)
         written: dict[str, Path] = {}
         effective_routes = (
-            _filter_routes(
+            filter_routes(
                 routes,
                 only_routes=self.config.only_routes,
                 exclude_routes=self.config.exclude_routes,
@@ -448,8 +448,8 @@ class CodegenPlugin(InitPlugin):
                 only_routes=self.config.only_routes,
                 exclude_routes=self.config.exclude_routes,
             )
-            shared_props = _extract_shared_props_from_app(app)
-            inertia_cfg = _resolve_inertia_config(app)
+            shared_props = extract_shared_props_from_app(app)
+            inertia_cfg = resolve_inertia_config(app)
             include_auth = inertia_cfg.type_gen.include_default_auth if (inertia_cfg and inertia_cfg.type_gen) else True
             include_flash = (
                 inertia_cfg.type_gen.include_default_flash if (inertia_cfg and inertia_cfg.type_gen) else True
@@ -457,7 +457,7 @@ class CodegenPlugin(InitPlugin):
 
             inertia_pages_path = out / "inertia-pages.json"
             inertia_pages_path.write_text(
-                format_json(_build_inertia_pages_payload(pages, shared_props), indent=2),
+                format_json(build_inertia_pages_payload(pages, shared_props), indent=2),
                 encoding="utf-8",
             )
             written["inertia_pages"] = inertia_pages_path

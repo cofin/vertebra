@@ -11,25 +11,25 @@ import msgspec
 
 from vertebra._vertebra import SharedQueue
 from vertebra.extensions.litestar.queues._records import (
-    _build_task_record,
-    _bytes_to_record,
-    _dispatch_repair_sort_key,
-    _expire_record,
-    _filter_completed_by_task,
-    _filter_due_pending_records,
-    _fmt_dt,
-    _is_dispatch_repair_candidate,
-    _lq_base,
-    _lq_models,
-    _mutate_fenced_execution_ref,
-    _mutate_finalize_external_dispatch,
-    _mutate_release_external_dispatch,
-    _mutate_scheduled_execution_ref,
-    _paginate_task_records,
-    _parse_dt,
-    _record_to_bytes,
-    _set_execution_fields,
-    _utc_now,
+    build_task_record,
+    bytes_to_record,
+    dispatch_repair_sort_key,
+    expire_record,
+    filter_completed_by_task,
+    filter_due_pending_records,
+    fmt_dt,
+    is_dispatch_repair_candidate,
+    lq_base,
+    lq_models,
+    mutate_fenced_execution_ref,
+    mutate_finalize_external_dispatch,
+    mutate_release_external_dispatch,
+    mutate_scheduled_execution_ref,
+    paginate_task_records,
+    parse_dt,
+    record_to_bytes,
+    set_execution_fields,
+    utc_now,
 )
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.framework.queues.backends.core import (
@@ -150,7 +150,7 @@ class _SharedQueueBackendImpl:
         slot_bytes: int = 8192,
     ) -> None:
         """Initialize the shared-memory queue backend with adaptive wakeup clamping bounds."""
-        _lq_base().BaseQueueBackend.__init__(self, config=config)
+        lq_base().BaseQueueBackend.__init__(self, config=config)
         if backend_config is not None:
             min_wakeup_timeout = backend_config.min_wakeup_timeout
             max_wakeup_timeout = backend_config.max_wakeup_timeout
@@ -213,7 +213,7 @@ class _SharedQueueBackendImpl:
         """Shared-memory backend capabilities."""
         return cast(
             "QueueBackendCapabilities",
-            _lq_models().QueueBackendCapabilities(
+            lq_models().QueueBackendCapabilities(
                 supports_worker_wakeups=True,
                 wakeup_backend="vertebra-shm",
                 wakeups_durable=False,
@@ -298,7 +298,7 @@ class _SharedQueueBackendImpl:
     async def get_task(self, task_id: UUID) -> "QueuedTaskRecord | None":
         """Return a queued task record by UUID from SHM."""
         raw = self.ring.get_record(f"task:{task_id}")
-        return _bytes_to_record(raw) if raw is not None else None
+        return bytes_to_record(raw) if raw is not None else None
 
     async def get_task_by_key(self, key: str) -> "QueuedTaskRecord | None":
         """Return a queued task record by deduplication key from SHM."""
@@ -306,7 +306,7 @@ class _SharedQueueBackendImpl:
         if key_ref is None:
             return None
         raw = self.ring.get_record(f"task:{key_ref.decode('utf-8')}")
-        return _bytes_to_record(raw) if raw is not None else None
+        return bytes_to_record(raw) if raw is not None else None
 
     async def get_tasks(self, task_ids: "Sequence[UUID]") -> "list[QueuedTaskRecord]":
         """Return existing queued task records matching task_ids."""
@@ -328,14 +328,14 @@ class _SharedQueueBackendImpl:
         offset: int = 0,
     ) -> "TaskListPage":
         """Return a paginated slice of SHM task records ordered newest first."""
-        base_mod = _lq_base()
+        base_mod = lq_base()
         statuses, resolved_limit, resolved_offset = base_mod.normalize_task_list_query(
             status=status, limit=limit, offset=offset
         )
         if statuses == ():
             return cast(
                 "TaskListPage",
-                _lq_models().TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0),
+                lq_models().TaskListPage(items=[], limit=resolved_limit, offset=resolved_offset, total=0),
             )
         status_set = set(statuses) if statuses is not None else None
         matched = [
@@ -343,7 +343,7 @@ class _SharedQueueBackendImpl:
             for _, _, record in self._all_records_with_raw()
             if base_mod.record_matches_filters(record, statuses=status_set, queue=queue, task_name=task_name, key=key)
         ]
-        return _paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
+        return paginate_task_records(matched, limit=resolved_limit, offset=resolved_offset)
 
     async def notify_worker_control(self, worker_id: str | None) -> None:
         """Publish a cross-process worker-control hint via SHM."""
@@ -405,7 +405,7 @@ class _SharedQueueBackendImpl:
         execution_backend: str | None = None,
     ) -> "list[QueuedTaskRecord]":
         """Return due pending or scheduled tasks ordered for execution."""
-        return _filter_due_pending_records(
+        return filter_due_pending_records(
             (record for _, _, record in self._all_records_with_raw()),
             queue=queue,
             execution_backend=execution_backend,
@@ -438,26 +438,26 @@ class _SharedQueueBackendImpl:
         raw = ring.get_record(rec_key)
         if raw is None:
             return None, None
-        record = _bytes_to_record(raw)
+        record = bytes_to_record(raw)
         if (
             record.status not in {"pending", "scheduled"}
             or not record.is_due
-            or _lq_base().is_external_dispatch_reservation(record.execution_ref)
+            or lq_base().is_external_dispatch_reservation(record.execution_ref)
             or (expected_retry_count is not None and record.retry_count != expected_retry_count)
             or (expected_execution_ref is not None and record.execution_ref != expected_execution_ref)
         ):
             return None, None
-        now = _utc_now()
+        now = utc_now()
         if record.execution_ref is None and record.expires_at is not None and record.expires_at <= now:
-            _expire_record(record, now)
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+            expire_record(record, now)
+            if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                 ring.wake(True)
                 return None, record
             return None, None
         record.status = "running"
         record.started_at = now
         record.heartbeat_at = now
-        return (record, None) if ring.cas_record(rec_key, raw, _record_to_bytes(record)) else (None, None)
+        return (record, None) if ring.cas_record(rec_key, raw, record_to_bytes(record)) else (None, None)
 
     async def claim_next(
         self,
@@ -494,9 +494,9 @@ class _SharedQueueBackendImpl:
         """Claim records and expire overdue tasks using per-record SHM CAS."""
         if limit <= 0:
             return [], []
-        is_ext_res = _lq_base().is_external_dispatch_reservation
+        is_ext_res = lq_base().is_external_dispatch_reservation
         ring = self.ring
-        now = _utc_now()
+        now = utc_now()
         eligible: list[tuple[str, bytes, QueuedTaskRecord]] = []
         expired: list[QueuedTaskRecord] = []
 
@@ -509,8 +509,8 @@ class _SharedQueueBackendImpl:
             ):
                 continue
             if record.expires_at is not None and record.expires_at <= now:
-                _expire_record(record, now)
-                if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+                expire_record(record, now)
+                if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                     expired.append(record)
                 continue
             if record.scheduled_at is None or record.scheduled_at <= now:
@@ -527,7 +527,7 @@ class _SharedQueueBackendImpl:
             record.status = "running"
             record.started_at = now
             record.heartbeat_at = now
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+            if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                 claimed.append(record)
                 if record.queue in remaining:
                     remaining[record.queue] -= 1
@@ -553,7 +553,7 @@ class _SharedQueueBackendImpl:
             if expected_execution_ref is not None and record.execution_ref != expected_execution_ref:
                 return False
             record.status = "completed"
-            record.completed_at = _utc_now()
+            record.completed_at = utc_now()
             record.heartbeat_at = None
             record.result = result
             record.error = None
@@ -575,7 +575,7 @@ class _SharedQueueBackendImpl:
         clear_execution_ref: bool = False,
     ) -> "QueuedTaskRecord | None":
         """Record a task failure in SHM and either schedule retry or mark failed."""
-        attempts_consumed = _lq_base().attempts_consumed
+        attempts_consumed = lq_base().attempts_consumed
         retried = False
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
@@ -595,7 +595,7 @@ class _SharedQueueBackendImpl:
             record.heartbeat_at = None
             retried = retry and attempts_consumed(record) < record.max_retries
             if retried:
-                now = queued_at or _utc_now()
+                now = queued_at or utc_now()
                 record.retry_count += 1
                 record.queued_at = now
                 record.scheduled_at = retry_at
@@ -605,7 +605,7 @@ class _SharedQueueBackendImpl:
                     record.execution_ref = None
             else:
                 record.status = "failed"
-                record.completed_at = _utc_now()
+                record.completed_at = utc_now()
             return True
 
         updated = await self._cas_task_record(task_id, _mutate, max_attempts=4)
@@ -635,7 +635,7 @@ class _SharedQueueBackendImpl:
             ):
                 return False
             record.status = "cancelled"
-            record.completed_at = _utc_now()
+            record.completed_at = utc_now()
             record.heartbeat_at = None
             return True
 
@@ -650,7 +650,7 @@ class _SharedQueueBackendImpl:
         queued_at: datetime,
     ) -> "QueuedTaskRecord | None":
         """Return an owned running task interrupted during worker shutdown to pending."""
-        interruption_count = _lq_base().interruption_count
+        interruption_count = lq_base().interruption_count
 
         def _mutate(record: "QueuedTaskRecord") -> bool:
             if (
@@ -683,11 +683,11 @@ class _SharedQueueBackendImpl:
         include_running: bool = False,
     ) -> int:
         """Cancel all tasks matching the provided filter predicates."""
-        matches = _lq_base().record_matches_filters
+        matches = lq_base().record_matches_filters
         ring = self.ring
         cancellable = {"pending", "scheduled", "running"} if include_running else {"pending", "scheduled"}
         cancelled = 0
-        now = _utc_now()
+        now = utc_now()
         for rec_key, raw, record in self._all_records_with_raw():
             if record.status not in cancellable or not matches(
                 record, task_name=task_name, queue=queue, kwargs=kwargs, metadata=metadata
@@ -696,7 +696,7 @@ class _SharedQueueBackendImpl:
             record.status = "cancelled"
             record.completed_at = now
             record.heartbeat_at = None
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+            if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                 cancelled += 1
         if cancelled:
             ring.wake(True)
@@ -704,18 +704,18 @@ class _SharedQueueBackendImpl:
 
     async def touch_heartbeats(self, touches: "Sequence[HeartbeatTouch]") -> "HeartbeatTouchResult":
         """Refresh heartbeat_at for active fenced running task attempts."""
-        result = cast("HeartbeatTouchResult", _lq_models().HeartbeatTouchResult())
+        result = cast("HeartbeatTouchResult", lq_models().HeartbeatTouchResult())
         if not touches:
             return result
         ring = self.ring
-        now = _utc_now()
+        now = utc_now()
         for touch in sorted(touches, key=lambda item: str(item.task_id)):
             rec_key = f"task:{touch.task_id}"
             raw = ring.get_record(rec_key)
             if raw is None:
                 result.missed_task_ids.add(touch.task_id)
                 continue
-            record = _bytes_to_record(raw)
+            record = bytes_to_record(raw)
             if record.status != "running" or (
                 touch.expected_retry_count is not None and record.retry_count != touch.expected_retry_count
             ):
@@ -726,7 +726,7 @@ class _SharedQueueBackendImpl:
                 record.metadata.update(touch.metadata_patch)
             target = (
                 result.touched_task_ids
-                if ring.cas_record(rec_key, raw, _record_to_bytes(record))
+                if ring.cas_record(rec_key, raw, record_to_bytes(record))
                 else result.missed_task_ids
             )
             target.add(touch.task_id)
@@ -751,10 +751,10 @@ class _SharedQueueBackendImpl:
         limit: int | None = None,
     ) -> "StaleTaskRecoveryResult":
         """Recover running tasks whose heartbeats are older than stale_after."""
-        base_mod = _lq_base()
+        base_mod = lq_base()
         ring = self.ring
-        cutoff = _utc_now() - stale_after
-        result = cast("StaleTaskRecoveryResult", _lq_models().StaleTaskRecoveryResult())
+        cutoff = utc_now() - stale_after
+        result = cast("StaleTaskRecoveryResult", lq_models().StaleTaskRecoveryResult())
         candidates = [
             (rec_key, raw, record)
             for rec_key, raw, record in self._all_records_with_raw()
@@ -778,16 +778,16 @@ class _SharedQueueBackendImpl:
                 record.execution_ref = None
                 record.error = base_mod.stale_requeue_error(record.error)
                 record.retry_count += 1
-                if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+                if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                     result.requeued += 1
                     result.requeued_task_ids.append(record.id)
                     await self.notify_new_task(record)
                 continue
             record.status = "failed"
-            record.completed_at = _utc_now()
+            record.completed_at = utc_now()
             record.heartbeat_at = None
             record.error = base_mod.STALE_HEARTBEAT_ERROR
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+            if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                 result.failed += 1
                 result.failed_task_ids.append(record.id)
                 if not requeue_on_stale:
@@ -800,7 +800,7 @@ class _SharedQueueBackendImpl:
     async def expire_overdue(self, *, limit: int | None = None) -> "list[QueuedTaskRecord]":
         """Transition overdue pending or scheduled records to expired."""
         ring = self.ring
-        now = _utc_now()
+        now = utc_now()
         expired: list[QueuedTaskRecord] = []
         for rec_key, raw, record in self._all_records_with_raw():
             if limit is not None and len(expired) >= limit:
@@ -812,8 +812,8 @@ class _SharedQueueBackendImpl:
                 or record.expires_at > now
             ):
                 continue
-            _expire_record(record, now)
-            if ring.cas_record(rec_key, raw, _record_to_bytes(record)):
+            expire_record(record, now)
+            if ring.cas_record(rec_key, raw, record_to_bytes(record)):
                 expired.append(record)
         if expired:
             ring.wake(True)
@@ -824,15 +824,15 @@ class _SharedQueueBackendImpl:
         ring = self.ring
         rec_key = f"maint:{name}"
         for _ in range(4):
-            now = _utc_now()
+            now = utc_now()
             raw = ring.get_record(rec_key)
             if raw is not None:
                 existing = decode_json(raw)
                 if isinstance(existing, dict):
-                    exp = _parse_dt(existing.get("expires_at"))
+                    exp = parse_dt(existing.get("expires_at"))
                     if exp is not None and exp > now and existing.get("token") != token:
                         return False
-            if ring.cas_record(rec_key, raw, encode_json_bytes({"token": token, "expires_at": _fmt_dt(now + ttl)})):
+            if ring.cas_record(rec_key, raw, encode_json_bytes({"token": token, "expires_at": fmt_dt(now + ttl)})):
                 return True
         return False
 
@@ -855,25 +855,25 @@ class _SharedQueueBackendImpl:
         limit: int,
     ) -> "DispatchRepairCandidates":
         """Select and mark a bounded, fair page of pending external deliveries."""
-        base_mod = _lq_base()
+        base_mod = lq_base()
         if limit < 0:
             exc_mod = ensure_module("litestar_queues.exceptions", package="litestar-queues")
             raise exc_mod.QueueConfigurationError("Dispatch repair limit must be non-negative.")
         if limit == 0:
             return cast("DispatchRepairCandidates", base_mod.DispatchRepairCandidates())
         ring = self.ring
-        now = _utc_now()
+        now = utc_now()
         candidates = [
             (rec_key, raw, record)
             for rec_key, raw, record in self._all_records_with_raw()
-            if _is_dispatch_repair_candidate(record, execution_backend, now)
+            if is_dispatch_repair_candidate(record, execution_backend, now)
         ]
-        candidates.sort(key=lambda item: _dispatch_repair_sort_key(item[2]))
+        candidates.sort(key=lambda item: dispatch_repair_sort_key(item[2]))
         selected: list[QueuedTaskRecord] = []
         for rec_key, raw, record in candidates[:limit]:
             if record.dispatch_checked_at is None or record.dispatch_checked_at < now:
                 record.dispatch_checked_at = now
-                ring.cas_record(rec_key, raw, _record_to_bytes(record))
+                ring.cas_record(rec_key, raw, record_to_bytes(record))
             selected.append(record)
         return cast(
             "DispatchRepairCandidates",
@@ -892,7 +892,7 @@ class _SharedQueueBackendImpl:
         """Atomically reserve an unexpired pending/scheduled attempt for external dispatch."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _mutate_scheduled_execution_ref(
+            lambda record: mutate_scheduled_execution_ref(
                 record,
                 execution_backend,
                 execution_ref,
@@ -916,8 +916,8 @@ class _SharedQueueBackendImpl:
         raw = ring.get_record(rec_key)
         if raw is None:
             return None
-        record = _bytes_to_record(raw)
-        now = _utc_now()
+        record = bytes_to_record(raw)
+        now = utc_now()
         if (
             record.status not in {"pending", "scheduled"}
             or not record.is_due
@@ -926,11 +926,11 @@ class _SharedQueueBackendImpl:
         ):
             return None
         if record.expires_at is not None and record.expires_at <= now:
-            _expire_record(record, now)
-            ring.cas_record(rec_key, raw, _record_to_bytes(record))
+            expire_record(record, now)
+            ring.cas_record(rec_key, raw, record_to_bytes(record))
             return None
-        _set_execution_fields(record, execution_backend, execution_profile, reservation_ref)
-        return record if ring.cas_record(rec_key, raw, _record_to_bytes(record)) else None
+        set_execution_fields(record, execution_backend, execution_profile, reservation_ref)
+        return record if ring.cas_record(rec_key, raw, record_to_bytes(record)) else None
 
     async def clear_execution_ref(
         self,
@@ -941,7 +941,7 @@ class _SharedQueueBackendImpl:
         """Clear a fenced execution_ref on a pending or scheduled task and wake dispatchers."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
+            lambda record: mutate_fenced_execution_ref(record, expected_retry_count, expected_execution_ref, None),
             notify=True,
         )
 
@@ -955,7 +955,7 @@ class _SharedQueueBackendImpl:
         """Atomically rotate a fenced execution_ref on a pending or scheduled task."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _mutate_fenced_execution_ref(
+            lambda record: mutate_fenced_execution_ref(
                 record, expected_retry_count, expected_execution_ref, execution_ref
             ),
         )
@@ -971,7 +971,7 @@ class _SharedQueueBackendImpl:
         """Release a provisional external-dispatch reservation back to the queue."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _mutate_release_external_dispatch(
+            lambda record: mutate_release_external_dispatch(
                 record, reservation_ref, execution_backend, execution_profile=execution_profile
             ),
             notify=True,
@@ -989,7 +989,7 @@ class _SharedQueueBackendImpl:
         """Commit the concrete provider execution_ref for a dispatch reservation."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _mutate_finalize_external_dispatch(
+            lambda record: mutate_finalize_external_dispatch(
                 record, reservation_ref, execution_backend, execution_ref, execution_profile=execution_profile
             ),
         )
@@ -1005,7 +1005,7 @@ class _SharedQueueBackendImpl:
         """Persist an external execution reference on a queued task."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _set_execution_fields(record, execution_backend, execution_profile, execution_ref),
+            lambda record: set_execution_fields(record, execution_backend, execution_profile, execution_ref),
             max_attempts=4,
         )
 
@@ -1019,7 +1019,7 @@ class _SharedQueueBackendImpl:
         """Update a task's execution backend and clear its execution_ref."""
         return await self._cas_task_record(
             task_id,
-            lambda record: _set_execution_fields(record, execution_backend, execution_profile, None),
+            lambda record: set_execution_fields(record, execution_backend, execution_profile, None),
             max_attempts=4,
             notify=True,
         )
@@ -1036,7 +1036,7 @@ class _SharedQueueBackendImpl:
 
     async def get_statistics(self, *, queue: str | None = None) -> "QueueStatistics":
         """Return aggregate task counts grouped by lifecycle status."""
-        statistics = cast("QueueStatistics", _lq_models().QueueStatistics())
+        statistics = cast("QueueStatistics", lq_models().QueueStatistics())
         for _, _, record in self._all_records_with_raw():
             if queue is None or record.queue == queue:
                 setattr(statistics, record.status, getattr(statistics, record.status) + 1)
@@ -1050,7 +1050,7 @@ class _SharedQueueBackendImpl:
         limit: int = 10,
     ) -> "list[QueuedTaskRecord]":
         """Return recent completed records for task_name ordered newest first."""
-        return _filter_completed_by_task(
+        return filter_completed_by_task(
             (record for _, _, record in self._all_records_with_raw() if record.completed_at is not None),
             task_name,
             since=since,
@@ -1090,7 +1090,7 @@ class _SharedQueueBackendImpl:
         res_key = f"res:{key}"
         reservation = cast(
             "TaskReservation",
-            _lq_models().TaskReservation(key=key, task_id=task_id, task_name=task_name, created_at=_utc_now()),
+            lq_models().TaskReservation(key=key, task_id=task_id, task_name=task_name, created_at=utc_now()),
         )
         if ring.cas_record(res_key, None, _reservation_to_bytes(reservation)):
             return None
@@ -1172,7 +1172,7 @@ class _SharedQueueBackendImpl:
 
     async def time_until_next_due(self, *, queues: tuple[str, ...] = ()) -> float | None:
         """Return seconds until the earliest not-yet-due pending or scheduled record."""
-        now = _utc_now()
+        now = utc_now()
         upcoming = [
             record.scheduled_at
             for _, _, record in self._all_records_with_raw()
@@ -1181,7 +1181,7 @@ class _SharedQueueBackendImpl:
             and record.scheduled_at > now
             and (not queues or record.queue in queues)
         ]
-        return max((min(upcoming) - _utc_now()).total_seconds(), 0.0) if upcoming else None
+        return max((min(upcoming) - utc_now()).total_seconds(), 0.0) if upcoming else None
 
     async def wait_for_completion(self, task_id: UUID, *, timeout: float | None = None) -> bool:
         """Wait until task_id reaches a terminal status or timeout elapses."""
@@ -1219,10 +1219,10 @@ class _SharedQueueBackendImpl:
             if key_ref is not None:
                 existing_raw = ring.get_record(f"task:{key_ref.decode('utf-8')}")
                 if existing_raw is not None:
-                    existing = _bytes_to_record(existing_raw)
+                    existing = bytes_to_record(existing_raw)
                     if not existing.is_terminal:
                         return existing, False
-        record = _build_task_record(
+        record = build_task_record(
             task_name,
             args=args,
             kwargs=kwargs,
@@ -1237,7 +1237,7 @@ class _SharedQueueBackendImpl:
             metadata=metadata,
             record_id=record_id,
         )
-        ring.put_record(f"task:{record.id}", _record_to_bytes(record))
+        ring.put_record(f"task:{record.id}", record_to_bytes(record))
         if key is not None:
             ring.put_record(f"key:{key}", str(record.id).encode("utf-8"))
         return record, True
@@ -1253,7 +1253,7 @@ class _SharedQueueBackendImpl:
         return False
 
     def _all_records_with_raw(self) -> "list[tuple[str, bytes, QueuedTaskRecord]]":
-        return [(rec_key, raw, _bytes_to_record(raw)) for rec_key, raw in self.ring.list_records("task:")]
+        return [(rec_key, raw, bytes_to_record(raw)) for rec_key, raw in self.ring.list_records("task:")]
 
     async def _cas_task_record(
         self,
@@ -1267,8 +1267,8 @@ class _SharedQueueBackendImpl:
         record = cas_record_update(
             self.ring,
             f"task:{task_id}",
-            decode=_bytes_to_record,
-            encode=_record_to_bytes,
+            decode=bytes_to_record,
+            encode=record_to_bytes,
             mutate=mutator,
             max_attempts=max_attempts,
         )
@@ -1309,7 +1309,7 @@ def _remaining_slice_s(deadline: float | None) -> float | None:
 
 def _reservation_to_bytes(res: "TaskReservation") -> bytes:
     return encode_json_bytes(
-        {"key": res.key, "task_id": str(res.task_id), "task_name": res.task_name, "created_at": _fmt_dt(res.created_at)}
+        {"key": res.key, "task_id": str(res.task_id), "task_name": res.task_name, "created_at": fmt_dt(res.created_at)}
     )
 
 
@@ -1317,11 +1317,11 @@ def _bytes_to_reservation(raw: bytes) -> "TaskReservation":
     data = decode_json(raw)
     return cast(
         "TaskReservation",
-        _lq_models().TaskReservation(
+        lq_models().TaskReservation(
             key=str(data["key"]),
             task_id=UUID(str(data["task_id"])),
             task_name=str(data["task_name"]),
-            created_at=_parse_dt(data.get("created_at")) or _utc_now(),
+            created_at=parse_dt(data.get("created_at")) or utc_now(),
         ),
     )
 

@@ -134,8 +134,8 @@ from vertebra.extensions.sqlalchemy.dialects.bigquery import (
     BigQueryExecutionContext,
     BigQueryIdentifierPreparer,
     BigQueryTypeCompiler,
-    _clean_bq_scope_part,
 )
+from vertebra.extensions.sqlalchemy.dialects.bigquery.reflection import clean_bq_scope_part
 from vertebra.extensions.sqlalchemy.dialects.databricks import (
     MAP,
     STRUCT,
@@ -148,12 +148,14 @@ from vertebra.extensions.sqlalchemy.dialects.databricks import (
     DatabricksIdentifierPreparer,
     DatabricksTypeCompiler,
     SyncDatabricksDialect,
-    _resolve_databricks_type,
-    _split_struct_field,
-    _split_top_level_databricks,
 )
 from vertebra.extensions.sqlalchemy.dialects.databricks import (
     TINYINT as DATABRICKS_TINYINT,
+)
+from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
+    resolve_databricks_type,
+    split_struct_field,
+    split_top_level_databricks,
 )
 from vertebra.extensions.sqlalchemy.dialects.db2 import (
     DECFLOAT,
@@ -1518,7 +1520,7 @@ def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:
         dialect._resolve_bq_scope(cast("Any", default_conn), "proj..dataset")
 
     with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery metadata identifier"):
-        _clean_bq_scope_part("proj; DROP TABLE")
+        clean_bq_scope_part("proj; DROP TABLE")
 
 
 def _make_databricks_dialect(arraysize: int = 1000) -> SyncDatabricksDialect:
@@ -1920,7 +1922,7 @@ def test_databricks_struct_backtick_identifiers(
     expected_fields: list[tuple[str, type[Any]]],
 ) -> None:
     """Verify STRUCT parsing keeps commas, brackets, spaces, and doubled backticks inside quoted field names."""
-    resolved = _resolve_databricks_type(SyncDatabricksDialect.ischema_names, raw_struct)
+    resolved = resolve_databricks_type(SyncDatabricksDialect.ischema_names, raw_struct)
     assert isinstance(resolved, STRUCT)
     assert [name for name, _ in resolved.fields] == [name for name, _ in expected_fields]
     assert all(
@@ -1946,8 +1948,8 @@ def test_databricks_split_struct_field_and_top_level_backticks(
     expected: tuple[str, str] | None,
 ) -> None:
     """Verify _split_struct_field and _split_top_level_databricks respect backtick-quoted identifiers."""
-    assert _split_struct_field(raw_field) == expected
-    assert _split_top_level_databricks("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
+    assert split_struct_field(raw_field) == expected
+    assert split_top_level_databricks("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
         "`a,b`: STRING",
         "`c<d>,e` INT",
         "`f``g)h`: BIGINT",

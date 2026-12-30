@@ -37,12 +37,12 @@ if TYPE_CHECKING:
         get_model_spec,
         list_model_specs,
     )
-    from vertebra.embeddings._pushdown import DatabaseEmbedder
     from vertebra.embeddings._remote import (
         RemoteEmbedder,
         RemoteEmbedRequest,
         RemoteEmbedResponse,
     )
+    from vertebra.embeddings.pushdown import DatabaseEmbedder
 
 __all__ = (
     "MODEL_CATALOG",
@@ -79,14 +79,14 @@ __lazy_modules__ = [
     "vertebra.embeddings._google",
     "vertebra.embeddings._local",
     "vertebra.embeddings._models",
-    "vertebra.embeddings._pushdown",
+    "vertebra.embeddings.pushdown",
     "vertebra.embeddings._remote",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "BackendFactory": ("vertebra.embeddings._broker", "BackendFactory"),
     "BackendInferenceCallable": ("vertebra.embeddings._broker", "BackendInferenceCallable"),
-    "DatabaseEmbedder": ("vertebra.embeddings._pushdown", "DatabaseEmbedder"),
+    "DatabaseEmbedder": ("vertebra.embeddings.pushdown", "DatabaseEmbedder"),
     "Embedder": ("vertebra.embeddings._base", "Embedder"),
     "EmbeddingBroker": ("vertebra.embeddings._broker", "EmbeddingBroker"),
     "EmbeddingBrokerConfig": ("vertebra.embeddings._broker", "EmbeddingBrokerConfig"),

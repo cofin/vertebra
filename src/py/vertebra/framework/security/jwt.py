@@ -12,7 +12,7 @@ import msgspec
 from vertebra import _vertebra
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
-from vertebra.framework.security.principal import JWKSUnavailableError, _principal_from_claims
+from vertebra.framework.security.principal import JWKSUnavailableError, principal_from_claims
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
     RevocationUnavailable,
@@ -105,7 +105,7 @@ class JWTAuthGuard:
         claims = self._verify_claims_sync(token, issuer=issuer, audience=audience)
         if self._require_jti:
             _require_jti_claim(claims)
-        return _principal_from_claims(claims)
+        return principal_from_claims(claims)
 
     async def verify_token_async(
         self,
@@ -124,7 +124,7 @@ class JWTAuthGuard:
             revocation=effective_revocation,
             require_jti=effective_require_jti,
         )
-        return _principal_from_claims(claims)
+        return principal_from_claims(claims)
 
     def verify_header(
         self,
@@ -582,7 +582,7 @@ class JWKSVerifier:
             if not isinstance(raw_sub, str) or not raw_sub.strip():
                 msg = "JWT verification failed: missing required subject claim"
                 raise ValueError(msg)
-        return _principal_from_claims(claims)
+        return principal_from_claims(claims)
 
 
 def _extract_bearer_token(header_value: object, *, scheme: str = "bearer") -> str | None:

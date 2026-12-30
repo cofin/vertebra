@@ -9,7 +9,7 @@ from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.agent import confirmation as _confirmation
+from vertebra.agent import confirmation as confirmation_module
 from vertebra.agent.agents import Agent, AgentMessage, ProviderReplay
 from vertebra.agent.core.context import AgentContext, CancellationToken
 from vertebra.agent.core.guards import TurnBudget
@@ -41,7 +41,7 @@ GENERATION_OPTIONS_CONTEXT_KEY: Final = "agent.generation_options"
 """Metadata key on ``AgentContext.metadata`` holding per-turn ``GenerationOptions``."""
 
 type ToolApprovalHandler = Callable[
-    [_confirmation.ConfirmationTicket, Tool, ToolCall],
+    [confirmation_module.ConfirmationTicket, Tool, ToolCall],
     Awaitable[Literal["approve", "reject", "cancel"]],
 ]
 
@@ -283,7 +283,7 @@ class TurnResponse(msgspec.Struct, frozen=True, kw_only=True):
     """All tool invocations requested by the model during the turn."""
     tool_results: tuple[ToolResult, ...] = ()
     """All tool execution results recorded during the turn."""
-    confirmation_ticket: _confirmation.ConfirmationTicket | None = None
+    confirmation_ticket: confirmation_module.ConfirmationTicket | None = None
     """Pending confirmation ticket when `status` is `"confirmation_required"`."""
     status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = "completed"
     """Terminal or paused outcome status of the turn."""
@@ -304,7 +304,7 @@ class TurnResponse(msgspec.Struct, frozen=True, kw_only=True):
 
 
 @runtime_checkable
-class _AsyncClosable(Protocol):  # noqa: PYI046
+class AsyncClosable(Protocol):
     """Protocol for providers or hooks exposing an asynchronous ``aclose`` lifecycle method."""
 
     def aclose(self) -> Awaitable[None]:
@@ -313,7 +313,7 @@ class _AsyncClosable(Protocol):  # noqa: PYI046
 
 
 @runtime_checkable
-class _SyncClosable(Protocol):  # noqa: PYI046
+class SyncClosable(Protocol):
     """Protocol for providers or hooks exposing a synchronous ``close`` lifecycle method."""
 
     def close(self) -> None:
@@ -325,7 +325,7 @@ class TurnCancelled(Exception):
     """An agent context explicitly cancelled its own turn."""
 
 
-class _TurnRelay:
+class TurnRelay:
     """Frame queue between one turn producer and one stream consumer on one event loop."""
 
     __slots__ = ("_closed", "_items", "_limit", "_reader", "_writer")
@@ -446,7 +446,7 @@ class TurnState:
         pending: AgentMessage | None,
         resume_prompt: str,
         confirmation_token: str | None,
-        relay: _TurnRelay | None,
+        relay: TurnRelay | None,
         extra_tools: tuple[Tool, ...] = (),
         approval_handler: ToolApprovalHandler | None = None,
         generation_options: GenerationOptions | None = None,
@@ -483,7 +483,7 @@ class TurnState:
         self.seen_call_ids: set[str] = set()
         self.usage: GenAiUsage | None = None
         self.model_costs: list[float | None] = []
-        self.ticket: _confirmation.ConfirmationTicket | None = None
+        self.ticket: confirmation_module.ConfirmationTicket | None = None
         self.status: Literal["completed", "confirmation_required", "budget_exceeded", "cancelled", "error"] = (
             "completed"
         )

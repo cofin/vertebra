@@ -13,10 +13,10 @@ if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
     from vertebra.server.offload import OffloadPlan
 
-__all__ = ("_RouteLayers", "build_offload_plan", "serialize_offload_config_json")
+__all__ = ("build_offload_plan", "serialize_offload_config_json")
 
 
-class _RouteLayers(msgspec.Struct, frozen=True):
+class RouteLayers(msgspec.Struct, frozen=True):
     """Route-own layer overrides captured before merging application-level layers."""
 
     exception_handlers: dict[int | type[Exception], ExceptionHandler]

@@ -5,15 +5,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from vertebra import _vertebra
 from vertebra._vertebra import (
     WebTransportRecvStream,
     WebTransportSendStream,
     WebTransportSession,
     WebTransportStream,
-    _has_webtransport_handler,
-)
-from vertebra._vertebra import (
-    register_webtransport_handler as _native_register_webtransport_handler,
+    has_webtransport_handler,
 )
 
 __all__ = (
@@ -53,7 +51,7 @@ def _bind_webtransport_handler(
         task.add_done_callback(active_tasks.discard)
         task.add_done_callback(_log_session_task_error)
 
-    _native_register_webtransport_handler(_on_session, target_loop)
+    _vertebra.register_webtransport_handler(_on_session, target_loop)
 
 
 def register_webtransport_handler(
@@ -76,7 +74,7 @@ def register_webtransport_handler(
     global _PENDING_HANDLER
     if handler is None:
         _PENDING_HANDLER = None
-        _native_register_webtransport_handler(None, None)
+        _vertebra.register_webtransport_handler(None, None)
         return
     candidate: object = handler
     if not callable(candidate):
@@ -112,10 +110,10 @@ def activate_pending_webtransport_handler(loop: asyncio.AbstractEventLoop) -> bo
     Returns:
         ``True`` if a handler is active after activation, ``False`` otherwise.
     """
-    if _PENDING_HANDLER is not None and not _has_webtransport_handler():
+    if _PENDING_HANDLER is not None and not has_webtransport_handler():
         _bind_webtransport_handler(_PENDING_HANDLER, loop)
         return True
-    return _has_webtransport_handler()
+    return has_webtransport_handler()
 
 
 class WebTransportDispatcher:

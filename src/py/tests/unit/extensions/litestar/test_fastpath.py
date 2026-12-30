@@ -43,7 +43,7 @@ from vertebra.extensions.litestar.fastpath import (
     preseed_scope_body,
 )
 from vertebra.extensions.litestar.mcp import LitestarA2AMount
-from vertebra.extensions.litestar.offload import _is_empty_sentinel
+from vertebra.extensions.litestar.offload import is_empty_sentinel
 from vertebra.extensions.litestar.plugin import VertebraPlugin
 from vertebra.extensions.litestar.router import ExtractedRoute, RouterTable, extract_routes
 from vertebra.extensions.litestar.store import (
@@ -901,7 +901,7 @@ async def test_fastpath_wrap_asgi_replays_body_on_fallback_and_handles_empty_sen
         "headers": [(b"content-type", b"application/json")],
     }
     fresh_state = ScopeState.from_scope(cast("Any", fresh_scope))
-    assert _is_empty_sentinel(fresh_state.body)
+    assert is_empty_sentinel(fresh_state.body)
 
     invalid_payload = b'{"sku":"BAD","quantity":"not-an-int"}'
     chunks = [

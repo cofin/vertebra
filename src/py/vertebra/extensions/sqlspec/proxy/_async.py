@@ -31,18 +31,18 @@ from vertebra.extensions.sqlspec.provider import (
     BrokerRPCRequest,
     BrokerRPCResponse,
     SQLSpecAsyncProvider,
-    _unlink_arrow_shm,
+    unlink_arrow_shm,
 )
 from vertebra.extensions.sqlspec.proxy._common import (
-    _RAW_ROWS,
-    _TUPLE_ROWS,
-    _BaseProxyDriverMixin,
-    _BaseProxySessionContext,
-    _detect_transport_mode,
-    _Projection,
-    _unwrap_typed_value,
+    RAW_ROWS,
+    TUPLE_ROWS,
+    BaseProxyDriverMixin,
+    BaseProxySessionContext,
+    Projection,
+    detect_transport_mode,
+    unwrap_typed_value,
 )
-from vertebra.extensions.sqlspec.proxy.streaming import _BrokerChunkAsyncRowSource
+from vertebra.extensions.sqlspec.proxy.streaming import BrokerChunkAsyncRowSource
 from vertebra.utils.concurrency import SyncPool
 from vertebra.utils.serializers import encode_msgpack_bytes
 
@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 __all__ = ("ProxyAsyncDriver", "ProxyAsyncSessionContext")
 
 
-class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
+class ProxyAsyncDriver(BaseProxyDriverMixin, AsyncProjection):
     """Asynchronous SQLSpec proxy driver executing queries through SQLSpecAsyncProvider and SHM leases.
 
     Struct projections trust the database column types. They call the struct constructor
@@ -229,7 +229,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             resp = await self._send_rpc(request)
             self._raise_for_error(resp)
             if returns_rows or resp.rows or resp.columns or resp.is_arrow_shm:
-                rows, columns = await self._read_projection(resp, _RAW_ROWS if mode == "raw" else _TUPLE_ROWS)
+                rows, columns = await self._read_projection(resp, RAW_ROWS if mode == "raw" else TUPLE_ROWS)
                 return self._build_select_execution_result(cursor, rows, columns)
             return self.create_execution_result(cursor, rowcount_override=int(resp.rowcount))
 
@@ -250,7 +250,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
 
     def dispatch_select_stream(self, statement: SQL, chunk_size: int) -> AsyncRowStream[dict[str, Any]]:
         """Return an async chunked RPC row stream backed by stream_open, stream_fetch, and stream_close."""
-        return AsyncRowStream(_BrokerChunkAsyncRowSource(self, statement, chunk_size))
+        return AsyncRowStream(BrokerChunkAsyncRowSource(self, statement, chunk_size))
 
     def handle_database_exceptions(self) -> BaseAsyncExceptionHandler:
         """Return async exception handler for proxy driver operations."""
@@ -407,7 +407,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             if auto_acquired and not self._context_entered and not self._in_tx:
                 await self.release_lease()
 
-    async def _read_projection(self, resp: BrokerRPCResponse, projection: _Projection) -> Any:
+    async def _read_projection(self, resp: BrokerRPCResponse, projection: Projection) -> Any:
         if not resp.is_arrow_shm:
             return projection.inline(resp)
         try:
@@ -418,16 +418,16 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
     async def _rpc_cached_fetch_rows(self, sql: str, params: Any = ()) -> tuple[list[tuple[Any, ...]], list[str]]:
         self._check_open()
         async with self._operation_lease():
-            binds = self._coerce_rpc_params(_unwrap_typed_value(params))
+            binds = self._coerce_rpc_params(unwrap_typed_value(params))
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
             self._raise_for_error(resp)
-            rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
+            rows, columns = await self._read_projection(resp, TUPLE_ROWS)
             return rows, columns
 
     async def _rpc_cached_run_dml(self, sql: str, params: Any = ()) -> tuple[int, None]:
         self._check_open()
         async with self._operation_lease():
-            binds = self._coerce_rpc_params(_unwrap_typed_value(params))
+            binds = self._coerce_rpc_params(unwrap_typed_value(params))
             resp = await self._send_rpc(self._build_rpc_request("execute", sql=sql, params=binds))
             self._raise_for_error(resp)
             return resp.rowcount, None
@@ -452,7 +452,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                 return result
             return wire_response(result.get_data() if result.data else [], return_format, status)
         response: RawJsonResponse | RawMsgPackResponse = await self._project_statement(
-            statement, parameters, statement_config, kwargs, _Projection(format=return_format, status=status)
+            statement, parameters, statement_config, kwargs, Projection(format=return_format, status=status)
         )
         return response
 
@@ -475,7 +475,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             )
             return hydrate_result(result, schema_type, one=one, optional=optional)
         return await self._project_statement(
-            statement, parameters, config, kwargs, _Projection(schema_type=schema_type, one=one, optional=optional)
+            statement, parameters, config, kwargs, Projection(schema_type=schema_type, one=one, optional=optional)
         )
 
     async def _project_statement(
@@ -484,7 +484,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         parameters: tuple[Any, ...],
         config: StatementConfig | None,
         kwargs: dict[str, Any],
-        projection: _Projection,
+        projection: Projection,
     ) -> Any:
         self._check_open()
         async with self._operation_lease():
@@ -507,7 +507,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
             )
             self._raise_for_error(resp)
             if is_query or resp.rows or resp.columns or resp.is_arrow_shm:
-                rows, columns = await self._read_projection(resp, _TUPLE_ROWS)
+                rows, columns = await self._read_projection(resp, TUPLE_ROWS)
                 exec_result = self._build_select_execution_result(self, rows, columns)
             else:
                 exec_result = self.create_execution_result(self, rowcount_override=int(resp.rowcount))
@@ -530,7 +530,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         """Dispatch a BrokerRPCRequest asynchronously over the configured provider or raw transport."""
         mode = self._transport_mode
         if mode is None:
-            mode = _detect_transport_mode(self._transport_fn)
+            mode = detect_transport_mode(self._transport_fn)
             self._transport_mode = mode
         res = self._transport_fn(encode_msgpack_bytes(request)) if mode == "raw" else self._transport_fn(request)
         if isinstance(res, Awaitable):
@@ -552,7 +552,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
                 record_last=False,
             )
         finally:
-            await SyncPool.default().submit_async(_unlink_arrow_shm, shm_name)
+            await SyncPool.default().submit_async(unlink_arrow_shm, shm_name)
 
     async def _acquire_broker_lease(self) -> Any:
         """Acquire a lease asynchronously via shared lease helpers unless shared with provider."""
@@ -561,7 +561,7 @@ class ProxyAsyncDriver(_BaseProxyDriverMixin, AsyncProjection):
         return await acquire_lease_async(self.broker, self.pool_name, self.worker_pid)
 
 
-class ProxyAsyncSessionContext(_BaseProxySessionContext[ProxyAsyncDriver]):
+class ProxyAsyncSessionContext(BaseProxySessionContext[ProxyAsyncDriver]):
     """Asynchronous session context manager yielding a lease-pinned ProxyAsyncDriver."""
 
     __slots__ = ()

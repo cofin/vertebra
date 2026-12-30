@@ -33,7 +33,7 @@ from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
 from vertebra.di import DIContext, Provider, TypeDependency
 from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
-from vertebra.framework.app import Vertebra, _make_handler_id
+from vertebra.framework.app import Vertebra
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.routing.procedures import query
 from vertebra.framework.security import (
@@ -69,6 +69,7 @@ from vertebra.framework.security.plugin import mechanisms
 from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY, SecurityRuntimePlan
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.server.dispatch.handlers import compile_handler_spec
+from vertebra.server.routing.paths import make_handler_id
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
@@ -191,10 +192,10 @@ async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() ->
     app.register(internal_ping)
     assert await app.call_procedure("internal_ping") == "pong"
 
-    token_spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/token")])
+    token_spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/token")])
     csrf_token = token_spec.invoker(Request.from_parts("GET", "/token", b""))["token"]
 
-    submit_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/submit")])
+    submit_spec = compile_handler_spec(app._handlers[make_handler_id("POST", "/submit")])
     with pytest.raises(PermissionDeniedError):
         submit_spec.invoker(Request.from_parts("POST", "/submit", b"{}", headers=[("x-forwarded-for", "10.0.0.10")]))
 
@@ -215,7 +216,7 @@ async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() ->
     assert rl_exc.value.status_code == 429
     assert rl_exc.value.headers == {"Retry-After": "30"}
 
-    webhook_spec = compile_handler_spec(app._handlers[_make_handler_id("POST", "/webhook")])
+    webhook_spec = compile_handler_spec(app._handlers[make_handler_id("POST", "/webhook")])
     assert webhook_spec.invoker(
         Request.from_parts("POST", "/webhook", b"{}", headers=[("x-forwarded-for", "10.0.0.30")])
     ) == {"status": "webhook-ok"}
@@ -249,7 +250,7 @@ def test_security_plugin_jwt_auth_rejects_invalid_token_with_bearer_challenge(
         return {"authenticated": sec_ctx.is_authenticated}
 
     token = hs256_token(claims, signing_secret, exp_delta=exp_delta)
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", "/whoami")])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", "/whoami")])
     with pytest.raises(NotAuthorizedException) as exc_info:
         spec.invoker(Request.from_parts("GET", "/whoami", b"", headers=[("authorization", f"Bearer {token}")]))
     assert exc_info.value.status_code == 401
@@ -290,7 +291,7 @@ def test_security_plugin_jwt_auth_maps_claims_and_downgrades_on_excluded_path(
 
     claims = {**JWT_CLAIMS, "roles": ["admin"], "scope": "orders:read", "tenant_id": "acme"}
     headers = [("authorization", f"Bearer {hs256_token(claims, signing_secret)}")] if signing_secret else []
-    spec = compile_handler_spec(app._handlers[_make_handler_id("GET", path)])
+    spec = compile_handler_spec(app._handlers[make_handler_id("GET", path)])
     assert spec.invoker(Request.from_parts("GET", path, b"", headers=headers)) == expected
 
 
@@ -324,7 +325,7 @@ async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() 
         algorithm="RS256",
         headers={"kid": "sec-rsa-1"},
     )
-    jwks_spec = compile_handler_spec(jwks_app._handlers[_make_handler_id("GET", "/jwks-me")])
+    jwks_spec = compile_handler_spec(jwks_app._handlers[make_handler_id("GET", "/jwks-me")])
     jwks_payload = await jwks_spec.invoker(
         Request.from_parts("GET", "/jwks-me", b"", headers=[("authorization", f"Bearer {tok}")])
     )
@@ -348,7 +349,7 @@ async def test_security_plugin_jwks_and_non_shadowing_user_principal_provider() 
         assert principal is custom_principal
         return {"subject": principal.subject}
 
-    admin_spec = compile_handler_spec(composed_app._handlers[_make_handler_id("GET", "/admin-only")])
+    admin_spec = compile_handler_spec(composed_app._handlers[make_handler_id("GET", "/admin-only")])
     assert admin_spec.invoker(Request.from_parts("GET", "/admin-only", b"")) == {"subject": "custom-admin"}
 
 
@@ -360,7 +361,7 @@ def _subject_route(plugin: SecurityPlugin, path: str = "/whoami") -> Any:
     async def whoami(principal: TypeDependency[Principal | None]) -> dict[str, str | None]:
         return {"subject": principal.subject if principal is not None else None}
 
-    return compile_handler_spec(app._handlers[_make_handler_id("GET", path)])
+    return compile_handler_spec(app._handlers[make_handler_id("GET", path)])
 
 
 @pytest.mark.parametrize(
@@ -590,7 +591,7 @@ def _context_route(plugin: SecurityPlugin) -> Any:
             "headers": sec_ctx.headers,
         }
 
-    return compile_handler_spec(app._handlers[_make_handler_id("GET", "/context")])
+    return compile_handler_spec(app._handlers[make_handler_id("GET", "/context")])
 
 
 def test_security_plugin_without_auth_source_builds_context_without_reading_the_request() -> None:
@@ -658,7 +659,7 @@ def _iap_route(plugin: SecurityPlugin) -> Any:
             "roles": sorted(principal.roles) if principal is not None else [],
         }
 
-    return compile_handler_spec(app._handlers[_make_handler_id("GET", "/iap-me")])
+    return compile_handler_spec(app._handlers[make_handler_id("GET", "/iap-me")])
 
 
 @pytest.mark.parametrize(

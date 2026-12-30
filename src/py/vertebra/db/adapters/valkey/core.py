@@ -2,21 +2,13 @@
 
 from typing import Any
 
+from vertebra.db.driver import resp as resp_driver
 from vertebra.db.driver.resp import (
     HASH_SLOT_COUNT,
     NON_KEY_COMMANDS,
     ClusterRedirect,
     PubSubMessage,
     RESP3Error,
-)
-from vertebra.db.driver.resp import (
-    crc16_xmodem as _shared_crc16_xmodem,
-)
-from vertebra.db.driver.resp import (
-    hash_slot as _shared_hash_slot,
-)
-from vertebra.db.driver.resp import (
-    parse_cluster_redirect as _shared_parse_cluster_redirect,
 )
 from vertebra.typing import ImproperConfigurationError
 
@@ -28,9 +20,6 @@ __all__ = (
     "RESP3Error",
     "RESP3Parser",
     "ValkeyCore",
-    "_build_valkey_client_config",
-    "_decode_pubsub_item",
-    "_reject_valkey_url",
     "crc16_xmodem",
     "encode_hello3_handshake",
     "encode_resp_command",
@@ -203,12 +192,12 @@ class ValkeyCore:
     @staticmethod
     def crc16_xmodem(data: bytes | bytearray | memoryview | str) -> int:
         """Compute CRC16-XMODEM (polynomial 0x1021, initial value 0x0000) for Valkey Cluster."""
-        return _shared_crc16_xmodem(data, native_module="vertebra.db.adapters.valkey._native")
+        return resp_driver.crc16_xmodem(data, native_module="vertebra.db.adapters.valkey._native")
 
     @staticmethod
     def hash_slot(key: str | bytes) -> int:
         """Compute the Valkey Cluster hash slot (0..16383) for a given key string or bytes."""
-        return _shared_hash_slot(key, native_module="vertebra.db.adapters.valkey._native")
+        return resp_driver.hash_slot(key, native_module="vertebra.db.adapters.valkey._native")
 
     @staticmethod
     def encode_resp_command(*parts: str | bytes | int | float) -> bytes:
@@ -244,7 +233,7 @@ class ValkeyCore:
     @staticmethod
     def parse_cluster_redirect(error_message: str | bytes) -> ClusterRedirect | None:
         """Parse a Valkey Cluster MOVED or ASK redirection error."""
-        return _shared_parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.valkey._native")
+        return resp_driver.parse_cluster_redirect(error_message, native_module="vertebra.db.adapters.valkey._native")
 
 
 crc16_xmodem = ValkeyCore.crc16_xmodem
@@ -254,7 +243,7 @@ encode_hello3_handshake = ValkeyCore.encode_hello3_handshake
 parse_cluster_redirect = ValkeyCore.parse_cluster_redirect
 
 
-def _reject_valkey_url(url: str) -> None:
+def reject_valkey_url(url: str) -> None:
     """Validate that the given URL is a supported Valkey scheme.
 
     Args:
@@ -272,7 +261,7 @@ def _reject_valkey_url(url: str) -> None:
         raise ImproperConfigurationError(msg)
 
 
-def _build_valkey_client_config(mod: Any, config: Any) -> Any:
+def build_valkey_client_config(mod: Any, config: Any) -> Any:
     """Construct a native ValkeyClientConfig from a ValkeyConfig instance."""
     sentinel_nodes_list = [
         f"{node[0]}:{node[1]}" if isinstance(node, (tuple, list)) else str(node) for node in config.sentinel_nodes
@@ -306,7 +295,7 @@ def _build_valkey_client_config(mod: Any, config: Any) -> Any:
     )
 
 
-def _decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
+def decode_pubsub_item(item: dict[str, Any]) -> PubSubMessage:
     """Convert a native listener message dictionary into a PubSubMessage struct."""
     kind = str(item.get("type", "message"))
     ch = str(item.get("channel", ""))

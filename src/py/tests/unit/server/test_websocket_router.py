@@ -24,7 +24,7 @@ from vertebra.framework.routing.router import Route, handler_id
 from vertebra.framework.routing.websocket import WEBSOCKET_AUTHORIZATION_STATE_KEY, WEBSOCKET_STATE_KEY, WebSocket
 from vertebra.framework.security import Principal, SecurityContext, SecurityPlugin
 from vertebra.framework.security.jwt import JWTAuthGuard
-from vertebra.framework.security.plugin import _SECURITY_CONTEXT_STATE_KEY
+from vertebra.framework.security.plugin import SECURITY_CONTEXT_STATE_KEY
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.server.dispatch.handlers import compile_handler_spec
@@ -715,7 +715,7 @@ def test_security_fallbacks_without_plugin() -> None:
     snapshot = AuthorizationSnapshot(roles=frozenset({"member"}))
     cached = SecurityContext(principal=cached_principal, authorization=snapshot)
     tokened, _ = _handshake()
-    tokened.state[_SECURITY_CONTEXT_STATE_KEY] = cached
+    tokened.state[SECURITY_CONTEXT_STATE_KEY] = cached
     _invoke_seed(app, tokened)
 
     anonymous_context, anonymous_principal, anonymous_authorization = seen[0]
@@ -735,7 +735,7 @@ def test_security_plugin_providers_are_kept() -> None:
 
     cached = SecurityContext(principal=Principal(subject="user-1"))
     request, _ = _handshake()
-    request.state[_SECURITY_CONTEXT_STATE_KEY] = cached
+    request.state[SECURITY_CONTEXT_STATE_KEY] = cached
     _invoke_seed(app, request)
 
     assert seen == [cached]

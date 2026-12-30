@@ -6,21 +6,11 @@ import msgspec
 
 from vertebra.framework.auth.oauth import ProviderTokenSet
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
-from vertebra.framework.security.revocation import (
-    _aware_utc as aware_utc,
-)
-from vertebra.framework.security.revocation import (
-    _is_strict_text as is_strict_text,
-)
+from vertebra.framework.security.revocation import aware_utc as aware_utc
+from vertebra.framework.security.revocation import is_strict_text as is_strict_text
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
-__all__ = (
-    "ProviderTokenReference",
-    "StoredProviderTokens",
-    "_needs_rotation",
-    "decode_provider_tokens",
-    "encode_provider_tokens",
-)
+__all__ = ("ProviderTokenReference", "StoredProviderTokens", "decode_provider_tokens", "encode_provider_tokens")
 
 
 class ProviderTokenReference(msgspec.Struct, frozen=True, kw_only=True):
@@ -175,5 +165,5 @@ def _token_vault_aad(account_id: str, provider: str) -> bytes:
     return f"vertebra:oauth-token-vault:v1\x00{account_id}\x00{provider}".encode()
 
 
-def _needs_rotation(protector: SecretProtector, protected: ProtectedSecret) -> bool:
+def needs_rotation(protector: SecretProtector, protected: ProtectedSecret) -> bool:
     return protected.key_version != protector.active_key_version
