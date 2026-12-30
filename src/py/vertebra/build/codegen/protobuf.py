@@ -33,7 +33,7 @@ from vertebra.framework.routing.procedures import ProcedureRouter
 from vertebra.utils.text import pascalize, snake_case
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
 __all__ = (
     "ProtoFieldSpec",
@@ -45,7 +45,6 @@ __all__ = (
     "ProtobufParser",
 )
 
-_PROTO_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROTO_PACKAGE_STMT_RE = re.compile(r"^package\s+([a-zA-Z0-9_.]+)$")
 _PROTO_IMPORT_STMT_RE = re.compile(r'^import\s+(?:(?:public|weak)\s+)?["\']([^"\']+)["\']$')
 _PROTO_ENUM_MEMBER_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)(?:\s*\[.*\])?$")
@@ -190,21 +189,11 @@ class ProtoSpec(msgspec.Struct, frozen=True):
 class ProtobufParser:
     """Parse .proto v3 files into ProtoSpec, codegen IR (ObjectType + RouteMetadata), and runtime msgspec types."""
 
-    @classmethod
-    def parse(
-        cls,
-        proto_source: str | Path,
-        *,
-        imports: dict[str, ProtoSpec] | None = None,
-    ) -> ProtoSpec:
-        """Parse a .proto source string or file path into a ProtoSpec."""
-        text = proto_source.read_text(encoding="utf-8") if isinstance(proto_source, Path) else str(proto_source)
-        cleaned = _strip_proto_comments(text)
-
-        top_items = _iter_scope_items(cleaned)
+    @staticmethod
+    def _parse_header(cleaned: str) -> tuple[str, list[str]]:
         package = "vertebra.v1"
         parsed_imports: list[str] = []
-        for stmt, block_body in top_items:
+        for stmt, block_body in _iter_scope_items(cleaned):
             if block_body is not None:
                 continue
             pkg_match = _PROTO_PACKAGE_STMT_RE.match(stmt)
@@ -216,36 +205,33 @@ class ProtobufParser:
                 imp_path = imp_match.group(1)
                 if imp_path not in parsed_imports:
                     parsed_imports.append(imp_path)
+        return package, parsed_imports
 
-        imported_messages, imported_enums, _imported_enum_numbers, imported_short_map, ambiguous_short = (
-            _resolve_proto_imports(tuple(parsed_imports), imports)
-        )
-
+    @classmethod
+    def _collect_declarations(cls, cleaned: str) -> "tuple[list[_RawProtoMessage], list[_RawProtoEnum]]":
         raw_enums: list[_RawProtoEnum] = []
         seen_top_names: set[str] = set()
         for enum_name, enum_body in cls._extract_named_blocks(cleaned, "enum"):
             if enum_name in seen_top_names:
-                msg = f"Duplicate top-level proto declaration {enum_name!r}"
-                raise ValueError(msg)
+                raise ValueError(f"Duplicate top-level proto declaration {enum_name!r}")
             seen_top_names.add(enum_name)
             members, member_numbers = _parse_enum_body_with_numbers(enum_body)
             raw_enums.append(
-                _RawProtoEnum(
-                    short_name=enum_name,
-                    scope_path=(),
-                    members=members,
-                    numbers=member_numbers,
-                )
+                _RawProtoEnum(short_name=enum_name, scope_path=(), members=members, numbers=member_numbers)
             )
-
         raw_messages: list[_RawProtoMessage] = []
         for msg_name, msg_body in cls._extract_named_blocks(cleaned, "message"):
             if msg_name in seen_top_names:
-                msg = f"Duplicate top-level proto declaration {msg_name!r}"
-                raise ValueError(msg)
+                raise ValueError(f"Duplicate top-level proto declaration {msg_name!r}")
             seen_top_names.add(msg_name)
             _collect_message_definitions(msg_name, msg_body, (), raw_messages, raw_enums)
+        return raw_messages, raw_enums
 
+    @staticmethod
+    def _assign_type_ids(
+        raw_messages: "Sequence[_RawProtoMessage]",
+        raw_enums: "Sequence[_RawProtoEnum]",
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[str, ...]], dict[str, dict[str, int]]]:
         short_name_counts: Counter[str] = Counter(
             [item.short_name for item in raw_messages] + [item.short_name for item in raw_enums]
         )
@@ -294,8 +280,18 @@ class ProtobufParser:
             if qname not in qualified_to_id:
                 _assign_id(raw_msg.short_name, raw_msg.scope_path)
 
-        imported_symbols = set(imported_messages) | set(imported_enums)
+        return qualified_to_id, short_to_id, enums, enum_numbers
 
+    @staticmethod
+    def _build_message_specs(
+        raw_messages: "Sequence[_RawProtoMessage]",
+        package: str,
+        qualified_to_id: dict[str, str],
+        short_to_id: dict[str, str],
+        imported_symbols: set[str],
+        imported_short_map: dict[str, str],
+        ambiguous_short: set[str],
+    ) -> dict[str, ProtoMessageSpec]:
         messages: dict[str, ProtoMessageSpec] = {}
         for raw_msg in raw_messages:
             qname = ".".join((*raw_msg.scope_path, raw_msg.short_name))
@@ -303,60 +299,50 @@ class ProtobufParser:
             current_scope = (*raw_msg.scope_path, raw_msg.short_name)
             resolved_fields_list: list[ProtoFieldSpec] = []
             for raw_field in raw_msg.fields:
-                if raw_field.map_value_raw_type is not None:
-                    resolved_key = raw_field.raw_type
-                    resolved_map_val = _resolve_proto_type(
-                        raw_field.map_value_raw_type,
-                        package,
-                        current_scope,
-                        qualified_to_id,
-                        short_to_id,
-                        imported_symbols=imported_symbols,
-                        imported_short_map=imported_short_map,
-                        ambiguous_short=ambiguous_short,
+                is_map = raw_field.map_value_raw_type is not None
+                target_raw_type = (
+                    raw_field.map_value_raw_type if raw_field.map_value_raw_type is not None else raw_field.raw_type
+                )
+                resolved_type = _resolve_proto_type(
+                    target_raw_type,
+                    package,
+                    current_scope,
+                    qualified_to_id,
+                    short_to_id,
+                    imported_symbols=imported_symbols,
+                    imported_short_map=imported_short_map,
+                    ambiguous_short=ambiguous_short,
+                )
+                resolved_fields_list.append(
+                    ProtoFieldSpec(
+                        name=raw_field.name,
+                        proto_type=raw_field.raw_type if is_map else resolved_type,
+                        number=raw_field.number,
+                        repeated=False if is_map else raw_field.repeated,
+                        optional=False if is_map else raw_field.optional,
+                        map_value_type=resolved_type if is_map else None,
+                        map_key_type=raw_field.raw_type if is_map else None,
+                        oneof=raw_field.oneof,
                     )
-                    resolved_fields_list.append(
-                        ProtoFieldSpec(
-                            name=raw_field.name,
-                            proto_type=resolved_key,
-                            number=raw_field.number,
-                            repeated=False,
-                            optional=False,
-                            map_value_type=resolved_map_val,
-                            map_key_type=resolved_key,
-                            oneof=raw_field.oneof,
-                        )
-                    )
-                else:
-                    resolved_type = _resolve_proto_type(
-                        raw_field.raw_type,
-                        package,
-                        current_scope,
-                        qualified_to_id,
-                        short_to_id,
-                        imported_symbols=imported_symbols,
-                        imported_short_map=imported_short_map,
-                        ambiguous_short=ambiguous_short,
-                    )
-                    resolved_fields_list.append(
-                        ProtoFieldSpec(
-                            name=raw_field.name,
-                            proto_type=resolved_type,
-                            number=raw_field.number,
-                            repeated=raw_field.repeated,
-                            optional=raw_field.optional,
-                            map_value_type=None,
-                            map_key_type=None,
-                            oneof=raw_field.oneof,
-                        )
-                    )
+                )
             messages[msg_id] = ProtoMessageSpec(name=msg_id, fields=tuple(resolved_fields_list))
+        return messages
 
+    @classmethod
+    def _build_service_specs(
+        cls,
+        cleaned: str,
+        package: str,
+        qualified_to_id: dict[str, str],
+        short_to_id: dict[str, str],
+        imported_symbols: set[str],
+        imported_short_map: dict[str, str],
+        ambiguous_short: set[str],
+    ) -> dict[str, ProtoServiceSpec]:
         services: dict[str, ProtoServiceSpec] = {}
         for svc_name, svc_body in cls._extract_named_blocks(cleaned, "service"):
             if svc_name in services:
-                msg = f"Duplicate proto service declaration {svc_name!r}"
-                raise ValueError(msg)
+                raise ValueError(f"Duplicate proto service declaration {svc_name!r}")
             methods: list[ProtoMethodSpec] = []
             seen_method_names: set[str] = set()
             for header, rpc_block in _iter_scope_items(svc_body):
@@ -367,8 +353,7 @@ class ProtobufParser:
                     continue
                 m_name, c_stream, in_type, s_stream, out_type = rpc_match.groups()
                 if m_name in seen_method_names:
-                    msg = f"Duplicate RPC method {m_name!r} in service {svc_name!r}"
-                    raise ValueError(msg)
+                    raise ValueError(f"Duplicate RPC method {m_name!r} in service {svc_name!r}")
                 seen_method_names.add(m_name)
                 methods.append(
                     ProtoMethodSpec(
@@ -398,7 +383,20 @@ class ProtobufParser:
                     )
                 )
             services[svc_name] = ProtoServiceSpec(name=svc_name, methods=tuple(methods))
+        return services
 
+    @classmethod
+    def _build_declared_and_routes(
+        cls,
+        *,
+        package: str,
+        messages: dict[str, ProtoMessageSpec],
+        enums: dict[str, tuple[str, ...]],
+        services: dict[str, ProtoServiceSpec],
+        imported_messages: dict[str, ProtoMessageSpec],
+        imported_enums: dict[str, tuple[str, ...]],
+        source_file: Path,
+    ) -> tuple[dict[str, ObjectType], list[RouteMetadata]]:
         all_messages: dict[str, ProtoMessageSpec] = {**imported_messages, **messages}
         all_enums: dict[str, tuple[str, ...]] = {**imported_enums, **enums}
 
@@ -407,36 +405,21 @@ class ProtobufParser:
             ir_fields: dict[str, TypeNode] = {}
             opt_fields: set[str] = set()
             for f in msg_spec.fields:
-                node = cls._field_to_ir_node(f, all_messages, all_enums, raw_declared_types)
-                ir_fields[f.name] = node
+                ir_fields[f.name] = cls._field_to_ir_node(f, all_messages, all_enums, raw_declared_types)
                 if f.optional or f.oneof is not None:
                     opt_fields.add(f.name)
-            raw_declared_types[msg_name] = ObjectType(
-                name=msg_name,
-                fields=ir_fields,
-                optional_fields=opt_fields,
-            )
+            raw_declared_types[msg_name] = ObjectType(name=msg_name, fields=ir_fields, optional_fields=opt_fields)
 
         resolved_cache: dict[str, ObjectType] = {}
         declared_types: dict[str, ObjectType] = {}
         for msg_name in messages:
-            resolved_obj, _ = cls._resolve_object_type(
-                msg_name,
-                raw_declared_types,
-                frozenset(),
-                resolved_cache,
-            )
+            resolved_obj, _ = cls._resolve_object_type(msg_name, raw_declared_types, frozenset(), resolved_cache)
             declared_types[msg_name] = resolved_obj
 
         all_declared_for_routes: dict[str, ObjectType] = dict(declared_types)
         for msg_name in imported_messages:
             if msg_name not in all_declared_for_routes:
-                resolved_obj, _ = cls._resolve_object_type(
-                    msg_name,
-                    raw_declared_types,
-                    frozenset(),
-                    resolved_cache,
-                )
+                resolved_obj, _ = cls._resolve_object_type(msg_name, raw_declared_types, frozenset(), resolved_cache)
                 all_declared_for_routes[msg_name] = resolved_obj
 
         routes: list[RouteMetadata] = []
@@ -455,20 +438,52 @@ class ProtobufParser:
                 if method.server_streaming:
                     out_obj = StreamType(out_obj)
                 snake_name = cls._to_snake_case(method.name)
-                grpc_path = f"/{package}.{svc_name}/{method.name}"
                 routes.append(
                     RouteMetadata(
                         operation_id=f"post.{package.replace('.', '_')}.{svc_name}.{snake_name}",
                         handler_fn=None,
-                        source_file=Path(proto_source) if isinstance(proto_source, Path) else Path("<proto>"),
+                        source_file=source_file,
                         params={"body": in_obj},
                         return_type=out_obj,
-                        path=grpc_path,
+                        path=f"/{package}.{svc_name}/{method.name}",
                         method="POST",
                         handler_name=snake_name,
                     )
                 )
+        return declared_types, routes
 
+    @classmethod
+    def parse(
+        cls,
+        proto_source: str | Path,
+        *,
+        imports: dict[str, ProtoSpec] | None = None,
+    ) -> ProtoSpec:
+        """Parse a .proto source string or file path into a ProtoSpec."""
+        text = proto_source.read_text(encoding="utf-8") if isinstance(proto_source, Path) else str(proto_source)
+        cleaned = _strip_proto_comments(text)
+        package, parsed_imports = cls._parse_header(cleaned)
+        imported_messages, imported_enums, _imported_enum_numbers, imported_short_map, ambiguous_short = (
+            _resolve_proto_imports(tuple(parsed_imports), imports)
+        )
+        raw_messages, raw_enums = cls._collect_declarations(cleaned)
+        qualified_to_id, short_to_id, enums, enum_numbers = cls._assign_type_ids(raw_messages, raw_enums)
+        imported_symbols = set(imported_messages) | set(imported_enums)
+        messages = cls._build_message_specs(
+            raw_messages, package, qualified_to_id, short_to_id, imported_symbols, imported_short_map, ambiguous_short
+        )
+        services = cls._build_service_specs(
+            cleaned, package, qualified_to_id, short_to_id, imported_symbols, imported_short_map, ambiguous_short
+        )
+        declared_types, routes = cls._build_declared_and_routes(
+            package=package,
+            messages=messages,
+            enums=enums,
+            services=services,
+            imported_messages=imported_messages,
+            imported_enums=imported_enums,
+            source_file=Path(proto_source) if isinstance(proto_source, Path) else Path("<proto>"),
+        )
         return ProtoSpec(
             package=package,
             messages=messages,
@@ -1237,14 +1252,6 @@ class ProtobufGenerator(SchemaEmitter):
             raise ValueError(msg)
         msg = f"Unrepresentable type node {node!r} in Protobuf schema generation"
         raise ValueError(msg)
-
-    def _render_message(
-        self,
-        name: str,
-        fields: dict[str, TypeNode],
-        optional_fields: set[str],
-    ) -> str:
-        return _render_proto_message_spec(name, self._build_message_spec(name, fields, optional_fields))
 
     @staticmethod
     def _primitive_to_proto(kind: str, fmt: str | None = None) -> str:

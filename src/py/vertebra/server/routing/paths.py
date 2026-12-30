@@ -24,6 +24,7 @@ __all__ = (
     "parse_path_param",
     "parse_timedelta",
     "register_path_converter",
+    "resolve_path_converter",
     "unregister_path_converter",
 )
 
@@ -136,6 +137,28 @@ def unregister_path_converter(name: str) -> PathParamConverter | None:
 def get_path_converter(name: str) -> PathParamConverter | None:
     """Return a globally registered custom path parameter converter by name, or ``None``."""
     return GLOBAL_PATH_CONVERTERS.get(name.strip().lower())
+
+
+def resolve_path_converter(
+    param_type: str,
+    *,
+    converter: PathParamConverter | None = None,
+    route_converters: Mapping[str, PathParamConverter] | None = None,
+    app_converters: Mapping[str, PathParamConverter] | None = None,
+) -> PathParamConverter | None:
+    """Resolve a custom path parameter converter across explicit, route, app, and global scopes."""
+    if converter is not None:
+        return converter
+    norm_type = param_type.strip().lower()
+    if route_converters is not None:
+        found = route_converters.get(norm_type)
+        if found is not None:
+            return found
+    if app_converters is not None:
+        found = app_converters.get(norm_type)
+        if found is not None:
+            return found
+    return GLOBAL_PATH_CONVERTERS.get(norm_type)
 
 
 def parse_timedelta(raw: str) -> timedelta:

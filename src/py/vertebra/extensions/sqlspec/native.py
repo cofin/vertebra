@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 import msgspec
 
 from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
+from vertebra.extensions.session_helpers import make_type_alias
+from vertebra.extensions.session_helpers import route_requires_session_teardown as check_route_requires_session_teardown
 from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.weak_cache import WeakIdentityCache
@@ -400,7 +402,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             app_config.on_app_ready.append(self._bind_app)
 
         app_config.dependencies.setdefault("sqlspec", _make_sqlspec_provider(self._sqlspec))
-        app_config.dependencies.setdefault(SQLSpec, _make_type_alias("sqlspec", SQLSpec, scope="app"))
+        app_config.dependencies.setdefault(SQLSpec, make_type_alias("sqlspec", SQLSpec, scope="app"))
 
         app_config.on_startup.append(self._startup)
         app_config.on_shutdown.append(self._shutdown)
@@ -434,7 +436,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             )
             driver_type = binding.driver_type
             if driver_type is not None and driver_owners.get(driver_type) == idx:
-                register(driver_type, _make_type_alias(binding.session_key, driver_type, scope="request"))
+                register(driver_type, make_type_alias(binding.session_key, driver_type, scope="request"))
 
             register(
                 binding.connection_key,
@@ -446,7 +448,7 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
             )
             connection_type = binding.connection_type
             if connection_type is not None and connection_owners.get(connection_type) == idx:
-                register(connection_type, _make_type_alias(binding.connection_key, connection_type, scope="request"))
+                register(connection_type, make_type_alias(binding.connection_key, connection_type, scope="request"))
 
             register(
                 binding.replica_session_key,
@@ -491,25 +493,12 @@ class SQLSpecPlugin(InitPlugin, CLIPlugin):
         has_di_context: bool = False,
     ) -> bool:
         """Check at startup whether a route can acquire a session directly or through DI."""
-        if has_di_context:
-            return True
-        if registry is None:
-            return False
-        plans = registry.plans
-        pending = list(direct_keys)
-        visited: set[DependencyKey] = set()
-        while pending:
-            key = pending.pop()
-            if key in visited:
-                continue
-            visited.add(key)
-            plan = plans.get(key)
-            if plan is None:
-                continue
-            if key in self._session_dependency_keys or plan.is_subgraph_context_aware:
-                return True
-            pending.extend(dep_key for _, dep_key in plan.dep_params)
-        return False
+        return check_route_requires_session_teardown(
+            registry,
+            direct_keys,
+            self._session_dependency_keys,
+            has_di_context=has_di_context,
+        )
 
     def _bind_app(self, app: "Vertebra") -> None:
         """Retain the live ``Vertebra`` instance once application initialization completes."""
@@ -878,35 +867,6 @@ def _make_replica_pool_provider(
         scope="app",
         sync_to_thread=False,
         return_type=None,
-    )
-
-
-def _make_type_alias(dependency_key: str, target_type: type[Any], *, scope: Literal["app", "request"]) -> Provider:
-    """Create a type-keyed DI provider delegating to ``dependency_key`` at ``scope``."""
-    annotation: Any = Annotated[target_type, Dependency(key=dependency_key)]
-
-    def _provide_by_type(value: Any) -> Any:
-        return value
-
-    sig = inspect.Signature(
-        parameters=[
-            inspect.Parameter(
-                name="value",
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                annotation=annotation,
-            )
-        ],
-        return_annotation=target_type,
-    )
-    _provide_by_type.__name__ = f"provide_{target_type.__name__}"
-    _provide_by_type.__annotations__ = {"value": annotation, "return": target_type}
-    return Provider(
-        fn=_provide_by_type,
-        key=target_type,
-        scope=scope,
-        sync_to_thread=False,
-        signature=sig,
-        return_type=target_type,
     )
 
 

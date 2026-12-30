@@ -48,10 +48,10 @@ sources:
     resource: repo:src/py/vertebra/agent/providers/_http.py::ProviderTransport
     title: Provider HTTP streaming transport, per-adapter limits, tool call ID checks, and continuation accounting
   - id: provider-history
-    resource: repo:src/py/vertebra/agent/providers/_history.py::WireHistoryMemo
+    resource: repo:src/py/vertebra/agent/providers/_http.py::WireHistoryMemo
     title: Bounded wire history memoization cache
   - id: provider-stream
-    resource: repo:src/py/vertebra/agent/providers/_stream.py::BatchStreamMixin
+    resource: repo:src/py/vertebra/agent/providers/_http.py::BatchStreamMixin
     title: BatchStreamMixin stream flattening adapter
   - id: provider-anthropic
     resource: repo:src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider
@@ -272,8 +272,8 @@ This chapter covers `src/py/vertebra/agent/providers/`, `src/py/vertebra/agent/u
 [^provider-types]: `src/py/vertebra/agent/providers/types.py::ModelCapabilities`: Provider capability declarations, `ServiceTier`, and multimodal `ContentPart` types.
 [^provider-fallback]: `src/py/vertebra/agent/providers/fallback.py::FallbackModelProvider`: Pre-delta failover wrapper over ordered providers.
 [^provider-http]: `src/py/vertebra/agent/providers/_http.py::ProviderTransport`: Provider HTTP streaming transport, per-adapter limits, `require_tool_call_id`, and continuation accounting.
-[^provider-history]: `src/py/vertebra/agent/providers/_history.py::WireHistoryMemo`: Bounded wire history memoization cache.
-[^provider-stream]: `src/py/vertebra/agent/providers/_stream.py::BatchStreamMixin`: `BatchStreamMixin` stream flattening adapter.
+[^provider-history]: `src/py/vertebra/agent/providers/_http.py::WireHistoryMemo`: Bounded wire history memoization cache.
+[^provider-stream]: `src/py/vertebra/agent/providers/_http.py::BatchStreamMixin`: `BatchStreamMixin` stream flattening adapter.
 [^provider-anthropic]: `src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider`: Anthropic Messages streaming provider adapter.
 [^provider-bedrock]: `src/py/vertebra/agent/providers/bedrock.py::BedrockProvider`: AWS Bedrock ConverseStream provider adapter.
 [^provider-chat]: `src/py/vertebra/agent/providers/chat.py::OpenAICompatibleProvider`: OpenAI-compatible and OpenRouter provider adapters.

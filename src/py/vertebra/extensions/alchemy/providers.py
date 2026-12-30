@@ -175,9 +175,9 @@ class DependencyDefaults:
             explicit_key = explicit_keys[kwarg]
             if explicit_key is not None or prefix_clean:
                 base = explicit_key if explicit_key is not None else cast("str", getattr(cls, attr))
-                object.__setattr__(self, attr, f"{prefix_clean}{base}" if prefix_clean else base)
+                setattr(self, attr, f"{prefix_clean}{base}" if prefix_clean else base)
         if default_pagination_size is not None:
-            object.__setattr__(self, "DEFAULT_PAGINATION_SIZE", default_pagination_size)
+            self.DEFAULT_PAGINATION_SIZE = default_pagination_size
 
 
 DEPENDENCY_DEFAULTS = DependencyDefaults()

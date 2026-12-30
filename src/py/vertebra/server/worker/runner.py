@@ -96,6 +96,7 @@ from vertebra.server.worker.runtime import (
 )
 from vertebra.telemetry.otel import EventLoopRecorder
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.concurrency import running_loop_or_none
 from vertebra.utils.lifecycle import TrackedCoroutine
 from vertebra.utils.serializers import encode_json_bytes
 
@@ -922,7 +923,7 @@ class Worker:
         """Schedule async coroutines with zero-wrapper inline tracking or batch-acquired wrappers."""
         if loop_pool.size == 1:
             primary_loop = loop_pool.primary_loop
-            if ZPagesRegistry._running_loop_or_none() is primary_loop:
+            if running_loop_or_none() is primary_loop:
                 track_fn = (
                     self._track_inline_task if self._bind_inline_counter(primary_loop) else self._lame_duck.track_task
                 )
@@ -1079,7 +1080,7 @@ class Worker:
             body=raw_body,
         )
         coro = bridge.handle(ws_req)
-        running_loop = ZPagesRegistry._running_loop_or_none()
+        running_loop = running_loop_or_none()
         if running_loop is not None:
             task = running_loop.create_task(coro, name=_WEBSOCKET_TASK_NAME)
             self._zpage_tasks.add(task)
@@ -1099,7 +1100,7 @@ class Worker:
             return
         operation = RealtimeRequest(path=req.path, body=bytes(req.body or b""), headers=req.headers)
         coro = self._submit_realtime_async(realtime, operation, req_id)
-        running_loop = ZPagesRegistry._running_loop_or_none()
+        running_loop = running_loop_or_none()
         if running_loop is not None:
             task = running_loop.create_task(coro, name=_REALTIME_TASK_NAME)
             self._zpage_tasks.add(task)
@@ -1122,7 +1123,7 @@ class Worker:
         query = req.query or embedded_query
         try:
             if path in ("/taskz", "/debug/zpages/tasks"):
-                running_loop = ZPagesRegistry._running_loop_or_none()
+                running_loop = running_loop_or_none()
                 if running_loop is not None:
                     if self._zpages.has_remote_loops(running_loop):
                         task = running_loop.create_task(

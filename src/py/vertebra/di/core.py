@@ -34,6 +34,7 @@ from vertebra.di._helpers import (
     suggest_key,
 )
 from vertebra.typing import Empty, VertebraError
+from vertebra.utils.type_guards import expand_type_alias
 
 if TYPE_CHECKING:
     from vertebra.di._context import DIContext
@@ -1079,45 +1080,13 @@ def _resolve_callable_target(fn: Callable[..., Any]) -> Any:
     return target
 
 
-def _expand_type_alias(annotation: Any, seen_aliases: set[int]) -> Any:
-    """Expand a PEP 695 ``TypeAliasType`` or parameterized alias application one step."""
-    if isinstance(annotation, typing.TypeAliasType):
-        alias_id = id(annotation)
-        if alias_id in seen_aliases:
-            return annotation
-        seen_aliases.add(alias_id)
-        return annotation.__value__
-
-    origin = get_origin(annotation)
-    if isinstance(origin, typing.TypeAliasType):
-        alias_id = id(origin)
-        if alias_id in seen_aliases:
-            return annotation
-        seen_aliases.add(alias_id)
-        args = get_args(annotation)
-        value = origin.__value__
-        type_params = origin.__type_params__
-        param_map = dict(zip(type_params, args, strict=False))
-        if value in param_map:
-            return param_map[value]
-        value_params: tuple[Any, ...] = getattr(value, "__parameters__", ())
-        if value_params:
-            ordered_args = tuple(param_map.get(param, param) for param in value_params)
-            if len(ordered_args) == 1:
-                return value[ordered_args[0]]
-            return value[ordered_args]
-        return value
-
-    return annotation
-
-
 def _extract_annotated_layer(
     annotation: Any,
     *,
     seen_aliases: set[int],
 ) -> tuple[Any, Dependency | None, bool]:
     """Unwrap PEP 695 aliases and ``Annotated`` layers, rejecting duplicate ``Dependency`` markers."""
-    expanded = _expand_type_alias(annotation, seen_aliases)
+    expanded = expand_type_alias(annotation, seen_aliases)
     if expanded is not annotation:
         return _extract_annotated_layer(expanded, seen_aliases=seen_aliases)
 

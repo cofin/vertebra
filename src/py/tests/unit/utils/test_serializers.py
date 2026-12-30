@@ -66,6 +66,7 @@ from vertebra.utils.serializers import _json as _json_mod
 from vertebra.utils.serializers import _schema as _schema_mod
 from vertebra.utils.serializers import _zero_copy as _zero_copy_mod
 from vertebra.utils.serializers import pydantic as _pydantic_mod
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 
 class MyEnum(enum.Enum):
@@ -982,7 +983,7 @@ def test_type_codec_plan_gc_pydantic_memoryview_and_bounded_registry() -> None:
 
     original_cache = TypeCodecRegistry._cache
     try:
-        TypeCodecRegistry._cache = {}
+        TypeCodecRegistry._cache = CopyOnWriteBoundedCache(1024)
         dynamic_types = [msgspec.defstruct(f"_RegistryCapStruct_{idx}", [("x", int)]) for idx in range(1030)]
         for struct_type in dynamic_types:
             plan = TypeCodecRegistry.compile(struct_type)

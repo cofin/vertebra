@@ -30,6 +30,7 @@ from vertebra.agent.mcp.protocol import (
     mcp_parameter_headers,
     stateless_request_meta,
 )
+from vertebra.agent.stdio import oversized_frame_error_bytes, read_bounded_text_line
 from vertebra.utils.concurrency import CancelScope, TaskGroup, run_async, run_sync, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, HttpClientError, HttpResponseStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -351,9 +352,12 @@ class _StdioRelay:
                     await self._handle_input_line(bytes(raw_bytes).decode("utf-8", errors="replace"), session_tg)
             else:
                 while True:
-                    raw_line = await self._next_stdin_line()
+                    raw_line, truncated = await self._next_stdin_line()
                     if raw_line is None:
                         break
+                    if truncated:
+                        await self._emit_line(oversized_frame_error_bytes(self._max_message_bytes))
+                        continue
                     await self._handle_input_line(raw_line, session_tg)
 
             if self._relay_scope is not None:
@@ -377,11 +381,13 @@ class _StdioRelay:
         with contextlib.suppress(*_TRANSPORT_ERRORS):
             await self._send_http("DELETE", delete_headers, b"")
 
-    async def _next_stdin_line(self) -> str | None:
+    async def _next_stdin_line(self) -> tuple[str | None, bool]:
         if isinstance(self._in_stream, AsyncIterable):
-            return None
-        line = await run_sync(self._in_stream.readline)
-        return line or None
+            return None, False
+        line, truncated = await run_sync(read_bounded_text_line, self._in_stream, self._max_message_bytes)
+        if not line and not truncated:
+            return None, False
+        return line, truncated
 
     async def _emit_line(self, payload: bytes) -> None:
         text = payload.decode("utf-8", errors="replace").strip()

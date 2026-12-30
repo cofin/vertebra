@@ -15,17 +15,17 @@ from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
-from vertebra.agent.providers._history import WireHistoryMemo
 from vertebra.agent.providers._http import (
     DEFAULT_MAX_BUFFERED_BYTES,
     DEFAULT_MAX_FRAME_BYTES,
     DEFAULT_MAX_HOPS,
+    BatchStreamMixin,
     ProviderTransport,
+    WireHistoryMemo,
     normalized_origin,
     require_tool_call_id,
     stream_batches,
 )
-from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.types import (
     BinaryPart,
     ContentPart,

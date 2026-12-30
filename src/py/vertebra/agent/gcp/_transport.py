@@ -6,6 +6,13 @@ from typing import Any
 
 import msgspec
 
+from vertebra.agent.core.http import (
+    close_http_client,
+    extract_error_fields,
+    json_headers,
+    open_no_redirect_client,
+    validate_no_redirect_client,
+)
 from vertebra.agent.core.validation import is_googleapis_https_url, require_positive_finite
 from vertebra.agent.gcp.auth import GCPAgentIdentityAuthProvider, GCPHookError
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester, HttpClientError
@@ -27,12 +34,7 @@ class GcpJsonTransport:
         timeout_s: float = 30.0,
     ) -> None:
         validated_timeout = require_positive_finite(timeout_s, "timeout_s")
-        if http_client is not None and (
-            (isinstance(http_client, AsyncHttpClient) and http_client.follow_redirects)
-            or getattr(http_client, "follow_redirects", False)
-        ):
-            msg = "Google Cloud hooks require an HTTP client with follow_redirects=False"
-            raise ValueError(msg)
+        validate_no_redirect_client(http_client, "Google Cloud hooks")
         resolved_auth = auth_provider if auth_provider is not None else GCPAgentIdentityAuthProvider()
         self._auth_provider: GCPAgentIdentityAuthProvider = resolved_auth
         self._uses_ambient_adc: bool = resolved_auth.uses_ambient_adc
@@ -62,7 +64,7 @@ class GcpJsonTransport:
                 auth_headers = await self._auth_provider.get_headers(target_url=url, force_refresh=refreshed)
             except ValueError as exc:
                 raise GCPHookError(str(exc), service=service) from exc
-            request_headers = {"Content-Type": "application/json", **auth_headers}
+            request_headers = json_headers(auth_headers)
             try:
                 response = await client.request(
                     "POST",
@@ -102,32 +104,17 @@ class GcpJsonTransport:
             if self._client is None or not self._owns_client:
                 return
             client, self._client = self._client, None
-        if isinstance(client, AsyncHttpClient):
-            client.close()
+        close_http_client(client)
 
     def _ensure_client(self) -> AsyncHttpClient | AsyncHttpRequester:
         with self._lock:
             if self._client is None:
-                self._client = AsyncHttpClient(follow_redirects=False, timeout_s=self._timeout_s)
+                self._client = open_no_redirect_client(self._timeout_s)
             return self._client
 
 
 def _extract_safe_error_detail(content: bytes) -> str:
-    if not content:
-        return ""
-    try:
-        decoded = decode_json(content)
-    except (msgspec.DecodeError, ValueError, TypeError):
-        return ""
-    if isinstance(decoded, Mapping):
-        err = decoded.get("error")
-        if isinstance(err, Mapping):
-            message = err.get("message")
-            if isinstance(message, str) and message.strip():
-                return message.strip()[:256]
-        elif isinstance(err, str) and err.strip():
-            return err.strip()[:256]
-        message = decoded.get("message")
-        if isinstance(message, str) and message.strip():
-            return message.strip()[:256]
+    message, _ = extract_error_fields(content)
+    if isinstance(message, str) and message.strip():
+        return message.strip()[:256]
     return ""

@@ -18,7 +18,7 @@ from vertebra._vertebra import (
 )
 from vertebra.typing import PYDANTIC_INSTALLED
 from vertebra.utils.serializers._json import init_default_json_encoder, write_bytes_into
-from vertebra.utils.serializers._msgpack import normalize_msgpack_enc_value
+from vertebra.utils.serializers._msgpack import normalize_msgpack_dec_value, normalize_msgpack_enc_value
 from vertebra.utils.serializers._schema import THREAD_ENCODER_POOL, get_thread_json_encoder, get_thread_msgpack_encoder
 from vertebra.utils.serializers.pydantic import (
     NON_PYDANTIC_FAST_TYPES,
@@ -26,6 +26,7 @@ from vertebra.utils.serializers.pydantic import (
     get_pydantic_type_adapter,
     is_pydantic_schema_type,
 )
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -310,32 +311,16 @@ class TypeCodecRegistry:
     """Thread-safe registry compiling and caching TypeCodecPlan instances per Python type."""
 
     _MAX_CACHE_SIZE: Final[int] = 1024
-    _cache: ClassVar[dict[Any, TypeCodecPlan]] = {}
-    _lock: ClassVar[threading.Lock] = threading.Lock()
+    _cache: ClassVar[CopyOnWriteBoundedCache[Any, TypeCodecPlan]] = CopyOnWriteBoundedCache(_MAX_CACHE_SIZE)
 
     @classmethod
     def compile(cls, target_type: Any = Any) -> TypeCodecPlan:
         """Return a cached or newly compiled TypeCodecPlan for target_type."""
         key = Any if target_type is None else target_type
-        try:
-            cached = cls._cache.get(key)
-        except TypeError:
-            return cls._build_plan(key)
+        cached = cls._cache.get(key)
         if cached is not None:
             return cached
-
-        plan = cls._build_plan(key)
-        with cls._lock:
-            current = cls._cache
-            existing = current.get(key)
-            if existing is not None:
-                return existing
-            updated = dict(current)
-            if len(updated) >= cls._MAX_CACHE_SIZE:
-                del updated[next(iter(updated))]
-            updated[key] = plan
-            cls._cache = updated
-        return plan
+        return cls._cache.get_or_compute(key, lambda: cls._build_plan(key))
 
     @classmethod
     def instantiate(cls, target_cls: type[Any], *args: Any, **kwargs: Any) -> Any:
@@ -361,7 +346,7 @@ class TypeCodecRegistry:
 
         if is_struct_type(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
-            mp_dec = msgspec.msgpack.Decoder(target_type).decode
+            mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
             return TypeCodecPlan(
                 target_type=target_type,
                 kind="msgspec",
@@ -424,7 +409,7 @@ class TypeCodecRegistry:
         if is_cls and hasattr(target_type, "__attrs_attrs__"):
             try:
                 json_dec = msgspec.json.Decoder(target_type).decode
-                mp_dec = msgspec.msgpack.Decoder(target_type).decode
+                mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
             except TypeError:
                 raw_j = msgspec.json.decode
                 raw_m = msgspec.msgpack.decode
@@ -449,7 +434,7 @@ class TypeCodecRegistry:
 
         if is_cls and dataclasses.is_dataclass(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
-            mp_dec = msgspec.msgpack.Decoder(target_type).decode
+            mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
             return TypeCodecPlan(
                 target_type=target_type,
                 kind="dataclass",
@@ -501,14 +486,14 @@ class TypeCodecRegistry:
 
         try:
             json_dec = msgspec.json.Decoder(target_type).decode
-            mp_dec = msgspec.msgpack.Decoder(target_type).decode
+            mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
         except TypeError:
 
             def _generic_json_dec(b: Any, _t: Any = target_type) -> Any:
                 return msgspec.convert(msgspec.json.decode(b), type=_t)
 
             def _generic_mp_dec(b: Any, _t: Any = target_type) -> Any:
-                return msgspec.convert(msgspec.msgpack.decode(b), type=_t)
+                return msgspec.convert(msgspec.msgpack.decode(b), type=_t, dec_hook=normalize_msgpack_dec_value)
 
             json_dec = _generic_json_dec
             mp_dec = _generic_mp_dec
@@ -621,4 +606,10 @@ def _default_zero_copy_msgpack_enc_hook(val: Any) -> Any:
         return get_pydantic_type_adapter(val_type).dump_python(val, mode="json")
     if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
         return {a.name: getattr(val, a.name) for a in attrs_fields}
-    return _fallback_table_enc_hook(val)
+    to_pylist = getattr(val, "to_pylist", None)
+    if callable(to_pylist):
+        return to_pylist()
+    to_dicts = getattr(val, "to_dicts", None)
+    if callable(to_dicts):
+        return to_dicts()
+    return normalize_msgpack_enc_value(val)

@@ -1,6 +1,5 @@
 """Atomic A2A task and message reservation operations."""
 
-import base64
 import itertools
 import logging
 import secrets
@@ -14,7 +13,7 @@ from threading import RLock
 import msgspec
 
 from vertebra.agent.a2a.models import TERMINAL_A2A_STATES, Message, Task, TaskState, TaskStatus, TextPart
-from vertebra.agent.core.cursor import paginate_sequence
+from vertebra.agent.core.cursor import decode_b64url, encode_b64url, paginate_sequence
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.cache import SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
@@ -669,13 +668,13 @@ def task_page_token(scope: str, task: Task) -> str:
     """Encode a pagination cursor for ``task`` scoped to ``scope``."""
     timestamp, task_id = _task_order(task)
     data = encode_json_bytes([scope, timestamp.isoformat(), task_id])
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+    return encode_b64url(data)
 
 
 def parse_task_page_token(token: str, scope: str) -> tuple[datetime, str]:
     """Decode and validate a task pagination cursor against ``scope``."""
     try:
-        decoded = decode_json(base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
+        decoded = decode_json(decode_b64url(token, validate=True))
         token_scope, timestamp, task_id = msgspec.convert(decoded, tuple[str, str, str])
         boundary = parse_timestamp(timestamp)
     except (ValueError, TypeError) as exc:

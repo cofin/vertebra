@@ -1,11 +1,10 @@
 """OpenAPI 3.1.0 specification generator with Litestar v2 and v3 parameter marker support."""
 
 import copy
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from vertebra.build.codegen._emitter import SchemaEmitter
+from vertebra.build.codegen._emitter import DECIMAL_PATTERN, SchemaEmitter
 from vertebra.build.codegen._ir import (
     AnnotatedType,
     ArrayType,
@@ -20,17 +19,19 @@ from vertebra.build.codegen._ir import (
     UnionType,
 )
 from vertebra.build.codegen._json_schema import resolve_parameter_node
-from vertebra.build.codegen.metadata import RouteMetadata, visible_parameters
+from vertebra.build.codegen.metadata import (
+    ANGLE_PARAM_RE,
+    BRACE_PARAM_RE,
+    COLON_PARAM_RE,
+    RouteMetadata,
+    visible_parameters,
+)
 from vertebra.utils.humanize import titleize
 from vertebra.utils.serializers import encode_json
 
 __all__ = ("OpenAPIGenerator",)
 
-_BRACE_PARAM_RE = re.compile(r"\{(?:\*)?([^}:/]+)(?::[^}]+)?\}")
-_ANGLE_PARAM_RE = re.compile(r"<(?:[^:<>]+:)?([^<>]+)>")
-_COLON_PARAM_RE = re.compile(r"(^|/)(:)([A-Za-z_][A-Za-z0-9_]*)")
 _SCHEMA_REF_PREFIX = f"{chr(35)}/components/schemas/"
-_DECIMAL_PATTERN = r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$"
 
 
 class OpenAPIGenerator(SchemaEmitter):
@@ -99,9 +100,9 @@ class OpenAPIGenerator(SchemaEmitter):
 
     @staticmethod
     def _normalize_path(path: str) -> str:
-        normalized = _BRACE_PARAM_RE.sub(lambda m: "{" + m.group(1) + "}", path)
-        normalized = _ANGLE_PARAM_RE.sub(lambda m: "{" + m.group(1) + "}", normalized)
-        return _COLON_PARAM_RE.sub(lambda m: f"{m.group(1)}{{{m.group(3)}}}", normalized)
+        normalized = BRACE_PARAM_RE.sub(lambda m: "{" + m.group(1) + "}", path)
+        normalized = ANGLE_PARAM_RE.sub(lambda m: "{" + m.group(1) + "}", normalized)
+        return COLON_PARAM_RE.sub(lambda m: f"{m.group(1)}{{{m.group(3)}}}", normalized)
 
     def _build_operation(self, route: RouteMetadata) -> dict[str, Any]:
         parameters: list[dict[str, Any]] = []
@@ -229,7 +230,7 @@ class OpenAPIGenerator(SchemaEmitter):
         if node.kind == "number" and node.format == "integer":
             return {"type": "integer"}
         if node.kind == "string" and node.format == "decimal":
-            return {"type": "string", "format": "decimal", "pattern": _DECIMAL_PATTERN}
+            return {"type": "string", "format": "decimal", "pattern": DECIMAL_PATTERN}
         if node.kind == "string" and node.format:
             return {"type": "string", "format": node.format}
         mapping = {

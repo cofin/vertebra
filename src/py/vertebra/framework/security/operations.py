@@ -21,7 +21,7 @@ from vertebra.framework.security.events import (
     emit_security_event,
 )
 from vertebra.framework.security.policy import VerificationUnavailable
-from vertebra.framework.security.revocation import aware_utc, is_strict_text, new_event_id, utc_now
+from vertebra.framework.security.primitives import aware_utc, is_strict_text, new_event_id, utc_now
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.validation import FrozenDict

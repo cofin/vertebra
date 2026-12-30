@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from vertebra.utils.module_loader import ensure_module
 
@@ -56,6 +57,7 @@ __all__ = (
     "FieldInfo",
     "NotSupportedError",
     "TableInfo",
+    "build_connection_dsn",
     "build_field_info",
     "django_settings",
     "extract_primary_key_columns",
@@ -186,8 +188,8 @@ def make_constraint_entry(
     return entry
 
 
-def quote_sql_literal(value: Any, *, mode: Literal["googlesql", "postgres", "tsql"]) -> str:
-    """Quote a Python scalar literal for GoogleSQL, PostgreSQL/Spangres, or T-SQL DDL."""
+def quote_sql_literal(value: Any, *, mode: Literal["duckdb", "googlesql", "postgres", "tsql"]) -> str:
+    """Quote a Python scalar literal for DuckDB, GoogleSQL, PostgreSQL/Spangres, or T-SQL DDL."""
     if value is None:
         return "NULL"
     if isinstance(value, bool):
@@ -202,16 +204,63 @@ def quote_sql_literal(value: Any, *, mode: Literal["googlesql", "postgres", "tsq
             return f"0x{hex_data.upper()}"
         if mode == "postgres":
             return f"'\\x{hex_data}'::bytea"
+        if mode == "duckdb":
+            return f"from_hex('{hex_data}')"
         return f"FROM_HEX('{hex_data}')"
     text = str(value)
     if mode == "tsql":
         return f"N'{text.replace(chr(39), chr(39) * 2)}'"
-    if mode == "postgres":
+    if mode in {"postgres", "duckdb"}:
         return f"'{text.replace(chr(39), chr(39) * 2)}'"
     escaped = (
         text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
     )
     return f"'{escaped}'"
+
+
+def build_connection_dsn(
+    settings_dict: "Mapping[str, Any]",
+    options: "Mapping[str, Any]",
+    *,
+    scheme: str,
+    default_port: int,
+    default_name: str = "",
+    default_user: str = "",
+    unix_socket_query: bool = False,
+    extra_query_keys: tuple[str, ...] = (),
+) -> str:
+    """Build a URL-escaped database DSN from Django ``settings_dict`` and ``OPTIONS``."""
+    explicit_dsn = options.get("dsn")
+    if isinstance(explicit_dsn, str) and explicit_dsn.strip():
+        dsn = explicit_dsn.strip()
+    else:
+        raw_host = str(settings_dict.get("HOST") or "localhost")
+        is_unix = raw_host.startswith("/")
+        port = int(settings_dict.get("PORT") or default_port)
+        name = str(settings_dict.get("NAME") or default_name)
+        user = str(settings_dict.get("USER") or default_user)
+        password = str(settings_dict.get("PASSWORD") or "")
+        quoted_user = quote(user, safe="")
+        quoted_password = quote(password, safe="")
+        quoted_name = quote(name, safe="")
+        auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
+        if unix_socket_query and is_unix:
+            dsn = f"{scheme}://{auth}/{quoted_name}?{urlencode({'host': raw_host, 'port': str(port)})}"
+        else:
+            host = "localhost" if (is_unix and not unix_socket_query) else raw_host
+            dsn = f"{scheme}://{auth}{host}:{port}/{quoted_name}"
+
+    if extra_query_keys and "://" in dsn:
+        extra = {key: str(val) for key in extra_query_keys if (val := options.get(key)) is not None and str(val) != ""}
+        if extra:
+            parts = urlsplit(dsn)
+            merged = list(parse_qsl(parts.query, keep_blank_values=True))
+            existing = dict(merged)
+            for key, value in extra.items():
+                if key not in existing:
+                    merged.append((key, value))
+            dsn = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(merged), parts.fragment))
+    return dsn
 
 
 def extract_primary_key_columns(model: Any, *, fallback_local_fields: bool = False) -> list[str]:

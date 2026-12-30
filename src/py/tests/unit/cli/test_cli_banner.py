@@ -9,7 +9,7 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra, get
 from vertebra.cli import theme
-from vertebra.cli.banner.renderer import (
+from vertebra.cli.banner import (
     LOGO_COMPACT,
     LOGO_FULL,
     StartupSummary,

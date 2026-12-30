@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any, cast
 from vertebra._vertebra import HttpConnectError, HttpTimeoutError
 from vertebra.agent.core.awaitables import aclose_quietly, provider_kwarg_caps
 from vertebra.agent.core.context import AgentContext
-from vertebra.agent.providers._stream import BatchStreamMixin
+from vertebra.agent.core.http import RETRYABLE_STATUS_CODES
+from vertebra.agent.providers._http import BatchStreamMixin
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY
 
@@ -23,7 +24,7 @@ __all__ = (
     "FallbackModelProvider",
 )
 
-DEFAULT_FALLBACK_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 529})
+DEFAULT_FALLBACK_STATUS_CODES: frozenset[int] = RETRYABLE_STATUS_CODES
 """HTTP status codes eligible for pre-delta failover, excluding request timeout 408."""
 
 

@@ -27,6 +27,7 @@ from vertebra.utils.concurrency import (
     register_loop_backend,
     resolve_loop_backend,
     run_async,
+    running_loop_or_none,
     unregister_loop_backend,
 )
 
@@ -353,11 +354,11 @@ class EventLoopPool:
     ) -> None:
         """Schedule a fire-and-forget coroutine onto the target or next event loop shard."""
         idx = (worker_index if worker_index is not None else next(self._counter)) % self._size
-        self._dispatch_shard_coros(idx, [coro], self._running_loop_or_none(), task_name=name)
+        self._dispatch_shard_coros(idx, [coro], running_loop_or_none(), task_name=name)
 
     def spawn_batch(self, coros: Iterable[Coroutine[Any, Any, Any]]) -> None:
         """Partition and schedule a batch of coroutines with at most one wakeup per loop shard."""
-        running = self._running_loop_or_none()
+        running = running_loop_or_none()
         if self._size == 1:
             batch = coros if isinstance(coros, list) else list(coros)
             self._dispatch_shard_coros(0, batch, running)
@@ -491,7 +492,7 @@ class EventLoopPool:
                 return
             self._close_on_exit = True
             if loop.is_running():
-                if self._running_loop_or_none() is loop:
+                if running_loop_or_none() is loop:
                     self._inline_drain_task = loop.create_task(
                         self._drain_and_stop_inline(loop),
                         name="vertebra.loop.shard.0.drain",
@@ -605,7 +606,7 @@ class EventLoopPool:
         """Cancel every shard's pending lag timer, hopping onto running shard loops owned by other threads."""
         if self._recorder is None:
             return
-        running = self._running_loop_or_none()
+        running = running_loop_or_none()
         for shard_idx, loop in enumerate(self._loops):
             if loop.is_closed():
                 continue
@@ -889,13 +890,6 @@ class EventLoopPool:
     def _close_undispatched(items: Iterable[Coroutine[Any, Any, Any]]) -> None:
         for pending_coro in items:
             pending_coro.close()
-
-    @staticmethod
-    def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
-        try:
-            return asyncio.get_running_loop()
-        except RuntimeError:
-            return None
 
     @staticmethod
     async def _drain_loop() -> None:

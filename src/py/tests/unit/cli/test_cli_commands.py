@@ -25,7 +25,7 @@ from vertebra.build.packaging.standalone import StandaloneBuilder
 from vertebra.build.packaging.targets import BuildTarget
 from vertebra.cli import cli
 from vertebra.cli import run as cli_run_mod
-from vertebra.cli.banner.renderer import render_banner
+from vertebra.cli.banner import render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.init import init as init_command
 from vertebra.cli.launch import ServerLaunchEnv

@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 
@@ -51,6 +51,7 @@ from vertebra.telemetry.otel import (
     SpanData,
     SpanExporter,
     TraceContext,
+    tracer_provider_ready,
 )
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -71,7 +72,6 @@ _STATUS_CODES: dict[str, int] = {"ok": 200, "error": 500, "cancelled": 499}
 _AUDIT_BACKLOG = 8192
 _current_trace = ACTIVE_TRACE_CTX.get
 _bind_trace = ACTIVE_TRACE_CTX.set
-_UNKNOWN_PROVIDER: Final = object()
 _RPC_NAMES: dict[str, dict[str, tuple[str, dict[str, str]]]] = {"a2a": {}, "acp": {}, "mcp": {}}
 
 
@@ -469,13 +469,7 @@ class _OpenTelemetry:
             return True
         if not self._follows_global:
             return False
-        trace = self._trace
-        provider = trace.__dict__.get("_TRACER_PROVIDER", _UNKNOWN_PROVIDER)
-        if provider is None:
-            return False
-        if provider is _UNKNOWN_PROVIDER:
-            provider = trace.get_tracer_provider()
-        if isinstance(provider, self._placeholder_providers):
+        if not tracer_provider_ready(self._trace, self._placeholder_providers):
             return False
         self._ready = True
         return True

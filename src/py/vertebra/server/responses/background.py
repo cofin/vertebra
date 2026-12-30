@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import functools
 import inspect
 import logging
 import sys
@@ -296,20 +295,77 @@ def notify_direct_submit_from_box(
     notify_direct_submit(ctx, request, status_box[0], scheduler=scheduler, coro_runner=coro_runner)
 
 
+class DirectSubmitCallback:
+    """Slotted completion callback forwarding a fixed status to ``before_send`` hooks."""
+
+    __slots__ = ("ctx", "request", "status_code")
+
+    def __init__(
+        self,
+        ctx: ExceptionDispatchContext,
+        request: Request | AsyncErrorStub,
+        status_code: int,
+    ) -> None:
+        self.ctx = ctx
+        self.request = request
+        self.status_code = status_code
+
+    def __call__(
+        self,
+        *,
+        scheduler: "EventLoopPool | None" = None,
+        coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+    ) -> None:
+        notify_direct_submit(self.ctx, self.request, self.status_code, scheduler=scheduler, coro_runner=coro_runner)
+
+    async def notify_async(self) -> None:
+        """Await ``on_direct_submit`` hooks using the stored status code."""
+        await notify_direct_submit_async(self.ctx, self.request, self.status_code)
+
+
+class DirectSubmitFromBoxCallback:
+    """Slotted completion callback reading the final observed status from ``status_box``."""
+
+    __slots__ = ("ctx", "request", "status_box")
+
+    def __init__(
+        self,
+        ctx: ExceptionDispatchContext,
+        request: Request | AsyncErrorStub,
+        status_box: list[int],
+    ) -> None:
+        self.ctx = ctx
+        self.request = request
+        self.status_box = status_box
+
+    def __call__(
+        self,
+        *,
+        scheduler: "EventLoopPool | None" = None,
+        coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
+    ) -> None:
+        notify_direct_submit(
+            self.ctx,
+            self.request,
+            self.status_box[0],
+            scheduler=scheduler,
+            coro_runner=coro_runner,
+        )
+
+    async def notify_async(self) -> None:
+        """Await ``on_direct_submit`` hooks using the final status in ``status_box``."""
+        await notify_direct_submit_async(self.ctx, self.request, self.status_box[0])
+
+
 def invoke_on_complete(
     on_complete: Callable[[], Any] | None,
     *,
     scheduler: "EventLoopPool | None" = None,
 ) -> None:
-    """Invoke an optional completion callback, forwarding ``scheduler`` to direct-submit notification partials."""
+    """Invoke an optional completion callback, forwarding ``scheduler`` to direct-submit callbacks."""
     if on_complete is None:
         return
-    if (
-        scheduler is not None
-        and isinstance(on_complete, functools.partial)
-        and on_complete.func in (notify_direct_submit, notify_direct_submit_from_box)
-        and "scheduler" not in on_complete.keywords
-    ):
+    if isinstance(on_complete, (DirectSubmitCallback, DirectSubmitFromBoxCallback)):
         on_complete(scheduler=scheduler)
         return
     res = on_complete()
@@ -322,24 +378,10 @@ def invoke_on_complete(
 
 
 async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
-    """Invoke a completion callback asynchronously, awaiting direct-submit notification partials directly."""
-    if isinstance(on_complete, functools.partial):
-        if on_complete.func is notify_direct_submit:
-            args = on_complete.args
-            kwargs = on_complete.keywords
-            ctx: ExceptionDispatchContext = args[0] if len(args) > 0 else kwargs["ctx"]
-            req: Request | AsyncErrorStub = args[1] if len(args) > 1 else kwargs["request"]
-            st: int = args[2] if len(args) > 2 else kwargs["status_code"]
-            await notify_direct_submit_async(ctx, req, st)
-            return
-        if on_complete.func is notify_direct_submit_from_box:
-            args = on_complete.args
-            kwargs = on_complete.keywords
-            ctx = args[0] if len(args) > 0 else kwargs["ctx"]
-            req = args[1] if len(args) > 1 else kwargs["request"]
-            status_box: list[int] = args[2] if len(args) > 2 else kwargs["status_box"]
-            await notify_direct_submit_async(ctx, req, status_box[0])
-            return
+    """Invoke a completion callback asynchronously, awaiting direct-submit callbacks directly."""
+    if isinstance(on_complete, (DirectSubmitCallback, DirectSubmitFromBoxCallback)):
+        await on_complete.notify_async()
+        return
     res = on_complete()
     if inspect.isawaitable(res):
         await res

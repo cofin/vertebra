@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from vertebra._vertebra import Response
+from vertebra.server.discovery import etag_matches
 from vertebra.telemetry.logger import RequestLoggingOffloadSpec
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -410,7 +411,7 @@ def evaluate_openapi_cache_request(
         ("cache-control", "public, max-age=0, must-revalidate"),
     ]
     resolved_inm = if_none_match if if_none_match is not None else _normalize_headers(headers).get("if-none-match")
-    if resolved_inm is not None and _etag_matches(resolved_inm, spec.etag):
+    if resolved_inm is not None and etag_matches(resolved_inm, spec.etag):
         return 304, response_headers, b""
     return 200, response_headers, spec.body
 
@@ -463,28 +464,6 @@ def _normalize_headers(
         if key:
             normalized[key] = val
     return normalized
-
-
-def _normalize_etag(tag: str) -> str:
-    cleaned = tag.strip()
-    if cleaned.startswith(("W/", "w/")):
-        cleaned = cleaned[2:].strip()
-    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-        cleaned = cleaned[1:-1]
-    return cleaned
-
-
-def _etag_matches(if_none_match: str, spec_etag: str) -> bool:
-    target = _normalize_etag(spec_etag)
-    if not target:
-        return False
-    for candidate in if_none_match.split(","):
-        token = candidate.strip()
-        if token == "*":
-            return True
-        if _normalize_etag(token) == target:
-            return True
-    return False
 
 
 def _is_invalid_wildcard_credentials(spec: CorsOffloadSpec) -> bool:

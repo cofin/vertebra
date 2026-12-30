@@ -15,10 +15,10 @@ from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.providers._http import (
     RETRYABLE_PROVIDER_STATUS_CODES,
+    BatchStreamMixin,
     ProviderTransport,
     stream_batches,
 )
-from vertebra.agent.providers._stream import BatchStreamMixin
 from vertebra.agent.providers.chat import OpenAICompatibleProvider
 from vertebra.agent.providers.ollama import OllamaProvider
 from vertebra.agent.providers.types import ServiceTier

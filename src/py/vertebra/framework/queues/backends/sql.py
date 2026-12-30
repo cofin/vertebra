@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 import msgspec
 
 from vertebra.db.driver.capabilities import AsyncQueueReleaseCapable, QueueEntry, QueueHeartbeatResult
+from vertebra.framework.queues.backends.core import NackMixin
 from vertebra.framework.queues.base import (
     CronLease,
     DeadLetterEntry,
@@ -176,7 +177,7 @@ class _HasIdentityCapable(Protocol):
     def has_identity(self, key: str) -> Any: ...
 
 
-class SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
+class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     """Shared store-backed operations across SQL and document task queue backends."""
 
     __slots__ = (
@@ -357,23 +358,6 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT]:
                 )
             )
         return False
-
-    async def nack(
-        self,
-        envelope: TaskEnvelope,
-        *,
-        error: Exception | str,
-        delay_seconds: float | None = None,
-        send_to_dlq: bool = False,
-    ) -> DeadLetterEntry | None:
-        """Route a failed task to dead-letter storage or reschedule with backoff."""
-        _, entry = await self.nack_with_status(
-            envelope,
-            error=error,
-            delay_seconds=delay_seconds,
-            send_to_dlq=send_to_dlq,
-        )
-        return entry
 
     async def nack_with_status(
         self,

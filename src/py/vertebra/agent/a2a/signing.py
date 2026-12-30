@@ -4,7 +4,6 @@ This module provides AgentCardSigner for cryptographic signing of A2A 1.0 AgentC
 manifests using HMAC-SHA256 (HS256) JWS detached or compact envelopes.
 """
 
-import base64
 import binascii
 import hashlib
 import hmac
@@ -13,6 +12,7 @@ from typing import TYPE_CHECKING
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCard, AgentCardSignature
+from vertebra.agent.core.cursor import decode_b64url, encode_b64url
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
@@ -103,12 +103,9 @@ class AgentCardSigner:
     @staticmethod
     def _b64url_encode(data: bytes) -> str:
         """Encode bytes using URL-safe Base64 without trailing '=' padding."""
-        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+        return encode_b64url(data)
 
     @staticmethod
     def _b64url_decode(s: str) -> bytes:
         """Decode URL-safe Base64 string with optional stripped padding."""
-        rem = len(s) % 4
-        if rem:
-            s += "=" * (4 - rem)
-        return base64.urlsafe_b64decode(s.encode("ascii"))
+        return decode_b64url(s, validate=False)

@@ -140,7 +140,7 @@ sources:
     resource: repo:src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
     title: Time-bucketed member index and leased revision claims over AsyncCacheStore
   - id: mcp-catalog-pages
-    resource: repo:src/py/vertebra/agent/mcp/catalog_pages.py::CatalogPageCache
+    resource: repo:src/py/vertebra/agent/mcp/_core/base.py::CatalogPageCache
     title: Bounded cache of encoded MCP list-result pages and owner-scoped ETags
   - id: mcp-sessions
     resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
@@ -376,7 +376,7 @@ MCP resource reads preserve binary data and return private zero-TTL cache hints.
 [^mcp-sse]: `src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker` in `agent/core/sse.py`.
 [^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated async task records, deadline-heap expiry, `QueueService` dispatch, and `CacheMCPTaskStore`.
 [^mcp-cache-index]: `src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex` — Time-bucketed member index and leased revision claims.
-[^mcp-catalog-pages]: `src/py/vertebra/agent/mcp/catalog_pages.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
+[^mcp-catalog-pages]: `src/py/vertebra/agent/mcp/_core/base.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
 [^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
 [^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
 [^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral `ToolProvider` and `ToolPolicyError` exports.

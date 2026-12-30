@@ -9,7 +9,7 @@ import msgspec
 
 from vertebra._vertebra import IntegrityError
 from vertebra.cache import keys as cache_keys
-from vertebra.cache._types import CacheStats
+from vertebra.cache._memory import CacheStats
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:

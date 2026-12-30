@@ -18,10 +18,12 @@ from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.server.dispatch.exceptions import mark_observation_before_send
 from vertebra.telemetry.logger import LoggingConfig, LogHandler, RequestLoggingConfig
 from vertebra.telemetry.otel import (
+    UNKNOWN_PROVIDER,
     DbPoolRecorder,
     GenAiRecorder,
     SpanExporter,
     TraceContext,
+    tracer_provider_ready,
 )
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.module_loader import ensure_module
@@ -34,8 +36,6 @@ __all__ = (
     "TelemetryConfig",
     "TelemetryPlugin",
 )
-
-_UNKNOWN_PROVIDER = object()
 
 
 class OpenSpanInfo(FrozenBaseStruct, frozen=True):
@@ -777,13 +777,7 @@ class _HttpOpenTelemetry:
             return True
         if not self._follows_global:
             return False
-        trace = self._trace
-        provider = trace.__dict__.get("_TRACER_PROVIDER", _UNKNOWN_PROVIDER)
-        if provider is None:
-            return False
-        if provider is _UNKNOWN_PROVIDER:
-            provider = trace.get_tracer_provider()
-        if isinstance(provider, self._placeholder_providers):
+        if not tracer_provider_ready(self._trace, self._placeholder_providers):
             return False
         self._ready = True
         return True
@@ -796,11 +790,11 @@ class _HttpOpenTelemetry:
             return False
         internal = self._meter_internal
         provider = (
-            internal.__dict__.get("_METER_PROVIDER", _UNKNOWN_PROVIDER) if internal is not None else _UNKNOWN_PROVIDER
+            internal.__dict__.get("_METER_PROVIDER", UNKNOWN_PROVIDER) if internal is not None else UNKNOWN_PROVIDER
         )
         if provider is None:
             return False
-        if provider is _UNKNOWN_PROVIDER:
+        if provider is UNKNOWN_PROVIDER:
             provider = self._metrics.get_meter_provider()
         if self._placeholder_meters and isinstance(provider, self._placeholder_meters):
             return False

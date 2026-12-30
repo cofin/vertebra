@@ -5,8 +5,6 @@ from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Self
 
-import msgspec
-
 from vertebra.agent.classifiers.types import (
     Answer,
     Binary,
@@ -18,9 +16,9 @@ from vertebra.agent.classifiers.types import (
     RefusalAnswer,
     ScoreAnswer,
 )
+from vertebra.agent.core.http import extract_error_fields
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.http_client import HttpResponse
-from vertebra.utils.serializers import decode_json
 
 __all__ = (
     "AsyncClassifierMixin",
@@ -169,28 +167,9 @@ def decode_answer_item(
 
 def build_http_error(response: HttpResponse, *, provider: str) -> ClassifierError:
     """Decode a non-2xx classifier HTTP response into a ``ClassifierError``."""
-    detail: str | None = None
-    code: str | None = None
-    try:
-        decoded = decode_json(response.content)
-    except (msgspec.DecodeError, ValueError, TypeError):
-        decoded = None
-    if isinstance(decoded, Mapping):
-        error_obj = decoded.get("error")
-        if isinstance(error_obj, Mapping):
-            raw_msg = error_obj.get("message")
-            raw_code = error_obj.get("code")
-            detail = str(raw_msg) if raw_msg is not None else None
-            code = str(raw_code) if raw_code is not None else None
-        elif isinstance(error_obj, str):
-            detail = error_obj
-            raw_code = decoded.get("code")
-            code = str(raw_code) if raw_code is not None else None
-        else:
-            raw_msg = decoded.get("message")
-            raw_code = decoded.get("code")
-            detail = str(raw_msg) if raw_msg is not None else None
-            code = str(raw_code) if raw_code is not None else None
+    raw_msg, raw_code = extract_error_fields(response.content)
+    detail = str(raw_msg) if raw_msg is not None else None
+    code = str(raw_code) if raw_code is not None else None
     msg = (
         f"{provider} Decisions API returned HTTP {response.status}: {detail}"
         if detail

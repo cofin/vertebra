@@ -388,174 +388,135 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
         ):
             self.mcp_registry.register_route_handler(route)
 
-    def on_app_init(self, app_config: Any) -> Any:
-        """Configure native Vertebra AppConfig or Litestar AppConfig with agent services and routes."""
-        if isinstance(app_config, Vertebra):
-            self.mount_native(app_config)
-            return app_config
+    def _populate_agent_state(self, app_config: Any) -> None:
+        AgentServices.register(
+            app_config,
+            mcp=self.mcp_service,
+            a2a=self.a2a_service,
+            acp=self.acp_service,
+            runtime=self.runtime,
+            bots=self.bots,
+            bot_router=self.bot_router,
+        )
+        app_config.state["mcp_registry"] = self.mcp_registry
+        app_config.state["mcp_service"] = self.mcp_service
+        if self.mcp_server is not None:
+            app_config.state["mcp_server"] = self.mcp_server
+        app_config.state["skill_catalog"] = self.skill_catalog
+        app_config.state["a2a_service"] = self.a2a_service
+        app_config.state["acp_service"] = self.acp_service
+        app_config.state["live_bridge"] = self.live_bridge
+        app_config.state["agent_runtime"] = self.runtime
+        app_config.state["agent_observability"] = self.observability
+        app_config.state["agent_chat_controller"] = self.chat_controller
+        app_config.state["agent_hooks"] = self.runtime.hooks
+        app_config.state["workflow_store"] = self.workflow_store
+        app_config.state["workflow_engine"] = self.workflow_engine
+        app_config.state["confirmation_store"] = self.confirmation_store
+        app_config.state["agent_bots"] = self.bots
+        app_config.state["agent_bot_router"] = self.bot_router
 
-        if isinstance(app_config, AppConfig):
-            AgentServices.register(
-                app_config,
-                mcp=self.mcp_service,
-                a2a=self.a2a_service,
-                acp=self.acp_service,
-                runtime=self.runtime,
-                bots=self.bots,
-                bot_router=self.bot_router,
-            )
-            app_config.state["mcp_registry"] = self.mcp_registry
-            app_config.state["mcp_service"] = self.mcp_service
-            if self.mcp_server is not None:
-                app_config.state["mcp_server"] = self.mcp_server
-            app_config.state["skill_catalog"] = self.skill_catalog
-            app_config.state["a2a_service"] = self.a2a_service
-            app_config.state["acp_service"] = self.acp_service
-            app_config.state["live_bridge"] = self.live_bridge
-            app_config.state["agent_runtime"] = self.runtime
-            app_config.state["agent_observability"] = self.observability
-            app_config.state["agent_chat_controller"] = self.chat_controller
-            app_config.state["agent_hooks"] = self.runtime.hooks
-            app_config.state["workflow_store"] = self.workflow_store
-            app_config.state["workflow_engine"] = self.workflow_engine
-            app_config.state["confirmation_store"] = self.confirmation_store
-            app_config.state["agent_bots"] = self.bots
-            app_config.state["agent_bot_router"] = self.bot_router
-
+    def _register_native_dependencies(self, app_config: AppConfig) -> None:
+        app_config.dependencies.setdefault(
+            ToolRegistry,
+            Provider.value(self.mcp_registry, key=ToolRegistry, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            "mcp_registry",
+            Provider.value(self.mcp_registry, key="mcp_registry", scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            AgentRuntime,
+            Provider.value(self.runtime, key=AgentRuntime, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            "agent_runtime",
+            Provider.value(self.runtime, key="agent_runtime", scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            SkillCatalog,
+            Provider.value(self.skill_catalog, key=SkillCatalog, scope="app"),
+        )
+        app_config.dependencies.setdefault(
+            AgentTelemetryRecorder,
+            Provider.value(self.observability, key=AgentTelemetryRecorder, scope="app"),
+        )
+        if self.mcp_service is not None:
             app_config.dependencies.setdefault(
-                ToolRegistry,
-                Provider.value(self.mcp_registry, key=ToolRegistry, scope="app"),
+                MCPCore,
+                Provider.value(self.mcp_service, key=MCPCore, scope="app"),
             )
+        if self.mcp_server is not None:
             app_config.dependencies.setdefault(
-                "mcp_registry",
-                Provider.value(self.mcp_registry, key="mcp_registry", scope="app"),
+                MCPServer,
+                Provider.value(self.mcp_server, key=MCPServer, scope="app"),
             )
+        if self.a2a_service is not None:
             app_config.dependencies.setdefault(
-                AgentRuntime,
-                Provider.value(self.runtime, key=AgentRuntime, scope="app"),
+                A2AService,
+                Provider.value(self.a2a_service, key=A2AService, scope="app"),
             )
+        if self.acp_service is not None:
             app_config.dependencies.setdefault(
-                "agent_runtime",
-                Provider.value(self.runtime, key="agent_runtime", scope="app"),
+                type(self.acp_service),
+                Provider.value(self.acp_service, key=type(self.acp_service), scope="app"),
             )
+        if self.live_bridge is not None:
             app_config.dependencies.setdefault(
-                SkillCatalog,
-                Provider.value(self.skill_catalog, key=SkillCatalog, scope="app"),
+                type(self.live_bridge),
+                Provider.value(self.live_bridge, key=type(self.live_bridge), scope="app"),
             )
-            app_config.dependencies.setdefault(
-                AgentTelemetryRecorder,
-                Provider.value(self.observability, key=AgentTelemetryRecorder, scope="app"),
-            )
-            if self.mcp_service is not None:
-                app_config.dependencies.setdefault(
-                    MCPCore,
-                    Provider.value(self.mcp_service, key=MCPCore, scope="app"),
-                )
-            if self.mcp_server is not None:
-                app_config.dependencies.setdefault(
-                    MCPServer,
-                    Provider.value(self.mcp_server, key=MCPServer, scope="app"),
-                )
-            if self.a2a_service is not None:
-                app_config.dependencies.setdefault(
-                    A2AService,
-                    Provider.value(self.a2a_service, key=A2AService, scope="app"),
-                )
-            if self.acp_service is not None:
-                app_config.dependencies.setdefault(
-                    type(self.acp_service),
-                    Provider.value(self.acp_service, key=type(self.acp_service), scope="app"),
-                )
-            if self.live_bridge is not None:
-                app_config.dependencies.setdefault(
-                    type(self.live_bridge),
-                    Provider.value(self.live_bridge, key=type(self.live_bridge), scope="app"),
-                )
 
-            self.chat_controller.mark_native_mount()
-            app_config.route_handlers.extend(self._native_chat_routes())
-            app_config.route_handlers.extend(self._native_bot_routes())
-            app_config.on_app_ready.append(self._mount_native_protocols)
+    def _register_mcp_lifespan(self, startup: Any, shutdown: Any) -> None:
+        if self.mcp_service is None:
+            return
+        if self.mcp_server is not None and self.mcp_server.has_lifespan:
+            if isinstance(startup, list) and self.mcp_server.startup not in startup:
+                startup.append(self.mcp_server.startup)
+            if isinstance(shutdown, list) and self.mcp_server.shutdown not in shutdown:
+                shutdown.append(self.mcp_server.shutdown)
+        elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
+            shutdown.append(self.mcp_service.aclose)
 
-            if self.mcp_service is not None:
-                if self.mcp_server is not None and self.mcp_server.has_lifespan:
-                    if self.mcp_server.startup not in app_config.on_startup:
-                        app_config.on_startup.append(self.mcp_server.startup)
-                    if self.mcp_server.shutdown not in app_config.on_shutdown:
-                        app_config.on_shutdown.append(self.mcp_server.shutdown)
-                elif self.mcp_service.aclose not in app_config.on_shutdown:
-                    app_config.on_shutdown.append(self.mcp_service.aclose)
-            if self.a2a_service is not None:
-                if self.a2a_http_handler is None:
-                    self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
-                if self.a2a_service.aclose not in app_config.on_shutdown:
-                    app_config.on_shutdown.append(self.a2a_service.aclose)
-            if self.acp_service is not None and self.acp_service.aclose not in app_config.on_shutdown:
-                app_config.on_shutdown.append(self.acp_service.aclose)
-            if self.chat_controller.aclose not in app_config.on_shutdown:
-                app_config.on_shutdown.append(self.chat_controller.aclose)
-            if self.runtime.aclose not in app_config.on_shutdown:
-                app_config.on_shutdown.append(self.runtime.aclose)
-            if self.aclose not in app_config.on_shutdown:
-                app_config.on_shutdown.append(self.aclose)
-            if self.bots and self.start_bot_loops not in app_config.on_startup:
-                app_config.on_startup.append(self.start_bot_loops)
+    def _configure_native_app_config(self, app_config: AppConfig) -> AppConfig:
+        self._populate_agent_state(app_config)
+        self._register_native_dependencies(app_config)
+        self.chat_controller.mark_native_mount()
+        app_config.route_handlers.extend(self._native_chat_routes())
+        app_config.route_handlers.extend(self._native_bot_routes())
+        app_config.on_app_ready.append(self._mount_native_protocols)
+        self._register_mcp_lifespan(app_config.on_startup, app_config.on_shutdown)
+        if self.a2a_service is not None:
+            if self.a2a_http_handler is None:
+                self.a2a_http_handler = self._build_a2a_handler(self.a2a_service)
+            if self.a2a_service.aclose not in app_config.on_shutdown:
+                app_config.on_shutdown.append(self.a2a_service.aclose)
+        if self.acp_service is not None and self.acp_service.aclose not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self.acp_service.aclose)
+        if self.chat_controller.aclose not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self.chat_controller.aclose)
+        if self.runtime.aclose not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self.runtime.aclose)
+        if self.aclose not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self.aclose)
+        if self.bots and self.start_bot_loops not in app_config.on_startup:
+            app_config.on_startup.append(self.start_bot_loops)
+        return app_config
 
-            return app_config
-
-        mod_name = getattr(type(app_config), "__module__", "") or ""
-        adapter = _resolve_host_adapter(mod_name)
-        if adapter is not None:
-            return adapter(self, app_config)
-
+    def _configure_generic_app_config(self, app_config: Any) -> Any:
         if hasattr(app_config, "state"):
-            AgentServices.register(
-                app_config,
-                mcp=self.mcp_service,
-                a2a=self.a2a_service,
-                acp=self.acp_service,
-                runtime=self.runtime,
-                bots=self.bots,
-                bot_router=self.bot_router,
-            )
-            app_config.state["mcp_registry"] = self.mcp_registry
-            app_config.state["mcp_service"] = self.mcp_service
-            if self.mcp_server is not None:
-                app_config.state["mcp_server"] = self.mcp_server
-            app_config.state["skill_catalog"] = self.skill_catalog
-            app_config.state["a2a_service"] = self.a2a_service
-            app_config.state["acp_service"] = self.acp_service
-            app_config.state["live_bridge"] = self.live_bridge
-            app_config.state["agent_runtime"] = self.runtime
-            app_config.state["agent_observability"] = self.observability
-            app_config.state["agent_chat_controller"] = self.chat_controller
-            app_config.state["agent_hooks"] = self.runtime.hooks
-            app_config.state["workflow_store"] = self.workflow_store
-            app_config.state["workflow_engine"] = self.workflow_engine
-            app_config.state["confirmation_store"] = self.confirmation_store
-            app_config.state["agent_bots"] = self.bots
-            app_config.state["agent_bot_router"] = self.bot_router
-
+            self._populate_agent_state(app_config)
         if hasattr(app_config, "dependencies") and isinstance(app_config.dependencies, dict):
             app_config.dependencies["mcp_registry"] = lambda: self.mcp_registry
             app_config.dependencies["agent_runtime"] = lambda: self.runtime
-
         handlers = getattr(app_config, "route_handlers", None)
         if handlers is not None:
             self._discover_handlers(handlers)
             if self.mcp_service is not None:
                 self.mcp_service.validate()
-
         startup = getattr(app_config, "on_startup", None)
         shutdown = getattr(app_config, "on_shutdown", None)
-        if self.mcp_service is not None:
-            if self.mcp_server is not None and self.mcp_server.has_lifespan:
-                if isinstance(startup, list) and self.mcp_server.startup not in startup:
-                    startup.append(self.mcp_server.startup)
-                if isinstance(shutdown, list) and self.mcp_server.shutdown not in shutdown:
-                    shutdown.append(self.mcp_server.shutdown)
-            elif isinstance(shutdown, list) and self.mcp_service.aclose not in shutdown:
-                shutdown.append(self.mcp_service.aclose)
+        self._register_mcp_lifespan(startup, shutdown)
         if self.bots and isinstance(startup, list) and self.start_bot_loops not in startup:
             startup.append(self.start_bot_loops)
         if isinstance(shutdown, list):
@@ -565,8 +526,20 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
                 shutdown.append(self.runtime.aclose)
             if self.aclose not in shutdown:
                 shutdown.append(self.aclose)
-
         return app_config
+
+    def on_app_init(self, app_config: Any) -> Any:
+        """Configure native Vertebra AppConfig or Litestar AppConfig with agent services and routes."""
+        if isinstance(app_config, Vertebra):
+            self.mount_native(app_config)
+            return app_config
+        if isinstance(app_config, AppConfig):
+            return self._configure_native_app_config(app_config)
+        mod_name = getattr(type(app_config), "__module__", "") or ""
+        adapter = _resolve_host_adapter(mod_name)
+        if adapter is not None:
+            return adapter(self, app_config)
+        return self._configure_generic_app_config(app_config)
 
     def _native_chat_routes(self) -> tuple[Route, ...]:
         """Build native Route objects for the agent chat controller endpoints."""

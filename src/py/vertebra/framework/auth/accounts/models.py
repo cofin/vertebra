@@ -9,9 +9,7 @@ from typing import TYPE_CHECKING, Any, Generic, Protocol, runtime_checkable
 
 import msgspec
 
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
-from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
+from vertebra.framework.security.primitives import aware_utc, is_strict_text, valid_security_epoch
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:

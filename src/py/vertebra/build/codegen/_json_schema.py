@@ -1,5 +1,6 @@
 """JSON Schema to TypeNode conversion and parameter marker resolution."""
 
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote
 
@@ -26,6 +27,7 @@ from vertebra.typing import UNSET, Empty
 
 __all__ = (
     "ParameterResolution",
+    "decode_json_pointer_token",
     "json_schema_to_type_node",
     "resolve_parameter_node",
 )
@@ -71,7 +73,7 @@ class ParameterResolution(msgspec.Struct, frozen=True):
     required: bool = True
 
 
-def _decode_json_pointer_token(token: str) -> str:
+def decode_json_pointer_token(token: str) -> str:
     """Decode an RFC 6901 JSON Pointer reference token."""
     return token.replace("~1", "/").replace("~0", "~")
 
@@ -88,7 +90,7 @@ def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any] |
         msg = f"Malformed local JSON Schema $ref: {ref!r}"
         raise ValueError(msg)
     raw_tokens = ref[2:].split("/")
-    tokens = [_decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
+    tokens = [decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
     cursor: Any = root
     for token in tokens:
         if isinstance(cursor, dict) and token in cursor:
@@ -186,74 +188,247 @@ def _merge_object_types(branches: list[ObjectType], *, name: str | None) -> Obje
     )
 
 
+def _wrap_constraints(node: TypeNode, constraints: list[tuple[str, object]]) -> TypeNode:
+    if not constraints:
+        return node
+    if isinstance(node, AnnotatedType):
+        return AnnotatedType(base=node.base, metadata=(*node.metadata, *constraints))
+    return AnnotatedType(base=node, metadata=tuple(constraints))
+
+
+def _resolve_schema_ref(
+    ref: str,
+    *,
+    doc_root: dict[str, Any],
+    active_refs: frozenset[str],
+    constraints: list[tuple[str, object]],
+    ref_resolver: Callable[[str], TypeNode] | None,
+    all_of_resolver: Callable[[list[Any], dict[str, Any]], TypeNode] | None,
+    allow_unsupported_keywords: bool,
+) -> TypeNode:
+    if ref_resolver is not None:
+        return _wrap_constraints(ref_resolver(ref), constraints)
+    target_schema, ref_name = _resolve_local_ref(ref, doc_root)
+    if ref in active_refs:
+        ref_node: TypeNode = NamedTypeRef(ref_name)
+    else:
+        ref_node = json_schema_to_type_node(
+            target_schema,
+            name=ref_name,
+            root=doc_root,
+            _active_refs=active_refs | {ref},
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
+    return _wrap_constraints(ref_node, constraints)
+
+
+def _resolve_schema_all_of(
+    all_of: list[Any],
+    schema: dict[str, Any],
+    *,
+    name: str | None,
+    doc_root: dict[str, Any],
+    active_refs: frozenset[str],
+    constraints: list[tuple[str, object]],
+    ref_resolver: Callable[[str], TypeNode] | None,
+    all_of_resolver: Callable[[list[Any], dict[str, Any]], TypeNode] | None,
+    allow_unsupported_keywords: bool,
+) -> TypeNode:
+    if not all_of:
+        msg = "JSON Schema allOf must be a non-empty list"
+        raise ValueError(msg)
+    if all_of_resolver is not None:
+        return _wrap_constraints(all_of_resolver(all_of, schema), constraints)
+    resolved_branches: list[TypeNode] = []
+    for branch in all_of:
+        if not isinstance(branch, (dict, bool)):
+            msg = "JSON Schema allOf entries must be schema objects or booleans"
+            raise ValueError(msg)
+        resolved_branches.append(
+            json_schema_to_type_node(
+                branch,
+                root=doc_root,
+                _active_refs=active_refs,
+                ref_resolver=ref_resolver,
+                all_of_resolver=all_of_resolver,
+                allow_unsupported_keywords=allow_unsupported_keywords,
+            )
+        )
+    if "properties" in schema or "required" in schema or "additionalProperties" in schema:
+        outer_copy = {k: v for k, v in schema.items() if k != "allOf"}
+        outer_copy.setdefault("type", "object")
+        resolved_branches.append(
+            json_schema_to_type_node(
+                outer_copy,
+                name=name,
+                root=doc_root,
+                _active_refs=active_refs,
+                ref_resolver=ref_resolver,
+                all_of_resolver=all_of_resolver,
+                allow_unsupported_keywords=allow_unsupported_keywords,
+            )
+        )
+    if all(isinstance(branch, ObjectType) for branch in resolved_branches):
+        obj_branches = [branch for branch in resolved_branches if isinstance(branch, ObjectType)]
+        merged: TypeNode = _merge_object_types(obj_branches, name=name or schema.get("title"))
+        return _wrap_constraints(merged, constraints)
+    first = resolved_branches[0]
+    if all(branch == first for branch in resolved_branches[1:]):
+        return _wrap_constraints(first, constraints)
+    msg = "Incompatible JSON Schema allOf intersection across non-object or conflicting types"
+    raise ValueError(msg)
+
+
+def _schema_string_to_type_node(schema: dict[str, Any]) -> PrimitiveType:
+    string_format = schema.get("format")
+    if string_format == "binary":
+        return PrimitiveType("Uint8Array")
+    if string_format in _STRING_FORMATS:
+        return PrimitiveType("string", format=string_format)
+    return PrimitiveType("string")
+
+
+def _schema_array_to_type_node(
+    schema: dict[str, Any],
+    *,
+    doc_root: dict[str, Any],
+    active_refs: frozenset[str],
+    ref_resolver: Callable[[str], TypeNode] | None,
+    all_of_resolver: Callable[[list[Any], dict[str, Any]], TypeNode] | None,
+    allow_unsupported_keywords: bool,
+) -> TypeNode:
+    def _convert(sub: dict[str, Any] | bool) -> TypeNode:
+        return json_schema_to_type_node(
+            sub,
+            root=doc_root,
+            _active_refs=active_refs,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
+
+    prefix_items = schema.get("prefixItems")
+    if isinstance(prefix_items, list):
+        return TupleType(tuple(_convert(i) for i in prefix_items if isinstance(i, (dict, bool))))
+    items = schema.get("items")
+    if isinstance(items, list):
+        return TupleType(tuple(_convert(i) for i in items if isinstance(i, (dict, bool))))
+    if isinstance(items, (dict, bool)):
+        return ArrayType(_convert(items))
+    return ArrayType(UnknownType())
+
+
+def _schema_object_to_type_node(
+    schema: dict[str, Any],
+    *,
+    name: str | None,
+    doc_root: dict[str, Any],
+    active_refs: frozenset[str],
+    ref_resolver: Callable[[str], TypeNode] | None,
+    all_of_resolver: Callable[[list[Any], dict[str, Any]], TypeNode] | None,
+    allow_unsupported_keywords: bool,
+) -> TypeNode:
+    props = schema.get("properties")
+    additional_props = schema.get("additionalProperties")
+    closed = additional_props is False
+    if isinstance(props, dict):
+        raw_req = schema.get("required")
+        req_set = set(raw_req) if isinstance(raw_req, (list, tuple, set)) else set()
+        fields: dict[str, TypeNode] = {}
+        opt_fields: set[str] = set()
+        defaults: dict[str, object] = {}
+        for prop_name, prop_schema in props.items():
+            if isinstance(prop_schema, (dict, bool)):
+                fields[prop_name] = json_schema_to_type_node(
+                    prop_schema,
+                    root=doc_root,
+                    _active_refs=active_refs,
+                    ref_resolver=ref_resolver,
+                    all_of_resolver=all_of_resolver,
+                    allow_unsupported_keywords=allow_unsupported_keywords,
+                )
+                if prop_name not in req_set:
+                    opt_fields.add(prop_name)
+                if isinstance(prop_schema, dict) and "default" in prop_schema:
+                    defaults[prop_name] = prop_schema["default"]
+        return ObjectType(
+            fields=fields,
+            name=name or schema.get("title"),
+            optional_fields=opt_fields,
+            defaults=defaults,
+            closed=closed,
+        )
+    if isinstance(additional_props, dict):
+        val_node = json_schema_to_type_node(
+            additional_props,
+            root=doc_root,
+            _active_refs=active_refs,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
+        return GenericType("Record", (PrimitiveType("string"), val_node))
+    return ObjectType(fields={}, name=name or schema.get("title"), closed=closed)
+
+
+_SCALAR_TYPE_NODES: dict[str, PrimitiveType] = {
+    "integer": PrimitiveType("number", format="integer"),
+    "number": PrimitiveType("number"),
+    "boolean": PrimitiveType("boolean"),
+    "null": PrimitiveType("null"),
+}
+
+
 def json_schema_to_type_node(
     schema: dict[str, Any] | bool,
     *,
     name: str | None = None,
     root: dict[str, Any] | None = None,
     _active_refs: frozenset[str] = frozenset(),
+    ref_resolver: Callable[[str], TypeNode] | None = None,
+    all_of_resolver: Callable[[list[Any], dict[str, Any]], TypeNode] | None = None,
+    allow_unsupported_keywords: bool = False,
 ) -> TypeNode:
     """Convert a JSON Schema dict or boolean schema into a TypeNode IR node with optional constraints."""
     if isinstance(schema, bool):
         return UnknownType() if schema else RawType("never")
 
     doc_root = root if root is not None else schema
-
-    for unsupported in _UNSUPPORTED_SCHEMA_KEYWORDS:
-        if unsupported in schema:
-            msg = f"Unsupported JSON Schema conditional keyword {unsupported!r}"
-            raise ValueError(msg)
+    if not allow_unsupported_keywords:
+        for unsupported in _UNSUPPORTED_SCHEMA_KEYWORDS:
+            if unsupported in schema:
+                msg = f"Unsupported JSON Schema conditional keyword {unsupported!r}"
+                raise ValueError(msg)
 
     constraints = _extract_schema_constraints(schema)
 
     ref = schema.get("$ref")
     if isinstance(ref, str):
-        target_schema, ref_name = _resolve_local_ref(ref, doc_root)
-        if ref in _active_refs:
-            ref_node: TypeNode = NamedTypeRef(ref_name)
-        else:
-            ref_node = json_schema_to_type_node(
-                target_schema,
-                name=ref_name,
-                root=doc_root,
-                _active_refs=_active_refs | {ref},
-            )
-        if constraints:
-            if isinstance(ref_node, AnnotatedType):
-                return AnnotatedType(base=ref_node.base, metadata=(*ref_node.metadata, *constraints))
-            return AnnotatedType(base=ref_node, metadata=tuple(constraints))
-        return ref_node
+        return _resolve_schema_ref(
+            ref,
+            doc_root=doc_root,
+            active_refs=_active_refs,
+            constraints=constraints,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
 
     all_of = schema.get("allOf")
-    if isinstance(all_of, list):
-        if not all_of:
-            msg = "JSON Schema allOf must be a non-empty list"
-            raise ValueError(msg)
-        resolved_branches: list[TypeNode] = []
-        for branch in all_of:
-            if not isinstance(branch, (dict, bool)):
-                msg = "JSON Schema allOf entries must be schema objects or booleans"
-                raise ValueError(msg)
-            resolved_branches.append(json_schema_to_type_node(branch, root=doc_root, _active_refs=_active_refs))
-        if "properties" in schema or "required" in schema or "additionalProperties" in schema:
-            outer_copy = {k: v for k, v in schema.items() if k != "allOf"}
-            outer_copy.setdefault("type", "object")
-            resolved_branches.append(
-                json_schema_to_type_node(outer_copy, name=name, root=doc_root, _active_refs=_active_refs)
-            )
-        if all(isinstance(branch, ObjectType) for branch in resolved_branches):
-            obj_branches = [branch for branch in resolved_branches if isinstance(branch, ObjectType)]
-            merged: TypeNode = _merge_object_types(obj_branches, name=name or schema.get("title"))
-            if constraints:
-                return AnnotatedType(base=merged, metadata=tuple(constraints))
-            return merged
-        first = resolved_branches[0]
-        if all(branch == first for branch in resolved_branches[1:]):
-            if constraints:
-                return AnnotatedType(base=first, metadata=tuple(constraints))
-            return first
-        msg = "Incompatible JSON Schema allOf intersection across non-object or conflicting types"
-        raise ValueError(msg)
+    if isinstance(all_of, list) and (all_of or all_of_resolver is None):
+        return _resolve_schema_all_of(
+            all_of,
+            schema,
+            name=name,
+            doc_root=doc_root,
+            active_refs=_active_refs,
+            constraints=constraints,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
 
     if "const" in schema:
         return LiteralType(schema["const"])
@@ -269,7 +444,14 @@ def json_schema_to_type_node(
         if isinstance(variants, list) and variants:
             return UnionType(
                 tuple(
-                    json_schema_to_type_node(v, root=doc_root, _active_refs=_active_refs)
+                    json_schema_to_type_node(
+                        v,
+                        root=doc_root,
+                        _active_refs=_active_refs,
+                        ref_resolver=ref_resolver,
+                        all_of_resolver=all_of_resolver,
+                        allow_unsupported_keywords=allow_unsupported_keywords,
+                    )
                     for v in variants
                     if isinstance(v, (dict, bool))
                 )
@@ -279,98 +461,46 @@ def json_schema_to_type_node(
     if isinstance(schema_type, list):
         return UnionType(
             tuple(
-                json_schema_to_type_node({**schema, "type": t}, root=doc_root, _active_refs=_active_refs)
+                json_schema_to_type_node(
+                    {**schema, "type": t},
+                    root=doc_root,
+                    _active_refs=_active_refs,
+                    ref_resolver=ref_resolver,
+                    all_of_resolver=all_of_resolver,
+                    allow_unsupported_keywords=allow_unsupported_keywords,
+                )
                 for t in schema_type
             )
         )
 
     base_node: TypeNode
     if schema_type == "string":
-        string_format = schema.get("format")
-        if string_format == "binary":
-            base_node = PrimitiveType("Uint8Array")
-        elif string_format in _STRING_FORMATS:
-            base_node = PrimitiveType("string", format=string_format)
-        else:
-            base_node = PrimitiveType("string")
-    elif schema_type == "integer":
-        base_node = PrimitiveType("number", format="integer")
-    elif schema_type == "number":
-        base_node = PrimitiveType("number")
-    elif schema_type == "boolean":
-        base_node = PrimitiveType("boolean")
-    elif schema_type == "null":
-        base_node = PrimitiveType("null")
+        base_node = _schema_string_to_type_node(schema)
+    elif isinstance(schema_type, str) and schema_type in _SCALAR_TYPE_NODES:
+        base_node = _SCALAR_TYPE_NODES[schema_type]
     elif schema_type == "array":
-        prefix_items = schema.get("prefixItems")
-        if isinstance(prefix_items, list):
-            base_node = TupleType(
-                tuple(
-                    json_schema_to_type_node(i, root=doc_root, _active_refs=_active_refs)
-                    for i in prefix_items
-                    if isinstance(i, (dict, bool))
-                )
-            )
-        else:
-            items = schema.get("items")
-            if isinstance(items, list):
-                base_node = TupleType(
-                    tuple(
-                        json_schema_to_type_node(i, root=doc_root, _active_refs=_active_refs)
-                        for i in items
-                        if isinstance(i, (dict, bool))
-                    )
-                )
-            elif isinstance(items, (dict, bool)):
-                base_node = ArrayType(json_schema_to_type_node(items, root=doc_root, _active_refs=_active_refs))
-            else:
-                base_node = ArrayType(UnknownType())
+        base_node = _schema_array_to_type_node(
+            schema,
+            doc_root=doc_root,
+            active_refs=_active_refs,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
     elif schema_type == "object" or "properties" in schema:
-        props = schema.get("properties")
-        additional_props = schema.get("additionalProperties")
-        closed = additional_props is False
-        if isinstance(props, dict):
-            req_set = set(schema.get("required", ()))
-            fields: dict[str, TypeNode] = {}
-            opt_fields: set[str] = set()
-            defaults: dict[str, object] = {}
-            for prop_name, prop_schema in props.items():
-                if isinstance(prop_schema, (dict, bool)):
-                    fields[prop_name] = json_schema_to_type_node(
-                        prop_schema,
-                        root=doc_root,
-                        _active_refs=_active_refs,
-                    )
-                    if prop_name not in req_set:
-                        opt_fields.add(prop_name)
-                    if isinstance(prop_schema, dict) and "default" in prop_schema:
-                        defaults[prop_name] = prop_schema["default"]
-            base_node = ObjectType(
-                fields=fields,
-                name=name or schema.get("title"),
-                optional_fields=opt_fields,
-                defaults=defaults,
-                closed=closed,
-            )
-        elif isinstance(additional_props, dict):
-            val_node = json_schema_to_type_node(
-                additional_props,
-                root=doc_root,
-                _active_refs=_active_refs,
-            )
-            base_node = GenericType("Record", (PrimitiveType("string"), val_node))
-        else:
-            base_node = ObjectType(
-                fields={},
-                name=name or schema.get("title"),
-                closed=closed,
-            )
+        base_node = _schema_object_to_type_node(
+            schema,
+            name=name,
+            doc_root=doc_root,
+            active_refs=_active_refs,
+            ref_resolver=ref_resolver,
+            all_of_resolver=all_of_resolver,
+            allow_unsupported_keywords=allow_unsupported_keywords,
+        )
     else:
         base_node = UnknownType()
 
-    if constraints:
-        return AnnotatedType(base=base_node, metadata=tuple(constraints))
-    return base_node
+    return _wrap_constraints(base_node, constraints)
 
 
 def resolve_parameter_node(

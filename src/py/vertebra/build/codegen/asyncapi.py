@@ -4,25 +4,31 @@ import copy
 import inspect
 import re
 import typing
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote, unquote
 
 from vertebra.build.codegen._emitter import (
     CHANNEL_PATH_PARAM_RE,
+    STREAM_ORIGINS,
     allocate_safe_ts_identifier,
     extract_path_params,
     render_path_params_ts,
     render_ts_path_interpolation_runtime,
+    render_type_node_ts,
 )
 from vertebra.build.codegen._extractor import TypeExtractor
 from vertebra.build.codegen._ir import (
     AnnotatedType,
+    NamedTypeRef,
+    ObjectType,
     PrimitiveType,
+    RawType,
     StreamType,
     TypeNode,
     UnknownType,
 )
+from vertebra.build.codegen._json_schema import decode_json_pointer_token, json_schema_to_type_node
 from vertebra.build.codegen.metadata import ChannelKeyAllocator, RouteMetadata, visible_parameters
 from vertebra.build.codegen.openapi import OpenAPIGenerator
 from vertebra.utils.serializers import encode_json, format_json
@@ -222,7 +228,7 @@ class AsyncAPIGenerator:
                     messages[msg_key].get("payload") if msg_key in messages else None,
                 )
 
-        return normalize_asyncapi_document(doc)
+        return _normalize_asyncapi_doc(doc, copy_input=False)
 
     def generate_json(
         self,
@@ -236,14 +242,13 @@ class AsyncAPIGenerator:
         return format_json(self.generate(routes, app=app, title=title, version=version), indent=2)
 
 
-def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize AsyncAPI 3.1.0 channel keys, protocol bindings, and RFC 6901 ``$ref`` pointers."""
-    doc: dict[str, Any] = copy.deepcopy(dict(document))
+def _normalize_asyncapi_doc(document: Mapping[str, Any], *, copy_input: bool) -> dict[str, Any]:
+    doc: dict[str, Any] = copy.deepcopy(dict(document)) if copy_input else dict(document)
     doc.setdefault("asyncapi", "3.1.0")
 
     raw_servers = doc.get("servers")
     if isinstance(raw_servers, Mapping):
-        doc["servers"] = {name: copy.deepcopy(raw_servers[name]) for name in sorted(raw_servers)}
+        doc["servers"] = {name: raw_servers[name] for name in sorted(raw_servers)}
 
     raw_channels = doc.get("channels")
     key_map: dict[str, str] = {}
@@ -286,6 +291,11 @@ def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
     doc["operations"] = normalized_ops
 
     return doc
+
+
+def normalize_asyncapi_document(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize AsyncAPI 3.1.0 channel keys, protocol bindings, and RFC 6901 ``$ref`` pointers."""
+    return _normalize_asyncapi_doc(document, copy_input=True)
 
 
 def extract_ws_server_url(asyncapi_schema: Mapping[str, Any] | None) -> str:
@@ -625,11 +635,6 @@ def _escape_json_pointer_fragment_token(token: str) -> str:
     return quote(_escape_json_pointer_token(token), safe="-._~!$&'()*+,;=:@")
 
 
-def _unescape_json_pointer_token(token: str) -> str:
-    """Decode RFC 6901 JSON Pointer escape sequences ``~1`` and ``~0``."""
-    return token.replace("~1", "/").replace("~0", "~")
-
-
 def _is_json_schema_format(schema_format: str) -> bool:
     """Return True when a MultiFormatSchema ``schemaFormat`` carries a JSON Schema payload."""
     lowered = schema_format.strip().lower()
@@ -655,14 +660,13 @@ def _is_sse_media_type(media_type: str | None) -> bool:
 
 def _preferred_channel_key(old_key: str, address: str) -> str | None:
     """Derive a clean preferred channel key for ``ChannelKeyAllocator``."""
+    _ = address
     if _CLEAN_KEY_RE.match(old_key):
         return old_key
     if "/" not in old_key and "{" not in old_key and "}" not in old_key and "<" not in old_key:
         cleaned = slugify(old_key, separator="_")
         if cleaned and _CLEAN_KEY_RE.match(cleaned):
             return cleaned
-    if not address:
-        return None
     return None
 
 
@@ -703,7 +707,7 @@ def _rewrite_channel_ref(ref: str, key_map: Mapping[str, str]) -> str:
         return ref
     rest = ref[len(prefix) :]
     token, sep, suffix = rest.partition("/")
-    unescaped = _unescape_json_pointer_token(unquote(token))
+    unescaped = decode_json_pointer_token(unquote(token))
     if unescaped in key_map:
         new_token = _escape_json_pointer_fragment_token(key_map[unescaped])
         return f"{prefix}{new_token}{sep}{suffix}"
@@ -870,7 +874,7 @@ def _resolve_channel_key_from_ref(ref: str, channels: Mapping[str, Any]) -> str 
         return None
     rest = ref[len(prefix) :]
     token = rest.partition("/")[0]
-    unescaped = _unescape_json_pointer_token(unquote(token))
+    unescaped = decode_json_pointer_token(unquote(token))
     if unescaped in channels:
         return unescaped
     for key in sorted(channels, key=len, reverse=True):
@@ -971,14 +975,7 @@ def _extract_sse_stream_item(route: RouteMetadata) -> TypeNode | None:
             ann_args = typing.get_args(raw_return)
             raw_return = ann_args[0] if ann_args else None
         origin = typing.get_origin(raw_return)
-        if origin in {
-            AsyncIterator,
-            AsyncIterable,
-            AsyncGenerator,
-            typing.AsyncIterator,
-            typing.AsyncIterable,
-            typing.AsyncGenerator,
-        }:
+        if origin in STREAM_ORIGINS:
             args = typing.get_args(raw_return)
             item_ann = args[0] if args else Any
             return TypeExtractor().from_hint(item_ann)
@@ -1132,7 +1129,7 @@ def _decode_json_pointer(ref: str) -> list[str]:
         msg = f"Unsupported external or non-local AsyncAPI $ref: {ref!r}"
         raise ValueError(msg)
     raw_tokens = ref[2:].split("/")
-    return [_unescape_json_pointer_token(unquote(tok)) for tok in raw_tokens]
+    return [decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
 
 
 def _resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
@@ -1156,6 +1153,49 @@ def _try_resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
         return _resolve_local_pointer(root, ref)
     except ValueError:
         return None
+
+
+def _normalize_schema_mapping(schema: Mapping[str, Any] | bool) -> dict[str, Any] | bool:
+    if isinstance(schema, bool):
+        return schema
+    plain: dict[str, Any] = dict(schema)
+    props = plain.get("properties")
+    add_props = plain.get("additionalProperties")
+    if isinstance(props, Mapping):
+        if not props and isinstance(add_props, Mapping):
+            plain.pop("properties", None)
+        else:
+            plain["properties"] = {
+                str(k): _normalize_schema_mapping(v) if isinstance(v, (Mapping, bool)) else True
+                for k, v in props.items()
+            }
+    if isinstance(add_props, Mapping):
+        plain["additionalProperties"] = _normalize_schema_mapping(add_props)
+    items = plain.get("items")
+    if isinstance(items, Mapping):
+        plain["items"] = _normalize_schema_mapping(items)
+    elif isinstance(items, list):
+        plain["items"] = [_normalize_schema_mapping(i) for i in items if isinstance(i, (Mapping, bool))]
+    prefix_items = plain.get("prefixItems")
+    if isinstance(prefix_items, list):
+        plain["prefixItems"] = [_normalize_schema_mapping(i) for i in prefix_items if isinstance(i, (Mapping, bool))]
+    for union_key in ("anyOf", "oneOf"):
+        variants = plain.get(union_key)
+        if isinstance(variants, list):
+            plain[union_key] = [_normalize_schema_mapping(v) for v in variants if isinstance(v, (Mapping, bool))]
+    return plain
+
+
+def _asyncapi_object_ref(cur: ObjectType) -> str | None:
+    if not cur.fields:
+        return "Record<never, never>" if cur.closed else "Record<string, unknown>"
+    return None
+
+
+def _asyncapi_generic_override(cur: Any, render: Any) -> str | None:
+    if cur.name == "Record" and len(cur.params) == 2:
+        return f"Record<{render(cur.params[0])}, {render(cur.params[1])}>"
+    return None
 
 
 class _AsyncAPITsContext:
@@ -1247,105 +1287,37 @@ class _AsyncAPITsContext:
         local_root: Mapping[str, Any] | None = None,
     ) -> str:
         """Render a JSON Schema mapping or boolean schema into a TypeScript type expression."""
-        if isinstance(schema, bool):
-            return "unknown" if schema else "never"
 
-        ref = schema.get("$ref")
-        if isinstance(ref, str):
-            return self.render_named_ref(ref, local_root=local_root)
-
-        all_of = schema.get("allOf")
-        if isinstance(all_of, list) and all_of:
+        def _resolve_all_of(branches: list[Any], full_schema: dict[str, Any]) -> TypeNode:
             parts: list[str] = []
-            for branch in all_of:
+            for branch in branches:
                 if not isinstance(branch, (Mapping, bool)):
                     continue
                 rendered = self.schema_to_ts(branch, local_root=local_root)
                 if " | " in rendered and not (rendered.startswith("(") and rendered.endswith(")")):
                     rendered = f"({rendered})"
                 parts.append(rendered)
-            rest = {k: v for k, v in schema.items() if k != "allOf"}
+            rest = {k: v for k, v in full_schema.items() if k != "allOf"}
             if rest and ("properties" in rest or "additionalProperties" in rest or "type" in rest):
                 rest_ts = self.schema_to_ts(rest, local_root=local_root)
                 if rest_ts != "unknown":
                     parts.append(f"({rest_ts})" if " | " in rest_ts else rest_ts)
-            return " & ".join(parts) if parts else "unknown"
+            return RawType(" & ".join(parts) if parts else "unknown")
 
-        if "const" in schema:
-            return encode_json(schema["const"])
-
-        enum_values = schema.get("enum")
-        if isinstance(enum_values, list) and enum_values:
-            return " | ".join(encode_json(v) for v in enum_values)
-
-        for union_key in ("anyOf", "oneOf"):
-            variants = schema.get(union_key)
-            if isinstance(variants, list) and variants:
-                parts = [
-                    self.schema_to_ts(v, local_root=local_root) for v in variants if isinstance(v, (Mapping, bool))
-                ]
-                return " | ".join(parts) if parts else "unknown"
-
-        schema_type = schema.get("type")
-        if isinstance(schema_type, list):
-            parts = [self.schema_to_ts({**schema, "type": t}, local_root=local_root) for t in schema_type]
-            return " | ".join(parts) if parts else "unknown"
-
-        if schema_type == "string":
-            return "Uint8Array" if schema.get("format") == "binary" else "string"
-        if schema_type in {"integer", "number"}:
-            return "number"
-        if schema_type == "boolean":
-            return "boolean"
-        if schema_type == "null":
-            return "null"
-        if schema_type == "array":
-            prefix_items = schema.get("prefixItems")
-            if isinstance(prefix_items, list):
-                items_ts = [
-                    self.schema_to_ts(item, local_root=local_root)
-                    for item in prefix_items
-                    if isinstance(item, (Mapping, bool))
-                ]
-                return f"[{', '.join(items_ts)}]"
-            items = schema.get("items")
-            if isinstance(items, list):
-                items_ts = [
-                    self.schema_to_ts(item, local_root=local_root)
-                    for item in items
-                    if isinstance(item, (Mapping, bool))
-                ]
-                return f"[{', '.join(items_ts)}]"
-            item_ts = (
-                self.schema_to_ts(items, local_root=local_root) if isinstance(items, (Mapping, bool)) else "unknown"
-            )
-            return f"({item_ts})[]" if " | " in item_ts or " & " in item_ts else f"{item_ts}[]"
-        if schema_type == "object" or "properties" in schema:
-            props = schema.get("properties")
-            if isinstance(props, Mapping) and props:
-                raw_req = schema.get("required")
-                req_set = set(raw_req) if isinstance(raw_req, (list, tuple, set)) else set()
-                fields: list[str] = []
-                for prop_name in sorted(props, key=str):
-                    prop_schema = props[prop_name]
-                    prop_ts = (
-                        self.schema_to_ts(prop_schema, local_root=local_root)
-                        if isinstance(prop_schema, (Mapping, bool))
-                        else "unknown"
-                    )
-                    key_str = str(prop_name)
-                    key_repr = key_str if key_str.isidentifier() else encode_json(key_str)
-                    opt_mark = "" if key_str in req_set else "?"
-                    fields.append(f"readonly {key_repr}{opt_mark}: {prop_ts};")
-                return f"{{ {' '.join(fields)} }}"
-            add_props = schema.get("additionalProperties")
-            if isinstance(add_props, Mapping):
-                val_ts = self.schema_to_ts(add_props, local_root=local_root)
-                return f"Record<string, {val_ts}>"
-            if add_props is False:
-                return "Record<never, never>"
-            return "Record<string, unknown>"
-        return "unknown"
+        node = json_schema_to_type_node(
+            _normalize_schema_mapping(schema),
+            ref_resolver=lambda ref: NamedTypeRef(self.render_named_ref(ref, local_root=local_root)),
+            all_of_resolver=_resolve_all_of,
+            allow_unsupported_keywords=True,
+        )
+        return render_type_node_ts(
+            node,
+            readonly_fields=True,
+            sort_fields=True,
+            paren_union_str=True,
+            object_ref=_asyncapi_object_ref,
+            generic_override=_asyncapi_generic_override,
+        )
 
 
 def _ref_matches_channel(ref: str, ch_name: str, exact_ref: str) -> bool:

@@ -32,6 +32,8 @@ __all__ = (
     "encode_msgpack_bytes_with_encoders",
     "encode_msgpack_into",
     "get_default_msgpack_serializer",
+    "normalize_msgpack_dec_value",
+    "normalize_msgpack_enc_value",
 )
 
 _DEFAULT_LOCK: Final[threading.Lock] = threading.Lock()
@@ -72,7 +74,7 @@ class MsgPackSerializer:
     ) -> None:
         self._decimal_format: Final[DecimalFormat] = decimal_format
         self._uuid_format: Final[MsgPackUuidFormat] = uuid_format
-        self._decoder: Final[Decoder[Any]] = Decoder(dec_hook=_normalize_msgpack_dec_value)
+        self._decoder: Final[Decoder[Any]] = Decoder(dec_hook=normalize_msgpack_dec_value)
         self._typed_decoders: Final[CopyOnWriteBoundedCache[Any, Decoder[Any]]] = CopyOnWriteBoundedCache(
             _MAX_TYPED_DECODERS,
         )
@@ -156,7 +158,7 @@ class MsgPackSerializer:
                     cache_key,
                     lambda: Decoder(
                         type=type,
-                        dec_hook=_normalize_msgpack_dec_value,
+                        dec_hook=normalize_msgpack_dec_value,
                         ext_hook=ext_hook,
                     ),
                 )
@@ -168,7 +170,7 @@ class MsgPackSerializer:
         if decoder is None:
             decoder = self._typed_decoders.get_or_compute(
                 type,
-                lambda: Decoder(type=type, dec_hook=_normalize_msgpack_dec_value),
+                lambda: Decoder(type=type, dec_hook=normalize_msgpack_dec_value),
             )
         return decoder.decode(raw)
 
@@ -277,7 +279,7 @@ def normalize_msgpack_enc_value(value: Any) -> Any:
     return normalize_fallback_value(value, format_name="MessagePack")
 
 
-def _normalize_msgpack_dec_value(target_type: Any, value: Any) -> Any:
+def normalize_msgpack_dec_value(target_type: Any, value: Any) -> Any:
     """Decode non-native MessagePack values into target types."""
     if isinstance(target_type, type):
         if issubclass(target_type, pathlib.PurePath):

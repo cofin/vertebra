@@ -23,6 +23,7 @@ def collect_js_dependencies(
     project_dir: Path,
     *,
     js_config: JsConfig | None = None,
+    build_config: BuildConfig | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Collect production and dev npm dependency maps from ``package.json`` and ``[tool.vertebra.js]``.
 
@@ -33,12 +34,13 @@ def collect_js_dependencies(
     Args:
         project_dir: Project root directory.
         js_config: Optional pre-loaded ``JsConfig`` avoiding a second ``pyproject.toml`` read.
+        build_config: Optional pre-loaded ``BuildConfig`` avoiding a second ``pyproject.toml`` read.
 
     Returns:
         Tuple of ``(dependencies, dev_dependencies)`` dictionaries mapping package name to semver range.
     """
     root = project_dir.resolve()
-    build_cfg = BuildConfig.load(root)
+    build_cfg = build_config if build_config is not None else BuildConfig.load(root)
     frontend_root = build_cfg.resolve_frontend_root(root)
     deps: dict[str, str] = {}
     dev_deps: dict[str, str] = {}
@@ -95,7 +97,7 @@ def install_js_dependencies(
     root = project_dir.resolve()
     config = BuildConfig.load(root)
     frontend_root = config.resolve_frontend_root(root)
-    deps, dev_deps = collect_js_dependencies(root, js_config=config.js)
+    deps, dev_deps = collect_js_dependencies(root, js_config=config.js, build_config=config)
     vertebra_dir = root / ".vertebra"
 
     has_npm_deps = bool(deps) or (include_dev and bool(dev_deps))

@@ -13,7 +13,6 @@ from collections.abc import (
     Generator,
     Iterator,
     Mapping,
-    Sequence,
 )
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args, get_origin
@@ -26,7 +25,13 @@ from vertebra._vertebra import Request, Response
 from vertebra.di import Provider
 from vertebra.di.core import unwrap_optional_type
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
-from vertebra.framework.routing.router import Controller, Route, Router, is_servable_websocket_handler, normalize_path
+from vertebra.framework.routing.router import (
+    Route,
+    collect_occupied_get_paths,
+    is_servable_websocket_handler,
+    normalize_path,
+)
+from vertebra.server.routing.paths import resolve_path_converter
 from vertebra.utils.serializers import format_json, schema_components
 
 if TYPE_CHECKING:
@@ -324,7 +329,7 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         for name, channel in self._explicit_channels.items():
             self._builder.add_channel(name, channel)
 
-        occupied = self._collect_occupied_get_paths(app_config.route_handlers)
+        occupied = collect_occupied_get_paths(app_config.route_handlers)
         if self._schema_path not in occupied:
             app_config.route_handlers.append(
                 Route(
@@ -387,29 +392,6 @@ class AsyncAPIPlugin(InitPlugin, ReceiveRoutePlugin):
         for name in bus.channels:
             if name not in self._explicit_channels and name not in self._builder.channels:
                 self._builder.add_channel(name, AsyncChannelDef(address=f"/channels/{name}", protocol="ws"))
-
-    @staticmethod
-    def _collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
-        """Collect normalized GET/ANY route paths already present in ``route_handlers``."""
-        occupied: set[str] = set()
-        for item in route_handlers:
-            routes: Sequence[Route] = ()
-            if isinstance(item, Route):
-                routes = (item,)
-            elif isinstance(item, Router):
-                routes = item.routes
-            elif isinstance(item, Controller):
-                routes = type(item).get_routes(item)
-            elif isinstance(item, type) and issubclass(item, Controller):
-                routes = item.get_routes(None)
-            elif callable(item):
-                attached = getattr(item, "__vertebra_routes__", None)
-                if attached:
-                    routes = attached
-            for route in routes:
-                if route.method.upper() in {"GET", "ANY"}:
-                    occupied.add(normalize_path(route.path))
-        return occupied
 
     @staticmethod
     def _make_asyncapi_schema_handler(builder: AsyncAPISpecBuilder) -> Callable[[], dict[str, Any]]:
@@ -523,8 +505,14 @@ def _extract_address_parameters(address: str) -> tuple[str, dict[str, dict[str, 
         param_name = match.group(1)
         converter = match.group(2)
         param_spec: dict[str, Any] = {"description": f"Path parameter {param_name}"}
-        if converter and converter.lower() in _CONVERTER_SCHEMA:
-            param_spec["schema"] = dict(_CONVERTER_SCHEMA[converter.lower()])
+        if converter:
+            conv_key = converter.lower()
+            if conv_key in _CONVERTER_SCHEMA:
+                param_spec["schema"] = dict(_CONVERTER_SCHEMA[conv_key])
+            else:
+                custom_conv = resolve_path_converter(conv_key)
+                if custom_conv is not None and (custom_schema := custom_conv.to_openapi_schema()) is not None:
+                    param_spec["schema"] = custom_schema
         params[param_name] = param_spec
         return f"{{{param_name}}}"
 

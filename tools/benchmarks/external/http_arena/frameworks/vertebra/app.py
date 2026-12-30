@@ -330,6 +330,83 @@ class _FortunesRenderer:
         return f"{self._body_prefix}{rendered_rows}{self._body_suffix}".encode()
 
 
+def _handle_baseline11(request: Request) -> Response:
+    """Sum integer query parameters and optional integer POST body."""
+    total = 0
+    query = request.query
+    if query:
+        for _, raw_val in parse_qsl(query, keep_blank_values=False):
+            try:
+                total += int(raw_val)
+            except ValueError:
+                return Response(400, b"Invalid integer query parameter", _TEXT_HEADERS)
+    if request.method == "POST":
+        raw_body = request.body
+        if raw_body:
+            try:
+                text = raw_body.decode("utf-8", errors="strict").strip()
+            except UnicodeDecodeError:
+                return Response(400, b"Invalid UTF-8 body", _TEXT_HEADERS)
+            if text:
+                try:
+                    total += int(text)
+                except ValueError:
+                    return Response(400, b"Invalid integer body", _TEXT_HEADERS)
+    return Response(200, str(total).encode("ascii"), _TEXT_HEADERS)
+
+
+def _handle_json_transform(request: Request, k: str | None) -> Response:
+    """Strictly parse RFC 8259 JSON up to 1 MiB and reverse/rotate every array."""
+    if k is None:
+        shift = 0
+    else:
+        stripped_k = k.strip()
+        if not stripped_k:
+            return Response(400, b"Invalid k parameter", _TEXT_HEADERS)
+        try:
+            shift = int(stripped_k)
+        except ValueError:
+            return Response(400, b"Invalid k parameter", _TEXT_HEADERS)
+
+    raw_body = request.body
+    if raw_body is None or len(raw_body) == 0:
+        return Response(400, b"Invalid JSON payload", _TEXT_HEADERS)
+    if len(raw_body) > _MAX_JSON_BODY_BYTES:
+        return Response(413, b"Payload Too Large", _TEXT_HEADERS)
+    try:
+        decoded = decode_json(raw_body)
+        transformed = transform_json_value(decoded, shift)
+        payload = encode_json_bytes(transformed)
+    except (msgspec.DecodeError, ValueError, UnicodeDecodeError, RecursionError):
+        return Response(400, b"Invalid JSON payload", _TEXT_HEADERS)
+    return Response(200, payload, _JSON_HEADERS)
+
+
+async def _handle_async_db(
+    pg_store: _PostgresStore | None,
+    fallback_items: Sequence[AsyncDbItem],
+    *,
+    min_val: str | None,
+    max_val: str | None,
+    min_price: str | None,
+    max_price: str | None,
+    limit: str | None,
+) -> Response:
+    """Query 9-column ``items`` filtered by ``[min, max]`` or ``min_price``/``max_price``."""
+    raw_min = min_val if min_val is not None and min_val.strip() else min_price
+    raw_max = max_val if max_val is not None and max_val.strip() else max_price
+    resolved_min = _parse_int_or_default(raw_min, 0)
+    resolved_max = _parse_int_or_default(raw_max, 10_000)
+    resolved_limit = max(1, min(50, _parse_int_or_default(limit, 50)))
+    if resolved_min > resolved_max:
+        return Response(200, encode_json_bytes(AsyncDbResponse(items=[], count=0)), _JSON_HEADERS)
+    if pg_store is not None:
+        items = await pg_store.fetch_items(resolved_min, resolved_max, resolved_limit)
+    else:
+        items = [item for item in fallback_items if resolved_min <= item.price <= resolved_max][:resolved_limit]
+    return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), _JSON_HEADERS)
+
+
 def create_app(
     *,
     dataset_path: str = _DEFAULT_DATASET_PATH,
@@ -380,27 +457,7 @@ def create_app(
     @application.route("/baseline11", http_method=("GET", "POST"))
     def baseline11(request: Request) -> Response:
         """Sum integer query parameters and optional integer POST body."""
-        total = 0
-        query = request.query
-        if query:
-            for _, raw_val in parse_qsl(query, keep_blank_values=False):
-                try:
-                    total += int(raw_val)
-                except ValueError:
-                    return Response(400, b"Invalid integer query parameter", _TEXT_HEADERS)
-        if request.method == "POST":
-            raw_body = request.body
-            if raw_body:
-                try:
-                    text = raw_body.decode("utf-8", errors="strict").strip()
-                except UnicodeDecodeError:
-                    return Response(400, b"Invalid UTF-8 body", _TEXT_HEADERS)
-                if text:
-                    try:
-                        total += int(text)
-                    except ValueError:
-                        return Response(400, b"Invalid integer body", _TEXT_HEADERS)
-        return Response(200, str(total).encode("ascii"), _TEXT_HEADERS)
+        return _handle_baseline11(request)
 
     @application.get("/baseline2")
     def baseline2(a: int = 0, b: int = 0) -> Response:
@@ -433,29 +490,7 @@ def create_app(
     @application.post("/json")
     def json_transform(request: Request, k: str | None = None) -> Response:
         """Strictly parse RFC 8259 JSON up to 1 MiB and reverse/rotate every array."""
-        if k is None:
-            shift = 0
-        else:
-            stripped_k = k.strip()
-            if not stripped_k:
-                return Response(400, b"Invalid k parameter", _TEXT_HEADERS)
-            try:
-                shift = int(stripped_k)
-            except ValueError:
-                return Response(400, b"Invalid k parameter", _TEXT_HEADERS)
-
-        raw_body = request.body
-        if raw_body is None or len(raw_body) == 0:
-            return Response(400, b"Invalid JSON payload", _TEXT_HEADERS)
-        if len(raw_body) > _MAX_JSON_BODY_BYTES:
-            return Response(413, b"Payload Too Large", _TEXT_HEADERS)
-        try:
-            decoded = decode_json(raw_body)
-            transformed = transform_json_value(decoded, shift)
-            payload = encode_json_bytes(transformed)
-        except (msgspec.DecodeError, ValueError, UnicodeDecodeError, RecursionError):
-            return Response(400, b"Invalid JSON payload", _TEXT_HEADERS)
-        return Response(200, payload, _JSON_HEADERS)
+        return _handle_json_transform(request, k)
 
     @application.post("/echo")
     def echo(request: Request) -> Response:
@@ -489,30 +524,20 @@ def create_app(
         limit: str | None = None,
     ) -> Response:
         """Query 9-column ``items`` filtered by ``[min, max]`` or ``min_price``/``max_price``."""
-        raw_min = min if min is not None and min.strip() else min_price
-        raw_max = max if max is not None and max.strip() else max_price
-        resolved_min = _parse_int_or_default(raw_min, 0)
-        resolved_max = _parse_int_or_default(raw_max, 10_000)
-        resolved_limit = _parse_int_or_default(limit, 50)
-        if resolved_limit < 1:
-            resolved_limit = 1
-        elif resolved_limit > 50:
-            resolved_limit = 50
-        if resolved_min > resolved_max:
-            return Response(200, encode_json_bytes(AsyncDbResponse(items=[], count=0)), _JSON_HEADERS)
-        if pg_store is not None:
-            items = await pg_store.fetch_items(resolved_min, resolved_max, resolved_limit)
-        else:
-            items = [item for item in fallback_items if resolved_min <= item.price <= resolved_max][:resolved_limit]
-        return Response(200, encode_json_bytes(AsyncDbResponse(items=items, count=len(items))), _JSON_HEADERS)
+        return await _handle_async_db(
+            pg_store,
+            fallback_items,
+            min_val=min,
+            max_val=max,
+            min_price=min_price,
+            max_price=max_price,
+            limit=limit,
+        )
 
     @application.get("/fortunes")
     async def fortunes() -> Response:
         """Query ``fortune`` rows, append the runtime row, sort, and render HTML."""
-        if pg_store is not None:
-            rows = await pg_store.fetch_fortunes()
-        else:
-            rows = list(fallback_fortunes)
+        rows = await pg_store.fetch_fortunes() if pg_store is not None else list(fallback_fortunes)
         rows.append(FortuneRow(id=0, message=_RUNTIME_FORTUNE_MESSAGE))
         rows.sort(key=lambda row: row.message)
         return Response(200, renderer.render(rows), _HTML_HEADERS)

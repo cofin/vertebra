@@ -596,6 +596,101 @@ def _to_wire_value(value: Any) -> Any:
     return value
 
 
+def _serialize_leaf_fields(node: Text | Metric | Button | Table, wire: dict[str, Any]) -> None:
+    if isinstance(node, Text):
+        wire["text"] = _to_wire_value(node.text)
+        if node.variant != "body":
+            wire["variant"] = node.variant
+    elif isinstance(node, Metric):
+        wire["label"] = _to_wire_value(node.label)
+        wire["value"] = _to_wire_value(node.value)
+        if node.unit is not None:
+            wire["unit"] = _to_wire_value(node.unit)
+        if node.delta is not None:
+            wire["delta"] = _to_wire_value(node.delta)
+    elif isinstance(node, Button):
+        wire["label"] = _to_wire_value(node.label)
+        if node.action is not None:
+            action_obj: dict[str, Any] = {"name": node.action}
+            if node.action_context is not None:
+                action_obj["context"] = _to_wire_value(node.action_context)
+            wire["action"] = action_obj
+        if node.variant != "primary":
+            wire["variant"] = node.variant
+        if node.href is not None:
+            wire["href"] = _to_wire_value(node.href)
+        if node.disabled:
+            wire["disabled"] = True
+    else:
+        wire["columns"] = list(node.columns)
+        wire["rows"] = _to_wire_value(node.rows)
+        if node.caption is not None:
+            wire["caption"] = _to_wire_value(node.caption)
+
+
+def _serialize_container_fields(
+    node: Card | Row | Column | Form | Tabs,
+    wire: dict[str, Any],
+    visit: Any,
+) -> None:
+    if isinstance(node, Card):
+        if node.title is not None:
+            wire["title"] = _to_wire_value(node.title)
+        if node.subtitle is not None:
+            wire["subtitle"] = _to_wire_value(node.subtitle)
+        child_ids = [visit(child) for child in node.children]
+        if child_ids:
+            wire["children"] = child_ids
+    elif isinstance(node, Row):
+        if node.gap is not None:
+            wire["gap"] = node.gap
+        if node.align is not None:
+            wire["align"] = node.align
+        if node.justify is not None:
+            wire["justify"] = node.justify
+        child_ids = [visit(child) for child in node.children]
+        if child_ids:
+            wire["children"] = child_ids
+    elif isinstance(node, Column):
+        if node.gap is not None:
+            wire["gap"] = node.gap
+        if node.align is not None:
+            wire["align"] = node.align
+        child_ids = [visit(child) for child in node.children]
+        if child_ids:
+            wire["children"] = child_ids
+    elif isinstance(node, Form):
+        if node.action is not None:
+            form_action: dict[str, Any] = {"name": node.action}
+            if node.action_context is not None:
+                form_action["context"] = _to_wire_value(node.action_context)
+            wire["action"] = form_action
+        if node.submit_label is not None:
+            wire["submitLabel"] = _to_wire_value(node.submit_label)
+        if node.fields:
+            wire["fields"] = [_serialize_form_field(field) for field in node.fields]
+        child_ids = [visit(child) for child in node.children]
+        if child_ids:
+            wire["children"] = child_ids
+    else:
+        tab_items: list[dict[str, Any]] = []
+        child_ids = []
+        for tab in node.tabs:
+            child_id = visit(tab.content)
+            child_ids.append(child_id)
+            entry: dict[str, Any] = {
+                "title": _to_wire_value(tab.label),
+                "child": child_id,
+            }
+            if tab.id is not None:
+                entry["id"] = tab.id
+            tab_items.append(entry)
+        wire["tabItems"] = tab_items
+        if child_ids:
+            wire["children"] = child_ids
+        wire["activeTab"] = _to_wire_value(node.active_tab)
+
+
 def _flatten_tree(root: UIComponent) -> tuple[str, list[dict[str, Any]]]:
     explicit_ids: set[str] = set()
     _collect_explicit_ids(root, explicit_ids)
@@ -625,92 +720,10 @@ def _flatten_tree(root: UIComponent) -> tuple[str, list[dict[str, Any]]]:
             wire["@catalogId"] = node.catalog_id
         emitted.append(wire)
 
-        if isinstance(node, Text):
-            wire["text"] = _to_wire_value(node.text)
-            if node.variant != "body":
-                wire["variant"] = node.variant
-        elif isinstance(node, Metric):
-            wire["label"] = _to_wire_value(node.label)
-            wire["value"] = _to_wire_value(node.value)
-            if node.unit is not None:
-                wire["unit"] = _to_wire_value(node.unit)
-            if node.delta is not None:
-                wire["delta"] = _to_wire_value(node.delta)
-        elif isinstance(node, Button):
-            wire["label"] = _to_wire_value(node.label)
-            if node.action is not None:
-                action_obj: dict[str, Any] = {"name": node.action}
-                if node.action_context is not None:
-                    action_obj["context"] = _to_wire_value(node.action_context)
-                wire["action"] = action_obj
-            if node.variant != "primary":
-                wire["variant"] = node.variant
-            if node.href is not None:
-                wire["href"] = _to_wire_value(node.href)
-            if node.disabled:
-                wire["disabled"] = True
-        elif isinstance(node, Table):
-            wire["columns"] = list(node.columns)
-            wire["rows"] = _to_wire_value(node.rows)
-            if node.caption is not None:
-                wire["caption"] = _to_wire_value(node.caption)
-        elif isinstance(node, Card):
-            if node.title is not None:
-                wire["title"] = _to_wire_value(node.title)
-            if node.subtitle is not None:
-                wire["subtitle"] = _to_wire_value(node.subtitle)
-            child_ids = [_visit(child) for child in node.children]
-            if child_ids:
-                wire["children"] = child_ids
-        elif isinstance(node, Row):
-            if node.gap is not None:
-                wire["gap"] = node.gap
-            if node.align is not None:
-                wire["align"] = node.align
-            if node.justify is not None:
-                wire["justify"] = node.justify
-            child_ids = [_visit(child) for child in node.children]
-            if child_ids:
-                wire["children"] = child_ids
-        elif isinstance(node, Column):
-            if node.gap is not None:
-                wire["gap"] = node.gap
-            if node.align is not None:
-                wire["align"] = node.align
-            child_ids = [_visit(child) for child in node.children]
-            if child_ids:
-                wire["children"] = child_ids
-        elif isinstance(node, Form):
-            if node.action is not None:
-                form_action: dict[str, Any] = {"name": node.action}
-                if node.action_context is not None:
-                    form_action["context"] = _to_wire_value(node.action_context)
-                wire["action"] = form_action
-            if node.submit_label is not None:
-                wire["submitLabel"] = _to_wire_value(node.submit_label)
-            if node.fields:
-                wire["fields"] = [_serialize_form_field(field) for field in node.fields]
-            child_ids = [_visit(child) for child in node.children]
-            if child_ids:
-                wire["children"] = child_ids
+        if isinstance(node, (Text, Metric, Button, Table)):
+            _serialize_leaf_fields(node, wire)
         else:
-            tab_items: list[dict[str, Any]] = []
-            child_ids = []
-            for tab in node.tabs:
-                child_id = _visit(tab.content)
-                child_ids.append(child_id)
-                entry: dict[str, Any] = {
-                    "title": _to_wire_value(tab.label),
-                    "child": child_id,
-                }
-                if tab.id is not None:
-                    entry["id"] = tab.id
-                tab_items.append(entry)
-            wire["tabItems"] = tab_items
-            if child_ids:
-                wire["children"] = child_ids
-            wire["activeTab"] = _to_wire_value(node.active_tab)
-
+            _serialize_container_fields(node, wire, _visit)
         return node_id
 
     root_id = _visit(root, is_root=True)

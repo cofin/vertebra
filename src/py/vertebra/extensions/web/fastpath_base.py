@@ -3,6 +3,9 @@
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
+from vertebra.server.routing.compiled import (
+    serialize_buffered_response as serialize_compiled_buffered_response,
+)
 from vertebra.server.routing.direct import wrap_asgi_fastpath
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import encode_json_bytes
@@ -182,16 +185,7 @@ def serialize_buffered_response(
             else get_buffered_response_types()
         )
     )
-    if type(response) not in types:
-        return None
-    if getattr(response, "background", None) is not None:
-        return None
-    raw_headers = getattr(response, "raw_headers", None)
-    resp_body = getattr(response, "body", None)
-    if isinstance(raw_headers, list) and isinstance(resp_body, (bytes, memoryview)):
-        status_code = int(getattr(response, "status_code", default_status))
-        return status_code, list(raw_headers), resp_body
-    return None
+    return serialize_compiled_buffered_response(response, default_status=default_status, buffered_types=types)
 
 
 def register_buffered_response_type(cls: type[Any]) -> None:

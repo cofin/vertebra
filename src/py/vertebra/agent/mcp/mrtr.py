@@ -1,6 +1,5 @@
 """Caller-scoped continuation grants for MCP multi-round-trip requests."""
 
-import base64
 import copy
 import dataclasses
 import functools
@@ -35,6 +34,7 @@ from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
+from vertebra.agent.core.cursor import encode_b64url
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.concurrency import run_sync
@@ -886,7 +886,7 @@ class MRTRManager:
     def _signature(self, identifier: str) -> str:
         payload = f"{self._namespace}:{identifier}".encode() if self._namespace else identifier.encode("ascii")
         signature = hmac.digest(self._key, payload, "sha256")
-        return base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+        return encode_b64url(signature)
 
 
 CONFIRMATION_INPUT_KEY: Final = "confirm"

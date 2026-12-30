@@ -33,7 +33,13 @@ from vertebra.framework.security.websocket import (
     extract_websocket_handshake,
     security_context_from_connect_authorization,
 )
-from vertebra.server.dispatch.handlers import HandlerSpec, compile_handler_spec
+from vertebra.server.dispatch.handlers import (
+    EXCLUDED_STATE_KEYS,
+    HandlerSpec,
+    build_request_from_scope,
+    compile_handler_spec,
+    copy_request_state,
+)
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts, join_prefix
 from vertebra.typing import ImproperConfigurationError
 
@@ -59,10 +65,8 @@ _CLOSE_FORBIDDEN: Final = 4403
 _STATUS_FORBIDDEN: Final = 403
 _DEFAULT_PORTS: Final = {"http": "80", "https": "443", "ws": "80", "wss": "443"}
 _SCHEME_FOR_WEBSOCKET: Final = {"ws": "http", "wss": "https"}
-_EXCLUDED_WS_STATE_KEYS: Final = frozenset(
+_EXCLUDED_WS_STATE_KEYS: Final = EXCLUDED_STATE_KEYS | frozenset(
     {
-        "_vertebra_mount_matched",
-        "root_path",
         WEBSOCKET_STATE_KEY,
         WEBSOCKET_AUTHORIZATION_STATE_KEY,
         SECURITY_CONTEXT_STATE_KEY,
@@ -268,24 +272,14 @@ class WebSocketRouteApp:
     def _build_request(self, scope: Mapping[str, Any]) -> Request:
         match = self._match
         path = f"{scope.get('root_path') or ''}{scope['path']}"
-        query = bytes(scope.get("query_string") or b"").decode("latin-1")
-        client = scope.get("client")
-        request = Request.from_parts(
-            "GET",
-            f"{path}?{query}" if query else path,
-            headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
+        return build_request_from_scope(
+            scope,
+            path,
             handler_id=handler_id(WEBSOCKET_METHOD, match.entry.route.path),
-            tls=scope.get("scheme") == "wss",
             path_params=match.raw_path_params,
             app=match.entry.app,
-            client=(str(client[0]), int(client[1])) if client else None,
+            excluded_state_keys=_EXCLUDED_WS_STATE_KEYS,
         )
-        scope_state = scope.get("state")
-        if isinstance(scope_state, Mapping) and scope_state:
-            for key, value in scope_state.items():
-                if key not in _EXCLUDED_WS_STATE_KEYS:
-                    request.state[key] = value
-        return request
 
     async def _admit(self, scope: Mapping[str, Any], send: AsgiSend, request: Request) -> bool:
         entry = self._match.entry
@@ -487,21 +481,12 @@ def _wrap_handshake_middleware(middleware: Any, next_app: Any) -> Any:
 
     async def _handshake_wrapper(scope: dict[str, Any], receive: AsgiReceive, send: AsgiSend) -> None:
         path = f"{scope.get('root_path') or ''}{scope.get('path') or '/'}"
-        query = bytes(scope.get("query_string") or b"").decode("latin-1")
-        client = scope.get("client")
-        request = Request.from_parts(
-            "GET",
-            f"{path}?{query}" if query else path,
-            headers=[(bytes(name), bytes(value)) for name, value in scope.get("headers") or ()],
-            tls=scope.get("scheme") == "wss",
+        request = build_request_from_scope(
+            scope,
+            path,
             path_params=scope.get("path_params") or None,
-            client=(str(client[0]), int(client[1])) if client else None,
+            excluded_state_keys=_EXCLUDED_WS_STATE_KEYS,
         )
-        scope_state = scope.get("state")
-        if isinstance(scope_state, Mapping) and scope_state:
-            for key, value in scope_state.items():
-                if key not in _EXCLUDED_WS_STATE_KEYS:
-                    request.state[key] = value
         called_next = False
 
         async def _call_next(req: Request | None = None) -> Response:
@@ -511,9 +496,7 @@ def _wrap_handshake_middleware(middleware: Any, next_app: Any) -> Any:
             if effective_req.state:
                 target_state = scope.setdefault("state", {})
                 if isinstance(target_state, dict):
-                    for key, value in effective_req.state.items():
-                        if key not in _EXCLUDED_WS_STATE_KEYS:
-                            target_state[key] = value
+                    copy_request_state(effective_req.state, target_state, excluded=_EXCLUDED_WS_STATE_KEYS)
             return Response(101, b"", None, effective_req.request_id)
 
         result = middleware(request, _call_next)

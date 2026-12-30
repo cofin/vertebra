@@ -18,7 +18,75 @@ if TYPE_CHECKING:
 
     from vertebra.framework.email.base import EmailAttachment, EmailConfig, EmailMessage
 
-__all__ = ("SMTPEmailTransport",)
+__all__ = ("SMTPEmailTransport", "build_mime_message")
+
+
+def _validate_header_injection(field_name: str, value: str) -> None:
+    """Reject CR/LF characters in header values."""
+    if "\r" in value or "\n" in value:
+        msg = f"Invalid header in {field_name!r}: contains CR or LF characters"
+        raise ValueError(msg)
+
+
+def _attach_mime_file(
+    mime_msg: email.message.EmailMessage,
+    attachment: "EmailAttachment",
+) -> None:
+    """Add binary attachment with proper content-type splitting."""
+    maintype = "application"
+    subtype = "octet-stream"
+    if "/" in attachment.content_type:
+        parts = attachment.content_type.split("/", 1)
+        maintype = parts[0].strip()
+        subtype = parts[1].strip()
+
+    kwargs: dict[str, Any] = {
+        "maintype": maintype,
+        "subtype": subtype,
+        "filename": attachment.filename,
+    }
+    if attachment.content_id:
+        kwargs["cid"] = attachment.content_id
+
+    mime_msg.add_attachment(attachment.content, **kwargs)
+
+
+def build_mime_message(message: "EmailMessage") -> email.message.EmailMessage:
+    """Construct RFC 5322 MIME message from domain EmailMessage."""
+    _validate_header_injection("subject", message.subject)
+    _validate_header_injection("from", message.from_email)
+    for recipient in (*message.to, *message.cc, *message.bcc):
+        _validate_header_injection("recipient", recipient)
+    if message.reply_to:
+        _validate_header_injection("reply_to", message.reply_to)
+
+    mime_msg = email.message.EmailMessage()
+    mime_msg["Subject"] = message.subject
+    mime_msg["From"] = message.from_email
+    mime_msg["To"] = ", ".join(message.to)
+    if message.cc:
+        mime_msg["Cc"] = ", ".join(message.cc)
+    if message.reply_to:
+        mime_msg["Reply-To"] = message.reply_to
+
+    mime_msg["Message-ID"] = email.utils.make_msgid()
+
+    for k, v in message.headers.items():
+        _validate_header_injection(k, v)
+        mime_msg[k] = v
+
+    if message.html_body and message.text_body:
+        mime_msg.set_content(message.text_body)
+        mime_msg.add_alternative(message.html_body, subtype="html")
+    elif message.html_body:
+        mime_msg.set_content(message.html_body, subtype="html")
+    else:
+        mime_msg.set_content(message.text_body or "")
+
+    for att in message.attachments:
+        _attach_mime_file(mime_msg, att)
+
+    return mime_msg
 
 
 class SMTPEmailTransport:
@@ -53,41 +121,7 @@ class SMTPEmailTransport:
 
     def build_mime_message(self, message: "EmailMessage") -> email.message.EmailMessage:
         """Construct RFC 5322 MIME message from domain EmailMessage."""
-        self._validate_header_injection("subject", message.subject)
-        self._validate_header_injection("from", message.from_email)
-        for recipient in (*message.to, *message.cc, *message.bcc):
-            self._validate_header_injection("recipient", recipient)
-        if message.reply_to:
-            self._validate_header_injection("reply_to", message.reply_to)
-
-        mime_msg = email.message.EmailMessage()
-        mime_msg["Subject"] = message.subject
-        mime_msg["From"] = message.from_email
-        mime_msg["To"] = ", ".join(message.to)
-        if message.cc:
-            mime_msg["Cc"] = ", ".join(message.cc)
-        if message.reply_to:
-            mime_msg["Reply-To"] = message.reply_to
-
-        msg_id = email.utils.make_msgid()
-        mime_msg["Message-ID"] = msg_id
-
-        for k, v in message.headers.items():
-            self._validate_header_injection(k, v)
-            mime_msg[k] = v
-
-        if message.html_body and message.text_body:
-            mime_msg.set_content(message.text_body)
-            mime_msg.add_alternative(message.html_body, subtype="html")
-        elif message.html_body:
-            mime_msg.set_content(message.html_body, subtype="html")
-        else:
-            mime_msg.set_content(message.text_body or "")
-
-        for att in message.attachments:
-            self._attach_file(mime_msg, att)
-
-        return mime_msg
+        return build_mime_message(message)
 
     async def send(self, message: "EmailMessage") -> EmailReceipt:
         """Dispatch message via SMTP pool with retry on disconnect."""
@@ -177,35 +211,6 @@ class SMTPEmailTransport:
             if self._ssl_context is None:
                 self._ssl_context = ssl.create_default_context()
             return self._ssl_context
-
-    def _validate_header_injection(self, field_name: str, value: str) -> None:
-        """Reject CR/LF characters in header values."""
-        if "\r" in value or "\n" in value:
-            msg = f"Invalid header in {field_name!r}: contains CR or LF characters"
-            raise ValueError(msg)
-
-    def _attach_file(
-        self,
-        mime_msg: email.message.EmailMessage,
-        attachment: "EmailAttachment",
-    ) -> None:
-        """Add binary attachment with proper content-type splitting."""
-        maintype = "application"
-        subtype = "octet-stream"
-        if "/" in attachment.content_type:
-            parts = attachment.content_type.split("/", 1)
-            maintype = parts[0].strip()
-            subtype = parts[1].strip()
-
-        kwargs: dict[str, Any] = {
-            "maintype": maintype,
-            "subtype": subtype,
-            "filename": attachment.filename,
-        }
-        if attachment.content_id:
-            kwargs["cid"] = attachment.content_id
-
-        mime_msg.add_attachment(attachment.content, **kwargs)
 
     def _create_connection(self) -> smtplib.SMTP:
         """Create and authenticate a new synchronous SMTP connection."""

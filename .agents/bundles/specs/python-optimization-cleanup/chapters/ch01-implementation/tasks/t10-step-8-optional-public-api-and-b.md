@@ -6,7 +6,7 @@ title: "Step 8: Optional Public API and Behavior Change Proposals (Not in Defaul
 description: "Step 8: Optional Public API and Behavior Change Proposals (Not in Default Scope)"
 status: draft
 worksheet_format: compact
-state: pending
+state: deferred
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []

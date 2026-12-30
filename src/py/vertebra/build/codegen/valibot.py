@@ -1,9 +1,13 @@
 """Valibot v1 tree-shakeable TypeScript validation schema generator."""
 
-import re
 from collections.abc import Sequence
 
-from vertebra.build.codegen._emitter import BaseValidatorEmitter
+from vertebra.build.codegen._emitter import (
+    DECIMAL_PATTERN,
+    BaseValidatorEmitter,
+    escape_js_regex_slashes,
+    format_ts_property_key,
+)
 from vertebra.build.codegen._ir import LiteralType, ObjectType, PrimitiveType, UnionType
 from vertebra.build.codegen._json_schema import resolve_parameter_node
 from vertebra.utils.serializers import encode_json
@@ -41,7 +45,7 @@ _VALIBOT_FORMATS: dict[tuple[str, str], str] = {
     (
         "string",
         "decimal",
-    ): r"v.pipe(v.string(), v.regex(/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/))",
+    ): f"v.pipe(v.string(), v.regex(/{DECIMAL_PATTERN}/))",
 }
 """Valibot v1 validators for formatted scalars; aware and naive msgspec datetimes and times both validate."""
 
@@ -87,7 +91,7 @@ class ValibotGenerator(BaseValidatorEmitter):
                 default_present=field_name in obj.defaults,
                 default_value=obj.defaults.get(field_name),
             )
-            key = field_name if field_name.isidentifier() else encode_json(field_name)
+            key = format_ts_property_key(field_name)
             fields.append(f"  {key}: {expr},")
         if not fields:
             return [f"export const {name}Schema{annotation} = {ctor}({{}});"]
@@ -124,7 +128,7 @@ class ValibotGenerator(BaseValidatorEmitter):
             if fn is not None:
                 actions.append(f"v.{fn}({encode_json(value)})")
             elif key == "pattern":
-                escaped = re.sub(r"\\.|/", lambda m: r"\/" if m.group(0) == "/" else m.group(0), str(value))
+                escaped = escape_js_regex_slashes(str(value))
                 actions.append(f"v.regex(/{escaped}/)")
             elif key == "unique_items" and value is True:
                 self._needs_unique_helper = True

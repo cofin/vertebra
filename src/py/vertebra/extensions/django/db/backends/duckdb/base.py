@@ -5,7 +5,6 @@ import functools
 import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from decimal import Decimal
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -35,6 +34,7 @@ from vertebra.extensions.django.db.backends._common import (
     extract_typed_options,
     make_constraint_entry,
     quote_double,
+    quote_sql_literal,
     render_lookup_cast,
 )
 from vertebra.utils.module_loader import ensure_module
@@ -522,16 +522,7 @@ class DuckDBSchemaEditor(BaseDatabaseSchemaEditor):
 
     def quote_value(self, value: Any) -> str:
         """Format a Python literal value for inline DuckDB DDL defaults."""
-        if value is None:
-            return "NULL"
-        if isinstance(value, bool):
-            return "TRUE" if value else "FALSE"
-        if isinstance(value, (int, float, Decimal)):
-            return str(value)
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return f"from_hex('{bytes(value).hex()}')"
-        escaped = str(value).replace("'", "''")
-        return f"'{escaped}'"
+        return quote_sql_literal(value, mode="duckdb")
 
     def prepare_default(self, value: Any) -> str:
         """Prepare a literal default value for DuckDB DDL statements."""

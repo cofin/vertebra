@@ -21,6 +21,7 @@ from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.runtime import AgentRuntime, TurnRequest, TurnResponse
 from vertebra.agent.sessions import AgentSessionStore, MemorySessionStore
+from vertebra.utils.serializers import schema as json_schema
 from vertebra.utils.serializers import to_json_builtins
 
 __all__ = (
@@ -59,7 +60,7 @@ def build_request_input_response(
     elif isinstance(raw_schema, Mapping):
         interrupt_schema = dict(raw_schema)
     elif isinstance(raw_schema, type):
-        interrupt_schema = msgspec.json.schema(raw_schema)
+        interrupt_schema = json_schema(raw_schema)
     else:
         raise TypeError(f"Unsupported interrupt response_schema type: {type(raw_schema).__name__}")
 

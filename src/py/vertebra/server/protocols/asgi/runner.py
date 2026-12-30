@@ -21,6 +21,7 @@ from vertebra._vertebra import (
     drive_asgi_batch,
     submit_stream_frame,
 )
+from vertebra.server.dispatch.handlers import EXCLUDED_STATE_KEYS
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.protocols.asgi.queues import (
     DEFAULT_STREAM_HIGH_WATERMARK,
@@ -47,7 +48,6 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
-_EXCLUDED_STATE_KEYS = frozenset({"_vertebra_mount_matched", "root_path"})
 
 FLAG_STREAMING: int = STREAM_FLAG_STREAMING
 FLAG_FINAL: int = STREAM_FLAG_FINAL
@@ -544,7 +544,7 @@ class AsgiRunner:
         scope = request.asgi_scope(self._resolve_root_path(request))
         inherited: dict[str, Any] = {}
         if self._inherit_state and request.state:
-            inherited = {key: value for key, value in request.state.items() if key not in _EXCLUDED_STATE_KEYS}
+            inherited = {key: value for key, value in request.state.items() if key not in EXCLUDED_STATE_KEYS}
         if self._lifespan_state or inherited:
             merged = self._lifespan_state.copy() if self._lifespan_state else {}
             if inherited:

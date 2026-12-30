@@ -113,6 +113,7 @@ include = [
     { path = "vertebra/extensions/litestar/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/starlette/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/web/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/extensions/session_helpers.py", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/alchemy/native.py", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/alchemy/providers.py", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/alchemy/exceptions.py", format = ["sdist", "wheel"] },

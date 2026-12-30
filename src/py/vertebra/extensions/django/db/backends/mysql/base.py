@@ -4,7 +4,6 @@ import functools
 import re
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import quote
 
 from vertebra.db.adapters.mysql import MySQLConfig
 from vertebra.db.dbapi import SyncDBAPIModule
@@ -18,6 +17,7 @@ from vertebra.extensions.django.db.backends._common import (
     BaseDatabaseWrapper,
     FieldInfo,
     TableInfo,
+    build_connection_dsn,
     build_field_info,
     extract_typed_options,
     make_constraint_entry,
@@ -210,14 +210,12 @@ class DatabaseWrapper(DatabaseWrapperMixin, BaseDatabaseWrapper):
         name = str(self.settings_dict.get("NAME") or "")
         user = str(self.settings_dict.get("USER") or "")
         password = str(self.settings_dict.get("PASSWORD") or "")
-        explicit_dsn = options.get("dsn")
-        if isinstance(explicit_dsn, str) and explicit_dsn.strip():
-            dsn = explicit_dsn.strip()
-        else:
-            quoted_user = quote(user, safe="")
-            quoted_password = quote(password, safe="")
-            auth = f"{quoted_user}:{quoted_password}@" if (user and password) else (f"{quoted_user}@" if user else "")
-            dsn = f"mysql://{auth}{host}:{port}/{quote(name, safe='')}"
+        dsn = build_connection_dsn(
+            self.settings_dict,
+            options,
+            scheme="mysql",
+            default_port=3306,
+        )
 
         cfg_kwargs: dict[str, Any] = {
             "dsn": dsn,

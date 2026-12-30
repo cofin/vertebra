@@ -189,149 +189,142 @@ class AsgiSend:
             raw_headers=self._raw_headers,
         )
 
+    def _handle_response_start(self, message: dict[str, Any]) -> EmptyAwaitable:
+        if self._started:
+            msg = "Duplicate 'http.response.start' message"
+            raise AsgiProtocolError(msg)
+        self._started = True
+        self._status = int(message["status"])
+        self._expects_trailers = bool(message.get("trailers", False))
+        raw_headers: Iterable[tuple[bytes | str, bytes | str]] = message.get("headers", ())
+        self._raw_headers = _encode_header_pairs(raw_headers)
+        self._headers = None
+        return _EMPTY_SEND_AWAITABLE
+
+    def _handle_response_body(self, message: dict[str, Any]) -> EmptyAwaitable:
+        self._assert_started("http.response.body")
+        if self._complete:
+            msg = "Received 'http.response.body' after response was already complete"
+            raise AsgiProtocolError(msg)
+        chunk: Buffer | None = message.get("body", b"")
+        if chunk is None:
+            raw = b""
+        elif isinstance(chunk, bytes):
+            raw = chunk
+        else:
+            raw = bytes(chunk)
+        more_body: bool = bool(message.get("more_body", False))
+        if raw and self._on_chunk is not None:
+            self._on_chunk(self._request_id, raw)
+        if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
+            self._flush_stream_chunk(raw, more_body=more_body)
+            return _EMPTY_SEND_AWAITABLE
+        if raw:
+            self._body_chunks.append(raw)
+        if not more_body:
+            self._complete = True
+        return _EMPTY_SEND_AWAITABLE
+
+    def _handle_zerocopysend(self, message: dict[str, Any]) -> EmptyAwaitable:
+        self._assert_started("http.response.zerocopysend")
+        if self._complete:
+            msg = "Received 'http.response.zerocopysend' after response was already complete"
+            raise AsgiProtocolError(msg)
+        buf = message.get("buffer", b"")
+        more_body = bool(message.get("more_body", False))
+        if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
+            raw_zc = bytes(memoryview(buf)) if buf else b""
+            if raw_zc and self._on_chunk is not None:
+                self._on_chunk(self._request_id, raw_zc)
+            self._flush_stream_chunk(raw_zc, more_body=more_body)
+            return _EMPTY_SEND_AWAITABLE
+        if buf:
+            mv = memoryview(buf)
+            if self._zero_copy_buffers is None:
+                self._zero_copy_buffers = [mv]
+            else:
+                self._zero_copy_buffers.append(mv)
+            if self._on_chunk is not None:
+                self._on_chunk(self._request_id, bytes(mv))
+        if not more_body:
+            self._complete = True
+        return _EMPTY_SEND_AWAITABLE
+
+    def _handle_trailers(self, message: dict[str, Any]) -> EmptyAwaitable:
+        self._assert_started("http.response.trailers")
+        raw_trailers: Iterable[tuple[bytes | str, bytes | str]] = message.get("headers", ())
+        encoded = _encode_header_pairs(raw_trailers)
+        if self._trailers is None:
+            self._trailers = encoded
+        else:
+            self._trailers.extend(encoded)
+        more_trailers = bool(message.get("more_trailers", False))
+        if self._stream_submitter is not None and not more_trailers:
+            if self._stream_closed:
+                msg = "stream closed by peer"
+                raise ConnectionResetError(msg)
+            if not self._streamed:
+                self._streamed = True
+                try:
+                    self._stream_submitter(
+                        self._request_id,
+                        self._status,
+                        STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT,
+                        list(self._raw_headers),
+                        b"",
+                    )
+                except ConnectionResetError:
+                    self._stream_closed = True
+                    raise
+            self._stream_closed = True
+            self._complete = True
+            trailer_pairs = list(self._trailers)
+            self._trailers.clear()
+            self._stream_submitter(
+                self._request_id,
+                self._status,
+                STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL,
+                trailer_pairs,
+                b"",
+            )
+        return _EMPTY_SEND_AWAITABLE
+
+    def _handle_sse(self, message: dict[str, Any]) -> EmptyAwaitable:
+        self._assert_started("http.response.sse")
+        if self._complete:
+            msg = "Received 'http.response.sse' after response was already complete"
+            raise AsgiProtocolError(msg)
+        sse_chunk = encode_sse_message(message)
+        more_body = bool(message.get("more_body", False))
+        if sse_chunk and self._on_chunk is not None:
+            self._on_chunk(self._request_id, sse_chunk)
+        if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
+            self._flush_stream_chunk(sse_chunk, more_body=more_body)
+            return _EMPTY_SEND_AWAITABLE
+        if sse_chunk:
+            self._body_chunks.append(sse_chunk)
+        if not more_body:
+            self._complete = True
+        return _EMPTY_SEND_AWAITABLE
+
     def __call__(self, message: dict[str, Any]) -> EmptyAwaitable:
         """Process an outbound ASGI event dictionary."""
         msg_type: str = message["type"]
-
         if msg_type == "http.response.start":
-            if self._started:
-                msg = "Duplicate 'http.response.start' message"
-                raise AsgiProtocolError(msg)
-            self._started = True
-            self._status = int(message["status"])
-            self._expects_trailers = bool(message.get("trailers", False))
-            raw_headers: Iterable[tuple[bytes | str, bytes | str]] = message.get("headers", ())
-            byte_pairs: list[tuple[bytes, bytes]] = []
-            for pair in raw_headers:
-                k, v = pair
-                if isinstance(k, bytes) and isinstance(v, bytes):
-                    byte_pairs.append(cast("tuple[bytes, bytes]", pair))
-                else:
-                    kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
-                    vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
-                    byte_pairs.append((kb, vb))
-            self._raw_headers = byte_pairs
-            self._headers = None
-            return _EMPTY_SEND_AWAITABLE
-
+            return self._handle_response_start(message)
         if msg_type == "http.response.body":
-            self._assert_started(msg_type)
-            if self._complete:
-                msg = "Received 'http.response.body' after response was already complete"
-                raise AsgiProtocolError(msg)
-            chunk: Buffer | None = message.get("body", b"")
-            if chunk is None:
-                raw = b""
-            elif isinstance(chunk, bytes):
-                raw = chunk
-            else:
-                raw = bytes(chunk)
-            more_body: bool = bool(message.get("more_body", False))
-            if raw and self._on_chunk is not None:
-                self._on_chunk(self._request_id, raw)
-            if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
-                self._flush_stream_chunk(raw, more_body=more_body)
-                return _EMPTY_SEND_AWAITABLE
-            if raw:
-                self._body_chunks.append(raw)
-            if not more_body:
-                self._complete = True
-            return _EMPTY_SEND_AWAITABLE
-
+            return self._handle_response_body(message)
         if msg_type == "http.response.pathsend":
             self._assert_started(msg_type)
-            file_path = str(message["path"])
-            self._file_path = file_path
+            self._file_path = str(message["path"])
             self._complete = True
             return _EMPTY_SEND_AWAITABLE
-
         if msg_type == "http.response.zerocopysend":
-            self._assert_started(msg_type)
-            if self._complete:
-                msg = "Received 'http.response.zerocopysend' after response was already complete"
-                raise AsgiProtocolError(msg)
-            buf = message.get("buffer", b"")
-            more_body = bool(message.get("more_body", False))
-            if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
-                raw_zc = bytes(memoryview(buf)) if buf else b""
-                if raw_zc and self._on_chunk is not None:
-                    self._on_chunk(self._request_id, raw_zc)
-                self._flush_stream_chunk(raw_zc, more_body=more_body)
-                return _EMPTY_SEND_AWAITABLE
-            if buf:
-                mv = memoryview(buf)
-                if self._zero_copy_buffers is None:
-                    self._zero_copy_buffers = [mv]
-                else:
-                    self._zero_copy_buffers.append(mv)
-                if self._on_chunk is not None:
-                    self._on_chunk(self._request_id, bytes(mv))
-            if not more_body:
-                self._complete = True
-            return _EMPTY_SEND_AWAITABLE
-
+            return self._handle_zerocopysend(message)
         if msg_type == "http.response.trailers":
-            self._assert_started(msg_type)
-            raw_trailers: Iterable[tuple[bytes | str, bytes | str]] = message.get("headers", ())
-            for k, v in raw_trailers:
-                kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
-                vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
-                if self._trailers is None:
-                    self._trailers = [(kb, vb)]
-                else:
-                    self._trailers.append((kb, vb))
-            more_trailers = bool(message.get("more_trailers", False))
-            if self._stream_submitter is not None and not more_trailers:
-                if self._stream_closed:
-                    msg = "stream closed by peer"
-                    raise ConnectionResetError(msg)
-                if not self._streamed:
-                    self._streamed = True
-                    try:
-                        self._stream_submitter(
-                            self._request_id,
-                            self._status,
-                            STREAM_FLAG_STREAMING | STREAM_FLAG_HEADERS_SENT,
-                            list(self._raw_headers),
-                            b"",
-                        )
-                    except ConnectionResetError:
-                        self._stream_closed = True
-                        raise
-                self._stream_closed = True
-                self._complete = True
-                if self._trailers is not None:
-                    trailer_pairs = list(self._trailers)
-                    self._trailers.clear()
-                else:
-                    trailer_pairs = []
-                self._stream_submitter(
-                    self._request_id,
-                    self._status,
-                    STREAM_FLAG_STREAMING | STREAM_FLAG_TRAILERS | STREAM_FLAG_FINAL,
-                    trailer_pairs,
-                    b"",
-                )
-            return _EMPTY_SEND_AWAITABLE
-
+            return self._handle_trailers(message)
         if msg_type == "http.response.sse":
-            self._assert_started(msg_type)
-            if self._complete:
-                msg = "Received 'http.response.sse' after response was already complete"
-                raise AsgiProtocolError(msg)
-            sse_chunk = encode_sse_message(message)
-            more_body = bool(message.get("more_body", False))
-            if sse_chunk and self._on_chunk is not None:
-                self._on_chunk(self._request_id, sse_chunk)
-            if self._stream_submitter is not None and (self._streamed or more_body or self._expects_trailers):
-                self._flush_stream_chunk(sse_chunk, more_body=more_body)
-                return _EMPTY_SEND_AWAITABLE
-            if sse_chunk:
-                self._body_chunks.append(sse_chunk)
-            if not more_body:
-                self._complete = True
-            return _EMPTY_SEND_AWAITABLE
-
+            return self._handle_sse(message)
         msg = f"Unexpected ASGI send message type: {msg_type!r}"
         raise AsgiProtocolError(msg)
 
@@ -468,3 +461,16 @@ class AsgiSend:
         if not self._started:
             msg = f"Received {msg_type!r} before 'http.response.start'"
             raise AsgiProtocolError(msg)
+
+
+def _encode_header_pairs(raw_headers: Iterable[tuple[bytes | str, bytes | str]]) -> list[tuple[bytes, bytes]]:
+    byte_pairs: list[tuple[bytes, bytes]] = []
+    for pair in raw_headers:
+        k, v = pair
+        if isinstance(k, bytes) and isinstance(v, bytes):
+            byte_pairs.append(cast("tuple[bytes, bytes]", pair))
+        else:
+            kb = k if isinstance(k, bytes) else str(k).encode("latin-1")
+            vb = v if isinstance(v, bytes) else str(v).encode("latin-1")
+            byte_pairs.append((kb, vb))
+    return byte_pairs

@@ -14,6 +14,7 @@ from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import TypeCodecRegistry, encode_json_bytes, encode_msgpack_bytes
+from vertebra.utils.text import validate_identifier
 
 __all__ = (
     "ARROW_SHM_THRESHOLD_ROWS",
@@ -21,7 +22,9 @@ __all__ = (
     "ArrowCursor",
     "ArrowStreamView",
     "is_arrow_bulk_input",
+    "prepare_arrow_bulk_payload",
     "read_arrow_shm",
+    "validate_arrow_load_target",
     "write_arrow_shm",
 )
 
@@ -776,6 +779,51 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     )
     cursor._native_ipc_cursor = native_cur
     return cursor
+
+
+def validate_arrow_load_target(
+    table_name: str,
+    columns: Sequence[str] | None,
+    *,
+    validate_table: bool = True,
+    allow_dots: bool = True,
+    column_field: str = "column",
+) -> list[str] | None:
+    """Validate destination table and optional column identifiers for Arrow bulk loads."""
+    if validate_table:
+        validate_identifier(table_name, "table_name", allow_dots=allow_dots)
+    if columns is None:
+        return None
+    col_list = [str(col) for col in columns]
+    for col in col_list:
+        validate_identifier(col, column_field, allow_dots=False)
+    return col_list
+
+
+def prepare_arrow_bulk_payload(
+    data: Any,
+    col_list: list[str] | None,
+    *,
+    column_field: str = "column",
+    unwrap_cursor: bool = False,
+    shm_only_cursor: bool = False,
+    check_empty_bytes: bool = False,
+    check_num_rows: bool = True,
+) -> tuple[bool, Any]:
+    """Validate schema names, detect empty inputs, and optionally unwrap ``ArrowCursor`` buffers."""
+    if check_empty_bytes and isinstance(data, (bytes, bytearray, memoryview)) and len(data) == 0:
+        return True, None
+    schema = getattr(data, "schema", None)
+    if schema is not None and col_list is None:
+        for field_name in getattr(schema, "names", ()):
+            validate_identifier(str(field_name), column_field, allow_dots=False)
+    if check_num_rows:
+        num_rows = getattr(data, "num_rows", None)
+        if isinstance(num_rows, int) and not isinstance(num_rows, bool) and num_rows == 0:
+            return True, None
+    if unwrap_cursor and isinstance(data, ArrowCursor) and (not shm_only_cursor or data.used_shm):
+        return False, data.buffer_view()
+    return False, data
 
 
 def is_arrow_bulk_input(data: Any) -> bool:

@@ -19,7 +19,7 @@ from vertebra.agent.core.validation import require_non_negative_finite, require_
 from vertebra.agent.hooks import HookContext
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.telemetry.genai import GenAiUsage
-from vertebra.utils.serializers import encode_json
+from vertebra.utils.serializers import encode_json, schema
 
 __all__ = (
     "GENERATION_OPTIONS_CONTEXT_KEY",
@@ -222,7 +222,7 @@ class GenerationOptions(msgspec.Struct, frozen=True, kw_only=True, omit_defaults
     @staticmethod
     def schema_from(struct_type: type[msgspec.Struct]) -> dict[str, Any]:
         """Derive a JSON Schema dictionary from a ``msgspec.Struct`` type."""
-        return msgspec.json.schema(struct_type)
+        return schema(struct_type)
 
 
 class TurnRequest(msgspec.Struct, frozen=True, kw_only=True):

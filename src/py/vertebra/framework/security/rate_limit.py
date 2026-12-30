@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from vertebra import _vertebra
 from vertebra.cache import AsyncCacheStore
 from vertebra.framework.security.operations import KeyedAsyncLocks, RateLimitDecision
-from vertebra.framework.security.revocation import AMORTIZED_PRUNE_LIMIT, ExpiryHeap
+from vertebra.framework.security.primitives import AMORTIZED_PRUNE_LIMIT, ExpiryHeap
 from vertebra.framework.security.surface import forwarded_hop
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync

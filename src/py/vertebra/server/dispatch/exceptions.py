@@ -867,18 +867,11 @@ def _safe_fallback_500(
             return create_debug_response(request, exc)
         except Exception:
             logger.exception("Debug exception rendering failed for request %s", request.request_id)
-    return _build_fallback_500(request, exc, debug=False)
+    return _build_fallback_500(request)
 
 
-def _build_fallback_500(
-    request: "Request | AsyncErrorStub",
-    exc: Exception,
-    *,
-    debug: bool,
-) -> Response:
-    """Build a fallback 500 JSON or plain-traceback debug response after secondary handler failure."""
-    if debug:
-        return create_debug_response(request, exc)
+def _build_fallback_500(request: "Request | AsyncErrorStub") -> Response:
+    """Build a fallback 500 JSON response after secondary handler failure."""
     req_id = request.request_id
     body = encode_json_bytes({"status_code": 500, "detail": "Internal Server Error"})
     return Response(

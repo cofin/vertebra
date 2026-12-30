@@ -1,8 +1,9 @@
 """Spanner SQL embedding generation and vector similarity pushdown."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal
 
+from vertebra.db.driver._async import SyncSelectPort
 from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
@@ -21,12 +22,7 @@ _DISTANCE_FUNCTIONS: dict[bool, dict[str, str]] = {
 }
 
 
-class SpannerSelectPort(Protocol):
-    """Structural synchronous SQL selection port accepted by ``SpannerEmbeddingPushdown``."""
-
-    def select(self, sql: str, parameters: Any = None, /) -> Sequence[Any]:
-        """Execute ``sql`` and return row records."""
-        ...
+SpannerSelectPort = SyncSelectPort
 
 
 class SpannerEmbeddingPushdown(SQLVectorPushdown["AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort"]):

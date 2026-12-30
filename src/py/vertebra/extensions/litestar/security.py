@@ -1,10 +1,10 @@
 """Vertebra security extension for litestar-security."""
 
 import math
-import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions.litestar._bindings import LazyHostBinder
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
@@ -35,9 +35,6 @@ __all__ = (
     "create_jwt_authentication_mechanism",
     "exempt_vertebra_routes",
 )
-
-_HOST_BINDER_LOCK = threading.Lock()
-_HOST_BINDER: "tuple[Any, Any] | None" = None
 
 
 def configure_vertebra_exclusions(
@@ -642,35 +639,24 @@ def _unquote_xfcc_value(raw: str) -> str:
     return "".join(out)
 
 
-def _get_host_binder() -> tuple[Any, Any]:
-    global _HOST_BINDER
-    binder = _HOST_BINDER
-    if binder is not None:
-        return binder
-    with _HOST_BINDER_LOCK:
-        binder = _HOST_BINDER
-        if binder is None:
-            host_bind = ensure_module("vertebra.extensions.web.host_bind")
-            binder = host_bind.make_host_binder(
-                __name__,
-                {
-                    "JWTAuthenticationMechanism": host_bind.HostBindingSpec(
-                        impl_cls=_JWTAuthenticationMechanismImpl,
-                        host_module="litestar_security",
-                        host_attr="AuthenticationMechanism",
-                        package="litestar-security",
-                    ),
-                    "IngressIdentityMechanism": host_bind.HostBindingSpec(
-                        impl_cls=_IngressIdentityMechanismImpl,
-                        host_module="litestar_security",
-                        host_attr="AuthenticationMechanism",
-                        package="litestar-security",
-                    ),
-                },
-                exports=__all__,
-            )
-            _HOST_BINDER = binder
-        return binder
+_HOST_BINDER = LazyHostBinder(
+    __name__,
+    lambda host_bind: {
+        "JWTAuthenticationMechanism": host_bind.HostBindingSpec(
+            impl_cls=_JWTAuthenticationMechanismImpl,
+            host_module="litestar_security",
+            host_attr="AuthenticationMechanism",
+            package="litestar-security",
+        ),
+        "IngressIdentityMechanism": host_bind.HostBindingSpec(
+            impl_cls=_IngressIdentityMechanismImpl,
+            host_module="litestar_security",
+            host_attr="AuthenticationMechanism",
+            package="litestar-security",
+        ),
+    },
+    exports=__all__,
+)
 
 
 if TYPE_CHECKING:
@@ -687,8 +673,7 @@ if TYPE_CHECKING:
 def __getattr__(name: str) -> Any:
     """Lazily resolve host-bound authentication mechanisms."""
     if name in {"JWTAuthenticationMechanism", "IngressIdentityMechanism"}:
-        binder_getattr, _ = _get_host_binder()
-        return binder_getattr(name)
+        return _HOST_BINDER.getattr(name)
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 

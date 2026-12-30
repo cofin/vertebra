@@ -33,6 +33,7 @@ from vertebra.server.dispatch.exceptions import (
 )
 from vertebra.server.dispatch.handlers import (
     HandlerSpec,
+    clone_request_for_path,
     compile_handler_spec,
     is_middleware_awaitable,
     is_server_exception,
@@ -50,8 +51,8 @@ from vertebra.server.responses import (
     submit_response_raw,
 )
 from vertebra.server.responses.background import (
+    DirectSubmitFromBoxCallback,
     notify_direct_submit_async,
-    notify_direct_submit_from_box,
     run_background_tasks_async,
     schedule_coros,
     set_status_box,
@@ -94,7 +95,6 @@ __all__ = (
 _DISCOVERY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 _REBIND_PARAM_NAMES: frozenset[str] = frozenset({"request", "app", "state"})
 _REBIND_ANNOTATION_TYPES: tuple[type, ...] = (Request, Vertebra, State)
-_EXCLUDED_MOUNT_STATE_KEYS: frozenset[str] = frozenset({"_vertebra_mount_matched", "root_path"})
 _MOUNT_HANDLER_MASK = 0xFFFF_0000_0000_0000
 _MOUNT_INDEX_MASK = 0xFFFF
 ZPAGES_HANDLER_ID: int = 0xFFFE_0000_0000_0001
@@ -221,8 +221,7 @@ def _dispatch_sync_item(
         else:
             if ctx.before_send:
                 status_box = [direct_submit_status(raw, s.status_code)]
-                direct_complete: Callable[[], None] | None = functools.partial(
-                    notify_direct_submit_from_box,
+                direct_complete: Callable[[], None] | None = DirectSubmitFromBoxCallback(
                     ctx,
                     req,
                     status_box,
@@ -913,28 +912,16 @@ def strip_mount_prefix(
         Tuple of ``(child_request, cumulative_root_path)``.
     """
     concrete, stripped = split_mount_prefix_as_sent(request.raw_path.decode(), prefix.rstrip("/").count("/"))
-    raw_query = request.raw_query
-    target = f"{stripped}?{raw_query.decode('latin-1')}" if raw_query else stripped
-    child = Request.from_parts(
-        request.method,
-        target,
-        body=request.body,
-        request_id=request.request_id,
-        handler_id=request.handler_id if handler_id is None else handler_id,
-        headers=request.headers.asgi_items(),
-        tls=request.scheme == "https",
-        path_params=request.path_params or None,
-        app=child_app,
-        client=request.client,
-        http_version=request.http_version,
-    )
-    if inherit_state and request.state:
-        for key, value in request.state.items():
-            if key not in _EXCLUDED_MOUNT_STATE_KEYS:
-                child.state[key] = value
     cumulative_root = f"{prior_root_path}{concrete}"
-    if cumulative_root:
-        child.state["root_path"] = cumulative_root
+    child = clone_request_for_path(
+        request,
+        stripped,
+        handler_id=request.handler_id if handler_id is None else handler_id,
+        app=child_app,
+        path_params=request.path_params or None,
+        inherit_state=inherit_state,
+        root_path=cumulative_root,
+    )
     return child, cumulative_root
 
 

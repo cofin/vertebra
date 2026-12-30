@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, Request
+from vertebra.agent.core.stream_host import read_asgi_body
 from vertebra.agent.mcp.auth import MCPAuthError, OAuthServerMetadata
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.agent.mcp.oauth_proxy.models import (
@@ -54,7 +55,6 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     parse_expires_at,
     parse_scope_field,
     parse_single_value_params,
-    read_asgi_body,
     send_asgi_response,
     sha256_digest,
     validate_endpoint_url,

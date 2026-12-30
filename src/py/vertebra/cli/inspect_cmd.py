@@ -14,6 +14,7 @@ import vertebra
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import app_options
+from vertebra.cli.theme import format_table
 from vertebra.framework.app import Vertebra
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
@@ -703,21 +704,6 @@ def _format_info_text(payload: _AppInfo) -> str:
     return "\n".join(lines)
 
 
-def _format_plain_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
-    """Render an aligned plain-text table with a dashed divider line."""
-    col_count = len(headers)
-    widths = [
-        max(len(headers[col]), *(len(row[col]) for row in rows)) if rows else len(headers[col])
-        for col in range(col_count)
-    ]
-    lines = [
-        "  ".join(f"{headers[col]:<{widths[col]}}" for col in range(col_count)).rstrip(),
-        "  ".join("-" * widths[col] for col in range(col_count)).rstrip(),
-    ]
-    lines.extend("  ".join(f"{row[col]:<{widths[col]}}" for col in range(col_count)).rstrip() for row in rows)
-    return lines
-
-
 def _format_routes_text(entries: Sequence[_RouteSummary]) -> str:
     """Format route summaries into an aligned plain-text table."""
     if not entries:
@@ -727,7 +713,7 @@ def _format_routes_text(entries: Sequence[_RouteSummary]) -> str:
         (entry.method, entry.path, entry.name or "-", entry.route_type, entry.handler, ", ".join(entry.tags))
         for entry in entries
     ]
-    return "\n".join(_format_plain_table(headers, table_rows))
+    return "\n".join(line.rstrip() for line in format_table(headers, table_rows, indent="", color=False).splitlines())
 
 
 def _format_route_leaf(entry: _RouteSummary) -> str:
@@ -1052,7 +1038,7 @@ def _format_security_report_text(
             )
         )
 
-    lines = _format_plain_table(headers, rows)
+    lines = [line.rstrip() for line in format_table(headers, rows, indent="", color=False).splitlines()]
     lines.append("")
     lines.append(f"{report.total} routes, {report.excluded} excluded")
     if report.excluded_with_guards:

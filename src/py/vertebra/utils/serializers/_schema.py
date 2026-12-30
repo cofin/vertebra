@@ -42,6 +42,7 @@ __all__ = (
     "is_uuid_instance",
     "normalize_fallback_value",
     "resolve_uuid_utils_type",
+    "schema",
     "schema_components",
 )
 
@@ -184,6 +185,22 @@ def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
 
     msg = f"unsupported {format_name} value: {type(value).__name__}"
     raise TypeError(msg)
+
+
+def schema(
+    type: Any,
+    *,
+    schema_hook: Callable[[type], dict[str, Any]] | None = None,
+    ref_template: str = "#/$defs/{name}",
+) -> dict[str, Any]:
+    """Generate a normalized JSON Schema dictionary for a single type."""
+    return dict(
+        msgspec.json.schema(
+            type,
+            schema_hook=schema_hook,
+            ref_template=ref_template,
+        )
+    )
 
 
 def schema_components(

@@ -32,10 +32,10 @@ from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
 from vertebra.server.dispatch.handlers import compile_handler_spec, compile_handler_table
 from vertebra.server.loops import EventLoopPool
 from vertebra.server.responses.background import (
+    DirectSubmitCallback,
+    DirectSubmitFromBoxCallback,
     _invoke_on_complete_async,
     invoke_on_complete,
-    notify_direct_submit,
-    notify_direct_submit_from_box,
     set_status_box,
 )
 from vertebra.server.responses.coercion import (
@@ -457,7 +457,7 @@ async def test_async_on_direct_submit_hook_awaited_without_runtime_warnings() ->
         )
 
         req_sync_partial = Request.from_parts("POST", "/direct-partial", request_id=203)
-        partial_complete = functools.partial(notify_direct_submit, ctx, req_sync_partial, 202)
+        partial_complete = DirectSubmitCallback(ctx, req_sync_partial, 202)
         submit_coerced(
             (202, [("x-kind", "partial")], b"accepted"),
             203,
@@ -965,13 +965,13 @@ def test_sync_test_client_special_return_forwards_updated_status_box_to_before_s
     assert [status for kind, _req_id, status in sync_events if kind == "on_direct_submit"] == [500]
 
 
-async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_from_box() -> None:
-    """_invoke_on_complete and _invoke_on_complete_async recognize _notify_direct_submit_from_box partials."""
+async def test_invoke_on_complete_async_and_sync_recognize_direct_submit_from_box() -> None:
+    """invoke_on_complete and _invoke_on_complete_async recognize DirectSubmitFromBoxCallback."""
     async_events: list[tuple[str, int, int]] = []
     ctx_async = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(async_events),))
     req_async = Request.from_parts("GET", "/box-async", request_id=911)
     status_box = [200]
-    on_complete = functools.partial(notify_direct_submit_from_box, ctx_async, req_async, status_box)
+    on_complete = DirectSubmitFromBoxCallback(ctx_async, req_async, status_box)
     set_status_box(status_box, 206)
     await _invoke_on_complete_async(on_complete)
     assert async_events == [("on_direct_submit", 911, 206)]
@@ -981,7 +981,7 @@ async def test_invoke_on_complete_async_and_sync_recognize_notify_direct_submit_
     ctx_sync = ExceptionDispatchContext(before_send=(_AsyncDirectSubmitHook(sync_events, done=sync_done),))
     req_sync = Request.from_parts("GET", "/box-sync", request_id=912)
     sync_box = [200]
-    sync_complete = functools.partial(notify_direct_submit_from_box, ctx_sync, req_sync, sync_box)
+    sync_complete = DirectSubmitFromBoxCallback(ctx_sync, req_sync, sync_box)
     set_status_box(sync_box, 502)
     pool = EventLoopPool(size=1, inline_single_loop=False)
     try:

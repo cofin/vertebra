@@ -1,9 +1,9 @@
 """Vertebra Vite extension with wheel-native @vertebra/client asset resolution and static hooks."""
 
-import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions.litestar._bindings import LazyHostBinder
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -73,8 +73,6 @@ _FRAMEWORK_EXPORTS = frozenset(
         "is_protected_build_metadata_path",
     }
 )
-_HOST_BINDER_LOCK = threading.Lock()
-_HOST_BINDER: "tuple[Any, Any] | None" = None
 
 
 def create_vite_plugin(
@@ -167,30 +165,19 @@ class StaticAfterRequestHook:
         return response
 
 
-def _get_host_binder() -> tuple[Any, Any]:
-    global _HOST_BINDER
-    binder = _HOST_BINDER
-    if binder is not None:
-        return binder
-    with _HOST_BINDER_LOCK:
-        binder = _HOST_BINDER
-        if binder is None:
-            host_bind = ensure_module("vertebra.extensions.web.host_bind")
-            binder = host_bind.make_host_binder(
-                __name__,
-                {
-                    "BundlerVitePlugin": host_bind.HostBindingSpec(
-                        impl_cls=_BundlerVitePluginImpl,
-                        host_module="litestar_vite",
-                        host_attr="VitePlugin",
-                        package="litestar-vite",
-                        slots=("client_aliases",),
-                    ),
-                },
-                exports=__all__,
-            )
-            _HOST_BINDER = binder
-        return binder
+_HOST_BINDER = LazyHostBinder(
+    __name__,
+    lambda host_bind: {
+        "BundlerVitePlugin": host_bind.HostBindingSpec(
+            impl_cls=_BundlerVitePluginImpl,
+            host_module="litestar_vite",
+            host_attr="VitePlugin",
+            package="litestar-vite",
+            slots=("client_aliases",),
+        ),
+    },
+    exports=__all__,
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -204,8 +191,7 @@ def __getattr__(name: str) -> Any:
         globals()[name] = value
         return value
     if name == "BundlerVitePlugin":
-        binder_getattr, _ = _get_host_binder()
-        return binder_getattr(name)
+        return _HOST_BINDER.getattr(name)
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
 

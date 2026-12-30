@@ -18,6 +18,7 @@ import msgspec
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.core.cursor import decode_b64url, encode_b64url
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionToolStep
 from vertebra.agent.mcp.middleware import clone_json
@@ -577,7 +578,7 @@ def _file_input(value: Mapping[str, Any], rule: FileArgument) -> FileInput:
         digest = raw_digest.get("value")
         if not isinstance(digest, str) or len(digest) != 43:
             raise ValueError
-        decoded = base64.b64decode(digest + "=", altchars=b"-_", validate=True)
+        decoded = decode_b64url(digest, validate=True)
         if len(decoded) != 32 or _b64url(decoded) != digest:
             raise ValueError
     elif rule.digest_required:
@@ -602,7 +603,7 @@ def _secret(value: bytes | None) -> bytes:
 
 
 def _b64url(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+    return encode_b64url(value)
 
 
 def _digest(value: bytes) -> str:

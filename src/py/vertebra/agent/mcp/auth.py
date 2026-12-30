@@ -17,6 +17,7 @@ import msgspec
 
 from vertebra._vertebra import AsyncHttpClient
 from vertebra.agent.core.awaitables import maybe_await
+from vertebra.agent.core.cursor import decode_b64url
 from vertebra.agent.core.identity import caller_identity_from_principal, extract_bearer_token
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPHttpResponse
@@ -974,7 +975,7 @@ def _expiry(principal: AuthenticatedPrincipal) -> float:
 
 def _jwt_header(token: str) -> Mapping[str, Any]:
     encoded, claims, signature = token.split(".")
-    header = decode_json(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    header = decode_json(decode_b64url(encoded, validate=False))
     if not claims or not signature or not isinstance(header, Mapping):
         raise ValueError("Invalid OAuth JWT envelope")
     return header

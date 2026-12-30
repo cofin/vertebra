@@ -1,10 +1,25 @@
 """Type guard functions and structural protocols for runtime type checking in Vertebra."""
 
+import functools
 import inspect
+import operator
+import types
+from collections.abc import Mapping
 from dataclasses import Field
 from dataclasses import fields as dataclasses_fields
 from dataclasses import is_dataclass as dataclasses_is_dataclass
-from typing import TYPE_CHECKING, Any, TypeAliasType, TypeGuard, cast, is_typeddict
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    TypeAliasType,
+    TypeGuard,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    is_typeddict,
+)
 
 import msgspec
 from msgspec.inspect import is_struct, is_struct_type
@@ -23,6 +38,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "dataclass_to_dict",
+    "expand_type_alias",
     "extract_dataclass_fields",
     "is_async_generator_callable",
     "is_attrs_instance",
@@ -39,8 +55,87 @@ __all__ = (
     "is_schema",
     "is_schema_or_dict",
     "is_typed_dict",
+    "substitute_type_params",
     "unwrap_type_alias",
 )
+
+
+def substitute_type_params(annotation: Any, mapping: Mapping[Any, Any]) -> Any:
+    """Substitute bound ``TypeVar`` instances inside ``annotation`` while preserving wrappers and metadata."""
+    if not mapping:
+        return annotation
+    if isinstance(annotation, list):
+        return [substitute_type_params(item, mapping) for item in annotation]
+    try:
+        if annotation in mapping:
+            return mapping[annotation]
+    except TypeError:
+        pass
+    origin = get_origin(annotation)
+    if origin is None:
+        return annotation
+    args = get_args(annotation)
+    if not args:
+        return annotation
+    if origin is Annotated:
+        inner = args[0]
+        new_inner = substitute_type_params(inner, mapping)
+        if new_inner is inner:
+            return annotation
+        return cast("Any", Annotated)[(new_inner, *args[1:])]
+    if origin is Union or origin is types.UnionType:
+        new_args = tuple(substitute_type_params(arg, mapping) for arg in args)
+        if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
+            return annotation
+        try:
+            return functools.reduce(operator.or_, new_args)
+        except TypeError:
+            return cast("Any", Union)[new_args]
+    if len(args) == 2 and isinstance(args[0], list):
+        new_param_types = [substitute_type_params(arg, mapping) for arg in args[0]]
+        new_return = substitute_type_params(args[1], mapping)
+        if new_return is args[1] and all(new_p is old_p for new_p, old_p in zip(new_param_types, args[0], strict=True)):
+            return annotation
+        return origin[new_param_types, new_return]
+    new_args = tuple(substitute_type_params(arg, mapping) for arg in args)
+    if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
+        return annotation
+    if len(new_args) == 1:
+        return origin[new_args[0]]
+    return origin[new_args]
+
+
+def expand_type_alias(annotation: Any, seen_aliases: set[int]) -> Any:
+    """Expand a PEP 695 ``TypeAliasType`` or parameterized alias application one step."""
+    if isinstance(annotation, TypeAliasType):
+        alias_id = id(annotation)
+        if alias_id in seen_aliases:
+            return annotation
+        seen_aliases.add(alias_id)
+        return annotation.__value__
+
+    origin = get_origin(annotation)
+    if isinstance(origin, TypeAliasType):
+        alias_id = id(origin)
+        if alias_id in seen_aliases:
+            return annotation
+        seen_aliases.add(alias_id)
+        type_params = origin.__type_params__
+        args = get_args(annotation)
+        value = origin.__value__
+        if type_params:
+            param_map = dict(zip(type_params, args, strict=False))
+            if value in param_map:
+                return param_map[value]
+            value_params: tuple[Any, ...] = getattr(value, "__parameters__", ())
+            if value_params:
+                ordered_args = tuple(param_map.get(param, param) for param in value_params)
+                return value[ordered_args[0]] if len(ordered_args) == 1 else value[ordered_args]
+            if len(type_params) == len(args):
+                return substitute_type_params(value, param_map)
+        return value
+
+    return annotation
 
 
 def unwrap_type_alias(annotation: Any) -> Any:
@@ -160,7 +255,7 @@ def is_typed_dict(obj: Any) -> bool:
 
 
 def is_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
-    """Check if a value is an exact ``dict`` or ``Mapping`` instance."""
+    """Check if a value is a ``dict`` instance."""
     return isinstance(obj, dict)
 
 

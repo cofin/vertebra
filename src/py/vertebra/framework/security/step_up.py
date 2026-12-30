@@ -15,7 +15,7 @@ from typing import Protocol, runtime_checkable
 import msgspec
 
 from vertebra.framework.security.crypto import KeyRing
-from vertebra.framework.security.revocation import (
+from vertebra.framework.security.primitives import (
     AMORTIZED_PRUNE_LIMIT,
     ExpiryHeap,
     aware_utc,

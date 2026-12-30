@@ -26,6 +26,7 @@ from vertebra.di import Provider
 from vertebra.framework.plugins import InitPlugin, RouteLabels
 from vertebra.framework.routing.router import Route
 from vertebra.server.dispatch.exceptions import mark_observation_before_send
+from vertebra.utils.concurrency import running_loop_or_none
 from vertebra.utils.lifecycle import LameDuckController, thread_shard_index
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import encode_json_bytes
@@ -375,7 +376,7 @@ class ZPagesRegistry:
 
     def has_remote_loops(self, caller_loop: asyncio.AbstractEventLoop | None = None) -> bool:
         """Return True when any registered active loop runs on a loop other than caller_loop."""
-        active_caller = caller_loop if caller_loop is not None else self._running_loop_or_none()
+        active_caller = caller_loop if caller_loop is not None else running_loop_or_none()
         for _label, loop, _shard_id, _allow_idle_direct in self._collect_loop_targets(active_caller):
             if not loop.is_closed() and loop is not active_caller and loop.is_running():
                 return True
@@ -387,7 +388,7 @@ class ZPagesRegistry:
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
         probe_name: str = loops_mod.TASKZ_PROBE_TASK_NAME
-        caller_loop = self._running_loop_or_none()
+        caller_loop = running_loop_or_none()
         entries = self._collect_loop_targets(caller_loop)
 
         per_loop: dict[str, list[dict[str, Any]]] = {}
@@ -435,7 +436,7 @@ class ZPagesRegistry:
         capture_local = loops_mod.capture_loop_task_snapshots
         capture_remote = loops_mod._capture_loop_task_snapshots_remote
         probe_name: str = loops_mod.TASKZ_PROBE_TASK_NAME
-        caller_loop = self._running_loop_or_none()
+        caller_loop = running_loop_or_none()
         entries = self._collect_loop_targets(caller_loop)
 
         ordered_labels: list[str] = []
@@ -642,13 +643,6 @@ class ZPagesRegistry:
                 "p99_ms": hist.p99,
             },
         }
-
-    @staticmethod
-    def _running_loop_or_none() -> asyncio.AbstractEventLoop | None:
-        try:
-            return asyncio.get_running_loop()
-        except RuntimeError:
-            return None
 
     @staticmethod
     def _parse_heap_query(query: str) -> tuple[int, bool]:

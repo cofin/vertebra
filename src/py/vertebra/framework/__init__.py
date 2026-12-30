@@ -490,7 +490,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "route": ("vertebra.framework.routing.router", "route"),
     "subscription": ("vertebra.framework.routing.procedures", "subscription"),
     "websocket": ("vertebra.framework.routing.router", "websocket"),
-    "ParamSpec": ("typing", "ParamSpec"),
     "asyncapi": ("vertebra.framework.asyncapi", ""),
     "auth": ("vertebra.framework.auth", ""),
     "autowire": ("vertebra.framework.autowire", ""),

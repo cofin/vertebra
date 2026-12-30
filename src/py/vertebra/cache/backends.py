@@ -7,8 +7,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 from vertebra.cache import keys as cache_keys
-from vertebra.cache._memory import BaseMemoryBackend
-from vertebra.cache._types import CacheStats
+from vertebra.cache._memory import BaseMemoryBackend, CacheStats
 from vertebra.typing import PreconditionError
 from vertebra.utils.module_loader import ensure_module
 

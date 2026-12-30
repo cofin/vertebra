@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.backends import ttl_seconds
+from vertebra.extensions.litestar._bindings import resolve_dynamic_subclass
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -36,33 +37,20 @@ __all__ = (
 )
 
 _FS_SUBCLASS_LOCK = threading.Lock()
-_FS_SUBCLASS_CACHE: dict[tuple[type[Any], type[Any]], type[Any]] = {}
+_FS_SUBCLASS_CACHE: dict[tuple[type[Any], tuple[type[Any], ...]], type[Any]] = {}
 
 
 def _resolve_filesystem_subclass[T](cls: type[T]) -> type[T]:
     fs_mod = import_optional("litestar.file_system")
     base_fs_cls = getattr(fs_mod, "BaseFileSystem", None) if fs_mod is not None else None
-    if not isinstance(base_fs_cls, type) or base_fs_cls in cls.__mro__:
+    if not isinstance(base_fs_cls, type):
         return cls
-    key = (cls, base_fs_cls)
-    cached = _FS_SUBCLASS_CACHE.get(key)
-    if cached is not None:
-        return cast("type[T]", cached)
-    with _FS_SUBCLASS_LOCK:
-        cached = _FS_SUBCLASS_CACHE.get(key)
-        if cached is not None:
-            return cast("type[T]", cached)
-        subcls = type(
-            cls.__name__,
-            (cls, base_fs_cls),
-            {
-                "__slots__": (),
-                "__module__": cls.__module__,
-                "__qualname__": cls.__qualname__,
-            },
-        )
-        _FS_SUBCLASS_CACHE[key] = subcls
-        return cast("type[T]", subcls)
+    return resolve_dynamic_subclass(
+        cls,
+        (base_fs_cls,),
+        cache=_FS_SUBCLASS_CACHE,
+        lock=_FS_SUBCLASS_LOCK,
+    )
 
 
 def _validate_byte_range(start: int, end: int) -> None:

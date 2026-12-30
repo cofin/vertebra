@@ -22,8 +22,7 @@ from vertebra.di import Provider
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import Principal
-from vertebra.framework.security.revocation import decode_b64url as decode_b64url
-from vertebra.framework.security.revocation import encode_b64url as encode_b64url
+from vertebra.framework.security.primitives import decode_b64url, encode_b64url
 from vertebra.framework.store_utils import maybe_await
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module, import_optional

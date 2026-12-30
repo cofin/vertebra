@@ -58,12 +58,14 @@ from vertebra.framework.security.operations import (
     check_rate_limit,
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security.revocation import MAX_SECURITY_EPOCH as MAX_SECURITY_EPOCH
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
-from vertebra.framework.security.revocation import new_event_id
-from vertebra.framework.security.revocation import utc_now as utc_now
-from vertebra.framework.security.revocation import valid_security_epoch as valid_security_epoch
+from vertebra.framework.security.primitives import (
+    MAX_SECURITY_EPOCH,
+    aware_utc,
+    is_strict_text,
+    new_event_id,
+    utc_now,
+    valid_security_epoch,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
 

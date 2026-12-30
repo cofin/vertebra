@@ -50,6 +50,7 @@ _SERVER_ONLY_EXTENSION_PREFIXES: tuple[str, ...] = (
     "vertebra/extensions/web/",
 )
 _SERVER_ONLY_EXTENSION_FILES: tuple[str, ...] = (
+    "vertebra/extensions/session_helpers.py",
     "vertebra/extensions/alchemy/native.py",
     "vertebra/extensions/alchemy/providers.py",
     "vertebra/extensions/alchemy/exceptions.py",

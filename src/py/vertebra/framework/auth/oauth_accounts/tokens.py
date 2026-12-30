@@ -6,8 +6,7 @@ import msgspec
 
 from vertebra.framework.auth.oauth import ProviderTokenSet
 from vertebra.framework.security.crypto import ProtectedSecret, SecretProtector
-from vertebra.framework.security.revocation import aware_utc as aware_utc
-from vertebra.framework.security.revocation import is_strict_text as is_strict_text
+from vertebra.framework.security.primitives import aware_utc, is_strict_text
 from vertebra.utils.serializers import decode_json, encode_json_sorted
 
 __all__ = ("ProviderTokenReference", "StoredProviderTokens", "decode_provider_tokens", "encode_provider_tokens")

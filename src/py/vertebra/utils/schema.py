@@ -1,6 +1,5 @@
 """Schema hydration and scalar value coercion."""
 
-import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -45,6 +44,7 @@ from vertebra.utils.type_guards import (
     is_typed_dict,
     unwrap_type_alias,
 )
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 __all__ = (
     "can_vectorcall_hydrate_schema",
@@ -70,12 +70,15 @@ type _MsgspecFieldPlan = tuple[
 ]
 type _HydratorPair = tuple[Callable[[Any], Any], Callable[[Sequence[Any]], list[Any]]]
 
-_MSGSPEC_FIELD_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
-_MSGSPEC_FIELD_CACHE: dict[type[Any], _MsgspecFieldPlan] = {}
-_HYDRATOR_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
-_HYDRATOR_CACHE: dict[tuple[Any, bool], _HydratorPair] = {}
-_VECTORCALL_ELIGIBLE_LOCK: Final[threading.Lock] = threading.Lock()
-_VECTORCALL_ELIGIBLE_CACHE: dict[type[Any], bool] = {}
+_MSGSPEC_FIELD_CACHE: Final[CopyOnWriteBoundedCache[type[Any], _MsgspecFieldPlan]] = CopyOnWriteBoundedCache(
+    _SCHEMA_CACHE_MAX_SIZE,
+)
+_HYDRATOR_CACHE: Final[CopyOnWriteBoundedCache[tuple[Any, bool], _HydratorPair]] = CopyOnWriteBoundedCache(
+    _SCHEMA_CACHE_MAX_SIZE,
+)
+_VECTORCALL_ELIGIBLE_CACHE: Final[CopyOnWriteBoundedCache[type[Any], bool]] = CopyOnWriteBoundedCache(
+    _SCHEMA_CACHE_MAX_SIZE,
+)
 
 
 def time_iso_convert(value: datetime | date | time) -> str:
@@ -139,26 +142,13 @@ def can_vectorcall_hydrate_schema(schema_type: Any) -> bool:
     ):
         return False
 
-    global _VECTORCALL_ELIGIBLE_CACHE
-    try:
-        cached = _VECTORCALL_ELIGIBLE_CACHE.get(schema_type)
-    except TypeError:
-        return _compute_vectorcall_eligible(schema_type)
+    cached = _VECTORCALL_ELIGIBLE_CACHE.get(schema_type)
     if cached is not None:
         return cached
-
-    eligible = _compute_vectorcall_eligible(schema_type)
-    with _VECTORCALL_ELIGIBLE_LOCK:
-        existing = _VECTORCALL_ELIGIBLE_CACHE.get(schema_type)
-        if existing is not None:
-            return existing
-        _VECTORCALL_ELIGIBLE_CACHE = _bounded_copy_insert(
-            _VECTORCALL_ELIGIBLE_CACHE,
-            schema_type,
-            eligible,
-            _SCHEMA_CACHE_MAX_SIZE,
-        )
-    return eligible
+    return _VECTORCALL_ELIGIBLE_CACHE.get_or_compute(
+        schema_type,
+        lambda: _compute_vectorcall_eligible(schema_type),
+    )
 
 
 @overload
@@ -244,15 +234,6 @@ def _is_sequence_input(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray, memoryview, Mapping))
 
 
-def _bounded_copy_insert[K, V](cache: dict[K, V], key: K, value: V, max_size: int) -> dict[K, V]:
-    """Return a copy-on-write snapshot of ``cache`` with FIFO eviction at ``max_size``."""
-    updated = dict(cache)
-    while len(updated) >= max_size:
-        updated.pop(next(iter(updated)), None)
-    updated[key] = value
-    return updated
-
-
 def _compute_vectorcall_eligible(schema_type: type[Any]) -> bool:
     """Compute vectorcall hydration eligibility for non-Pydantic, non-TypedDict classes."""
     if is_msgspec_struct_type(schema_type):
@@ -264,27 +245,14 @@ def _compute_vectorcall_eligible(schema_type: type[Any]) -> bool:
 
 def _resolve_schema_hydrator(schema_type: Any, normalize_nested: bool) -> _HydratorPair:
     """Return cached ``(single_fn, batch_fn)`` hydrators for ``(schema_type, normalize_nested)``."""
-    global _HYDRATOR_CACHE
     cache_key = (schema_type, normalize_nested)
-    try:
-        cached = _HYDRATOR_CACHE.get(cache_key)
-    except TypeError:
-        return _compile_schema_hydrator(schema_type, normalize_nested)
+    cached = _HYDRATOR_CACHE.get(cache_key)
     if cached is not None:
         return cached
-
-    compiled = _compile_schema_hydrator(schema_type, normalize_nested)
-    with _HYDRATOR_CACHE_LOCK:
-        existing = _HYDRATOR_CACHE.get(cache_key)
-        if existing is not None:
-            return existing
-        _HYDRATOR_CACHE = _bounded_copy_insert(
-            _HYDRATOR_CACHE,
-            cache_key,
-            compiled,
-            _SCHEMA_CACHE_MAX_SIZE,
-        )
-    return compiled
+    return _HYDRATOR_CACHE.get_or_compute(
+        cache_key,
+        lambda: _compile_schema_hydrator(schema_type, normalize_nested),
+    )
 
 
 def _compile_schema_hydrator(schema_type: Any, normalize_nested: bool) -> _HydratorPair:
@@ -622,13 +590,8 @@ def _has_nested_schema_fields(schema_type: type[Any]) -> bool:
     return False
 
 
-def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
-    """Compile and cache field metadata and batch conversion type for ``schema_type``."""
-    global _MSGSPEC_FIELD_CACHE
-    cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
-    if cached is not None:
-        return cached
-
+def _compute_msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
+    """Compile field metadata and batch conversion type for ``schema_type``."""
     try:
         fields = tuple(
             (field.name, field.encode_name, field.type) for field in msgspec.structs.fields(cast("Any", schema_type))
@@ -647,7 +610,7 @@ def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
     python_names = frozenset(field[0] for field in fields)
     encoded_names = frozenset(field[1] for field in fields)
     list_type: Any = GenericAlias(list, (schema_type,))
-    plan: _MsgspecFieldPlan = (
+    return (
         fields,
         python_names,
         encoded_names,
@@ -656,17 +619,17 @@ def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
         has_nested_struct,
         list_type,
     )
-    with _MSGSPEC_FIELD_CACHE_LOCK:
-        existing = _MSGSPEC_FIELD_CACHE.get(schema_type)
-        if existing is not None:
-            return existing
-        _MSGSPEC_FIELD_CACHE = _bounded_copy_insert(
-            _MSGSPEC_FIELD_CACHE,
-            schema_type,
-            plan,
-            _SCHEMA_CACHE_MAX_SIZE,
-        )
-    return plan
+
+
+def _msgspec_field_plan(schema_type: type[Any]) -> _MsgspecFieldPlan:
+    """Compile and cache field metadata and batch conversion type for ``schema_type``."""
+    cached = _MSGSPEC_FIELD_CACHE.get(schema_type)
+    if cached is not None:
+        return cached
+    return _MSGSPEC_FIELD_CACHE.get_or_compute(
+        schema_type,
+        lambda: _compute_msgspec_field_plan(schema_type),
+    )
 
 
 def _convert_typed_dict(

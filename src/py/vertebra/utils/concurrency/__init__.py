@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         register_loop_backend,
         resolve_loop_backend,
         run_async,
+        running_loop_or_none,
         should_start_eagerly,
         unregister_loop_backend,
     )
@@ -84,6 +85,7 @@ __all__ = (
     "run_",
     "run_async",
     "run_sync",
+    "running_loop_or_none",
     "shield_cleanup",
     "should_start_eagerly",
     "unregister_loop_backend",
@@ -98,6 +100,7 @@ _LOOP_EXPORTS = (
     "register_loop_backend",
     "resolve_loop_backend",
     "run_async",
+    "running_loop_or_none",
     "should_start_eagerly",
     "unregister_loop_backend",
 )

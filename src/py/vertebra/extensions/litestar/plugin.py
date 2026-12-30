@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.extensions.litestar import channels as litestar_channels
+from vertebra.extensions.litestar._bindings import resolve_dynamic_subclass
 from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
@@ -54,31 +55,14 @@ def _resolve_plugin_subclass[T](cls: type[T]) -> type[T]:
         base = getattr(plugins_mod, attr_name, None)
         if isinstance(base, type) and base not in candidates:
             candidates.append(base)
-    missing_bases = tuple(
-        base
-        for base in candidates
-        if base not in cls.__mro__ and not any(other is not base and base in other.__mro__ for other in candidates)
+    return resolve_dynamic_subclass(
+        cls,
+        tuple(candidates),
+        cache=_PLUGIN_SUBCLASS_CACHE,
+        lock=_PLUGIN_SUBCLASS_LOCK,
+        slots_only_if_bases_slotted=True,
+        extra_namespace={"__class__": _OBJECT_CLASS},
     )
-    if not missing_bases:
-        return cls
-    key = (cls, missing_bases)
-    cached = _PLUGIN_SUBCLASS_CACHE.get(key)
-    if cached is not None:
-        return cast("type[T]", cached)
-    with _PLUGIN_SUBCLASS_LOCK:
-        cached = _PLUGIN_SUBCLASS_CACHE.get(key)
-        if cached is not None:
-            return cast("type[T]", cached)
-        namespace: dict[str, Any] = {
-            "__class__": _OBJECT_CLASS,
-            "__module__": cls.__module__,
-            "__qualname__": cls.__qualname__,
-        }
-        if all("__slots__" in base.__dict__ for base in missing_bases):
-            namespace["__slots__"] = ()
-        subcls = type(cls.__name__, (cls, *missing_bases), namespace)
-        _PLUGIN_SUBCLASS_CACHE[key] = subcls
-        return cast("type[T]", subcls)
 
 
 def register_litestar_cli_builder(builder: LitestarCliBuilder) -> None:

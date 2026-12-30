@@ -3,9 +3,7 @@
 import functools
 import inspect
 import math
-import operator
 import re
-import types
 import typing
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -38,7 +36,6 @@ from vertebra.framework.routing.response_cache import (
 )
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.routing.paths import (
-    GLOBAL_PATH_CONVERTERS,
     PARAM_CONVERTERS,
     PARAM_TYPE_RE,
     PathParamConverter,
@@ -46,10 +43,12 @@ from vertebra.server.routing.paths import (
     make_handler_id,
     normalize_path,
     register_path_converter,
+    resolve_path_converter,
     unregister_path_converter,
 )
 from vertebra.server.routing.paths import coerce_path_converter as paths_coerce_path_converter
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.type_guards import substitute_type_params
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
@@ -72,6 +71,7 @@ __all__ = (
     "Router",
     "TypeEncodersInput",
     "WebSocketRouteOptions",
+    "collect_occupied_get_paths",
     "delete",
     "extract_path_params",
     "get",
@@ -402,11 +402,11 @@ class Route(msgspec.Struct, frozen=True):
     ) -> str:
         """Validate and percent-encode a single path parameter value according to its ParamSpec."""
         param_type = spec.param_type
-        custom = spec.converter
-        if custom is None and converters is not None:
-            custom = converters.get(param_type)
-        if custom is None:
-            custom = GLOBAL_PATH_CONVERTERS.get(param_type)
+        custom = resolve_path_converter(
+            param_type,
+            converter=spec.converter,
+            route_converters=converters,
+        )
         if custom is not None:
             return cls._format_custom_param(spec, value, custom)
         if param_type in {"int", "i64", "u64"}:
@@ -1806,9 +1806,7 @@ def compile_path_template(
         if param_type == "path" and index != len(template_segments) - 1:
             msg = "path parameters must be the final segment"
             raise ValueError(msg)
-        resolved_converter = converters.get(param_type) if converters is not None else None
-        if resolved_converter is None:
-            resolved_converter = GLOBAL_PATH_CONVERTERS.get(param_type)
+        resolved_converter = resolve_path_converter(param_type, route_converters=converters)
         if validate_converters and resolved_converter is None and param_type not in _SUPPORTED_PARAM_TYPES:
             msg = f"unsupported param type: {param_type}"
             raise ValueError(msg)
@@ -1920,11 +1918,7 @@ def _param_converter(
 ) -> Callable[[str], Any] | None:
     """Return the converter ``_coerce_param`` applies for ``param_type``, or ``None`` for text."""
     norm_type = param_type.lower()
-    resolved = converter
-    if resolved is None and converters is not None:
-        resolved = converters.get(norm_type)
-    if resolved is None:
-        resolved = GLOBAL_PATH_CONVERTERS.get(norm_type)
+    resolved = resolve_path_converter(norm_type, converter=converter, route_converters=converters)
     if resolved is not None:
         return functools.partial(_invoke_custom_converter, resolved)
     if norm_type in {"str", "string"}:
@@ -2038,11 +2032,7 @@ def coerce_param(
 ) -> Any:
     """Coerce a raw string path segment into the declared param_type."""
     norm_type = param_type.lower()
-    resolved = converter
-    if resolved is None and converters is not None:
-        resolved = converters.get(norm_type)
-    if resolved is None:
-        resolved = GLOBAL_PATH_CONVERTERS.get(norm_type)
+    resolved = resolve_path_converter(norm_type, converter=converter, route_converters=converters)
     if resolved is not None:
         return _invoke_custom_converter(resolved, value)
     if norm_type in {"str", "string", "path"}:
@@ -2107,7 +2097,7 @@ def _resolve_controller_typevar_map(cls: "type[Controller]") -> dict[typing.Type
             type_args = typing.get_args(orig_base)
             child_map: dict[Any, Any] = {}
             for param, arg in zip(type_params, type_args, strict=False):
-                resolved_arg = _substitute_controller_type_params(arg, current_map)
+                resolved_arg = substitute_type_params(arg, current_map)
                 child_map[param] = resolved_arg
                 if resolved_arg is not param and isinstance(param, typing.TypeVar):
                     resolved.setdefault(param, resolved_arg)
@@ -2115,55 +2105,6 @@ def _resolve_controller_typevar_map(cls: "type[Controller]") -> dict[typing.Type
 
     _walk(cls, {})
     return resolved
-
-
-def _substitute_controller_type_params(annotation: Any, mapping: Mapping[Any, Any]) -> Any:
-    """Substitute bound ``TypeVar`` instances inside ``annotation`` while preserving wrappers and metadata."""
-    if not mapping:
-        return annotation
-    try:
-        if annotation in mapping:
-            return mapping[annotation]
-    except TypeError:
-        pass
-
-    origin = typing.get_origin(annotation)
-    if origin is None:
-        return annotation
-
-    args = typing.get_args(annotation)
-    if not args:
-        return annotation
-
-    if origin is Annotated:
-        inner = args[0]
-        new_inner = _substitute_controller_type_params(inner, mapping)
-        if new_inner is inner:
-            return annotation
-        return cast("Any", Annotated)[(new_inner, *args[1:])]
-
-    if origin is typing.Union or origin is types.UnionType:
-        new_args = tuple(_substitute_controller_type_params(arg, mapping) for arg in args)
-        if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
-            return annotation
-        try:
-            return functools.reduce(operator.or_, new_args)
-        except TypeError:
-            return cast("Any", typing.Union)[new_args]
-
-    if len(args) == 2 and isinstance(args[0], list):
-        new_param_types = [_substitute_controller_type_params(arg, mapping) for arg in args[0]]
-        new_return = _substitute_controller_type_params(args[1], mapping)
-        if new_return is args[1] and all(new_p is old_p for new_p, old_p in zip(new_param_types, args[0], strict=True)):
-            return annotation
-        return origin[new_param_types, new_return]
-
-    new_args = tuple(_substitute_controller_type_params(arg, mapping) for arg in args)
-    if all(new_arg is old_arg for new_arg, old_arg in zip(new_args, args, strict=True)):
-        return annotation
-    if len(new_args) == 1:
-        return origin[new_args[0]]
-    return origin[new_args]
 
 
 def _substitute_callable_signature(
@@ -2204,7 +2145,7 @@ def _substitute_callable_signature(
 
         orig_ann = raw_hints.get(param.name, param.annotation)
         if orig_ann is not inspect.Parameter.empty:
-            sub_ann = _substitute_controller_type_params(orig_ann, typevar_map)
+            sub_ann = substitute_type_params(orig_ann, typevar_map)
             if sub_ann is not orig_ann:
                 changed = True
             new_params.append(param.replace(annotation=sub_ann))
@@ -2218,7 +2159,7 @@ def _substitute_callable_signature(
     else:
         orig_ret = raw_hints.get("return", sig.return_annotation)
         if orig_ret is not inspect.Signature.empty:
-            sub_ret = _substitute_controller_type_params(orig_ret, typevar_map)
+            sub_ret = substitute_type_params(orig_ret, typevar_map)
             if sub_ret is not orig_ret:
                 changed = True
             new_annotations["return"] = sub_ret
@@ -2269,5 +2210,24 @@ def _specialize_bound_callable(
     return wrapper
 
 
-if TYPE_CHECKING:
-    _ = compile_path_extractor
+def collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
+    """Collect normalized GET and ANY route paths already present in ``route_handlers``."""
+    occupied: set[str] = set()
+    for item in route_handlers:
+        routes: Sequence[Route] = ()
+        if isinstance(item, Route):
+            routes = (item,)
+        elif isinstance(item, Router):
+            routes = item.routes
+        elif isinstance(item, Controller):
+            routes = type(item).get_routes(item)
+        elif isinstance(item, type) and issubclass(item, Controller):
+            routes = item.get_routes(None)
+        elif callable(item):
+            attached = getattr(item, "__vertebra_routes__", None)
+            if attached:
+                routes = attached
+        for route in routes:
+            if route.method.upper() in {"GET", "ANY"}:
+                occupied.add(normalize_path(route.path))
+    return occupied

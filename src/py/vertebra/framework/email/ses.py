@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from vertebra.framework.email.base import EmailReceipt
 from vertebra.framework.email.providers import HttpTransportClient, RetryableRestTransport
-from vertebra.framework.email.smtp import SMTPEmailTransport
+from vertebra.framework.email.smtp import build_mime_message
 from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -24,7 +24,7 @@ __all__ = ("SESEmailTransport",)
 class SESEmailTransport(RetryableRestTransport):
     """Transactional email transport for AWS SES v2 REST API."""
 
-    __slots__ = ("_endpoint_url", "_smtp_helper")
+    __slots__ = ("_endpoint_url",)
 
     def __init__(
         self,
@@ -36,7 +36,6 @@ class SESEmailTransport(RetryableRestTransport):
         super().__init__(config, "ses", client=client)
         base = (config.api_base_url or f"https://email.{config.aws_region}.amazonaws.com").rstrip("/")
         self._endpoint_url = f"{base}/v2/email/outbound-emails"
-        self._smtp_helper = SMTPEmailTransport(config)
 
     async def send(
         self,
@@ -81,7 +80,7 @@ class SESEmailTransport(RetryableRestTransport):
             payload["EmailTags"] = [{"Name": k, "Value": v} for k, v in message.tags.items()]
 
         if message.attachments or message.headers:
-            mime_msg = self._smtp_helper.build_mime_message(message)
+            mime_msg = build_mime_message(message)
             raw_bytes = mime_msg.as_bytes()
             b64_raw = base64.b64encode(raw_bytes).decode("ascii")
             payload["Content"] = {"Raw": {"Data": b64_raw}}

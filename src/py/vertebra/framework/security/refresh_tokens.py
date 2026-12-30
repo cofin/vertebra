@@ -31,8 +31,7 @@ from vertebra.framework.security.operations import (
     RateLimitUnavailable,
 )
 from vertebra.framework.security.policy import InvalidCredentials, VerificationUnavailable
-from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
-from vertebra.framework.security.revocation import (
+from vertebra.framework.security.primitives import (
     aware_utc,
     encode_b64url,
     is_strict_claim_text,
@@ -40,6 +39,7 @@ from vertebra.framework.security.revocation import (
     new_id,
     utc_now,
 )
+from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.typing import ImproperConfigurationError
 
