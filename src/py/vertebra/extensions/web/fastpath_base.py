@@ -170,9 +170,19 @@ def serialize_buffered_response(
     response: Any,
     *,
     default_status: int = 200,
+    buffered_types: frozenset[type] | None = None,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Serialize an exact-type buffered response without copying its body buffer."""
-    if type(response) not in get_buffered_response_types():
+    types = (
+        buffered_types
+        if buffered_types is not None
+        else (
+            _CACHED_BUFFERED_RESPONSE_TYPES
+            if _CACHED_BUFFERED_RESPONSE_TYPES is not None
+            else get_buffered_response_types()
+        )
+    )
+    if type(response) not in types:
         return None
     if getattr(response, "background", None) is not None:
         return None
@@ -228,10 +238,11 @@ def get_starlette_request_cls() -> Any:
 
 def preseed_request_body(scope: Any, request: Any, body: bytes | None = None) -> None:
     """Pre-populate Starlette ``Request._body`` via C-API ``PyObject_GenericSetAttr`` when available."""
-    preseed_fn = getattr(scope, "preseed_request_body", None)
-    if callable(preseed_fn):
-        preseed_fn(request, body)
-        return
+    if type(scope) is not dict:
+        preseed_fn = getattr(scope, "preseed_request_body", None)
+        if callable(preseed_fn):
+            preseed_fn(request, body)
+            return
     resolved = body if body is not None else b""
     request._body = resolved
 

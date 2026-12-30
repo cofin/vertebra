@@ -1336,6 +1336,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
     ) -> None:
         super().__init__(config=config, native=native)
         self._waiter_lock = threading.Lock()
+        self._has_waiter_queues = False
         self._waiter_queues: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int | None, _PartitionWaitQueue]] = (
             WeakKeyDictionary()
         )
@@ -1673,6 +1674,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
                         if not fut.done():
                             pending_waiters.append((loop, fut))
             self._waiter_queues.clear()
+            self._has_waiter_queues = False
 
         try:
             running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
@@ -1779,6 +1781,7 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
             if loop_queues is None:
                 loop_queues = {}
                 self._waiter_queues[loop] = loop_queues
+                self._has_waiter_queues = True
             queue = loop_queues.get(partition)
             if queue is None:
                 queue = _PartitionWaitQueue()
@@ -1871,6 +1874,8 @@ class AsyncBrokerTransport(_BaseBrokerTransport):
         return None
 
     def _on_slot_freed(self, partition: int | None) -> None:
+        if not self._has_waiter_queues:
+            return
         try:
             running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:

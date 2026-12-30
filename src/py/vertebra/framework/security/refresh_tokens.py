@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkab
 
 import msgspec
 
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.security._refresh_stores import (
     KVRefreshTokenStore,
     MemoryRefreshTokenStore,
@@ -40,7 +41,6 @@ from vertebra.framework.security.revocation import (
     _utc_now,
 )
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
-from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -780,7 +780,7 @@ class TokenPairService:
                 return cleaned
         if self._cookie_config is None:
             return None
-        cookie_value = _find_cookie(
+        cookie_value = find_cookie(
             request.headers.get_all("cookie"),
             self._cookie_config.refresh_cookie_name,
         )

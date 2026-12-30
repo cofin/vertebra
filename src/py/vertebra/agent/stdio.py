@@ -4,7 +4,7 @@ import contextlib
 import io
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
-from typing import Any, Protocol, TextIO, cast
+from typing import Any, Final, Protocol, TextIO, cast
 
 import msgspec
 
@@ -16,6 +16,8 @@ from vertebra.utils.module_loader import ensure_module, import_module, import_op
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 type RequestIdKey = tuple[type[str | int], str | int]
+
+_TRUNCATED: Final[object] = object()
 
 __all__ = (
     "RequestIdKey",
@@ -84,9 +86,15 @@ async def run_agent_stdio(
         return 0
 
     write_fn = stdout if stdout is not None else _default_stdout_writer
-    if len(first_line) > validated_max_bytes:
+    if first_line is _TRUNCATED or not isinstance(first_line, bytes) or len(first_line) > validated_max_bytes:
         await _write_oversized_frame_error(write_fn, validated_max_bytes)
         return 1
+
+    remaining_bytes = (
+        _iter_bytes_lines(source_iter, validated_max_bytes)
+        if stdin is None
+        else cast("AsyncIterator[bytes]", source_iter)
+    )
 
     if is_acp_initialize_frame(first_line):
         if acp_service is None:
@@ -96,7 +104,7 @@ async def run_agent_stdio(
         if acp_stdio is None:
             await _write_unsupported_protocol_error(write_fn, first_line, "ACP")
             return 1
-        chained = _prepend_frame(first_line, source_iter)
+        chained = _prepend_frame(first_line, remaining_bytes)
         return int(
             await acp_stdio.run_acp_stdio_server(
                 acp_service,
@@ -108,7 +116,7 @@ async def run_agent_stdio(
 
     if mcp_service is not None:
         mcp_stdio = import_module("vertebra.agent.mcp.stdio")
-        chained = _prepend_frame(first_line, source_iter)
+        chained = _prepend_frame(first_line, remaining_bytes)
         return int(
             await mcp_stdio.run_stdio_server(
                 mcp_service,
@@ -124,13 +132,15 @@ async def run_agent_stdio(
             package="litestar-mcp",
             install_package="litestar-mcp>=0.22.0",
         )
-        return int(await _run_litestar_mcp_with_first_frame(litestar_stdio, app, first_line, source_iter, stdin))
+        return int(await _run_litestar_mcp_with_first_frame(litestar_stdio, app, first_line, remaining_bytes, stdin))
 
     await _write_unsupported_protocol_error(write_fn, first_line, "MCP")
     return 1
 
 
-async def _iter_input_lines(stdin: AsyncIterable[bytes] | None, max_message_bytes: int) -> AsyncIterator[bytes]:
+async def _iter_input_lines(
+    stdin: AsyncIterable[bytes] | None, max_message_bytes: int
+) -> AsyncIterator[bytes | object]:
     if stdin is not None:
         async for raw_line in stdin:
             yield bytes(raw_line)
@@ -144,9 +154,17 @@ async def _iter_input_lines(stdin: AsyncIterable[bytes] | None, max_message_byte
         if not raw_line and not truncated:
             break
         if truncated:
-            yield b"x" * (max_message_bytes + 1)
+            yield _TRUNCATED
             continue
         yield raw_line
+
+
+async def _iter_bytes_lines(lines: AsyncIterator[bytes | object], max_message_bytes: int) -> AsyncIterator[bytes]:
+    async for item in lines:
+        if item is _TRUNCATED or not isinstance(item, bytes):
+            yield b"x" * (max_message_bytes + 1)
+            continue
+        yield item
 
 
 class _BinaryLineReader(Protocol):
@@ -210,8 +228,10 @@ def _oversized_frame_error_bytes(max_message_bytes: int) -> bytes:
     )
 
 
-async def _read_first_non_empty_line(lines: AsyncIterator[bytes]) -> bytes | None:
+async def _read_first_non_empty_line(lines: AsyncIterator[bytes | object]) -> bytes | object | None:
     async for raw_line in lines:
+        if raw_line is _TRUNCATED or not isinstance(raw_line, bytes):
+            return _TRUNCATED
         stripped = raw_line.strip()
         if stripped:
             return stripped

@@ -35,13 +35,8 @@ from vertebra.framework.params import (
     extract_param_declaration,
 )
 from vertebra.framework.params.request import _lookup_request_content_type
-from vertebra.framework.security import (
-    Guard,
-    Principal,
-    SecurityContext,
-    collect_guard_security_keys,
-)
-from vertebra.utils.module_loader import ensure_module
+from vertebra.framework.security.principal import Guard, Principal, SecurityContext
+from vertebra.utils.module_loader import ensure_module, import_module
 from vertebra.utils.serializers import (
     TypeCodecRegistry,
     decode_grpc_frame,
@@ -204,6 +199,7 @@ class ProcedureRouter:
         "_app_di_context",
         "_dependencies",
         "_di_registry",
+        "_divergence_checked",
         "_guards",
         "_lock",
         "_opt",
@@ -233,6 +229,7 @@ class ProcedureRouter:
         self._owned_app_context: DIContext | None = None
         self._lock: threading.Lock = threading.Lock()
         self._procedures: dict[str, Procedure] = {}
+        self._divergence_checked: dict[tuple[int, int, str], tuple[DIRegistry, DIRegistry]] = {}
         self._registry_cache: dict[
             str,
             tuple[
@@ -285,6 +282,7 @@ class ProcedureRouter:
         with self._lock:
             owned = self._owned_app_context
             self._owned_app_context = None
+            self._divergence_checked = {}
         if owned is not None:
             await owned.aclose()
 
@@ -322,6 +320,7 @@ class ProcedureRouter:
                 for name, proc in self._procedures.items()
             }
             self._registry_cache = {}
+            self._divergence_checked = {}
 
     def query(
         self,
@@ -415,11 +414,27 @@ class ProcedureRouter:
 
         active_app_ctx: DIContext | None
         if provided_app_ctx is not None:
-            check_divergence(
-                (proc_registry, provided_app_ctx.registry),
-                scopes=(provided_app_ctx.scope,),
-                raise_on_divergence=True,
-            )
+            app_registry = provided_app_ctx.registry
+            div_key = (id(proc_registry), id(app_registry), provided_app_ctx.scope)
+            cached_pair = self._divergence_checked.get(div_key)
+            if not (
+                proc_registry.is_frozen
+                and app_registry.is_frozen
+                and cached_pair is not None
+                and cached_pair[0] is proc_registry
+                and cached_pair[1] is app_registry
+            ):
+                check_divergence(
+                    (proc_registry, app_registry),
+                    scopes=(provided_app_ctx.scope,),
+                    raise_on_divergence=True,
+                )
+                if proc_registry.is_frozen and app_registry.is_frozen:
+                    with self._lock:
+                        if div_key not in self._divergence_checked and len(self._divergence_checked) < 64:
+                            next_divergence = dict(self._divergence_checked)
+                            next_divergence[div_key] = (proc_registry, app_registry)
+                            self._divergence_checked = next_divergence
             active_app_ctx = provided_app_ctx
         elif "app" in proc_registry.scopes and any(
             provider.scope == "app" for provider in proc_registry.providers.values()
@@ -633,6 +648,8 @@ class ProcedureRouter:
                 next_cache = dict(self._registry_cache)
                 next_cache.pop(bound.name, None)
                 self._registry_cache = next_cache
+            if self._divergence_checked:
+                self._divergence_checked = {}
         return bound
 
     def _compile_procedure_plan(
@@ -701,6 +718,7 @@ class ProcedureRouter:
 
         for guard in proc.guards:
             if isinstance(guard, Guard):
+                collect_guard_security_keys = import_module("vertebra.framework.security").collect_guard_security_keys
                 for sec_key in collect_guard_security_keys(registry.providers):
                     if sec_key not in di_keys:
                         di_keys.append(sec_key)
@@ -812,6 +830,9 @@ class ProcedureRouter:
                     )
                     continue
                 if inner is SecurityContext or inner is Principal:
+                    collect_guard_security_keys = import_module(
+                        "vertebra.framework.security"
+                    ).collect_guard_security_keys
                     for sec_key in collect_guard_security_keys(registry.providers):
                         if sec_key not in di_keys:
                             di_keys.append(sec_key)

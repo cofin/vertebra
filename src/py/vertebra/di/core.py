@@ -480,6 +480,7 @@ class Provider:
         self.signature: inspect.Signature | None = signature
         self._resolved: bool = False
         self.is_seed: bool = False
+        self._cached_hints: dict[str, Any] | None = None
 
         if fn is None:
             if key is None:
@@ -522,7 +523,16 @@ class Provider:
         self.is_generator = self._form is _CallableForm.GENERATOR
         self.is_async_generator = self._form is _CallableForm.ASYNC_GENERATOR
         self.is_async = self._form in (_CallableForm.ASYNC, _CallableForm.ASYNC_GENERATOR)
-        self.return_type = return_type if return_type is not None else self._infer_return_class(fn)
+        if return_type is not None:
+            self.return_type = return_type
+        else:
+            unwrapped = _unwrap_partial(fn)
+            if isinstance(unwrapped, type):
+                self.return_type = unwrapped
+            else:
+                hints, resolved = _get_type_hints_with_status(_resolve_callable_target(fn), strict=False)
+                self._cached_hints = hints if resolved else None
+                self.return_type = self._infer_return_class(fn, hints=hints)
 
         functools.update_wrapper(self, fn, updated=())
         with contextlib.suppress(AttributeError):
@@ -599,6 +609,7 @@ class Provider:
             self.fn,
             strict=True,
             signature=active_sig,
+            hints=self._cached_hints,
         )
         if active_sig is not None:
             self.signature = active_sig
@@ -685,8 +696,12 @@ class Provider:
         """Read the resolved return annotation of ``self.fn`` without evaluating arbitrary expressions."""
         if self.fn is None:
             return inspect.Parameter.empty
-        target = _resolve_callable_target(self.fn)
-        hints = _get_type_hints_safe(target, strict=False)
+        hints = self._cached_hints
+        if hints is None:
+            target = _resolve_callable_target(self.fn)
+            hints, resolved = _get_type_hints_with_status(target, strict=False)
+            if resolved:
+                self._cached_hints = hints
         if "return" in hints:
             return hints["return"]
         try:
@@ -696,14 +711,15 @@ class Provider:
         return sig.return_annotation
 
     @staticmethod
-    def _infer_return_class(fn: Callable[..., Any]) -> type[Any] | None:
+    def _infer_return_class(fn: Callable[..., Any], *, hints: Mapping[str, Any] | None = None) -> type[Any] | None:
         """Return a concrete class annotation produced by ``fn`` when trivially available."""
         target_unwrapped = _unwrap_partial(fn)
         if isinstance(target_unwrapped, type):
             return target_unwrapped
-        target = _resolve_callable_target(fn)
-        hints = _get_type_hints_safe(target, strict=False)
-        ret = hints.get("return", inspect.Parameter.empty)
+        resolved_hints = (
+            hints if hints is not None else _get_type_hints_safe(_resolve_callable_target(fn), strict=False)
+        )
+        ret = resolved_hints.get("return", inspect.Parameter.empty)
         if ret is inspect.Parameter.empty or ret is None or ret is type(None) or ret is Any:
             return None
         base_ret, _, _ = extract_dependency_marker(ret)
@@ -1215,9 +1231,10 @@ def _injection_parameters_from_fn(
     *,
     strict: bool,
     signature: inspect.Signature | None = None,
+    hints: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[InjectionParameter, ...], tuple[str, ...], tuple[RequestParameter, ...]]:
     """Extract dependency parameters, non-DI parameter names, and request parameters from ``fn``."""
-    bindings = inspect_callable_bindings(fn, signature=signature)
+    bindings = inspect_callable_bindings(fn, signature=signature, hints=hints)
     dependencies: list[InjectionParameter] = []
     non_di: list[str] = []
     request_parameters: list[RequestParameter] = []
@@ -1450,18 +1467,23 @@ def _build_binding(
     )
 
 
-def _get_type_hints_safe(target: Any, *, strict: bool) -> dict[str, Any]:
-    """Resolve type hints using standard globals and closure nonlocals without stack walks or eval."""
+def _get_type_hints_with_status(target: Any, *, strict: bool) -> tuple[dict[str, Any], bool]:
+    """Resolve type hints and report whether full evaluation succeeded without raw fallback."""
     unwrapped = inspect.unwrap(target)
     globalns = dict(getattr(unwrapped, "__globals__", {}) or {})
     localns = dict(globalns)
     with contextlib.suppress(TypeError, ValueError):
         localns.update(inspect.getclosurevars(unwrapped).nonlocals)
     try:
-        return typing.get_type_hints(unwrapped, globalns=globalns, localns=localns, include_extras=True)
+        return typing.get_type_hints(unwrapped, globalns=globalns, localns=localns, include_extras=True), True
     except (NameError, TypeError, AttributeError, ValueError, SyntaxError, KeyError) as exc:
         if strict:
             msg = f"Cannot resolve type annotations for {_describe_callable(target)}: {exc}"
             raise DIRegistrationError(msg) from exc
         raw = getattr(unwrapped, "__annotations__", getattr(target, "__annotations__", None))
-        return dict(raw) if isinstance(raw, Mapping) else {}
+        return (dict(raw) if isinstance(raw, Mapping) else {}), False
+
+
+def _get_type_hints_safe(target: Any, *, strict: bool) -> dict[str, Any]:
+    """Resolve type hints using standard globals and closure nonlocals without stack walks or eval."""
+    return _get_type_hints_with_status(target, strict=strict)[0]

@@ -36,6 +36,16 @@ from vertebra.utils.serializers import encode_json
 
 __all__ = ("AzureOpenAIProvider", "OpenAIProvider", "OpenAIReasoning")
 
+_RESPONSES_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=True,
+    supports_thinking=True,
+    supports_prompt_caching=True,
+    supported_service_tiers=("standard", "flex", "priority"),
+)
+
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
 _RESPONSES_SERVICE_TIERS: dict[str, str] = {
     "standard": "default",
@@ -105,15 +115,7 @@ class OpenAIProvider(BatchStreamMixin):
     @property
     def capabilities(self) -> ModelCapabilities:
         """Return declared wire and runtime capabilities for this Responses provider."""
-        return ModelCapabilities(
-            supports_streaming=True,
-            supports_tools=True,
-            supports_multimodal=True,
-            supports_structured_output=True,
-            supports_thinking=True,
-            supports_prompt_caching=True,
-            supported_service_tiers=("standard", "flex", "priority"),
-        )
+        return _RESPONSES_CAPABILITIES
 
     async def stream_chat_batches(
         self,

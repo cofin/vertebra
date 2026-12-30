@@ -192,7 +192,8 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
         if scope_type != "http":
             return None
 
-        method = str(scope.get("method", "GET")).upper()
+        raw_method = scope.get("method", "GET")
+        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:

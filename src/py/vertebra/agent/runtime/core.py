@@ -869,18 +869,21 @@ class AgentRuntime:
             else cast("Any", start_batches)(messages, tools, instruction, **call_kwargs)
         )
         accept = self._accept_model_delta
+        recorded_first_chunk = "time_to_first_chunk_seconds" in observation
         try:
             if start_batches is None:
                 async for delta in stream:
-                    if "time_to_first_chunk_seconds" not in observation:
+                    if not recorded_first_chunk:
                         observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
+                        recorded_first_chunk = True
                     accept(delta, attempt, observation, on_delta)
                     if relay is not None and relay.congested:
                         await relay.wait_drained()
             else:
                 async for batch in stream:
-                    if batch and "time_to_first_chunk_seconds" not in observation:
+                    if batch and not recorded_first_chunk:
                         observation["time_to_first_chunk_seconds"] = time.perf_counter() - start
+                        recorded_first_chunk = True
                     for delta in batch:
                         accept(delta, attempt, observation, on_delta)
                     if relay is not None and relay.congested:

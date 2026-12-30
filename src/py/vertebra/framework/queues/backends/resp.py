@@ -253,6 +253,11 @@ class _AckCleanupCapable(Protocol):
 
 
 @runtime_checkable
+class _PipelineCommandsCapable(Protocol):
+    async def pipeline_commands(self, commands: Sequence[list[str]]) -> list[Any] | None: ...
+
+
+@runtime_checkable
 class _PipelineCapable(Protocol):
     def pipeline(self) -> Any: ...
 
@@ -681,22 +686,69 @@ class RESPStreamQueueBackend:
         touched: set[str] = set()
         missed: set[str] = set()
         cancel_requested: set[str] = set()
-        for tid in task_ids:
-            raw_marker = await self._client.get(self._cancel_key(tid))
-            marker_str = (
-                (raw_marker.decode("utf-8") if isinstance(raw_marker, bytes) else str(raw_marker))
-                if raw_marker is not None
-                else ""
-            )
-            is_cancelled = bool(marker_str and marker_str != "0")
-            loc = locations.get(tid)
-            if loc is not None and await self._xclaim_pel_entry(loc[0], consumer_group, loc[1]):
-                touched.add(tid)
-            else:
-                self._forget_entry(tid)
-                missed.add(tid)
-            if is_cancelled:
-                cancel_requested.add(tid)
+        pipelined_results: list[Any] | None = None
+        if len(task_ids) > 1:
+            commands: list[list[str]] = []
+            for tid in task_ids:
+                commands.append(["GET", self._cancel_key(tid)])
+                loc = locations.get(tid)
+                if loc is not None:
+                    commands.append(["XCLAIM", loc[0], consumer_group, self._claim_id, "0", loc[1], "JUSTID"])
+            if isinstance(self._client, _PipelineCommandsCapable):
+                raw_results = await self._client.pipeline_commands(commands)
+                if isinstance(raw_results, list | tuple) and len(raw_results) == len(commands):
+                    pipelined_results = list(raw_results)
+            elif isinstance(self._client, _PipelineCapable):
+                pipe = self._client.pipeline()
+                if isinstance(pipe, _CommandResultsPipeline):
+                    for command in commands:
+                        pipe.execute_command(command)
+                    raw_results = await pipe.results()
+                    if isinstance(raw_results, list | tuple) and len(raw_results) == len(commands):
+                        pipelined_results = list(raw_results)
+
+        if pipelined_results is not None:
+            cursor = 0
+            for tid in task_ids:
+                raw_marker = pipelined_results[cursor] if cursor < len(pipelined_results) else None
+                cursor += 1
+                marker_str = (
+                    (raw_marker.decode("utf-8") if isinstance(raw_marker, bytes) else str(raw_marker))
+                    if raw_marker is not None
+                    else ""
+                )
+                is_cancelled = bool(marker_str and marker_str != "0")
+                loc = locations.get(tid)
+                if loc is not None:
+                    claimed = pipelined_results[cursor] if cursor < len(pipelined_results) else None
+                    cursor += 1
+                    if claimed:
+                        touched.add(tid)
+                    else:
+                        self._forget_entry(tid)
+                        missed.add(tid)
+                else:
+                    self._forget_entry(tid)
+                    missed.add(tid)
+                if is_cancelled:
+                    cancel_requested.add(tid)
+        else:
+            for tid in task_ids:
+                raw_marker = await self._client.get(self._cancel_key(tid))
+                marker_str = (
+                    (raw_marker.decode("utf-8") if isinstance(raw_marker, bytes) else str(raw_marker))
+                    if raw_marker is not None
+                    else ""
+                )
+                is_cancelled = bool(marker_str and marker_str != "0")
+                loc = locations.get(tid)
+                if loc is not None and await self._xclaim_pel_entry(loc[0], consumer_group, loc[1]):
+                    touched.add(tid)
+                else:
+                    self._forget_entry(tid)
+                    missed.add(tid)
+                if is_cancelled:
+                    cancel_requested.add(tid)
         return QueueHeartbeatResult(
             touched_job_ids=frozenset(touched),
             missed_job_ids=frozenset(missed),
@@ -1803,6 +1855,21 @@ class _BaseAsyncRESPStreamAdapter:
         pipe.execute_command(["XDEL", stream, entry_id])
         pipe.execute_command(["DEL", cancel_key])
         await pipe.results()
+
+    async def pipeline_commands(self, commands: Sequence[list[str]]) -> list[Any] | None:
+        """Execute ``commands`` in a single pipelined round trip and return raw replies."""
+        if not commands:
+            return []
+        pipe = self._client.pipeline()
+        if self._AS_PAIRS:
+            for command in commands:
+                pipe.execute_command(*command)
+            raw = await pipe.execute()
+        else:
+            for command in commands:
+                pipe.execute_command(command)
+            raw = await pipe.results()
+        return list(raw) if isinstance(raw, list | tuple) else None
 
     async def xclaim(
         self,

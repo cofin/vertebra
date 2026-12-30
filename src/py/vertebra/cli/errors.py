@@ -5,7 +5,7 @@ from typing import NoReturn
 import click
 
 from vertebra.cli.theme import Console, console
-from vertebra.supervisor.integration import EXIT_STARTUP_FAILURE
+from vertebra.supervisor import EXIT_STARTUP_FAILURE
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError, VertebraError
 
 __all__ = (

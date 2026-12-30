@@ -14,6 +14,7 @@ import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.di import Dependency, Provider, TypeDependency
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException, TooManyRequestsException
 from vertebra.framework.plugins import InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.security.config import (
@@ -83,7 +84,6 @@ from vertebra.framework.security.rate_limit import RateLimitGuard, RateLimitStor
 from vertebra.framework.security.revocation import AccessTokenRevocationStore, SecurityEpochStore
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
 from vertebra.framework.security.surface import (
-    _find_cookie,
     _forwarded_hop,
     _matches_excluded_path,
     _normalize_exclude_patterns,
@@ -1018,7 +1018,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             return None
         session_cookie = self._session_cookie_for(getattr(request, "app", None))
         if session_cookie is not None:
-            cookie_sid = _find_cookie(request.headers.get_all("cookie"), session_cookie)
+            cookie_sid = find_cookie(request.headers.get_all("cookie"), session_cookie)
             if isinstance(cookie_sid, str) and cookie_sid:
                 return cookie_sid
         return None
@@ -1188,7 +1188,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         cookie_name = config.cookie_name
         verify_tokens = middleware.verify_tokens
         matches_excluded = _matches_excluded_path
-        find_cookie = _find_cookie
+        resolve_cookie = find_cookie
         plan_lookup = self._plan_for_request
         can_exempt = self._can_exempt_header_csrf
         parse_cookie_names = _parse_cookie_names
@@ -1199,22 +1199,28 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
             if request is None or request.method.upper() in safe_methods:
                 return True
             plan = plan_lookup(request)
+            headers = request.headers
+            cookie_lines: list[str] | None = None
             if plan is None:
                 if matches_excluded(request.path, exclude_patterns):
                     return True
             else:
                 if not plan.csrf_required:
                     return True
-                if plan.csrf_exempt_header_credentials and can_exempt(request):
-                    return True
+                if plan.csrf_exempt_header_credentials:
+                    cookie_lines = headers.get_all("cookie")
+                    if can_exempt(request, cookie_lines=cookie_lines):
+                        return True
                 if plan.csrf_exempt_cookieless:
-                    cookie_lines = request.headers.get_all("cookie")
+                    if cookie_lines is None:
+                        cookie_lines = headers.get_all("cookie")
                     if len(cookie_lines) <= 1 and not has_security_cookie(
                         parse_cookie_names(cookie_lines), getattr(request, "app", None)
                     ):
                         return True
-            headers = request.headers
-            cookie_token = find_cookie(headers.get_all("cookie"), cookie_name)
+            if cookie_lines is None:
+                cookie_lines = headers.get_all("cookie")
+            cookie_token = resolve_cookie(cookie_lines, cookie_name)
             if not verify_tokens(headers.get(header_name), cookie_token, binding=resolve_binding(request)):
                 raise PermissionDeniedError("CSRF token missing or invalid")
             return True
@@ -1222,7 +1228,7 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         cast("Any", enforce_csrf).__vertebra_internal_security_guard__ = True
         return enforce_csrf
 
-    def _can_exempt_header_csrf(self, request: Request) -> bool:
+    def _can_exempt_header_csrf(self, request: Request, *, cookie_lines: list[str] | None = None) -> bool:
         """Enforce all 5 runtime invariants for ``csrf_exempt_header_credentials``."""
         ctx = request.state.get(_SECURITY_CONTEXT_STATE_KEY)
         if not isinstance(ctx, SecurityContext) or not ctx.is_authenticated or not ctx.evidence:
@@ -1231,11 +1237,11 @@ class SecurityPlugin(InitPlugin, ReceiveRoutePlugin):
         if bool(request.state.get("session")):
             return False
 
-        cookie_lines = request.headers.get_all("cookie")
-        if len(cookie_lines) > 1:
+        resolved_cookie_lines = request.headers.get_all("cookie") if cookie_lines is None else cookie_lines
+        if len(resolved_cookie_lines) > 1:
             return False
 
-        present_cookies = _parse_cookie_names(cookie_lines)
+        present_cookies = _parse_cookie_names(resolved_cookie_lines)
         if self._request_has_any_security_cookie(present_cookies, getattr(request, "app", None)):
             return False
 

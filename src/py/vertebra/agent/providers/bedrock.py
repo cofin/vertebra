@@ -39,6 +39,16 @@ from vertebra.utils.module_loader import import_optional
 
 __all__ = ("AWSCredentials", "BedrockProvider")
 
+_BEDROCK_CAPABILITIES = ModelCapabilities(
+    supports_streaming=True,
+    supports_tools=True,
+    supports_multimodal=True,
+    supports_structured_output=False,
+    supports_thinking=True,
+    supports_prompt_caching=True,
+    supported_service_tiers=("standard",),
+)
+
 _BEDROCK_IMAGE_FORMATS: dict[str, str] = {
     "png": "png",
     "jpeg": "jpeg",
@@ -167,15 +177,7 @@ class BedrockProvider(BatchStreamMixin):
     @property
     def capabilities(self) -> ModelCapabilities:
         """Return declared wire and runtime capabilities for this Bedrock provider."""
-        return ModelCapabilities(
-            supports_streaming=True,
-            supports_tools=True,
-            supports_multimodal=True,
-            supports_structured_output=False,
-            supports_thinking=True,
-            supports_prompt_caching=True,
-            supported_service_tiers=("standard",),
-        )
+        return _BEDROCK_CAPABILITIES
 
     async def stream_chat_batches(
         self,

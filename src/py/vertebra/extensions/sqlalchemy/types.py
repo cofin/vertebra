@@ -16,6 +16,7 @@ from sqlalchemy.sql.visitors import InternalTraversal
 from sqlalchemy.types import JSON, TypeDecorator, UserDefinedType
 
 from vertebra import _vertebra
+from vertebra.utils._weak_cache import WeakIdentityCache
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
@@ -101,6 +102,25 @@ class _VectorComparator(UserDefinedType.Comparator[Any]):
 
 
 _SLOTTED_VECTOR_ATTRS: tuple[str, ...] = ("dimensions", "column_name", "precision", "binary_format")
+_ADAPT_ATTRS_CACHE: WeakIdentityCache[str, tuple[str, ...]] = WeakIdentityCache()
+
+
+def _accepted_vector_adapt_attrs(cls: type[Any]) -> tuple[str, ...]:
+    """Return and cache the subset of ``_SLOTTED_VECTOR_ATTRS`` accepted by ``cls.__init__``."""
+    cached = _ADAPT_ATTRS_CACHE.get(cls, "")
+    if cached is not None:
+        return cached
+    init_fn = getattr(cls, "__init__", object.__init__)
+    if init_fn is object.__init__:
+        accepted: tuple[str, ...] = ()
+    else:
+        params = inspect.signature(init_fn).parameters
+        accepts_varkw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        accepted = (
+            _SLOTTED_VECTOR_ATTRS if accepts_varkw else tuple(attr for attr in _SLOTTED_VECTOR_ATTRS if attr in params)
+        )
+    _ADAPT_ATTRS_CACHE.set(cls, "", accepted)
+    return accepted
 
 
 class _SlottedVectorType(UserDefinedType[Any]):
@@ -134,19 +154,14 @@ class _SlottedVectorType(UserDefinedType[Any]):
     def adapt(self, cls: type[Any], **kw: Any) -> Any:
         """Instantiate ``cls`` with slotted vector attributes merged with ``kw``."""
         adapted_kw: dict[str, Any] = {}
-        init_fn = getattr(cls, "__init__", object.__init__)
-        if init_fn is not object.__init__:
-            params = inspect.signature(init_fn).parameters
-            accepts_varkw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
-            for attr in _SLOTTED_VECTOR_ATTRS:
-                if attr in kw or not hasattr(self, attr):
-                    continue
-                if attr == "dimensions" and "dim" in kw:
-                    continue
-                if attr == "precision" and "storage_format" in kw:
-                    continue
-                if accepts_varkw or attr in params:
-                    adapted_kw[attr] = getattr(self, attr)
+        for attr in _accepted_vector_adapt_attrs(cls):
+            if attr in kw or not hasattr(self, attr):
+                continue
+            if attr == "dimensions" and "dim" in kw:
+                continue
+            if attr == "precision" and "storage_format" in kw:
+                continue
+            adapted_kw[attr] = getattr(self, attr)
         adapted_kw.update(kw)
         typ = cls(**adapted_kw)
         typ._variant_mapping = self._variant_mapping
@@ -421,6 +436,25 @@ class BigQueryGeography(UserDefinedType[Any]):
         return _coerce_geography_wkt
 
 
+def _structured_json_bind(value: Any) -> Any:
+    if value is None or isinstance(value, bytes):
+        return value
+    return encode_json(value)
+
+
+def _structured_json_result(value: Any) -> Any:
+    if value is None or isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if raw.startswith(b"\x01"):
+            raw = raw[1:]
+        return decode_json(raw)
+    if isinstance(value, str):
+        return decode_json(value)
+    return value
+
+
 class StructuredJSON(TypeDecorator[Any]):
     """Cross-database JSON/JSONB column type serialized through centralized msgspec encode/decode."""
 
@@ -446,7 +480,9 @@ class StructuredJSON(TypeDecorator[Any]):
         return dialect.type_descriptor(JSON())
 
     def bind_processor(self, dialect: "Dialect | Any") -> Any:
-        """Return a processor calling process_bind_param without double-encoding via sqltypes.JSON."""
+        """Return a module-level processor encoding values without double-encoding via sqltypes.JSON."""
+        if type(self).process_bind_param is StructuredJSON.process_bind_param:
+            return _structured_json_bind
 
         def _process(value: Any) -> Any:
             return self.process_bind_param(value, dialect)
@@ -454,8 +490,10 @@ class StructuredJSON(TypeDecorator[Any]):
         return _process
 
     def result_processor(self, dialect: "Dialect | Any", coltype: Any) -> Any:
-        """Return a processor calling process_result_value directly on DBAPI results."""
+        """Return a module-level processor decoding JSON DBAPI results directly."""
         _ = coltype
+        if type(self).process_result_value is StructuredJSON.process_result_value:
+            return _structured_json_result
 
         def _process(value: Any) -> Any:
             return self.process_result_value(value, dialect)
@@ -465,23 +503,12 @@ class StructuredJSON(TypeDecorator[Any]):
     def process_bind_param(self, value: Any, dialect: "Dialect | Any") -> Any:
         """Encode Python values including str to JSON strings using encode_json."""
         _ = dialect
-        if value is None or isinstance(value, bytes):
-            return value
-        return encode_json(value)
+        return _structured_json_bind(value)
 
     def process_result_value(self, value: Any, dialect: "Dialect | Any") -> Any:
         """Decode database JSON payloads into Python objects using decode_json."""
         _ = dialect
-        if value is None or isinstance(value, (dict, list)):
-            return value
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            raw = bytes(value)
-            if raw.startswith(b"\x01"):
-                raw = raw[1:]
-            return decode_json(raw)
-        if isinstance(value, str):
-            return decode_json(value)
-        return value
+        return _structured_json_result(value)
 
     def get_col_spec(self, dialect_name: str = "postgresql", **kw: Any) -> str:
         """Render the DDL column type specification for dialect inspection."""

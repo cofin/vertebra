@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import msgspec
 
-from vertebra.agent.core.identity import IdentityRequest
+import vertebra.agent.core.identity as identity_module
 from vertebra.utils.validation import FrozenDict
 
 if TYPE_CHECKING:
@@ -295,7 +295,8 @@ class AgentContext:
         identity = CallerIdentity()
         if identity_source is not None:
             identity = (
-                identity_source.resolve(IdentityRequest(headers=lowered, peer=peer, raw_path=raw_path)) or identity
+                identity_source.resolve(identity_module.IdentityRequest(headers=lowered, peer=peer, raw_path=raw_path))
+                or identity
             )
         user_id = CallerIdentity._non_blank(identity.user_id)
         email = CallerIdentity._non_blank(identity.email)

@@ -49,12 +49,12 @@ def compile_middleware_chain(
 def _wrap_middleware(middleware: MiddlewareCallable, call_next: NextHandler) -> NextHandler:
     if is_coroutine_callable(middleware):
 
-        async def _invoke_async(
+        def _invoke_async(
             request: "Request",
             _mw: Any = middleware,
             _next: NextHandler = call_next,
-        ) -> "Response":
-            return cast("Response", await _mw(request, _next))
+        ) -> "Awaitable[Response]":
+            return cast("Awaitable[Response]", _mw(request, _next))
 
         return _invoke_async
 

@@ -6,7 +6,7 @@ title: "Step 4: Runtime Hot-Path Optimizations (Target: >= 20% Python-Bound Spee
 description: "`di/_context.py:1346`: replace per-invocation `ThreadPoolExecutor(max_workers=1)` with a bounded pool of reusable single-thread affinity workers (checked out per generator lifetime and returned on exit) to remove OS thread creation overhead while preserving same-thread affinity for `sqlite3` and thread-local sessions."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -68,12 +68,13 @@ generated:
   by: agent:bb-planner
   at: 2026-12-30T02:28:31Z
 created_at: 2026-12-30T02:28:31Z
-commit: null
+commit: 4adb13c80
 tags: [feature]
 sources:
   - id: plan-artifact
     resource: artifact://implementation_plan.md
     title: "Source implementation plan"
+completed_at: 2026-12-30T04:04:30Z
 ---
 
 # Step 4: Runtime Hot-Path Optimizations (Target: >= 20% Python-Bound Speedup)

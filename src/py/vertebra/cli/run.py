@@ -8,17 +8,12 @@ import sys
 import tomllib
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 import click
 import msgspec
 
-from vertebra.agent.bots import BotAdapter, BotError
-from vertebra.agent.services import AgentServices
-from vertebra.agent.stdio import run_agent_stdio
 from vertebra.build import BuildConfig
-from vertebra.cli import workers as cli_workers_mod
-from vertebra.cli.ai import adapter_dev_loop_supported, flatten_exception_leaves, run_bot_dev_loops
 from vertebra.cli.banner import StartupSummary, inspect_app_summary, render_banner
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE, CLIError
 from vertebra.cli.launch import (
@@ -53,7 +48,11 @@ from vertebra.telemetry.logging_setup import configure_logging
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import run_async, run_sync, shield_cleanup
 from vertebra.utils.config_tools import get_env
+from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import decode_json
+
+if TYPE_CHECKING:
+    from vertebra.agent.bots import BotAdapter
 
 __all__ = (
     "build_startup_summary",
@@ -350,10 +349,12 @@ def run(
                     exit_code=EXIT_CONFIG_ERROR,
                 ) from exc
         sys.exit(
-            cli_workers_mod.execute_worker_cli(
-                resolved_app,
-                oneshot_job=oneshot_job,
-                payload=parsed_payload,
+            int(
+                import_module("vertebra.cli.workers").execute_worker_cli(
+                    resolved_app,
+                    oneshot_job=oneshot_job,
+                    payload=parsed_payload,
+                )
             )
         )
 
@@ -389,7 +390,7 @@ def run(
                 summary=worker_summary,
                 log_level=effective_log_level,
             )
-        worker_exit = cli_workers_mod.execute_worker_cli(
+        worker_exit = import_module("vertebra.cli.workers").execute_worker_cli(
             resolved_app,
             queues=queues_str,
             concurrency=concurrency_str,
@@ -745,7 +746,8 @@ async def _run_app_bots_only(app: Any, app_path: str, platforms: tuple[str, ...]
         if callable(startup_fn):
             await cast("Awaitable[Any]", startup_fn())
             started = True
-        services = AgentServices.from_app(app)
+        ai_helpers = import_module("vertebra.cli.ai._helpers")
+        services = import_module("vertebra.agent.services").AgentServices.from_app(app)
         if services is None or not services.bots:
             raise CLIError(
                 f"Application {app_path!r} does not expose any configured chat bots.",
@@ -765,7 +767,7 @@ async def _run_app_bots_only(app: Any, app_path: str, platforms: tuple[str, ...]
             )
         runnable: list[BotAdapter] = []
         for adapter in selected:
-            if adapter_dev_loop_supported(adapter):
+            if ai_helpers.adapter_dev_loop_supported(adapter):
                 runnable.append(adapter)
             else:
                 console.warning(
@@ -780,7 +782,7 @@ async def _run_app_bots_only(app: Any, app_path: str, platforms: tuple[str, ...]
             )
         platforms_label = ", ".join(adapter.platform for adapter in runnable)
         console.info(f"Starting bot loop for: {platforms_label}")
-        await run_bot_dev_loops(runnable, services.bot_router)
+        await ai_helpers.run_bot_dev_loops(runnable, services.bot_router)
     finally:
         if prev_bot_loops is None:
             os.environ.pop("VERTEBRA_BOT_LOOPS", None)
@@ -796,14 +798,16 @@ def _run_bots_session(app_path: str, holder: list[Any], platforms: tuple[str, ..
             f"Failed to load application {app_path!r}.",
             exit_code=EXIT_CONFIG_ERROR,
         )
+    bot_error_cls: type[BaseException] = import_module("vertebra.agent.bots").BotError
+    ai_helpers = import_module("vertebra.cli.ai._helpers")
     try:
         run_async(_run_app_bots_only(holder[0], app_path, platforms))
     except* KeyboardInterrupt:
         console.info("Bot loop stopped.")
     except* CLIError as cli_exc_group:
-        raise flatten_exception_leaves(cli_exc_group)[0] from None
-    except* (BotError, MissingDependencyError, NotImplementedError, ValueError, RuntimeError, OSError) as exc_grp:
-        leaves = flatten_exception_leaves(exc_grp)
+        raise ai_helpers.flatten_exception_leaves(cli_exc_group)[0] from None
+    except* (bot_error_cls, MissingDependencyError, NotImplementedError, ValueError, RuntimeError, OSError) as exc_grp:
+        leaves = ai_helpers.flatten_exception_leaves(exc_grp)
         detail = "; ".join(str(exc) for exc in leaves)
         raise CLIError(f"Bot loop failed: {detail}", exit_code=EXIT_STARTUP_FAILURE) from leaves[0]
 
@@ -874,7 +878,8 @@ def _run_stdio_session(app_path: str, stdio_holder: list[Any], stdout_writer: An
             exit_code=EXIT_CONFIG_ERROR,
         )
     try:
-        return run_async(run_agent_stdio(stdio_holder[0], stdout=stdout_writer))
+        run_agent_stdio = import_module("vertebra.agent.stdio").run_agent_stdio
+        return int(run_async(run_agent_stdio(stdio_holder[0], stdout=stdout_writer)))
     except ImproperConfigurationError as exc:
         raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
 

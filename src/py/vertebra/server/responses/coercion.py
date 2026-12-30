@@ -50,7 +50,6 @@ from vertebra.server.responses.background import (
     _set_status_box,
 )
 from vertebra.server.responses.media import (
-    _DEFAULT_CONTENT_TYPE,
     _DEFAULT_JSON_ENCODE,
     _DIRECT_SUBMIT_TYPES,
     _JSON_CONTENT_TYPE_COMPACT,
@@ -61,6 +60,7 @@ from vertebra.server.responses.media import (
     _apply_content_type,
     _is_background_response,
     _is_potential_special_return,
+    _is_streaming_storage_response,
     _normalize_header_pairs,
     _to_str_header_pairs,
 )
@@ -76,8 +76,8 @@ from vertebra.server.responses.streaming import (
     _make_special_middleware_sentinel,
     _merge_special_response_headers,
 )
+from vertebra.server.routing.compiled import is_loaded_subclass
 from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.serializers import encode_json_bytes_with_encoders
@@ -160,7 +160,11 @@ def _compute_return_kind(raw_type: type[Any]) -> int:
         return _RETURN_KIND_STR
     if issubclass(raw_type, Response):
         return _RETURN_KIND_RESPONSE
-    if issubclass(raw_type, _DIRECT_SUBMIT_TYPES):
+    if (
+        issubclass(raw_type, _DIRECT_SUBMIT_TYPES)
+        or is_loaded_subclass(raw_type, "vertebra.db.arrow", "ArrowCursor")
+        or is_loaded_subclass(raw_type, "vertebra.storage.streaming", "StreamingStorageResponse")
+    ):
         return _RETURN_KIND_DIRECT_SUBMIT
     return _RETURN_KIND_OTHER
 
@@ -285,12 +289,19 @@ def _dispatch_sync_native_result(
         if raw_batch:
             submit_batch(raw_batch)
             raw_batch.clear()
-        status_box = [_direct_submit_status(raw, status)]
-        direct_complete = (
-            functools.partial(_notify_direct_submit_from_box, effective_ctx, request, status_box)
-            if effective_ctx.before_send
-            else None
-        )
+        if effective_ctx.before_send:
+            status_box = [_direct_submit_status(raw, status)]
+            direct_complete: Callable[[], None] | None = functools.partial(
+                _notify_direct_submit_from_box, effective_ctx, request, status_box
+            )
+            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            before_send_ctx: ExceptionDispatchContext | None = effective_ctx
+            hook_request: Request | None = request
+        else:
+            direct_complete = None
+            on_status = None
+            before_send_ctx = None
+            hook_request = None
         _submit_coerced(
             raw,
             req_id,
@@ -300,9 +311,9 @@ def _dispatch_sync_native_result(
             type_encoders=effective_ctx.type_encoders,
             scheduler=scheduler,
             on_complete=direct_complete,
-            before_send_ctx=effective_ctx if effective_ctx.before_send else None,
-            request=request if effective_ctx.before_send else None,
-            on_status=functools.partial(_set_status_box, status_box),
+            before_send_ctx=before_send_ctx,
+            request=hook_request,
+            on_status=on_status,
         )
         return
     body = content_type.encode_body(raw, effective_ctx.type_encoders)
@@ -634,7 +645,7 @@ def _direct_submit_status(raw: Any, default_status: int) -> int:
             if isinstance(body, bytes | bytearray | memoryview | str | TopicSubscription) or _is_stream_body(body):
                 return raw[0]
         return default_status
-    if isinstance(raw, StreamingStorageResponse):
+    if _is_streaming_storage_response(raw):
         return raw.effective_status
     if isinstance(raw, msgspec.Struct):
         if getattr(type(raw), "to_fastpath_tuple", None) is not None:
@@ -734,20 +745,29 @@ async def _submit_background_response_async(
         active_submit(await _run_before_send_async(response, resolved_target, ctx))
     elif raw.headers is None and not isinstance(raw.content, Response) and _is_potential_special_return(raw.content):
         resolved_target = err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
-        status_box = [_direct_submit_status(raw.content, effective_status)]
+        if ctx.before_send:
+            status_box = [_direct_submit_status(raw.content, effective_status)]
+            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            before_send_ctx: ExceptionDispatchContext | None = ctx
+            hook_target: Request | _AsyncErrorStub | None = resolved_target
+        else:
+            status_box = None
+            on_status = None
+            before_send_ctx = None
+            hook_target = None
         special_outcome = _dispatch_special_return(
             raw.content,
             request_id,
             active_submit,
             status_code=effective_status,
             stream_submitter=stream_submitter,
-            before_send_ctx=ctx if ctx.before_send else None,
-            request=resolved_target if ctx.before_send else None,
-            on_status=lambda code: status_box.__setitem__(0, code),
+            before_send_ctx=before_send_ctx,
+            request=hook_target,
+            on_status=on_status,
             type_encoders=ctx.type_encoders,
         )
         if special_outcome is True:
-            if ctx.before_send:
+            if status_box is not None:
                 await _notify_direct_submit_async(
                     ctx,
                     resolved_target,
@@ -757,7 +777,7 @@ async def _submit_background_response_async(
             try:
                 await special_outcome
             finally:
-                if ctx.before_send:
+                if status_box is not None:
                     await _notify_direct_submit_async(
                         ctx,
                         resolved_target,
@@ -804,7 +824,7 @@ def _submit_coerced(
             submit_raw(
                 request_id,
                 status_code,
-                _DEFAULT_CONTENT_TYPE.encode_body(raw, type_encoders),
+                encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw),
                 _JSON_CONTENT_TYPE_COMPACT,
             )
         _invoke_on_complete(on_complete, scheduler=scheduler)
@@ -866,7 +886,10 @@ def _submit_coerced(
 
     if submit_raw is not None:
         submit_raw(
-            request_id, status_code, _DEFAULT_CONTENT_TYPE.encode_body(raw, type_encoders), _JSON_CONTENT_TYPE_COMPACT
+            request_id,
+            status_code,
+            encode_json_bytes_with_encoders(raw, type_encoders) if type_encoders else _DEFAULT_JSON_ENCODE(raw),
+            _JSON_CONTENT_TYPE_COMPACT,
         )
         _invoke_on_complete(on_complete, scheduler=scheduler)
         return
@@ -1000,32 +1023,38 @@ async def _await_async_item(
             response = _materialize_response(raw, request_id, status_code, ctx.type_encoders)
             active_submit(await _run_before_send_async(response, resolved_target, ctx))
             return
-        resolved_special_target = (
-            (err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path))
-            if ctx.before_send
-            else None
-        )
-        status_box = [_direct_submit_status(raw, status_code)]
+        if ctx.before_send:
+            resolved_special_target: Request | _AsyncErrorStub | None = (
+                err_target if err_target is not None else _AsyncErrorStub(request_id, err_method, err_path)
+            )
+            status_box = [_direct_submit_status(raw, status_code)]
+            on_status: Callable[[int], None] | None = functools.partial(_set_status_box, status_box)
+            before_send_ctx: ExceptionDispatchContext | None = ctx
+        else:
+            resolved_special_target = None
+            status_box = None
+            on_status = None
+            before_send_ctx = None
         special_outcome = _dispatch_special_return(
             raw,
             request_id,
             active_submit,
             status_code=status_code,
             stream_submitter=stream_submitter,
-            before_send_ctx=ctx if ctx.before_send else None,
+            before_send_ctx=before_send_ctx,
             request=resolved_special_target,
-            on_status=lambda code: status_box.__setitem__(0, code),
+            on_status=on_status,
             type_encoders=ctx.type_encoders,
         )
         if special_outcome is True:
-            if ctx.before_send and resolved_special_target is not None:
+            if status_box is not None and resolved_special_target is not None:
                 await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if inspect.iscoroutine(special_outcome):
             try:
                 await special_outcome
             finally:
-                if ctx.before_send and resolved_special_target is not None:
+                if status_box is not None and resolved_special_target is not None:
                     await _notify_direct_submit_async(ctx, resolved_special_target, status_box[0])
             return
         if active_submit_raw is not None:
@@ -1077,7 +1106,7 @@ def _runs_before_send(raw: Any) -> bool:
         return _runs_before_send(raw.content)
     if isinstance(raw, (Response, RawJsonResponse, RawMsgPackResponse)) or not _is_potential_special_return(raw):
         return True
-    return isinstance(raw, msgspec.Struct) and not isinstance(raw, StreamingStorageResponse)
+    return isinstance(raw, msgspec.Struct) and not _is_streaming_storage_response(raw)
 
 
 def _dispatch_special_return(

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_c
 
 import msgspec
 
+from vertebra.framework.cookies import find_cookie
 from vertebra.framework.security.events import SecurityEvent, SecurityEventSink, emit_security_event
 from vertebra.framework.security.operations import _KeyedAsyncLocks
 from vertebra.framework.security.policy import (
@@ -41,7 +42,6 @@ from vertebra.framework.security.revocation import (
     _utc_now,
     _valid_security_epoch,
 )
-from vertebra.framework.security.surface import _find_cookie
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1088,7 +1088,7 @@ class SessionAuthMechanism:
         session = _get_request_session(request)
         payload = session.get(SESSION_AUTH_KEY) if session is not None else None
         raw_binding = (
-            _find_cookie(request.headers.get_all("cookie"), self._binding.cookie_name)
+            find_cookie(request.headers.get_all("cookie"), self._binding.cookie_name)
             if self._binding is not None
             else None
         )
@@ -1517,6 +1517,8 @@ def _emit_set_cookie(request: "Request", response: "Response | None", header_val
         request.state[SET_COOKIES_STATE_KEY] = [header_value]
 
 
+_ASSURANCE_TRAITS_BY_VALUE: Final[dict[str, AssuranceTrait]] = {member.value: member for member in AssuranceTrait}
+
+
 def _filter_assurance_traits(raw_traits: Iterable[str]) -> frozenset[AssuranceTrait]:
-    valid = {member.value: member for member in AssuranceTrait}
-    return frozenset(valid[item] for item in raw_traits if item in valid)
+    return frozenset(_ASSURANCE_TRAITS_BY_VALUE[item] for item in raw_traits if item in _ASSURANCE_TRAITS_BY_VALUE)

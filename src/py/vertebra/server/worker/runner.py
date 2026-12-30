@@ -46,6 +46,7 @@ from vertebra.server.dispatch.batch import (
     _make_native_async_item,
     _run_worker_middleware_request,
     dispatch_batch,
+    dispatch_sync_native_batch,
     partition_batch,
 )
 from vertebra.server.dispatch.exceptions import (
@@ -687,6 +688,19 @@ class Worker:
                 if not remaining:
                     return
                 batch = remaining
+
+            if (
+                not cfg.app_middlewares
+                and cfg.app_middleware_pipeline is None
+                and dispatch_sync_native_batch(
+                    batch,
+                    cfg.compiled_handlers,
+                    loop_pool,
+                    exception_context=self._exception_context,
+                    contexts_premerged=cfg.contexts_premerged,
+                )
+            ):
+                return
 
             partitioned = partition_batch(
                 batch, cfg.compiled_handlers, cfg.mount_runners, discovery_documents=self._discovery_documents

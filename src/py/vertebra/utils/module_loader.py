@@ -296,10 +296,10 @@ def lazy_exports(
             target = export_map[name]
             if isinstance(target, tuple):
                 submodule_path, attr_name = target
-                module = importlib.import_module(submodule_path)
+                module = import_module(submodule_path)
                 val = getattr(module, attr_name) if attr_name else module
             elif isinstance(target, str):
-                module = importlib.import_module(target)
+                module = import_module(target)
                 val = getattr(module, name) if hasattr(module, name) else module
             else:
                 val = target

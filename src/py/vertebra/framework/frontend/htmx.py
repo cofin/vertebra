@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import quote
 
 import msgspec
@@ -74,32 +74,32 @@ class HTMXRequest(msgspec.Struct, frozen=True, gc=False, kw_only=True):
                 trigger_name=raw_map.get("hx-trigger-name"),
             )
 
-        lookup = cls._lookup_header
-        return cls(
-            is_htmx=lookup(headers, "hx-request", "HX-Request") == "true",
-            is_boosted=lookup(headers, "hx-boosted", "HX-Boosted") == "true",
-            is_history_restore_request=lookup(headers, "hx-history-restore-request", "HX-History-Restore-Request")
-            == "true",
-            current_url=lookup(headers, "hx-current-url", "HX-Current-URL"),
-            prompt=lookup(headers, "hx-prompt", "HX-Prompt"),
-            target=lookup(headers, "hx-target", "HX-Target"),
-            trigger=lookup(headers, "hx-trigger", "HX-Trigger"),
-            trigger_name=lookup(headers, "hx-trigger-name", "HX-Trigger-Name"),
-        )
+        get_last = getattr(headers, "get_last", None)
+        if callable(get_last):
+            return cls(
+                is_htmx=get_last("hx-request") == "true",
+                is_boosted=get_last("hx-boosted") == "true",
+                is_history_restore_request=get_last("hx-history-restore-request") == "true",
+                current_url=cast("str | None", get_last("hx-current-url")),
+                prompt=cast("str | None", get_last("hx-prompt")),
+                target=cast("str | None", get_last("hx-target")),
+                trigger=cast("str | None", get_last("hx-trigger")),
+                trigger_name=cast("str | None", get_last("hx-trigger-name")),
+            )
 
-    @staticmethod
-    def _lookup_header(headers: Mapping[str, str], *names: str) -> str | None:
-        """Case-insensitive header lookup without full dictionary reallocation."""
-        for name in names:
-            val = headers.get(name)
-            if val is not None:
-                return val
+        lower_map: dict[str, str] = {}
         for key, val in headers.items():
-            key_lower = key.lower()
-            for name in names:
-                if key_lower == name.lower():
-                    return val
-        return None
+            lower_map.setdefault(key.lower(), val)
+        return cls(
+            is_htmx=lower_map.get("hx-request") == "true",
+            is_boosted=lower_map.get("hx-boosted") == "true",
+            is_history_restore_request=lower_map.get("hx-history-restore-request") == "true",
+            current_url=lower_map.get("hx-current-url"),
+            prompt=lower_map.get("hx-prompt"),
+            target=lower_map.get("hx-target"),
+            trigger=lower_map.get("hx-trigger"),
+            trigger_name=lower_map.get("hx-trigger-name"),
+        )
 
 
 class HTMXResponse(msgspec.Struct, frozen=True, kw_only=True):

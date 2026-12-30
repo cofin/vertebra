@@ -11,6 +11,7 @@ import msgspec
 from vertebra.di import Dependency, DependencyKey, DIContext, DIRegistry, Provider
 from vertebra.framework.plugins import CLIPlugin, InitPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils._weak_cache import WeakIdentityCache
 
 try:
     from sqlspec import SQLSpec
@@ -120,6 +121,37 @@ class _ConfigBinding(msgspec.Struct, frozen=True, kw_only=True):
         return 200 <= status_code < 300
 
 
+_SESSION_TX_ASYNC_CACHE: WeakIdentityCache[str, tuple[bool, bool]] = WeakIdentityCache()
+
+
+def _session_tx_async_flags(
+    session: Any,
+    commit_fn: Callable[..., Any] | None,
+    rollback_fn: Callable[..., Any] | None,
+) -> tuple[bool, bool]:
+    """Return cached ``(commit_is_async, rollback_is_async)`` flags per session class."""
+    session_cls = type(session)
+    inst_dict = getattr(session, "__dict__", None)
+    if (
+        (inst_dict and ("commit" in inst_dict or "rollback" in inst_dict))
+        or getattr(session_cls, "__getattr__", None) is not None
+        or getattr(session_cls, "__getattribute__", None) is not object.__getattribute__
+    ):
+        return (
+            inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False,
+            inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False,
+        )
+    cached = _SESSION_TX_ASYNC_CACHE.get(session_cls, "")
+    if cached is not None:
+        return cached
+    flags = (
+        inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False,
+        inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False,
+    )
+    _SESSION_TX_ASYNC_CACHE.set(session_cls, "", flags)
+    return flags
+
+
 class _ActiveSessionHandle:
     """Bind transaction and context-manager methods once at session checkout."""
 
@@ -147,9 +179,8 @@ class _ActiveSessionHandle:
         rollback_fn = getattr(session, "rollback", None) if transactional else None
         self.commit_fn = commit_fn
         self.rollback_fn = rollback_fn
-        if binding.is_async:
-            self.commit_is_async = inspect.iscoroutinefunction(commit_fn) if commit_fn is not None else False
-            self.rollback_is_async = inspect.iscoroutinefunction(rollback_fn) if rollback_fn is not None else False
+        if binding.is_async and transactional:
+            self.commit_is_async, self.rollback_is_async = _session_tx_async_flags(session, commit_fn, rollback_fn)
         else:
             self.commit_is_async = False
             self.rollback_is_async = False

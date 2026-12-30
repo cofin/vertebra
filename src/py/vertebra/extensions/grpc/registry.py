@@ -130,6 +130,7 @@ class GrpcServiceRegistry:
         "_methods",
         "_mount_prefix",
         "_proto_codecs",
+        "_supported_codecs",
     )
 
     def __init__(
@@ -152,6 +153,7 @@ class GrpcServiceRegistry:
         self._mount_prefix = mount_prefix.rstrip("/")
         self._methods: dict[str, GrpcMethodSpec] = {}
         self._proto_codecs: dict[type[Any], tuple[Callable[[Any], bytes], Callable[[bytes], Any]]] = {}
+        self._supported_codecs: dict[str, dict[str, bool]] = {}
 
     @property
     def methods(self) -> dict[str, GrpcMethodSpec]:
@@ -185,6 +187,7 @@ class GrpcServiceRegistry:
     ) -> None:
         """Register explicit Protobuf wire encoder/decoder callables for a message class."""
         self._proto_codecs[message_type] = (encoder, decoder)
+        self._supported_codecs.clear()
 
     def register(self, handler: "Callable[..., Any]") -> GrpcMethodSpec:
         """Register a ``@grpc_method``-decorated callable and return its ``GrpcMethodSpec``."""
@@ -192,6 +195,7 @@ class GrpcServiceRegistry:
         if spec is None:
             raise ValueError(f"Handler {handler!r} is not decorated with @grpc_method")
         self._methods[spec.full_path] = spec
+        self._supported_codecs.pop(spec.full_path, None)
         return spec
 
     async def handle_asgi(
@@ -777,12 +781,15 @@ class GrpcServiceRegistry:
                 None,
             )
 
-        supported = {
-            "proto": self._supports_protobuf(spec.input_type) and self._supports_protobuf(spec.output_type),
-            "msgpack": is_struct_type(spec.input_type) and is_struct_type(spec.output_type),
-            "json": (is_struct_type(spec.input_type) or _is_google_protobuf_type(spec.input_type))
-            and (is_struct_type(spec.output_type) or _is_google_protobuf_type(spec.output_type)),
-        }
+        supported = self._supported_codecs.get(spec.full_path)
+        if supported is None:
+            supported = {
+                "proto": self._supports_protobuf(spec.input_type) and self._supports_protobuf(spec.output_type),
+                "msgpack": is_struct_type(spec.input_type) and is_struct_type(spec.output_type),
+                "json": (is_struct_type(spec.input_type) or _is_google_protobuf_type(spec.input_type))
+                and (is_struct_type(spec.output_type) or _is_google_protobuf_type(spec.output_type)),
+            }
+            self._supported_codecs[spec.full_path] = supported
         if requested_codec in supported:
             ct = self._format_response_ct(envelope, requested_codec)
             if supported[requested_codec]:

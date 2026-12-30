@@ -8,13 +8,11 @@ import threading
 import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Buffer, Callable, Iterable
-from typing import Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import msgspec
 
 import vertebra._vertebra as _native
-from vertebra.db.cdc import ChangeEvent, ChangeFeed
-from vertebra.db.driver import AsyncChangeSource, AsyncNotificationSource, SyncNotificationSource
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.serializers import (
     decode_json,
@@ -23,11 +21,20 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 
+if TYPE_CHECKING:
+    from vertebra.db.cdc import ChangeEvent, ChangeFeed
+    from vertebra.db.driver import AsyncChangeSource, AsyncNotificationSource, SyncNotificationSource
+
 __all__ = (
     "ChannelBus",
     "ChannelEnvelope",
     "ChannelMessage",
     "pubsub_publish",
+)
+
+_NATIVE_PUBSUB_PUBLISH: Callable[[str, Buffer | str, str | None], int | None] | None = cast(
+    "Callable[[str, Buffer | str, str | None], int | None] | None",
+    vars(_native).get("pubsub_publish"),
 )
 
 
@@ -37,10 +44,12 @@ def pubsub_publish(
     idempotency_key: str | None = None,
 ) -> int | None:
     """Publish a payload to ``topic`` through the active Rust Pub/Sub bridge."""
-    fn = cast(
-        "Callable[[str, Buffer | str, str | None], int | None]",
-        vars(_native)["pubsub_publish"],
-    )
+    fn = _NATIVE_PUBSUB_PUBLISH
+    if fn is None:
+        fn = cast(
+            "Callable[[str, Buffer | str, str | None], int | None]",
+            vars(_native)["pubsub_publish"],
+        )
     return fn(topic, payload, idempotency_key)
 
 
@@ -89,10 +98,10 @@ class ChannelBus:
         backend: "ChannelBus | str | None" = None,
         *,
         history: int = 0,
-        notification_source: AsyncNotificationSource | None = None,
-        sync_notification_source: SyncNotificationSource | None = None,
-        change_source: AsyncChangeSource | None = None,
-        change_feed: ChangeFeed | None = None,
+        notification_source: "AsyncNotificationSource | None" = None,
+        sync_notification_source: "SyncNotificationSource | None" = None,
+        change_source: "AsyncChangeSource | None" = None,
+        change_feed: "ChangeFeed | None" = None,
         node_id: str | None = None,
         maxsize: int = 256,
     ) -> None:
@@ -151,22 +160,22 @@ class ChannelBus:
         return tuple(sorted(self._subscribed_channels | self._history.keys()))
 
     @property
-    def notification_source(self) -> AsyncNotificationSource | None:
+    def notification_source(self) -> "AsyncNotificationSource | None":
         """Return the attached notification capability."""
         return self._notification_source
 
     @property
-    def sync_notification_source(self) -> SyncNotificationSource | None:
+    def sync_notification_source(self) -> "SyncNotificationSource | None":
         """Return the attached synchronous notification capability."""
         return self._sync_notification_source
 
     @property
-    def change_source(self) -> AsyncChangeSource | None:
+    def change_source(self) -> "AsyncChangeSource | None":
         """Return the attached asynchronous change capability."""
         return self._change_source
 
     @property
-    def change_feed(self) -> ChangeFeed | None:
+    def change_feed(self) -> "ChangeFeed | None":
         """Return the feed used for local fan-in and spill hydration."""
         return self._change_feed
 
@@ -344,7 +353,7 @@ class ChannelBus:
                 return env.channel, env.payload
         return channel, payload
 
-    async def pump_notifications(self, source: AsyncNotificationSource | None = None) -> None:
+    async def pump_notifications(self, source: "AsyncNotificationSource | None" = None) -> None:
         """Consume notification frames, hydrating feed envelopes and binary wrappers."""
         resolved = source if source is not None else self._notification_source
         if resolved is None:
@@ -373,7 +382,9 @@ class ChannelBus:
                         channel, payload = self._decode_change_event(change)
                 self._fan_in_local(channel, payload)
 
-    async def pump_change_source(self, source: AsyncChangeSource | None = None, *, channel: str | None = None) -> None:
+    async def pump_change_source(
+        self, source: "AsyncChangeSource | None" = None, *, channel: str | None = None
+    ) -> None:
         """Consume CDC frames while preserving independent shared-feed observation.
 
         A shared feed already delivers on the event topic. A different channel
@@ -464,12 +475,12 @@ class ChannelBus:
         self._enqueue_or_evict(queue, item)
 
     @staticmethod
-    def _decode_change_event(event: ChangeEvent) -> tuple[str, bytes]:
+    def _decode_change_event(event: "ChangeEvent") -> tuple[str, bytes]:
         if event.operation == "PUBLISH" and isinstance(event.payload.get("data_b64"), str):
             return str(event.payload.get("channel", event.channel)), base64.b64decode(event.payload["data_b64"])
         return event.channel, encode_json_bytes(event)
 
-    def _on_changefeed_event(self, event: ChangeEvent) -> None:
+    def _on_changefeed_event(self, event: "ChangeEvent") -> None:
         channel, payload = self._decode_change_event(event)
         self._fan_in_local(channel, payload)
 

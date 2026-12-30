@@ -4,8 +4,6 @@ import threading
 from types import GenericAlias
 from typing import Annotated, Any, ClassVar, Final, NewType, TypeAliasType, get_args, get_origin
 
-import msgspec
-
 from vertebra.typing import PYDANTIC_INSTALLED, MissingDependencyError
 from vertebra.utils._weak_cache import CopyOnWriteBoundedCache
 from vertebra.utils.module_loader import import_optional_attr
@@ -96,8 +94,6 @@ def get_pydantic_validator(target_type: Any) -> Any | None:
 def get_pydantic_serializer(obj_or_type: Any) -> Any | None:
     """Return ``__pydantic_serializer__`` for a Pydantic class or instance when present."""
     target = obj_or_type if isinstance(obj_or_type, type) else type(obj_or_type)
-    if target in _NON_PYDANTIC_FAST_TYPES or isinstance(obj_or_type, msgspec.Struct):
-        return None
     return getattr(target, "__pydantic_serializer__", None)
 
 

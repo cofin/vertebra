@@ -1,6 +1,8 @@
 """Native Rust token-bucket rate limit guard, trusted-proxy client keys, and shared async RateLimitStore backends."""
 
+import contextlib
 import hashlib
+import heapq
 import hmac
 import inspect
 import ipaddress
@@ -245,10 +247,48 @@ class RateLimitStore(Protocol):
         ...
 
 
-class MemoryRateLimitStore:
-    """Thread-safe fixed-window in-memory ``RateLimitStore`` with bounded O(log N) eviction."""
+_RATE_LIMIT_SHARD_COUNT = 16
 
-    __slots__ = ("_buckets", "_clock", "_expiry_heap", "_lock", "_max_keys")
+
+class _RateLimitShard:
+    """Single lock shard owning a partition of fixed-window rate-limit buckets."""
+
+    __slots__ = ("buckets", "expiry_heap", "lock")
+
+    def __init__(self) -> None:
+        self.buckets: dict[str, tuple[float, int, int]] = {}
+        self.expiry_heap: _ExpiryHeap[str, float] = _ExpiryHeap()
+        self.lock = threading.Lock()
+
+    def prune_locked(self, now: float, *, limit: int | None = None) -> int:
+        return self.expiry_heap.prune(
+            now,
+            get_expiry=lambda k: entry[0] if (entry := self.buckets.get(k)) is not None else None,
+            remove=self.buckets.pop,
+            limit=limit,
+        )
+
+    def pop_live_locked(self) -> None:
+        self.expiry_heap.pop_live(
+            get_expiry=lambda k: entry[0] if (entry := self.buckets.get(k)) is not None else None,
+            remove=self.buckets.pop,
+        )
+
+    def peek_live_expiry_locked(self) -> float | None:
+        heap = self.expiry_heap._heap
+        while heap:
+            expiry, key = heap[0]
+            entry = self.buckets.get(key)
+            if entry is not None and entry[0] == expiry:
+                return float(expiry)
+            heapq.heappop(heap)
+        return None
+
+
+class MemoryRateLimitStore:
+    """Thread-safe fixed-window in-memory ``RateLimitStore`` with sharded locks and bounded O(log N) eviction."""
+
+    __slots__ = ("_clock", "_count_lock", "_max_keys", "_shard_mask", "_shards", "_size")
 
     def __init__(
         self,
@@ -262,9 +302,19 @@ class MemoryRateLimitStore:
             raise ValueError(msg)
         self._max_keys = max_keys
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._buckets: dict[str, tuple[float, int, int]] = {}
-        self._expiry_heap: _ExpiryHeap[str, float] = _ExpiryHeap()
-        self._lock = threading.Lock()
+        shard_count = _RATE_LIMIT_SHARD_COUNT if max_keys >= _RATE_LIMIT_SHARD_COUNT else 1
+        self._shard_mask = shard_count - 1
+        self._shards: tuple[_RateLimitShard, ...] = tuple(_RateLimitShard() for _ in range(shard_count))
+        self._count_lock = threading.Lock()
+        self._size = 0
+
+    @property
+    def _buckets(self) -> dict[str, tuple[float, int, int]]:
+        merged: dict[str, tuple[float, int, int]] = {}
+        for shard in self._shards:
+            with shard.lock:
+                merged.update(shard.buckets)
+        return merged
 
     async def hit(
         self,
@@ -279,22 +329,45 @@ class MemoryRateLimitStore:
         now = float(self._clock())
         slot = int(now // window_seconds)
         expires_at = (slot + 1) * window_seconds
-        with self._lock:
-            existing = self._buckets.get(key)
-            if existing is None or existing[0] <= now or existing[1] != slot or existing[0] != expires_at:
-                self._prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
-                if key not in self._buckets and len(self._buckets) >= self._max_keys:
-                    self._evict_locked(now)
-                count = cost
-                self._buckets[key] = (expires_at, slot, count)
-                self._expiry_heap.push(expires_at, key)
-                self._expiry_heap.compact_if_needed(
-                    len(self._buckets),
-                    lambda: ((entry[0], k) for k, entry in self._buckets.items()),
-                )
-            else:
+        shard = self._shards[hash(key) & self._shard_mask] if self._shard_mask else self._shards[0]
+        needs_global_evict = False
+        with shard.lock:
+            existing = shard.buckets.get(key)
+            if existing is not None and existing[0] > now and existing[1] == slot and existing[0] == expires_at:
                 count = existing[2] + cost
-                self._buckets[key] = (expires_at, slot, count)
+                shard.buckets[key] = (expires_at, slot, count)
+            else:
+                pruned = shard.prune_locked(now, limit=_AMORTIZED_PRUNE_LIMIT)
+                if pruned:
+                    with self._count_lock:
+                        self._size -= pruned
+                if key in shard.buckets:
+                    count = cost
+                    shard.buckets[key] = (expires_at, slot, count)
+                    shard.expiry_heap.push(expires_at, key)
+                    shard.expiry_heap.compact_if_needed(
+                        len(shard.buckets),
+                        lambda: ((entry[0], k) for k, entry in shard.buckets.items()),
+                    )
+                else:
+                    with self._count_lock:
+                        if self._size < self._max_keys:
+                            self._size += 1
+                            count = cost
+                        else:
+                            needs_global_evict = True
+                            count = 0
+                    if not needs_global_evict:
+                        shard.buckets[key] = (expires_at, slot, count)
+                        shard.expiry_heap.push(expires_at, key)
+                        shard.expiry_heap.compact_if_needed(
+                            len(shard.buckets),
+                            lambda: ((entry[0], k) for k, entry in shard.buckets.items()),
+                        )
+
+        if needs_global_evict:
+            count = self._insert_with_global_evict(shard, key, expires_at, slot, cost, now)
+
         if count <= limit:
             return RateLimitDecision(allowed=True)
         retry_after = max(1, math.ceil(expires_at - now))
@@ -303,24 +376,62 @@ class MemoryRateLimitStore:
     async def purge_expired(self) -> int:
         """Remove expired rate-limit buckets and return the number pruned."""
         now = float(self._clock())
-        with self._lock:
-            return self._prune_locked(now)
+        total_pruned = 0
+        for shard in self._shards:
+            with shard.lock:
+                pruned = shard.prune_locked(now)
+                if pruned:
+                    with self._count_lock:
+                        self._size -= pruned
+                    total_pruned += pruned
+        return total_pruned
 
-    def _prune_locked(self, now: float, *, limit: int | None = None) -> int:
-        return self._expiry_heap.prune(
-            now,
-            get_expiry=lambda k: entry[0] if (entry := self._buckets.get(k)) is not None else None,
-            remove=self._buckets.pop,
-            limit=limit,
-        )
-
-    def _evict_locked(self, now: float) -> None:
-        self._prune_locked(now)
-        if len(self._buckets) >= self._max_keys:
-            self._expiry_heap.pop_live(
-                get_expiry=lambda k: entry[0] if (entry := self._buckets.get(k)) is not None else None,
-                remove=self._buckets.pop,
+    def _insert_with_global_evict(
+        self,
+        target_shard: _RateLimitShard,
+        key: str,
+        expires_at: float,
+        slot: int,
+        cost: int,
+        now: float,
+    ) -> int:
+        with contextlib.ExitStack() as stack:
+            for shard in self._shards:
+                stack.enter_context(shard.lock)
+            existing = target_shard.buckets.get(key)
+            if existing is not None and existing[0] > now and existing[1] == slot and existing[0] == expires_at:
+                count = existing[2] + cost
+                target_shard.buckets[key] = (expires_at, slot, count)
+                return count
+            total_pruned = 0
+            for shard in self._shards:
+                total_pruned += shard.prune_locked(now)
+            with self._count_lock:
+                if total_pruned:
+                    self._size -= total_pruned
+                if key not in target_shard.buckets:
+                    while self._size >= self._max_keys:
+                        victim_shard: _RateLimitShard | None = None
+                        victim_expiry: float | None = None
+                        for shard in self._shards:
+                            cand = shard.peek_live_expiry_locked()
+                            if cand is not None and (victim_expiry is None or cand < victim_expiry):
+                                victim_expiry = cand
+                                victim_shard = shard
+                        if victim_shard is None:
+                            self._size = 0
+                            break
+                        victim_shard.pop_live_locked()
+                        self._size -= 1
+                    self._size += 1
+            count = cost
+            target_shard.buckets[key] = (expires_at, slot, count)
+            target_shard.expiry_heap.push(expires_at, key)
+            target_shard.expiry_heap.compact_if_needed(
+                len(target_shard.buckets),
+                lambda: ((entry[0], k) for k, entry in target_shard.buckets.items()),
             )
+            return count
 
 
 class KVRateLimitStore:

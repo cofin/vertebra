@@ -257,6 +257,10 @@ def _get_header(request: Any, name: str) -> str | None:
     headers = getattr(request, "headers", None)
     if headers is None:
         return None
+    get_last = getattr(headers, "get_last", None)
+    if callable(get_last):
+        val = get_last(name.lower())
+        return str(val) if val is not None else None
     if hasattr(headers, "get"):
         val = headers.get(name)
         if val is not None:

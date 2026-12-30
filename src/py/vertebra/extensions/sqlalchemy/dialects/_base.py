@@ -131,13 +131,20 @@ class _CommonDialectMixin:
     def is_disconnect(self, e: Exception, connection: Any = None, cursor: Any = None) -> bool:
         """Return True if the exception represents a database disconnect, never raising."""
         try:
-            vendor_code = self._extract_error_code_for_disconnect(e)
+            candidates = _exception_candidates(e)
+            raw_vendor_code = _extract_vendor_code_from_candidates(candidates)
+            vendor_code = (
+                raw_vendor_code
+                if type(self)._extract_error_code_for_disconnect
+                is _CommonDialectMixin._extract_error_code_for_disconnect
+                else self._extract_error_code_for_disconnect(e)
+            )
             if vendor_code is not None:
                 if vendor_code in self._non_disconnect_codes:
                     return False
                 if vendor_code in self._disconnect_codes:
                     return True
-            sqlstate = _extract_sqlstate(e)
+            sqlstate = _extract_sqlstate_from_candidates(candidates)
             if sqlstate is not None and sqlstate in self._non_disconnect_sqlstates:
                 return False
             if sqlstate is not None and sqlstate in self._disconnect_sqlstates:
@@ -147,18 +154,19 @@ class _CommonDialectMixin:
             if sqlstate is not None and sqlstate.startswith("08"):
                 return True
             if self._disconnect_exception_names:
-                for candidate in (e, getattr(e, "orig", None), e.__cause__):
-                    if candidate is not None and type(candidate).__name__ in self._disconnect_exception_names:
+                for candidate in candidates:
+                    if type(candidate).__name__ in self._disconnect_exception_names:
                         return True
             if self._check_connection_closed and _is_connection_closed(connection):
                 return True
-            if self._check_grpc_unavailable and _is_grpc_unavailable(e):
+            if self._check_grpc_unavailable and _is_grpc_unavailable(e, raw_vendor_code=raw_vendor_code):
                 return True
+            lowered_messages: list[str] | None = None
             if self._non_disconnect_phrases or self._extra_disconnect_phrases or self._disconnect_regex is not None:
-                for candidate in (e, getattr(e, "orig", None), e.__cause__):
-                    if candidate is None:
-                        continue
+                lowered_messages = []
+                for candidate in candidates:
                     msg = str(candidate).lower()
+                    lowered_messages.append(msg)
                     if any(phrase in msg for phrase in self._non_disconnect_phrases):
                         return False
                     if any(phrase in msg for phrase in self._extra_disconnect_phrases):
@@ -167,14 +175,17 @@ class _CommonDialectMixin:
                         return True
             if sqlstate is not None and sqlstate in _DISCONNECT_SQLSTATES:
                 return True
-            if _extract_vendor_code(e) in _DISCONNECT_VENDOR_CODES:
+            if raw_vendor_code in _DISCONNECT_VENDOR_CODES:
                 return True
-            for candidate in (e, getattr(e, "orig", None), e.__cause__):
-                if candidate is None:
-                    continue
-                msg = str(candidate).lower()
-                if any(phrase in msg for phrase in _DISCONNECT_PHRASES):
-                    return True
+            if lowered_messages is None:
+                for candidate in candidates:
+                    msg = str(candidate).lower()
+                    if any(phrase in msg for phrase in _DISCONNECT_PHRASES):
+                        return True
+            else:
+                for msg in lowered_messages:
+                    if any(phrase in msg for phrase in _DISCONNECT_PHRASES):
+                        return True
             raw_parent = getattr(super(), "is_disconnect", None)
             if not (self._guard_parent_dbapi and getattr(self, "dbapi", None) is None) and callable(raw_parent):
                 if raw_parent(e, connection, cursor):
@@ -286,14 +297,27 @@ _GCP_DISCONNECT_PHRASES: tuple[str, ...] = (
 )
 
 
-def _is_grpc_unavailable(exc_obj: BaseException) -> bool:
+def _exception_candidates(exc_obj: BaseException) -> tuple[BaseException, ...]:
+    orig = getattr(exc_obj, "orig", None)
+    cause = exc_obj.__cause__
+    if orig is None or orig is exc_obj:
+        if cause is None or cause is exc_obj:
+            return (exc_obj,)
+        return (exc_obj, cause)
+    if cause is None or cause is exc_obj or cause is orig:
+        return (exc_obj, orig)
+    return (exc_obj, orig, cause)
+
+
+def _is_grpc_unavailable(exc_obj: BaseException, *, raw_vendor_code: int | None = None) -> bool:
     for candidate in (exc_obj, exc_obj.__cause__):
         if candidate is None:
             continue
         code = getattr(candidate, "code", None)
         if getattr(code, "name", None) == "UNAVAILABLE":
             return True
-    return _extract_vendor_code(exc_obj) == _GRPC_UNAVAILABLE_CODE
+    code_val = raw_vendor_code if raw_vendor_code is not None else _extract_vendor_code(exc_obj)
+    return code_val == _GRPC_UNAVAILABLE_CODE
 
 
 def _is_connection_closed(connection: Any) -> bool:
@@ -302,10 +326,8 @@ def _is_connection_closed(connection: Any) -> bool:
     )
 
 
-def _extract_sqlstate(exc_obj: BaseException) -> str | None:
-    for candidate in (exc_obj, getattr(exc_obj, "orig", None), exc_obj.__cause__):
-        if candidate is None:
-            continue
+def _extract_sqlstate_from_candidates(candidates: tuple[BaseException, ...]) -> str | None:
+    for candidate in candidates:
         raw = getattr(candidate, "sqlstate", None)
         if raw is not None:
             normalized = str(raw).strip().upper()
@@ -314,10 +336,8 @@ def _extract_sqlstate(exc_obj: BaseException) -> str | None:
     return None
 
 
-def _extract_vendor_code(exc_obj: BaseException) -> int | None:
-    for candidate in (exc_obj, getattr(exc_obj, "orig", None), exc_obj.__cause__):
-        if candidate is None:
-            continue
+def _extract_vendor_code_from_candidates(candidates: tuple[BaseException, ...]) -> int | None:
+    for candidate in candidates:
         for attr in ("http_status", "vendor_code", "sqlcode", "errno", "code"):
             raw = getattr(candidate, attr, None)
             if isinstance(raw, int) and not isinstance(raw, bool):
@@ -328,6 +348,10 @@ def _extract_vendor_code(exc_obj: BaseException) -> int | None:
                 if digits.isascii() and digits.isdigit():
                     return int(stripped)
     return None
+
+
+def _extract_vendor_code(exc_obj: BaseException) -> int | None:
+    return _extract_vendor_code_from_candidates(_exception_candidates(exc_obj))
 
 
 def _parse_version_tuple(raw: Any, pattern: re.Pattern[str] | None = None) -> tuple[int, ...] | None:

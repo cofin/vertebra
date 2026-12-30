@@ -9,26 +9,11 @@ import os
 import secrets
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 from urllib.parse import urlparse
 
 from vertebra._vertebra import LeaseBroker
-from vertebra.db.adapters.bigquery.config import BigQueryConfig
-from vertebra.db.adapters.databricks.config import DatabricksConfig
-from vertebra.db.adapters.datafusion.config import DataFusionConfig
-from vertebra.db.adapters.db2.config import DB2Config
-from vertebra.db.adapters.duckdb.config import DuckDBConfig
-from vertebra.db.adapters.mongodb.config import MongoDBConfig
-from vertebra.db.adapters.mssql.config import MSSQLConfig
-from vertebra.db.adapters.mysql.config import MySQLConfig
-from vertebra.db.adapters.oracle.config import OracleConfig
-from vertebra.db.adapters.postgres.config import PostgreSQLConfig
-from vertebra.db.adapters.redis.config import RedisConfig
-from vertebra.db.adapters.spanner.config import SpannerConfig
-from vertebra.db.adapters.sqlite.config import SQLiteConfig
-from vertebra.db.adapters.sybase.config import SybaseConfig
-from vertebra.db.adapters.valkey.config import ValkeyConfig
 from vertebra.db.cloud.gcp import (
     AlloyDBConfig,
     AsyncAlloyDBDialer,
@@ -38,25 +23,43 @@ from vertebra.db.cloud.gcp import (
     SyncCloudSQLDialer,
 )
 from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from vertebra.db.adapters.bigquery.config import BigQueryConfig
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
+    from vertebra.db.adapters.databricks.config import DatabricksConfig
     from vertebra.db.adapters.databricks.driver import AsyncDatabricksDriver, SyncDatabricksDriver
+    from vertebra.db.adapters.datafusion.config import DataFusionConfig
     from vertebra.db.adapters.datafusion.driver import DataFusionEngine
+    from vertebra.db.adapters.db2.config import DB2Config
     from vertebra.db.adapters.db2.driver import AsyncDB2Driver, SyncDB2Driver
+    from vertebra.db.adapters.duckdb.config import DuckDBConfig
     from vertebra.db.adapters.duckdb.driver import AsyncDuckDBDriver, SyncDuckDBDriver
+    from vertebra.db.adapters.mongodb.config import MongoDBConfig
     from vertebra.db.adapters.mongodb.driver import AsyncMongoDBDriver, SyncMongoDBDriver
+    from vertebra.db.adapters.mssql.config import MSSQLConfig
     from vertebra.db.adapters.mssql.driver import AsyncMSSQLDriver, SyncMSSQLDriver
+    from vertebra.db.adapters.mysql.config import MySQLConfig
     from vertebra.db.adapters.mysql.driver import AsyncMySQLDriver, SyncMySQLDriver
+    from vertebra.db.adapters.oracle.config import OracleConfig
     from vertebra.db.adapters.oracle.driver import AsyncOracleDriver, SyncOracleDriver
+    from vertebra.db.adapters.postgres.config import PostgreSQLConfig
     from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
+    from vertebra.db.adapters.redis.config import RedisConfig
     from vertebra.db.adapters.redis.driver import AsyncRedisDriver, SyncRedisDriver
+    from vertebra.db.adapters.spanner.config import SpannerConfig
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
+    from vertebra.db.adapters.sqlite.config import SQLiteConfig
     from vertebra.db.adapters.sqlite.driver import AsyncSQLiteDriver, SyncSQLiteDriver
+    from vertebra.db.adapters.sybase.config import SybaseConfig
     from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver, SyncSybaseDriver
+    from vertebra.db.adapters.valkey.config import ValkeyConfig
     from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver, SyncValkeyDriver
+
+    REGISTERED_CONFIG_TYPES: tuple[type["AnyDatabaseConfig"], ...]
 
 __all__ = (
     "BROKER_NAME_ENV",
@@ -129,29 +132,98 @@ type AnySyncDatabaseDriver = (
     | SyncAlloyDBDialer
 )
 
-REGISTERED_CONFIG_TYPES: tuple[type[AnyDatabaseConfig], ...] = (
-    PostgreSQLConfig,
-    MySQLConfig,
-    SQLiteConfig,
-    OracleConfig,
-    MSSQLConfig,
-    SybaseConfig,
-    DuckDBConfig,
-    BigQueryConfig,
-    DatabricksConfig,
-    MongoDBConfig,
-    DB2Config,
-    SpannerConfig,
-    RedisConfig,
-    ValkeyConfig,
-    DataFusionConfig,
-    CloudSQLConfig,
-    AlloyDBConfig,
+_CONFIG_TARGETS: Final[tuple[tuple[str, str], ...]] = (
+    ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
+    ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    ("vertebra.db.adapters.sqlite.config", "SQLiteConfig"),
+    ("vertebra.db.adapters.oracle.config", "OracleConfig"),
+    ("vertebra.db.adapters.mssql.config", "MSSQLConfig"),
+    ("vertebra.db.adapters.sybase.config", "SybaseConfig"),
+    ("vertebra.db.adapters.duckdb.config", "DuckDBConfig"),
+    ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
+    ("vertebra.db.adapters.databricks.config", "DatabricksConfig"),
+    ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
+    ("vertebra.db.adapters.db2.config", "DB2Config"),
+    ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
+    ("vertebra.db.adapters.redis.config", "RedisConfig"),
+    ("vertebra.db.adapters.valkey.config", "ValkeyConfig"),
+    ("vertebra.db.adapters.datafusion.config", "DataFusionConfig"),
+    ("vertebra.db.cloud.gcp", "CloudSQLConfig"),
+    ("vertebra.db.cloud.gcp", "AlloyDBConfig"),
 )
 
-SCHEME_REGISTRY: dict[str, type[AnyDatabaseConfig]] = {
-    scheme: cfg_cls for cfg_cls in REGISTERED_CONFIG_TYPES for scheme in cfg_cls.url_schemes
+_SCHEME_TARGETS: Final[dict[str, tuple[str, str]]] = {
+    "alloydb": ("vertebra.db.cloud.gcp", "AlloyDBConfig"),
+    "bigquery": ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
+    "bq": ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
+    "cloudsql": ("vertebra.db.cloud.gcp", "CloudSQLConfig"),
+    "databricks": ("vertebra.db.adapters.databricks.config", "DatabricksConfig"),
+    "datafusion": ("vertebra.db.adapters.datafusion.config", "DataFusionConfig"),
+    "db2": ("vertebra.db.adapters.db2.config", "DB2Config"),
+    "db2s": ("vertebra.db.adapters.db2.config", "DB2Config"),
+    "duckdb": ("vertebra.db.adapters.duckdb.config", "DuckDBConfig"),
+    "mariadb": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mongodb": ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
+    "mongodb+srv": ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
+    "mssql": ("vertebra.db.adapters.mssql.config", "MSSQLConfig"),
+    "mysql": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mysql+pymysql": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mysql+vertebra": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mysql+vertebra_async": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mysql+vtb": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "mysql+vtb_async": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
+    "oracle": ("vertebra.db.adapters.oracle.config", "OracleConfig"),
+    "postgres": ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
+    "postgresql": ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
+    "redis": ("vertebra.db.adapters.redis.config", "RedisConfig"),
+    "rediss": ("vertebra.db.adapters.redis.config", "RedisConfig"),
+    "spangres": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
+    "spanner": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
+    "spanner+googlesql": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
+    "spanner+spangres": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
+    "sqlite": ("vertebra.db.adapters.sqlite.config", "SQLiteConfig"),
+    "sqlserver": ("vertebra.db.adapters.mssql.config", "MSSQLConfig"),
+    "sybase": ("vertebra.db.adapters.sybase.config", "SybaseConfig"),
+    "sybases": ("vertebra.db.adapters.sybase.config", "SybaseConfig"),
+    "valkey": ("vertebra.db.adapters.valkey.config", "ValkeyConfig"),
+    "valkeys": ("vertebra.db.adapters.valkey.config", "ValkeyConfig"),
 }
+
+
+class _LazySchemeRegistry(Mapping[str, type["AnyDatabaseConfig"]]):
+    """Mapping resolving database URL schemes to adapter config classes on demand."""
+
+    __slots__ = ("_cache", "_targets")
+
+    def __init__(self, targets: Mapping[str, tuple[str, str]]) -> None:
+        self._targets = targets
+        self._cache: dict[str, type[AnyDatabaseConfig]] = {
+            "cloudsql": CloudSQLConfig,
+            "alloydb": AlloyDBConfig,
+        }
+
+    def __getitem__(self, key: str) -> type["AnyDatabaseConfig"]:
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        target = self._targets[key]
+        cfg_cls = cast("type[AnyDatabaseConfig]", getattr(ensure_module(target[0]), target[1]))
+        self._cache[key] = cfg_cls
+        return cfg_cls
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._targets)
+
+    def __len__(self) -> int:
+        return len(self._targets)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._targets
+
+
+SCHEME_REGISTRY: Mapping[str, type[AnyDatabaseConfig]] = _LazySchemeRegistry(_SCHEME_TARGETS)
+_REGISTERED_CONFIG_TYPES_CACHE: tuple[type[AnyDatabaseConfig], ...] | None = None
+_REGISTRY_EXPORT_LOCK = threading.Lock()
 
 
 BROKER_NAME_ENV: Final = "VERTEBRA_BROKER_SHM_NAME"
@@ -806,3 +878,25 @@ def _config_url_hint(
 _BROKER_ATTACH_ERRORS: Final = (OSError, RuntimeError, TimeoutError, ValueError)
 
 _logger = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve ``REGISTERED_CONFIG_TYPES`` so importing ``db.registry`` loads zero adapter configs."""
+    global _REGISTERED_CONFIG_TYPES_CACHE
+    if name == "REGISTERED_CONFIG_TYPES":
+        cached = _REGISTERED_CONFIG_TYPES_CACHE
+        if cached is not None:
+            return cached
+        with _REGISTRY_EXPORT_LOCK:
+            cached = _REGISTERED_CONFIG_TYPES_CACHE
+            if cached is not None:
+                return cached
+            resolved = tuple(
+                cast("type[AnyDatabaseConfig]", getattr(ensure_module(mod_name), cls_name))
+                for mod_name, cls_name in _CONFIG_TARGETS
+            )
+            _REGISTERED_CONFIG_TYPES_CACHE = resolved
+            globals()["REGISTERED_CONFIG_TYPES"] = resolved
+            return resolved
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

@@ -109,14 +109,10 @@ class OpenAICompatibleProvider(BatchStreamMixin):
             self.replay_key += f":{sha256(encode_json_bytes(canonical)).hexdigest()}"
         elif provider_policy is not None:
             raise ValueError("Provider routing policy is supported by OpenRouter")
-
-    @property
-    def capabilities(self) -> ModelCapabilities:
-        """Return declared wire and runtime capabilities for this Chat Completions provider."""
         tiers: tuple[ServiceTier, ...] = (
             ("standard", "flex", "priority") if self.provider_name == "openai" else ("standard",)
         )
-        return ModelCapabilities(
+        self._capabilities = ModelCapabilities(
             supports_streaming=True,
             supports_tools=True,
             supports_multimodal=True,
@@ -125,6 +121,11 @@ class OpenAICompatibleProvider(BatchStreamMixin):
             supports_prompt_caching=self.provider_name in ("openai", "openrouter"),
             supported_service_tiers=tiers,
         )
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return declared wire and runtime capabilities for this Chat Completions provider."""
+        return self._capabilities
 
     async def stream_chat_batches(
         self,
@@ -144,7 +145,7 @@ class OpenAICompatibleProvider(BatchStreamMixin):
         if effective_tier is not None and effective_tier not in self.capabilities.supported_service_tiers:
             raise ValueError(f"Unsupported {self.provider_name} service tier: {effective_tier!r}")
         history = self._history(messages, system_instruction)
-        payload = {**deepcopy(self._options), "model": self.model, "messages": history, "stream": True}
+        payload = {**self._options, "model": self.model, "messages": history, "stream": True}
         if options is not None:
             if options.extra:
                 if _REQUEST_FIELDS.intersection(options.extra):

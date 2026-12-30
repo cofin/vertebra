@@ -428,10 +428,11 @@ def live_action[F: Callable[..., Any]](fn: F) -> F:
 class _ViewerBucket:
     """Reference-counted viewer visibility group tracked by a projected LiveStateRoom."""
 
-    __slots__ = ("principal", "refcount")
+    __slots__ = ("principal", "refcount", "topic")
 
-    def __init__(self, principal: "Principal | None", refcount: int = 1) -> None:
+    def __init__(self, principal: "Principal | None", topic: str, refcount: int = 1) -> None:
         self.principal = principal
+        self.topic = topic
         self.refcount = refcount
 
 
@@ -590,10 +591,11 @@ class LiveStateRoom:
         with self._viewer_lock:
             bucket = self._viewers.get(key)
             if bucket is None:
-                self._viewers[key] = _ViewerBucket(principal=principal, refcount=1)
-            else:
-                bucket.refcount += 1
-        return f"{self.channel}#{key}"
+                topic = f"{self.channel}#{key}"
+                self._viewers[key] = _ViewerBucket(principal=principal, topic=topic, refcount=1)
+                return topic
+            bucket.refcount += 1
+            return bucket.topic
 
     def detach_viewer(self, viewer_channel: str) -> None:
         """Decrement the reference count for a previously attached viewer channel or key."""
@@ -702,8 +704,8 @@ class LiveStateRoom:
             memo: dict[int, tuple[StateDeltaFrame, bytes]] = {id(frame): (frame, canonical)}
             frame_deliveries: list[tuple[str, bytes]] = []
             reuses_canonical = False
-            for vkey, bucket in viewers:
-                topic = f"{self.channel}#{vkey}"
+            for _vkey, bucket in viewers:
+                topic = bucket.topic
                 try:
                     projected = self.project_frame(frame, bucket.principal)
                     if projected is None:
@@ -868,7 +870,7 @@ _IMMUTABLE_DELTA_TYPES: Final = (type(None), bool, int, float, str, bytes)
 
 def _encoding_changed(frame: StateDeltaFrame, canonical: bytes) -> bool:
     """Check mutable values for edits made by a projector returning the original frame."""
-    if isinstance(frame.value, _IMMUTABLE_DELTA_TYPES):
+    if type(frame.value) in _IMMUTABLE_DELTA_TYPES:
         return False
     try:
         return frame.encode() != canonical

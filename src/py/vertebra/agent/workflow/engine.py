@@ -203,6 +203,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             initial_revision=1,
             raise_on_error=raise_on_error,
             on_progress=on_progress,
+            initial_checkpoint=initial_checkpoint,
         )
 
     async def resume(
@@ -286,6 +287,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             initial_revision=next_revision,
             raise_on_error=raise_on_error,
             on_progress=on_progress,
+            initial_checkpoint=updated_checkpoint,
         )
 
     async def resume_run(
@@ -323,7 +325,8 @@ class WorkflowEngine(plan_module.WorkflowEngine):
                 return self._context_from_checkpoint(active_cp, agent_context=context)
             ctx = self._context_from_checkpoint(active_cp, agent_context=context)
             ctx.status = "running"
-            state_bytes = _validate_checkpoint_durability(self.to_checkpoint(ctx, status="running"))
+            resumed_checkpoint = self.to_checkpoint(ctx, status="running")
+            state_bytes = _validate_checkpoint_durability(resumed_checkpoint)
             swapped = await active_store.compare_and_swap(
                 owner_id,
                 checkpoint.run_id,
@@ -346,6 +349,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
                 initial_revision=next_revision,
                 raise_on_error=raise_on_error,
                 on_progress=on_progress,
+                initial_checkpoint=resumed_checkpoint,
             )
 
         if checkpoint.workflow_name != workflow.name:
@@ -356,7 +360,8 @@ class WorkflowEngine(plan_module.WorkflowEngine):
 
         ctx = self._context_from_checkpoint(checkpoint, agent_context=context)
         ctx.status = "running"
-        state_bytes = _validate_checkpoint_durability(self.to_checkpoint(ctx, status="running"))
+        resumed_checkpoint = self.to_checkpoint(ctx, status="running")
+        state_bytes = _validate_checkpoint_durability(resumed_checkpoint)
         existing = await active_store.load(owner_id, checkpoint.run_id)
         expected_rev = existing.revision if existing is not None else None
         swapped = await active_store.compare_and_swap(
@@ -381,6 +386,7 @@ class WorkflowEngine(plan_module.WorkflowEngine):
             initial_revision=next_revision,
             raise_on_error=raise_on_error,
             on_progress=on_progress,
+            initial_checkpoint=resumed_checkpoint,
         )
 
     def _lookup_workflow(self, name: str) -> GraphWorkflow | None:
@@ -562,14 +568,18 @@ class WorkflowEngine(plan_module.WorkflowEngine):
         initial_revision: int,
         raise_on_error: bool,
         on_progress: Callable[[str, WorkflowContext], Awaitable[None] | None] | None,
+        initial_checkpoint: WorkflowCheckpoint | None = None,
     ) -> WorkflowContext:
         current_revision = initial_revision
         notified_interrupts: set[str] = set(ctx.pending_interrupts)
+        validator = _CheckpointValidator()
+        if initial_checkpoint is not None:
+            validator.seed(initial_checkpoint)
 
         async def _commit_tick(updated_ctx: WorkflowContext, changed_outputs: tuple[str, ...]) -> None:
             nonlocal current_revision
             checkpoint = self.to_checkpoint(updated_ctx)
-            state_bytes = _validate_checkpoint_durability(checkpoint)
+            state_bytes = validator.validate_to_bytes(checkpoint, changed_outputs=changed_outputs)
             outputs_payload = {
                 node_name: encode_json_bytes(updated_ctx.node_outputs[node_name])
                 for node_name in changed_outputs
@@ -682,6 +692,146 @@ def _validate_durable_value(value: Any, *, path: str = "$") -> None:
     if isinstance(value, msgspec.Struct):
         for field in msgspec.structs.fields(type(value)):
             _validate_durable_value(getattr(value, field.name), path=f"{path}.{field.name}")
+
+
+_UNSET: object = object()
+
+
+def _is_durable_immutable(value: Any) -> bool:
+    """Return True when ``value`` is an exact immutable scalar safe to skip by identity."""
+    return value is None or type(value) in (bool, int, float, str)
+
+
+class _CheckpointValidator:
+    """Incrementally validates durable workflow checkpoint entries that changed since the last tick."""
+
+    def __init__(self) -> None:
+        self._seeded = False
+        self._input: Any = _UNSET
+        self._last_output: Any = _UNSET
+        self._context_state: dict[str, Any] = {}
+        self._node_outputs: dict[str, Any] = {}
+        self._replay_log: dict[str, Any] = {}
+        self._pending_interrupts: dict[str, Any] = {}
+        self._frames: dict[str, dict[str, Any]] = {}
+
+    def seed(self, checkpoint: WorkflowCheckpoint) -> None:
+        """Record an already-validated checkpoint snapshot as the baseline for subsequent ticks."""
+        self._seeded = True
+        self._input = checkpoint.input
+        self._last_output = checkpoint.last_output
+        self._context_state = dict(checkpoint.context_state)
+        self._node_outputs = dict(checkpoint.node_outputs)
+        self._replay_log = dict(checkpoint.replay_log)
+        self._pending_interrupts = {intr.interrupt_id: intr for intr in checkpoint.pending_interrupts}
+        self._frames = {key: dict(frame) for key, frame in checkpoint.frames.items()}
+
+    def validate_to_bytes(
+        self,
+        checkpoint: WorkflowCheckpoint,
+        *,
+        changed_outputs: Sequence[str] = (),
+    ) -> bytes:
+        """Validate new, mutable, or identity-changed durable entries and serialize ``checkpoint`` to JSON bytes."""
+        if not self._seeded:
+            state_bytes = _validate_checkpoint_durability(checkpoint)
+            self.seed(checkpoint)
+            return state_bytes
+
+        if not (_is_durable_immutable(checkpoint.input) and checkpoint.input is self._input):
+            _validate_durable_value(checkpoint.input, path="$.input")
+        _validate_durable_value(checkpoint.resume_inputs, path="$.resume_inputs")
+
+        changed_set = set(changed_outputs)
+        validated_output_values: list[Any] = []
+
+        next_node_outputs: dict[str, Any] = {}
+        for key, item in checkpoint.node_outputs.items():
+            if not isinstance(cast("object", key), str):
+                msg = f"Workflow durable mapping keys must be strings at $.node_outputs, got {type(key).__name__}"
+                raise TypeError(msg)
+            if (
+                key in changed_set
+                or key not in self._node_outputs
+                or not _is_durable_immutable(item)
+                or self._node_outputs[key] is not item
+            ):
+                _validate_durable_value(item, path=f"$.node_outputs.{key}")
+                validated_output_values.append(item)
+            next_node_outputs[key] = item
+
+        next_context_state: dict[str, Any] = {}
+        for key, item in checkpoint.context_state.items():
+            if not isinstance(cast("object", key), str):
+                msg = f"Workflow durable mapping keys must be strings at $.context_state, got {type(key).__name__}"
+                raise TypeError(msg)
+            if (
+                key not in self._context_state
+                or not _is_durable_immutable(item)
+                or self._context_state[key] is not item
+            ):
+                _validate_durable_value(item, path=f"$.context_state.{key}")
+            next_context_state[key] = item
+
+        if not (
+            (_is_durable_immutable(checkpoint.last_output) and checkpoint.last_output is self._last_output)
+            or any(checkpoint.last_output is validated for validated in validated_output_values)
+        ):
+            _validate_durable_value(checkpoint.last_output, path="$.last_output")
+
+        next_replay_log: dict[str, Any] = {}
+        for key, item in checkpoint.replay_log.items():
+            if not isinstance(cast("object", key), str):
+                msg = f"Workflow durable mapping keys must be strings at $.replay_log, got {type(key).__name__}"
+                raise TypeError(msg)
+            if key not in self._replay_log or not _is_durable_immutable(item) or self._replay_log[key] is not item:
+                _validate_durable_value(item, path=f"$.replay_log.{key}")
+            next_replay_log[key] = item
+
+        next_interrupts: dict[str, Any] = {}
+        for idx, intr in enumerate(checkpoint.pending_interrupts):
+            intr_id = intr.interrupt_id
+            if (
+                intr_id not in self._pending_interrupts
+                or not _is_durable_immutable(intr)
+                or self._pending_interrupts[intr_id] is not intr
+            ):
+                _validate_durable_value(intr, path=f"$.pending_interrupts[{idx}]")
+            next_interrupts[intr_id] = intr
+
+        next_frames: dict[str, dict[str, Any]] = {}
+        for frame_key, frame in checkpoint.frames.items():
+            if not isinstance(cast("object", frame_key), str):
+                msg = f"Workflow durable mapping keys must be strings at $.frames, got {type(frame_key).__name__}"
+                raise TypeError(msg)
+            prev_frame = self._frames.get(frame_key)
+            if prev_frame is None:
+                _validate_durable_value(frame, path=f"$.frames.{frame_key}")
+            else:
+                for field_key, field_value in frame.items():
+                    if not isinstance(cast("object", field_key), str):
+                        msg = (
+                            f"Workflow durable mapping keys must be strings at $.frames.{frame_key}, "
+                            f"got {type(field_key).__name__}"
+                        )
+                        raise TypeError(msg)
+                    if (
+                        field_key not in prev_frame
+                        or not _is_durable_immutable(field_value)
+                        or prev_frame[field_key] is not field_value
+                    ) and not any(field_value is validated for validated in validated_output_values):
+                        _validate_durable_value(field_value, path=f"$.frames.{frame_key}.{field_key}")
+            next_frames[frame_key] = dict(frame)
+
+        state_bytes = checkpoint.to_bytes()
+        self._input = checkpoint.input
+        self._last_output = checkpoint.last_output
+        self._node_outputs = next_node_outputs
+        self._context_state = next_context_state
+        self._replay_log = next_replay_log
+        self._pending_interrupts = next_interrupts
+        self._frames = next_frames
+        return state_bytes
 
 
 def _validate_checkpoint_durability(checkpoint: WorkflowCheckpoint) -> bytes:

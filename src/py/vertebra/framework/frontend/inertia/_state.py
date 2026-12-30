@@ -10,7 +10,7 @@ from typing import Any, Final, Literal
 
 import msgspec
 
-from vertebra.framework.security.surface import _find_cookie
+from vertebra.framework.cookies import find_cookie
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -485,11 +485,11 @@ def _extract_request_cookie(request: Any, cookie_name: str) -> str | None:
     if callable(get_all):
         raw_lines = get_all("cookie")
         if isinstance(raw_lines, list) and raw_lines:
-            return _find_cookie([str(line) for line in raw_lines], cookie_name)
+            return find_cookie([str(line) for line in raw_lines], cookie_name)
     if hasattr(headers, "items"):
         lines = [str(v) for k, v in headers.items() if str(k).lower() == "cookie"]
         if lines:
-            return _find_cookie(lines, cookie_name)
+            return find_cookie(lines, cookie_name)
     return None
 
 

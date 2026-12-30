@@ -215,8 +215,9 @@ class CompiledRoute(CompiledRouteBase, frozen=True, kw_only=True):
 class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
     """Fast-path bypass router dispatching directly to compiled FastAPI APIRoutes."""
 
-    __slots__ = ("_sync_to_thread",)
+    __slots__ = ("_app_router", "_sync_to_thread")
 
+    _app_router: Any
     _sync_to_thread: bool
     _router_table_cls: ClassVar[type[Any] | None] = RouterTable
 
@@ -230,6 +231,7 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
         sync_to_thread: bool = True,
     ) -> None:
         self._sync_to_thread = sync_to_thread
+        self._app_router = None
         super().__init__(
             router_table,
             app=app,
@@ -273,7 +275,8 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
         if scope_type != "http":
             return None
 
-        method = str(scope.get("method", "GET")).upper()
+        raw_method = scope.get("method", "GET")
+        method = raw_method if isinstance(raw_method, str) and raw_method.isupper() else str(raw_method).upper()
         path = resolve_relative_path(scope, self._mount_prefix)
 
         try:
@@ -290,7 +293,7 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
 
         if self._app is not None:
             scope["app"] = self._app
-            router_obj = getattr(self._app, "router", None)
+            router_obj = self._app_router
             if router_obj is not None:
                 scope["router"] = router_obj
         scope["path_params"] = path_params
@@ -317,6 +320,9 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
             if http_exc_resp is not None:
                 return http_exc_resp
             raise
+
+    def _after_bind_app(self) -> None:
+        self._app_router = getattr(self._app, "router", None) if self._app is not None else None
 
     @staticmethod
     def _extract_routes(app: Any) -> RouterTable:

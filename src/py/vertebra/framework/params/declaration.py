@@ -14,7 +14,6 @@ import msgspec
 from msgspec.inspect import is_struct_type
 
 from vertebra.di.core import Dependency
-from vertebra.framework.params._multipart import is_multipart_upload_annotation
 from vertebra.framework.params.markers import (
     _DEFAULT_BODY_MEDIA_TYPE,
     _SEQUENCE_ORIGINS,
@@ -30,6 +29,7 @@ from vertebra.framework.params.markers import (
     _SkipValidation,
 )
 from vertebra.typing import Empty, EmptyType
+from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -176,7 +176,7 @@ def extract_param_declaration(
         location = "query"
         wire_name = explicit_name if explicit_name is not None else name
         constraints = param_marker
-    elif is_multipart_upload_annotation(base_type):
+    elif _is_multipart_upload_annotation(base_type):
         location = "body"
         wire_name = "body"
         media_type = "multipart/form-data"
@@ -577,6 +577,22 @@ def _substitute_type_params(annotation: Any, mapping: dict[Any, Any]) -> Any:
     if len(new_args) == 1:
         return origin[new_args[0]]
     return origin[new_args]
+
+
+_multipart_checker: Callable[[Any], bool] | None = None
+
+
+def _is_multipart_upload_annotation(annotation: Any) -> bool:
+    """Lazily load ``_multipart.is_multipart_upload_annotation`` on first non-scalar parameter inspection."""
+    global _multipart_checker
+    checker = _multipart_checker
+    if checker is None:
+        mod = import_optional("vertebra.framework.params._multipart")
+        if mod is None:
+            return False
+        checker = mod.is_multipart_upload_annotation
+        _multipart_checker = checker
+    return checker(annotation)
 
 
 def _is_structured_body_type(annotation: Any) -> bool:
