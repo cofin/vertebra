@@ -33,7 +33,11 @@ from sqlspec.exceptions import (
 from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 
 from vertebra.db.adapters.duckdb.config import DuckDBConfig
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -102,11 +106,7 @@ driver_profile: DriverParameterProfile = build_profile()
 
 def build_statement_config(*, json_serializer: Callable[[Any], str] | None = None) -> StatementConfig:
     """Construct a DuckDB `StatementConfig` targeting SQLGlot dialect `'duckdb'`."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "duckdb",
         build_profile,

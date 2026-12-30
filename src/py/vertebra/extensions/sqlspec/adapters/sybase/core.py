@@ -34,7 +34,11 @@ from vertebra._vertebra import SerializationFailure as NativeSerializationFailur
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.extensions.sqlspec.driver.helpers import URL_ALIAS_KEYS, ensure_utc, escape_sql_literal, extract_url_alias
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -128,11 +132,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``sybase`` statement configuration with optional JSON codecs."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "sybase",
         driver_profile,

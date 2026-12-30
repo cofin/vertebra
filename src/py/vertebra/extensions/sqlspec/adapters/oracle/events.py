@@ -232,8 +232,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
             if resolved and version is not None and version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR:
                 msg = (
                     f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
-                    f"(detected major version {version.major}); upgrade to Oracle 21c+ or use "
-                    'migration_mode="versioned".'
+                    f"(detected major version {version.major}); upgrade to Oracle 21c+ or set manage_schema=False."
                 )
                 raise MigrationError(msg)
 
@@ -259,7 +258,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
         if has_placeholder and not channels:
             msg = (
                 "Oracle events aq_queue template contains '{channel}', which requires non-empty 'aq_channels' "
-                'during reconcile; configure aq_channels or use migration_mode="versioned".'
+                "during reconcile; configure aq_channels or set manage_schema=False."
             )
             raise MigrationError(msg)
         if channels and not has_placeholder:

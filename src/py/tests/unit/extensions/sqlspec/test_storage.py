@@ -2000,12 +2000,16 @@ async def test_sqlspec_backend_delete_many_and_delete_prefix_contract() -> None:
     with pytest.raises(ValueError, match="traversal"):
         await backend.delete_many_async(["../escape.txt"])
 
-    assert backend.delete_many_sync(["a.txt", "sub/b.txt"], batch_size=2) == 2
+    backend.delete_many_sync(["a.txt", "sub/b.txt"], batch_size=2)
     assert store.exists("sub/a.txt") is False
     assert store.exists("sub/sub/b.txt") is False
     assert store.exists("sub/preserve.txt") is True
-    assert await backend.delete_many_async(["c.txt"], batch_size=1) == 1
+    await backend.delete_many_async(["c.txt"], batch_size=1)
     assert store.exists("sub/c.txt") is False
+    with pytest.raises(FileNotFoundError):
+        backend.delete_many_sync(["missing.txt"], missing_ok=False)
+    with pytest.raises(FileNotFoundError):
+        await backend.delete_many_async(["missing.txt"], missing_ok=False)
 
     with pytest.raises(ValueError, match="traversal"):
         backend.delete_prefix_sync("../escape")

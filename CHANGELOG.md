@@ -2,6 +2,40 @@
 
 All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 
+## Unreleased
+
+## 0.14.0 (2026-12-30)
+
+### Added
+
+- Added `./sse` and `./websocket` subpath exports to `@vertebra/client` (26 exports total) and opt-in `invalidatePattern` plus `useInvalidateQueries`, `createInvalidateQueries`, and `injectInvalidateQueries` across Vue, Svelte, and Angular ([#695](https://github.com/cofin/vertebra/pull/695)).
+- Added read-only `capabilities`, `available_modes`, and `available_commands` properties on `ACPService`, read-only `VertebraPlugin.finalized_app`, and an optional keyword-only `transport_mode` parameter on `ProxySyncDriver` and `ProxyAsyncDriver` ([#691](https://github.com/cofin/vertebra/pull/691)).
+- Added `schema` to `vertebra.utils.serializers` and routed `agent/` JSON Schema generation through it ([#694](https://github.com/cofin/vertebra/pull/694)).
+- Added WASM asset bundling, fingerprinting, precompression, COOP/COEP/CORP response header preservation, case-insensitive HMR watching, and relative nested asset prefixes across `vertebra-bundler` and `vertebra-http` ([#696](https://github.com/cofin/vertebra/pull/696)).
+- Added an optional `resume_run_id` input on `.github/workflows/release.yaml` to resume wheel verification, bundling, and publishing from an existing build run's artifacts ([#690](https://github.com/cofin/vertebra/pull/690)).
+- Updated `tools/scripts/bump_version.py` to stamp populated `## Unreleased` sections in `CHANGELOG.md` and `docs/changelog/index.md` with `## <version> (<YYYY-MM-DD>)` on stable releases (skipping pre-releases and warning when empty).
+
+### Changed
+
+- Cut Python cold-start import latency and per-request overhead with lazy exports across CLI, agent, email, queue, and server ASGI packages, a `sys.modules` fast path in `vertebra.utils.module_loader`, a bounded reusable worker pool for sync generator dependencies in `vertebra.di`, `default_msgpack_encoder` with a bounded cache, inline `dispatch_sync_native_batch`, sharded locks in `MemoryAccessTokenRevocationStore` and `MemoryRateLimitStore`, pipelined Redis and Valkey multi-task heartbeats, memory fast paths for `head` and `exists` in `vertebra.storage`, and cached `ModelCapabilities` ([#692](https://github.com/cofin/vertebra/pull/692)).
+- Optimized Rust runtime hot paths and shrunk release binaries (26% smaller `lib_vertebra.so`, 23% smaller `lib_storage.so`, 15% smaller `lib_bundler.so`) by centralizing workspace pins, stripping release symbols, switching `rcgen` and `jsonwebtoken` to `aws-lc-rs`, cutting protocol allocations, adding `FastSinkCell` bridges, `LeaseGrant` and `TaskAwaitable` freelists, sync in-memory `head` and `exists` in `vertebra-storage`, and positional `write_all_at` multipart writes ([#696](https://github.com/cofin/vertebra/pull/696)).
+- Optimized `@vertebra/client` with shared `src/internal/` helpers, lazy dynamic import for `ACPHttpTransport`, `treeshake: { moduleSideEffects: false }`, and faster `QueryCache`, `HttpClient`, `ApexOfflineOutbox`, and `ApexRegion.parseIslands` paths. `SseClient.close()` now permanently closes the client ([#695](https://github.com/cofin/vertebra/pull/695)).
+- Removed the `_make_handler_id` wrapper from `vertebra` and `vertebra.framework.app` (import `make_handler_id` from `vertebra.server.routing.paths`), split `vertebra.embeddings._pushdown` into `vertebra.embeddings.pushdown` and `vertebra.db.driver.vector_pushdown`, renamed cross-directory underscore modules and all 19 single-underscore `vertebra._vertebra` symbols (including `RequestTask` and `WsgiStartResponse`) to plain names, and trimmed private re-exports ([#693](https://github.com/cofin/vertebra/pull/693)).
+- Consolidated internal Python helpers (including `vertebra.extensions.session_helpers` shipped in `vertebra-server`), folded six small internal modules into neighbors, split five large Rust modules into submodules, and enabled Ruff `C901` (`max-complexity = 35`) ([#694](https://github.com/cofin/vertebra/pull/694), [#696](https://github.com/cofin/vertebra/pull/696)).
+- Derived the AI Studio web exporter `@vertebra/client` dependency from `vertebra.__version__` (`f"^{__version__}"`) instead of pinning a hardcoded version string.
+- Updated Oracle events reconciliation errors to recommend `manage_schema=False` instead of `migration_mode="versioned"` for compatibility with SQLSpec 0.80.0.
+- Upgraded Python, Rust, and TypeScript dependencies (`sqlspec` 0.78.0, `granian` 3.0.0, `litestar-queues` 0.21.0, `litestar-vite` 0.38.0, `litestar-asyncapi` 0.5.0, `websockets` 17.4, `webauthn` 3.1.0, `fastapi` 0.170.8, `numpy` 2.6.0, `boto3`/`botocore` 1.44.23, `tower-http` 0.7.1, `aws-sigv4` 1.8.0, `reqwest` 0.13.6, `svelte` 5.64.0).
+- **Breaking (SQLSpec storage adapter):** Aligned `ObjectStoreBackend.delete_many_sync` and `delete_many_async` with SQLSpec 0.78.0 `ObjectStoreBase` (`paths: Iterable[str | Path]`, `missing_ok: bool = True`, `batch_size: int = 1000`, `**kwargs`, returning `None`). `SyncObjectStore.delete_many` and `AsyncObjectStore.delete_many` still return `int`.
+- Wrapped custom `json_serializer` values for `declared_json_coercer` in value-comparable `DeclaredJsonCoercer` so SQLSpec `StatementConfig` equality and hashing remain stable across repeated calls.
+
+### Fixed
+
+- Fixed runtime, concurrency, and extension bugs across middleware `type_encoders`, `LameDuckController`, `KVSessionStore`, strict Base64 decoding, `WeakKeyDictionary` cookie storage, `vite:preloadError` reload loops, atomic Lua `RESPStreamQueueBackend` release/nack and cache `incr`, SQLSpec/SQLAlchemy/Django/Flask/Starlette/FastAPI/Litestar alignment (including Litestar 3 and Granian 3), per-instance `ContextVar` state in Oracle and Spanner drivers, `DatabaseRegistry.aclose()` cleanup, subprocess timeouts, shielded agent teardown, and removed remaining production `assert` statements ([#691](https://github.com/cofin/vertebra/pull/691)).
+- Fixed GC traversal in `wsgi/runner/mount.rs`, weakref probes on immutable types in `msgspec_bridge`, `Last-Event-ID` replay topic preservation in `vertebra-http`, idempotent async Oracle worker close, and unified RESP pub/sub locking ([#696](https://github.com/cofin/vertebra/pull/696)).
+- Fixed `WASMClient` error masking and safe-integer pointer checks, `LiveStateClient` pending-action and HLC carry handling, `HotReloadClient` ping guards, `installPreloadErrorRecovery` re-entrancy and clock-skew guards, `FormData` JSON `content-type` stripping, fractional `Retry-After` parsing, and `.wasm` service-worker builds ([#695](https://github.com/cofin/vertebra/pull/695)).
+- Fixed macOS Bash 3.2 parsing in `release.yaml` `test_wheels`, moved `verify_dists` and `upload_release` to `ubuntu-latest` with `gzip -1`, synchronized `EmbeddingBroker` bulk chunks with interactive drains, and isolated xdist server integration ports ([#690](https://github.com/cofin/vertebra/pull/690)).
+- Removed timing races in Discord gateway, PostgreSQL cursor `executemany` timeout, and SHM rate-limit expiry unit tests ([#699](https://github.com/cofin/vertebra/pull/699), [#702](https://github.com/cofin/vertebra/pull/702)).
+
 ## 0.13.0
 
 ### Added
@@ -48,6 +82,14 @@ All notable changes to Vertebra (`vertebra-core`) are documented in this file.
 - Added shared-URL dual-version A2A `0.3.0` and `1.0` serving on JSON-RPC and HTTP+JSON routes (`A2AHttpHandler`, `V03CompatDispatcher`, `A2ABindingsConfig` `OpenTelemetryPlugin` wiring, dual Agent Cards, `A2A-Extensions` and `X-A2A-Extensions` headers, and Litestar dual-route mounting), raised the `a2a-sdk[signing]` floor to `>=1.4.1`, and added outbound `0.3.0`/`1.0` auto-detection with HTTP+JSON `0.3.0` support in `A2AClient` and `a2a_to_tools` ([#643](https://github.com/cofin/vertebra/pull/643)).
 - Added per-wheel Tokio runtime configuration (`RuntimeConfig`, `configure_runtime`, `set_embedded_runtime_handle`) with `vtb-<label>` thread names, smaller default worker caps (`2..=4` for async IO and `1` for blocking-only SQLite and DuckDB), `vtb-http` runtime sharing with statically linked `vertebra-py`, and per-consumer `BatchBridge` wakeups with single inline event-loop shards (`loop_shards`) by default on embedded workers ([#664](https://github.com/cofin/vertebra/pull/664), [#669](https://github.com/cofin/vertebra/pull/669)).
 - Expanded the release wheel matrix to cover macOS `x86_64` by default alongside `arm64`, `musllinux` (`x86_64` and `aarch64`), and `windows-11-arm` (`ARM64`), refreshed Vertebra branding, and published server benchmarks in `docs/architecture/benchmarks.md` ([#645](https://github.com/cofin/vertebra/pull/645), [#646](https://github.com/cofin/vertebra/pull/646), [#648](https://github.com/cofin/vertebra/pull/648), [#668](https://github.com/cofin/vertebra/pull/668)).
+- Added `SyncObjectStore.delete_prefix`, `AsyncObjectStore.delete_prefix`, and `ObjectStoreBackend` batch/prefix delete methods (`delete_many_sync`, `delete_many_async`, `delete_prefix_sync`, `delete_prefix_async`).
+- Exported `installPreloadErrorRecovery`, `DEFAULT_PRELOAD_ERROR_STORAGE_KEY`, `DEFAULT_PRELOAD_ERROR_COOLDOWN_MS`, `PreloadErrorRecoveryOptions`, and `PreloadErrorRecoveryDisposer` from `@vertebra/client` and `@vertebra/client/vite`, plus opt-in `SPAConfig.preload_error_recovery` for manifest-rendered HTML shells.
+- Added typed SSE channel detection and generated `connectSse`, `connectWs`, and `createTypedChannels` helpers in AsyncAPI TypeScript codegen.
+- Added `QueueHeartbeatResult.locked_job_ids`, `QueueConfig.heartbeat_miss_threshold` (default `2`), `QueueConfig.retry_policy`, `QueueConfig.retry_backoff`, `QueueConfig.error_sanitizer`, `MaintenanceSweepResult`, and `on_maintenance_complete` callbacks on `QueueConfig`, `QueuePlugin`, and `WorkerRunner`.
+- Exposed `maintenance_coordination` and `native_uuid_id` in `create_sqlspec_queue_config`.
+- Added 3-letter month (`JAN` to `DEC`) and weekday (`SUN` to `SAT`) name parsing in `CronExpression` alongside direct `UTC` and `Etc/UTC` resolution and `tzdata` error guidance.
+- Added `SyncQueuePayloadCapable` and `AsyncQueuePayloadCapable` (`replace_payload`) and grouped `get_statistics` across SQL, SQLite, Oracle, Spanner, MongoDB, and RESP queue stores, plus `PendingStream` in `vertebra.server.responses`.
+- Added cross-process execution-reference and external-dispatch methods (`set_execution_ref`, `clear_execution_ref`, `replace_execution_ref`, `reserve_external_dispatch`, `reserve_scheduled_execution_ref`, `release_external_dispatch`, `finalize_external_dispatch`, `set_execution_backend`, `list_dispatch_repair_candidates`) and worker-derived `lease_seconds` on `StoreQueueBackend` ([#682](https://github.com/cofin/vertebra/issues/682)).
 
 ### Removed
 
@@ -317,6 +359,61 @@ Rows marked `(merged)` fold legacy modules into one target module or package.
 | `vertebra.testing._base` | `vertebra.testing._common` |
 | `vertebra.utils.serializers._pydantic` | `vertebra.utils.serializers.pydantic` |
 
+- Updated AsyncAPI schema generation and codegen defaults to AsyncAPI `3.1.0`, adding Draft-07 tuple `items`, boolean schemas, `MultiFormatSchema`, `op.reply` message resolution, and RFC 6901 URI fragment escaping.
+- Updated generated TypeScript route and channel helpers to emit `Record<never, never>` and `keyof ... extends never` checks so parameterless calls compile with `noUncheckedIndexedAccess: true`.
+- Forwarded `declared_json_coercer` and `PgJSON` wrapper registration (feature-detected) across SQLSpec statement configuration and all 12 SQLSpec adapters, and updated `vertebra-postgres` to encode Python booleans, integers, floats, tuples, and empty lists as JSON/JSONB payloads for `JSON`/`JSONB` target OIDs.
+- Sorted bulk heartbeat, touch, and clear job IDs lexicographically across SQL, Spanner, MongoDB, shared-memory, and Litestar queue backends, updated PostgreSQL queue lease renewals to use `FOR NO KEY UPDATE OF q SKIP LOCKED` with locked-row classification, and updated Oracle and Spanner heartbeat statements to maintain `heartbeat_at_ms`.
+- Added structured `WARNING` and `ERROR` task failure logging with `exc_info` (omitted for `NonRetryableError` or when `error_sanitizer` is configured) in `QueueService`.
+- Evolved `TaskAwaitable` in `vertebra-core` to implement the `asyncio` Future protocol directly in Rust, resume `_RequestTask` without allocating an `asyncio.Future` per await, and migrate PostgreSQL `PgLoopOneshot` and replication futures.
+- Added a shared `blocking_lane` worker pool in `vertebra-core` (bounded by `max_blocking_threads` with a short spin-before-park handoff and pre-start cancellation skip) and lock-free per-operation atomic cancellation across SQLite, DuckDB, and Oracle.
+- Reduced driver row-decoding allocations across PostgreSQL (`TypeCatalog` domain fast path, cached statement oneshot-clean flags, and hoisted Python type lookups), Oracle (single-pass `ReplyShape` decoding and cached Python types), MySQL, DuckDB, SQL Server, Sybase, and IBM Db2.
+- Reduced HTTP and worker hot-path allocations in `vertebra-http` (direct stream header forwarding, borrowed request log parts, and stack-formatted peer IPs), `vertebra-py` (single-lock ASGI streaming `send`, inline small SHM stream frames, and shared `EmptyAwaitable`/`ValueAwaitable` in RSGI), and `Worker` (`gc.freeze()` after startup and `_BatchDispatchConfig`).
+- Updated `tools/benchmarks/apps/data_native.py` and native PostgreSQL and SQLite benchmark drivers to use `select(..., schema_type=...)` and `fetch_json_bytes` (`/async-db-json`).
+- Consolidated 125 internal Python modules without import shims while preserving every documented public export, package `__all__`, `vtb` CLI command, and wheel boundary. Shared code was lifted into `_AdapterLifecycleMixin` (`vertebra.extensions.sqlspec.driver.config`), `BaseSyncSqlQueueStore` and `BaseAsyncSqlQueueStore` (`vertebra.db.driver.sql_queue`), `SyncDatabaseDriver` and `AsyncDatabaseDriver` (`vertebra.db.driver._sync` / `_async`), `_SQLVectorPushdown` (`vertebra.embeddings._pushdown`), `vertebra.extensions.web`, `vertebra.framework.security`, `vertebra.agent.core` / `vertebra.agent.stdio`, and `vertebra.build.codegen._emitter`. Removed unused internal helpers, dead queue DDL constants, and the unused `tools/benchmarks/a2a_grpc.py` and `tools/benchmarks/realtime_fanout.py` scripts.
+
+| Removed internal module | New canonical location |
+| --- | --- |
+| `vertebra.extensions.starlette.{channels,config,mcp,offload,openapi,plugin,queues,router,security,storage,store,vite}` | `vertebra.extensions.starlette` (`vertebra.extensions.web` / owning subsystem) |
+| `vertebra.extensions.fastapi.{channels,config,mcp,offload,openapi,queues,responses,router,security,storage,store,vite}` | `vertebra.extensions.fastapi` (`vertebra.extensions.web` / `plugin`) |
+| `vertebra.extensions.flask.{config,security}` | `vertebra.extensions.flask` (`plugin` / `vertebra.framework.security`) |
+| `vertebra.extensions.django.{config,templates,vite}` | `vertebra.extensions.django.plugin` |
+| `vertebra.extensions.django.db.{models,queryset}` | `vertebra.extensions.django.db` |
+| `vertebra.extensions.django.db.backends.{bigquery,duckdb,mssql,spanner}.{introspection,operations,schema}` | `vertebra.extensions.django.db.backends.<engine>.base` |
+| `vertebra.extensions.litestar._direct_plan` | `vertebra.extensions.litestar.fastpath` |
+| `vertebra.extensions.litestar.{asyncapi,htmx,vite}.plugin`, `autowire.integration`, `email.backend` | `vertebra.extensions.litestar.{asyncapi,htmx,vite,autowire,email}` |
+| `vertebra.extensions.litestar.security.{exclusions,ingress,jwt,ratelimit}` | `vertebra.extensions.litestar.security` |
+| `vertebra.extensions.litestar.mcp.{a2a,accelerator,card,plugin,skills,tasks}` | `vertebra.extensions.litestar.mcp` |
+| `vertebra.extensions.grpc.{embeddings,plugin,web_wire}` | `vertebra.extensions.grpc.{registry,framing}` |
+| `vertebra.extensions.sqlspec.adapters.<engine>._typing` (all 12 engines) | `vertebra.extensions.sqlspec.adapters.<engine>.config` (Oracle sessionless contexts in `driver`) |
+| `vertebra.extensions.sqlspec.adapters.{db2,duckdb,mssql,mysql,postgres,sqlite}.data_dictionary` | `vertebra.extensions.sqlspec.adapters.<engine>.driver` |
+| `vertebra.extensions.sqlalchemy.dialects.{databricks,db2,spanner,sybase}.reflection` | `vertebra.extensions.sqlalchemy.dialects.<engine>.dialect` |
+| `vertebra.db.adapters.{bigquery,databricks,db2,duckdb,mssql,mysql,sqlite,sybase}.pipeline` | `vertebra.db.adapters.<engine>.driver` |
+| `vertebra.db.adapters.{redis,valkey}.queue` | `vertebra.db.adapters.{redis,valkey}.driver` |
+| `vertebra.utils.{correlation,dispatch,type_converters,uuids}` | `vertebra.utils.schema` (`time_iso_convert`), stdlib `uuid`, rest removed |
+| `vertebra.framework.queues.backends.shm` | `vertebra.framework.queues.backends.core` |
+| `vertebra.framework.queues.service.{enqueue,queries}` | `vertebra.framework.queues.service.core` |
+| `vertebra.framework.security.controllers` | `vertebra.framework.security.guards` |
+| `vertebra.framework.security.plugin.cli` | `vertebra.framework.security.plugin.mechanisms` |
+| `vertebra.server.mounts.nested` | `vertebra.server.mounts.runners` |
+| `vertebra.agent.mcp.registry.{discovery,helpers}` | `vertebra.agent.mcp.registry.{core,catalog}` |
+| `vertebra.agent.mcp._core.{skills,tasks}` | `vertebra.agent.mcp._core.{resources,streams}` |
+| `vertebra.agent.mcp.{task_binding,sse_text}` | `vertebra.agent.mcp.tasks`, `vertebra.agent.mcp.client.models` |
+| `vertebra.agent.mcp.client.facade` | `vertebra.agent.mcp.client` |
+| `vertebra.agent.acp.stdio` | `vertebra.agent.acp.stdio_bridge` |
+| `vertebra.agent.a2a.{grpc,task_cache}` | `vertebra.agent.a2a.{grpc_routes,tasks}` |
+| `vertebra.agent.a2a.service.shared` | `vertebra.agent.a2a.service.core` |
+| `vertebra.build.{assets,_vite}` | `vertebra.framework.frontend.assets`, `vertebra.build._orchestrator` |
+| `vertebra.build.codegen.markers` | `vertebra.di`, `vertebra.framework.params` |
+| `vertebra.cli.ai.{bridge,call,export,install}` | `vertebra.cli.ai` |
+| `vertebra.cli.banner.logos` | `vertebra.cli.banner.renderer` |
+| `vertebra.testing.{_ingress_admission,_ingress_ops}` | `vertebra.testing._ingress` |
+
+- Deduplicated Rust `Sync*` and `Async*` PyO3 client methods with `macro_rules!` across PostgreSQL, Db2, SQL Server, Sybase, Databricks, SQLite, BigQuery, and Spanner while keeping separate sync and async classes and unchanged `.pyi` stubs; lifted shared MessagePack writers, `encode_wire_result`, `extract_raw_json_value`, `DbErrorClass`, `SmallPyArgs`, and `build_strict_tls_config` into `vertebra-db`; moved `dbrpc_test_codec.rs` into `vertebra-test-support`; extracted `CorrelationTable`, `WorkerProcessState`, and shared WebTransport stream halves/queues; folded 11 small Rust modules into their callers (`layout.rs`, `outbound/sigv4.rs`, `async_bridge.rs`, `synthetic.rs`, `file_io.rs`, `webtransport_shm.rs`, `routing.rs`, `multipart.rs`, `mcp_bridge.rs`, `store/error.rs`, `r2.rs`); and dropped duplicate `py_async` tests and unused internal symbols.
+- Consolidated `@vertebra/client` ACP transport, origin, fetch/abort, and plain-object helpers into `src/internal/`, removed unused `src/internal/async_runner.ts` (`createSequencedRunner`, `runTrackedMutation`), and moved React `useMutation` and realtime hooks onto `createMutationController` and `useRealtimeBinding` with all package exports unchanged and smaller JS output.
+- Deduplicated benchmark routes, SQL constants, and adapter comparison CLIs under `tools/benchmarks/` (removing `tools/benchmarks/postgres.py` and `tools/benchmarks/adapters/sql/postgres.py`), shared workspace package discovery and smoke runners across `tools/scripts/` and `tools/pgo/`, replaced hand-written `[[tool.bumpversion.files]]` entries in `pyproject.toml` with `tools/scripts/bump_version.py`, simplified per-engine `Makefile` definitions, trimmed duplicated reference sections in `docs/`, and extracted shared GitHub Actions composite actions with `uv.lock`-scoped `.venv` caches and unified `test-rust` target directory reuse.
+- Consolidated redundant Python test suites into parameterized contract modules across SQLSpec adapters, SQLAlchemy dialects, Django backends, SQL queue stores, CDC, database cursors, pipelines, server dispatch and mounts, framework queues, MCP, A2A, CLI, packaging, and codegen. Moved shared fakes into `src/py/tests/_support/`, removed 87 duplicate or scaffolding test files (net 80 fewer files), and updated `Makefile` engine targets and `.github/workflows/ci-full.yml`.
+- Sped up the Python unit suite by skipping process-wide `gc.freeze()` during unit `Worker` runs (with a dedicated reference-count test) and batching compatible cold-import probes. Replaced `openssl` subprocesses with cached `cryptography` fixtures, swapped `ThreadingHTTPServer` stubs and fixed polling sleeps for fakes and events, lowered loopback server poll intervals, and pinned DuckDB test connections to `threads=1`.
+
 ### Fixed
 
 - Preserved user `extra=` fields in `StructuredFormatter`, `JsonFormatter`, `DevFormatter`, and `telemetry.LogHandler`; enforced boolean, level, and format validation; attached request context (`request_id`, `method`, `path`) and JSON formatting to PyO3 stream, WSGI pool, and `vertebra-http` logs; surfaced root-cause import failures and exit codes across `vtb run`, `vtb dev`, and worker CLI; ran `before_send` and telemetry spans across streaming, tuple, Arrow, and storage responses; preserved streaming and async generator cleanup through Python middleware; fixed mount prefix normalization, guard routing, `contextvars` propagation, atomic `KVSessionStore` account-index writes, and multi-app shared store reference counting; and fixed `rename_if_not_exists`, create-only multipart uploads, and presigned GCS CMEK `PUT` signatures ([#436](https://github.com/cofin/vertebra/issues/436), [#437](https://github.com/cofin/vertebra/issues/437), [#438](https://github.com/cofin/vertebra/issues/438), [#439](https://github.com/cofin/vertebra/issues/439), [#440](https://github.com/cofin/vertebra/issues/440), [#441](https://github.com/cofin/vertebra/issues/441), [#515](https://github.com/cofin/vertebra/issues/515), [#516](https://github.com/cofin/vertebra/issues/516), [#518](https://github.com/cofin/vertebra/issues/518), [#519](https://github.com/cofin/vertebra/issues/519), [#520](https://github.com/cofin/vertebra/issues/520), [#521](https://github.com/cofin/vertebra/issues/521), [#526](https://github.com/cofin/vertebra/issues/526), [#527](https://github.com/cofin/vertebra/issues/527)).
@@ -339,6 +436,24 @@ Rows marked `(merged)` fold legacy modules into one target module or package.
 - Skipped FastAPI and Starlette fastpath extraction on routes, routers, and mounts with middleware or `max_body_size` wrappers so those requests flow through the ASGI stack ([#656](https://github.com/cofin/vertebra/issues/656), [#665](https://github.com/cofin/vertebra/pull/665)).
 - Fenced lost queue visibility claims across worker execution, runner unwinds, and Memory, SHM, SQL, SQLite, MongoDB, Spanner, and RESP queue backends so stale workers never cancel reclaimed jobs or overwrite peer results ([#657](https://github.com/cofin/vertebra/issues/657), [#666](https://github.com/cofin/vertebra/pull/666)).
 - Preserved `contextvars.Context` isolation with an RAII guard across stepped native, ASGI, and RSGI coroutine execution, and switched `sessions._SHARED` to `WeakValueDictionary` so dropped realtime mounts are garbage-collected ([#551](https://github.com/cofin/vertebra/pull/551), [#664](https://github.com/cofin/vertebra/pull/664)).
+- Stabilized `test_auto_mode_zero_io_fastpath_and_shared_server_config` under shared-runner jitter and added a Rust unit test asserting the `2_000` microsecond `VERTEBRA_WSGI_STALL_US` default ([#677](https://github.com/cofin/vertebra/issues/677)).
+- Matched exception subclasses in `ProblemDetailsPlugin` `log_traceback_for` checks using `issubclass()`.
+- Fixed SQLSpec native plugin type resolution to reject `NoneType`, preserved `declared_parameters` in filtered `execute_many`, tightened Spanner typed-descriptor detection against user dicts containing `type` and `value`, prioritized DuckDB `IO Error` and `Out of Memory` as `OperationalError`, and guarded event hub notify pumps, pool destroy hooks, `ChannelBus.aclose()`, `OracleVersionCache`, `ObjectStoreRegistry`, and CLI `sys.path` updates.
+- Fixed object storage `_qualify` relative keys repeating `base_path`, zero-or-more segment `**` glob matching, trailing `/` prefix delete boundaries, `NotADirectoryError` normalization, and partial-chunk `local_metadata` eviction in Rust `delete_many`.
+- Aligned Python and Rust SPA fallback negotiation (`Accept` specificity on `/`, `Vary: Accept`, `Content-Type: text/plain; charset=utf-8` on Rust static 404 responses, discovery exclusions on `/.well-known/*`, `/robots.txt`, and `/sitemap.xml`, and CSS/module `crossorigin` and `integrity` attributes on HTML tags and `Link` headers).
+- Fixed workspace-hoisted `node_modules`/`.bin`/lockfile resolution, `include_in_schema=False` opt-in codegen (`opt["vertebra_route"]` and `opt["type_gen"]`), Litestar `ASGIMiddleware` offload checks, and Tauri `localhost`/`127.0.0.1` host matching and `vtb doctor` configuration checks.
+- Fixed `Task.using(retry_policy=...)` forwarding, worker teardown exception masking, `_SqlQueueBackendBase.heartbeat` per-ID fallback probing, and Litestar `StoreQueueBackend` / `SharedQueueBackend` stale `execution_ref` clearing, bounded `requeue_stale_running`, `list_running_external` pending/scheduled inclusion, and `expected_execution_ref` fencing.
+- Fixed Python 3.14 `\z` regex glob suffix matching in `vertebra.storage._common` and retry jitter tolerance in queue worker tests ([#681](https://github.com/cofin/vertebra/issues/681)).
+- Replaced `_SteppedCoroutine` with native `_RequestTask` (`RequestTaskScope`) across `drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` so every async request runs inside an active task from its first step, fixing `RuntimeError: No current task` 500s under FastAPI `@app.middleware("http")` and Starlette `BaseHTTPMiddleware`.
+- Unified streamed response ownership and cleanup across app, route, flattened mount, and nested mount middleware in `PendingStream` and collapsed middleware response coercion in `vertebra.server.responses.coercion`.
+- Fixed Litestar `StoreQueueBackend` cross-process `execution_ref` persistence via `replace_payload`, worker-derived claim leases, unified heartbeat-aware `requeue_stale_running`, uncapped `get_statistics` and `cancel_tasks`, and batched `touch_heartbeats` ([#682](https://github.com/cofin/vertebra/issues/682)).
+- Restricted queue store `expire_overdue` to unclaimed rows across all engines, capped Spanner claim and reap attempts at `max_retries`, populated Oracle `reap_stale` `error` and `completed_at_ms`, and raised `RuntimeError` after lost SQLite `reserve_identity` retries.
+- Routed `WorkerRunner` stale reaping through `backend.reap_stale()` and returned the stored `TaskEnvelope` on duplicate `SharedQueueBackend.enqueue_sync` idempotency keys.
+- Bounded stdio JSON-RPC line lengths in `vertebra.agent.mcp.stdio`, kept reading ASGI disconnects in `vertebra.agent.mcp.routes`, and exported `vertebra.agent.mcp.experimental` symbols lazily.
+- Forwarded `vite_config` in `vertebra.extensions.starlette.VertebraPlugin` and measured worker restart crash windows from the first crash in `vertebra-http`.
+- Fixed `drive_native_batch` silently dropping Python generators and other unsized iterables when `__len__` raises `TypeError`.
+- Unified `_vertebra.encode_sse_message` with `asgi/protocol.rs` so SSE fields split only on CR/LF per the SSE specification and omit `data:` when `data` is `None` alongside `event` or `id`.
+- Broke a circular import between `vertebra.server.mounts.runners` and `vertebra.server.worker.lifespan` by resolving `_enter_shared_lifespan` inside `enter_mount_lifespans` when running mount lifespans.
 
 ## 0.12.0
 

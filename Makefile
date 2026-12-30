@@ -821,7 +821,7 @@ _release-finish:
 	@echo "${OK} Version bumped to $$version"
 	@echo ""
 	@echo "${INFO} Next steps:"
-	@echo "  1. Add a '## $$version' section to CHANGELOG.md"
+	@echo "  1. Review the stamped '## $$version' section in CHANGELOG.md and docs/changelog/index.md (or add entries if '## Unreleased' was empty)"
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"

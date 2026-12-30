@@ -145,3 +145,66 @@ def test_bump_workspace_version_fails_on_missing_companion_pin(tmp_path: Path) -
     with pytest.raises(ValueError, match="vertebra-core==0.13.0"):
         bump_workspace_version(tmp_path, action="patch")
     assert read_current_version(tmp_path) == "0.13.0"
+
+
+def test_bump_workspace_version_stamps_unreleased_changelogs_on_stable_release(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify stable bumps stamp populated '## Unreleased' sections with version and date."""
+    _seed_workspace(tmp_path, "0.13.0")
+    (tmp_path / "docs" / "changelog").mkdir(parents=True)
+    root_log = tmp_path / "CHANGELOG.md"
+    docs_log = tmp_path / "docs" / "changelog" / "index.md"
+    sample = "# Changelog\n\n## Unreleased\n\n### Added\n\n- Added a feature.\n\n## 0.13.0\n\n- Previous release.\n"
+    root_log.write_text(sample, encoding="utf-8")
+    docs_log.write_text(sample, encoding="utf-8")
+
+    assert main(["--dry-run", "minor", "--date", "2026-12-30", "--repo-root", str(tmp_path)]) == 0
+    assert root_log.read_text(encoding="utf-8") == sample
+    assert docs_log.read_text(encoding="utf-8") == sample
+
+    assert main(["minor", "--date", "2026-12-30", "--repo-root", str(tmp_path)]) == 0
+    expected = (
+        "# Changelog\n\n## Unreleased\n\n## 0.14.0 (2026-12-30)\n\n"
+        "### Added\n\n- Added a feature.\n\n## 0.13.0\n\n- Previous release.\n"
+    )
+    assert root_log.read_text(encoding="utf-8") == expected
+    assert docs_log.read_text(encoding="utf-8") == expected
+    assert capsys.readouterr().err == ""
+
+
+def test_bump_workspace_version_skips_changelogs_on_prerelease_and_warns_when_empty(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify pre-releases keep '## Unreleased' open and empty sections emit a warning without stamping."""
+    _seed_workspace(tmp_path, "0.13.0")
+    root_log = tmp_path / "CHANGELOG.md"
+    populated = "# Changelog\n\n## Unreleased\n\n### Fixed\n\n- Fixed a bug.\n\n## 0.13.0\n"
+    root_log.write_text(populated, encoding="utf-8")
+
+    assert main(["--version", "0.14.0-alpha.1", "--date", "2026-12-30", "--repo-root", str(tmp_path)]) == 0
+    assert root_log.read_text(encoding="utf-8") == populated
+
+    empty_log = "# Changelog\n\n## Unreleased\n\n## 0.13.0\n"
+    root_log.write_text(empty_log, encoding="utf-8")
+    assert main(["finalize", "--date", "2026-12-30", "--repo-root", str(tmp_path)]) == 0
+    assert root_log.read_text(encoding="utf-8") == empty_log
+    assert "skipped stamping" in capsys.readouterr().err
+
+
+def test_bump_workspace_version_rejects_duplicate_unreleased_and_bad_date(tmp_path: Path) -> None:
+    """Verify duplicate '## Unreleased' headings and malformed dates abort before writing files."""
+    _seed_workspace(tmp_path, "0.13.0")
+    root_log = tmp_path / "CHANGELOG.md"
+    root_log.write_text("# Changelog\n\n## Unreleased\n\n- A.\n\n## Unreleased\n\n- B.\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="at most 1"):
+        bump_workspace_version(tmp_path, action="patch", release_date="2026-12-30")
+    assert read_current_version(tmp_path) == "0.13.0"
+
+    root_log.write_text("# Changelog\n\n## Unreleased\n\n- A.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        bump_workspace_version(tmp_path, action="patch", release_date="12/30/2026")
+    assert read_current_version(tmp_path) == "0.13.0"

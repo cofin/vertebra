@@ -39,7 +39,11 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -126,11 +130,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``db2`` statement configuration with optional JSON codecs."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "db2",
         driver_profile,

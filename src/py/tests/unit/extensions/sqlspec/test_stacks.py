@@ -1295,7 +1295,7 @@ def test_postgres_and_oracle_add_extension_migrations_discovery(engine: str, use
     assert any("discovered_events" in stmt for stmt in driver.scripts)
 
 
-def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
+def test_reconcile_runner_merges_nested_ctx_ext_override(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _resolve_extension_targets merges nested ctx_ext[runner_ext] overrides and validates mappings."""
     cfg = PostgresSyncConfig(
         dsn="postgresql://localhost:5432/app",
@@ -1325,6 +1325,10 @@ def test_reconcile_runner_merges_nested_ctx_ext_override() -> None:
         config=cfg,
         driver=cast("Any", _RecordingSyncMigrationDriver()),
         extension_config={"litestar": {"migration_mode": "versioned"}},
+    )
+    monkeypatch.setattr(
+        "vertebra.extensions.sqlspec.reconcile.resolve_extension_migration_mode",
+        lambda *_args, **_kwargs: "versioned",
     )
     assert _resolve_extension_targets(spec, versioned_ctx, cfg, module_name=runner_module) == []
 

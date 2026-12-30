@@ -2,7 +2,7 @@
 
 import contextlib
 import threading
-from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
 from urllib.parse import unquote, urlparse
@@ -296,13 +296,27 @@ class ObjectStoreBackend(ObjectStoreBase):
         if qualified:
             self._sync_store.delete(qualified)
 
-    def delete_many_sync(self, paths: Sequence[str | Path], *, batch_size: int = 1000) -> int:
+    def delete_many_sync(
+        self,
+        paths: Iterable[str | Path],
+        *,
+        missing_ok: bool = True,
+        batch_size: int = 1000,
+        **kwargs: Any,
+    ) -> None:
         """Delete multiple qualified object keys in batches synchronously."""
+        _ = kwargs
         if isinstance(paths, (str, bytes, bytearray, Path)):
             msg = "delete_many_sync paths must be a sequence of object keys, not a single str, bytes, or Path"
             raise TypeError(msg)
         qualified = [self._qualify(path) for path in paths]
-        return self._sync_store.delete_many(qualified, batch_size=batch_size)
+        if not qualified:
+            return
+        if not missing_ok:
+            for key in qualified:
+                if not self._sync_store.exists(key):
+                    raise FileNotFoundError(key)
+        self._sync_store.delete_many(qualified, batch_size=batch_size)
 
     def delete_prefix_sync(self, prefix: str | Path, *, batch_size: int = 1000) -> int:
         """Delete objects under a qualified segment-aligned prefix in batches synchronously."""
@@ -535,13 +549,27 @@ class ObjectStoreBackend(ObjectStoreBase):
         if qualified:
             await self._async_store.delete(qualified)
 
-    async def delete_many_async(self, paths: Sequence[str | Path], *, batch_size: int = 1000) -> int:
+    async def delete_many_async(
+        self,
+        paths: Iterable[str | Path],
+        *,
+        missing_ok: bool = True,
+        batch_size: int = 1000,
+        **kwargs: Any,
+    ) -> None:
         """Delete multiple qualified object keys in batches asynchronously."""
+        _ = kwargs
         if isinstance(paths, (str, bytes, bytearray, Path)):
             msg = "delete_many_async paths must be a sequence of object keys, not a single str, bytes, or Path"
             raise TypeError(msg)
         qualified = [self._qualify(path) for path in paths]
-        return await self._async_store.delete_many(qualified, batch_size=batch_size)
+        if not qualified:
+            return
+        if not missing_ok:
+            for key in qualified:
+                if not await self._async_store.exists(key):
+                    raise FileNotFoundError(key)
+        await self._async_store.delete_many(qualified, batch_size=batch_size)
 
     async def delete_prefix_async(self, prefix: str | Path, *, batch_size: int = 1000) -> int:
         """Delete objects under a qualified segment-aligned prefix in batches asynchronously."""
