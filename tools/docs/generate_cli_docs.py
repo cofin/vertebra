@@ -78,7 +78,7 @@ def render_cli_reference(group: click.Group | None = None) -> str:
         "from vertebra.cli import cli",
         "```",
         "",
-        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
+        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone vacpack binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
         "",
         "## Global Usage",
         "",

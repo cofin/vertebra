@@ -33,7 +33,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 - **Spanner Emulator support**: Targets local emulators by setting `endpoint="http://localhost:9010"` (or `f"http://{os.environ['SPANNER_EMULATOR_HOST']}"`), automatically routing REST DDL calls to port `9020` and disabling ambient ADC credentials.
 - **Strict explicit parameter type tags**: Validates typed parameter descriptors (`{"type": "INT64", "value": 42}`, `{"type": "ARRAY", "array_type": "INT64", "value": [1, 2]}`, and Spangres `PG_JSONB` / `PG_NUMERIC` annotations) and converts `Decimal`, `bytes`, `date`, and `datetime` values natively.
 - **Change streams and durable queues**: Includes `SyncSpannerChangeStreamSource` / `AsyncSpannerChangeStreamSource` and `SyncSpannerQueueStore` / `AsyncSpannerQueueStore`.
-- **Self-contained SQLAlchemy 2.1, Alembic, DB-API 2.0, and SQLSpec**: Registers `spanner+vertebra://`, `spanner+vertebra_async://`, `spangres+vertebra://`, and `spangres+vertebra_async://` (plus `+vtb` / `+vtb_async` aliases) and DDL-batching `SpannerAlembicImpl` / `SpangresAlembicImpl` with no `sqlalchemy-spanner` dependency, alongside `vertebra.db.dbapi` and SQLSpec configs (`SpannerSyncConfig`, `SpannerAsyncConfig`, `SpangresSyncConfig`, `SpangresAsyncConfig`).
+- **Self-contained SQLAlchemy 2.1, Alembic, DB-API 2.0, and SQLSpec**: Registers `spanner+vertebra://`, `spanner+vertebra_async://`, `spangres+vertebra://`, and `spangres+vertebra_async://` and DDL-batching `SpannerAlembicImpl` / `SpangresAlembicImpl` with no `sqlalchemy-spanner` dependency, alongside `vertebra.db.dbapi` and SQLSpec configs (`SpannerSyncConfig`, `SpannerAsyncConfig`, `SpangresSyncConfig`, `SpangresAsyncConfig`).
 
 ## Quickstart
 

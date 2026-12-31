@@ -13,6 +13,7 @@ __all__ = (
     "BANNED_PHRASES",
     "DocsVerificationError",
     "main",
+    "verify_logo_parity",
     "verify_site_artifacts",
     "verify_typescript_exports",
 )
@@ -42,6 +43,18 @@ _TS_DIRECT_EXPORT_PATTERN = re.compile(
     r"^\s*export\s+(?:async\s+)?(?:class|function|const|type|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
     re.MULTILINE,
 )
+_LOGO_BLOCK_PATTERN = re.compile(
+    r"<!--\s*logos:([a-z0-9_-]+)\s*-->(.*?)<!--\s*/logos:\1\s*-->",
+    re.DOTALL,
+)
+_LOGO_IMG_TAG_SRC_PATTERN = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"')
+_README_LOGO_URL_PREFIX = "https://cofin.github.io/vertebra/assets/logos/"
+_LOGO_GROUP_DOCS: dict[str, Path] = {
+    "protocols": Path("docs/usage/server-and-workers.md"),
+    "frameworks": Path("docs/usage/server-and-workers.md"),
+    "databases": Path("docs/usage/databases.md"),
+    "storage": Path("docs/usage/storage.md"),
+}
 
 
 class DocsVerificationError(RuntimeError):
@@ -129,12 +142,15 @@ def verify_site_artifacts(
             if 'x="8" y="8" width="240" height="240"' in content or 'class="badge-bg"' in content:
                 violations.append(f"{brand_file.name}: contains outer badge border rectangle")
 
-    resolved_ts_doc = ts_doc_path if ts_doc_path is not None else Path("docs/reference/typescript-client.md")
+    default_ts_doc = Path("docs/reference/typescript-client")
+    if not default_ts_doc.is_dir():
+        default_ts_doc = Path("docs/reference/typescript-client.md")
+    resolved_ts_doc = ts_doc_path if ts_doc_path is not None else default_ts_doc
     resolved_pkg_json = (
         package_json_path if package_json_path is not None else Path("src/ts/vertebra-client/package.json")
     )
     resolved_index_ts = index_ts_path if index_ts_path is not None else Path("src/ts/vertebra-client/src/index.ts")
-    if resolved_ts_doc.is_file() and resolved_pkg_json.is_file() and resolved_index_ts.is_file():
+    if resolved_ts_doc.exists() and resolved_pkg_json.is_file() and resolved_index_ts.is_file():
         violations.extend(
             verify_typescript_exports(
                 ts_doc_path=resolved_ts_doc,
@@ -143,8 +159,82 @@ def verify_site_artifacts(
             )
         )
 
+    readme_path = Path("README.md")
+    docs_dir = Path("docs")
+    if readme_path.is_file() and (docs_dir / "index.md").is_file():
+        violations.extend(verify_logo_parity(readme_path=readme_path, docs_dir=docs_dir, site_dir=site_dir))
+
     if violations:
         raise DocsVerificationError(violations)
+    return violations
+
+
+def verify_logo_parity(
+    *,
+    readme_path: Path = Path("README.md"),
+    docs_dir: Path = Path("docs"),
+    site_dir: Path | None = None,
+) -> list[str]:
+    """Verify logo asset existence and parity across README.md, docs/index.md, and docs/usage/."""
+    violations: list[str] = []
+    readme_blocks = _extract_logo_blocks(readme_path)
+    docs_index_path = docs_dir / "index.md"
+    index_blocks = _extract_logo_blocks(docs_index_path)
+
+    all_readme_logos: list[str] = []
+    for group, usage_rel_path in _LOGO_GROUP_DOCS.items():
+        readme_entries = readme_blocks.get(group)
+        if readme_entries is None:
+            violations.append(f"{readme_path}: missing <!-- logos:{group} --> block")
+            continue
+        violations.extend(
+            _check_logo_list(
+                readme_path,
+                group,
+                readme_entries,
+                docs_dir=docs_dir,
+                site_dir=site_dir,
+                required_src_prefix=_README_LOGO_URL_PREFIX,
+            )
+        )
+        readme_logos = [rel for _, rel in readme_entries if rel]
+        all_readme_logos.extend(readme_logos)
+
+        usage_path = docs_dir / usage_rel_path.relative_to("docs")
+        if not usage_path.is_file():
+            violations.append(f"{usage_path}: missing usage documentation file for logo group {group!r}")
+        else:
+            usage_blocks = _extract_logo_blocks(usage_path)
+            usage_entries = usage_blocks.get(group)
+            if usage_entries is None:
+                violations.append(f"{usage_path}: missing <!-- logos:{group} --> block")
+            else:
+                violations.extend(
+                    _check_logo_list(usage_path, group, usage_entries, docs_dir=docs_dir, site_dir=site_dir)
+                )
+                usage_logos = [rel for _, rel in usage_entries if rel]
+                if sorted(readme_logos) != sorted(usage_logos):
+                    violations.append(
+                        f"Logo mismatch for group {group!r} between {readme_path} and {usage_path}: "
+                        f"only_in_readme={sorted(set(readme_logos) - set(usage_logos))}, "
+                        f"only_in_usage={sorted(set(usage_logos) - set(readme_logos))}"
+                    )
+
+    index_all_entries = index_blocks.get("all")
+    if index_all_entries is None:
+        violations.append(f"{docs_index_path}: missing <!-- logos:all --> block")
+    else:
+        violations.extend(
+            _check_logo_list(docs_index_path, "all", index_all_entries, docs_dir=docs_dir, site_dir=site_dir)
+        )
+        index_all = [rel for _, rel in index_all_entries if rel]
+        if sorted(all_readme_logos) != sorted(index_all):
+            violations.append(
+                f"Logo mismatch between {readme_path} and {docs_index_path}: "
+                f"only_in_readme={sorted(set(all_readme_logos) - set(index_all))}, "
+                f"only_in_index={sorted(set(index_all) - set(all_readme_logos))}"
+            )
+
     return violations
 
 
@@ -154,9 +244,12 @@ def verify_typescript_exports(
     package_json_path: Path,
     index_ts_path: Path,
 ) -> list[str]:
-    """Verify that docs/reference/typescript-client.md documents every @vertebra/client subpath and root export."""
+    """Verify that TypeScript client reference docs document every @vertebra/client subpath and root export."""
     violations: list[str] = []
-    doc_text = ts_doc_path.read_text(encoding="utf-8")
+    if ts_doc_path.is_dir():
+        doc_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(ts_doc_path.glob("*.md")))
+    else:
+        doc_text = ts_doc_path.read_text(encoding="utf-8")
 
     pkg_data = decode_json(package_json_path.read_text(encoding="utf-8"))
     pkg_name = str(pkg_data.get("name", "@vertebra/client"))
@@ -235,6 +328,54 @@ def _extract_typescript_exports(index_ts_path: Path) -> list[str]:
                 symbols.add(direct_match.group(1))
 
     return sorted(symbols)
+
+
+def _extract_logo_blocks(source_path: Path) -> dict[str, list[tuple[str, str]]]:
+    """Extract raw img src values and normalized relative logo paths keyed by <!-- logos:<group> --> name."""
+    text = source_path.read_text(encoding="utf-8")
+    blocks: dict[str, list[tuple[str, str]]] = {}
+    for match in _LOGO_BLOCK_PATTERN.finditer(text):
+        group = match.group(1)
+        entries: list[tuple[str, str]] = []
+        for img_match in _LOGO_IMG_TAG_SRC_PATTERN.finditer(match.group(2)):
+            raw_src = img_match.group(1)
+            rel_logo = raw_src.split("assets/logos/", 1)[1] if "assets/logos/" in raw_src else ""
+            entries.append((raw_src, rel_logo))
+        blocks[group] = entries
+    return blocks
+
+
+def _check_logo_list(
+    source_path: Path,
+    group: str,
+    logos: list[tuple[str, str]],
+    *,
+    docs_dir: Path,
+    site_dir: Path | None,
+    required_src_prefix: str | None = None,
+) -> list[str]:
+    """Check logo URL prefixes, duplicates, and on-disk asset existence for one <!-- logos:* --> block."""
+    violations: list[str] = []
+    seen: set[str] = set()
+    for raw_src, rel_logo in logos:
+        if required_src_prefix is not None and not raw_src.startswith(required_src_prefix):
+            violations.append(
+                f"{source_path} (logos:{group}): logo src {raw_src!r} must start with {required_src_prefix!r}"
+            )
+        if not rel_logo:
+            violations.append(f"{source_path} (logos:{group}): logo src {raw_src!r} does not reference assets/logos/")
+            continue
+        if rel_logo in seen:
+            violations.append(f"{source_path} (logos:{group}): duplicate logo asset {rel_logo!r}")
+        seen.add(rel_logo)
+        disk_asset = docs_dir / "assets" / "logos" / rel_logo
+        if not disk_asset.is_file():
+            violations.append(f"{source_path} (logos:{group}): missing logo asset {disk_asset}")
+        if site_dir is not None:
+            built_asset = site_dir / "assets" / "logos" / rel_logo
+            if not built_asset.is_file():
+                violations.append(f"{source_path} (logos:{group}): missing built logo asset {built_asset}")
+    return violations
 
 
 def _is_size_exempt(rel_posix: str) -> bool:

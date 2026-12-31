@@ -11,7 +11,8 @@ resources with `on_shutdown` on exit (`run_lifespan=False` disables this).
 Pass test doubles through `Vertebra(dependencies=...)` to override providers:
 
 ```python
-from vertebra import Provider, State, TypeDependency, Vertebra, get
+from vertebra import Provider, State, Vertebra, get
+from vertebra.di import TypeDependency
 from vertebra.testing import create_test_client
 
 
@@ -54,8 +55,7 @@ headers (including `Max-Age=0` deletions), and binds the application to every
 native `Request` so `request.url_for(...)` works inside handlers:
 
 ```python
-from vertebra import FromCookie, Vertebra, get, post
-from vertebra._vertebra import Request, Response
+from vertebra import FromCookie, Request, Response, Vertebra, get, post
 from vertebra.testing import SyncTestClient
 
 
@@ -96,7 +96,8 @@ server exceptions directly to `pytest`:
 
 ```python
 import pytest
-from vertebra import ProblemDetailsConfig, ProblemDetailsPlugin, Vertebra, get
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsPlugin
+from vertebra import Vertebra, get
 from vertebra.testing import SyncTestClient
 
 

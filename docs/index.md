@@ -14,7 +14,7 @@ hide:
     <span class="vertebra-brand-text">Vertebra</span>
   </div>
   <p class="vertebra-hero-lead">
-    One runtime for Python and TypeScript: backend, frontend, web, gRPC, workers, and standalone apps.
+    HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python.
   </p>
   <div class="vertebra-hero-actions">
     <a class="vertebra-cta vertebra-cta--primary" href="getting-started/quickstart/">Get Started</a>
@@ -22,6 +22,14 @@ hide:
     <a class="vertebra-cta" href="reference/">API Reference</a>
   </div>
 </div>
+
+## Pick a starting point
+
+| Goal | Package | What you get |
+| --- | --- | --- |
+| Build a web or agent app | `vertebra-server` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server, `Vertebra` framework, MCP/A2A/ACP runtimes, and `vtb` CLI. |
+| Host an existing Python app | `vertebra-server` | Serve Litestar, FastAPI, Starlette, Flask, or Django over ASGI, WSGI, or RSGI 2.0, and mount apps side by side. |
+| Use a driver or storage alone | `vertebra-postgres` or `vertebra-storage` | Standalone drivers for 15 database and cache engines and object storage, depending only on `vertebra-core` (`msgspec`) with no C client libraries. |
 
 ## Install
 
@@ -42,9 +50,9 @@ hide:
     poetry add vertebra-server
     ```
 
-The `@vertebra/client` TypeScript SDK ships inside the Python wheel and is served directly by Vertebra, so you do not need npm to use it.
+The `@vertebra/client` TypeScript SDK ships inside `vertebra-server` and is served directly by Vertebra, so you do not need npm to use it.
 
-## Works With
+## Works with
 
 Select a logo to open its guide.
 
@@ -61,6 +69,7 @@ Select a logo to open its guide.
       <a class="vtb-logo-card" href="usage/extensions/#grpc-services"><img src="assets/logos/protocols/grpc.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">gRPC</span><span class="vtb-logo-card__meta">native routes</span></span></a>
       <a class="vtb-logo-card" href="usage/agent-protocols/"><img src="assets/logos/protocols/mcp.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MCP</span><span class="vtb-logo-card__meta">tools and resources</span></span></a>
       <a class="vtb-logo-card" href="usage/a2a-and-workflows/#agent-to-agent-protocol"><img src="assets/logos/protocols/a2a.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">A2A</span><span class="vtb-logo-card__meta">agent-to-agent</span></span></a>
+      <a class="vtb-logo-card" href="usage/agent-protocols/#acp-a2ui-v10-ai-studio-build-export-gemini-live"><img src="assets/logos/protocols/acp.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">ACP</span><span class="vtb-logo-card__meta">agent client protocol</span></span></a>
     </div>
 
 === "Frameworks"
@@ -107,7 +116,7 @@ Select a logo to open its guide.
     </div>
 <!-- /logos:all -->
 
-## First Application
+## First application
 
 Define handlers in `app.py` and pass them to `Vertebra`.
 
@@ -131,22 +140,22 @@ vtb run app:app --host 127.0.0.1 --port 8000
 
 ## Explore Vertebra
 
-| Section | What You Will Find |
+| Section | What you will find |
 | --- | --- |
-| **[Getting Started](getting-started/index.md)** | Installation, quickstart, configuration, CLI workflows, runnable examples, and changelog. |
+| **[Getting Started](getting-started/index.md)** | Installation, quickstart, configuration, CLI workflows, and changelog. |
 | **[Usage](usage/index.md)** | Guides for routing, workers, databases, object storage, frontend and SSR, and AI agents. |
 | **[Architecture](architecture/index.md)** | How the HTTP server, shared-memory transport, worker lanes, and bundler work together. |
 | **[Reference](reference/index.md)** | API documentation for Python packages, native extensions, the TypeScript client, and the CLI. |
 | **[Examples](examples/index.md)** | Runnable Python examples covering routing, queues, live state, storage, databases, and agents. |
 
-## Core Capabilities
+## Core capabilities
 
-| Area | What's included |
+| Area | What is included |
 | --- | --- |
 | **HTTP server** | HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSockets, SSE, TLS, compression, and static files. |
-| **Existing apps** | Run Litestar, FastAPI, Starlette, Flask, and Django apps over ASGI, WSGI, or RSGI with `vtb run`, and mount apps side by side with `--mount`. |
+| **Existing apps** | Run Litestar, FastAPI, Starlette, Flask, and Django apps over ASGI, WSGI, or RSGI 2.0 with `vtb run`, and mount apps side by side with `--mount`. |
 | **Concurrency** | Runs in-process by default, scales across worker processes over shared memory on standard Python, and scales across threads on free-threaded Python. |
 | **Databases** | Standalone sync and async drivers for 15 database and cache engines, with pipelining, cloud IAM dialers, change feeds, and Arrow support. |
 | **Object storage** | Sync and async API for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores, with streaming and Parquet range reads. |
-| **Frontend & SSR** | TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, HTMX, and a bundled TypeScript client with schema codegen. |
-| **AI & agents** | Built-in MCP and A2A servers, a stdio bridge, tool workflows, and vector embeddings. |
+| **Frontend and SSR** | TypeScript/JSX bundler, QuickJS server-side rendering, Inertia, HTMX, and a bundled TypeScript client with schema codegen. |
+| **AI and agents** | Built-in MCP, A2A, and ACP servers, a stdio bridge, tool workflows, and vector embeddings. |

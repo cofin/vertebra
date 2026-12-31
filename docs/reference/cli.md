@@ -4,7 +4,7 @@
 from vertebra.cli import cli
 ```
 
-Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.
+Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone vacpack binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.
 
 ## Global Usage
 
@@ -48,7 +48,7 @@ vtb run [OPTIONS] [APP]
 | `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
-| `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
+| `--interface` | `choice(auto | asgi | rsgi | rsgi-sync | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, rsgi-sync, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | - | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio; inherits VERTEBRA_LOOP, default auto) |
 | `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
@@ -105,7 +105,7 @@ vtb dev [OPTIONS] [APP]
 | `--access-log`, `--no-access-log` | `flag` | - | Enable or disable HTTP access logs |
 | `--access-log-format` | `text` | - | HTTP access log format |
 | `--asgi` | `flag` | `False` | Run in ASGI mode (disable native pipeline) |
-| `--interface` | `choice(auto | asgi | rsgi | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, or wsgi) |
+| `--interface` | `choice(auto | asgi | rsgi | rsgi-sync | wsgi)` | `"auto"` | Gateway protocol interface (auto, asgi, rsgi, rsgi-sync, or wsgi) |
 | `--loop` | `choice(auto | uvloop | winloop | rloop | zuvloop | asyncio)` | - | Event loop backend (auto, uvloop, winloop, rloop, zuvloop, or asyncio; inherits VERTEBRA_LOOP, default auto) |
 | `--with-workers`, `--no-workers` | `flag` | - | Co-locate background WorkerRunner lanes inside the server process |
 | `--queues` | `text` | - | Comma-separated queue lane names for co-located workers (e.g. default,embeddings) |
@@ -129,7 +129,8 @@ vtb init [OPTIONS] <NAME>
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `--template` | `text` | `"default"` | Project template: default, web |
+| `--template` | `choice(default | web)` | `"default"` | Project template. |
+| `--db` | `choice(none | sqlite | postgres)` | `"none"` | Optional database backend integration. |
 
 #### `vtb build`
 

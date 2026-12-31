@@ -118,12 +118,12 @@ The registry's declarative config registration and annotation-only driver import
 | **Pure-Python per-worker connection pools only** | Zero custom Rust driver code, but suffers from `W x pool_size` connection multiplication, C client library packaging friction (`libclntsh.so`, `msodbcsql18`), and high GIL object allocation overhead on analytical queries. | Rejected. |
 | **Bespoke Vertebra-only ORM / query layer** | Fast wire execution, but fragments the Litestar / SQLSpec / Advanced Alchemy ecosystem and forces users to rewrite repositories and migrations. | Rejected. |
 | **PyO3 per-row Arrow encoding from Python objects** | Iterating Python row dicts or tuples across PyO3 FFI to assemble Rust Arrow arrays benchmarked ~3x slower than C/native buffer paths due to per-element FFI overhead; `VTBARROW` Arrow IPC frames must materialize directly from Rust wire buffers without intermediate Python row objects. | Rejected. |
-| **Pure-Rust SHM drivers + universal SQLSpec/Alchemy SHM broker proxy** | Eliminates C driver dependencies for core engines, coordinates cross-worker connection leases in `ShmLeaseTable`, streams large tabular results via zero-copy `ShmRegion` Arrow IPC (`ArrowCursor`), and plugs directly into `SQLSpecPlugin`, `AlchemyPlugin`, and SQLAlchemy `+vtb` dialects. | **Selected**. |
+| **Pure-Rust SHM drivers + universal SQLSpec/Alchemy SHM broker proxy** | Eliminates C driver dependencies for core engines, coordinates cross-worker connection leases in `ShmLeaseTable`, streams large tabular results via zero-copy `ShmRegion` Arrow IPC (`ArrowCursor`), and plugs directly into `SQLSpecPlugin`, `AlchemyPlugin`, and SQLAlchemy `+vertebra` dialects. | **Selected**. |
 
 ## Consequences
 
 - `vertebra-db` implements shared transport, framing, completion queues, `VTBARROW` SHM cursors and cloud dialers (`CloudSqlDialer` on port 3307 and `AlloyDbDialer` on port 5433) [^src-vertebra-db-src-lib-rs]. The 14 database and cache drivers ship as separate PyO3 wheels. Together with `vertebra-bundler` and `vertebra-storage`, they form the 16 companion extensions in `EXTENSIONS` [^extension-builds]. See [ADR-004](adr-004-optional-driver-wheels-and-shm-ownership.md) for the packaging and ownership rules.
-- `vertebra.extensions.sqlspec`, `vertebra.extensions.alchemy`, and `vertebra.extensions.sqlalchemy` expose drop-in adapter configs and `+vtb` dialects backed by `LeaseBroker`, `StatementCache`, and `hydrate_rows_vectorcall`.
+- `vertebra.extensions.sqlspec`, `vertebra.extensions.alchemy`, and `vertebra.extensions.sqlalchemy` expose drop-in adapter configs and `+vertebra` dialects backed by `LeaseBroker`, `StatementCache`, and `hydrate_rows_vectorcall`.
 
 Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-lib-rs], [^src-db-init-py], [^src-extensions-sqlspec-init-py], [^src-extensions-alchemy-init-py], [^src-extensions-sqlalchemy-dialects-py].
 

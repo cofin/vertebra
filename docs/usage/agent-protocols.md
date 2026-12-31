@@ -201,7 +201,8 @@ vtb ai export --app app:app --runtime python --out ./aistudio-app
 Build standalone or mounted MCP servers directly with `MCPServer`, inject `MCPContext` for back-channel logging, progress, resource reads, sampling, and form/URL elicitation (`Annotated[T, Elicit(...)]`), wrap requests with bidirectional `MCPMiddleware` (`ResponseLimitingMiddleware`, `ResponseCachingMiddleware`), and compose servers with `mount()`, `as_proxy()`, `from_openapi()`, and `ComponentTransform` (`ToolTransform`, `NamespaceTransform`, `ResourcesAsTools`, `PromptsAsTools`):
 
 ```python
-from vertebra.agent import MCPClient, MCPContext, MCPServer
+from vertebra.agent import MCPClient, MCPServer
+from vertebra.agent.mcp import MCPContext
 from vertebra.agent.ui import Card, Metric, Surface
 
 mcp = MCPServer("inventory")
@@ -226,7 +227,7 @@ Use `async with MCPClient(target) as client:` across in-memory `MCPServer`/`MCPC
 
 ## ACP, A2UI v1.0, AI Studio Build Export & Gemini Live
 
-- **Agent Client Protocol (`vertebra.agent.acp`)**: Serve an `AgentRuntime` over WebSocket (`ACPMount`) or opt-in Streamable HTTP (`ACPConfig(enable_http_transport=True)`), connect via subprocess or WebSocket (`ACPClient`), forward sessions (`ACPProxyMount`), or connect from browsers using `@vertebra/client/acp`.
+- **Agent Client Protocol (`vertebra.agent.acp`)**: Serve an `AgentRuntime` over WebSocket (`ACPMount`) or opt-in Streamable HTTP (`ACPConfig(enable_http_transport=True)`), connect via subprocess or WebSocket (`ACPClient`), forward sessions (`ACPProxyMount`), or connect from browsers using `@vertebra/client/agent/acp`.
 - **A2UI v1.0 (`vertebra.agent.ui`)**: Advertise `org.a2ui/ui` on MCP and `https://a2ui.org/a2a-extension/a2ui/v1.0` on A2A alongside SEP-1865 `ui://` apps. Define declarative components (`Surface`, `Card`, `Row`, `Column`, `Text`, `Metric`, `Table`, `Form`, `Button`, `Tabs`) once to emit both A2UI v1.0 JSON envelopes and XSS-escaped SEP-1865 HTML fallback resources.
 - **Google AI Studio Build Export (`vertebra.agent.aistudio`)**: Run `vtb ai export` (`--target aistudio` default, or `export_aistudio_app`) with `--runtime python` (Python 3.12+ server binding `0.0.0.0:3000`, `requirements.txt`, `metadata.json`, `.env.example`) or `--runtime web` (Node 22 + React + Vite + Tailwind companion with server-side `/api/*` proxies, `@vertebra/client`, and schema-derived mock fixtures) into a directory or `.zip` archive. In the web export, setting `VERTEBRA_URL` connects the frontend's ACP WebSocket and MCP calls to a running Vertebra app; add the AI Studio app's origin to that app's `ACPConfig.allowed_origins` so it accepts the relayed WebSocket.
 - **Gemini Live Bridge (`vertebra.agent.live`)**: Configure `AgentPluginConfig(live=GeminiLiveConfig(...))` or mount `GeminiLiveBridge` at `/agent/live` (using optional `websockets`) to relay real-time browser audio and video streams to Gemini Live while keeping `GEMINI_API_KEY` or Vertex ADC server-side. Upstream `toolCall` frames run concurrently inside `max_concurrent_tool_calls` with barge-in cancellation (`toolCallCancellation`), while `enable_live_context_updates` (`send_context_update`), `sessionResumptionUpdate`, and `goAway` frames keep active sessions current.

@@ -13,6 +13,7 @@ Vertebra connects its HTTP server and transport layer to Python handlers, backgr
   <a class="vtb-logo-card" href="extensions.md#grpc-services"><img src="../assets/logos/protocols/grpc.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">gRPC</span><span class="vtb-logo-card__meta">native routes</span></span></a>
   <a class="vtb-logo-card" href="agent-protocols.md"><img src="../assets/logos/protocols/mcp.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">MCP</span><span class="vtb-logo-card__meta">tools and resources</span></span></a>
   <a class="vtb-logo-card" href="a2a-and-workflows.md#agent-to-agent-protocol"><img src="../assets/logos/protocols/a2a.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">A2A</span><span class="vtb-logo-card__meta">agent-to-agent</span></span></a>
+  <a class="vtb-logo-card" href="agent-protocols.md#acp-a2ui-v10-ai-studio-build-export-gemini-live"><img src="../assets/logos/protocols/acp.svg" alt="" width="40" height="40" loading="lazy"><span class="vtb-logo-card__text"><span class="vtb-logo-card__name">ACP</span><span class="vtb-logo-card__meta">agent client protocol</span></span></a>
 </div>
 <!-- /logos:protocols -->
 
@@ -110,7 +111,7 @@ With `--worker-only`, Vertebra skips the HTTP ingress server and serves health p
 Alongside native `Vertebra` routes and streaming iterables, the server runs standard Python web applications directly:
 
 - **ASGI 3.0**: Runs Litestar, FastAPI, and Starlette apps with startup/shutdown lifespans, SSE, WebSockets, file responses, and progressive HTTP/1.1 and HTTP/2 streaming. Live mounts flush response headers on the first non-final chunk and terminate cleanly if a stream raises mid-response.
-- **RSGI 1.6**: Runs RSGI HTTP (including streaming responses) and WebSocket apps directly. A WebSocket upgrade on a path covered by an RSGI mount reaches that mount's RSGI WebSocket protocol (`accept`, `receive`, `send_bytes`, `send_str`, `close`); `close(status)` before `accept()` rejects the upgrade with that HTTP status (`403` by default). RSGI's `accept()` has no subprotocol argument, so RSGI WebSocket apps cannot negotiate a subprotocol; mount the app as ASGI when it needs one.
+- **RSGI 2.0**: Runs async (`--interface rsgi`) and blocking sync (`--interface rsgi-sync`) RSGI 2.0 HTTP and WebSocket apps directly. Scopes report `rsgi_version = "2.0"`, omit `root_path`, and leave `authority` empty before HTTP/2. Lifecycle hooks `__rsgi_init__()` and `__rsgi_del__()` take no arguments. HTTP protocols expose `read()`, `reader()`, `watch()`, `write`, `write_str`, `write_bytes`, `write_file`, `write_file_range`, `writer`, and `abort()`. A WebSocket upgrade on a path covered by an RSGI mount reaches the RSGI 2.0 WebSocket protocol where `accept()` returns `(reader, writer)`, `WebsocketMessageType.close` is `0`, `close(status)` before `accept()` rejects the upgrade (`403` by default), and `RSGIProtocolError`, `RSGIProtocolClosed`, and `RSGIReadError` subclass `RuntimeError`. Mount the app as ASGI when it needs subprotocol negotiation.
 - **WSGI**: Runs synchronous Flask and Django applications inside the blocking thread pool. WSGI mounts never serve WebSockets: an upgrade on a path whose longest covering mount is WSGI gets `404` rather than reaching a shorter ASGI or RSGI mount.
 
 <!-- logos:frameworks -->
@@ -144,8 +145,7 @@ take precedence over the mount, except a catch-all route whose fixed part has
 no more segments than the prefix.
 
 ```python
-from vertebra import Vertebra, get
-from vertebra._vertebra import Request
+from vertebra import Request, Vertebra, get
 
 
 @get("/users")
@@ -196,8 +196,8 @@ For ASGI, RSGI, and WSGI mounts, the middleware receives a `Response` and can
 read and change its status and headers:
 
 ```python
-from vertebra import NextHandler, Vertebra
-from vertebra._vertebra import Request, Response
+from vertebra import Request, Response, Vertebra
+from vertebra.framework.middleware import NextHandler
 
 
 async def mark_mounts(request: Request, call_next: NextHandler) -> Response:
@@ -308,7 +308,8 @@ bodies uncompressed.
 Register `ZPagesPlugin` on `Vertebra(plugins=[...])` to configure `ZPagesRegistry` (`/healthz`, `/statusz`, `/varz`, `/rpcz`, `/brokerz`, `/taskz`) and `LameDuckController` for graceful connection draining during rollouts. HTTP workers and `vtb run --worker-only` automatically adopt the plugin's registry and lame-duck controller from `app.state`, track per-route RPC counts on `/rpcz`, and attach `BrokerPlugin` metrics on `/brokerz` regardless of plugin registration order:
 
 ```python
-from vertebra import TypeDependency, Vertebra, get
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, get
 from vertebra.server.platform import (
     LameDuckController,
     ZPagesConfig,

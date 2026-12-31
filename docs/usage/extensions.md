@@ -121,16 +121,16 @@ app = Litestar(
     poetry add sqlspec
     ```
 
-- [SQLSpec sessions and responses](databases.md#sqlspec-sessions-and-responses) covers pool lifecycle, injected sessions and transaction timing. The native plugin reads `extension_config["vertebra"]` over shared `extension_config["litestar"]` settings. It registers `vtb sqlspec` and adds `vtb db` when that alias is available.
-- **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by type, so a PostgreSQL config and a SQLite config both resolve through `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.
-- **Replica and routing sessions**: Every `SQLSpecPlugin` config registers a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<session_key>_replica` for a named binding) and its connection under `replica_connection_key` (default `db_replica_connection`, or `<connection_key>_replica`). A replica session reads from the config's replicas, falls back to the primary when none are configured, and never commits or rolls back. Setting `routing_session_key` adds a session that sends safe reads to replicas and writes to the primary, and commits or rolls back under the config's `commit_mode`.
-- **Dependency key uniqueness**: Every session, connection, pool, replica, and routing key must be unique across all configs, including derived keys: `bind_key="db_replica"` beside a default config fails because both produce `db_replica_session`. A clash raises `ImproperConfigurationError` when the plugin is created. A config with `disable_di=True` registers no dependency keys, so only its `pool_key` is checked, and only when it also sets `manage_lifespan=True`.
+- [SQLSpec sessions and responses](databases.md#sqlspec-sessions-and-responses) covers pool lifecycle, injected sessions, and transaction timing. Pass `*configs` (or a `SQLSpec` container), `store=`, `storage_alias=`, and typed options (or per-config `SQLSpecBindingOptions`) directly to `SQLSpecPlugin`. The plugin auto-discovers `BrokerPlugin` and `StoragePlugin` from application state and registers migrations under `vtb db`.
+- **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by bare type annotation (such as `db_session: PostgresAsyncDriver`) or `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.
+- **Replica and routing sessions**: Configs with `replicas` configured register a request-scoped replica session under `replica_session_key` (default `db_replica_session`, or `<prefix>_replica_session` for a named binding), its connection under `replica_connection_key` (`<prefix>_replica_connection`), its pool under `replica_pool_key` (`<prefix>_replica_pool`), and a read/write routing session under `routing_session_key`. Single-primary configs without replicas skip replica key registration so custom bind keys do not collide.
+- **Dependency key uniqueness**: Every session, connection, pool, replica, and routing key must be unique across all configs, including derived keys. A clash raises `ImproperConfigurationError` when the plugin is created. A config with `disable_di=True` registers no dependency keys, so only its `pool_key` is checked, and only when it also sets `manage_lifespan=True`.
 - **Per-engine adapters**: Dedicated subpackages cover PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner and Spangres, IBM Db2, SAP ASE / Sybase, Databricks, and DataFusion, each paired with sync and async data dictionaries for schema introspection.
 - **Events and Litestar stores**: Every engine config wires event-queue and Litestar session stores alongside schema reconciliation hooks.
 - **Shared-memory proxy**: `ProxySyncConfig` and `ProxyAsyncConfig` lease pooled connections from the parent process over shared memory so multi-worker deployments keep a bounded connection count.
 - **Pipelining**: `execute_stack` batches supported execute stacks through native pipelining and returns results in order. Other stacks run sequentially within a transaction.
 - **Change feeds and events**: Event backends persist durable checkpoints and spill payloads over 8,000 bytes to object storage or an event queue, using LISTEN/NOTIFY on PostgreSQL and TxEventQ/AQ on Oracle.
-- **Object storage**: `ObjectStoreBackend` integrates with SQLSpec's storage registry for streaming Arrow/Parquet I/O, copies, moves, and presigned URLs.
+- **Object storage**: `SQLSpecObjectStoreBackend` integrates with SQLSpec's storage registry for streaming Arrow/Parquet I/O, copies, moves, and presigned URLs.
 - **Standalone key-value store**: `SQLSpecStore(config, table_name="vertebra_kv_store")` implements `KeyValueStoreProtocol` and `ExpirableStoreProtocol` over any sync or async SQLSpec config with dialect-aware DDL and upserts and zero `litestar` import. Wire it directly into `StoresPlugin` or `SessionPlugin`.
 
 ```python
@@ -138,32 +138,26 @@ from typing import Any
 
 from sqlspec import AsyncRoutingSession
 
-from vertebra import NamedDependency, TypeDependency, Vertebra, get, post
+from vertebra import NamedDependency, Vertebra, get, post
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,
+    SQLSpecBindingOptions,
     SQLSpecPlugin,
     SQLSpecStore,
     SQLiteSyncConfig,
     create_sqlspec_plugin,
 )
 
-sqlite_cfg = SQLiteSyncConfig(
-    path=":memory:",
-    bind_key="cache",
-    extension_config={"vertebra": {"commit_mode": "autocommit"}},
-)
+sqlite_cfg = SQLiteSyncConfig(path=":memory:", bind_key="cache")
 pg_cfg = PostgresAsyncConfig(
     dsn="postgresql://app_user:secret@localhost:5432/app",
     replicas=["postgresql://app_user:secret@replica:5432/app"],
-    extension_config={"vertebra": {"routing_session_key": "db_routing"}},
 )
 
 
 @get("/health/db")
-async def db_health(
-    db_session: TypeDependency[PostgresAsyncDriver],
-) -> dict[str, Any]:
+async def db_health(db_session: PostgresAsyncDriver) -> dict[str, Any]:
     row = await db_session.select_one("SELECT 1 AS ok")
     return dict(row)
 
@@ -189,39 +183,48 @@ async def ship_order(
 
 app = Vertebra(
     route_handlers=[db_health, order_count, ship_order],
-    plugins=[SQLSpecPlugin([pg_cfg, sqlite_cfg])],
+    plugins=[
+        SQLSpecPlugin(
+            pg_cfg,
+            sqlite_cfg,
+            config_options={
+                "default": SQLSpecBindingOptions(routing_session_key="db_routing"),
+                "cache": SQLSpecBindingOptions(commit_mode="autocommit"),
+            },
+        )
+    ],
 )
 kv_store = SQLSpecStore(sqlite_cfg, table_name="app_kv_store")
 
 litestar_plugin = create_sqlspec_plugin(sqlite_cfg, pg_cfg, framework="litestar")
 ```
 
-Run migrations against the registered `SQLSpecPlugin` (or pass `--config` / `SQLSPEC_CONFIG` standalone) through `vtb sqlspec`:
+Run migrations against the registered `SQLSpecPlugin` (or pass `--config` / `SQLSPEC_CONFIG` standalone) through `vtb db`:
 
 ```bash
-vtb --app app:app sqlspec show-current-revision
-vtb --app app:app sqlspec upgrade
+vtb --app app:app db show-current-revision
+vtb --app app:app db upgrade
 ```
 
 ## SQLAlchemy and Advanced Alchemy
 
 `vertebra.extensions.alchemy` and `vertebra.extensions.sqlalchemy` support SQLAlchemy 2.1+, Alembic 1.18+, and Advanced Alchemy 1.13.0b5+ on top of Vertebra's native drivers and caching backends.
 
-For SQLAlchemy, Alembic, or Advanced Alchemy integration, install the framework packages alongside the corresponding Vertebra native database driver packages—no third-party SQLAlchemy dialect packages are required.
+For SQLAlchemy, Alembic, or Advanced Alchemy integration, install the framework packages alongside the corresponding Vertebra native database driver packages. No third-party SQLAlchemy dialect packages are required.
 
-- **URL schemes and pooling**: Registers sync (`+vertebra`, `+vtb`) and async (`+vertebra_async`, `+vtb_async`) dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks over [`vertebra.db.dbapi`](../reference/db/core.md).
+- **URL schemes and pooling**: Registers sync (`+vertebra`) and async (`+vertebra_async`) dialect schemes across PostgreSQL, MySQL, SQLite, Oracle, SQL Server, DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks over [`vertebra.db.dbapi`](../reference/db/core.md).
   - Relational file and TCP URLs default to queue pooling; in-memory SQLite uses static pooling; BigQuery, Spanner, and Spangres default to null pooling.
   - Append `?broker=true` to use the default registered shared-memory broker (raises `ImproperConfigurationError` if unregistered), or `?shm_broker=true` for null pooling.
 - **Caching**: `create_cache_config` wires Advanced Alchemy and SQLAlchemy compiled/result caches over shared memory, Valkey, Redis, cloud or local object storage, or in-memory backends with no extra dependencies.
 - **Column types**: `Vector` columns (with engine-specific variants for PostgreSQL, Oracle, and Spanner) support cosine, L2, L1, and inner-product distance queries. `StructuredJSON` maps to JSONB on PostgreSQL, CockroachDB, Spangres, and SQLite, NVARCHAR(MAX) on SQL Server, and JSON on Oracle.
-- **File attachments**: `ObjectStoreBackend` integrates with Advanced Alchemy file attachment model fields.
+- **File attachments**: `AlchemyObjectStoreBackend` integrates with Advanced Alchemy file attachment model fields.
 - **Alembic migrations**: Registers DuckDB, BigQuery, Spanner, Spangres, Db2, Sybase, and Databricks migration implementations, batches online Spanner and Spangres DDL via update-DDL calls (emitting per-statement SQL in offline mode), supports autogenerate for vector and JSON columns, and adds vector index and view operations.
 
 BigQuery supports multi-statement session transactions, and Spanner and Spangres support read-write transactions when `autocommit` is disabled (ordinary `commit()` and `rollback()` work as expected). Spangres rejects two-phase (XA) commit operations with `NotSupportedError`. Databricks transactions require the Thrift protocol (`protocol='thrift'` or a Thrift cluster `http_path`) and raise `NotSupportedError` in stateless REST mode.
 
 ```python
 from vertebra.extensions.alchemy import (
-    ObjectStoreBackend,
+    AlchemyObjectStoreBackend,
     create_alchemy_plugin,
     create_async_alchemy_config,
     create_cache_config,
@@ -230,13 +233,13 @@ from vertebra.storage import SyncObjectStore
 
 cache_cfg = create_cache_config("shm:///vtb-app-cache")
 alchemy_config = create_async_alchemy_config(
-    connection_string="sqlite+vtb_async:///:memory:",
+    connection_string="sqlite+vertebra_async:///:memory:",
     cache_config=cache_cfg,
 )
 alchemy_plugin = create_alchemy_plugin(alchemy_config)
 
 store = SyncObjectStore("memory://")
-backend = ObjectStoreBackend(store=store, prefix="uploads")
+backend = AlchemyObjectStoreBackend(store=store, prefix="uploads")
 ```
 
 ### Native `AlchemyPlugin`, DI Providers & RFC 9457 Errors
@@ -290,7 +293,7 @@ app = Vertebra(
     plugins=[
         AlchemyPlugin(
             AsyncAlchemyConfig(
-                connection_string="sqlite+vtb_async:///:memory:",
+                connection_string="sqlite+vertebra_async:///:memory:",
                 create_all=True,
             )
         ),
@@ -316,7 +319,7 @@ from vertebra import Vertebra
 from vertebra.extensions.sqlalchemy import SQLAlchemyStore
 from vertebra.framework.stores import StoresPlugin
 
-engine = create_engine("sqlite+vtb:///:memory:")
+engine = create_engine("sqlite+vertebra:///:memory:")
 kv_store = SQLAlchemyStore(
     engine,
     table_name="vertebra_kv_store",
@@ -372,7 +375,8 @@ Register `GrpcPlugin` on `Vertebra(plugins=[...])` to wire `@grpc_method` handle
 
 ```python
 import msgspec
-from vertebra import TypeDependency, Vertebra, get
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, get
 from vertebra.extensions.grpc import (
     GrpcContext,
     GrpcPlugin,
@@ -425,8 +429,7 @@ from collections.abc import AsyncIterator
 
 from google.protobuf.wrappers_pb2 import StringValue
 
-from vertebra import Vertebra
-from vertebra._vertebra import Request
+from vertebra import Request, Vertebra
 from vertebra.extensions.grpc import GrpcError, GrpcPlugin, GrpcStatus
 from vertebra.extensions.grpc.routes import grpc_stream_route, grpc_unary_route
 
@@ -509,12 +512,12 @@ with BrokerHost(config) as host:
     transport = SyncBrokerTransport(worker_cfg)
     pool_cls = SyncBrokerPool.bind_class(
         broker=transport,
-        url="sqlite+vtb:///app.db",
+        url="sqlite+vertebra:///app.db",
     )
     engine = create_engine(
-        "sqlite+vtb:///app.db",
+        "sqlite+vertebra:///app.db",
         poolclass=pool_cls,
-        creator=broker_creator("sqlite+vtb:///app.db", broker=transport),
+        creator=broker_creator("sqlite+vertebra:///app.db", broker=transport),
     )
     with engine.connect() as conn:
         value = conn.execute(text("SELECT 1")).scalar_one()

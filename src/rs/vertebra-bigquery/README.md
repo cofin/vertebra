@@ -30,7 +30,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 - **Native GCP authentication**: Resolves Application Default Credentials (ADC), GCE/GKE metadata tokens, service account JSON (`credentials_path` or `service_account_key`), keyless service account impersonation (`impersonate_service_account`), static access tokens, `gcloud` CLI fallback (`use_gcloud_cli=True`), and shared `SyncGcpTokenCache` / `AsyncGcpTokenCache` instances.
 - **Strict typed decoding**: Validates `TIMESTAMP` bounds and rejects malformed scalar cells (booleans, integers, floats, base64 bytes, and out-of-range timestamps) instead of coercing silently.
 - **FinOps controls and Object Tables**: Supports `dry_run()` byte and USD cost estimates (`BigQueryDryRunResult`), `maximum_bytes_billed` caps, `INTERACTIVE` and `BATCH` job priority, sanitized job labels, GCS `EXPORT DATA`, and Object Tables (`ObjectTableConfig`, `ObjectRef`).
-- **Self-contained SQLAlchemy 2.1 and Alembic**: Registers `bigquery+vertebra://` and `bigquery+vertebra_async://` (plus `+vtb` / `+vtb_async` aliases) and `BigQueryAlembicImpl` automatically with no `sqlalchemy-bigquery` dependency.
+- **Self-contained SQLAlchemy 2.1 and Alembic**: Registers `bigquery+vertebra://` and `bigquery+vertebra_async://` and `BigQueryAlembicImpl` automatically with no `sqlalchemy-bigquery` dependency.
 - **PEP 249 DB-API 2.0 and SQLSpec**: Ships standalone sync/async DB-API connections (`vertebra.db.dbapi`) and SQLSpec configs (`BigQuerySyncConfig`, `BigQueryAsyncConfig`).
 
 ## Quickstart

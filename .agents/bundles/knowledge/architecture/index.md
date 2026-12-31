@@ -20,7 +20,7 @@
 ## Python Worker & Protocols (`worker/`)
 
 - [PyO3 FFI & Vectorized Batch Dispatch](worker/pyo3-ffi-and-batch-dispatch.md) — Zero-copy request and response wrappers, free-threaded class flags, inline sync batching, mount dispatch, and loop wakeups.
-- [ASGI, RSGI & WSGI Runners](worker/asgi-and-wsgi-runners.md) — Rust-driven ASGI 3.0, RSGI 1.6, and PEP 3333 WSGI batch runners, lazy scopes, lifespan handling, and framework fastpaths.
+- [ASGI, RSGI & WSGI Runners](worker/asgi-and-wsgi-runners.md) — Rust-driven ASGI 3.0, RSGI 2.0, and PEP 3333 WSGI batch runners, lazy scopes, lifespan handling, and framework fastpaths.
 
 ## Frontend, SSR & Codegen (`frontend/`)
 

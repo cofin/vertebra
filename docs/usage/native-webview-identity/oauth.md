@@ -12,8 +12,8 @@ provider's confidential HTTPS `form_post` callback.
 ```python
 import os
 
-from vertebra import FromHeader, TypeDependency, Vertebra, get
-from vertebra._vertebra import Request
+from vertebra import FromHeader, Request, Vertebra, get
+from vertebra.di import TypeDependency
 from vertebra.framework.auth import (
     MemoryOAuthTransactionStore,
     OAuthCallback,

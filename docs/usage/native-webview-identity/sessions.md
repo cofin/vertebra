@@ -12,7 +12,8 @@ invalidate stale sessions.
 ```python
 import os
 
-from vertebra import ServerSideSessionConfig, SessionPlugin, Vertebra
+from vertebra.framework.sessions import ServerSideSessionConfig, SessionPlugin
+from vertebra import Vertebra
 from vertebra.framework.security import (
     MemorySecurityEpochStore,
     MemorySessionStore,
@@ -76,9 +77,8 @@ token. Bearer delivery returns the full `TokenPair` for native clients.
 ```python
 import os
 
-from vertebra import Vertebra, post
-from vertebra._vertebra import Request
-from vertebra.framework import NotAuthorizedException
+from vertebra import Request, Vertebra, post
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
 from vertebra.framework.security import (
     CookieTokenResponse,

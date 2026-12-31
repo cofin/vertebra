@@ -91,8 +91,7 @@ app = Litestar(route_handlers=[api])
 After (Vertebra):
 
 ```python
-from vertebra import Controller, Router, State, Vertebra, get
-from vertebra._vertebra import Request
+from vertebra import Controller, Request, Router, State, Vertebra, get
 
 
 class ItemController(Controller):
@@ -166,17 +165,8 @@ After (Vertebra):
 
 ```python
 from typing import Annotated
-from vertebra import (
-    HeaderParameter,
-    JSONBody,
-    NamedDependency,
-    Provider,
-    QueryParameter,
-    Vertebra,
-    get,
-    post,
-    provide,
-)
+from vertebra.framework.params import HeaderParameter, JSONBody, QueryParameter
+from vertebra import NamedDependency, Provider, Vertebra, get, post, provide
 
 
 @provide(scope="request", sync_to_thread=False)
@@ -212,15 +202,9 @@ on `Vertebra`, `Router`, `Controller`, and individual routes via `middleware=`
 and `MiddlewareProtocol`:
 
 ```python
-from vertebra import (
-    AllowedHostsConfig,
-    CORSConfig,
-    CompressionConfig,
-    ProxyHeadersConfig,
-    RequestLoggingConfig,
-    Vertebra,
-    get,
-)
+from vertebra.framework.middleware import AllowedHostsConfig, CORSConfig, CompressionConfig, ProxyHeadersConfig
+from vertebra.telemetry.logger import RequestLoggingConfig
+from vertebra import Vertebra, get
 from vertebra.framework.sessions import (
     ServerSideSessionConfig,
     Session,
@@ -272,9 +256,9 @@ Litestar's `Store` adapters with standalone `SQLSpecStore` (from
 | `litestar-htmx` | `HTMXPlugin`, `HTMXRequest`, `HTMXResponse` | `vertebra.framework.frontend.htmx` |
 | `litestar-vite` | `VitePlugin`, `InertiaPlugin`, `FragmentEngine`, `vite_fragment` | `vertebra.framework.frontend.{vite,inertia,fragments}` |
 | `litestar-autowire` | `AutowirePlugin` | `vertebra.framework.autowire` |
-| `litestar-mcp` / A2A | `AgentPlugin`, `MCPCore`, `A2AService`, `vtb ai` CLI | `vertebra.agent` |
+| `litestar-mcp` / A2A | `AgentPlugin`, `MCPCore`, `A2AService`, `vtb ai` CLI | `vertebra.agent`, `vertebra.agent.mcp` |
 | `litestar.channels` | `ChannelsPlugin` | `vertebra.framework.realtime.channels` |
-| `litestar.plugins.problem_details` | `ProblemDetailsPlugin`, `ProblemDetailsConfig` | `vertebra` |
+| `litestar.plugins.problem_details` | `ProblemDetailsPlugin`, `ProblemDetailsConfig` | `vertebra.framework.problem_details` |
 
 ## Testing and Async JSON/YAML Fixtures
 

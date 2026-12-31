@@ -1,6 +1,6 @@
 # Range reads, Parquet, and ORM attachments
 
-Vertebra object stores connect to PyArrow through seekable range readers, and to Advanced Alchemy and SQLSpec through `ObjectStoreBackend` adapters. The examples below use in-memory stores; swap in any backend from the [object storage guide](storage.md).
+Vertebra object stores connect to PyArrow through seekable range readers, and to Advanced Alchemy and SQLSpec through `AlchemyObjectStoreBackend` and `SQLSpecObjectStoreBackend` adapters. The examples below use in-memory stores; swap in any backend from the [object storage guide](storage.md).
 
 ## Range reads with PyArrow
 
@@ -79,14 +79,14 @@ A GCS config with a service-account identity derives signing automatically; pass
 
 ## SQLSpec storage backend
 
-`vertebra.extensions.sqlspec.storage.ObjectStoreBackend` implements SQLSpec's storage protocol for dataset staging and Arrow or Parquet exports:
+`vertebra.extensions.sqlspec.storage.SQLSpecObjectStoreBackend` implements SQLSpec's storage protocol for dataset staging and Arrow or Parquet exports:
 
 ```python
 import pyarrow as pa
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.storage import SyncObjectStore
 
-lake = ObjectStoreBackend(SyncObjectStore("memory://lake"), base_path="exports")
+lake = SQLSpecObjectStoreBackend(SyncObjectStore("memory://lake"), base_path="exports")
 lake.write_arrow_sync("daily.parquet", pa.table({"events": [120, 98]}))
 print(lake.read_arrow_sync("daily.parquet").num_rows)
 ```
@@ -100,11 +100,11 @@ Output: 2.
 Pass a URI or storage config with signing or token-cache options to share a GCS token cache across SQLSpec exports and your other stores:
 
 ```python
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.storage import GCSConfig
 
 config = GCSConfig(bucket="app-exports")
-lake = ObjectStoreBackend(
+lake = SQLSpecObjectStoreBackend(
     config,
     base_path="daily",
     token_cache=config.sync_token_cache(),

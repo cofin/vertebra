@@ -1,4 +1,4 @@
-# Cloud SQL & AlloyDB Dialers
+# Cloud dialers
 
 `vertebra.db.cloud` connects directly to Google Cloud SQL (port 3307), Google Cloud AlloyDB (port 5433), AWS RDS / Aurora / Aurora DSQL, and Azure Entra ID databases without a separate proxy sidecar container.
 

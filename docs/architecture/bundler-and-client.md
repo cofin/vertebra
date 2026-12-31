@@ -20,4 +20,4 @@ The `vertebra-bundler` extension runs an in-process pool of QuickJS runtimes.
 
 ## TypeScript Client Subpaths
 
-`@vertebra/client` exposes tree-shakeable ESM entry points for the core client, realtime transports, agent protocols, APEX, Arrow, Wasm, telemetry, and framework adapters. See the complete table in [TypeScript Client SDK — Package Subpath Exports](../reference/typescript-client.md#package-subpath-exports).
+`@vertebra/client` exposes tree-shakeable ESM entry points for the core client, realtime transports, agent protocols, APEX, Arrow, Wasm, telemetry, and framework adapters. See the complete table in [TypeScript Client SDK: Package Subpath Exports](../reference/typescript-client/index.md#package-subpath-exports).

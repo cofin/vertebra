@@ -116,7 +116,7 @@ sources:
     resource: repo:src/ts/vertebra-client/src/internal/sse_events.ts
     title: "Event-stream reader shared by chat, MCP, and A2A streams"
   - id: src-acp-ts
-    resource: repo:src/ts/vertebra-client/src/acp.ts::ACPClient
+    resource: repo:src/ts/vertebra-client/src/agent/acp.ts::ACPClient
     title: "ACP protocol version 1 client, constants, and wire types"
   - id: src-csrf-ts
     resource: repo:src/ts/vertebra-client/src/csrf.ts
@@ -254,7 +254,7 @@ Provenance sources: [^src-biome-json], [^src-src-index-ts], [^src-src-router-ts]
 [^src-sync-bundle-mjs]: `src/ts/vertebra-client/scripts/sync-bundle.mjs` — Bundle sync script run by `bun run build`.
 [^src-internal-reconnect-ts]: `src/ts/vertebra-client/src/internal/reconnect.ts` — Reconnect attempt scheduler shared by the WebSocket, SSE, and HMR clients.
 [^src-internal-sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts` — Event-stream reader shared by chat, MCP, and A2A streams.
-[^src-acp-ts]: `src/ts/vertebra-client/src/acp.ts::ACPClient` — ACP protocol version 1 client, constants, and wire types.
+[^src-acp-ts]: `src/ts/vertebra-client/src/agent/acp.ts::ACPClient` — ACP protocol version 1 client, constants, and wire types.
 [^src-csrf-ts]: `src/ts/vertebra-client/src/csrf.ts` — CSRF token reader and `csrfFetch` wrapper.
 [^src-agent-a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — A2UI v1.0 surface store, projection, and escaped HTML rendering.
 [^src-live-index-ts]: `src/ts/vertebra-client/src/live/index.ts` — LiveState client, offline queue, and sync ordering.

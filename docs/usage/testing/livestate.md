@@ -22,11 +22,11 @@ from vertebra.framework.realtime.live import (
 from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore
 from vertebra.testing import SyncTestClient
 
 
@@ -61,7 +61,7 @@ def test_live_state_ticket_and_socket() -> None:
         origins=WebViewOriginPolicy(browser_origins=("https://app.example.test",)),
         authenticate=authenticate,
         resolve_room=resolve_room,
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
     )
     app = Vertebra(plugins=[LiveStatePlugin(mount)])
     origin = {"origin": "https://app.example.test"}
@@ -78,7 +78,7 @@ def test_live_state_ticket_and_socket() -> None:
         with client.websocket_connect(
             "/_live/doc",
             headers=origin,
-            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{ticket}"),
+            subprotocols=("vertebra.livestate.v1", ticket),
         ) as ws:
             assert ws.accepted_subprotocol == "vertebra.livestate.v1"
             request = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0)
@@ -131,7 +131,7 @@ from collections.abc import Mapping
 import pytest
 
 from vertebra import Vertebra
-from vertebra.framework import WebSocketDisconnect
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.realtime.live import (
     LiveState,
     LiveStateRoom,
@@ -196,7 +196,7 @@ def test_live_state_through_the_ingress() -> None:
         with client.websocket_connect(
             "/_live/doc",
             headers=origin,
-            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{ticket}"),
+            subprotocols=("vertebra.livestate.v1", ticket),
         ) as ws:
             request = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0)
             ws.send_bytes(request.encode())

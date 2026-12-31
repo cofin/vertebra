@@ -1,4 +1,4 @@
-# Identity, Local Accounts, Passkeys & OAuth
+# Passkeys and OAuth
 
 Vertebra ships first-party authentication building blocks in
 `vertebra.framework.security` and `vertebra.framework.auth`: bound

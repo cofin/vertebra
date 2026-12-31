@@ -92,7 +92,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Install `sqlalchemy` directly; the `sybase+vertebra://` and `sybase+vertebra_async://` dialects (along with short aliases `sybase+vtb://` and `sybase+vtb_async://`) register automatically via entry points.
+Install `sqlalchemy` directly; the `sybase+vertebra://` and `sybase+vertebra_async://` dialects register automatically via entry points.
 
 ```python
 from sqlalchemy import create_engine, text

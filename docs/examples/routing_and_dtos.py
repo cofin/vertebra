@@ -6,8 +6,9 @@ from hmac import compare_digest
 
 import msgspec
 
-from vertebra import Controller, JSONBody, Provider, Router, TypeDependency, Vertebra, get, post
-from vertebra._vertebra import Request
+from vertebra import Controller, Provider, Request, Router, Vertebra, get, post
+from vertebra.di import TypeDependency
+from vertebra.framework.params import JSONBody
 from vertebra.framework.security import (
     Principal,
     SecurityContext,

@@ -36,11 +36,11 @@ initHtmx({ headers: { "X-App-Client": "vertebra" } });
 
 ## Live State
 
-`LiveStateClient` stores reactive state. Connect it to the application transport
-that decodes server frames into `StateDeltaMessage` objects. Use the Python
-`LiveState` class name when constructing the client so both sides derive the same
-state ID. Preserve `stateId` and `timestampNs` as `bigint` values when decoding
-MessagePack.
+`LiveStateClient` stores reactive state and ships a zero-dependency MessagePack
+codec (`defaultLiveStateCodec`) built in. Match the Python `LiveState` class
+`state_name` (and optional `stateKey`) when constructing the client so both
+sides derive the same state ID. When supplying a custom codec, preserve
+`stateId` and `timestampNs` as `bigint` values.
 
 ```typescript
 import { LiveStateClient, type StateDeltaMessage } from "@vertebra/client/live";
@@ -132,4 +132,4 @@ import { ClientProvider, useQuery, useMutation } from "@vertebra/client/react";
 import { vitePlugin } from "@vertebra/client/vite";
 ```
 
-See the [`@vertebra/client` API Reference](../reference/typescript-client.md) for the full list of subpath modules and exported classes.
+See the [`@vertebra/client` API Reference](../reference/typescript-client/index.md) for the full list of subpath modules and exported classes.

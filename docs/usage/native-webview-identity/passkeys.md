@@ -12,7 +12,9 @@ import os
 
 import msgspec
 
-from vertebra import FromHeader, JSONBody, TypeDependency, Vertebra, post
+from vertebra import FromHeader, Vertebra, post
+from vertebra.framework.params import JSONBody
+from vertebra.di import TypeDependency
 from vertebra.framework.auth import (
     MemoryPasskeyStore,
     PasskeyAssertion,
@@ -149,7 +151,9 @@ from typing import Protocol
 
 import msgspec
 
-from vertebra import FromHeader, JSONBody, TypeDependency, post
+from vertebra import FromHeader, post
+from vertebra.framework.params import JSONBody
+from vertebra.di import TypeDependency
 from vertebra.framework.auth import (
     PasskeyCredential,
     PasskeyRegistrationCredential,

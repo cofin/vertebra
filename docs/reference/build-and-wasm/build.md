@@ -1,8 +1,8 @@
-# Build Orchestration & Packaging
+# Build orchestration and packaging
 
 `BuildOrchestrator` coordinates TypeScript codegen, import maps, and frontend bundling from `pyproject.toml`. The packaging builders produce relocatable directories and self-extracting binaries.
 
-## Build Configuration & Orchestration
+## Build configuration and orchestration
 
 ::: vertebra.build.config.JsConfig
     options:
@@ -14,35 +14,35 @@
       heading_level: 4
       members: false
 
-::: vertebra.build._orchestrator.BuildOrchestrator
+::: vertebra.build.BuildOrchestrator
     options:
       heading_level: 3
 
-::: vertebra.build._bundler.BundleConfig
+::: vertebra.build.BundleConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build._bundler.BundleDevConfig
+::: vertebra.build.BundleDevConfig
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build._bundler.BundleResult
+::: vertebra.build.BundleResult
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build._bundler.BundleOutput
+::: vertebra.build.BundleOutput
     options:
       heading_level: 4
       members: false
 
-::: vertebra.build._bundler.Bundler
+::: vertebra.build.Bundler
     options:
       heading_level: 3
 
-## Standalone & Onefile Packaging
+## Standalone and onefile packaging
 
 ::: vertebra.build.packaging.BuildTarget
     options:

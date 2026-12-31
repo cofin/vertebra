@@ -132,7 +132,8 @@ See the [provider table](../../usage/a2a-and-workflows.md#other-model-providers)
 `build_tools` adapts a `vertebra.typing.ToolProvider` into validated `Tool` objects. Adapters own their operations and policies, and constructing tools opens no database connection. Operations use named parameters; positional-only and variadic signatures are rejected.
 
 ```python
-from vertebra.agent import AsyncConfirmationGate, build_tools
+from vertebra.agent.confirmation import AsyncConfirmationGate
+from vertebra.agent.tools import build_tools
 from vertebra.db.adapters.bigquery import BigQueryConfig, BigQueryToolProvider
 
 gate = AsyncConfirmationGate()

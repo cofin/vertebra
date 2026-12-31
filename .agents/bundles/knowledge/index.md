@@ -23,7 +23,7 @@ Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`
   - [Native Outbound HTTP Client and Provider Streams](architecture/http/outbound-http-client.md) — Pooled Rust HTTP client, provider stream dialects, delivery, bounds, and error mapping.
 - **Python Worker & Protocols (`architecture/worker/`)**:
   - [PyO3 FFI & Vectorized Batch Dispatch](architecture/worker/pyo3-ffi-and-batch-dispatch.md) — Zero-copy request and response bindings, inline sync batching, mount routing, and event-loop wakeups.
-  - [ASGI, RSGI & WSGI Runners](architecture/worker/asgi-and-wsgi-runners.md) — Rust-driven ASGI 3.0, RSGI 1.6, and PEP 3333 WSGI batch execution, lazy scopes, and framework fastpaths.
+  - [ASGI, RSGI & WSGI Runners](architecture/worker/asgi-and-wsgi-runners.md) — Rust-driven ASGI 3.0, RSGI 2.0, and PEP 3333 WSGI batch execution, lazy scopes, and framework fastpaths.
 - **Frontend, SSR & Codegen (`architecture/frontend/`)**:
   - [Oxc Bundler, HMR Watcher & QuickJS SSR Pool](architecture/frontend/bundler-hmr-and-ssr.md) — Native TypeScript/JSX bundling, debounced file watching, SSR context pooling, and build orchestration.
   - [Route Codegen Targets & Inertia v3 Middleware](architecture/frontend/codegen-and-inertia.md) — Type extraction, multi-target client codegen, import maps, and sync/async Inertia middleware.

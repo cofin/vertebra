@@ -31,7 +31,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 - Process-local named in-memory databases (`:memory:<name>`) shared across connections in the same process without creating temporary files.
 - Full nested type decoding including nested `TIMESTAMPTZ` values inside structs and lists, plus `DuckDBSecretConfig` with rotating credentials for S3, GCS, Azure, and `httpfs`.
 - Zero-copy Arrow IPC and Parquet streaming (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow` via DuckDB's `Appender`), plus DBRPC v2 shared-memory broker support with journal-replay savepoints (`savepoint`, `rollback_to_savepoint`, `release_savepoint`).
-- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), self-contained SQLAlchemy 2.1 sync/async dialects (`duckdb+vertebra://`, `duckdb+vertebra_async://`, and `+vtb`/`+vtb_async` aliases) without `duckdb_engine`, and SQLSpec configs (`DuckDBSyncConfig`, `DuckDBAsyncConfig`).
+- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), self-contained SQLAlchemy 2.1 sync/async dialects (`duckdb+vertebra://` and `duckdb+vertebra_async://`) without `duckdb_engine`, and SQLSpec configs (`DuckDBSyncConfig`, `DuckDBAsyncConfig`).
 
 ## Quickstart
 
@@ -103,7 +103,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Sync (`duckdb+vertebra://` or `duckdb+vtb://`, no `duckdb_engine` required):
+Sync (`duckdb+vertebra://`, no `duckdb_engine` required):
 
 ```python
 from sqlalchemy import create_engine, text
@@ -114,7 +114,7 @@ with engine.connect() as conn:
 engine.dispose()
 ```
 
-Async (`duckdb+vertebra_async://` or `duckdb+vtb_async://`):
+Async (`duckdb+vertebra_async://`):
 
 ```python
 import asyncio

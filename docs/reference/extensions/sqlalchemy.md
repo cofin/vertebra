@@ -2,7 +2,7 @@
 
 Broker-backed SQLAlchemy pools, Advanced Alchemy cache regions and file attachment storage, and the Django cache backend.
 
-::: vertebra.extensions.alchemy.storage.ObjectStoreBackend
+::: vertebra.extensions.alchemy.storage.AlchemyObjectStoreBackend
     options:
       heading_level: 3
       members:

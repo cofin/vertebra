@@ -32,7 +32,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 - Logical replication change streams via `AsyncPostgresChangeStreamSource`.
 - PgBouncer, PgCat, and pgdog pooler support (`pooler_mode="transaction"` / `"statement"`), zero-sidecar Google Cloud SQL (`:3307`) and AlloyDB (`:5433`) mTLS dialers, GCP/AWS RDS/Aurora DSQL/Azure Entra IAM token authentication, and `tls_profile="strict"`.
 - Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker leasing with cross-process paged row cursors.
-- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`postgresql+vertebra://`, `postgresql+vertebra_async://`, and `+vtb`/`+vtb_async` aliases), and SQLSpec configs (`PostgresSyncConfig`, `PostgresAsyncConfig`).
+- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`postgresql+vertebra://` and `postgresql+vertebra_async://`), and SQLSpec configs (`PostgresSyncConfig`, `PostgresAsyncConfig`).
 
 ## Quickstart
 
@@ -100,7 +100,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Sync (`postgresql+vertebra://` or `postgresql+vtb://`):
+Sync (`postgresql+vertebra://`):
 
 ```python
 from sqlalchemy import create_engine, text
@@ -111,7 +111,7 @@ with engine.connect() as conn:
 engine.dispose()
 ```
 
-Async (`postgresql+vertebra_async://` or `postgresql+vtb_async://`):
+Async (`postgresql+vertebra_async://`):
 
 ```python
 import asyncio
