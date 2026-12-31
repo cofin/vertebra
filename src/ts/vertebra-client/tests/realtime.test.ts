@@ -241,7 +241,10 @@ describe("SseClient & WebSocketClient", () => {
   });
 
   it("acquires one fresh ticket for an attempt and never exposes it as the negotiated protocol", async () => {
-    const getAuthTicket = vi.fn().mockResolvedValueOnce("first_123").mockResolvedValueOnce("second-456");
+    const getAuthTicket = vi
+      .fn()
+      .mockResolvedValueOnce("wsct.first_123.secret_1")
+      .mockResolvedValueOnce("wsct.second-456.secret_2");
     const client = new WebSocketClient("wss://api.example.com/live/room", {
       getAuthTicket,
       protocols: ["custom.v1"],
@@ -254,15 +257,15 @@ describe("SseClient & WebSocketClient", () => {
     const first = MockWebSocket.instances[0];
     if (!first) throw new Error("expected the first ticket connection");
     expect(first.url).toBe("wss://api.example.com/live/room");
-    expect(first.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.first_123"]);
+    expect(first.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "wsct.first_123.secret_1"]);
     first.simulateOpen("custom.v1");
     expect(client.getNegotiatedSubprotocol()).toBe("custom.v1");
     first.close(1006);
     await vi.advanceTimersByTimeAsync(50);
     const second = MockWebSocket.instances[1];
     if (!second) throw new Error("expected a reconnected WebSocket");
-    expect(second.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "vertebra.ticket.second-456"]);
-    second.simulateOpen("vertebra.ticket.second-456");
+    expect(second.protocols).toEqual(["custom.v1", "vertebra.livestate.v1", "wsct.second-456.secret_2"]);
+    second.simulateOpen("wsct.second-456.secret_2");
     expect(client.isConnected()).toBe(false);
     expect(client.getNegotiatedSubprotocol()).toBe("");
     client.close();

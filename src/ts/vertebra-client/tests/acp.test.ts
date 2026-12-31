@@ -1,18 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  ACP_PROTOCOL_VERSION,
-  ACP_REQUEST_CANCELLED,
-  ACP_RESOURCE_NOT_FOUND,
-  ACP_UNSUPPORTED_PROTOCOL_VERSION,
-  ACPClient,
-  ACPClientError,
-  type ACPFilesystemHandler,
-  type ACPPermissionOutcome,
-  type ACPPermissionRequest,
-  type ACPSessionUpdate,
-  type ACPTerminalHandler,
-  type ACPWebSocketLike,
-} from "../src/acp";
 import { ACPHttpTransport } from "../src/acp/http_transport";
 import {
   appendQueryParameter,
@@ -39,6 +25,20 @@ import {
   validatePositiveFinite,
 } from "../src/acp/parsers";
 import { JSONRPC_INTERNAL_ERROR } from "../src/acp/types";
+import {
+  ACP_PROTOCOL_VERSION,
+  ACP_REQUEST_CANCELLED,
+  ACP_RESOURCE_NOT_FOUND,
+  ACP_UNSUPPORTED_PROTOCOL_VERSION,
+  ACPClient,
+  ACPClientError,
+  type ACPFilesystemHandler,
+  type ACPPermissionOutcome,
+  type ACPPermissionRequest,
+  type ACPSessionUpdate,
+  type ACPTerminalHandler,
+  type ACPWebSocketLike,
+} from "../src/agent/acp";
 import { createDeferred } from "./helpers";
 
 class FakeWebSocket implements ACPWebSocketLike {

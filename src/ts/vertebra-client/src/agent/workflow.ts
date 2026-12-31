@@ -1,5 +1,6 @@
 import { isPlainObject, isSafeKey } from "../internal/http";
 import {
+  defaultLiveStateCodec,
   fnv1aFieldId,
   LiveStateClient,
   type LiveStateTransportCodec,
@@ -7,6 +8,8 @@ import {
   type StateDeltaMessage,
   StateOpcode,
 } from "../live/index";
+
+export const WORKFLOW_LIVE_STATE_NAME = "vertebra.agent.workflow.graph.WorkflowLiveState";
 
 export interface PendingInterruptPayload {
   interruptId: string;
@@ -150,7 +153,7 @@ export class WorkflowLiveSubscriber {
       pendingInterrupts: [],
       nodeErrors: {},
     };
-    this.liveClient = client ?? new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", initial);
+    this.liveClient = client ?? new LiveStateClient<WorkflowLiveStatePayload>(WORKFLOW_LIVE_STATE_NAME, initial);
 
     this.unsubscribe = this.liveClient.subscribe((state) => {
       for (const listener of this.listeners) {
@@ -167,10 +170,11 @@ export class WorkflowLiveSubscriber {
     if (this.detachTransport !== undefined) {
       throw new Error("WorkflowLiveSubscriber transport is already connected");
     }
+    const baseCodec = options.codec ?? defaultLiveStateCodec;
     const codec: LiveStateTransportCodec = {
-      encode: (delta) => options.codec.encode(delta),
+      encode: (delta) => baseCodec.encode(delta),
       decode: (payload) => {
-        const decoded = options.codec.decode(payload);
+        const decoded = baseCodec.decode(payload);
         return decoded === null ? null : normalizeWorkflowDelta(decoded);
       },
     };

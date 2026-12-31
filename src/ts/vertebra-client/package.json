@@ -1,7 +1,7 @@
 {
   "name": "@vertebra/client",
   "version": "0.14.0",
-  "description": "TypeScript client SDK for Vertebra — one runtime for Python and TypeScript.",
+  "description": "HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python.",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -107,9 +107,9 @@
       "types": "./dist/agent/workflow.d.ts",
       "import": "./dist/agent/workflow.js"
     },
-    "./acp": {
-      "types": "./dist/acp.d.ts",
-      "import": "./dist/acp.js"
+    "./agent/acp": {
+      "types": "./dist/agent/acp.d.ts",
+      "import": "./dist/agent/acp.js"
     }
   },
   "sideEffects": false,

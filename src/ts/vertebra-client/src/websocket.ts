@@ -88,7 +88,9 @@ const DEFAULT_BASE_DELAY_MS = 1000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const LIVESTATE_SUBPROTOCOL = "vertebra.livestate.v1";
-const TICKET_SUBPROTOCOL_PREFIX = "vertebra.ticket.";
+const TICKET_SUBPROTOCOL_PREFIX = "wsct.";
+const PREFIXED_TICKET_RE = /^wsct\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?$/;
+const RAW_TICKET_RE = /^[A-Za-z0-9_-]{1,512}$/;
 
 export class WebSocketClient {
   private readonly url: string;
@@ -270,7 +272,8 @@ export class WebSocketClient {
       const ticket = await this.options.getAuthTicket(signal);
       assertNotAborted(signal);
       if (ticket === null) return null;
-      if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(ticket)) {
+      const ticketProtocol = formatTicketSubprotocol(ticket);
+      if (ticketProtocol === null) {
         if (this.attempt === attempt) {
           this.options.onError?.(new TypeError("Invalid WebSocket auth ticket format"));
         }
@@ -278,7 +281,7 @@ export class WebSocketClient {
       }
       const accepted = applicationProtocols(protocols);
       if (!accepted.includes(LIVESTATE_SUBPROTOCOL)) accepted.push(LIVESTATE_SUBPROTOCOL);
-      protocols = [...accepted, `${TICKET_SUBPROTOCOL_PREFIX}${ticket}`];
+      protocols = [...accepted, ticketProtocol];
     } else if (this.options.getAccessToken) {
       const token = await this.options.getAccessToken(signal);
       assertNotAborted(signal);
@@ -589,6 +592,19 @@ export class WebSocketClient {
       this.heartbeatTimeoutTimer = null;
     }
   }
+}
+
+function formatTicketSubprotocol(ticket: unknown): string | null {
+  if (typeof ticket !== "string" || ticket.length === 0 || ticket.length > 512) {
+    return null;
+  }
+  if (ticket.startsWith(TICKET_SUBPROTOCOL_PREFIX)) {
+    if (ticket.startsWith(`${TICKET_SUBPROTOCOL_PREFIX}${TICKET_SUBPROTOCOL_PREFIX}`)) {
+      return null;
+    }
+    return PREFIXED_TICKET_RE.test(ticket) ? ticket : null;
+  }
+  return RAW_TICKET_RE.test(ticket) ? `${TICKET_SUBPROTOCOL_PREFIX}${ticket}` : null;
 }
 
 function applicationProtocols(protocols?: string | string[]): string[] {

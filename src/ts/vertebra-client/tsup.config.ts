@@ -27,7 +27,7 @@ export default defineConfig({
     "src/agent/a2ui.ts",
     "src/agent/stream.ts",
     "src/agent/workflow.ts",
-    "src/acp.ts",
+    "src/agent/acp.ts",
   ],
   format: ["esm"],
   dts: false,

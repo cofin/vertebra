@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpClient } from "../src/client/client";
 import { ClientError, TimeoutError } from "../src/client/errors";
+import { QueryCache } from "../src/internal/query_cache";
 import {
+  decodeMsgpack,
+  defaultLiveStateCodec,
+  encodeMsgpack,
   fnv1aFieldId,
   fnv1aStateId,
   HybridLogicalClock,
@@ -801,9 +805,9 @@ describe("LiveState ticket transport", () => {
       return true;
     });
     const responses = [
-      Response.json({ ticket: "first" }),
+      Response.json({ ticket: "wsct.first_id.first_secret" }),
       Response.json({}, { status: 401 }),
-      Response.json({ ticket: "second" }),
+      Response.json({ ticket: "wsct.second_id.second_secret" }),
     ];
     const authorizations: (string | null)[] = [];
     const fetch = vi.fn(async (_url: string, init: RequestInit) => {
@@ -830,7 +834,7 @@ describe("LiveState ticket transport", () => {
     await vi.advanceTimersByTimeAsync(0);
     const first = LiveSocket.instances[0];
     if (!first) throw new Error("expected first LiveState socket");
-    expect(first.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.first"]);
+    expect(first.protocols).toEqual(["vertebra.livestate.v1", "wsct.first_id.first_secret"]);
     first.open();
     expect(first.binaryType).toBe("arraybuffer");
     expect(first.sent).toEqual([Uint8Array.of(StateOpcode.FieldSet), Uint8Array.of(StateOpcode.SyncRequest)]);
@@ -840,7 +844,7 @@ describe("LiveState ticket transport", () => {
     await vi.advanceTimersByTimeAsync(50);
     const second = LiveSocket.instances[1];
     if (!second) throw new Error("expected second LiveState socket");
-    expect(second.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.second"]);
+    expect(second.protocols).toEqual(["vertebra.livestate.v1", "wsct.second_id.second_secret"]);
     expect(second.url).toBe("wss://api.example.com/live/game");
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(3);
@@ -859,12 +863,12 @@ describe("LiveState ticket transport", () => {
 
   it.each([
     ["vertebra.livestate.v1", true],
-    ["vertebra.ticket.first", false],
+    ["wsct.first_id.first_secret", false],
   ])("opens on server protocol %s only when it is the LiveState protocol", async (selected, accepted) => {
     const live = new LiveStateClient("GameState", { score: 0 });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => Response.json({ ticket: "first" })),
+      vi.fn(async () => Response.json({ ticket: "wsct.first_id.first_secret" })),
     );
     const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "secret" });
     const dispose = live.connectTransport({
@@ -877,7 +881,7 @@ describe("LiveState ticket transport", () => {
     await vi.advanceTimersByTimeAsync(0);
     const socket = LiveSocket.instances[0];
     if (!socket) throw new Error("expected a LiveState socket");
-    expect(socket.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.first"]);
+    expect(socket.protocols).toEqual(["vertebra.livestate.v1", "wsct.first_id.first_secret"]);
     socket.open(selected);
     expect(socket.sent).toEqual(accepted ? [Uint8Array.of(StateOpcode.SyncRequest)] : []);
     expect(socket.readyState).toBe(accepted ? 1 : 3);
@@ -1040,30 +1044,30 @@ describe("LiveState ticket transport", () => {
     dispose();
   });
 
-  it("probes a quiet room with a SyncRequest whose unchanged snapshot notifies no listener", async () => {
+  it("probes a quiet room with a lightweight Ping whose Pong keeps the socket alive without resending snapshots", async () => {
     const heartbeat = { heartbeatIntervalMs: 100, heartbeatTimeoutMs: 1000 };
-    const { live, socket, snapshot, dispose } = await openScoreRoom({ score: 0 }, undefined, heartbeat);
-    const request = StateOpcode.SyncRequest;
+    const { live, socket, deliver, snapshot, dispose } = await openScoreRoom({ score: 0 }, undefined, heartbeat);
     snapshot(socket, { score: 4 });
     const listener = vi.fn();
     live.subscribe(listener);
-    expect(sentOpcodes(socket)).toEqual([request]);
+    expect(sentOpcodes(socket)).toEqual([StateOpcode.SyncRequest]);
 
     await vi.advanceTimersByTimeAsync(200);
-    expect(sentOpcodes(socket)).toEqual([request, request]);
+    expect(sentOpcodes(socket)).toEqual([StateOpcode.SyncRequest, StateOpcode.Ping]);
     const before = live.getSnapshot();
-    snapshot(socket, { score: 4 });
+    deliver(socket, { opcode: StateOpcode.Pong, stateId: live.stateId, sequence: 1 });
 
     expect(listener).not.toHaveBeenCalled();
     expect(live.getSnapshot()).toBe(before);
-    await vi.advanceTimersByTimeAsync(1000);
+    expect(live.getLastSequence()).toBe(1);
+    await vi.advanceTimersByTimeAsync(900);
     expect(LiveSocket.instances).toHaveLength(1);
     dispose();
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it("queues writes and mints a fresh ticket after a silent room passes the heartbeat timeout", async () => {
-    const tickets = ["first", "second"];
+    const tickets = ["wsct.first_id.first_secret", "wsct.second_id.second_secret"];
     const fetch = vi.fn(async () => Response.json({ ticket: tickets.shift() }));
     vi.stubGlobal("fetch", fetch);
     const client = new HttpClient({ baseURL: "https://api.example.com", getAccessToken: () => "token" });
@@ -1081,8 +1085,8 @@ describe("LiveState ticket transport", () => {
     expect(sentOpcodes(socket)).toEqual([
       StateOpcode.SyncRequest,
       StateOpcode.FieldSet,
-      StateOpcode.SyncRequest,
-      StateOpcode.SyncRequest,
+      StateOpcode.Ping,
+      StateOpcode.Ping,
     ]);
     live.mutate("score", 2);
     expect(live.pendingOfflineCount).toBe(1);
@@ -1092,7 +1096,7 @@ describe("LiveState ticket transport", () => {
     const reopened = LiveSocket.instances[1];
     if (!reopened) throw new Error("expected reconnected LiveState socket");
     expect(fetch).toHaveBeenCalledTimes(2);
-    expect(reopened.protocols).toEqual(["vertebra.livestate.v1", "vertebra.ticket.second"]);
+    expect(reopened.protocols).toEqual(["vertebra.livestate.v1", "wsct.second_id.second_secret"]);
     reopened.open();
     expect(sentOpcodes(reopened)).toEqual([StateOpcode.FieldSet, StateOpcode.SyncRequest]);
     expect(live.pendingOfflineCount).toBe(0);
@@ -1107,20 +1111,21 @@ describe("LiveState ticket transport", () => {
 
     live.mutate("score", 7);
     await vi.advanceTimersByTimeAsync(100);
-    expect(requests()).toBe(2);
+    expect(requests()).toBe(1);
+    expect(sentOpcodes(socket).filter((opcode) => opcode === StateOpcode.Ping)).toHaveLength(1);
     live.mutate("draft", "b");
 
     snapshot(socket, { score: 1, draft: "a" });
     expect(live.getSnapshot()).toEqual({ score: 7, draft: "b" });
-    expect(requests()).toBe(3);
+    expect(requests()).toBe(2);
 
     snapshot(socket, { score: 3, draft: "a" });
     expect(live.getSnapshot()).toEqual({ score: 3, draft: "a" });
-    expect(requests()).toBe(3);
+    expect(requests()).toBe(2);
 
     snapshot(socket, { score: 4, draft: "c" });
     expect(live.getSnapshot()).toEqual({ score: 3, draft: "a" });
-    expect(requests()).toBe(3);
+    expect(requests()).toBe(2);
     dispose();
   });
 
@@ -1410,5 +1415,507 @@ describe("LiveState ticket transport", () => {
     const inflight = attached.callAction("pending");
     detach();
     await expect(inflight).rejects.toThrow();
+  });
+
+  it("encodes and decodes MessagePack types with 64-bit bigint fidelity and Python wire-hex parity", () => {
+    const encoded = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.FieldSet,
+      stateId: 0x374157f8ddd4c9a8n,
+      fieldId: 0xd22f9095,
+      timestampNs: 1000n,
+      value: 42,
+    }) as Uint8Array<ArrayBuffer>;
+    const hex = Array.from(encoded, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    expect(hex).toBe("9501cf374157f8ddd4c9a8ced22f9095cd03e82a");
+
+    const decoded = defaultLiveStateCodec.decode(encoded);
+    expect(decoded).toEqual({
+      opcode: StateOpcode.FieldSet,
+      stateId: 0x374157f8ddd4c9a8n,
+      fieldId: 0xd22f9095,
+      timestampNs: 1000n,
+      value: 42,
+    });
+
+    const sample = {
+      nil: null,
+      yes: true,
+      no: false,
+      negFix: -12,
+      neg64: -0x7000000000000001n,
+      pos64: 0xfedcba9876543210n,
+      float: Math.PI,
+      text: "hello-world-utf8-\u2713",
+      raw: Uint8Array.of(0, 1, 2, 255),
+      list: [1, "two", { nested: true }],
+    };
+    const roundTripped = decodeMsgpack(encodeMsgpack(sample)) as Record<string, unknown>;
+    expect(roundTripped.nil).toBeNull();
+    expect(roundTripped.yes).toBe(true);
+    expect(roundTripped.no).toBe(false);
+    expect(roundTripped.negFix).toBe(-12);
+    expect(roundTripped.neg64).toBe(-0x7000000000000001n);
+    expect(roundTripped.pos64).toBe(0xfedcba9876543210n);
+    expect(roundTripped.float).toBeCloseTo(Math.PI);
+    expect(roundTripped.text).toBe("hello-world-utf8-\u2713");
+    expect(Array.from(roundTripped.raw as Uint8Array)).toEqual([0, 1, 2, 255]);
+    expect(roundTripped.list).toEqual([1, "two", { nested: true }]);
+
+    const withSeq = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.BatchPatch,
+      stateId: 0x374157f8ddd4c9a8n,
+      timestampNs: 5555n,
+      value: { score: 99, title: "final" },
+      sequence: 17,
+    });
+    expect(defaultLiveStateCodec.decode(withSeq)).toEqual({
+      opcode: StateOpcode.BatchPatch,
+      stateId: 0x374157f8ddd4c9a8n,
+      timestampNs: 5555n,
+      value: { score: 99, title: "final" },
+      sequence: 17,
+    });
+
+    const syncReq = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.SyncRequest,
+      stateId: 0x374157f8ddd4c9a8n,
+      lastSequence: 17,
+    });
+    expect(defaultLiveStateCodec.decode(syncReq)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: 0x374157f8ddd4c9a8n,
+      lastSequence: 17,
+    });
+
+    const pong = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.Pong,
+      stateId: 0x374157f8ddd4c9a8n,
+      timestampNs: 9001n,
+      sequence: 22,
+    });
+    expect(defaultLiveStateCodec.decode(pong)).toEqual({
+      opcode: StateOpcode.Pong,
+      stateId: 0x374157f8ddd4c9a8n,
+      timestampNs: 9001n,
+      sequence: 22,
+    });
+
+    expect(defaultLiveStateCodec.decode(Uint8Array.of(0xc1))).toBeNull();
+  });
+
+  it.each([
+    { name: "crafted 5-byte array32 with 0xffffffff length", frame: Uint8Array.of(0xdd, 0xff, 0xff, 0xff, 0xff) },
+    { name: "crafted 5-byte map32 with 0xffffffff length", frame: Uint8Array.of(0xdf, 0xff, 0xff, 0xff, 0xff) },
+    { name: "truncated array16", frame: Uint8Array.of(0xdc, 0x00, 0x05, 0x01, 0x02) },
+    { name: "truncated map16", frame: Uint8Array.of(0xde, 0x00, 0x03, 0x01, 0x02, 0x03, 0x04) },
+    { name: "truncated fixarray", frame: Uint8Array.of(0x94, 0x01, 0x02) },
+    { name: "truncated fixmap", frame: Uint8Array.of(0x82, 0x01, 0x02, 0x03) },
+    { name: "truncated str32", frame: Uint8Array.of(0xdb, 0xff, 0xff, 0xff, 0xff) },
+    { name: "truncated bin32", frame: Uint8Array.of(0xc6, 0xff, 0xff, 0xff, 0xff) },
+  ])("rejects $name immediately with RangeError without allocating", ({ frame }) => {
+    expect(() => decodeMsgpack(frame)).toThrow(RangeError);
+    expect(defaultLiveStateCodec.decode(frame)).toBeNull();
+  });
+
+  it("decodes valid empty and exact-length MessagePack arrays and maps", () => {
+    expect(decodeMsgpack(Uint8Array.of(0xdd, 0x00, 0x00, 0x00, 0x00))).toEqual([]);
+    expect(decodeMsgpack(Uint8Array.of(0xdf, 0x00, 0x00, 0x00, 0x00))).toEqual({});
+    expect(decodeMsgpack(Uint8Array.of(0x92, 0x01, 0x02))).toEqual([1, 2]);
+    expect(decodeMsgpack(Uint8Array.of(0x81, 0xa0, 0x01))).toEqual({ "": 1 });
+  });
+
+  it("resets lastSequence downward on replacing SyncResponse after server restart while keeping non-replacing snapshots monotonic", async () => {
+    const live = new LiveStateClient("GameState", { score: 0 });
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      baseDelayMs: 10,
+      maxDelayMs: 10,
+      stableConnectionMs: 0,
+    });
+    const sendEncoded = (sock: LiveSocket, delta: StateDeltaMessage): void => {
+      const encoded = defaultLiveStateCodec.encode(delta) as Uint8Array<ArrayBuffer>;
+      sock.receive(encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength));
+    };
+
+    const first = LiveSocket.instances.at(-1);
+    if (!first) throw new Error("expected first LiveState socket");
+    first.open();
+    sendEncoded(first, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 42 },
+      sequence: 100,
+    });
+    expect(live.getLastSequence()).toBe(100);
+
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.SyncResponse,
+        stateId: live.stateId,
+        value: { score: 42 },
+        sequence: 2,
+      }),
+    ).toBe(true);
+    expect(live.getLastSequence()).toBe(100);
+
+    first.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const second = LiveSocket.instances.at(-1);
+    if (!second || second === first) throw new Error("expected second LiveState socket");
+    second.open();
+    expect(defaultLiveStateCodec.decode(second.sent[0] as Uint8Array<ArrayBuffer>)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 100,
+    });
+
+    sendEncoded(second, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 0 },
+    });
+    expect(live.getLastSequence()).toBe(0);
+    expect(live.getSnapshot()).toEqual({ score: 0 });
+
+    second.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const third = LiveSocket.instances.at(-1);
+    if (!third || third === second) throw new Error("expected third LiveState socket");
+    third.open();
+    expect(defaultLiveStateCodec.decode(third.sent[0] as Uint8Array<ArrayBuffer>)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+    });
+
+    sendEncoded(third, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 99 },
+      sequence: 100,
+    });
+    expect(live.getLastSequence()).toBe(100);
+
+    third.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const fourth = LiveSocket.instances.at(-1);
+    if (!fourth || fourth === third) throw new Error("expected fourth LiveState socket");
+    fourth.open();
+    sendEncoded(fourth, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 5 },
+      sequence: 2,
+    });
+    expect(live.getLastSequence()).toBe(2);
+    expect(live.getSnapshot()).toEqual({ score: 5 });
+
+    fourth.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const fifth = LiveSocket.instances.at(-1);
+    if (!fifth || fifth === fourth) throw new Error("expected fifth LiveState socket");
+    fifth.open();
+    expect(defaultLiveStateCodec.decode(fifth.sent[0] as Uint8Array<ArrayBuffer>)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 2,
+    });
+    sendEncoded(fifth, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 1 },
+      sequence: 0,
+    });
+    expect(live.getLastSequence()).toBe(0);
+    dispose();
+
+    const explicitRoom = await openScoreRoom({ score: 0 }, undefined, { maxDelayMs: 10, stableConnectionMs: 0 });
+    explicitRoom.deliver(explicitRoom.socket, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: explicitRoom.live.stateId,
+      value: { score: 10 },
+      sequence: 100,
+    });
+    expect(explicitRoom.live.getLastSequence()).toBe(100);
+    explicitRoom.socket.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const explicitReopened = LiveSocket.instances.at(-1);
+    if (!explicitReopened || explicitReopened === explicitRoom.socket) {
+      throw new Error("expected reconnected explicit LiveState socket");
+    }
+    explicitReopened.open();
+    explicitRoom.deliver(explicitReopened, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: explicitRoom.live.stateId,
+      value: { score: 0 },
+      sequence: 0,
+    });
+    expect(explicitRoom.live.getLastSequence()).toBe(0);
+    explicitRoom.dispose();
+  });
+
+  it("triggers SyncRequest on heartbeat Pong sequence gaps without fast-forwarding lastSequence or clearing syncMark", async () => {
+    const errors: unknown[] = [];
+    const { live, socket, deliver, dispose } = await openScoreRoom({ score: 0 }, undefined, {
+      onError: (err) => errors.push(err),
+    });
+
+    deliver(socket, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 1000n,
+      sequence: 0,
+    });
+    deliver(socket, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 10 },
+      sequence: 3,
+    });
+    expect(errors).toHaveLength(0);
+    expect(live.getSnapshot()).toEqual({ score: 10 });
+    expect(live.getLastSequence()).toBe(3);
+
+    deliver(socket, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 2000n,
+      sequence: 5,
+    });
+    expect(live.getLastSequence()).toBe(3);
+    expect(socket.sent.at(-1)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 3,
+    });
+
+    const sentCountBeforeDuplicate = socket.sent.length;
+    deliver(socket, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 2001n,
+      sequence: 5,
+    });
+    expect(socket.sent).toHaveLength(sentCountBeforeDuplicate);
+    expect(live.getLastSequence()).toBe(3);
+
+    socket.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+    const reopened = LiveSocket.instances.at(-1);
+    if (!reopened || reopened === socket) throw new Error("expected reconnected LiveState socket");
+    reopened.open();
+    expect(reopened.sent[0]).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 3,
+    });
+
+    deliver(reopened, {
+      opcode: StateOpcode.FieldSet,
+      stateId: live.stateId,
+      fieldId: fnv1aFieldId("score"),
+      timestampNs: 5000n,
+      value: 20,
+      sequence: 4,
+    });
+    deliver(reopened, {
+      opcode: StateOpcode.FieldSet,
+      stateId: live.stateId,
+      fieldId: fnv1aFieldId("score"),
+      timestampNs: 5001n,
+      value: 30,
+      sequence: 5,
+    });
+    expect(live.getSnapshot()).toEqual({ score: 30 });
+    expect(live.getLastSequence()).toBe(5);
+
+    deliver(reopened, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 3000n,
+      sequence: 2,
+    });
+    expect(live.getLastSequence()).toBe(5);
+    expect(reopened.sent.at(-1)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 5,
+    });
+    deliver(reopened, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 2 },
+      sequence: 2,
+    });
+    expect(live.getLastSequence()).toBe(2);
+    expect(live.getSnapshot()).toEqual({ score: 2 });
+
+    deliver(reopened, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 4000n,
+    });
+    expect(reopened.sent.at(-1)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 2,
+    });
+    deliver(reopened, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 0 },
+    });
+    expect(live.getLastSequence()).toBe(0);
+    expect(errors).toHaveLength(0);
+    dispose();
+  });
+
+  it("advances lastSequence and clears syncMark on catch-up Pong without timestampNs", async () => {
+    const errors: unknown[] = [];
+    const { live, socket, deliver, dispose } = await openScoreRoom({ score: 0 }, undefined, {
+      onError: (err) => errors.push(err),
+    });
+
+    deliver(socket, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      sequence: 5,
+    });
+    expect(live.getLastSequence()).toBe(5);
+
+    deliver(socket, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 99 },
+      sequence: 6,
+    });
+    expect(live.getSnapshot()).toEqual({ score: 0 });
+    expect(live.getLastSequence()).toBe(5);
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toContain("Rejected unsolicited LiveState replacement snapshot");
+
+    deliver(socket, {
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 9000n,
+      sequence: 6,
+    });
+    expect(socket.sent.at(-1)).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 5,
+    });
+    dispose();
+
+    const direct = new LiveStateClient("GameState", { score: 0 });
+    expect(
+      direct.applyServerDelta({
+        opcode: StateOpcode.Pong,
+        stateId: direct.stateId,
+        timestampNs: 1000n,
+        sequence: 9,
+      }),
+    ).toBe(true);
+    expect(direct.getLastSequence()).toBe(0);
+    expect(
+      direct.applyServerDeltas([
+        {
+          opcode: StateOpcode.Pong,
+          stateId: direct.stateId,
+          timestampNs: 1001n,
+          sequence: 10,
+        },
+      ]),
+    ).toBe(1);
+    expect(direct.getLastSequence()).toBe(0);
+    expect(
+      direct.applyServerDelta({
+        opcode: StateOpcode.Pong,
+        stateId: direct.stateId,
+        sequence: 4,
+      }),
+    ).toBe(true);
+    expect(direct.getLastSequence()).toBe(4);
+  });
+
+  it("connects with the built-in MessagePack codec by default, tracks sequence replay, and invalidates QueryCache", async () => {
+    const cache = new QueryCache();
+    cache.set("GET:/api/scores:", { score: 0 });
+    cache.set("GET:/api/profile:", { name: "ada" });
+
+    const live = new LiveStateClient("app.GameState", { score: 0, title: "lobby" }, { stateKey: "room-7" });
+    expect(live.stateId).toBe(fnv1aStateId("app.GameState", "room-7"));
+    expect(live.stateId).not.toBe(fnv1aStateId("app.GameState", "room-8"));
+
+    const dispose = live.connectTransport({
+      url: "wss://api.example.com/live/game",
+      topic: "game",
+      baseDelayMs: 10,
+      invalidateQueries: {
+        cache,
+        filter: "/api/scores",
+      },
+    });
+
+    const first = LiveSocket.instances.at(-1);
+    if (!first) throw new Error("expected default-codec LiveState socket");
+    first.open();
+
+    const initialSync = defaultLiveStateCodec.decode(first.sent[0] as Uint8Array<ArrayBuffer>);
+    expect(initialSync).toEqual({ opcode: StateOpcode.SyncRequest, stateId: live.stateId });
+
+    const snapFrame = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      value: { score: 10, title: "round-1" },
+      sequence: 3,
+    }) as Uint8Array<ArrayBuffer>;
+    first.receive(snapFrame.buffer.slice(snapFrame.byteOffset, snapFrame.byteOffset + snapFrame.byteLength));
+    expect(live.getSnapshot()).toEqual({ score: 10, title: "round-1" });
+    expect(live.getLastSequence()).toBe(3);
+    expect(cache.has("GET:/api/scores:")).toBe(false);
+    expect(cache.has("GET:/api/profile:")).toBe(true);
+
+    cache.set("GET:/api/scores:", { score: 10 });
+    first.close(1006);
+    await vi.advanceTimersByTimeAsync(50);
+
+    const second = LiveSocket.instances.at(-1);
+    if (!second || second === first) throw new Error("expected reconnected LiveState socket");
+    second.open();
+
+    const reconnectSync = defaultLiveStateCodec.decode(second.sent[0] as Uint8Array<ArrayBuffer>);
+    expect(reconnectSync).toEqual({
+      opcode: StateOpcode.SyncRequest,
+      stateId: live.stateId,
+      lastSequence: 3,
+    });
+
+    const replayBatch = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.BatchPatch,
+      stateId: live.stateId,
+      timestampNs: 9000n,
+      value: { score: 25, title: "round-2" },
+      sequence: 4,
+    }) as Uint8Array<ArrayBuffer>;
+    second.receive(replayBatch.buffer.slice(replayBatch.byteOffset, replayBatch.byteOffset + replayBatch.byteLength));
+    expect(live.getSnapshot()).toEqual({ score: 25, title: "round-2" });
+    expect(live.getLastSequence()).toBe(4);
+    expect(cache.has("GET:/api/scores:")).toBe(false);
+
+    const serverPing = defaultLiveStateCodec.encode({
+      opcode: StateOpcode.Ping,
+      stateId: live.stateId,
+      timestampNs: 12345n,
+    }) as Uint8Array<ArrayBuffer>;
+    second.receive(serverPing.buffer.slice(serverPing.byteOffset, serverPing.byteOffset + serverPing.byteLength));
+    const replyPong = defaultLiveStateCodec.decode(second.sent.at(-1) as Uint8Array<ArrayBuffer>);
+    expect(replyPong).toEqual({
+      opcode: StateOpcode.Pong,
+      stateId: live.stateId,
+      timestampNs: 12345n,
+    });
+
+    dispose();
   });
 });
