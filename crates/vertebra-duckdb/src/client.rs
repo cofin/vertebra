@@ -489,7 +489,7 @@ impl_duckdb_client_pymethods!(SyncDuckDBClient, SyncDuckDBCursor, Py<PyAny>, {
         shm_payloads_to_py_list(py, payloads)
     }
 
-    #[pyo3(signature = (table, source, *, columns=None, create_if_missing=true))]
+    #[pyo3(signature = (table, source, *, columns=None, create_if_missing=false))]
     pub fn load_from_arrow(
         &self,
         py: Python<'_>,
@@ -872,7 +872,7 @@ impl_duckdb_client_pymethods!(AsyncDuckDBClient, AsyncDuckDBCursor, AsyncWire<'p
         )
     }
 
-    #[pyo3(signature = (table, source, *, columns=None, create_if_missing=true))]
+    #[pyo3(signature = (table, source, *, columns=None, create_if_missing=false))]
     pub fn load_from_arrow<'py>(
         &self,
         py: Python<'py>,

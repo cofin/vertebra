@@ -6450,6 +6450,35 @@ async def test_databricks_driver_queries_arrow_transactions_and_errors(mode: Lit
         await settle(mode, driver_cls(conn_cls(fail_execute=err)).select("SELECT * FROM missing_tbl"))
 
 
+@pytest.mark.parametrize("config_cls", [DatabricksSyncConfig, DatabricksAsyncConfig])
+def test_databricks_config_accepts_and_inherits_tls_identity(config_cls: Any) -> None:
+    """Typed TLS parameters reach ``DatabricksConfig`` and survive URL and endpoint overrides."""
+    params: DatabricksConnectionParams = {
+        "host": "https://ws1.cloud.databricks.com",
+        "warehouse_id": "wh1",
+        "token": "test-token-placeholder",
+        "tls_profile": "strict",
+        "client_cert_pem": _DUMMY_PEM,
+        "client_key_pem": _DUMMY_PEM,
+    }
+    config = config_cls(connection_config=params)
+    from_object = config_cls(config.driver_config)
+    for candidate in (
+        config,
+        config.derive_pool(query_timeout_ms=9_000),
+        config.derive_pool(url="databricks://ws2.cloud.databricks.com?warehouse_id=wh2"),
+        from_object.derive_pool(host="https://ws3.cloud.databricks.com"),
+    ):
+        assert candidate.driver_config.tls_profile == "strict"
+        assert candidate.driver_config.client_cert_pem == _DUMMY_PEM
+        assert candidate.driver_config.client_key_pem == _DUMMY_PEM
+
+    url_override = config.derive_pool(
+        url="databricks://ws2.cloud.databricks.com?warehouse_id=wh2&tls_profile=compatible"
+    )
+    assert url_override.driver_config.tls_profile == "compatible"
+
+
 async def test_databricks_configs_derive_pool_replicas_and_lifecycle() -> None:
     """Verify Databricks sync/async configs, replica parsing, `derive_pool`, and session/connection lifecycles."""
     parent_features: dict[str, Any] = {"reset_session_on_release": False}
