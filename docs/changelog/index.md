@@ -2,6 +2,26 @@
 
 All notable changes to Vertebra are documented on this page.
 
+## Unreleased
+
+### Added
+
+- Added `with` and `async with` support to the Redis and Valkey drivers ([#715](https://github.com/cofin/vertebra/pull/715)).
+- Added `client_cert_pem`, `client_key_pem`, and `tls_profile` to the SQLSpec Databricks connection types, and kept them when `derive_pool` changes the URL or host ([#715](https://github.com/cofin/vertebra/pull/715)).
+
+### Changed
+
+- **Breaking:** Removed `enable_jsonb` from the SQLite driver and SQLSpec adapter. The option had no effect ([#715](https://github.com/cofin/vertebra/pull/715)).
+- **Breaking:** The native DuckDB `load_from_arrow` no longer creates missing tables unless `create_if_missing=True`. The Python driver already worked this way ([#715](https://github.com/cofin/vertebra/pull/715)).
+- `select_to_arrow` now honors `threshold_rows` for Db2, SQL Server, MySQL, and Sybase. Results with fewer than 256 rows and less than 64 KiB of data stay out of shared memory by default. Pass `threshold_rows=0` to always use shared memory ([#715](https://github.com/cofin/vertebra/pull/715)).
+- Raised the native SQL Server `stream_arrow_batches` default from 1,024 to 65,536 rows to match the Python driver ([#715](https://github.com/cofin/vertebra/pull/715)).
+
+### Fixed
+
+- Fixed Valkey client tracking staying on when only one of `enable_client_side_caching` and `enable_client_tracking` was turned off ([#715](https://github.com/cofin/vertebra/pull/715)).
+- Fixed object store staging writing JSON lines for `format="parquet"` when `pyarrow` was missing. Reading and writing Parquet now raise `MissingDependencyError` ([#715](https://github.com/cofin/vertebra/pull/715)).
+- Fixed `sqlite_version` and `sqlite_version_info` to report the SQLite bundled with `vertebra-sqlite` instead of the one in Python ([#715](https://github.com/cofin/vertebra/pull/715)).
+
 ## 0.14.0 (2026-12-30)
 
 ### Added
