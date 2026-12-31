@@ -355,13 +355,11 @@ After changing the PostgreSQL extension, run `make dev-ext EXT=postgres` before 
 
 | Job | Runs When | Command | Matrix |
 |---|---|---|---|
-| `lint-ts` | `typescript` or `ci` | `bun install --frozen-lockfile`, `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) | `ubuntu-slim` |
-| `build-ts` | `typescript`, `python`, `rust`, `packaging`, or `ci` | `bun run build`, uploaded as `ts-bundle` | `ubuntu-slim` |
+| `build-ts` | `typescript`, `python`, `rust`, `packaging`, or `ci` | `bun run build`, uploaded as `ts-bundle`; for `typescript` or `ci` also `make lint-ts` (`biome check .`, `tsc --noEmit`, `tsc -p tsconfig.test.json`) and `make ts-coverage` (`lines >= 85`, `branches >= 80`) | `ubuntu-slim` |
 | `lint-python` | `python`, `rust`, or `ci` | `uv sync --frozen --no-install-local --all-extras --group dev --group polars`, `make lint-py` | `ubuntu-latest` |
 | `lint-rust` | `rust` or `ci` | `make lint-rs` (`cargo fmt --all -- --check`, workspace Clippy with `-D warnings`) | `ubuntu-latest` |
-| `test-typescript` | `typescript` or `ci`, after `build-ts` | `make ts-coverage` (`bun run test:coverage` with `lines >= 85`, `branches >= 80`) against `ts-bundle` | `ubuntu-slim` |
 | `build-docs` | `docs` or `ci` | `uv sync --frozen --no-install-project --only-group doc`, `make docs` | `ubuntu-slim` |
-| `build-native-canary` | `python`, `rust`, `packaging`, or `ci`, after `build-ts` and lint | Restores cached `dev-wheels-Linux-py3.14-<rust_hash>` when available, or builds via `build_ci_wheels.py build --profile dev --with-server --sdists`, runs 17-extension `mypy.stubtest`, uploads `ci-wheels-3.14` | Python `3.14` (`ubuntu-latest`) |
+| `build-native-canary` | `python`, `rust`, `packaging`, or `ci`, after `build-ts` | Restores cached `dev-wheels-Linux-py3.14-<rust_hash>` when available, or builds via `build_ci_wheels.py build --profile dev --with-server --sdists`, runs 17-extension `mypy.stubtest`, uploads `ci-wheels-3.14` | Python `3.14` (`ubuntu-latest`) |
 | `canary-python` | `python`, `rust`, or `ci`, after `build-native-canary` | Unit and integration stages append coverage before `coverage combine --append` (when shards remain) + `check_coverage_thresholds.py` + `tools.benchmarks.sqlspec_micro --check` plus `tests/integration/{server,agent,framework,db,extensions,embeddings}` | Python `3.14` (`ubuntu-latest`) |
 | `build-native-matrix` | `python`, `rust`, `packaging`, or `ci`, after `canary-python` | Restores cached `dev-wheels-Linux-py<ver>-<rust_hash>` or builds `build_ci_wheels.py build --profile dev --with-server`, runs `stubtest`, uploads `ci-wheels-<ver>` | Python `3.12`, `3.14t` (`ubuntu-latest`) |
 | `test-python-matrix` | `python`, `rust`, or `ci`, after `build-native-matrix` | `pytest -n auto --dist loadscope tests/unit` plus `tests/integration/{server,agent,framework}` and `integration/{db,extensions,embeddings}` (coverage and `sqlspec_micro --check` run once in `canary-python`) | Python `3.12`, `3.14t` (`ubuntu-latest`) |

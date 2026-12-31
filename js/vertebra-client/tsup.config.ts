@@ -1,34 +1,14 @@
+import { existsSync } from "node:fs";
 import { defineConfig } from "tsup";
+import manifest from "./package.json";
+
+const entry = Object.values(manifest.exports).map((target) => {
+  const source = target.import.replace("./dist/", "src/").replace(/\.js$/, ".ts");
+  return existsSync(source) ? source : `${source}x`;
+});
 
 export default defineConfig({
-  entry: [
-    "src/index.ts",
-    "src/csrf.ts",
-    "src/vite/index.ts",
-    "src/react/index.tsx",
-    "src/vue/index.ts",
-    "src/svelte/index.ts",
-    "src/angular/index.ts",
-    "src/htmx/index.ts",
-    "src/store/index.ts",
-    "src/hmr/index.ts",
-    "src/sse.ts",
-    "src/websocket.ts",
-    "src/live/index.ts",
-    "src/apex/index.ts",
-    "src/telemetry.ts",
-    "src/wasm.ts",
-    "src/arrow.ts",
-    "src/router.ts",
-    "src/webmcp.ts",
-    "src/agent/index.ts",
-    "src/agent/mcp.ts",
-    "src/agent/a2a.ts",
-    "src/agent/a2ui.ts",
-    "src/agent/stream.ts",
-    "src/agent/workflow.ts",
-    "src/agent/acp.ts",
-  ],
+  entry,
   format: ["esm"],
   dts: false,
   clean: true,
