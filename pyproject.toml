@@ -51,58 +51,31 @@ Source = "https://github.com/cofin/vertebra"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 
-[project.scripts]
-vtb = "vertebra:main_cli"
-
 [project.entry-points."sqlalchemy.dialects"]
 "postgresql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect"
-"postgresql.vtb" = "vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect"
 "postgresql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.postgresql:AsyncPostgreSQLDialect"
-"postgresql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.postgresql:AsyncPostgreSQLDialect"
 "oracle.vertebra" = "vertebra.extensions.sqlalchemy.dialects.oracle:SyncOracleDialect"
-"oracle.vtb" = "vertebra.extensions.sqlalchemy.dialects.oracle:SyncOracleDialect"
 "oracle.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.oracle:AsyncOracleDialect"
-"oracle.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.oracle:AsyncOracleDialect"
 "mysql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.mysql:SyncMySQLDialect"
-"mysql.vtb" = "vertebra.extensions.sqlalchemy.dialects.mysql:SyncMySQLDialect"
 "mysql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.mysql:AsyncMySQLDialect"
-"mysql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.mysql:AsyncMySQLDialect"
 "sqlite.vertebra" = "vertebra.extensions.sqlalchemy.dialects.sqlite:SyncSQLiteDialect"
-"sqlite.vtb" = "vertebra.extensions.sqlalchemy.dialects.sqlite:SyncSQLiteDialect"
 "sqlite.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.sqlite:AsyncSQLiteDialect"
-"sqlite.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.sqlite:AsyncSQLiteDialect"
 "mssql.vertebra" = "vertebra.extensions.sqlalchemy.dialects.mssql:SyncMSSQLDialect"
-"mssql.vtb" = "vertebra.extensions.sqlalchemy.dialects.mssql:SyncMSSQLDialect"
 "mssql.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.mssql:AsyncMSSQLDialect"
-"mssql.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.mssql:AsyncMSSQLDialect"
 "duckdb.vertebra" = "vertebra.extensions.sqlalchemy.dialects.duckdb:SyncDuckDBDialect"
-"duckdb.vtb" = "vertebra.extensions.sqlalchemy.dialects.duckdb:SyncDuckDBDialect"
 "duckdb.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.duckdb:AsyncDuckDBDialect"
-"duckdb.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.duckdb:AsyncDuckDBDialect"
 "bigquery.vertebra" = "vertebra.extensions.sqlalchemy.dialects.bigquery:SyncBigQueryDialect"
-"bigquery.vtb" = "vertebra.extensions.sqlalchemy.dialects.bigquery:SyncBigQueryDialect"
 "bigquery.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.bigquery:AsyncBigQueryDialect"
-"bigquery.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.bigquery:AsyncBigQueryDialect"
 "spanner.vertebra" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpannerDialect"
-"spanner.vtb" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpannerDialect"
 "spanner.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpannerDialect"
-"spanner.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpannerDialect"
 "spangres.vertebra" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpangresDialect"
-"spangres.vtb" = "vertebra.extensions.sqlalchemy.dialects.spanner:SyncSpangresDialect"
 "spangres.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
-"spangres.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.spanner:AsyncSpangresDialect"
 "db2.vertebra" = "vertebra.extensions.sqlalchemy.dialects.db2:SyncDB2Dialect"
-"db2.vtb" = "vertebra.extensions.sqlalchemy.dialects.db2:SyncDB2Dialect"
 "db2.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.db2:AsyncDB2Dialect"
-"db2.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.db2:AsyncDB2Dialect"
 "sybase.vertebra" = "vertebra.extensions.sqlalchemy.dialects.sybase:SyncSybaseDialect"
-"sybase.vtb" = "vertebra.extensions.sqlalchemy.dialects.sybase:SyncSybaseDialect"
 "sybase.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.sybase:AsyncSybaseDialect"
-"sybase.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.sybase:AsyncSybaseDialect"
 "databricks.vertebra" = "vertebra.extensions.sqlalchemy.dialects.databricks:SyncDatabricksDialect"
-"databricks.vtb" = "vertebra.extensions.sqlalchemy.dialects.databricks:SyncDatabricksDialect"
 "databricks.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
-"databricks.vtb_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
 
 [project.optional-dependencies]
 # Companion native packages & server distribution
@@ -204,7 +177,7 @@ test-db = [
 test-data = [
     "attrs",
     "pandas",
-    "pyarrow",
+    "pyarrow!=27.0.0",
     "pydantic",
 ]
 test-protocols = [
@@ -484,8 +457,8 @@ convention = "google"
 max-complexity = 35
 
 [tool.ruff.lint.pylint]
-max-branches = 55
-max-statements = 157
+max-branches = 45
+max-statements = 130
 max-returns = 28
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
@@ -501,7 +474,6 @@ max-returns = 28
 "src/py/vertebra/utils/module_loader.py" = ["TID251"]
 "src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
 "src/py/vertebra/extensions/broker/host.py" = ["BLE001"]
-"src/py/vertebra/extensions/web/cache_codec.py" = ["S301"]
 "src/py/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "src/py/vertebra/server/responses/*.py" = ["BLE001"]
 "src/py/vertebra/server/mounts/runners.py" = ["BLE001"]

@@ -457,7 +457,7 @@ async def test_a2a_agent_card_extension_and_a2ui_datapart_emission() -> None:
         config=A2AConfig(
             agent_card=base_card,
             base_url="https://agents.example.test",
-            card_secret="test-signing-secret",
+            card_secret="test-signing-secret-at-least-32-bytes",
         ),
         executor=executor,
         a2ui_enabled=True,
@@ -467,7 +467,7 @@ async def test_a2a_agent_card_extension_and_a2ui_datapart_emission() -> None:
     try:
         resolved_card = a2ui_service.resolve_agent_card()
         assert resolved_card is not None
-        assert AgentCardSigner.verify(resolved_card, "test-signing-secret") is True
+        assert AgentCardSigner.verify(resolved_card, "test-signing-secret-at-least-32-bytes") is True
 
         card_dict = resolved_card.to_dict()
         extensions = card_dict["capabilities"]["extensions"]

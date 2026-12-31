@@ -456,6 +456,9 @@ def collect_websocket_targets(
                 prefix,
             )
         elif protocol == "rsgi" and isinstance(runner, RsgiAdapter):
+            if runner.is_sync:
+                blocked_prefixes.append(prefix)
+                continue
             ws_app: Any = RsgiWebSocketApp(runner._target)
             ws_mws = getattr(runner, "_ws_middlewares", ())
             if ws_mws:
@@ -630,6 +633,10 @@ def build_mount_runners(
             runtime.loop_pool,
             lifespan_states={runner_prefix: state} if state is not None else None,
         )
+        if resolved == "rsgi" and isinstance(runner, RsgiAdapter):
+            del_fn = getattr(runner._app, "__rsgi_del__", None)
+            if callable(del_fn):
+                runtime.lifespan_stack.callback(del_fn)
         if lifespan_states is None and isinstance(runner, AsgiMountRunner):
             runner = runner.runner
         if isinstance(runner, AsgiMountRunner):

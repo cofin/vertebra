@@ -17,8 +17,6 @@ from vertebra import (
     FromCookie,
     FromHeader,
     FromQuery,
-    JSONBody,
-    MsgPackBody,
     NamedDependency,
     Provider,
     Route,
@@ -28,7 +26,6 @@ from vertebra import (
     delete,
     get,
     head,
-    http_query,
     options,
     patch,
     post,
@@ -38,6 +35,8 @@ from vertebra import (
 from vertebra._vertebra import HttpStatusError, Request, Response
 from vertebra.framework.frontend.assets import AssetManifest, ManifestEntry
 from vertebra.framework.frontend.static import SPAConfig, SPAPlugin
+from vertebra.framework.params import JSONBody, MsgPackBody
+from vertebra.framework.routing.router import http_query
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.testing import (
     AsyncTestClient,
@@ -627,7 +626,7 @@ class _RsgiEchoApp:
         self._label = label
 
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
-        body_bytes = await protocol()
+        body_bytes = await protocol.read()
         payload = encode_json_bytes(
             {
                 "label": self._label,
@@ -644,7 +643,7 @@ class _RsgiEchoApp:
         headers = [("content-type", "application/json")]
         if scope.path == "/set-cookie":
             headers.append(("set-cookie", f"{self._label}_sid=rsgi-cookie; Path=/"))
-        protocol.response_bytes(200, headers, payload)
+        protocol.write_bytes(200, headers, payload)
 
 
 def _build_prefix_precedence_app() -> Vertebra:
@@ -1007,10 +1006,10 @@ async def test_parameterized_mounts_across_vertebra_wsgi_and_rsgi_targets() -> N
 
     class RsgiParamEcho:
         async def __rsgi__(self, scope: Any, protocol: Any) -> None:
-            protocol.response_bytes(
+            protocol.write_bytes(
                 200,
                 [("content-type", "application/json")],
-                encode_json_bytes({"root_path": scope.root_path, "path": scope.path}),
+                encode_json_bytes({"path": scope.path}),
             )
 
     root = Vertebra()
@@ -1051,7 +1050,7 @@ async def test_parameterized_mounts_across_vertebra_wsgi_and_rsgi_targets() -> N
 
         rsgi_res = await client.get("/rsgi/19/status")
         assert rsgi_res.status_code == 200
-        assert rsgi_res.json() == {"root_path": "/rsgi/19", "path": "/status"}
+        assert rsgi_res.json() == {"path": "/status"}
 
         assert (await client.get("/wsgi/not-an-int/items")).status_code == 404
         assert (await client.get("/rsgi/not-an-int/status")).status_code == 404

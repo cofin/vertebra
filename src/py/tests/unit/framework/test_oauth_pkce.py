@@ -1394,6 +1394,8 @@ async def test_verify_apple_notification_rejects_invalid_tokens_and_claims(
     )
     with pytest.raises(OAuthError):
         await verify_apple_notification(bad_token, audience="com.example.web", jwks_keys=fixture.jwk)
+    with pytest.raises(OAuthError):
+        verify_apple_notification_sync(bad_token, audience="com.example.web", http_client=_AppleSyncHTTPStub(fixture))
 
     wrong_key = ec.generate_private_key(ec.SECP256R1())
     forged = fixture.sign_notification(

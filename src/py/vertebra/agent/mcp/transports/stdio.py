@@ -44,6 +44,19 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+)
+
 type _RequestKey = tuple[type[str | int], str | int]
 
 
@@ -64,8 +77,8 @@ class StdioServerConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Maximum allowed single JSON-RPC line length in bytes."""
     capture_stderr: bool = False
     """When True, capture a bounded 64 KiB tail of child stderr instead of inheriting stderr."""
-    inherit_env: bool = True
-    """When True, merge ``env`` on top of ``os.environ``; when False, pass ``env`` alone."""
+    inherit_env: bool = False
+    """When True, merge ``env`` on top of full ``os.environ``; when False, start from a minimal safe allowlist."""
 
     def __post_init__(self) -> None:
         if not self.command.strip() or "\x00" in self.command:
@@ -146,7 +159,7 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
             resolved_shutdown = 5.0 if shutdown_timeout_s is None else shutdown_timeout_s
             resolved_max_bytes = 4_194_304 if max_message_bytes is None else max_message_bytes
             resolved_capture = False if capture_stderr is None else capture_stderr
-            resolved_inherit = True if inherit_env is None else inherit_env
+            resolved_inherit = False if inherit_env is None else inherit_env
 
         self._command: tuple[str, ...] = resolved_argv
         self._cwd: str | None = resolved_cwd
@@ -223,12 +236,12 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
             raise MCPClientError("MCP stdio transport is closed")
         if self._proc is not None:
             return
-        if self._env is None:
-            resolved_env: dict[str, str] | None = None
-        elif self._inherit_env:
-            resolved_env = {**os.environ, **self._env}
+        if self._inherit_env:
+            resolved_env: dict[str, str] | None = {**os.environ, **self._env} if self._env is not None else None
         else:
-            resolved_env = dict(self._env)
+            resolved_env = {key: value for key in _DEFAULT_ENV_ALLOWLIST if (value := os.environ.get(key)) is not None}
+            if self._env is not None:
+                resolved_env.update(self._env)
         stderr_target = asyncio.subprocess.PIPE if self._capture_stderr else None
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,

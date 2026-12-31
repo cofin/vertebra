@@ -452,12 +452,13 @@ def _resolve_tls_profile(
     targets: Iterable[PostgresTarget],
     *,
     uses_cloud_connector: bool,
+    has_ca_pem: bool = False,
 ) -> str:
     """Combine the override, DSN, and config TLS profile values and check them against each target.
 
     `strict` in any source selects the strict profile. Cloud SQL and AlloyDB connector endpoints always
-    use TLS, so they accept it with any `sslmode`; every other target needs an `sslmode` that cannot fall
-    back to plaintext.
+    use TLS, so they accept it with any `sslmode`; every other target needs an `sslmode` that verifies
+    the server certificate (`verify-ca`, `verify-full`, or `require` with `ca_pem`).
     """
     profiles = {normalize_tls_profile(candidate) for candidate in candidates if candidate is not None}
     if "strict" not in profiles:
@@ -467,7 +468,14 @@ def _resolve_tls_profile(
             if target.sslmode in _PLAINTEXT_CAPABLE_SSLMODES:
                 raise ImproperConfigurationError(
                     f"tls_profile='strict' cannot be combined with sslmode='{target.sslmode}' because it "
-                    "permits a plaintext connection; use sslmode 'require', 'verify-ca', or 'verify-full'"
+                    "permits a plaintext connection; use sslmode 'require' with ca_pem, 'verify-ca', or "
+                    "'verify-full'"
+                )
+            if target.sslmode == "require" and not has_ca_pem:
+                raise ImproperConfigurationError(
+                    "tls_profile='strict' cannot be combined with sslmode='require' without ca_pem "
+                    "because it skips server certificate verification; provide ca_pem or use "
+                    "sslmode 'verify-ca' or 'verify-full'"
                 )
     return "strict"
 
@@ -892,6 +900,7 @@ def _resolve_tls_options(
         (explicit.get("tls_profile"), parsed.params.get("tls_profile"), config.tls_profile),
         target_opts.targets,
         uses_cloud_connector=target_opts.uses_cloud_connector,
+        has_ca_pem=ca_pem is not None,
     )
     return _TlsOptions(
         tls_profile=tls_profile,

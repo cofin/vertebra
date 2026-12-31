@@ -31,16 +31,13 @@ __all__ = (
     "SpannerJSONStrIndexType",
     "SpannerString",
     "SpannerTimestamp",
-    "quote_spanner_string_literal",
     "resolve_spanner_type",
 )
-
-quote_spanner_string_literal = quote_googlesql_string_literal
 
 
 def _format_spanner_timestamp(value: Any) -> str:
     rendered = value.isoformat() if isinstance(value, datetime.datetime) else str(value)
-    return f"TIMESTAMP {quote_spanner_string_literal(rendered)}"
+    return f"TIMESTAMP {quote_googlesql_string_literal(rendered)}"
 
 
 class SpannerString(GoogleSQLString):

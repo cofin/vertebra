@@ -20,20 +20,21 @@ from vertebra.agent import (
     AgentRuntime,
     AgentStreamFrame,
     CallerIdentity,
-    ChatRequest,
-    ConfirmationDecisionRequest,
-    MemorySessionStore,
     ModelDelta,
-    SessionNotFoundError,
     Tool,
-    agent_turn_channel,
 )
 from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore
-from vertebra.agent.controller import WorkflowResumeRequest
+from vertebra.agent.controller import (
+    ChatRequest,
+    ConfirmationDecisionRequest,
+    SessionNotFoundError,
+    WorkflowResumeRequest,
+    agent_turn_channel,
+)
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import GenerationOptions
-from vertebra.agent.sessions import BufferedSessionStore
+from vertebra.agent.sessions import BufferedSessionStore, MemorySessionStore
 from vertebra.agent.workflow import Edge, RequestInput, Workflow, WorkflowContext, WorkflowEngine, node
 from vertebra.agent.workflow_store import CacheWorkflowCheckpointStore
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -537,7 +538,7 @@ async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal()
 async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under a native mount with the hub ready, the route returns a marker and the turn ends with a terminal op."""
     from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     init_transport()
     sse_capture()
@@ -793,7 +794,7 @@ async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_
 async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Peer controller with HubStreamBroker and shared cache_store enforces turn_owner before attach."""
     from vertebra._vertebra import TopicSubscription, init_transport, sse_capture
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     init_transport()
     sse_capture()

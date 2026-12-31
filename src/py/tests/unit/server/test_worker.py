@@ -355,7 +355,7 @@ def test_worker_run_raises_worker_startup_error_on_lifespan_or_rsgi_failure(
             await asyncio.Event().wait()
 
     class FailingRsgiApp:
-        def __rsgi_init__(self, _loop: Any) -> None:
+        def __rsgi_init__(self) -> None:
             msg = "rsgi init exploded"
             raise RuntimeError(msg)
 
@@ -1186,9 +1186,9 @@ async def _ws_mount_asgi(scope: dict[str, Any], receive: Any, send: Any) -> None
 
 class _WsMountRsgi:
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
-        transport = await protocol.accept()
-        await transport.send_str(f"{scope.proto}:{scope.root_path}{scope.path}")
-        await transport.receive()
+        reader, writer = await protocol.accept()
+        await writer.write_str(f"{scope.proto}:{scope.path}")
+        await reader.read()
 
 
 def _ws_mount_wsgi(environ: dict[str, Any], start_response: Any) -> list[bytes]:
@@ -1231,7 +1231,7 @@ async def _open_websocket(registry: AsgiWebSocketRegistry, path: str, answered: 
 @pytest.mark.parametrize(
     ("path", "expected"),
     [
-        ("/rsgi/room", (101, "ws:/rsgi/room")),
+        ("/rsgi/room", (101, "ws:/room")),
         ("/api/ws", (101, "asgi:/api/ws")),
         ("/api/legacy/ws", (404, None)),
     ],
@@ -2882,7 +2882,7 @@ def test_asgi_runner_and_rsgi_adapter_spawn_batch_use_rust_drivers() -> None:
     class FastRsgi:
         async def __rsgi__(self, scope: Any, protocol: Any) -> None:
             rsgi_seen.append(scope.path)
-            protocol.response_bytes(200, [], b"ok")
+            protocol.write_bytes(200, [], b"ok")
 
     loop = asyncio.new_event_loop()
     try:

@@ -516,8 +516,9 @@ async def test_alchemy_plugin_and_shm_session_broker_proxied_sessions() -> None:
         sa_sync_config = create_sync_alchemy_config(
             connection_string="sqlite:///:memory:",
             bind_key="sa_engine",
+            framework="litestar",
         )
-        sa_plugin = create_alchemy_plugin(sa_sync_config)
+        sa_plugin = create_alchemy_plugin(sa_sync_config, framework="litestar")
         assert isinstance(sa_plugin, SQLAlchemyPlugin)
 
         before_acquired = broker_plugin.transport.metrics().total_acquired

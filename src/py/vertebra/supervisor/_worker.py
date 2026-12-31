@@ -13,7 +13,7 @@ Environment variables (set by supervisor):
     VERTEBRA_APP:            App import path (e.g. "myapp:app")
     VERTEBRA_WORKER_ID:      Integer worker index (for logging)
     VERTEBRA_NATIVE:         "1" (default) for native dispatch or "0" for ASGI/gateway mount
-    VERTEBRA_INTERFACE:      "auto" (default), "asgi", "rsgi", or "wsgi"
+    VERTEBRA_INTERFACE:      "auto" (default), "asgi", "rsgi", "rsgi-sync", or "wsgi"
 """
 
 import inspect
@@ -41,6 +41,7 @@ __all__ = ("EXIT_STARTUP_FAILURE", "main", "resolve_worker_targets")
 _INTERFACE_MODES: dict[str, InterfaceMode] = {
     "asgi": "asgi",
     "rsgi": "rsgi",
+    "rsgi-sync": "rsgi-sync",
     "wsgi": "wsgi",
 }
 

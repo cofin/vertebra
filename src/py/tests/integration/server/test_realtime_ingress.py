@@ -22,6 +22,7 @@ from websockets.typing import Origin, Subprotocol
 import vertebra.cli as _vtb_cli
 from tests.integration.server.conftest import _reserve_ephemeral_port, _wait_until_healthy
 from vertebra.framework.realtime.live import LiveState, StateDeltaFrame, StateOpcode
+from vertebra.framework.security.websocket import CONNECT_TOKEN_PREFIX, is_valid_connect_token
 from vertebra.supervisor import EmbeddedPythonRuntime, find_server_binary
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -214,14 +215,16 @@ def _ticket(server: RealtimeServer, topic: str = "doc", credential: str = "Beare
     assert status == 200, body
     assert headers["cache-control"] == "no-store"
     response: _TicketResponse = decode_json(body, type=_TicketResponse)
-    assert len(response.ticket) == 43
+    assert response.ticket.startswith(CONNECT_TOKEN_PREFIX)
+    assert is_valid_connect_token(response.ticket)
+    assert len(response.ticket) == 71
     return response.ticket
 
 
 def _connect(server: RealtimeServer, ticket: str, *, topic: str = "doc", origin: str = ORIGIN) -> ClientConnection:
     return connect(
         f"ws://127.0.0.1:{server.port}/live/{topic}",
-        subprotocols=[Subprotocol(LIVE_STATE), Subprotocol(f"vertebra.ticket.{ticket}")],
+        subprotocols=[Subprotocol(LIVE_STATE), Subprotocol(ticket)],
         origin=Origin(origin),
         open_timeout=10,
     )

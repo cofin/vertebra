@@ -705,7 +705,7 @@ async def _run_sa_sync_sessionmaker() -> None:
     "runner",
     [
         pytest.param(
-            lambda: _run_sa_async_engine("sqlite+vtb_async:///:memory:", connect_args={"share_pool": False}),
+            lambda: _run_sa_async_engine("sqlite+vertebra_async:///:memory:", connect_args={"share_pool": False}),
             id="async-engine-vtb",
         ),
         pytest.param(

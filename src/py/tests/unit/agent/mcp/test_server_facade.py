@@ -1,5 +1,7 @@
 """Unit tests for standalone MCPServer facade, prompt signature inference, sync_to_thread, and icons metadata."""
 
+import asyncio
+import io
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,6 +25,7 @@ from vertebra.agent.mcp import (
     mcp_tool,
     prompt,
 )
+from vertebra.agent.mcp import server as mcp_server_mod
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.registry.core import register_route_handler_into
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
@@ -476,3 +479,91 @@ def test_task_support_rejects_invalid_values(bad_value: str) -> None:
         register_route_handler_into(
             ToolRegistry(), route_bad, opt={"mcp_tool": {"name": "bad_dict", "task_support": bad_value}}
         )
+
+
+async def test_mcp_server_run_async_http_enforces_loopback_hosts_without_mutating_shared_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent HTTP run_async calls enforce per-bind allowed_hosts without mutating MCPServer or MCPCore config."""
+    mcp = MCPServer("loopback-guard-srv")
+
+    @mcp.tool
+    def ping() -> str:
+        """Return pong."""
+        return "pong"
+
+    captured_apps: dict[str, Any] = {}
+    observed_config_hosts: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
+    both_started = threading.Barrier(2)
+
+    class _FakeHttpd:
+        def __init__(self, bind_host: str, wsgi_app: Any) -> None:
+            self._bind_host = bind_host
+            self._wsgi_app = wsgi_app
+
+        def __enter__(self) -> "_FakeHttpd":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def serve_forever(self) -> None:
+            captured_apps[self._bind_host] = self._wsgi_app
+            observed_config_hosts.append((self._bind_host, mcp.config.allowed_hosts, mcp.core.config.allowed_hosts))
+            both_started.wait(timeout=5.0)
+
+    def _fake_make_server(bind_host: str, _port: int, wsgi_app: Any) -> _FakeHttpd:
+        return _FakeHttpd(bind_host, wsgi_app)
+
+    monkeypatch.setattr(mcp_server_mod, "make_server", _fake_make_server)
+
+    results = await asyncio.gather(
+        mcp.run_async("http", host="127.0.0.1", port=0),
+        mcp.run_async("http", host="0.0.0.0", port=0),
+    )
+    assert list(results) == [0, 0]
+    assert mcp.config.allowed_hosts == ()
+    assert mcp.core.config.allowed_hosts == ()
+    assert observed_config_hosts
+    assert all(srv_hosts == () and core_hosts == () for _, srv_hosts, core_hosts in observed_config_hosts)
+
+    req_headers, req_body = stateless_mcp_request("tools/list")
+
+    def _invoke(wsgi_app: Any, http_host: str | None) -> tuple[str, bytes]:
+        captured_status: list[str] = []
+
+        def _start_response(status: str, _headers: list[tuple[str, str]]) -> None:
+            captured_status.append(status)
+
+        environ: dict[str, Any] = {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/mcp",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(req_body)),
+            "wsgi.input": io.BytesIO(req_body),
+        }
+        for key, value in req_headers.items():
+            environ[f"HTTP_{key.upper().replace('-', '_')}"] = value
+        if http_host is not None:
+            environ["HTTP_HOST"] = http_host
+        chunks = list(wsgi_app(environ, _start_response))
+        return captured_status[0], b"".join(chunks)
+
+    loopback_app = captured_apps["127.0.0.1"]
+    wildcard_bind_app = captured_apps["0.0.0.0"]
+
+    evil_status, evil_body = _invoke(loopback_app, "evil.example.com")
+    assert evil_status.startswith("403")
+    assert evil_body == b"Host not allowed"
+
+    missing_status, missing_body = _invoke(loopback_app, None)
+    assert missing_status.startswith("403")
+    assert missing_body == b"Host not allowed"
+
+    local_status, local_body = _invoke(loopback_app, "127.0.0.1:8000")
+    assert local_status.startswith("200")
+    assert decode_json(local_body)["result"]["tools"][0]["name"] == "ping"
+
+    external_status, external_body = _invoke(wildcard_bind_app, "example.com")
+    assert external_status.startswith("200")
+    assert decode_json(external_body)["result"]["tools"][0]["name"] == "ping"

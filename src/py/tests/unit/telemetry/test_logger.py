@@ -14,7 +14,7 @@ import pytest
 
 import vertebra.telemetry.logger as logger_mod
 from vertebra.telemetry import LoggingConfig, LogHandler, LogSink, TraceContext
-from vertebra.telemetry.logger import TRACE_LEVEL
+from vertebra.telemetry.logger import TRACE_LEVEL, RequestLoggingConfig
 from vertebra.telemetry.logging_setup import DevFormatter, JsonFormatter, StructuredFormatter
 from vertebra.utils.serializers import decode_json
 
@@ -690,3 +690,9 @@ def test_extract_litestar_formatter_falls_back_to_litestar_logger_and_detaches_c
     detached = LoggingConfig.extract_litestar_formatter(SimpleNamespace(formatters=conv_formatters))
     assert detached is not None
     assert detached({"level": "WARNING", "message": "ok"}) == "WARNING|ok"
+
+
+def test_request_logging_config_obfuscates_stream_sentinel_header() -> None:
+    """RequestLoggingConfig obfuscates the internal x-vertebra-stream-sentinel header by default."""
+    cfg = RequestLoggingConfig()
+    assert "x-vertebra-stream-sentinel" in cfg.obfuscate_headers

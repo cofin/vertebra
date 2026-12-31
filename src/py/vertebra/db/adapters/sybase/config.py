@@ -115,7 +115,13 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         if normalized_tls_profile == "strict" and normalized_tls_mode in _NON_IMMEDIATE_TLS_MODES:
             msg = (
                 f"SybaseConfig.tls_profile='strict' cannot be combined with "
-                f"SybaseConfig.tls_mode={normalized_tls_mode!r}; use require, verify-ca, or verify-full"
+                f"SybaseConfig.tls_mode={normalized_tls_mode!r}; use require with ca_pem, verify-ca, or verify-full"
+            )
+            raise ImproperConfigurationError(msg)
+        if normalized_tls_profile == "strict" and normalized_tls_mode == "require" and not self.ca_pem:
+            msg = (
+                "SybaseConfig.tls_profile='strict' cannot be combined with "
+                "SybaseConfig.tls_mode='require' without ca_pem; provide ca_pem or use verify-ca or verify-full"
             )
             raise ImproperConfigurationError(msg)
 
@@ -395,7 +401,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
 
 
 _BASE_SCHEMES: Final[frozenset[str]] = frozenset({"sybase", "sybases"})
-_ALLOWED_SCHEME_SUFFIXES: Final[frozenset[str]] = frozenset({"vtb", "vertebra", "vtb_async", "vertebra_async"})
+_ALLOWED_SCHEME_SUFFIXES: Final[frozenset[str]] = frozenset({"vertebra", "vertebra_async"})
 _VALID_TLS_MODES: Final[frozenset[str]] = frozenset({"disable", "prefer", "require", "verify-ca", "verify-full"})
 _NON_IMMEDIATE_TLS_MODES: Final[frozenset[str]] = frozenset({"disable", "prefer"})
 _VALID_PASSWORD_ENCRYPTION_MODES: Final[frozenset[str]] = frozenset({"auto", "required", "disabled"})

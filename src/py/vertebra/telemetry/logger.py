@@ -259,6 +259,7 @@ class RequestLoggingConfig(msgspec.Struct, frozen=True, kw_only=True):
         "set-cookie",
         "x-api-key",
         "proxy-authorization",
+        "x-vertebra-stream-sentinel",
     )
     obfuscate_cookies: tuple[str, ...] = (
         "session",

@@ -10,17 +10,10 @@ import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient, GcpTokenSnapshot, HttpClientError, ProviderHttpError
-from vertebra.agent import (
-    Agent,
-    AgentMessage,
-    AgentRuntime,
-    GoogleGenAIProvider,
-    ModelDelta,
-    Tool,
-    TurnRequest,
-)
+from vertebra.agent import Agent, AgentMessage, AgentRuntime, ModelDelta, Tool, TurnRequest
 from vertebra.agent.agents import ProviderReplay
 from vertebra.agent.core.context import AgentContext
+from vertebra.agent.providers import GoogleGenAIProvider
 from vertebra.agent.providers.google import _AsyncHopStream
 from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
 from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions

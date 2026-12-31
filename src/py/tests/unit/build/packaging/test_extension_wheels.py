@@ -33,7 +33,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
             "sybase",
             "databricks",
         )
-        for suffix in ("vertebra", "vtb", "vertebra_async", "vtb_async")
+        for suffix in ("vertebra", "vertebra_async")
     }
     assert set(entry_points.keys()) == expected_keys
 
@@ -55,7 +55,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
         "databricks",
     ],
 )
-@pytest.mark.parametrize("suffix", ["vertebra", "vtb", "vertebra_async", "vtb_async"])
+@pytest.mark.parametrize("suffix", ["vertebra", "vertebra_async"])
 def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: str) -> None:
     """Verify each public SQLAlchemy dialect alias resolves to a Dialect subclass."""
     repo_root = _REPO_ROOT
@@ -153,7 +153,7 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
         (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]
 
-    assert core_project["scripts"] == {"vtb": "vertebra:main_cli"}
+    assert "scripts" not in core_project
     assert set(core_project["entry-points"].keys()) == {"sqlalchemy.dialects"}
 
     expected_server_groups = {
@@ -168,6 +168,11 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
     assert "pack" in core_project["optional-dependencies"]
     assert "pack" in server_project["optional-dependencies"]
     assert "scripts" not in server_project
+    server_cargo = tomllib.loads(
+        (repo_root / "src" / "rs" / "vertebra-http" / "Cargo.toml").read_text(encoding="utf-8")
+    )
+    server_bins = {entry["name"] for entry in server_cargo.get("bin", [])}
+    assert {"vertebra-server", "vtb"} <= server_bins
 
 
 def test_vacpack_extra_and_test_group_pin_030_without_git_source() -> None:

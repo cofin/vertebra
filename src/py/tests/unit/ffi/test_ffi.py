@@ -39,7 +39,10 @@ from vertebra._vertebra import (
     RouteMatchResult,
     Router,
     RsgiHttpProtocol,
-    RsgiTransport,
+    RsgiHttpReader,
+    RsgiHttpWriter,
+    RsgiSyncHttpReader,
+    RsgiSyncHttpWriter,
     TaskAwaitable,
     TaskPanicError,
     WsgiEnviron,
@@ -617,7 +620,7 @@ def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
             async with asyncio.timeout(5.0):
                 observed.append(("rsgi", asyncio.current_task() is not None))
                 await asyncio.sleep(0)
-            proto.response_bytes(200, [], b"rsgi")
+            proto.write_bytes(200, [], b"rsgi")
 
         with _native.TestResponseSink() as sink:
             drive_native_batch([(601, _native_handler(), 200)], loop_obj=loop)
@@ -756,7 +759,10 @@ def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(
         WsgiEnviron,
         WsgiEnvironIterator,
         WsgiStartResponse,
-        RsgiTransport,
+        RsgiHttpReader,
+        RsgiHttpWriter,
+        RsgiSyncHttpReader,
+        RsgiSyncHttpWriter,
         ReadyAwaitable,
     ],
 )
@@ -767,12 +773,12 @@ def test_internal_native_classes_reject_direct_instantiation(native_cls: type[An
 
 
 @pytest.mark.parametrize("as_memoryview", [False, True])
-def test_rsgi_protocol_response_bytes_accepts_buffer(as_memoryview: bool) -> None:
-    """Verify RsgiHttpProtocol.response_bytes accepts bytearray and memoryview buffers."""
+def test_rsgi_protocol_write_bytes_accepts_buffer(as_memoryview: bool) -> None:
+    """Verify RsgiHttpProtocol.write_bytes accepts bytearray and memoryview buffers."""
     mutable = bytearray(b"rsgi-buffer-payload")
     body_arg: bytearray | memoryview = memoryview(mutable) if as_memoryview else mutable
     proto = RsgiHttpProtocol(body=b"", request_id=915)
-    proto.response_bytes(200, [("content-type", "text/plain")], body_arg)
+    proto.write_bytes(200, [("content-type", "text/plain")], body_arg)
     mutable[:] = b"mutated-rsgi-buffer"
     resp = proto.take_response()
     assert resp.status == 200

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "BLOCKED_LOCAL_HOSTNAMES",
+    "DEFAULT_LOOPBACK_ALLOWED_HOSTS",
     "LOCAL_HOST_SUFFIXES",
     "METADATA_HOSTNAMES",
     "assert_safe_remote_url",
@@ -23,6 +24,8 @@ __all__ = (
     "cors_allow_origin",
     "is_disallowed_ip",
     "is_googleapis_https_url",
+    "is_loopback_host",
+    "loopback_allowed_hosts",
     "match_allowed_host",
     "origin_allowed",
     "parse_http_authority",
@@ -40,6 +43,7 @@ __all__ = (
 _FORBIDDEN_HOST_CHARS: frozenset[str] = frozenset({",", "/", "?", "#", "@", "\\"})
 _MAX_PORT: int = 65535
 _CGNAT_NETWORK: Final = ipaddress.IPv4Network("100.64.0.0/10")
+DEFAULT_LOOPBACK_ALLOWED_HOSTS: Final[tuple[str, ...]] = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 METADATA_HOSTNAMES: Final[frozenset[str]] = frozenset({"169.254.169.254", "metadata.google.internal", "instance-data"})
 BLOCKED_LOCAL_HOSTNAMES: Final[frozenset[str]] = frozenset(
     {"localhost", "localhost.localdomain", "metadata.google.internal", "metadata.goog"}
@@ -85,18 +89,56 @@ def is_googleapis_https_url(url: str) -> bool:
 
 
 def parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Recognize scoped IPv6 and numeric IPv4 literals without resolving names."""
-    literal = host.partition("%")[0]
+    """Recognize scoped IPv6 and legacy/shorthand/octal/hex IPv4 literals without resolving names."""
+    if not host or not host.isascii() or contains_control_or_whitespace(host):
+        return None
+    if "%" in host:
+        head, _, zone = host.partition("%")
+        if not head or not zone or ":" not in head or "%" in zone:
+            return None
+        try:
+            return ipaddress.IPv6Address(head)
+        except ValueError:
+            return None
     try:
-        return ipaddress.ip_address(literal)
+        return ipaddress.ip_address(host)
     except ValueError:
         pass
-    if not literal.startswith(("0x", "0X")) and not literal.isdecimal():
-        return None
     try:
-        return ipaddress.IPv4Address(int(literal, 16 if literal.startswith(("0x", "0X")) else 10))
-    except ValueError:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
         return None
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True when ``host`` is a loopback hostname or loopback literal IP address."""
+    cleaned = host.strip().lower()
+    if not cleaned:
+        return False
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned in {"localhost", "localhost.localdomain"} or cleaned.endswith(".localhost"):
+        return True
+    addr = parse_literal_ip(cleaned)
+    if addr is None:
+        return False
+    if addr.is_loopback:
+        return True
+    return isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
+
+
+def loopback_allowed_hosts(bind_host: str) -> tuple[str, ...]:
+    """Return default loopback ``allowed_hosts`` patterns when ``bind_host`` is a loopback address."""
+    if not is_loopback_host(bind_host):
+        return ()
+    cleaned = bind_host.strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    addr = parse_literal_ip(cleaned)
+    extra = f"[{addr}]:*" if isinstance(addr, ipaddress.IPv6Address) else f"{cleaned}:*"
+    if extra in DEFAULT_LOOPBACK_ALLOWED_HOSTS:
+        return DEFAULT_LOOPBACK_ALLOWED_HOSTS
+    return (*DEFAULT_LOOPBACK_ALLOWED_HOSTS, extra)
 
 
 def resolve_os_host_ips(host: str, port: int | None = None) -> tuple[str, ...]:
@@ -320,11 +362,11 @@ def require_non_negative_finite(value: Any, name: str) -> float:
 
 
 def validate_allowed_host_patterns(allowed_hosts: Sequence[object], name: str = "MCPConfig.allowed_hosts") -> None:
-    """Validate exact host, ``host:port``, and wildcard-port ``host:*`` entries.
+    """Validate exact host, ``host:port``, wildcard-port ``host:*``, and explicit ``*`` entries.
 
     Raises:
         ValueError: When any pattern is empty, non-ASCII, contains whitespace/control or
-            forbidden authority characters, or uses an invalid wildcard port suffix.
+            forbidden authority characters, or uses an invalid wildcard pattern.
     """
     for entry in allowed_hosts:
         if (
@@ -336,6 +378,8 @@ def validate_allowed_host_patterns(allowed_hosts: Sequence[object], name: str = 
         ):
             msg = f"{name} entries must be non-empty ASCII host patterns without whitespace"
             raise ValueError(msg)
+        if entry == "*":
+            continue
         if entry.endswith(":*"):
             prefix = entry[:-2]
             if not prefix or "*" in prefix:
@@ -347,12 +391,12 @@ def validate_allowed_host_patterns(allowed_hosts: Sequence[object], name: str = 
 
 
 def match_allowed_host(host: str | None, allowed_hosts: Sequence[str]) -> bool:
-    """Return True when ``host`` matches an allowed exact ``host``, ``host:port``, or ``host:*`` pattern.
+    """Return True when ``host`` matches an allowed exact ``host``, ``host:port``, ``host:*``, or ``*`` pattern.
 
     Matching is ASCII case-insensitive. Wildcard port patterns such as ``localhost:*`` and
     ``[::1]:*`` match both the bare host and the host followed by a valid TCP port (``1..65535``).
     Malformed ``Host`` values containing commas, control characters, whitespace, or authority
-    delimiters are rejected even when ``allowed_hosts`` is empty.
+    delimiters are rejected even when ``allowed_hosts`` is empty or contains ``"*"``.
     """
     if not allowed_hosts:
         if host is None or host == "":
@@ -373,6 +417,8 @@ def match_allowed_host(host: str | None, allowed_hosts: Sequence[str]) -> bool:
     normalized_host = host.lower()
     for pattern in allowed_hosts:
         normalized_pattern = pattern.lower()
+        if normalized_pattern == "*":
+            return True
         if normalized_pattern.endswith(":*"):
             prefix = normalized_pattern[:-2]
             if not prefix:
@@ -401,14 +447,18 @@ def origin_allowed(origin: str | None, host: str | None, allowed_origins: Sequen
     return bool(host and (origin in (f"http://{host}", f"https://{host}")))
 
 
-def cors_allow_origin(origin: str | None, host: str | None, config: "MCPConfig") -> str:
-    """Return the ``Access-Control-Allow-Origin`` value for an allowed request."""
-    if not origin or not origin.isascii() or contains_control_or_whitespace(origin):
-        return "*"
+def cors_allow_origin(origin: str | None, host: str | None, config: "MCPConfig") -> str | None:
+    """Return the ``Access-Control-Allow-Origin`` value for an allowed request, or ``None`` when disallowed."""
     allowed = config.allowed_origins
-    if origin in allowed or (host and origin in {f"http://{host}", f"https://{host}"}):
+    if not origin:
+        return "*" if "*" in allowed else None
+    if not origin.isascii() or contains_control_or_whitespace(origin):
+        return None
+    if origin in allowed or (host and origin in (f"http://{host}", f"https://{host}")):
         return origin
-    return "*"
+    if "*" in allowed:
+        return "*"
+    return None
 
 
 def validate_resource_segment(value: str, name: str) -> str:

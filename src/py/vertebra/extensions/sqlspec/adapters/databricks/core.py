@@ -35,7 +35,6 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.statement import (
     DeclaredJsonCoercer,
     build_cached_statement_config,
@@ -48,7 +47,6 @@ __all__ = (
     "build_connection_config",
     "build_databricks_schema_target",
     "build_statement_config",
-    "databricks_ensure_utc",
     "databricks_row_value",
     "default_statement_config",
     "driver_profile",
@@ -267,9 +265,6 @@ def qualify_databricks_table(config: Any, table_name: str) -> str:
     else:
         segments = (table,)
     return ".".join(f"`{segment.replace('`', '``')}`" for segment in segments)
-
-
-databricks_ensure_utc = ensure_utc
 
 
 def databricks_row_value(row: Any, column: str, index: int = 0) -> Any:

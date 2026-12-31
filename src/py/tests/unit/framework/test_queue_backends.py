@@ -355,7 +355,7 @@ _STORE_BACKEND_SPECS: tuple[_StoreBackendSpec, ...] = (
             "",
             "mysql://",
             "mariadb://",
-            "mysql+vtb://",
+            "mysql+vertebra://",
             "cloudsql://",
             "memory://",
             "redis://localhost:6379/0",
@@ -1015,7 +1015,7 @@ def test_store_queue_backend_rejects_bare_or_memory_urls(
         reset_dependency_cache(spec.native_module)
 
 
-@pytest.mark.parametrize("url", ["mysql+vtb://user:pw@localhost/db", "mysql+pymysql://user:pw@localhost/db"])
+@pytest.mark.parametrize("url", ["mysql+vertebra://user:pw@localhost/db", "mysql+pymysql://user:pw@localhost/db"])
 def test_mysql_queue_backend_accepts_mysql_dialect_scheme_urls(
     monkeypatch: pytest.MonkeyPatch,
     url: str,
@@ -4526,4 +4526,25 @@ async def test_resp_append_before_ack_rollback_ttl_clamp_quarantine_and_chunked_
     assert total == 520 and len(tasks) == 10
     assert all(count is not None and count <= resp_queue_mod._XRANGE_SCAN_CHUNK for count in client.xrange_counts)
     assert len(client.xrange_counts) >= 2
+    await backend.close()
+
+
+async def test_memory_queue_backend_expires_overdue_ready_lane_tasks() -> None:
+    """MemoryQueueBackend._expire_overdue_sync expires overdue unclaimed ready tasks waiting in lanes."""
+    now = time.time()
+    backend = MemoryQueueBackend()
+    overdue_env = _make_envelope(task_id="lane-expired-1", lane="io", idempotency_key="idem-lane-exp")
+    overdue_env = msgspec.structs.replace(overdue_env, expires_at=now - 10.0)
+    live_env = _make_envelope(task_id="lane-live-1", lane="io")
+    live_env = msgspec.structs.replace(live_env, expires_at=now + 60.0)
+
+    await backend.enqueue(overdue_env)
+    await backend.enqueue(live_env)
+
+    claimed = await backend.dequeue(["io"], batch_size=2)
+    assert [env.task_id for env in claimed] == ["lane-live-1"]
+    expired_rec = await backend.get_task("lane-expired-1")
+    assert expired_rec is not None
+    assert expired_rec.status == "expired"
+    assert "idem-lane-exp" not in backend._idempotency_keys
     await backend.close()

@@ -6,9 +6,10 @@ import inspect
 import logging
 import sys
 import threading
+import types
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 from vertebra._vertebra import (
     Request,
@@ -27,8 +28,19 @@ if TYPE_CHECKING:
 __all__ = ("get_worker_executor", "shutdown_worker_executor")
 log = logging.getLogger(__name__)
 _EXECUTOR_LOCK = threading.Lock()
+_NONE_TYPE: Final[type[None]] = type(None)
+_COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
 
 _WORKER_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _is_awaitable_fast(value: Any) -> bool:
+    val_type = type(value)
+    if val_type is _NONE_TYPE or val_type is Response or val_type is bytes:
+        return False
+    if val_type is _COROUTINE_TYPE:
+        return True
+    return inspect.isawaitable(value)
 
 
 def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:
@@ -138,7 +150,7 @@ async def run_background_tasks_async(
         task_ctx = base_ctx.copy()
         try:
             result = task_ctx.run(task)
-            if inspect.isawaitable(result):
+            if _is_awaitable_fast(result):
                 await _run_awaitable_in_context(result, task_ctx)
         except Exception:
             log.exception("Background task %r failed after response submission", task)
@@ -183,7 +195,7 @@ def run_background_tasks_sync(
                     continue
             else:
                 result = task_ctx.run(task)
-            if inspect.isawaitable(result):
+            if _is_awaitable_fast(result):
                 coro = _run_background_tail_async(
                     result,
                     task,
@@ -220,7 +232,7 @@ async def _notify_direct_submit_tail_async(
             continue
         try:
             result = on_direct(request, status_code)
-            if inspect.isawaitable(result):
+            if _is_awaitable_fast(result):
                 await result
         except Exception:
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
@@ -238,7 +250,7 @@ async def notify_direct_submit_async(
             continue
         try:
             result = on_direct(request, status_code)
-            if inspect.isawaitable(result):
+            if _is_awaitable_fast(result):
                 await result
         except Exception:
             log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
@@ -259,7 +271,7 @@ def notify_direct_submit(
             continue
         try:
             result = on_direct(request, status_code)
-            if inspect.isawaitable(result):
+            if _is_awaitable_fast(result):
                 coro = _notify_direct_submit_tail_async(
                     result,
                     hook,
@@ -369,7 +381,7 @@ def invoke_on_complete(
         on_complete(scheduler=scheduler)
         return
     res = on_complete()
-    if inspect.isawaitable(res):
+    if _is_awaitable_fast(res):
         coro = _await_coro_discard(res)
         if scheduler is not None:
             schedule_coros(scheduler, [coro])
@@ -383,7 +395,7 @@ async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
         await on_complete.notify_async()
         return
     res = on_complete()
-    if inspect.isawaitable(res):
+    if _is_awaitable_fast(res):
         await res
 
 

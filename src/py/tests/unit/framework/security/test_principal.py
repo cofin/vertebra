@@ -81,11 +81,12 @@ def test_guard_requires_and_security_middleware() -> None:
     with pytest.raises(PermissionDeniedError):
         ctx.enforce(failing_guard)
 
-    csrf = CsrfMiddleware(CsrfConfig(secret="test-secret"))
+    csrf_secret = "test-csrf-secret-key-at-least-32-bytes"
+    csrf = CsrfMiddleware(CsrfConfig(secret=csrf_secret, ttl_seconds=None))
     token = csrf.generate_token()
     nonce, _, signature = token.rpartition(".")
     assert nonce
-    assert signature == hmac.new(b"test-secret", nonce.encode("ascii"), hashlib.sha256).hexdigest()
+    assert signature == hmac.new(csrf_secret.encode("utf-8"), nonce.encode("ascii"), hashlib.sha256).hexdigest()
     assert csrf.generate_token() != token
     assert csrf.verify_request("GET", {}, {}) is True
     assert csrf.verify_request("POST", {"x-csrf-token": token}, {"vtb_csrf": token}) is True
@@ -305,7 +306,7 @@ _EXPECTED_SECURITY_EXPORTS: tuple[str, ...] = (
                 tenant_roles={"tenant-1": frozenset({"member"})},
                 resources=(ResourcePermission(resource="doc:1", scopes=frozenset({"read"})),),
             ),
-            False,
+            True,
             id="credential-restrictions",
         ),
         pytest.param(
@@ -386,7 +387,7 @@ def test_acyclic_security_structs_normalization_replace_and_serialization() -> N
     assert restrictions.tenant_roles is not None
     assert restrictions.tenant_roles["org-1"] == frozenset({"admin"})
     assert restrictions.resources == (perm,)
-    assert gc.is_tracked(restrictions) is False
+    assert gc.is_tracked(restrictions) is True
     assert msgspec.to_builtins(restrictions)["tenant_roles"] == {"org-1": ["admin"]}
     assert msgspec.json.decode(msgspec.json.encode(restrictions))["tenant_roles"] == {"org-1": ["admin"]}
 

@@ -265,6 +265,8 @@ def dispatch_sync_native_batch(
     async dispatch, thread offload, discovery, mount routing, or 404 handling.
     """
     get_handler = handlers.get
+    resolved: list[tuple[Request, HandlerSpec]] = []
+    append_resolved = resolved.append
     for request in batch:
         hid = request.handler_id
         if hid == DISCOVERY_HANDLER_ID:
@@ -272,14 +274,14 @@ def dispatch_sync_native_batch(
         spec = get_handler(hid)
         if spec is None or spec.is_async or spec.sync_to_thread:
             return False
+        append_resolved((request, spec))
     dispatch_ctx = exception_context if exception_context is not None else DEFAULT_EXCEPTION_CONTEXT
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
     submit = submit_response
     submit_raw = submit_response_raw
     submit_batch = submit_batch_raw
     dispatch_sync = dispatch_sync_native_result
-    for request in batch:
-        spec = handlers[request.handler_id]
+    for request, spec in resolved:
         route_ctx = spec.exception_context
         effective_ctx = (
             dispatch_ctx
@@ -391,8 +393,10 @@ def dispatch_batch(
             and not dispatch_ctx.has_header_emitting_observation_before_send
             and (scheduler is None or scheduler.size == 1)
         )
+        precomputed_async: list[tuple[Request, HandlerSpec, ExceptionDispatchContext, bool]] | None = None
         if scheduler is None:
-            for _idx, _request, spec in partitioned.async_native:
+            precomputed_async = []
+            for _idx, request, spec in partitioned.async_native:
                 route_ctx = spec.exception_context
                 effective_ctx = (
                     dispatch_ctx
@@ -408,45 +412,79 @@ def dispatch_batch(
                 if not use_default_native:
                     msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
                     raise RuntimeError(msg)
+                precomputed_async.append((request, spec, effective_ctx, use_default_native))
         native_items: list[
             tuple[int, Any, int, Request] | tuple[int, Any, int, Request, bytes | None, ResponseContentType]
         ] = []
         async_coros: list[Coroutine[Any, Any, None]] = []
-        for _idx, request, spec in partitioned.async_native:
-            req_id = request.request_id
-            route_ctx = spec.exception_context
-            effective_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-            )
-            try:
-                coro = spec.invoker(request)
-            except Exception as exc:
-                submit_exception(exc, request, effective_ctx, submit_response, scheduler)
-                continue
-            use_default_native = (
-                native_eligible
-                and not effective_ctx.has_custom_pipeline
-                and not effective_ctx.has_header_emitting_observation_before_send
-                and not effective_ctx.type_encoders
-            )
-            if use_default_native:
-                if effective_ctx.observation_before_send:
-                    coro = observe_native_coro(coro, request, spec.status_code, effective_ctx.observation_before_send)
-                native_items.append(make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type))
-                continue
-            async_coros.append(
-                make_async_item_coro(
-                    coro,
-                    req_id,
-                    request,
-                    spec,
-                    effective_ctx,
-                    submit=submit_response,
-                    submit_raw=submit_response_raw,
+        if precomputed_async is not None:
+            for request, spec, effective_ctx, use_default_native in precomputed_async:
+                req_id = request.request_id
+                try:
+                    coro = spec.invoker(request)
+                except Exception as exc:
+                    submit_exception(exc, request, effective_ctx, submit_response, scheduler)
+                    continue
+                if use_default_native:
+                    if effective_ctx.observation_before_send:
+                        coro = observe_native_coro(
+                            coro, request, spec.status_code, effective_ctx.observation_before_send
+                        )
+                    native_items.append(
+                        make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type)
+                    )
+                    continue
+                async_coros.append(
+                    make_async_item_coro(
+                        coro,
+                        req_id,
+                        request,
+                        spec,
+                        effective_ctx,
+                        submit=submit_response,
+                        submit_raw=submit_response_raw,
+                    )
                 )
-            )
+        else:
+            for _idx, request, spec in partitioned.async_native:
+                req_id = request.request_id
+                route_ctx = spec.exception_context
+                effective_ctx = (
+                    dispatch_ctx
+                    if route_ctx is None
+                    else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
+                )
+                try:
+                    coro = spec.invoker(request)
+                except Exception as exc:
+                    submit_exception(exc, request, effective_ctx, submit_response, scheduler)
+                    continue
+                use_default_native = (
+                    native_eligible
+                    and not effective_ctx.has_custom_pipeline
+                    and not effective_ctx.has_header_emitting_observation_before_send
+                    and not effective_ctx.type_encoders
+                )
+                if use_default_native:
+                    if effective_ctx.observation_before_send:
+                        coro = observe_native_coro(
+                            coro, request, spec.status_code, effective_ctx.observation_before_send
+                        )
+                    native_items.append(
+                        make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type)
+                    )
+                    continue
+                async_coros.append(
+                    make_async_item_coro(
+                        coro,
+                        req_id,
+                        request,
+                        spec,
+                        effective_ctx,
+                        submit=submit_response,
+                        submit_raw=submit_response_raw,
+                    )
+                )
         if native_items:
             if raw_batch:
                 submit_batch_raw(raw_batch)
@@ -760,7 +798,7 @@ async def run_worker_middleware_request(
             try:
                 raw_response: Any = await pipeline(request)
             except Exception as exc:
-                pending.background_tasks.clear()
+                pending.clear_background_tasks()
                 abandoned = await pending.close_streams()
                 raw_response = cast(
                     "Response",
@@ -817,7 +855,7 @@ async def run_worker_middleware_request(
                     if status_box is not None:
                         for hook_ctx, hook_req in hook_entries:
                             await notify_direct_submit_async(hook_ctx, hook_req, status_box[0])
-                if pending.background_tasks:
+                if pending.has_background_tasks:
                     await run_background_tasks_async(pending.background_tasks)
                 return
             response: Response = (
@@ -837,7 +875,7 @@ async def run_worker_middleware_request(
     if response.request_id == 0:
         response.request_id = request.request_id
     submit(response)
-    if pending.background_tasks:
+    if pending.has_background_tasks:
         await run_background_tasks_async(pending.background_tasks)
 
 
@@ -1130,7 +1168,7 @@ def compile_flattened_mount_spec(
             except BaseException:
                 await pending.abandon(status_code=500)
                 raise
-        if pending.background_tasks:
+        if pending.has_background_tasks:
             bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
             return bg_cls(content=response, background=tuple(pending.background_tasks))
         return response

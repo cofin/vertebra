@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Google BigQuery (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Google BigQuery (+vertebra)."""
 
 from vertebra.extensions.sqlalchemy.dialects.bigquery.compiler import (
     BigQueryCompiler,

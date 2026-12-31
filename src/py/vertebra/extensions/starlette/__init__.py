@@ -43,13 +43,13 @@ if TYPE_CHECKING:
         AsgiRouterTable as RouterTable,
     )
     from vertebra.extensions.web.asgi_plugin import (
+        StarletteConfig as VertebraConfig,
+    )
+    from vertebra.extensions.web.asgi_plugin import (
         StarletteOffloadMiddleware,
         VertebraPlugin,
         enter_starlette_server_lifespan,
         extract_route_entries,
-    )
-    from vertebra.extensions.web.asgi_plugin import (
-        StarletteVertebraConfig as VertebraConfig,
     )
     from vertebra.extensions.web.asgi_plugin import (
         extract_starlette_routes as extract_routes,
@@ -325,7 +325,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SyncStorageRegistry": ("vertebra.framework.storage", "SyncStorageRegistry"),
     "TaskDef": ("vertebra.framework.queues", "TaskDef"),
     "TaskEnvelope": ("vertebra.framework.queues", "TaskEnvelope"),
-    "VertebraConfig": ("vertebra.extensions.web.asgi_plugin", "StarletteVertebraConfig"),
+    "VertebraConfig": ("vertebra.extensions.web.asgi_plugin", "StarletteConfig"),
     "StarletteOffloadMiddleware": ("vertebra.extensions.web.asgi_plugin", "StarletteOffloadMiddleware"),
     "VertebraPlugin": ("vertebra.extensions.web.asgi_plugin", "VertebraPlugin"),
     "ViteBridge": ("vertebra.framework.frontend.vite", "ViteBridge"),

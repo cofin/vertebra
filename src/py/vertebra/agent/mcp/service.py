@@ -43,7 +43,6 @@ from vertebra.agent.core.jsonrpc import (
 from vertebra.agent.core.schema import Tool, ToolArgumentError, ToolExposure, ToolSpec
 from vertebra.agent.core.sse import SseEventIdSequence, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.mcp._core.base import (
@@ -95,6 +94,7 @@ from vertebra.agent.mcp.skills_binding import SkillsBinding
 from vertebra.agent.mcp.tasks import CacheMCPTaskStore, MCPTaskStore, TaskRecord
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
+from vertebra.framework.realtime.streams import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -103,7 +103,8 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.events import EventsBinding
     from vertebra.agent.mcp.middleware import MCPMiddleware
     from vertebra.agent.mcp.mrtr import MRTRManager
-    from vertebra.di import DependencyBinding, DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
+    from vertebra.di.core import DependencyBinding
     from vertebra.utils.concurrency import CancelScope
 
 __all__ = [

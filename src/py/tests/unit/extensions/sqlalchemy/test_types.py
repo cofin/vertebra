@@ -73,22 +73,22 @@ from vertebra.extensions.sqlalchemy.types import _bind_vector_text
 def test_vector_and_msgspec_json_types_across_dialects() -> None:
     """Verify Vector and StructuredJSON DDL compilation, bind processing, and Core distance expressions."""
     vec_type = Vector(768, precision="float32", column_name="embedding")
-    assert vec_type.get_col_spec("postgresql+vtb") == "VECTOR(768)"
-    assert vec_type.get_col_spec("oracle+vtb") == "VECTOR(768, FLOAT32)"
-    assert vec_type.get_col_spec("mysql+vtb") == "VECTOR(768)"
-    assert vec_type.get_col_spec("duckdb+vtb") == "FLOAT[768]"
-    assert Vector().get_col_spec("duckdb+vtb") == "FLOAT[]"
-    assert vec_type.get_col_spec("sqlite+vtb") == "BLOB"
+    assert vec_type.get_col_spec("postgresql+vertebra") == "VECTOR(768)"
+    assert vec_type.get_col_spec("oracle+vertebra") == "VECTOR(768, FLOAT32)"
+    assert vec_type.get_col_spec("mysql+vertebra") == "VECTOR(768)"
+    assert vec_type.get_col_spec("duckdb+vertebra") == "FLOAT[768]"
+    assert Vector().get_col_spec("duckdb+vertebra") == "FLOAT[]"
+    assert vec_type.get_col_spec("sqlite+vertebra") == "BLOB"
 
-    ora_bind = vec_type.process_bind_param([0.25, 0.5], "oracle+vtb")
+    ora_bind = vec_type.process_bind_param([0.25, 0.5], "oracle+vertebra")
     assert isinstance(ora_bind, array.array)
-    pg_bind = vec_type.process_bind_param([0.25, 0.5], "postgresql+vtb")
+    pg_bind = vec_type.process_bind_param([0.25, 0.5], "postgresql+vertebra")
     assert pg_bind == "[0.25,0.5]"
-    assert vec_type.process_result_value(pg_bind, "postgresql+vtb") == [0.25, 0.5]
-    duck_bind = vec_type.process_bind_param([0.25, 0.5], "duckdb+vtb")
+    assert vec_type.process_result_value(pg_bind, "postgresql+vertebra") == [0.25, 0.5]
+    duck_bind = vec_type.process_bind_param([0.25, 0.5], "duckdb+vertebra")
     assert duck_bind == [0.25, 0.5]
-    assert vec_type.process_result_value((0.25, 0.5), "duckdb+vtb") == [0.25, 0.5]
-    assert vec_type.process_result_value([0.25, 0.5], "duckdb+vtb") == [0.25, 0.5]
+    assert vec_type.process_result_value((0.25, 0.5), "duckdb+vertebra") == [0.25, 0.5]
+    assert vec_type.process_result_value([0.25, 0.5], "duckdb+vertebra") == [0.25, 0.5]
 
     tbl = Table("items", MetaData(), Column("embedding", vec_type))
     ora_sql = str(
@@ -107,10 +107,10 @@ def test_vector_and_msgspec_json_types_across_dialects() -> None:
     assert "DISTANCE_COSINE(items.embedding," in mysql_sql
 
     mjson = StructuredJSON()
-    assert mjson.get_col_spec("postgresql+vtb") == "JSONB"
-    assert mjson.get_col_spec("sqlite+vtb") == "JSONB"
-    assert mjson.get_col_spec("oracle+vtb") == "JSON"
-    assert mjson.process_result_value(memoryview(b'\x01{"a":1}'), "postgresql+vtb") == {"a": 1}
+    assert mjson.get_col_spec("postgresql+vertebra") == "JSONB"
+    assert mjson.get_col_spec("sqlite+vertebra") == "JSONB"
+    assert mjson.get_col_spec("oracle+vertebra") == "JSON"
+    assert mjson.process_result_value(memoryview(b'\x01{"a":1}'), "postgresql+vertebra") == {"a": 1}
 
 
 @pytest.mark.parametrize(
@@ -307,7 +307,7 @@ def test_vector_duckdb_ddl_distance_and_live_execution() -> None:
             dialect=duck_dialect
         )
 
-    engine = create_engine("duckdb+vtb:///:memory:")
+    engine = create_engine("duckdb+vertebra:///:memory:")
     live_meta = MetaData()
     items = Table(
         "duck_vectors",
@@ -419,7 +419,7 @@ def test_msgspec_json_dialect_impls_and_sqlite_jsonb_roundtrip() -> None:
     assert mjson.process_bind_param("hello", SyncSQLiteDialect()) == '"hello"'
     assert mjson.process_result_value(memoryview(b'{"k": 2}'), SyncSQLiteDialect()) == {"k": 2}
 
-    engine = create_engine("sqlite+vtb:///:memory:")
+    engine = create_engine("sqlite+vertebra:///:memory:")
     meta = MetaData()
     items = Table("json_items", meta, Column("id", Integer, primary_key=True), Column("data", StructuredJSON()))
     ddl_sql = str(CreateTable(items).compile(engine))
@@ -610,8 +610,8 @@ async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning
         sync_client = _OracleJsonBlobClient()
         sync_driver = SyncOracleDriver(OracleConfig(), client=sync_client)
         sync_engine = create_engine(
-            "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
-            creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=sync_driver),
+            "oracle+vertebra://scott:tiger@localhost:1521/freepdb1",
+            creator=lambda: SyncDBAPIConnection("oracle+vertebra://localhost", driver=sync_driver),
         )
         try:
             with sync_engine.begin() as conn:
@@ -632,8 +632,8 @@ async def test_advanced_alchemy_1130b2_oracle_jsonb_blob_transport_and_returning
     async_stub._sync = _OracleJsonBlobClient()
     async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_engine = create_async_engine(
-        "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
-        async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=async_driver),
+        "oracle+vertebra_async://scott:tiger@localhost:1521/freepdb1",
+        async_creator=lambda: AsyncDBAPIConnection("oracle+vertebra_async://localhost", driver=async_driver),
     )
     try:
         async with async_engine.begin() as aconn:

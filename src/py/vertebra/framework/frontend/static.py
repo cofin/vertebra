@@ -142,6 +142,7 @@ class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
     html_mode: bool = False
     send_as_attachment: bool = False
     follow_symlinks: bool = False
+    allow_dotfiles: bool = False
     headers: dict[str, str] = msgspec.field(default_factory=dict)
     exclude_prefixes: tuple[str, ...] = ()
     precompressed: bool = True
@@ -176,6 +177,7 @@ class StaticFilesConfig(msgspec.Struct, frozen=True, kw_only=True):
             send_as_attachment=self.send_as_attachment,
             headers=dict(self.headers),
             follow_symlinks=self.follow_symlinks,
+            allow_dotfiles=self.allow_dotfiles,
             exclude_prefixes=self.exclude_prefixes,
             precompressed=self.precompressed,
             immutable_max_age=self.immutable_max_age,
@@ -210,7 +212,15 @@ def _canonical_static_path(prefix: str, normalized_rel: str) -> str:
     return f"{prefix}/{normalized_rel}"
 
 
-def _validate_and_decode_rel_path(raw_rel_path: str) -> str:
+def _has_blocked_dotfile_segment(rel_path: str) -> bool:
+    """Return True when any path segment starts with ``.`` other than a root-level ``.well-known`` segment."""
+    return any(
+        segment.startswith(".") and not (index == 0 and segment.lower() == ".well-known")
+        for index, segment in enumerate(rel_path.split("/"))
+    )
+
+
+def _validate_and_decode_rel_path(raw_rel_path: str, *, allow_dotfiles: bool = False) -> str:
     """Validate both raw and percent-decoded relative static paths before filesystem resolution."""
     if "\x00" in raw_rel_path or "\\" in raw_rel_path:
         raise _BlockedStaticPath(raw_rel_path)
@@ -231,9 +241,28 @@ def _validate_and_decode_rel_path(raw_rel_path: str) -> str:
     for segment in cleaned.split("/"):
         if not segment or segment in (".", "..") or ":" in segment:
             raise _BlockedStaticPath(raw_rel_path)
+    if not allow_dotfiles and _has_blocked_dotfile_segment(cleaned):
+        raise _BlockedStaticPath(raw_rel_path)
     if is_protected_build_metadata_path(cleaned):
         raise _BlockedStaticPath(raw_rel_path)
     return cleaned
+
+
+def _is_target_blocked_dotfile(real_path: Path, canonical_root: Path) -> bool:
+    """Return True when a resolved filesystem path targets a dotfile outside root-level ``.well-known``."""
+    try:
+        rel_parts = real_path.relative_to(canonical_root).parts
+    except ValueError:
+        try:
+            common_ancestor = Path(os.path.commonpath((canonical_root, real_path)))
+            tail_parts = real_path.relative_to(common_ancestor).parts
+        except ValueError:
+            tail_parts = real_path.parts
+        return any(part.startswith(".") for part in tail_parts)
+    return any(
+        part.startswith(".") and not (index == 0 and part.lower() == ".well-known")
+        for index, part in enumerate(rel_parts)
+    )
 
 
 def _is_target_protected_metadata(real_path: Path, canonical_root: Path) -> bool:
@@ -257,11 +286,14 @@ def _resolve_safe_file(
     rel_path: str,
     *,
     follow_symlinks: bool,
+    allow_dotfiles: bool = False,
     pre_resolved: bool = False,
     pre_validated: bool = False,
 ) -> tuple[Path, Path, str, Path] | None:
     """Resolve a validated relative path against configured directories with symlink confinement."""
-    normalized_rel = rel_path if pre_validated else _validate_and_decode_rel_path(rel_path)
+    normalized_rel = (
+        rel_path if pre_validated else _validate_and_decode_rel_path(rel_path, allow_dotfiles=allow_dotfiles)
+    )
     if not normalized_rel:
         return None
     for directory in directories:
@@ -272,6 +304,8 @@ def _resolve_safe_file(
         except (OSError, RuntimeError) as exc:
             raise _BlockedStaticPath(rel_path) from exc
         if not follow_symlinks and not real_path.is_relative_to(canonical_root):
+            raise _BlockedStaticPath(rel_path)
+        if not allow_dotfiles and _is_target_blocked_dotfile(real_path, canonical_root):
             raise _BlockedStaticPath(rel_path)
         if _is_target_protected_metadata(real_path, canonical_root):
             raise _BlockedStaticPath(rel_path)
@@ -285,8 +319,9 @@ def _validate_sidecar_candidate(
     canonical_root: Path,
     *,
     follow_symlinks: bool,
+    allow_dotfiles: bool = False,
 ) -> Path | None:
-    """Resolve and verify symlink confinement and protected metadata rules for a sidecar file."""
+    """Resolve and verify symlink confinement, dotfile policy, and protected metadata rules for a sidecar file."""
     if not candidate.exists() and not candidate.is_symlink():
         return None
     try:
@@ -294,6 +329,8 @@ def _validate_sidecar_candidate(
     except (OSError, RuntimeError):
         return None
     if not follow_symlinks and not resolved.is_relative_to(canonical_root):
+        return None
+    if not allow_dotfiles and _is_target_blocked_dotfile(resolved, canonical_root):
         return None
     if _is_target_protected_metadata(resolved, canonical_root):
         return None
@@ -309,6 +346,7 @@ def _negotiate_sidecar(
     accept_encoding: str | None,
     *,
     follow_symlinks: bool = False,
+    allow_dotfiles: bool = False,
 ) -> tuple[Path, str] | None:
     """Select the highest-priority accepted precompressed sidecar by RFC 9110 q-value and zstd > br > gzip order."""
     if not accept_encoding:
@@ -320,6 +358,7 @@ def _negotiate_sidecar(
             logical_candidate,
             canonical_root,
             follow_symlinks=follow_symlinks,
+            allow_dotfiles=allow_dotfiles,
         )
         if verified is not None:
             return verified, encoding
@@ -329,6 +368,7 @@ def _negotiate_sidecar(
                 real_candidate,
                 canonical_root,
                 follow_symlinks=True,
+                allow_dotfiles=allow_dotfiles,
             )
             if verified_real is not None:
                 return verified_real, encoding
@@ -588,6 +628,7 @@ def _build_file_response(
             canonical_root,
             request.headers.get("accept-encoding"),
             follow_symlinks=config.follow_symlinks,
+            allow_dotfiles=config.allow_dotfiles,
         )
         if sidecar is not None:
             served_path, content_encoding = sidecar
@@ -714,13 +755,15 @@ def _match_static_request_path(
     req_path: str,
     mount_path: str,
     exclude_prefixes: tuple[str, ...],
+    *,
+    allow_dotfiles: bool = False,
 ) -> tuple[str, str] | None:
     """Match, validate, and check exclusions for a static/SPA request path, returning ``(cleaned, canonical_path)``."""
     raw_rel = _match_prefix(req_path, mount_path)
     if raw_rel is None or _is_excluded(req_path, exclude_prefixes):
         return None
     try:
-        cleaned = _validate_and_decode_rel_path(raw_rel)
+        cleaned = _validate_and_decode_rel_path(raw_rel, allow_dotfiles=allow_dotfiles)
     except _BlockedStaticPath as exc:
         raise NotFoundException from exc
     canonical_path = _canonical_static_path(mount_path, cleaned)
@@ -740,6 +783,7 @@ def _serve_disk_spa_index(
             directories,
             config.index_file,
             follow_symlinks=config.follow_symlinks,
+            allow_dotfiles=config.allow_dotfiles,
             pre_resolved=True,
         )
     except _BlockedStaticPath as exc:
@@ -783,7 +827,12 @@ class _StaticFilesMiddleware:
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
-        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        matched = _match_static_request_path(
+            req_path,
+            self._config.path,
+            self._config.exclude_prefixes,
+            allow_dotfiles=self._config.allow_dotfiles,
+        )
         if matched is None:
             return await call_next(request)
         normalized_rel, _ = matched
@@ -793,6 +842,7 @@ class _StaticFilesMiddleware:
                 self._directories,
                 normalized_rel,
                 follow_symlinks=self._config.follow_symlinks,
+                allow_dotfiles=self._config.allow_dotfiles,
                 pre_resolved=True,
                 pre_validated=True,
             )
@@ -802,6 +852,7 @@ class _StaticFilesMiddleware:
                     self._directories,
                     index_rel,
                     follow_symlinks=self._config.follow_symlinks,
+                    allow_dotfiles=self._config.allow_dotfiles,
                     pre_resolved=True,
                 )
         except _BlockedStaticPath as exc:
@@ -850,6 +901,7 @@ class SPAConfig(msgspec.Struct, frozen=True, kw_only=True):
     index_file: str = "index.html"
     exclude_prefixes: tuple[str, ...] = ()
     follow_symlinks: bool = False
+    allow_dotfiles: bool = False
     headers: dict[str, str] = msgspec.field(default_factory=dict)
     precompressed: bool = True
     immutable_max_age: int = 31_536_000
@@ -898,6 +950,7 @@ class SPAConfig(msgspec.Struct, frozen=True, kw_only=True):
             send_as_attachment=False,
             headers=dict(self.headers),
             follow_symlinks=self.follow_symlinks,
+            allow_dotfiles=self.allow_dotfiles,
             exclude_prefixes=effective_exclude,
             precompressed=self.precompressed,
             immutable_max_age=self.immutable_max_age,
@@ -1013,7 +1066,12 @@ class _SPAMiddleware:
         if request.method.upper() not in ("GET", "HEAD"):
             return await call_next(request)
         req_path = request.path.split("?", 1)[0]
-        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        matched = _match_static_request_path(
+            req_path,
+            self._config.path,
+            self._config.exclude_prefixes,
+            allow_dotfiles=self._config.allow_dotfiles,
+        )
         if matched is None:
             return await call_next(request)
         cleaned, canonical_path = matched
@@ -1024,6 +1082,7 @@ class _SPAMiddleware:
                     self._directories,
                     cleaned,
                     follow_symlinks=self._config.follow_symlinks,
+                    allow_dotfiles=self._config.allow_dotfiles,
                     pre_resolved=True,
                     pre_validated=True,
                 )
@@ -1204,7 +1263,12 @@ class SPAPlugin(InitPlugin):
     def _handle_dynamic_shell(self, request: Request) -> Response:
         """Render a manifest shell or serve a custom disk index file for eligible SPA fallback requests."""
         req_path = request.path.split("?", 1)[0]
-        matched = _match_static_request_path(req_path, self._config.path, self._config.exclude_prefixes)
+        matched = _match_static_request_path(
+            req_path,
+            self._config.path,
+            self._config.exclude_prefixes,
+            allow_dotfiles=self._config.allow_dotfiles,
+        )
         if matched is None:
             raise NotFoundException
         cleaned, _ = matched

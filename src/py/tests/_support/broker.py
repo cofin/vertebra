@@ -679,7 +679,7 @@ class InMemoryRESPQueueStoreDriver:
         return jid
 
     def _eval_claim(self, keys: Sequence[str], args: Sequence[Any]) -> list[str]:
-        jobs_key, claimed_key, *ready_keys = keys
+        jobs_key, claimed_key, exp_key, *ready_keys = keys
         limit, worker_id, lease_until_s, now_ms_val = int(args[0]), str(args[1]), int(args[2]), int(args[3])
         claimed: list[str] = []
         for rkey in ready_keys:
@@ -699,6 +699,7 @@ class InMemoryRESPQueueStoreDriver:
                         }
                     )
                     claimed.append(self._save_job(jobs_key, jid, data))
+                    self.zsets[exp_key].pop(jid, None)
                     self.zsets[claimed_key][jid] = float(lease_until_s)
         return claimed
 
@@ -740,11 +741,13 @@ class InMemoryRESPQueueStoreDriver:
         else:
             data["scheduled_at_ms"] = None
             self.zsets[f"{tag}:ready:{data['queue']}"][jid] = self._ready_score(data)
+        if data.get("expires_at_ms") is not None:
+            self.zsets[exp_key][jid] = float(data["expires_at_ms"])
         self._save_job(jobs_key, jid, data)
         return 1
 
     def _eval_release(self, keys: Sequence[str], args: Sequence[Any]) -> int:
-        jobs_key, claimed_key, sched_key = keys
+        jobs_key, claimed_key, sched_key, exp_key = keys
         jid, attempt, delay_ms_s, now_ms, tag = (
             str(args[0]),
             int(args[1]),
@@ -775,6 +778,8 @@ class InMemoryRESPQueueStoreDriver:
         else:
             data["scheduled_at_ms"] = None
             self.zsets[f"{tag}:ready:{data['queue']}"][jid] = self._ready_score(data)
+        if data.get("expires_at_ms") is not None:
+            self.zsets[exp_key][jid] = float(data["expires_at_ms"])
         self._save_job(jobs_key, jid, data)
         return 1
 
@@ -800,6 +805,8 @@ class InMemoryRESPQueueStoreDriver:
                         }
                     )
                     self.zsets[f"{tag}:ready:{data['queue']}"][jid] = self._ready_score(data)
+                    if data.get("expires_at_ms") is not None:
+                        self.zsets[exp_key][jid] = float(data["expires_at_ms"])
                     self._save_job(jobs_key, jid, data)
                 reaped += 1
         return reaped

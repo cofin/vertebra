@@ -1,6 +1,5 @@
 """Shared framed cache payload serialization for Flask, Django, and web extensions."""
 
-import pickle
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
@@ -27,7 +26,7 @@ __all__ = (
     "validate_serializer",
 )
 
-type CacheSerializer = Literal["msgpack", "json", "pickle"]
+type CacheSerializer = Literal["msgpack", "json"]
 
 
 class CacheCodecPrefixes(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -35,7 +34,6 @@ class CacheCodecPrefixes(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
     msgpack: bytes
     json: bytes
-    pickle: bytes
     none_sentinel: bytes | None = None
     response: bytes | None = None
 
@@ -43,24 +41,22 @@ class CacheCodecPrefixes(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 DJANGO_CACHE_PREFIXES = CacheCodecPrefixes(
     msgpack=b"vtb:mp:\x01",
     json=b"vtb:js:\x01",
-    pickle=b"vtb:pk:\x01",
 )
 FLASK_CACHE_PREFIXES = CacheCodecPrefixes(
     msgpack=b"vtb:fc:\x01",
     json=b"vtb:fc:\x02",
-    pickle=b"vtb:fc:\x03",
     none_sentinel=b"vtb:fc:\x00NONE",
     response=b"vtb:fc:\x04",
 )
 
-_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "json", "pickle"})
+_VALID_SERIALIZERS: frozenset[str] = frozenset({"msgpack", "json"})
 
 
 def validate_serializer(serializer: str) -> CacheSerializer:
     """Validate and narrow a cache serializer name to ``CacheSerializer``."""
     normalized = serializer.strip().lower()
     if normalized not in _VALID_SERIALIZERS:
-        msg = f"Unsupported cache serializer {serializer!r}; expected one of 'msgpack', 'json', or 'pickle'."
+        msg = f"Unsupported cache serializer {serializer!r}; expected 'msgpack' or 'json'."
         raise ValueError(msg)
     return cast("CacheSerializer", normalized)
 
@@ -84,8 +80,6 @@ def encode_framed_value(
         return prefixes.none_sentinel
     if isinstance(value, int) and not isinstance(value, bool):
         return str(value).encode("ascii")
-    if serializer == "pickle":
-        return prefixes.pickle + pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
     if response_encoder is not None:
         encoded_response = response_encoder(value)
         if encoded_response is not None:
@@ -93,9 +87,13 @@ def encode_framed_value(
                 msg = "Cannot encode framed response payload without a configured response prefix."
                 raise ValueError(msg)
             return prefixes.response + encoded_response
-    if serializer == "json":
+    raw_serializer: object = serializer
+    if raw_serializer == "json":
         return prefixes.json + encode_json_bytes(value)
-    return prefixes.msgpack + encode_msgpack_bytes(value)
+    if raw_serializer == "msgpack":
+        return prefixes.msgpack + encode_msgpack_bytes(value)
+    msg = f"Unsupported cache serializer {serializer!r}; expected 'msgpack' or 'json'."
+    raise ValueError(msg)
 
 
 def decode_framed_value(
@@ -105,36 +103,45 @@ def decode_framed_value(
     prefixes: CacheCodecPrefixes = FLASK_CACHE_PREFIXES,
     response_decoder: "Callable[[bytes], Any] | None" = None,
 ) -> Any:
-    """Decode a framed cache payload or ASCII integer counter, rejecting unconfigured pickle payloads.
+    """Decode a framed cache payload matching ``serializer``, response frame, sentinel, or ASCII counter.
 
     Callers must validate untrusted serializer names once with ``validate_serializer``.
     """
     if prefixes.none_sentinel is not None and raw == prefixes.none_sentinel:
         return None
-    if raw.startswith(prefixes.msgpack):
-        return decode_msgpack(raw[len(prefixes.msgpack) :])
-    if raw.startswith(prefixes.json):
-        return decode_json(raw[len(prefixes.json) :])
     if prefixes.response is not None and raw.startswith(prefixes.response):
         if response_decoder is None:
             msg = "Cannot decode framed response payload without a response_decoder."
             raise ValueError(msg)
         return response_decoder(raw[len(prefixes.response) :])
-    if raw.startswith(prefixes.pickle):
-        if serializer != "pickle":
-            msg = "Refusing to deserialize pickle payload when cache serializer is not set to 'pickle'."
+    raw_serializer: object = serializer
+    if raw_serializer == "msgpack":
+        if raw.startswith(prefixes.msgpack):
+            return decode_msgpack(raw[len(prefixes.msgpack) :])
+        if raw.startswith(prefixes.json):
+            msg = "Refusing to decode 'json' framed payload when cache serializer is set to 'msgpack'."
             raise ValueError(msg)
-        return pickle.loads(raw[len(prefixes.pickle) :])
+    elif raw_serializer == "json":
+        if raw.startswith(prefixes.json):
+            return decode_json(raw[len(prefixes.json) :])
+        if raw.startswith(prefixes.msgpack):
+            msg = "Refusing to decode 'msgpack' framed payload when cache serializer is set to 'json'."
+            raise ValueError(msg)
+    else:
+        msg = f"Unsupported cache serializer {serializer!r}; expected 'msgpack' or 'json'."
+        raise ValueError(msg)
     return int(raw.decode("ascii"))
 
 
 def encode_simple_value(value: Any, serializer: CacheSerializer = "json") -> bytes:
     """Encode ``value`` directly without prefix framing using a validated ``serializer``."""
-    if serializer == "pickle":
-        return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-    if serializer == "json":
+    raw_serializer: object = serializer
+    if raw_serializer == "json":
         return encode_json_bytes(value)
-    return encode_msgpack_bytes(value)
+    if raw_serializer == "msgpack":
+        return encode_msgpack_bytes(value)
+    msg = f"Unsupported cache serializer {serializer!r}; expected 'msgpack' or 'json'."
+    raise ValueError(msg)
 
 
 def decode_simple_value(raw: Any, serializer: CacheSerializer = "json") -> Any:
@@ -145,8 +152,10 @@ def decode_simple_value(raw: Any, serializer: CacheSerializer = "json") -> Any:
         payload = bytes(raw)
     else:
         payload = str(raw).encode("utf-8")
-    if serializer == "pickle":
-        return pickle.loads(payload)
-    if serializer == "json":
+    raw_serializer: object = serializer
+    if raw_serializer == "json":
         return decode_json(payload)
-    return decode_msgpack(payload)
+    if raw_serializer == "msgpack":
+        return decode_msgpack(payload)
+    msg = f"Unsupported cache serializer {serializer!r}; expected 'msgpack' or 'json'."
+    raise ValueError(msg)

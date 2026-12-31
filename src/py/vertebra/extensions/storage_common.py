@@ -1,7 +1,8 @@
-"""Shared object-store normalization and resolution helpers for ORM/SQLSpec storage adapters."""
+"""Shared object-store normalization, key handling, signing, and lifecycle helpers for ORM/SQLSpec adapters."""
 
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Self, cast
 from urllib.parse import quote, unquote, urlparse
 
 from vertebra.storage import (
@@ -24,8 +25,16 @@ if TYPE_CHECKING:
 
 __all__ = (
     "STORAGE_CONFIG_TYPES",
+    "ObjectStoreBackendMixin",
+    "clean_storage_key",
+    "normalize_storage_protocol",
     "normalize_storage_uri",
+    "presign_object_async",
+    "presign_object_sync",
+    "qualify_storage_key",
+    "reject_path_traversal",
     "resolve_object_store_pair",
+    "unqualify_storage_key",
 )
 
 STORAGE_CONFIG_TYPES: tuple[type[Any], ...] = (
@@ -38,6 +47,174 @@ STORAGE_CONFIG_TYPES: tuple[type[Any], ...] = (
     HTTPConfig,
     MemoryConfig,
 )
+
+_SQLSPEC_PROTOCOL_ALIASES: Final[dict[str, str]] = {
+    "gcs": "gs",
+    "azure": "az",
+    "abfs": "az",
+    "abfss": "az",
+    "wasb": "az",
+    "wasbs": "az",
+    "adl": "az",
+    "s3a": "s3",
+    "local": "file",
+}
+_ALCHEMY_PROTOCOL_ALIASES: Final[dict[str, str]] = {
+    "gs": "gcs",
+    "az": "azure",
+    "abfs": "azure",
+    "abfss": "azure",
+    "wasb": "azure",
+    "wasbs": "azure",
+    "adl": "azure",
+    "s3a": "s3",
+    "local": "file",
+}
+
+
+class ObjectStoreBackendMixin:
+    """Shared store handle properties, close semantics, and context-manager lifecycle."""
+
+    __slots__ = ()
+
+    _sync_store: SyncObjectStore
+    _async_store: AsyncObjectStore
+    _owns_store: bool
+    _closed: bool
+
+    @property
+    def closed(self) -> bool:
+        """Return True after ``close()`` or ``aclose()`` has been called."""
+        return self._closed
+
+    @property
+    def sync_store(self) -> SyncObjectStore:
+        """Return the underlying ``SyncObjectStore`` instance."""
+        return self._sync_store
+
+    @property
+    def async_store(self) -> AsyncObjectStore:
+        """Return the underlying ``AsyncObjectStore`` instance."""
+        return self._async_store
+
+    @property
+    def supports_signing(self) -> bool:
+        """Return True when presigned URL generation is configured on the underlying store."""
+        return self._sync_store.supports_signing
+
+    def close(self) -> None:
+        """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
+        if self._closed:
+            return
+        object.__setattr__(self, "_closed", True)
+        if self._owns_store:
+            self._sync_store.close()
+            self._async_store.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close owned underlying object stores; no-op on injected external stores."""
+        if self._closed:
+            return
+        object.__setattr__(self, "_closed", True)
+        if self._owns_store:
+            await self._async_store.aclose()
+            self._sync_store.close()
+
+    def __enter__(self) -> Self:
+        """Enter the synchronous context manager and return self."""
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the synchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        """Enter the asynchronous context manager and return self."""
+        return self
+
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        """Close owned stores when exiting the asynchronous context manager."""
+        _ = (exc_type, exc_val, exc_tb)
+        await self.aclose()
+
+
+def reject_path_traversal(path: str | os.PathLike[str], *, message_prefix: str = "Path traversal rejected") -> None:
+    """Reject parent-directory (``..``) segments before a key or prefix reaches native storage."""
+    normalized = os.fspath(path).replace("\\", "/")
+    if ".." in normalized.split("/"):
+        msg = f"{message_prefix}: {path}"
+        raise ValueError(msg)
+
+
+def clean_storage_key(
+    path: str | os.PathLike[str],
+    *,
+    message_prefix: str = "Parent traversal is not permitted in storage keys",
+) -> str:
+    """Normalize separators, strip leading slashes, and reject parent traversal segments."""
+    cleaned = os.fspath(path).replace("\\", "/").strip().lstrip("/")
+    if ".." in cleaned.split("/"):
+        msg = f"{message_prefix}: {path}"
+        raise ValueError(msg)
+    return cleaned
+
+
+def qualify_storage_key(key: str, prefix: str, *, allow_existing_prefix: bool = True) -> str:
+    """Prepend ``prefix`` to ``key`` while avoiding duplicate prefixing when allowed."""
+    if not prefix:
+        return key
+    if not key:
+        return prefix
+    if allow_existing_prefix and (key == prefix or key.startswith(f"{prefix}/")):
+        return key
+    return f"{prefix}/{key}"
+
+
+def unqualify_storage_key(qualified_path: str, prefix: str) -> str:
+    """Strip a leading ``prefix`` from a store-returned qualified key."""
+    if prefix and qualified_path.startswith(f"{prefix}/"):
+        return qualified_path[len(prefix) + 1 :]
+    if prefix and qualified_path == prefix:
+        return ""
+    return qualified_path
+
+
+def normalize_storage_protocol(scheme: str, *, style: Literal["sqlspec", "alchemy"] = "sqlspec") -> str:
+    """Normalize storage URI scheme aliases to canonical SQLSpec or Advanced Alchemy identifiers."""
+    lowered = scheme.lower()
+    aliases = _SQLSPEC_PROTOCOL_ALIASES if style == "sqlspec" else _ALCHEMY_PROTOCOL_ALIASES
+    return aliases.get(lowered, lowered)
+
+
+def presign_object_sync(
+    store: SyncObjectStore,
+    qualified_key: str,
+    *,
+    expires_in: int,
+    for_upload: bool,
+    unavailable_message: str,
+) -> str:
+    """Generate a presigned GET or PUT URL synchronously after verifying signing support."""
+    if not store.supports_signing:
+        raise NotImplementedError(unavailable_message)
+    signer = store.presign_put if for_upload else store.presign_get
+    return signer(qualified_key, expires_in_secs=expires_in)
+
+
+async def presign_object_async(
+    store: AsyncObjectStore,
+    qualified_key: str,
+    *,
+    expires_in: int,
+    for_upload: bool,
+    unavailable_message: str,
+) -> str:
+    """Generate a presigned GET or PUT URL asynchronously after verifying signing support."""
+    if not store.supports_signing:
+        raise NotImplementedError(unavailable_message)
+    signer = store.presign_put if for_upload else store.presign_get
+    return await signer(qualified_key, expires_in_secs=expires_in)
 
 
 def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:

@@ -23,7 +23,6 @@ from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import (
@@ -39,6 +38,7 @@ from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.framework.queues.base import TaskDef
 from vertebra.framework.queues.service import QueueService
+from vertebra.framework.realtime.streams import HubStreamBroker, StreamBody, resolve_stream_broker
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
 from vertebra.utils.validation import FrozenDict

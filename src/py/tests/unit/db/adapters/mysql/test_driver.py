@@ -435,12 +435,14 @@ async def test_async_mysql_cancelled_error_not_swallowed() -> None:
 def test_dbapi_connection_routes_mysql_and_dialect_compilation(
     mysql_server: MySQLWireTestServer,
 ) -> None:
-    """Verify SyncDBAPIConnection routes mysql+vtb URLs to SyncMySQLDriver and compiles MySQL vector types."""
+    """Verify SyncDBAPIConnection routes mysql+vertebra URLs to SyncMySQLDriver and compiles MySQL vector types."""
     driver = SyncMySQLDriver(MySQLConfig.from_url(mysql_server.dsn))
     driver.execute("CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)")
     driver.execute("INSERT INTO users (id, name) VALUES (1, 'alpha'), (2, 'beta')")
 
-    conn = SyncDBAPIConnection(mysql_server.dsn.replace("mysql://", "mysql+vtb://"), driver=driver, share_pool=False)
+    conn = SyncDBAPIConnection(
+        mysql_server.dsn.replace("mysql://", "mysql+vertebra://"), driver=driver, share_pool=False
+    )
     try:
         cur = conn.cursor()
         cur.execute("SELECT id, name FROM users WHERE id = %s", (1,))
@@ -459,7 +461,7 @@ def test_dbapi_connection_routes_mysql_and_dialect_compilation(
     assert SyncMySQLDialect.supports_statement_cache is True
 
     vec = Vector(512)
-    assert vec.get_col_spec("mysql+vtb") == "VECTOR(512)"
+    assert vec.get_col_spec("mysql+vertebra") == "VECTOR(512)"
     dialect_instance: Any = SyncMySQLDialect()
     tbl = Table("items", MetaData(), Column("embedding", vec))
     compiled_dist = (
@@ -992,12 +994,12 @@ class _FakeMySQLAsyncProtocolDriver:
 
 
 async def test_mysql_sync_and_async_engine_initialize_and_isolation() -> None:
-    """Verify create_engine('mysql+vtb://...') and create_async_engine('mysql+vtb_async://...') lifecycle."""
+    """Verify create_engine('mysql+vertebra://...') and create_async_engine('mysql+vertebra_async://...') lifecycle."""
     sync_driver = _FakeMySQLSyncProtocolDriver()
     sync_engine = create_engine(
-        "mysql+vtb://localhost:3306/appdb",
+        "mysql+vertebra://localhost:3306/appdb",
         creator=lambda: SyncDBAPIConnection(
-            "mysql+vtb://localhost:3306/appdb",
+            "mysql+vertebra://localhost:3306/appdb",
             driver=sync_driver,
             share_pool=False,
         ),
@@ -1019,9 +1021,9 @@ async def test_mysql_sync_and_async_engine_initialize_and_isolation() -> None:
     async_inner = _FakeMySQLSyncProtocolDriver()
     async_driver = _FakeMySQLAsyncProtocolDriver(async_inner)
     async_engine = create_async_engine(
-        "mysql+vtb_async://localhost:3306/appdb",
+        "mysql+vertebra_async://localhost:3306/appdb",
         async_creator=lambda: AsyncDBAPIConnection(
-            "mysql+vtb_async://localhost:3306/appdb",
+            "mysql+vertebra_async://localhost:3306/appdb",
             driver=async_driver,
             share_pool=False,
         ),

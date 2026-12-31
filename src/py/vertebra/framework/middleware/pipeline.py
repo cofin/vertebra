@@ -1,13 +1,17 @@
 """Middleware protocol, type aliases, and outer-to-inner chain compiler."""
 
 import inspect
+import types
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
+from vertebra._vertebra import Response
 from vertebra.utils.type_guards import is_coroutine_callable
 
 if TYPE_CHECKING:
-    from vertebra._vertebra import Request, Response
+    from vertebra._vertebra import Request
+
+_COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
 
 __all__ = (
     "MiddlewareCallable",
@@ -64,7 +68,10 @@ def _wrap_middleware(middleware: MiddlewareCallable, call_next: NextHandler) -> 
         _next: NextHandler = call_next,
     ) -> "Response":
         result = _mw(request, _next)
-        if inspect.isawaitable(result):
+        result_type = type(result)
+        if result_type is Response:
+            return cast("Response", result)
+        if result_type is _COROUTINE_TYPE or inspect.isawaitable(result):
             return cast("Response", await result)
         return cast("Response", result)
 

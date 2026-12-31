@@ -1526,3 +1526,56 @@ async def test_multi_server_pagination_rejects_malformed_cursor_without_fetching
         with pytest.raises(MCPClientError):
             await transport.list_tools(cursor=bad_cursor)
     assert calls == 0
+
+
+async def test_stdio_server_config_defaults_to_minimal_env_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    """StdioServerConfig defaults inherit_env=False and strips ambient secrets from subprocess env."""
+    cfg = StdioServerConfig(command=sys.executable)
+    assert cfg.inherit_env is False
+
+    monkeypatch.setenv("VERTEBRA_AMBIENT_SECRET_SHOULD_NOT_LEAK", "top-secret-value")
+    captured_envs: list[dict[str, str] | None] = []
+
+    class _FakeStream:
+        async def readline(self) -> bytes:
+            return b""
+
+        def write(self, data: bytes) -> None:
+            _ = data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStream()
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+            self.returncode: int | None = 0
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*_args: Any, **kwargs: Any) -> _FakeProc:
+        captured_envs.append(kwargs.get("env"))
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    transport = StdioMCPTransport(StdioServerConfig(command=sys.executable, env={"EXPLICIT_KEY": "ok"}))
+    await transport.start()
+    await transport.aclose()
+
+    assert len(captured_envs) == 1
+    env = captured_envs[0]
+    assert env is not None
+    assert env["EXPLICIT_KEY"] == "ok"
+    assert "VERTEBRA_AMBIENT_SECRET_SHOULD_NOT_LEAK" not in env

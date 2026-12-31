@@ -308,7 +308,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SyncStorageRegistry": ("vertebra.framework.storage", "SyncStorageRegistry"),
     "TaskDef": ("vertebra.framework.queues", "TaskDef"),
     "TaskEnvelope": ("vertebra.framework.queues", "TaskEnvelope"),
-    "VertebraConfig": ("vertebra.extensions.web.asgi_plugin", "FastAPIVertebraConfig"),
+    "VertebraConfig": ("vertebra.extensions.web.asgi_plugin", "FastAPIConfig"),
     "VertebraPlugin": ("vertebra.extensions.fastapi.plugin", "VertebraPlugin"),
     "ViteBridge": ("vertebra.framework.frontend.vite", "ViteBridge"),
     "ViteConfig": ("vertebra.framework.frontend.vite", "ViteConfig"),

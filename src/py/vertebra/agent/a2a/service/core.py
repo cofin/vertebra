@@ -52,9 +52,9 @@ from vertebra.agent.core.cursor import paginate_sequence
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException, JSONRPCRouter
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody
 from vertebra.agent.core.stream_host import StreamHostMixin
 from vertebra.agent.telemetry import AgentTelemetryRecorder
+from vertebra.framework.realtime.streams import HubStreamBroker, StreamBody
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import encode_json_bytes, to_json_builtins
 

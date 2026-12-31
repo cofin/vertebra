@@ -16,14 +16,13 @@ from vertebra.agent import (
     AgentMessage,
     AgentRuntime,
     AgentStreamFrame,
-    AsyncConfirmationGate,
     ModelDelta,
     Tool,
-    TurnBudget,
     TurnRequest,
 )
 from vertebra.agent.classifiers.gate import ToolGateDecision
-from vertebra.agent.confirmation import ConfirmationTicket
+from vertebra.agent.confirmation import AsyncConfirmationGate, ConfirmationTicket
+from vertebra.agent.core import TurnBudget
 from vertebra.agent.core.schema import ToolArgumentError, ToolCall, ToolResult
 from vertebra.agent.hooks import (
     BaseRuntimeHook,

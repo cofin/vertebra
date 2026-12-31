@@ -16,6 +16,7 @@ from vertebra.agent.core.jsonrpc import (
 )
 from vertebra.agent.core.schema import Tool, tool
 from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.validation import cors_allow_origin, match_allowed_host
 from vertebra.agent.mcp import (
     HEADER_MISMATCH,
     SESSION_PROTOCOL_VERSIONS,
@@ -666,3 +667,50 @@ def test_compile_mcp_parameter_headers_supports_refs_rfc6901_and_list_types() ->
     }
     compiled = compile_mcp_parameter_headers(schema)
     assert compiled == (("Mcp-Param-x-tenant", ("tenant",), str),)
+
+
+@pytest.mark.parametrize(
+    ("origin", "host", "allowed_origins", "expected"),
+    [
+        ("https://evil.example", "api.example.com", (), None),
+        ("https://evil.example", "api.example.com", ("https://good.example",), None),
+        (None, "api.example.com", (), None),
+        (None, "api.example.com", ("*",), "*"),
+        ("https://evil.example", "api.example.com", ("*",), "*"),
+        ("https://good.example", "api.example.com", ("https://good.example",), "https://good.example"),
+        ("https://api.example.com", "api.example.com", (), "https://api.example.com"),
+    ],
+)
+def test_cors_allow_origin_returns_none_when_disallowed(
+    origin: str | None,
+    host: str | None,
+    allowed_origins: tuple[str, ...],
+    expected: str | None,
+) -> None:
+    """cors_allow_origin never returns '*' unless '*' is explicitly present in allowed_origins."""
+    cfg = MCPConfig(allowed_origins=allowed_origins)
+    assert cors_allow_origin(origin, host, cfg) == expected
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "expected_contains"),
+    [
+        ("127.0.0.1", "127.0.0.1:*"),
+        ("localhost", "localhost:*"),
+        ("::1", "[::1]:*"),
+        ("127.0.0.2", "127.0.0.2:*"),
+    ],
+)
+def test_mcp_config_effective_allowed_hosts_defaults_on_loopback(bind_host: str, expected_contains: str) -> None:
+    """MCPConfig.effective_allowed_hosts populates loopback DNS-rebinding defaults on loopback binds."""
+    cfg = MCPConfig()
+    effective = cfg.effective_allowed_hosts(bind_host)
+    assert expected_contains in effective
+    assert match_allowed_host("127.0.0.1:8000", effective) is True
+    assert match_allowed_host("evil.example:8000", effective) is False
+
+    assert cfg.effective_allowed_hosts("0.0.0.0") == ()
+    wildcard_cfg = MCPConfig(allowed_hosts=("*",))
+    assert wildcard_cfg.effective_allowed_hosts("127.0.0.1") == ("*",)
+    assert match_allowed_host("any.example:8000", wildcard_cfg.allowed_hosts) is True
+    assert match_allowed_host("bad host", wildcard_cfg.allowed_hosts) is False

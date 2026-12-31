@@ -19,25 +19,21 @@ from vertebra.agent import (
     AgentRuntime,
     AgentStreamFrame,
     CallerIdentity,
-    MCPCore,
     ModelDelta,
     Tool,
     TurnRequest,
     TurnResponse,
-    agent_to_a2a,
-    agent_to_mcp,
-    discover_mcp_tools,
-    mcp_to_tools,
-    workflow_to_mcp,
 )
 from vertebra.agent.a2a.models import AgentCard, AgentSkill, DataPart, Message, TextPart
 from vertebra.agent.a2a.tasks import A2ATaskStore
+from vertebra.agent.bridges import agent_to_a2a, agent_to_mcp, discover_mcp_tools, mcp_to_tools, workflow_to_mcp
 from vertebra.agent.bridges.a2a import A2AClient as DirectA2AClient
 from vertebra.agent.bridges.acp import acp_to_tools
 from vertebra.agent.bridges.mcp import a2a_card_to_mcp_tools
 from vertebra.agent.confirmation import ConfirmationTicket
 from vertebra.agent.core.context import ProgressReporter
 from vertebra.agent.core.schema import tool
+from vertebra.agent.mcp import MCPCore
 from vertebra.agent.mcp.client import MAX_OUTPUT_SCHEMA_CHARS, MCPStreamableHttpClient
 from vertebra.agent.mcp.controllers import PromptController, SkillController, mcp_tool, prompt
 from vertebra.agent.mcp.models import (
@@ -163,12 +159,14 @@ class _FakeRemoteMCPClient:
         return self._responses[name]
 
 
-def test_bridge_exports_present_in_bridges_and_agent_root() -> None:
-    """All new direct bridge helpers are re-exported from vertebra.agent.bridges and vertebra.agent."""
+def test_bridge_exports_present_in_bridges_subpackage() -> None:
+    """Direct bridge helpers are exported on ``vertebra.agent.bridges`` rather than flat on ``vertebra.agent``."""
+    assert "bridges" in agent_pkg.__all__
+    assert agent_pkg.bridges is bridges_pkg
     for symbol in ("agent_to_a2a", "agent_to_mcp", "mcp_to_tools", "discover_mcp_tools"):
         assert symbol in bridges_pkg.__all__
-        assert symbol in agent_pkg.__all__
-        assert getattr(bridges_pkg, symbol) is getattr(agent_pkg, symbol)
+        assert getattr(bridges_pkg, symbol) is not None
+        assert symbol not in agent_pkg.__all__
 
 
 @pytest.mark.parametrize("module_name", ["vertebra.agent.a2a.sdk", "google.protobuf.json_format"])

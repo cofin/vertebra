@@ -648,7 +648,7 @@ def _require_uv() -> str:
 
 
 def run_core_cli_smoke(core_wheel: Path) -> None:
-    """Verify installing ``vertebra-core`` alone leaves ``vtb --help`` failing loudly."""
+    """Verify installing ``vertebra-core`` alone omits ``vtb`` and ``vertebra.main_cli()`` fails loudly."""
     uv_bin = _require_uv()
     with tempfile.TemporaryDirectory(prefix="vtb-core-cli-smoke-") as tmp:
         venv_dir = Path(tmp) / "venv"
@@ -657,9 +657,17 @@ def run_core_cli_smoke(core_wheel: Path) -> None:
         py_bin = scripts_dir / ("python.exe" if os.name == "nt" else "python")
         vtb_bin = scripts_dir / ("vtb.exe" if os.name == "nt" else "vtb")
         subprocess.run([uv_bin, "pip", "install", "--python", str(py_bin), str(core_wheel)], check=True)
-        probe = subprocess.run([str(vtb_bin), "--help"], capture_output=True, text=True, check=False)
-        if probe.returncode == 0:
-            msg = "Expected `vtb --help` to fail when vertebra-server is not installed"
+        if vtb_bin.exists():
+            msg = "Expected `vertebra-core` not to install the `vtb` console script"
+            raise RuntimeError(msg)
+        probe = subprocess.run(
+            [str(py_bin), "-I", "-c", "import vertebra; vertebra.main_cli()"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0 or "vertebra-server" not in probe.stderr:
+            msg = "Expected `vertebra.main_cli()` to fail loudly when vertebra-server is not installed"
             raise RuntimeError(msg)
 
 

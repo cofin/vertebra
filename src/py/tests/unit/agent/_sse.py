@@ -54,7 +54,7 @@ def reset_shared_relay() -> list[asyncio.Task[None]]:
         The cancelled tasks that belong to the running loop, for an async caller to await before closing
         the stores they listen on; empty when no loop is running.
     """
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     try:
         running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()

@@ -159,8 +159,7 @@ class DatabricksConfig(BaseDatabaseConfig, frozen=True):
         """Parse a ``databricks://`` connection URI and keyword overrides into ``DatabricksConfig``.
 
         Args:
-            url: Connection URI using ``databricks``, ``databricks+vtb``, ``databricks+vertebra``,
-                ``databricks+vtb_async``, or ``databricks+vertebra_async``.
+            url: Connection URI using ``databricks``, ``databricks+vertebra``, or ``databricks+vertebra_async``.
             **overrides: Keyword overrides taking precedence over URL-derived values.
 
         Returns:
@@ -380,9 +379,7 @@ _FORBIDDEN_IDENTITY_URL_PARAMS: Final[frozenset[str]] = frozenset({"client_cert_
 _ACCEPTED_DATABRICKS_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "databricks",
-        "databricks+vtb",
         "databricks+vertebra",
-        "databricks+vtb_async",
         "databricks+vertebra_async",
     }
 )

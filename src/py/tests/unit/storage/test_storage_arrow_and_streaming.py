@@ -1489,7 +1489,7 @@ def test_sqlspec_write_arrow_sync_overwrite_false_concurrent_writers(
     sqlspec_storage = pytest.importorskip("vertebra.extensions.sqlspec.storage")
 
     store = _make_concurrent_store(backend, tmp_path)
-    backend_store = sqlspec_storage.ObjectStoreBackend(store=store)
+    backend_store = sqlspec_storage.SQLSpecObjectStoreBackend(store=store)
     worker_count = 6
     barrier = threading.Barrier(worker_count)
     ext = "parquet" if file_format == "parquet" else "arrow"
@@ -1530,7 +1530,7 @@ async def test_sqlspec_write_arrow_async_overwrite_false_concurrent_writers(
     sqlspec_storage = pytest.importorskip("vertebra.extensions.sqlspec.storage")
 
     store = _make_concurrent_store(backend, tmp_path)
-    backend_store = sqlspec_storage.ObjectStoreBackend(store=store)
+    backend_store = sqlspec_storage.SQLSpecObjectStoreBackend(store=store)
     worker_count = 6
     barrier = asyncio.Barrier(worker_count)
     ext = "parquet" if file_format == "parquet" else "arrow"

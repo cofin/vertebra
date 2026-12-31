@@ -12,7 +12,7 @@ from typing import Annotated, Any, cast
 import msgspec
 import pytest
 
-from vertebra import InitPlugin, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra.build.codegen import (
     AsyncAPIGenerator,
     Body,
@@ -56,6 +56,7 @@ from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncSer
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaTypeGenConfig
 from vertebra.framework.params import BodyKwarg
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import CsrfConfig, SecurityConfig, SecurityPlugin
 from vertebra.utils.serializers import decode_json

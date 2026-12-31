@@ -7,7 +7,6 @@ from sqlspec.extensions.litestar.store import CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
 from vertebra.extensions.sqlspec.adapters.db2.core import (
-    db2_ensure_utc,
     db2_naive_utc,
     db2_row_value,
     db2_table_ref,
@@ -16,6 +15,7 @@ from vertebra.extensions.sqlspec.adapters.db2.core import (
     quote_db2_identifier,
     split_db2_table_name,
 )
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.litestar import (
     AdapterLitestarStore,
     LitestarSQLTemplates,
@@ -124,4 +124,4 @@ class DB2LitestarStore(AdapterLitestarStore):
         return None if expires_at is None else db2_naive_utc(expires_at)
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
-        return None if raw is None else db2_ensure_utc(raw)
+        return None if raw is None else ensure_utc(raw)

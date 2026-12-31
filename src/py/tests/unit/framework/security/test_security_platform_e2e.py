@@ -18,7 +18,7 @@ from tests._support.http import cleared_cookie_names
 from vertebra._vertebra import Request, Response
 from vertebra.cli import cli
 from vertebra.di import NamedDependency, Provider, TypeDependency
-from vertebra.framework import NotAuthorizedException, Vertebra, get, post
+from vertebra.framework import Vertebra, get, post
 from vertebra.framework.auth.accounts import (
     LifecycleAccepted,
     MemoryAccountStore,
@@ -59,6 +59,7 @@ from vertebra.framework.auth.oauth_accounts import (
     OAuthLinkProof,
     UnlinkStatus,
 )
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin, InertiaResponse, inertia
 from vertebra.framework.params import JSONBody
 from vertebra.framework.realtime.auth import LiveStateTicketMount, RealtimeSession, WebViewOriginPolicy

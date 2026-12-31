@@ -94,6 +94,7 @@ class StaticMountOffloadSpec(msgspec.Struct, frozen=True):
     precompressed: bool = True
     immutable_max_age: int = 31_536_000
     default_max_age: int = 0
+    allow_dotfiles: bool = False
 
 
 class OpenApiOffloadSpec(msgspec.Struct, frozen=True, gc=False):
@@ -217,6 +218,7 @@ class OffloadPlan(msgspec.Struct, frozen=True):
                 "send_as_attachment": mount.send_as_attachment,
                 "headers": dict(mount.headers),
                 "follow_symlinks": mount.follow_symlinks,
+                "allow_dotfiles": mount.allow_dotfiles,
                 "exclude_prefixes": list(mount.exclude_prefixes),
                 "precompressed": mount.precompressed,
                 "immutable_max_age_secs": mount.immutable_max_age,

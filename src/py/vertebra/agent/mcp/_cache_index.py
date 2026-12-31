@@ -5,14 +5,12 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
-from vertebra.agent.core.cache_lease import CLAIM_LEASE_S, CLAIM_WRITE_WINDOW_S, claim_revision
-
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vertebra.cache import AsyncCacheStore
 
-__all__ = ["CLAIM_LEASE_S", "CLAIM_WRITE_WINDOW_S", "CacheSlotIndex", "SlotPosition", "claim_revision"]
+__all__ = ["CacheSlotIndex", "SlotPosition"]
 
 _MAX_BUCKETS = 64
 _NAME_WILDCARDS = frozenset("*?[")

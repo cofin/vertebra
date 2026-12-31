@@ -13,9 +13,7 @@ from vertebra.utils.text import validate_identifier
 if TYPE_CHECKING:
     from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 
-__all__ = ("PostgresEmbeddingPushdown", "PostgresSelectPort")
-
-PostgresSelectPort = SyncSelectPort
+__all__ = ("PostgresEmbeddingPushdown",)
 
 _DISTANCE_OPERATORS: dict[str, str] = {"COSINE": "<=>", "EUCLIDEAN": "<->", "DOT_PRODUCT": "<#>"}
 _METRIC_TO_DISTANCE: dict[str, Literal["COSINE", "EUCLIDEAN", "DOT_PRODUCT"]] = {

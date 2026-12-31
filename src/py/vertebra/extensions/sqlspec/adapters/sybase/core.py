@@ -33,7 +33,7 @@ from vertebra._vertebra import QueryCancelledError as NativeQueryCancelledError
 from vertebra._vertebra import SerializationFailure as NativeSerializationFailure
 from vertebra.db.adapters.sybase.config import SybaseConfig
 from vertebra.db.adapters.sybase.core import SybaseCore
-from vertebra.extensions.sqlspec.driver.helpers import URL_ALIAS_KEYS, ensure_utc, escape_sql_literal, extract_url_alias
+from vertebra.extensions.sqlspec.driver.helpers import URL_ALIAS_KEYS, escape_sql_literal, extract_url_alias
 from vertebra.extensions.sqlspec.statement import (
     DeclaredJsonCoercer,
     build_cached_statement_config,
@@ -55,7 +55,6 @@ __all__ = (
     "quote_bracket_identifier",
     "rewrite_sybase_placeholders",
     "split_schema_and_table",
-    "sybase_ensure_utc",
     "sybase_row_value",
     "sybase_table_ref",
 )
@@ -201,9 +200,6 @@ def sybase_row_value(row: Any, column: str, index: int = 0) -> Any:
     if isinstance(row, (list, tuple)) and len(row) > index:
         return row[index]
     return getattr(row, column, None)
-
-
-sybase_ensure_utc = ensure_utc
 
 
 def extract_sybase_error_number(exc: BaseException | None) -> int | None:

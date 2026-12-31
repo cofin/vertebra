@@ -200,7 +200,8 @@ def test_parameter_rewrites_import_only_emitted_descriptors() -> None:
     converted, result = convert_source(source, path="params.py")
 
     assert result.changed is True
-    assert "from vertebra import Body, CookieParameter, Dependency, HeaderParameter, QueryParameter" in converted
+    assert "from vertebra import Body, Dependency" in converted
+    assert "from vertebra.framework.params import CookieParameter, HeaderParameter, QueryParameter" in converted
     assert "PathParameter" not in converted
     assert "QueryParameter('q', min_length=2)" in converted
     assert "HeaderParameter('x-token')" in converted
@@ -224,7 +225,7 @@ def test_bare_parameter_emits_warning_and_keeps_import() -> None:
     )
     converted, result = convert_source(source, path="bare_param.py")
 
-    assert "from vertebra import QueryParameter" in converted
+    assert "from vertebra.framework.params import QueryParameter" in converted
     assert "from litestar.params import Parameter" in converted
     assert "QueryParameter('page', ge=1)" in converted
     assert "Parameter(default=20, le=100)" in converted
@@ -283,7 +284,7 @@ def test_body_data_parameter_rewritten_only_for_unmarked_payloads() -> None:
     converted, result = convert_source(source, path="bodies.py")
 
     assert result.changed is True
-    assert "RequestBody" in converted.splitlines()[1]
+    assert "from vertebra.framework.params import RequestBody" in converted
     assert "async def create_user(data: RequestBody[UserPayload]) -> UserPayload:" in converted
     assert "async def replace_user(data: 'RequestBody[UserPayload]') -> UserPayload:" in converted
     assert "async def update_user(data: RequestBody[UserPayload | None] = None)" in converted
@@ -350,17 +351,22 @@ def test_exceptions_configs_stores_testing_channels_alchemy_and_ecosystem_rewrit
     converted, result = convert_source(source, path="ecosystem.py")
 
     assert result.changed is True
+    assert "from vertebra import HTTPException, NotFoundException, ValidationException" in converted
+    assert "from vertebra.framework.exceptions import (" in converted
     assert "from vertebra.typing import ImproperConfigurationError" in converted
     assert "HTTPException" in converted
     assert "TooManyRequestsException" in converted
-    assert "from vertebra import CORSConfig" in converted
-    assert "from vertebra import CompressionConfig" in converted
-    assert "from vertebra import AllowedHostsConfig" in converted
-    assert "from vertebra import ServerSideSessionConfig" in converted
-    assert "from vertebra import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin" in converted
+    assert "from vertebra.framework.middleware import CORSConfig" in converted
+    assert "from vertebra.framework.middleware import CompressionConfig" in converted
+    assert "from vertebra.framework.middleware import AllowedHostsConfig" in converted
+    assert "from vertebra.framework.sessions import ServerSideSessionConfig" in converted
+    assert (
+        "from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin"
+        in converted
+    )
     assert "from vertebra.framework.openapi import OpenAPIConfig" in converted
     assert "from vertebra.telemetry.logger import LoggingConfig" in converted
-    assert "from vertebra import RequestLoggingConfig" in converted
+    assert "from vertebra.telemetry.logger import RequestLoggingConfig" in converted
     assert "from vertebra.framework.stores import MemoryStore" in converted
     assert "from vertebra.framework.stores import RedisStore" in converted
     assert (
@@ -510,7 +516,9 @@ def test_request_body_import_survives_rewriting_first_statement() -> None:
         "def create(data: int) -> Response: ...\n"
     )
     converted, result = convert_source(source, path="create.py")
-    assert converted.startswith("from vertebra import RequestBody\nfrom vertebra._vertebra import Response\n")
+    assert converted.startswith(
+        "from vertebra.framework.params import RequestBody\nfrom vertebra._vertebra import Response\n"
+    )
     assert "def create(data: RequestBody[int]) -> Response:" in converted
     assert result.transforms_applied == 3
     ast.parse(converted)
@@ -687,9 +695,9 @@ def test_convert_path_validates_arguments(tmp_path: Path) -> None:
 
 
 def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_absent() -> None:
-    """RequestBody merges into an existing vertebra import or inserts cleanly after __future__ imports."""
+    """RequestBody merges into an existing params import or inserts cleanly after __future__ imports."""
     merged_src = (
-        "from vertebra import Vertebra\n"
+        "from vertebra.framework.params import FromQuery\n"
         "from litestar import post\n"
         "\n"
         "@post('/a', status_code=201)\n"
@@ -698,7 +706,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
     )
     merged_out, merged_res = convert_source(merged_src, path="merged.py")
     assert merged_res.changed is True
-    assert "from vertebra import RequestBody, post" in merged_out
+    assert "from vertebra.framework.params import FromQuery, RequestBody" in merged_out
     assert merged_out.count("RequestBody") == 2
     ast.parse(merged_out)
 
@@ -714,7 +722,7 @@ def test_request_body_merges_into_existing_vertebra_import_and_inserts_when_abse
     inserted_out, inserted_res = convert_source(inserted_src, path="inserted.py")
     assert inserted_res.changed is True
     assert (
-        '"""Module docstring."""\nfrom __future__ import generator_stop\nfrom vertebra import RequestBody\n'
+        '"""Module docstring."""\nfrom __future__ import generator_stop\nfrom vertebra.framework.params import RequestBody\n'
         in inserted_out
     )
     assert "data: RequestBody[dict[str, str]]" in inserted_out
@@ -767,8 +775,9 @@ def test_long_import_wraps_multiline_and_path_parameter_rewrite() -> None:
     converted, result = convert_source(source, path="wrap.py")
 
     assert result.changed is True
-    assert "from vertebra import (\n" in converted
-    assert "from vertebra import PathParameter" in converted
+    assert "from vertebra import HTTPException, NotFoundException, ValidationException" in converted
+    assert "from vertebra.framework.exceptions import (\n" in converted
+    assert "from vertebra.framework.params import PathParameter" in converted
     assert "p = PathParameter('item_id', ge=1)" in converted
     ast.parse(converted)
 
@@ -822,7 +831,10 @@ def test_convert_litestar_testing_test_client_rewrites_to_sync_test_client(
                 "    response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge'),\n"
                 ")\n"
             ),
-            ("from vertebra import Vertebra, get", "from vertebra import ResponseCacheConfig"),
+            (
+                "from vertebra import Vertebra, get",
+                "from vertebra.framework.routing.response_cache import ResponseCacheConfig",
+            ),
             "response_cache_config=ResponseCacheConfig(default_expiration=120, store='edge')",
         ),
         (
@@ -833,7 +845,11 @@ def test_convert_litestar_testing_test_client_rewrites_to_sync_test_client(
                 "    response_cache_config=ResponseCacheConfig(90, default_cache_key_builder, 'custom_cache'),\n"
                 ")\n"
             ),
-            ("from vertebra import ResponseCacheConfig, Vertebra", "from vertebra import default_cache_key_builder"),
+            (
+                "from vertebra import Vertebra",
+                "from vertebra.framework.routing.response_cache import ResponseCacheConfig",
+                "from vertebra.framework.routing.response_cache import default_cache_key_builder",
+            ),
             "ResponseCacheConfig(default_expiration=90, key_builder=default_cache_key_builder, store='custom_cache')",
         ),
     ],
@@ -1144,6 +1160,8 @@ def test_custom_request_and_response_classes_convert_and_run_via_sync_test_clien
     assert result.diagnostics == ()
     assert "request_class=" not in converted
     assert "response_class=" not in converted
+    assert "from vertebra.di import TypeDependency" in converted
+    assert "from vertebra.framework.middleware import NextHandler" in converted
     assert "TypeDependency[TenantRequest]" in converted
     assert "_provide_TenantRequest" in converted
     assert 'Provider(_provide_TenantRequest, scope="request", sync_to_thread=False)' in converted
@@ -1291,37 +1309,51 @@ def test_new_constructs_conversion_is_idempotent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_import"),
+    ("source", "expected_imports"),
     [
         (
             "from litestar.di import NamedDependency, Provider, TypeDependency, provide\n",
-            "from vertebra import NamedDependency, Provider, TypeDependency, provide",
+            (
+                "from vertebra import NamedDependency, Provider, provide",
+                "from vertebra.di import TypeDependency",
+            ),
         ),
         (
             "from litestar.params import FromPath, FromQuery, RequestBody\n",
-            "from vertebra import FromPath, FromQuery, RequestBody",
+            (
+                "from vertebra import FromPath, FromQuery",
+                "from vertebra.framework.params import RequestBody",
+            ),
         ),
         (
             "from litestar.params import NamedDependency, TypeDependency\n",
-            "from vertebra import NamedDependency, TypeDependency",
+            (
+                "from vertebra import NamedDependency",
+                "from vertebra.di import TypeDependency",
+            ),
         ),
         (
             "from litestar import FromPath, FromQuery, NamedDependency, Provider, RequestBody, TypeDependency, provide\n",
-            "from vertebra import FromPath, FromQuery, NamedDependency, Provider, RequestBody, TypeDependency, provide",
+            (
+                "from vertebra import FromPath, FromQuery, NamedDependency, Provider, provide",
+                "from vertebra.di import TypeDependency",
+                "from vertebra.framework.params import RequestBody",
+            ),
         ),
     ],
 )
 def test_litestar3_di_and_param_symbols_convert_without_warnings(
     source: str,
-    expected_import: str,
+    expected_imports: tuple[str, ...],
 ) -> None:
-    """Litestar 3.0 DI and param symbols map cleanly to ``vertebra`` with zero warnings and idempotency."""
+    """Litestar 3.0 DI and param symbols map cleanly to canonical Vertebra modules with zero warnings and idempotency."""
     handler_src = f"{source}\nclass Item:\n    pass\n\ndef make_dep() -> str:\n    return 'ok'\n"
     converted, result = convert_source(handler_src, path="litestar3.py")
 
     assert result.changed is True
     assert result.diagnostics == ()
-    assert expected_import in converted
+    for expected_import in expected_imports:
+        assert expected_import in converted
     ast.parse(converted)
 
     second_out, second_res = convert_source(converted, path="litestar3.py")

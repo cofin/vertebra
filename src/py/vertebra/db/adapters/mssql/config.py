@@ -481,14 +481,21 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}", query=redacted_query))
 
     def _validate_tls_profile_encryption(self) -> None:
-        """Reject the strict TLS profile unless TLS is established before the TDS handshake.
+        """Reject the strict TLS profile unless verified TLS is established before the TDS handshake.
 
         Encryption mode `strict` and Cloud SQL connector endpoints open TLS first, so the profile applies.
         The `required` mode negotiates TLS inside the TDS login exchange, where the profile cannot be
-        applied, and the remaining modes can send plaintext.
+        applied, the remaining modes can send plaintext, and `trust_server_certificate=True` skips server
+        certificate verification.
         """
         if self.tls_profile != "strict":
             return
+        if self.trust_server_certificate:
+            msg = (
+                "MSSQLConfig.tls_profile='strict' cannot be combined with "
+                "MSSQLConfig.trust_server_certificate=True because it skips server certificate verification"
+            )
+            raise ImproperConfigurationError(msg)
         if self.encryption.strip().lower() in _TLS_BEFORE_TDS_ENCRYPTION_MODES:
             return
         if self.cloud_sql_instance and self.cloudsql_proxy_addr:

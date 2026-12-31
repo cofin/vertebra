@@ -792,6 +792,20 @@ class MemoryQueueBackend(NackMixin):
             else:
                 remaining_sched.append(env)
         self._scheduled = remaining_sched
+        for lane, lane_queue in self._lanes.items():
+            if not lane_queue:
+                continue
+            remaining_lane: collections.deque[TaskEnvelope] = collections.deque()
+            expired_any = False
+            for env in lane_queue:
+                if env.expires_at is not None and env.expires_at <= now:
+                    self._update_record(env.task_id, status="expired", completed_at=now)
+                    self._evict_idempotency_for(env)
+                    expired_any = True
+                else:
+                    remaining_lane.append(env)
+            if expired_any:
+                self._lanes[lane] = remaining_lane
 
     def _evict_idempotency_for(self, envelope: TaskEnvelope) -> None:
         key = envelope.idempotency_key

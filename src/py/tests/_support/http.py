@@ -77,7 +77,7 @@ JWT_SECRET = "super-secret-hmac-key-32-bytes-minimum"
 JWT_FORGING_SECRET = "wrong-secret-hmac-key-32-bytes-minimum"
 JWT_ISSUER = "https://auth.example.test"
 JWT_CLAIMS: dict[str, Any] = {"sub": "alice", "iss": JWT_ISSUER, "aud": "orders-api"}
-CSRF_SECRET = "csrf-secret"
+CSRF_SECRET = "csrf-secret-hmac-key-32-bytes-minimum"
 
 
 def make_request(

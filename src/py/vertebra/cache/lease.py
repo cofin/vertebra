@@ -1,11 +1,13 @@
 """Time-limited revision claim leases over atomic cache ``add`` operations."""
 
-from typing import TYPE_CHECKING
+from typing import Protocol, runtime_checkable
 
-if TYPE_CHECKING:
-    from vertebra.cache import AsyncCacheStore
-
-__all__ = ("CLAIM_LEASE_S", "CLAIM_WRITE_WINDOW_S", "claim_revision")
+__all__ = (
+    "CLAIM_LEASE_S",
+    "CLAIM_WRITE_WINDOW_S",
+    "AsyncLeaseStore",
+    "claim_revision",
+)
 
 CLAIM_LEASE_S = 5.0
 """Seconds a revision claim is held before another writer can claim the same revision."""
@@ -13,7 +15,16 @@ CLAIM_WRITE_WINDOW_S = CLAIM_LEASE_S / 2
 """Seconds after it starts a claim within which the winner may issue its record write."""
 
 
-async def claim_revision(store: "AsyncCacheStore", key: str, revision: int, *, ttl: float) -> bool:
+@runtime_checkable
+class AsyncLeaseStore(Protocol):
+    """Minimal async key-value store supporting atomic insert-if-absent with TTL."""
+
+    async def add(self, key: str, value: bytes, *, ttl: float | None = None) -> bool:
+        """Store ``value`` at ``key`` only when absent, expiring after ``ttl`` seconds."""
+        ...
+
+
+async def claim_revision(store: AsyncLeaseStore, key: str, revision: int, *, ttl: float) -> bool:
     """Lease the right to write ``revision`` of the record at ``key``.
 
     The claim is one atomic ``add`` of a key that lives ``min(ttl, CLAIM_LEASE_S)`` seconds,
@@ -36,7 +47,7 @@ async def claim_revision(store: "AsyncCacheStore", key: str, revision: int, *, t
     longer than ``CLAIM_LEASE_S - CLAIM_WRITE_WINDOW_S`` seconds.
 
     Args:
-        store: Cache store that holds the record.
+        store: Async key-value store holding the record and supporting atomic ``add``.
         key: Key of the record.
         revision: Revision the caller wants to write, one above the revision it read.
         ttl: Remaining lifetime of the record in seconds; the claim never outlives it.

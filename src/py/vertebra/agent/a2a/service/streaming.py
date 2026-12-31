@@ -11,7 +11,7 @@ from vertebra.agent.a2a.models import A2ATaskUpdate, Task, TaskArtifactUpdateEve
 from vertebra.agent.a2a.tasks import TaskReservation
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, JSONRPCError, JSONRPCException
 from vertebra.agent.core.sse import SseFrame, SseReplay, SseReplayGapError, SseSubscription
-from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
+from vertebra.framework.realtime.streams import HubStreamBroker, StreamBody, hub_stream_broker, hub_transport_ready
 from vertebra.utils.concurrency import CancelScope, ClosedResourceError, EndOfStream, MemoryReceiveStream
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 

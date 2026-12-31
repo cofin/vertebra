@@ -3,7 +3,9 @@
 import asyncio
 import re
 import threading
-from collections.abc import Mapping
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, Literal
 
 import msgspec
@@ -25,7 +27,7 @@ from vertebra.agent.bots.types import (
     encode_hitl_action_id,
 )
 from vertebra.agent.core.validation import is_googleapis_https_url, require_positive_finite, require_positive_int
-from vertebra.framework import NotAuthorizedException
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.security import JWKSConfig, JWKSUnavailableError, JWKSVerifier
 from vertebra.storage import AsyncGcpTokenCache
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
@@ -48,6 +50,8 @@ GOOGLE_CHAT_API_BASE_URL: Final[str] = "https://chat.googleapis.com/v1"
 GOOGLE_CHAT_BOT_SCOPE: Final[str] = "https://www.googleapis.com/auth/chat.bot"
 
 _GCHAT_SPACE_PATH_RE: Final[re.Pattern[str]] = re.compile(r"spaces/[A-Za-z0-9_-]+")
+_MAX_SEEN_EVENT_IDS: Final[int] = 4096
+_REPLAY_DEDUP_TTL_S: Final[float] = 3600.0
 
 
 class GoogleChatBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -157,6 +161,7 @@ class GoogleChatBotAdapter:
         verifier: JWKSVerifier | None = None,
         client: AsyncHttpClient | AsyncHttpRequester | None = None,
         token_cache: Any = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         validate_no_redirect_client(client, "GoogleChatBotAdapter")
         self._config = config
@@ -166,6 +171,9 @@ class GoogleChatBotAdapter:
         self._owns_client: bool = client is None
         self._token_cache: Any = token_cache
         self._ambient_token_cache: bool = token_cache is None
+        self._clock: Callable[[], float] = clock
+        self._seen_events: OrderedDict[str, float] = OrderedDict()
+        self._seen_events_lock = threading.Lock()
         self._init_lock = threading.Lock()
 
     @property
@@ -196,20 +204,14 @@ class GoogleChatBotAdapter:
     async def verify_request(self, headers: Mapping[str, str], body: bytes) -> bool:
         """Verify the inbound Google Chat Authorization Bearer JWT."""
         _ = body
-        auth_header = header_value(headers, "authorization")
-        if auth_header is None:
-            return False
-        try:
-            principal = await self._get_verifier().verify_header(auth_header)
-        except (ValueError, JWKSUnavailableError, NotAuthorizedException):
-            return False
-        return principal is not None
+        return await self._verify_principal(headers) is not None
 
     async def handle_webhook(self, headers: Mapping[str, str], body: bytes, router: BotRouter) -> BotWebhookResponse:
         """Verify, parse, and dispatch an inbound Google Chat event through ``router``."""
         if len(body) > self._config.max_body_bytes:
             return json_webhook_response({"error": "Payload too large"}, status_code=413)
-        if not await self.verify_request(headers, body):
+        principal = await self._verify_principal(headers)
+        if principal is None:
             return json_webhook_response({"error": "Unauthorized"}, status_code=401)
         try:
             payload = decode_json(body)
@@ -219,6 +221,24 @@ class GoogleChatBotAdapter:
             return json_webhook_response({"error": "Webhook payload must be a JSON object"}, status_code=400)
 
         event_type = str(payload.get("type") or "")
+        raw_message = payload.get("message")
+        message_payload = raw_message if isinstance(raw_message, Mapping) else {}
+        message_id = str(message_payload.get("name") or "") or None
+
+        dedup_keys: list[str] = []
+        claims = getattr(principal, "claims", None)
+        if isinstance(claims, Mapping):
+            raw_jti = claims.get("jti")
+            if isinstance(raw_jti, str) and raw_jti.strip():
+                dedup_keys.append(f"jti:{raw_jti.strip()}")
+        raw_event_id = payload.get("eventId") or payload.get("event_id")
+        if isinstance(raw_event_id, str) and raw_event_id.strip():
+            dedup_keys.append(f"event:{raw_event_id.strip()}")
+        if event_type in ("MESSAGE", "APP_COMMAND") and message_id:
+            dedup_keys.append(f"msg:{message_id}")
+        if dedup_keys and self._record_event_ids(dedup_keys):
+            return json_webhook_response({"ok": True, "duplicate": True}, status_code=200)
+
         if event_type == "ADDED_TO_SPACE":
             return json_webhook_response({"text": self._config.welcome_message}, status_code=200)
         if event_type == "REMOVED_FROM_SPACE":
@@ -232,12 +252,9 @@ class GoogleChatBotAdapter:
         user_payload = raw_user if isinstance(raw_user, Mapping) else {}
         user_name = str(user_payload.get("name") or "")
 
-        raw_message = payload.get("message")
-        message_payload = raw_message if isinstance(raw_message, Mapping) else {}
         raw_thread = message_payload.get("thread")
         thread_payload = raw_thread if isinstance(raw_thread, Mapping) else {}
         thread_name = str(thread_payload.get("name") or "") or None
-        message_id = str(message_payload.get("name") or "") or None
 
         if event_type == "MESSAGE":
             if not space_name.strip() or not user_name.strip():
@@ -380,6 +397,33 @@ class GoogleChatBotAdapter:
         finally:
             close_http_client(client)
 
+    async def _verify_principal(self, headers: Mapping[str, str]) -> Any | None:
+        auth_header = header_value(headers, "authorization")
+        if auth_header is None:
+            return None
+        try:
+            return await self._get_verifier().verify_header(auth_header)
+        except (ValueError, JWKSUnavailableError, NotAuthorizedException):
+            return None
+
+    def _record_event_ids(self, event_ids: Sequence[str]) -> bool:
+        now = float(self._clock())
+        expired_cutoff = now - _REPLAY_DEDUP_TTL_S
+        with self._seen_events_lock:
+            while self._seen_events:
+                _, oldest_ts = next(iter(self._seen_events.items()))
+                if oldest_ts < expired_cutoff:
+                    self._seen_events.popitem(last=False)
+                else:
+                    break
+            if any(event_id in self._seen_events for event_id in event_ids):
+                return True
+            for event_id in event_ids:
+                if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
+                    self._seen_events.popitem(last=False)
+                self._seen_events[event_id] = now
+            return False
+
     def _get_verifier(self) -> JWKSVerifier:
         verifier = self._verifier
         if verifier is not None:
@@ -393,6 +437,7 @@ class GoogleChatBotAdapter:
                     algorithms=("RS256",),
                     request_timeout_seconds=self._config.request_timeout_s,
                     allow_loopback_http=self._config.allow_loopback_http,
+                    max_lifetime_seconds=int(_REPLAY_DEDUP_TTL_S),
                     subject_required=False,
                 )
                 self._verifier = JWKSVerifier(jwks_config)

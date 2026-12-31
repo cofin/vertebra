@@ -122,7 +122,7 @@ def test_instantiate_mount_runners_resolves_mixed_lazy_asgi_wsgi_rsgi(
             "    return [b'wsgi']\n"
             "\n"
             "async def rsgi_app(scope, proto):\n"
-            "    proto.response_bytes(200, [], b'rsgi')\n"
+            "    proto.write_bytes(200, [], b'rsgi')\n"
         ),
     )
     sys.modules.pop(mod_name, None)

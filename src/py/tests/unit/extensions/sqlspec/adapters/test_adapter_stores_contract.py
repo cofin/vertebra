@@ -540,7 +540,7 @@ async def test_datafusion_litestar_store_crud_expiry_and_validation(mode: Litera
 @_REQUIRES_DATAFUSION
 async def test_datafusion_reconcile_and_downgrade_live(mode: Literal["sync", "async"]) -> None:
     """Verify ``reconcile``, ``downgrade``, and ``reconcile_schema`` on live DataFusion sessions."""
-    assert datafusion_reconcile.down is datafusion_reconcile.downgrade
+    assert not hasattr(datafusion_reconcile, "down")
     cfg_cls: Any = DataFusionAsyncConfig if mode == "async" else DataFusionSyncConfig
     ext_cfg: dict[str, Any] = {
         "events": {"queue_table": "reconcile_events", "migration_mode": "reconcile"},

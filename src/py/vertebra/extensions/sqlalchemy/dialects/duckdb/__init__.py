@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for DuckDB (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for DuckDB (+vertebra)."""
 
 from vertebra.extensions.sqlalchemy.dialects.duckdb.compiler import (
     DuckDBDDLCompiler,

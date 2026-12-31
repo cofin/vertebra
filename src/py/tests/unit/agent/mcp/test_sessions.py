@@ -22,10 +22,11 @@ from vertebra.agent.mcp import (
     MCPSessionStore,
     SessionLimitExceededError,
 )
-from vertebra.agent.mcp._cache_index import CLAIM_LEASE_S, CacheSlotIndex, SlotPosition, claim_revision
+from vertebra.agent.mcp._cache_index import CacheSlotIndex, SlotPosition
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSession
 from vertebra.cache import AsyncCacheStore
+from vertebra.cache.lease import CLAIM_LEASE_S, claim_revision
 from vertebra.typing import VertebraError
 from vertebra.utils.concurrency import TaskGroup, checkpoint
 from vertebra.utils.serializers import decode_json, encode_json_bytes

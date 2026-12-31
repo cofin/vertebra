@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.adapters.databricks.core import (
         build_connection_config,
         build_statement_config,
-        databricks_ensure_utc,
         databricks_row_value,
         default_statement_config,
         driver_profile,
@@ -57,7 +56,6 @@ __all__ = (
     "DatabricksTokenProvider",
     "build_connection_config",
     "build_statement_config",
-    "databricks_ensure_utc",
     "databricks_row_value",
     "default_statement_config",
     "driver_profile",
@@ -87,7 +85,6 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
         ".core": (
             "build_connection_config",
             "build_statement_config",
-            "databricks_ensure_utc",
             "databricks_row_value",
             "default_statement_config",
             "driver_profile",

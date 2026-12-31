@@ -16,24 +16,13 @@ from tests.unit.testing.test_client_http import (
     _make_asgi_echo_app,
     _UnifiedClient,
 )
-from vertebra import (
-    CORSConfig,
-    HTTPException,
-    JSONBody,
-    NamedDependency,
-    NotAuthorizedException,
-    PermissionDeniedException,
-    ProblemDetailsConfig,
-    ProblemDetailsException,
-    ProblemDetailsPlugin,
-    Provider,
-    State,
-    TypeDependency,
-    Vertebra,
-    get,
-    post,
-)
+from vertebra import HTTPException, NamedDependency, Provider, State, Vertebra, get, post
 from vertebra._vertebra import Request, Response
+from vertebra.di import TypeDependency
+from vertebra.framework.exceptions import NotAuthorizedException, PermissionDeniedException
+from vertebra.framework.middleware import CORSConfig
+from vertebra.framework.params import JSONBody
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
 from vertebra.testing import (
     AsyncTestClient,
     SyncTestClient,

@@ -42,7 +42,7 @@ class BigQueryExecutionContext(ArraysizeExecutionContext):
 
 
 class BigQueryDialectBase(BigQueryReflectionMixin):
-    """Shared SQLAlchemy 2.1 dialect behavior for Google BigQuery (+vtb / +vtb_async)."""
+    """Shared SQLAlchemy 2.1 dialect behavior for Google BigQuery (+vertebra / +vertebra_async)."""
 
     name = "bigquery"
     preparer: type[compiler.IdentifierPreparer] = BigQueryIdentifierPreparer
@@ -128,18 +128,18 @@ class BigQueryDialectBase(BigQueryReflectionMixin):
 
 
 class SyncBigQueryDialect(BigQueryDialectBase, SyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Google BigQuery (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Google BigQuery (+vertebra)."""
 
     name = "bigquery"
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
 
 
 class AsyncBigQueryDialect(BigQueryDialectBase, AsyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Google BigQuery (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Google BigQuery (+vertebra_async)."""
 
     name = "bigquery"
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
 

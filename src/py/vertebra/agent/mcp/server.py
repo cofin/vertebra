@@ -22,6 +22,7 @@ from vertebra.agent.core.schema import (
     coerce_icons,
     strip_docstring_sections,
 )
+from vertebra.agent.core.validation import match_allowed_host
 from vertebra.agent.mcp.context import MCPContext
 from vertebra.agent.mcp.controllers import UI_VISIBILITY_VALUES, infer_prompt_arguments
 from vertebra.agent.mcp.models import (
@@ -763,8 +764,12 @@ class MCPServer:
                     context=context,
                 )
 
+        effective_hosts = self.core.config.effective_allowed_hosts(host)
+        apply_loopback_hosts = bool(effective_hosts and not self.core.config.allowed_hosts)
         async with self:
-            wsgi_app = self.as_wsgi()
+            wsgi_app: Any = self.as_wsgi()
+            if apply_loopback_hosts:
+                wsgi_app = _AllowedHostsWsgiApp(wsgi_app, effective_hosts)
 
             def _serve_wsgi() -> None:
                 with make_server(host, port, wsgi_app) as httpd:
@@ -1047,6 +1052,33 @@ class ComposableMCPCore(MCPCore):
 
     async def _local_completion(self, params: dict[str, Any] | None, context: "AgentContext") -> dict[str, Any]:
         return await super()._handle_completion(params, context)
+
+
+class _AllowedHostsWsgiApp:
+    """WSGI wrapper enforcing effective ``allowed_hosts`` without mutating shared ``MCPConfig``."""
+
+    __slots__ = ("_allowed_hosts", "_app")
+
+    def __init__(self, app: WsgiMCPApp, allowed_hosts: tuple[str, ...]) -> None:
+        self._app = app
+        self._allowed_hosts = allowed_hosts
+
+    def __call__(
+        self,
+        environ: Mapping[str, Any],
+        start_response: Callable[..., Any],
+    ) -> Iterable[bytes]:
+        """Reject disallowed ``Host`` headers with HTTP 403 before delegating to the wrapped WSGI app."""
+        raw_host = environ.get("HTTP_HOST")
+        host = str(raw_host) if raw_host is not None else None
+        if not match_allowed_host(host, self._allowed_hosts):
+            body = b"Host not allowed"
+            start_response(
+                "403 Forbidden",
+                [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))],
+            )
+            return [body]
+        return self._app(environ, start_response)
 
 
 def _make_mounted_mcp_context(context: "AgentContext | None", owner: MCPServer) -> MCPContext:

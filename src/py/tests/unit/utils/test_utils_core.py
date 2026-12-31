@@ -65,7 +65,7 @@ from vertebra.utils.type_guards import (
 from vertebra.utils.weak_cache import CopyOnWriteBoundedCache, WeakIdentityCache, callable_cache_target
 
 if TYPE_CHECKING:
-    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.framework.realtime.streams import StreamBody
 
 type _Alias = int
 type _NestedAlias = _Alias

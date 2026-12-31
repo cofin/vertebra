@@ -284,7 +284,7 @@ def test_inertia_redirect_middleware_rewrites_3xx_to_303_for_mutating_inertia_re
 def test_live_session_prg_roundtrip_with_error_bag_extra_session_props_and_csrf() -> None:
     """End-to-end SyncTestClient session PRG persists flash, shared props, error bag, extra session props, and history."""
     store = MemoryStore()
-    session_cfg = ServerSideSessionConfig(secret="session-secret-key", store=store, secure=False)
+    session_cfg = ServerSideSessionConfig(secret="session-secret-key-at-least-32-bytes", store=store, secure=False)
     inertia_cfg = InertiaConfig(
         version="v1",
         shared_data={"app": "Vertebra", "override_me": "from-shared-data"},

@@ -14,8 +14,8 @@ from vertebra.extensions.sqlalchemy.dialects.base import (
     BacktickIdentifierPreparer,
     DeclarativeTypeCompiler,
     GoogleSQLCompiler,
+    quote_googlesql_string_literal,
 )
-from vertebra.extensions.sqlalchemy.dialects.bigquery.types import quote_bq_string_literal
 
 if TYPE_CHECKING:
     from sqlalchemy.sql.schema import CheckConstraint, ForeignKeyConstraint, UniqueConstraint
@@ -241,7 +241,7 @@ class BigQueryDDLCompiler(compiler.DDLCompiler):
         """Build column DDL with NOT NULL and inline OPTIONS(description=...) when set."""
         colspec = super().get_column_specification(column, **kwargs)
         if column.comment is not None:
-            colspec = f"{colspec} OPTIONS(description={quote_bq_string_literal(column.comment)})"
+            colspec = f"{colspec} OPTIONS(description={quote_googlesql_string_literal(column.comment)})"
         return colspec
 
     def post_create_table(self, table: Table) -> str:
@@ -302,7 +302,7 @@ class BigQueryDDLCompiler(compiler.DDLCompiler):
         """Emit ALTER TABLE ... SET OPTIONS(description=...) for BigQuery table comments."""
         _ = kw
         table_name = self.preparer.format_table(create.element)
-        return f"ALTER TABLE {table_name} SET OPTIONS(description={quote_bq_string_literal(create.element.comment)})"
+        return f"ALTER TABLE {table_name} SET OPTIONS(description={quote_googlesql_string_literal(create.element.comment)})"
 
     def visit_drop_table_comment(self, drop: Any, **kw: Any) -> str:
         """Emit ALTER TABLE ... SET OPTIONS(description=NULL) when dropping BigQuery table comments."""
@@ -407,8 +407,8 @@ class BigQueryDDLCompiler(compiler.DDLCompiler):
         if isinstance(value, (int, float)):
             return str(value)
         if isinstance(value, str):
-            return quote_bq_string_literal(value)
+            return quote_googlesql_string_literal(value)
         if isinstance(value, datetime.datetime):
-            return f"TIMESTAMP {quote_bq_string_literal(value.isoformat())}"
+            return f"TIMESTAMP {quote_googlesql_string_literal(value.isoformat())}"
         msg = f"Unsupported BigQuery option value for {key!r}: {value!r}"
         raise TypeError(msg)

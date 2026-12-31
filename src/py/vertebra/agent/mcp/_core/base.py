@@ -21,7 +21,6 @@ if TYPE_CHECKING:
     from vertebra.agent.core.jsonrpc import CallableShape, JSONRPCRouter
     from vertebra.agent.core.schema import Tool, ToolSpec
     from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker
-    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp._core.streams import PendingServerRequest
     from vertebra.agent.mcp._core.subscriptions import EventPushRegistration, ListenRegistration
     from vertebra.agent.mcp.context import MCPContext
@@ -44,7 +43,9 @@ if TYPE_CHECKING:
     from vertebra.agent.mcp.tasks import MCPTaskStore, TaskRecord
     from vertebra.agent.telemetry import AgentTelemetryRecorder
     from vertebra.cache import AsyncCacheStore
-    from vertebra.di import DependencyBinding, DIContext, DIRegistry
+    from vertebra.di import DIContext, DIRegistry
+    from vertebra.di.core import DependencyBinding
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = (
     "CACHEABLE_METHODS",

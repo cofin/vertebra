@@ -8,9 +8,10 @@ from typing import Any
 
 import pytest
 
-from vertebra import FromQuery, NotAuthorizedException, Route, Vertebra, get, post
+from vertebra import FromQuery, Route, Vertebra, get, post
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
 from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.middleware import NextHandler
 from vertebra.server import responses
 from vertebra.server.discovery import DiscoveryDocument
@@ -375,8 +376,8 @@ class _RsgiEcho:
     """RSGI app answering with its scope's path."""
 
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
-        await protocol()
-        protocol.response_bytes(200, [("content-type", "application/json")], encode_json_bytes({"path": scope.path}))
+        await protocol.read()
+        protocol.write_bytes(200, [("content-type", "application/json")], encode_json_bytes({"path": scope.path}))
 
 
 def _build_children_root() -> Vertebra:
@@ -937,11 +938,11 @@ async def test_nested_mount_streams_progressively(
 
     class _RsgiStream:
         async def __rsgi__(self, scope: Any, proto: Any) -> None:
-            await proto()
-            transport = proto.response_stream(200, [("content-type", "text/plain")])
-            await transport.send_bytes(b"chunk-1")
+            await proto.read()
+            writer = proto.writer(200, [("content-type", "text/plain")])
+            await writer.write_bytes(b"chunk-1")
             await asyncio.wait_for(first_chunk_submitted_async.wait(), timeout=2.0)
-            await transport.send_bytes(b"chunk-2")
+            await writer.write_bytes(b"chunk-2")
 
     def wsgi_stream(environ: dict[str, Any], start_response: Any) -> Iterator[bytes]:
         start_response("200 OK", [("Content-Type", "text/plain")])
@@ -1007,9 +1008,9 @@ async def test_nested_mount_shares_root_state_and_runs_before_send_once(
 
     class _RsgiWho:
         async def __rsgi__(self, scope: Any, proto: Any) -> None:
-            await proto()
+            await proto.read()
             state = getattr(scope, "state", {})
-            proto.response_bytes(
+            proto.write_bytes(
                 200, [("content-type", "application/json")], encode_json_bytes({"user": state.get("user")})
             )
 
@@ -1059,8 +1060,8 @@ async def test_top_level_protocol_mount_without_middleware_runs_root_before_send
 
     class _RsgiApp:
         async def __rsgi__(self, scope: Any, proto: Any) -> None:
-            await proto()
-            proto.response_bytes(200, [], b"ok")
+            await proto.read()
+            proto.write_bytes(200, [], b"ok")
 
     def wsgi_app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         start_response("200 OK", [])

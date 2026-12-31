@@ -38,7 +38,7 @@ from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 if TYPE_CHECKING:
-    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = ("CacheSseStreamBroker",)
 

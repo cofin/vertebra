@@ -800,14 +800,19 @@ async def test_security_plugin_refcounts_owned_jwks_and_iap_shutdown(monkeypatch
 
 def test_security_plugin_isolates_per_app_session_cookies() -> None:
     """A shared SecurityPlugin isolates resolved session cookie names and CSRF binding per app."""
-    csrf_cfg = CsrfConfig(secret="test-token-placeholder", secure=False, allow_insecure=True, bind_session=True)
+    csrf_cfg = CsrfConfig(
+        secret="csrf-isolation-test-secret-32-bytes",
+        secure=False,
+        allow_insecure=True,
+        bind_session=True,
+    )
     plugin = SecurityPlugin(SecurityConfig(csrf=csrf_cfg, require_default=False))
 
     app1 = Vertebra(
         plugins=[plugin],
         state={
             "session_config": ServerSideSessionConfig(
-                secret="test-token-placeholder",
+                secret="app1-session-test-secret-32-bytes!",
                 store=MemoryStore(),
                 cookie_name="app1_sid",
             )
@@ -817,7 +822,7 @@ def test_security_plugin_isolates_per_app_session_cookies() -> None:
         plugins=[plugin],
         state={
             "session_config": ServerSideSessionConfig(
-                secret="test-token-placeholder",
+                secret="app2-session-test-secret-32-bytes!",
                 store=MemoryStore(),
                 cookie_name="app2_sid",
             )
@@ -828,7 +833,7 @@ def test_security_plugin_isolates_per_app_session_cookies() -> None:
         plugins=[
             SessionPlugin(
                 ServerSideSessionConfig(
-                    secret="test-token-placeholder",
+                    secret="app4-session-test-secret-32-bytes!",
                     store=MemoryStore(),
                     cookie_name="app4_sid",
                     secure=False,

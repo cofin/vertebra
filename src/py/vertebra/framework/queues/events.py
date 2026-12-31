@@ -9,15 +9,19 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
 
 from vertebra.framework.queues.base import JobCancelledError, TaskLane
+from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Generator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+
+    from vertebra.agent.core.sse import SseStreamBroker
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = (
     "QueueEvent",
@@ -285,6 +289,7 @@ class QueueEventLog:
         "_persist_batch_size",
         "_persist_events",
         "_sequence",
+        "_stream_broker",
         "_subscribers",
     )
 
@@ -295,16 +300,23 @@ class QueueEventLog:
         max_events: int = 2048,
         persist_events: bool = True,
         persist_batch_size: int = 1,
+        stream_broker: "SseStreamBroker | None" = None,
     ) -> None:
         self._backend = backend
         self._max_events = max(1, max_events)
         self._persist_events = persist_events
         self._persist_batch_size = max(1, persist_batch_size)
+        self._stream_broker = stream_broker
         self._lock = threading.Lock()
         self._events: collections.deque[QueueEvent] = collections.deque(maxlen=self._max_events)
         self._pending_persist: collections.deque[tuple[str, str, dict[str, Any], str, int]] = collections.deque()
         self._sequence = 0
         self._subscribers: set[tuple[asyncio.Queue[QueueEvent | None], str | None, str | None]] = set()
+
+    @property
+    def stream_broker(self) -> "SseStreamBroker | None":
+        """Optional ``SseStreamBroker`` or ``HubStreamBroker`` receiving emitted task events."""
+        return self._stream_broker
 
     @property
     def max_events(self) -> int:
@@ -447,6 +459,8 @@ class QueueEventLog:
             subscribers = tuple(self._subscribers) if self._subscribers else ()
         if subscribers:
             self._fanout(event, subscribers)
+        if self._stream_broker is not None:
+            self._publish_to_stream_broker(event)
         return event
 
     def emit_sync(
@@ -518,6 +532,8 @@ class QueueEventLog:
             subscribers = tuple(self._subscribers) if self._subscribers else ()
         if subscribers:
             self._fanout(event, subscribers)
+        if self._stream_broker is not None:
+            self._publish_to_stream_broker(event)
         return event
 
     async def list_events(
@@ -609,6 +625,56 @@ class QueueEventLog:
             with self._lock:
                 self._subscribers.discard(entry)
 
+    def attach_sse(
+        self,
+        task_id: str | None = None,
+        *,
+        last_event_id: str = "",
+        owner_id: str | None = None,
+    ) -> "StreamBody":
+        """Attach an SSE stream for ``task_id`` (or all tasks) via the stream broker or in-process log."""
+        if self._stream_broker is not None:
+            stream_id = task_id if task_id is not None else "*"
+            replay: Literal["live", "cursor", "retained"] = "cursor" if last_event_id else "retained"
+            return self._stream_broker.attach(
+                stream_id,
+                owner_id=owner_id,
+                replay=replay,
+                cursor=last_event_id,
+            )
+        return self._local_sse_stream(task_id, last_event_id=last_event_id)
+
+    async def attach_sse_async(
+        self,
+        task_id: str | None = None,
+        *,
+        last_event_id: str = "",
+        owner_id: str | None = None,
+    ) -> "StreamBody":
+        """Asynchronously attach an SSE stream, honoring shared-log replay on ``HubStreamBroker``."""
+        broker = self._stream_broker
+        if broker is not None:
+            stream_id = task_id if task_id is not None else "*"
+            replay: Literal["live", "cursor", "retained"] = "cursor" if last_event_id else "retained"
+            attach_async = getattr(broker, "attach_async", None)
+            if callable(attach_async):
+                return await cast(
+                    "Awaitable[StreamBody]",
+                    attach_async(
+                        stream_id,
+                        owner_id=owner_id,
+                        replay=replay,
+                        cursor=last_event_id,
+                    ),
+                )
+            return broker.attach(
+                stream_id,
+                owner_id=owner_id,
+                replay=replay,
+                cursor=last_event_id,
+            )
+        return self._local_sse_stream(task_id, last_event_id=last_event_id)
+
     async def aclose(self) -> None:
         """Flush buffered persisted events and signal all active subscribers to terminate."""
         try:
@@ -638,6 +704,36 @@ class QueueEventLog:
             if filter_event_type is not None and event.event_type != filter_event_type:
                 continue
             _enqueue_subscriber_item(sub_queue, event)
+
+    def _publish_to_stream_broker(self, event: QueueEvent) -> None:
+        broker = self._stream_broker
+        if broker is None:
+            return
+        sse_mod = ensure_module("vertebra.agent.core.sse")
+        event_id = str(event.sequence) if event.sequence > 0 else event.event_id
+        frame = sse_mod.SseFrame(
+            id=event_id,
+            event=event.event_type,
+            data=encode_json_bytes(event),
+        )
+        terminal = event.event_type in _TERMINAL_EVENT_TYPES
+        broker.publish(event.task_id, frame, terminal=terminal)
+        broker.publish("*", frame, terminal=False)
+
+    async def _local_sse_stream(
+        self,
+        task_id: str | None,
+        *,
+        last_event_id: str,
+    ) -> "AsyncIterator[bytes]":
+        after_sequence = int(last_event_id) if last_event_id.isdigit() else None
+        async for evt in self.stream_events(
+            task_id,
+            after_sequence=after_sequence,
+            replay=True,
+            stop_on_terminal=task_id is not None,
+        ):
+            yield format_sse_event(evt)
 
 
 def get_current_task_context() -> TaskExecutionContext | None:

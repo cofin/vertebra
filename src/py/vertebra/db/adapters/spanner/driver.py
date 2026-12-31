@@ -1139,7 +1139,7 @@ class SyncSpannerDriver(
         data_boost_enabled: bool = True,
         staleness: StalenessBound | None = None,
     ) -> dict[str, Any]:
-        """Export a Spanner table or query to `ObjectStoreBackend` via zero-copy `ArrowCursor`."""
+        """Export a Spanner table or query to `SQLSpecObjectStoreBackend` via zero-copy `ArrowCursor`."""
         target_store, target_uri = self._resolve_export_target(store_or_uri, destination_uri, store)
         cursor = self.select_to_arrow(
             sql_or_table,
@@ -1166,7 +1166,7 @@ class SyncSpannerDriver(
         format: Literal["parquet", "arrow", "csv", "json", "jsonl"] = "parquet",
         upsert: bool = True,
     ) -> int:
-        """Load Parquet, Arrow IPC, CSV, or JSONL files from `ObjectStoreBackend` into `table`."""
+        """Load Parquet, Arrow IPC, CSV, or JSONL files from `SQLSpecObjectStoreBackend` into `table`."""
         target_store, uris = self._resolve_load_uris(store_or_uris, source_uris, store)
         total = 0
         for uri in uris:
@@ -2125,7 +2125,7 @@ class AsyncSpannerDriver(
         data_boost_enabled: bool = True,
         staleness: StalenessBound | None = None,
     ) -> dict[str, Any]:
-        """Export a Spanner table or query asynchronously to `ObjectStoreBackend`."""
+        """Export a Spanner table or query asynchronously to `SQLSpecObjectStoreBackend`."""
         target_store, target_uri = self._resolve_export_target(store_or_uri, destination_uri, store)
         cursor = await self.select_to_arrow(
             sql_or_table,
@@ -2152,7 +2152,7 @@ class AsyncSpannerDriver(
         format: Literal["parquet", "arrow", "csv", "json", "jsonl"] = "parquet",
         upsert: bool = True,
     ) -> int:
-        """Load Parquet, Arrow IPC, CSV, or JSONL files asynchronously from `ObjectStoreBackend`."""
+        """Load Parquet, Arrow IPC, CSV, or JSONL files asynchronously from `SQLSpecObjectStoreBackend`."""
         target_store, uris = self._resolve_load_uris(store_or_uris, source_uris, store)
         total = 0
         for uri in uris:

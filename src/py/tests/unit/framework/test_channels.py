@@ -559,3 +559,73 @@ async def test_channel_bus_cross_thread_close_subscriber_and_publish_are_safe() 
                 await asyncio.wait_for(stream.aclose(), timeout=5.0)
         finally:
             await asyncio.wait_for(bus.on_shutdown(), timeout=5.0)
+
+
+async def test_channels_plugin_starts_and_stops_notification_and_change_pumps() -> None:
+    """ChannelsPlugin registers startup and shutdown hooks that run and cancel configured pump tasks."""
+    notif_queue: asyncio.Queue[NotificationEvent] = asyncio.Queue()
+    change_queue: asyncio.Queue[ChangeEvent] = asyncio.Queue()
+
+    class _LiveNotificationSource:
+        async def subscribe(self, channel: str) -> None:
+            _ = channel
+
+        async def unsubscribe(self, channel: str) -> None:
+            _ = channel
+
+        async def publish(self, channel: str, payload: bytes) -> None:
+            await notif_queue.put(NotificationEvent(channel=channel, payload=payload))
+
+        async def listen(self) -> AsyncIterator[NotificationEvent]:
+            while True:
+                yield await notif_queue.get()
+
+    class _LiveChangeSource:
+        async def stream(self) -> AsyncIterator[ChangeEvent]:
+            while True:
+                yield await change_queue.get()
+
+    notif_source = _LiveNotificationSource()
+    change_source = _LiveChangeSource()
+    bus = ChannelBus(
+        notification_source=cast("Any", notif_source),
+        change_source=cast("Any", change_source),
+        history=4,
+    )
+    plugin = ChannelsPlugin(bus, channels=["orders"])
+    app = Vertebra(plugins=[plugin])
+
+    await app.startup()
+    try:
+        assert len(bus._pump_tasks) == 2
+        stream = bus.stream_events()
+        next_item = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        await notif_source.publish("orders", b"from-notif")
+        assert await asyncio.wait_for(next_item, timeout=2.0) == ("orders", b"from-notif")
+        await stream.aclose()
+    finally:
+        await app.shutdown()
+    assert bus._pump_tasks == []
+
+
+async def test_channel_bus_native_pubsub_offload_forwards_published_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ChannelBus(native_pubsub=True) forwards local publications to native pubsub_publish."""
+    import vertebra.server.channels as server_channels_mod
+
+    forwarded: list[tuple[str, bytes]] = []
+    monkeypatch.setattr(
+        server_channels_mod,
+        "_NATIVE_PUBSUB_PUBLISH",
+        lambda topic, data, _key=None: forwarded.append((topic, bytes(data))),
+    )
+
+    bus = ChannelBus(native_pubsub=True, pubsub_topic_prefix="live:")
+    await bus.on_startup()
+    await bus.subscribe(["orders"])
+    await bus.publish(b"payload", ["orders"])
+    await bus.on_shutdown()
+
+    assert forwarded == [("live:orders", b"payload")]

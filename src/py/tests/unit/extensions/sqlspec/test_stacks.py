@@ -1032,7 +1032,7 @@ class _RecordingAsyncMigrationDriver(AsyncDriverAdapterBase):
     ],
 )
 async def test_postgres_and_oracle_reconcile_roundtrip_sync_and_async(engine: str, is_async: bool) -> None:
-    """Verify reconcile() and downgrade()/down() round-trips across Litestar and Events."""
+    """Verify reconcile() and downgrade() round-trips across Litestar and Events."""
     reconciler = postgres_reconcile if engine == "postgres" else oracle_reconcile
 
     def _make_cfg(ext_cfg: dict[str, Any]) -> Any:
@@ -1106,7 +1106,7 @@ async def test_postgres_and_oracle_reconcile_roundtrip_sync_and_async(engine: st
     await _run(reconciler.reconcile, MigrationContext(config=ls_cfg, driver=ls_noop_driver))
     assert ls_noop_driver.scripts == []
 
-    await _run(reconciler.down, MigrationContext(config=ls_cfg, driver=ls_driver))
+    await _run(reconciler.downgrade, MigrationContext(config=ls_cfg, driver=ls_driver))
     assert any("DROP INDEX" in stmt for stmt in ls_driver.scripts)
     assert any("DROP TABLE" in stmt and "custom_sessions" in stmt for stmt in ls_driver.scripts)
 

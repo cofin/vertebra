@@ -69,7 +69,7 @@ def _isolate_third_party_duckdb_alembic_impl(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
-    """Verify +vtb dialect registration, DBAPI cursor, and Alembic 1.18+ DefaultImpl integrations."""
+    """Verify +vertebra dialect registration, DBAPI cursor, and Alembic 1.18+ DefaultImpl integrations."""
     assert DefaultImpl.get_by_dialect(cast("Any", SyncPostgreSQLDialect)()).__name__ == "PostgresqlImpl"
     assert DefaultImpl.get_by_dialect(SyncSQLiteDialect()).__name__ == "SQLiteImpl"
     assert DefaultImpl.get_by_dialect(SyncOracleDialect()).__name__ == "OracleImpl"
@@ -77,7 +77,7 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
     assert DefaultImpl.get_by_dialect(cast("Any", SyncMSSQLDialect)()).__name__ == "MSSQLImpl"
 
     dbapi = SyncDBAPIModule()
-    conn = dbapi.connect("sqlite+vtb:///:memory:")
+    conn = dbapi.connect("sqlite+vertebra:///:memory:")
     cur = conn.cursor()
     cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
     cur.execute("INSERT INTO t (id, val) VALUES (?, ?)", (10, "ten"))
@@ -103,10 +103,10 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
 
     view_op = CreateViewOp("active_users_v", "SELECT id FROM users WHERE active = 1", or_replace=True)
     assert (
-        view_op.to_sql("postgresql+vtb")
+        view_op.to_sql("postgresql+vertebra")
         == "CREATE OR REPLACE VIEW active_users_v AS SELECT id FROM users WHERE active = 1"
     )
-    assert view_op.reverse().to_sql("postgresql+vtb") == "DROP VIEW IF EXISTS active_users_v"
+    assert view_op.reverse().to_sql("postgresql+vertebra") == "DROP VIEW IF EXISTS active_users_v"
 
     pg_cfg = PostgreSQLConfig(
         dsn="postgresql://u:p@pgbouncer:6432/app",
@@ -121,19 +121,19 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
         column_name="embedding",
         metric="cosine",
     )
-    assert vec_op.to_sql("oracle+vtb") == (
+    assert vec_op.to_sql("oracle+vertebra") == (
         "CREATE VECTOR INDEX idx_items_vec ON items (embedding) ORGANIZATION INMEMORY NEIGHBOR GRAPH DISTANCE COSINE"
     )
-    assert vec_op.to_sql("postgresql+vtb") == (
+    assert vec_op.to_sql("postgresql+vertebra") == (
         "CREATE INDEX idx_items_vec ON items USING hnsw (embedding vector_cosine_ops)"
     )
 
     drop_op = vec_op.reverse()
     assert isinstance(drop_op, DropVectorIndexOp)
-    assert drop_op.to_sql("oracle+vtb") == "DROP INDEX idx_items_vec"
-    assert drop_op.to_sql("postgresql+vtb") == "DROP INDEX IF EXISTS idx_items_vec"
+    assert drop_op.to_sql("oracle+vertebra") == "DROP INDEX idx_items_vec"
+    assert drop_op.to_sql("postgresql+vertebra") == "DROP INDEX IF EXISTS idx_items_vec"
 
-    engine = create_engine("sqlite+vtb:///:memory:")
+    engine = create_engine("sqlite+vertebra:///:memory:")
     with engine.begin() as sa_conn:
         sa_conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, active INTEGER)"))
         mc = AlembicMigrationContext.configure(sa_conn)
@@ -145,7 +145,7 @@ def test_sqlalchemy_dialects_dbapi_and_alembic_integration() -> None:
 
 def test_alembic_column_comparator_real_produce_migrations() -> None:
     """Verify Alembic produce_migrations invokes 7-arg column comparator for matching and mismatched schemas."""
-    engine = create_engine("sqlite+vtb:///:memory:")
+    engine = create_engine("sqlite+vertebra:///:memory:")
     base_meta = MetaData()
     Table(
         "docs",
@@ -179,7 +179,7 @@ def test_alembic_column_comparator_real_produce_migrations() -> None:
 
 def test_alembic_operations_and_render_python_code() -> None:
     """Verify MigrateOperation subclasses execute via Operations and render op.* Python code."""
-    engine = create_engine("sqlite+vtb:///:memory:")
+    engine = create_engine("sqlite+vertebra:///:memory:")
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)"))
         mc = AlembicMigrationContext.configure(conn)

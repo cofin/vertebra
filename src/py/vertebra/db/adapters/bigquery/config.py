@@ -315,13 +315,9 @@ _ACCEPTED_BIGQUERY_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "bigquery",
         "bq",
-        "bigquery+vtb",
         "bigquery+vertebra",
-        "bigquery+vtb_async",
         "bigquery+vertebra_async",
-        "bq+vtb",
         "bq+vertebra",
-        "bq+vtb_async",
         "bq+vertebra_async",
     }
 )

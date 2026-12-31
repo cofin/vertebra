@@ -291,6 +291,9 @@ class VertebraExtensionGroup(VertebraGroup):
                         if cloned_groups.get(cmd_name) is not scoped_cmd:
                             merged = copy.copy(cmd)
                             merged.commands = {**scoped_cmd.commands, **cmd.commands}
+                            merge_state = getattr(merged, "_merge_state_from", None)
+                            if callable(merge_state):
+                                merge_state(scoped_cmd)
                             app_group.commands[cmd_name] = merged
                             cloned_groups[cmd_name] = merged
                             return merged
@@ -476,13 +479,12 @@ def register_app_cli_plugins(cli_group: click.Group, app: Any) -> list[str]:
     for plugin in integration._collect_app_plugins(app):
         if _is_plugin_tracked(plugin, weak_set, fallback):
             continue
-        handled = _register_builtin_app_cli_plugin(cli_group, plugin)
         hook = getattr(plugin, "on_cli_init", None)
         if callable(hook):
             _track_plugin(plugin, weak_set, fallback)
             hook(cli_group)
             activated.append(type(plugin).__name__)
-        elif handled:
+        elif _register_builtin_app_cli_plugin(cli_group, plugin):
             _track_plugin(plugin, weak_set, fallback)
             activated.append(type(plugin).__name__)
     return activated

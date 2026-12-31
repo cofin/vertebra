@@ -7,7 +7,6 @@ from sqlspec.extensions.litestar.store import BaseSQLSpecStore, CompanionIndex
 from sqlspec.migrations.schema import SchemaTarget
 
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
-    escape_oracle_literal,
     is_oracle_table_missing,
     oracle_ensure_utc,
     oracle_index_name,
@@ -16,6 +15,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     validate_oracle_table_name,
 )
+from vertebra.extensions.sqlspec.driver.helpers import escape_sql_literal
 from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = ("OracleLitestarStore",)
@@ -80,7 +80,7 @@ class OracleLitestarStore(AdapterLitestarStore):
     def _companion_index(self) -> CompanionIndex:
         schema_name, bare_table = self._split_table_name()
         idx_name = oracle_index_name("idx", self._table_name, "exp")
-        create_idx_sql = escape_oracle_literal(f"CREATE INDEX {idx_name} ON {self._table_ref_cached} (expires_at)")
+        create_idx_sql = escape_sql_literal(f"CREATE INDEX {idx_name} ON {self._table_ref_cached} (expires_at)")
         ddl = (
             "BEGIN\n"
             f"    EXECUTE IMMEDIATE '{create_idx_sql}';\n"
@@ -94,7 +94,7 @@ class OracleLitestarStore(AdapterLitestarStore):
         ext = getattr(self._config, "extension_config", None) or {}
         litestar_cfg = ext.get("litestar", {}) if isinstance(ext, dict) else {}
         feature_clause = oracle_table_feature_clause(litestar_cfg)
-        create_table_sql = escape_oracle_literal(
+        create_table_sql = escape_sql_literal(
             f"CREATE TABLE {self._table_ref_cached} ("
             "session_id VARCHAR2(128) PRIMARY KEY, "
             "data BLOB NOT NULL, "
@@ -113,8 +113,8 @@ class OracleLitestarStore(AdapterLitestarStore):
         )
 
     def _drop_table_sql(self) -> list[str]:
-        table_ref = escape_oracle_literal(self._table_ref_cached)
-        idx_name = escape_oracle_literal(oracle_index_name("idx", self._table_name, "exp"))
+        table_ref = escape_sql_literal(self._table_ref_cached)
+        idx_name = escape_sql_literal(oracle_index_name("idx", self._table_name, "exp"))
         return [
             (
                 "BEGIN\n"

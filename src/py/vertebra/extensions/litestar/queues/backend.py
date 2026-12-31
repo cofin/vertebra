@@ -25,8 +25,8 @@ from vertebra.di import (
     DIRegistrationError,
     DIRegistry,
     MissingProviderError,
-    inspect_callable_bindings,
 )
+from vertebra.di.core import inspect_callable_bindings
 from vertebra.extensions.litestar.queues._records import (
     build_task_record,
     dispatch_repair_sort_key,
@@ -83,7 +83,8 @@ if TYPE_CHECKING:
 
     from litestar_queues.config import QueueConfig
 
-    from vertebra.di import DependencyBinding, DependencyKey
+    from vertebra.di import DependencyKey
+    from vertebra.di.core import DependencyBinding
     from vertebra.extensions.litestar.queues.shm_backend import (
         SharedExecutionBackend,
         SharedQueueBackend,
@@ -724,24 +725,25 @@ class StoreQueueBackend(BaseQueueBackend):
     async def expire_overdue(self, *, limit: int | None = None) -> list[QueuedTaskRecord]:
         """Transition overdue pending or scheduled records to expired."""
         now_ms = current_time_ms()
-        ready_entries = await self._store.list_entries(queue=None, status="ready", limit=max(limit or 1000, 1000))
-        overdue = sorted(
-            (e for e in ready_entries if e.expires_at_ms is not None and e.expires_at_ms <= now_ms),
-            key=lambda e: (e.expires_at_ms or 0, e.job_id),
-        )
+        initial_limit = limit if limit is not None else 1000
+        ready_entries = await self._list_all_store_entries(None, store_status="ready", initial_limit=initial_limit)
+        overdue_ids = {e.job_id for e in ready_entries if e.expires_at_ms is not None and e.expires_at_ms <= now_ms}
+        if not overdue_ids:
+            return []
         if await self._store.expire_overdue(now_ms=now_ms, limit=limit) <= 0:
             return []
-        expired_records: list[QueuedTaskRecord] = []
-        for candidate in overdue:
-            if limit is not None and len(expired_records) >= limit:
-                break
-            updated = await self._store.get_entry(candidate.job_id)
-            if updated is None:
-                continue
-            updated_status = await self._get_entry_status(candidate.job_id)
-            if updated_status == "expired" or (updated_status is None and updated.completed_at_ms is not None):
-                expired_records.append(_entry_to_record(updated, store_status="expired"))
-        return expired_records
+        expired_entries = await self._list_all_store_entries(
+            None,
+            store_status="expired",
+            initial_limit=max(len(overdue_ids), initial_limit),
+        )
+        matched = sorted(
+            (e for e in expired_entries if e.job_id in overdue_ids),
+            key=lambda e: (e.expires_at_ms or 0, e.job_id),
+        )
+        if limit is not None:
+            matched = matched[:limit]
+        return [_entry_to_record(entry, store_status="expired") for entry in matched]
 
     async def cleanup_terminal(self, before: datetime, *, limit: int | None = None) -> int:
         """Clean up terminal queue records older than before."""

@@ -402,7 +402,7 @@ def test_mysql_get_database_version_rejects_malformed_output(bad_row: tuple[Any,
 
 
 def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> None:
-    """Verify Django, SQLSpec, and SQLAlchemy (+vtb) share the same native driver pool, Cloud Dialer, and LeaseBroker."""
+    """Verify Django, SQLSpec, and SQLAlchemy (+vertebra) share the same native driver pool, Cloud Dialer, and LeaseBroker."""
     alloy_uri = "projects/p/locations/us-central1/clusters/c/instances/i"
     dj_pg = PostgresDatabaseWrapper(
         {
@@ -425,7 +425,7 @@ def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> N
         alloydb_instance_uri=alloy_uri,
     )
     sa_pg = SyncDBAPIConnection(
-        f"postgresql+vtb://postgres@10.0.0.5:6432/appdb?pgbouncer=true&pooler_mode=transaction&alloydb_instance_uri={alloy_uri}"
+        f"postgresql+vertebra://postgres@10.0.0.5:6432/appdb?pgbouncer=true&pooler_mode=transaction&alloydb_instance_uri={alloy_uri}"
     )
 
     assert dj_pg.native_driver is sqlspec_pg.create_driver().native_driver
@@ -438,7 +438,7 @@ def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> N
     db_file = tmp_path / "shared_cross_fw.db"
     dj_sqlite = SQLiteDatabaseWrapper({"NAME": str(db_file)})
     sqlspec_sqlite = SQLiteSyncConfig(path=str(db_file))
-    sa_sqlite = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}")
+    sa_sqlite = SyncDBAPIConnection(f"sqlite+vertebra:///{db_file}")
 
     assert dj_sqlite.native_driver is sqlspec_sqlite.create_driver().native_driver
     assert dj_sqlite.native_driver is sa_sqlite.driver
@@ -451,7 +451,7 @@ def test_cross_framework_shared_native_pool_and_lease_broker(tmp_path: Any) -> N
         }
     )
     isolated_sqlspec = SQLiteSyncConfig(path=str(db_file), share_pool=False)
-    isolated_sa = SyncDBAPIConnection(f"sqlite+vtb:///{db_file}", share_pool=False)
+    isolated_sa = SyncDBAPIConnection(f"sqlite+vertebra:///{db_file}", share_pool=False)
 
     assert isolated_dj.native_driver is not dj_sqlite.native_driver
     assert isolated_dj.broker is not DatabaseRegistry.default_broker()

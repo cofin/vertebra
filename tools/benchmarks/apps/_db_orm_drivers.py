@@ -1,7 +1,7 @@
 """SQLSpec and Advanced Alchemy ``WorldDriver`` implementations for benchmark apps.
 
-Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vtb`` /
-``+vtb_async`` dialects with ``SyncBrokerPool`` / ``AsyncBrokerPool``) and ``upstream``
+Supports both ``vertebra`` (Vertebra SQLSpec adapters and SQLAlchemy ``+vertebra`` /
+``+vertebra_async`` dialects with ``SyncBrokerPool`` / ``AsyncBrokerPool``) and ``upstream``
 (upstream ``sqlspec`` and vanilla SQLAlchemy) flavors across SQLite and PostgreSQL.
 """
 
@@ -103,7 +103,7 @@ def rewrite_sqlalchemy_url(
     if norm_backend == "sqlite":
         target = normalize_sqlite_target(dsn)
         if norm_flavor == "vertebra":
-            scheme = "sqlite+vtb_async" if is_async else "sqlite+vtb"
+            scheme = "sqlite+vertebra_async" if is_async else "sqlite+vertebra"
         else:
             scheme = "sqlite+aiosqlite" if is_async else "sqlite"
         if target == ":memory:":
@@ -116,7 +116,7 @@ def rewrite_sqlalchemy_url(
             cleaned = strip_shm_broker_dsn(cleaned)
         _, remainder = cleaned.split("://", 1) if "://" in cleaned else ("postgresql", cleaned)
         if norm_flavor == "vertebra":
-            scheme = "postgresql+vtb_async" if is_async else "postgresql+vtb"
+            scheme = "postgresql+vertebra_async" if is_async else "postgresql+vertebra"
         elif norm_flavor == "upstream_psycopg":
             scheme = "postgresql+psycopg"
         else:
@@ -826,7 +826,7 @@ _SA_INSERT_ITEMS_SQL = (
 
 
 class AdvancedAlchemyWorldDriver:
-    """Advanced Alchemy ``WorldDriver`` supporting Vertebra ``+vtb``/``+vtb_async`` and vanilla SQLAlchemy."""
+    """Advanced Alchemy ``WorldDriver`` supporting Vertebra ``+vertebra``/``+vertebra_async`` and vanilla SQLAlchemy."""
 
     def __init__(self, config: DataBackendConfig, *, pool_size: int) -> None:
         aa_types = _get_aa_types()

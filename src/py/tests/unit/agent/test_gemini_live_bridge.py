@@ -12,7 +12,7 @@ import pytest
 
 import vertebra.agent.live as live_pkg
 import vertebra.agent.live.gemini as gemini_mod
-from vertebra import Vertebra, WebSocketDisconnect
+from vertebra import Vertebra
 from vertebra.agent.agents import Agent
 from vertebra.agent.confirmation import AsyncConfirmationGate, CacheConfirmationStore, ConfirmationTicket
 from vertebra.agent.core.context import AgentContext, CallerIdentity
@@ -27,6 +27,7 @@ from vertebra.agent.live.gemini import (
 )
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.runtime import AgentRuntime
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenService,

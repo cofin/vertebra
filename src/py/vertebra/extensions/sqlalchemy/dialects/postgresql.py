@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for PostgreSQL (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for PostgreSQL (+vertebra)."""
 
 from typing import Any
 
@@ -54,7 +54,7 @@ _PG_COLSPECS: dict[type[Any], type[Any]] = {
 
 
 class _PostgreSQLDialectMixin:
-    """Shared SQLAlchemy 2.1 dialect behavior for PostgreSQL (+vtb / +vtb_async)."""
+    """Shared SQLAlchemy 2.1 dialect behavior for PostgreSQL (+vertebra / +vertebra_async)."""
 
     supports_statement_cache = True
     default_paramstyle = "numeric_dollar"
@@ -108,17 +108,17 @@ class _PostgreSQLDialectMixin:
 
 
 class SyncPostgreSQLDialect(_PostgreSQLDialectMixin, SyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 synchronous dialect for PostgreSQL (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for PostgreSQL (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     colspecs = _PG_COLSPECS
 
 
 class AsyncPostgreSQLDialect(_PostgreSQLDialectMixin, AsyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for PostgreSQL (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for PostgreSQL (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     colspecs = _PG_COLSPECS

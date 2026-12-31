@@ -12,23 +12,15 @@ from sqlspec.adapters.aiosqlite import AiosqliteConfig
 
 import vertebra
 import vertebra.framework as framework_mod
-from vertebra import (
-    NamedDependency,
-    ServerSideSessionConfig,
-    Session,
-    SessionPlugin,
-    TypeDependency,
-    Vertebra,
-    get,
-    post,
-)
+from vertebra import NamedDependency, Vertebra, get, post
 from vertebra._vertebra import Request, Response
+from vertebra.di import TypeDependency
 from vertebra.extensions.sqlalchemy.store import SQLAlchemyStore
 from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.middleware import MiddlewareProtocol
 from vertebra.framework.security import AuthSession, KVSessionStore
 from vertebra.framework.security.sessions import MemorySessionStore, _decode_auth_session
-from vertebra.framework.sessions import ServerSideSessionMiddleware
+from vertebra.framework.sessions import ServerSideSessionConfig, ServerSideSessionMiddleware, Session, SessionPlugin
 from vertebra.framework.stores import KeyValueStoreProtocol, MemoryStore, NamespacedStore, StoresPlugin
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
@@ -125,7 +117,7 @@ def _build_session_app(
     @post("/regenerate")
     async def regenerate(session: TypeDependency[Session]) -> dict[str, Any]:
         old_sid = session.session_id
-        session.regenerate()
+        session.rotate_id()
         return {"old_sid": old_sid, "rotated": session.rotated}
 
     @post("/logout")
@@ -182,15 +174,14 @@ def _build_session_app(
 
 
 def test_lazy_exports_identity() -> None:
-    """Verify Session exports resolve identically across vertebra, vertebra.framework, and sessions."""
-    assert vertebra.Session is Session
-    assert vertebra.ServerSideSessionConfig is ServerSideSessionConfig
-    assert vertebra.SessionPlugin is SessionPlugin
-    assert framework_mod.Session is Session
-    assert framework_mod.ServerSideSessionConfig is ServerSideSessionConfig
-    assert framework_mod.ServerSideSessionMiddleware is ServerSideSessionMiddleware
-    assert framework_mod.SessionPlugin is SessionPlugin
+    """Verify Session exports live on vertebra.framework.sessions and are not re-exported at root."""
     assert framework_mod.sessions.Session is Session
+    assert framework_mod.sessions.ServerSideSessionConfig is ServerSideSessionConfig
+    assert framework_mod.sessions.ServerSideSessionMiddleware is ServerSideSessionMiddleware
+    assert framework_mod.sessions.SessionPlugin is SessionPlugin
+    for removed in ("Session", "ServerSideSessionConfig", "ServerSideSessionMiddleware", "SessionPlugin"):
+        assert not hasattr(vertebra, removed)
+        assert not hasattr(framework_mod, removed)
 
 
 def test_session_mutable_mapping_and_state_flags() -> None:
@@ -232,8 +223,12 @@ def test_session_mutable_mapping_and_state_flags() -> None:
     session.rotate_id()
     assert (session.modified, session.cleared, session.rotated) == (True, False, True)
 
+    assert "sid-1" not in repr(session)
+    assert "'<redacted>'" in repr(session)
+    assert not hasattr(Session, "regenerate")
+
     other = Session({"k": "v"})
-    other.regenerate()
+    other.rotate_id()
     assert (other.modified, other.rotated) == (True, True)
     other.modified = False
     assert (other.modified, other.rotated) == (False, True)
@@ -245,7 +240,7 @@ def test_server_side_session_config_validation() -> None:
     with pytest.raises(TypeError):
         cast("Any", ServerSideSessionConfig)()
 
-    bytes_cfg = ServerSideSessionConfig(secret=b"raw-secret-bytes")
+    bytes_cfg = ServerSideSessionConfig(secret=b"raw-secret-bytes-at-least-32-len")
     assert bytes_cfg.effective_cookie_name == "__Host-session"
     assert bytes_cfg.max_age == 14 * 24 * 3600
     assert bytes_cfg.renew_on_access is True

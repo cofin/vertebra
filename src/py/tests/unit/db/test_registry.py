@@ -5,6 +5,7 @@ import gc
 import importlib
 import multiprocessing as mp
 import os
+import subprocess
 import sys
 import threading
 import weakref
@@ -46,6 +47,7 @@ from vertebra.db.adapters.spanner import (
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.adapters.sybase import SybaseConfig
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver, ValkeyConfig
+from vertebra.db.cloud import gcp as gcp_mod
 from vertebra.db.registry import BROKER_NAME_ENV, SCHEME_REGISTRY, DatabaseRegistry
 from vertebra.extensions.broker import BrokerConfig, BrokerHost
 from vertebra.extensions.sqlspec.driver.config import AdapterLifecycleMixin
@@ -57,7 +59,7 @@ from vertebra.typing import reset_dependency_cache
     [
         ("postgresql://localhost:5432/appdb", PostgreSQLConfig),
         ("postgres://localhost:5432/appdb", PostgreSQLConfig),
-        ("postgresql+vtb://localhost:5432/appdb", PostgreSQLConfig),
+        ("postgresql+vertebra://localhost:5432/appdb", PostgreSQLConfig),
         ("mysql://localhost:3306/appdb", MySQLConfig),
         ("mariadb://localhost:3306/appdb", MySQLConfig),
         ("sqlite:///tmp.db", SQLiteConfig),
@@ -69,9 +71,9 @@ from vertebra.typing import reset_dependency_cache
         ("duckdb:///tmp.duckdb", DuckDBConfig),
         ("bigquery://proj/ds", BigQueryConfig),
         ("bq://proj/ds", BigQueryConfig),
-        ("bigquery+vtb://proj/ds", BigQueryConfig),
+        ("bigquery+vertebra://proj/ds", BigQueryConfig),
         ("databricks://tok@adb-1.azuredatabricks.net/main/default?http_path=/sql/1.0/warehouses/wh1", DatabricksConfig),
-        ("databricks+vtb://tok@adb-1.azuredatabricks.net?warehouse_id=wh1", DatabricksConfig),
+        ("databricks+vertebra://tok@adb-1.azuredatabricks.net?warehouse_id=wh1", DatabricksConfig),
         ("mongodb://localhost:27017/appdb", MongoDBConfig),
         ("mongodb+srv://cluster0.example.mongodb.net/appdb", MongoDBConfig),
         ("db2://db2inst1:secret@localhost:50000/testdb", DB2Config),
@@ -80,7 +82,7 @@ from vertebra.typing import reset_dependency_cache
         ("spangres://projects/p/instances/i/databases/d", SpannerConfig),
         ("spanner+googlesql://projects/p/instances/i/databases/d", SpannerConfig),
         ("spanner+spangres://projects/p/instances/i/databases/d", SpannerConfig),
-        ("spanner+vtb://projects/p/instances/i/databases/d", SpannerConfig),
+        ("spanner+vertebra://projects/p/instances/i/databases/d", SpannerConfig),
         ("spangres+vertebra://projects/p/instances/i/databases/d", SpannerConfig),
         ("redis://localhost:6379/0", RedisConfig),
         ("rediss://localhost:6379/0", RedisConfig),
@@ -417,7 +419,7 @@ def test_adapter_package_imports(engine: str) -> None:
 def test_database_registry_url_schemes() -> None:
     """Verify URL scheme parsing across PostgreSQL, MySQL, SQLite, Redis, Valkey, Cloud SQL, and AlloyDB."""
     registry = DatabaseRegistry()
-    assert isinstance(registry.register("pg", "postgresql+vtb://u:p@localhost:5432/db"), PostgreSQLConfig)
+    assert isinstance(registry.register("pg", "postgresql+vertebra://u:p@localhost:5432/db"), PostgreSQLConfig)
     assert isinstance(registry.register("valkey", "valkeys://localhost:6379/0"), ValkeyConfig)
     assert isinstance(DatabaseRegistry.parse_url("cloudsql://proj:us-central1:inst"), CloudSQLConfig)
     assert isinstance(
@@ -837,8 +839,8 @@ def test_database_registry_concurrent_get_driver_and_get_dialer_no_deadlock(
         def __init__(self, cfg: CloudSQLConfig) -> None:
             super().__init__(cfg)
 
-    monkeypatch.setattr(registry_mod, "AsyncCloudSQLDialer", _TracingAsyncDialer)
-    monkeypatch.setattr(registry_mod, "SyncCloudSQLDialer", _TracingSyncDialer)
+    monkeypatch.setattr(gcp_mod, "AsyncCloudSQLDialer", _TracingAsyncDialer)
+    monkeypatch.setattr(gcp_mod, "SyncCloudSQLDialer", _TracingSyncDialer)
 
     def _call_get_driver() -> tuple[Any, Any]:
         barrier.wait()
@@ -1018,3 +1020,18 @@ def test_adapter_export_resolution_identity(
     mod = importlib.import_module(target_module)
     exp_mod = importlib.import_module(expected_module)
     assert getattr(mod, symbol_name) is getattr(exp_mod, symbol_name)
+
+
+def test_db_core_modules_defer_optional_heavy_imports() -> None:
+    """Importing dbapi._sync, driver._common, and db.registry does not eagerly load sqlite3, gcp, arrow, schema, or otel."""
+    script = (
+        "import sys; "
+        "import vertebra.db.dbapi._sync; "
+        "import vertebra.db.driver._common; "
+        "import vertebra.db.registry; "
+        "forbidden = ('sqlite3', 'vertebra.db.cloud.gcp', 'vertebra.db.arrow', 'vertebra.utils.schema', 'vertebra.telemetry.otel'); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'eagerly loaded: {loaded}'"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr

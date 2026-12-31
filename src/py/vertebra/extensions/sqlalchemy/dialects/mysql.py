@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for MySQL (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for MySQL (+vertebra)."""
 
 from typing import Any
 
@@ -75,18 +75,18 @@ class _MySQLDialectMixin:
 
 
 class SyncMySQLDialect(_MySQLDialectMixin, SyncDialectMixin, BaseMySQLDialect):
-    """SQLAlchemy 2.1 synchronous dialect for MySQL (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for MySQL (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     default_paramstyle = "qmark"
     paramstyle = "qmark"
 
 
 class AsyncMySQLDialect(_MySQLDialectMixin, AsyncDialectMixin, BaseMySQLDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for MySQL (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for MySQL (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     default_paramstyle = "qmark"

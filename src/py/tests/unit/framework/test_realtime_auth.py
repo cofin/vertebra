@@ -17,17 +17,24 @@ from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStatePlugin,
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
+from vertebra.framework.realtime.channels import ChannelBus, ChannelsPlugin
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode, live_action
+from vertebra.framework.realtime.streams import HubStreamBroker
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security.websocket import (
+    CONNECT_TOKEN_PREFIX,
+    MemoryWebSocketConnectTokenStore,
+    is_valid_connect_token,
+)
+from vertebra.server import channels as server_channels
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.server.protocols.asgi import run_asgi_websocket
 from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.concurrency import MemoryReceiveStream, MemorySendStream, create_memory_channel
-from vertebra.utils.serializers import decode_msgpack
+from vertebra.utils.serializers import decode_msgpack, encode_msgpack_bytes
 
 ORIGIN = "tauri://localhost"
 
@@ -59,10 +66,10 @@ async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
 @pytest.fixture
 def mount() -> LiveStateTicketMount:
     """Build an ASGI fixture with a policy that rechecks the exact tenant and room."""
-    return _document_mount(MemoryRealtimeTicketStore())
+    return _document_mount(MemoryWebSocketConnectTokenStore())
 
 
-def _document_mount(store: MemoryRealtimeTicketStore) -> LiveStateTicketMount:
+def _document_mount(store: MemoryWebSocketConnectTokenStore) -> LiveStateTicketMount:
     room = LiveStateRoom("team:document", Document())
 
     async def resolve(context: SecurityContext, topic: str) -> LiveStateRoom | None:
@@ -99,7 +106,7 @@ async def _open(
         "root_path": "/live",
         "client": ("127.0.0.1", 9000),
         "headers": [*headers, *([(b"origin", origin.encode())] if origin is not None else [])],
-        "subprotocols": [LIVE_STATE_PROTOCOL, *([f"vertebra.ticket.{ticket}"] if ticket else [])],
+        "subprotocols": [LIVE_STATE_PROTOCOL, *([ticket] if ticket else [])],
     }
     incoming.put_nowait(
         {"type": "websocket.receive", "bytes": StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode()}
@@ -140,11 +147,25 @@ async def test_native_origin_preflight_and_protected_ticket_exchange(mount: Live
         )
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert response.headers["access-control-allow-origin"] == ORIGIN
-        ticket = response.json()["ticket"]
+        ticket_wrong_origin = response.json()["ticket"]
+        assert ticket_wrong_origin.startswith(CONNECT_TOKEN_PREFIX)
+        assert is_valid_connect_token(ticket_wrong_origin)
+        assert len(ticket_wrong_origin) == 71
 
-    wrong_origin, _ = await _open(mount, ticket, origin="https://app.test")
+        ticket_wrong_topic = (
+            await http.post(
+                "/ticket", headers={"Origin": ORIGIN, "Authorization": "Bearer verified"}, json={"topic": "document"}
+            )
+        ).json()["ticket"]
+        ticket = (
+            await http.post(
+                "/ticket", headers={"Origin": ORIGIN, "Authorization": "Bearer verified"}, json={"topic": "document"}
+            )
+        ).json()["ticket"]
+
+    wrong_origin, _ = await _open(mount, ticket_wrong_origin, origin="https://app.test")
     assert (wrong_origin.accepted, wrong_origin.status) == (False, 401)
-    wrong_topic, _ = await _open(mount, ticket, path="/another")
+    wrong_topic, _ = await _open(mount, ticket_wrong_topic, path="/another")
     assert (wrong_topic.accepted, wrong_topic.status) == (False, 401)
 
     accepted, frames = await _open(mount, ticket)
@@ -169,7 +190,7 @@ async def test_denied_session_cannot_redeem_and_room_rechecks_authority() -> Non
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=authenticate,
         resolve_room=resolve,
         clock=lambda: now,
@@ -209,7 +230,7 @@ async def test_cookie_and_native_bearer_have_the_same_verified_room_identity() -
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True, allow_credentials=True),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=verify,
         socket_authenticate=verify,
         resolve_room=resolve,
@@ -261,7 +282,7 @@ async def test_policy_revocation_cancels_blocked_actions_and_publications() -> N
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=_authenticate,
         socket_authenticate=_authenticate,
         resolve_room=resolve,
@@ -335,7 +356,7 @@ async def test_recheck_identifies_the_room_by_channel(rechecked_channel: str, st
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=_authenticate,
         socket_authenticate=_authenticate,
         resolve_room=resolve,
@@ -377,7 +398,7 @@ async def test_action_result_is_direct_and_its_delta_arrives_once_through_the_st
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=_authenticate,
         socket_authenticate=_authenticate,
         resolve_room=resolve,
@@ -426,7 +447,7 @@ async def test_authenticate_callback_sees_only_allowed_credentials(
     mount = LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(tauri=True, allow_credentials=allow_credentials),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=verify,
         socket_authenticate=verify,
         resolve_room=resolve,
@@ -476,7 +497,7 @@ async def _post_ticket(mount: LiveStateTicketMount) -> httpx2.Response:
 
 async def test_attached_mount_inserts_grant_through_ingress_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """An ingress-attached mount sends the grant to the ingress store and leaves the Python store empty."""
-    store = MemoryRealtimeTicketStore()
+    store = MemoryWebSocketConnectTokenStore()
     mount = _document_mount(store)
     recorder = _GrantRecorder(True)
     monkeypatch.setattr(realtime_auth, "realtime_grant_put", recorder)
@@ -493,10 +514,10 @@ async def test_attached_mount_inserts_grant_through_ingress_store(monkeypatch: p
     assert session.principal == Principal(subject="editor", tenant_id="team")
     assert expires_at_ms == pytest.approx((before + 30) * 1000, abs=2000)
     assert session_expires_at_ms == int(session.expires_at * 1000)
-    assert (
-        await store.consume(digest, audience="project", mount="/live", origin=ORIGIN, topic="document", now=time.time())
-        is None
+    consumed = await mount.token_service.consume(
+        ticket, route_name=mount._token_route_name("/live", "document"), origin=ORIGIN
     )
+    assert consumed.authorized is False
 
 
 @pytest.mark.parametrize("outcome", [False, RuntimeError, ValueError], ids=["full", "no-store", "too-large"])
@@ -578,7 +599,7 @@ async def test_unbinding_restores_server_sink(monkeypatch: pytest.MonkeyPatch, m
 
 async def test_detach_ingress_returns_tickets_to_store() -> None:
     """A detached mount stores tickets in its Python store and can attach at another prefix."""
-    store = MemoryRealtimeTicketStore()
+    store = MemoryWebSocketConnectTokenStore()
     mount = _document_mount(store)
     sink = _RecordingSink()
     mount._bind_ingress_sink(sink)
@@ -586,12 +607,12 @@ async def test_detach_ingress_returns_tickets_to_store() -> None:
     mount._detach_ingress()
     response = await _post_ticket(mount)
     assert response.status_code == 200
-    digest = hashlib.sha256(response.json()["ticket"].encode("ascii")).digest()
+    ticket = response.json()["ticket"]
     assert sink.grants == []
-    grant = await store.consume(
-        digest, audience="project", mount="/live", origin=ORIGIN, topic="document", now=time.time()
+    grant = await mount.token_service.consume(
+        ticket, route_name=mount._token_route_name("/live", "document"), origin=ORIGIN
     )
-    assert grant is not None
+    assert grant.authorized is True
     mount.attach_ingress("/other")
     assert mount.ingress_config("/other")["path_prefix"] == "/other"
 
@@ -654,3 +675,305 @@ def test_split_headers_joins_repeated_http2_cookie_headers() -> None:
     """Repeated HTTP/2 cookie headers are joined with '; ' instead of overwriting."""
     parsed = realtime_auth._split_headers([("cookie", "a=1"), ("cookie", "b=2"), ("cookie", "c=3")])
     assert parsed.cookie == "a=1; b=2; c=3"
+
+
+async def test_sync_request_replay_and_ping_are_direct_only_with_subscription_stream() -> None:
+    """SYNC_REQUEST(last_sequence) replay and PING/PONG reply directly without broadcasting to the room."""
+    publish_tx: MemorySendStream[bytes]
+    publish_rx: MemoryReceiveStream[bytes]
+    publish_tx, publish_rx = create_memory_channel(16)
+    published_calls: list[bytes] = []
+    forward_to_stream = False
+
+    async def publish_frame(_channel: str, payload: bytes) -> None:
+        published_calls.append(payload)
+        if forward_to_stream:
+            await publish_tx.send(payload)
+
+    state = Document(title="v0")
+    room = LiveStateRoom("team:document", state, publish_frame)
+    state.title = "v1"
+    await room.broadcast_pending()
+    state.title = "v2"
+    await room.broadcast_pending()
+    published_calls.clear()
+    forward_to_stream = True
+
+    async def resolve(_context: SecurityContext, _topic: str) -> LiveStateRoom:
+        return room
+
+    async def updates(_room: LiveStateRoom) -> AsyncIterator[bytes]:
+        async for payload in publish_rx:
+            yield payload
+
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        store=MemoryWebSocketConnectTokenStore(),
+        authenticate=_authenticate,
+        socket_authenticate=_authenticate,
+        resolve_room=resolve,
+        subscribe=updates,
+    )
+    async with asyncio.timeout(10):
+        socket = _Socket(mount, ((b"authorization", b"Bearer verified"),))
+        assert (await socket.handshake).accepted
+        socket.send(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=1))
+        replayed = await socket.receive()
+        assert replayed.opcode == StateOpcode.FIELD_SET
+        assert replayed.sequence == 2
+        assert replayed.value == "v2"
+
+        socket.send(StateDeltaFrame(opcode=StateOpcode.PING, state_id=state.state_id, timestamp_ns=9876))
+        pong = await socket.receive()
+        assert pong.opcode == StateOpcode.PONG
+        assert pong.timestamp_ns == 9876
+        assert pong.sequence == 2
+        assert await socket.finish() == []
+    assert published_calls == []
+
+
+async def test_live_state_plugin_wires_channel_bus_stream_broker_and_shutdown_bridges() -> None:
+    """LiveStatePlugin binds ChannelBus publishing/subscriptions, stream_broker, and shutdown bridge cleanup."""
+    bus = ChannelBus(history=4)
+    broker = HubStreamBroker(namespace="liveplug")
+    state = Document(title="start")
+    room = LiveStateRoom("team:doc", state)
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        authenticate=_authenticate,
+        resolve_room=lambda _ctx, _topic: asyncio.sleep(0, result=room),
+    )
+    plugin = LiveStatePlugin(mount, prefix="/_live", rooms=[room], channel_bus=bus, stream_broker=broker)
+    app = Vertebra(plugins=[plugin])
+
+    assert room.has_publisher is True
+    assert room.stream_broker is broker
+    assert mount._subscribe is not None
+    assert app.state["live_state_stream_broker"] is broker
+
+    await bus.on_startup()
+    try:
+        bridge_task = room.bridge_channel_bus(
+            bus, ["team:updates"], lambda st, msg: setattr(st, "title", msg.data.decode())
+        )
+        await asyncio.sleep(0)
+        await bus.publish(b"bridged", ["team:updates"])
+        for _ in range(50):
+            if state.title == "bridged":
+                break
+            await asyncio.sleep(0.01)
+        assert state.title == "bridged"
+        await app.shutdown()
+        assert bridge_task.done()
+    finally:
+        await bus.on_shutdown()
+
+
+async def test_live_state_plugin_publishes_to_ingress_sink_when_channels_plugin_is_registered() -> None:
+    """LiveStatePlugin with ChannelsPlugin forwards room broadcasts to both ChannelBus and ingress sink."""
+    state = Document(title="v0")
+    room = LiveStateRoom("team:doc", state)
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        authenticate=_authenticate,
+        resolve_room=lambda _ctx, _topic: asyncio.sleep(0, result=room),
+    )
+    channels_plugin = ChannelsPlugin("memory", history=4)
+    live_plugin = LiveStatePlugin(mount, prefix="/_live", rooms=[room])
+    _app = Vertebra(plugins=[channels_plugin, live_plugin])
+
+    sink = _RecordingSink()
+    mount._bind_ingress_sink(sink)
+    mount.attach_ingress("/_live")
+
+    state.title = "v1"
+    published = await room.broadcast_pending()
+    assert len(published) == 1
+    assert await channels_plugin.backend.get_history("team:doc") == published
+    assert sink.publications == [("\x00rt:/_live:team:doc", published[0])]
+
+    session = encode_msgpack_bytes(RealtimeSession(Principal(subject="editor", tenant_id="team"), time.time() + 60))
+    socket = await mount.open_socket(
+        topic="document",
+        origin=ORIGIN,
+        client_ip="127.0.0.1",
+        headers={"origin": ORIGIN},
+        session=session,
+    )
+    assert not isinstance(socket, int)
+    sink.publications.clear()
+    delta = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=Document.compute_field_id("title"),
+        timestamp_ns=time.time_ns() + 1_000_000_000,
+        value="v2",
+    ).encode()
+    direct, publications = await mount.socket_frame(socket, delta)
+    assert direct == []
+    assert publications == []
+    assert len(sink.publications) == 1
+    assert sink.publications[0][0] == "\x00rt:/_live:team:doc"
+    assert StateDeltaFrame.decode(sink.publications[0][1]).value == "v2"
+    mount.close_socket(socket)
+
+
+async def test_live_state_plugin_avoids_double_ingress_publish_when_bus_targets_same_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ChannelBus already forwards to the exact ingress prefix, _publish_via_bus publishes once."""
+    native_calls: list[tuple[str, bytes]] = []
+
+    def fake_pubsub(topic: str, payload: Any, idempotency_key: str | None = None) -> int:
+        native_calls.append((topic, bytes(payload)))
+        return 1
+
+    monkeypatch.setattr(realtime_auth, "pubsub_publish", fake_pubsub)
+    monkeypatch.setattr(server_channels, "pubsub_publish", fake_pubsub)
+
+    bus = ChannelBus(native_pubsub=True, pubsub_topic_prefix="\x00rt:/_live:")
+    state = Document(title="v0")
+    room = LiveStateRoom("team:doc", state)
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        authenticate=_authenticate,
+        resolve_room=lambda _ctx, _topic: asyncio.sleep(0, result=room),
+    )
+    _app = Vertebra(plugins=[LiveStatePlugin(mount, prefix="/_live", rooms=[room], channel_bus=bus)])
+    mount.attach_ingress("/_live")
+
+    state.title = "v1"
+    published = await room.broadcast_pending()
+    assert native_calls == [("\x00rt:/_live:team:doc", published[0])]
+
+
+class _OverflowState(LiveState):
+    """State with a low pending-delta cap and a bulk-delete action triggering _delete_overflow."""
+
+    _max_pending_deltas = 2
+    title: str = "init"
+    secret: str = "classified"
+    a: int
+    b: int
+    c: int
+
+    @live_action
+    def clear_many(self) -> str:
+        """Delete more fields than _max_pending_deltas to trigger a SYNC_RESPONSE resync."""
+        self.delete_field("a")
+        self.delete_field("b")
+        self.delete_field("c")
+        return "cleared"
+
+
+async def test_socket_frame_routes_delete_overflow_sync_response_to_room_and_sync_request_direct() -> None:
+    """Action-triggered _delete_overflow SYNC_RESPONSE broadcasts to the room while SYNC_REQUEST stays direct."""
+    state = _OverflowState(a=1, b=2, c=3)
+    room = LiveStateRoom("team:overflow", state)
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        authenticate=_authenticate,
+        resolve_room=lambda _ctx, _topic: asyncio.sleep(0, result=room),
+    )
+    session = encode_msgpack_bytes(RealtimeSession(Principal(subject="editor", tenant_id="team"), time.time() + 60))
+    socket = await mount.open_socket(
+        topic="overflow",
+        origin=ORIGIN,
+        client_ip="127.0.0.1",
+        headers={"origin": ORIGIN},
+        session=session,
+    )
+    assert not isinstance(socket, int)
+
+    sync_req = StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id).encode()
+    direct_sync, pub_sync = await mount.socket_frame(socket, sync_req)
+    assert [StateDeltaFrame.decode(item).opcode for item in direct_sync] == [StateOpcode.SYNC_RESPONSE]
+    assert pub_sync == []
+
+    noncanonical_sync_req = b"\xdc\x00\x02" + sync_req[1:]
+    direct_nc, pub_nc = await mount.socket_frame(socket, noncanonical_sync_req)
+    assert [StateDeltaFrame.decode(item).opcode for item in direct_nc] == [StateOpcode.SYNC_RESPONSE]
+    assert pub_nc == []
+
+    action_call = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=_OverflowState.compute_field_id("clear_many"),
+        call_id=11,
+        value={},
+    ).encode()
+    direct, publications = await mount.socket_frame(socket, action_call)
+    assert [StateDeltaFrame.decode(item).opcode for item in direct] == [StateOpcode.ACTION_RESULT]
+    assert [StateDeltaFrame.decode(item).opcode for item in publications] == [StateOpcode.SYNC_RESPONSE]
+    assert StateDeltaFrame.decode(publications[0]).value == {"title": "init", "secret": "classified"}
+    mount.close_socket(socket)
+
+
+async def test_socket_frame_projects_delete_overflow_sync_response_per_viewer_without_duplicate() -> None:
+    """Attached projected room publishes redacted _delete_overflow SYNC_RESPONSE per viewer and returns ACTION_RESULT."""
+
+    def project_snap(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+        if principal is not None and "admin" in principal.roles:
+            return snapshot
+        return {**snapshot, "secret": "***"}
+
+    state = _OverflowState(a=1, b=2, c=3)
+    room = LiveStateRoom(
+        "team:projected-overflow",
+        state,
+        project_snapshot=project_snap,
+        viewer_key=lambda p: "admin" if p is not None and "admin" in p.roles else "member",
+    )
+    mount = LiveStateTicketMount(
+        audience="project",
+        origins=WebViewOriginPolicy(tauri=True),
+        authenticate=_authenticate,
+        resolve_room=lambda _ctx, _topic: asyncio.sleep(0, result=room),
+    )
+    sink = _RecordingSink()
+    mount._bind_ingress_sink(sink)
+    mount.attach_ingress("/_live")
+
+    admin_session = encode_msgpack_bytes(
+        RealtimeSession(Principal(subject="adm", tenant_id="team", roles=frozenset({"admin"})), time.time() + 60)
+    )
+    member_session = encode_msgpack_bytes(
+        RealtimeSession(Principal(subject="mem", tenant_id="team", roles=frozenset({"member"})), time.time() + 60)
+    )
+    admin_socket = await mount.open_socket(
+        topic="overflow", origin=ORIGIN, client_ip="127.0.0.1", headers={"origin": ORIGIN}, session=admin_session
+    )
+    member_socket = await mount.open_socket(
+        topic="overflow", origin=ORIGIN, client_ip="127.0.0.1", headers={"origin": ORIGIN}, session=member_session
+    )
+    assert not isinstance(admin_socket, int)
+    assert not isinstance(member_socket, int)
+
+    action_call = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=_OverflowState.compute_field_id("clear_many"),
+        call_id=12,
+        value={},
+    ).encode()
+    direct, publications = await mount.socket_frame(admin_socket, action_call)
+    assert [StateDeltaFrame.decode(item).opcode for item in direct] == [StateOpcode.ACTION_RESULT]
+    assert publications == []
+
+    by_topic = {topic: StateDeltaFrame.decode(payload) for topic, payload in sink.publications}
+    assert set(by_topic) == {
+        "\x00rt:/_live:team:projected-overflow#admin",
+        "\x00rt:/_live:team:projected-overflow#member",
+    }
+    assert by_topic["\x00rt:/_live:team:projected-overflow#admin"].opcode == StateOpcode.SYNC_RESPONSE
+    assert by_topic["\x00rt:/_live:team:projected-overflow#admin"].value == {"title": "init", "secret": "classified"}
+    assert by_topic["\x00rt:/_live:team:projected-overflow#member"].opcode == StateOpcode.SYNC_RESPONSE
+    assert by_topic["\x00rt:/_live:team:projected-overflow#member"].value == {"title": "init", "secret": "***"}
+
+    mount.close_socket(admin_socket)
+    mount.close_socket(member_socket)

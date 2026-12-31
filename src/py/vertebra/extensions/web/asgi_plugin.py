@@ -61,13 +61,13 @@ __all__ = (
     "AsgiExtractedRoute",
     "AsgiRouteCompiler",
     "AsgiRouterTable",
+    "BaseAsgiConfig",
     "BaseAsgiOffloadMiddleware",
-    "BaseAsgiVertebraConfig",
-    "BaseAsgiVertebraPlugin",
+    "BaseAsgiPlugin",
+    "FastAPIConfig",
     "FastAPIRouteCompiler",
-    "FastAPIVertebraConfig",
+    "StarletteConfig",
     "StarletteOffloadMiddleware",
-    "StarletteVertebraConfig",
     "TrackedAsgiSend",
     "VertebraPlugin",
     "enter_asgi_server_lifespan",
@@ -261,7 +261,7 @@ async def _run_lifecycle_hooks(app: Any, attr: str) -> None:
                 await res
 
 
-class BaseAsgiVertebraConfig(msgspec.Struct, frozen=True):
+class BaseAsgiConfig(msgspec.Struct, frozen=True):
     """Shared configuration controlling ASGI Rust accelerations, fastpath bypass, and ecosystem bridges."""
 
     offload_compression: bool = True
@@ -277,13 +277,13 @@ class BaseAsgiVertebraConfig(msgspec.Struct, frozen=True):
     webmcp_config: Any | None = None
 
 
-class StarletteVertebraConfig(BaseAsgiVertebraConfig, frozen=True):
+class StarletteConfig(BaseAsgiConfig, frozen=True):
     """Configuration controlling Starlette Rust accelerations, fastpath dispatch, and ecosystem bridges."""
 
     enable_direct_endpoint_fastpath: bool = True
 
 
-class FastAPIVertebraConfig(BaseAsgiVertebraConfig, frozen=True):
+class FastAPIConfig(BaseAsgiConfig, frozen=True):
     """Configuration controlling FastAPI Rust accelerations, dependency compilation, and docs portal."""
 
     enable_compiled_dependencies: bool = True
@@ -390,7 +390,7 @@ def extract_fastapi_route_entries(app: Any) -> list[AsgiExtractedRoute]:
     return list(extract_fastapi_routes(app).routes.values())
 
 
-class BaseAsgiVertebraPlugin:
+class BaseAsgiPlugin:
     """Shared lifecycle, properties, and bridge attachment helpers for Starlette and FastAPI plugins."""
 
     __slots__ = (
@@ -403,7 +403,7 @@ class BaseAsgiVertebraPlugin:
         "_router_table",
     )
 
-    def __init__(self, config: BaseAsgiVertebraConfig) -> None:
+    def __init__(self, config: BaseAsgiConfig) -> None:
         self._config: Any = config
         self._offload_plan: OffloadPlan | None = None
         self._compiled_routes: dict[int, Any] = {}
@@ -466,7 +466,7 @@ class BaseAsgiVertebraPlugin:
 
 
 @contextlib.contextmanager
-def enter_asgi_server_lifespan(app: Any, *, plugin_cls: type[BaseAsgiVertebraPlugin]) -> "Generator[None]":
+def enter_asgi_server_lifespan(app: Any, *, plugin_cls: type[BaseAsgiPlugin]) -> "Generator[None]":
     """Finalize any registered ASGI ``plugin_cls`` instance on ``app`` before serving requests."""
     state = getattr(app, "state", None)
     plugin = get_state_item(state, "vertebra_plugin")
@@ -666,7 +666,7 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
         await self._next_app(scope, receive, _wrapped_send)
 
 
-class VertebraPlugin(BaseAsgiVertebraPlugin):
+class VertebraPlugin(BaseAsgiPlugin):
     """Starlette plugin enabling Rust middleware offload, matchit route compilation, and C-API fastpath."""
 
     __slots__ = ("_cached_openapi_specs", "_python_middleware_stripped")
@@ -675,9 +675,9 @@ class VertebraPlugin(BaseAsgiVertebraPlugin):
         self,
         app: Any = None,
         *,
-        config: StarletteVertebraConfig | None = None,
+        config: StarletteConfig | None = None,
     ) -> None:
-        super().__init__(config or StarletteVertebraConfig())
+        super().__init__(config or StarletteConfig())
         self._python_middleware_stripped = False
         self._cached_openapi_specs: dict[str, OpenApiOffloadSpec] = {}
         if app is not None:

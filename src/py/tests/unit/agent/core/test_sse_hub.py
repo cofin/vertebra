@@ -15,13 +15,13 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.sse_hub import _FLAG_CLOSE, HubStreamBroker
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.framework.realtime.streams import _FLAG_CLOSE, HubStreamBroker
 
 
 def test_hub_broker_publish_sends_one_frame_per_event() -> None:
     """Each publish crosses the bridge once as a decodable event op on the scoped topic."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="test")
@@ -41,7 +41,7 @@ def test_hub_broker_publish_sends_one_frame_per_event() -> None:
 def test_hub_broker_attach_returns_marker_with_scoped_topic_and_prelude() -> None:
     """``attach`` opens the topic with its owner, then returns a marker carrying every option."""
     from vertebra._vertebra import TopicSubscription
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="test", replay_capacity=64, ttl_seconds=30.0)
@@ -74,7 +74,7 @@ def test_hub_broker_attach_returns_marker_with_scoped_topic_and_prelude() -> Non
 def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
     """A detach notice for the last subscription runs ``on_detach`` once and clears the stream."""
     from vertebra._vertebra import sse_push_detached
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture():
         broker = HubStreamBroker(namespace="reap")
@@ -97,7 +97,7 @@ def test_hub_broker_reap_runs_on_detach_and_updates_active_ids() -> None:
 def test_hub_broker_reattach_reconfigures_topic_for_first_owner() -> None:
     """Every attach re-sends ``configure`` with the first owner, so a dropped topic is re-claimed for it."""
     from vertebra._vertebra import sse_push_detached
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="reclaim")
@@ -115,7 +115,7 @@ def test_hub_broker_reattach_reconfigures_topic_for_first_owner() -> None:
 async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pytest.MonkeyPatch) -> None:
     """A loop timer reaps detach notices while any stream holds an ``on_detach`` callback."""
     from vertebra._vertebra import sse_push_detached
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     monkeypatch.setattr(sse_hub, "_REAP_INTERVAL_SECONDS", 0.01)
     with HubCapture():
@@ -131,7 +131,7 @@ async def test_hub_broker_reap_timer_runs_while_callbacks_exist(monkeypatch: pyt
 
 def test_hub_broker_pull_methods_raise_type_error() -> None:
     """Frames never reach the worker on the hub transport, so the pull methods refuse."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     broker = HubStreamBroker(namespace="pull")
     calls: tuple[Callable[[], object], ...] = (
@@ -148,7 +148,7 @@ def test_hub_broker_pull_methods_raise_type_error() -> None:
 
 def test_hub_broker_close_and_disconnect_send_control_ops() -> None:
     """``disconnect`` ends the topic and ``close_session`` drops it and forgets the registration."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(namespace="ctl")
@@ -173,7 +173,7 @@ def test_resolve_stream_broker_prefers_configured_then_hub_then_cache_then_memor
     monkeypatch: pytest.MonkeyPatch, configured: bool, native: bool, ready: bool, cache: bool, expected: str
 ) -> None:
     """Selection order: a configured broker, the hub on a native mount, a cache broker, then memory."""
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: ready)
     given = SseStreamBroker() if configured else None
@@ -185,7 +185,7 @@ def test_resolve_stream_broker_prefers_configured_then_hub_then_cache_then_memor
 
 def test_scoped_topic_bounds_length_and_namespace() -> None:
     """Topics are ``namespace:stream_id`` and refuse oversize names and namespaces containing ``:``."""
-    from vertebra.agent.core.sse_hub import scoped_topic
+    from vertebra.framework.realtime.streams import scoped_topic
 
     assert scoped_topic("mcp", "abc") == "mcp:abc"
     with pytest.raises(ValueError, match="200"):
@@ -219,7 +219,7 @@ def shared_relay_reset() -> Iterator[None]:
 
 async def test_shared_publish_appends_then_publishes_with_store_sequence(shared_relay_reset: Any) -> None:
     """In shared mode publish does no I/O; the writer appends, then publishes with the store's sequence."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     store = FakeSharedStore()
     with HubCapture() as hub:
@@ -238,7 +238,7 @@ async def test_shared_publish_appends_then_publishes_with_store_sequence(shared_
 
 async def test_shared_publish_without_a_loop_waits_for_the_writer_in_order(shared_relay_reset: Any) -> None:
     """A shared-mode publish from a thread with no loop is buffered and applied in order with store sequences."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     store = FakeSharedStore()
     with HubCapture() as hub:
@@ -257,7 +257,7 @@ async def test_shared_publish_without_a_loop_waits_for_the_writer_in_order(share
 
 async def test_shared_publish_from_another_loop_runs_on_the_owning_loop(shared_relay_reset: Any) -> None:
     """A shared-mode publish from another loop's thread is appended by the writer on the owning loop."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     store = FakeSharedStore()
     with HubCapture() as hub:
@@ -282,7 +282,7 @@ async def test_shared_publish_from_another_loop_runs_on_the_owning_loop(shared_r
 
 async def test_shared_relay_delivers_remote_events_with_the_same_sequence(shared_relay_reset: Any) -> None:
     """An event appended by another ingress reaches this hub through the relay with the store sequence."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+    from vertebra.framework.realtime.streams import HubStreamBroker, _encode_entry, _LogEntry
 
     store = FakeSharedStore()
     prefix = f"r{time.monotonic_ns()}:"
@@ -304,7 +304,7 @@ async def test_shared_relay_delivers_remote_events_with_the_same_sequence(shared
 
 async def test_shared_attach_builds_prelude_and_resume_seq_from_the_log(shared_relay_reset: Any) -> None:
     """A shared attach replays the log after its cursor as prelude and resumes the hub above the log's sequence."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+    from vertebra.framework.realtime.streams import HubStreamBroker, _encode_entry, _LogEntry
 
     store = FakeSharedStore()
     prefix = f"a{time.monotonic_ns()}:"
@@ -320,7 +320,7 @@ async def test_shared_attach_builds_prelude_and_resume_seq_from_the_log(shared_r
 
 async def test_shared_attach_cursor_outside_log_yields_an_ended_exceeded_stream(shared_relay_reset: Any) -> None:
     """A cursor the shared log no longer holds returns a fresh topic whose prelude is the exceeded frame, ended at once."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
+    from vertebra.framework.realtime.streams import HubStreamBroker, _encode_entry, _LogEntry
 
     store = FakeSharedStore()
     prefix = f"x{time.monotonic_ns()}:"
@@ -337,7 +337,7 @@ async def test_shared_attach_cursor_outside_log_yields_an_ended_exceeded_stream(
 
 async def test_shared_publish_order_is_preserved_per_topic_under_batching(shared_relay_reset: Any) -> None:
     """Batched appends keep each topic's order while topics proceed side by side."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     store = FakeSharedStore()
     with HubCapture() as hub:
@@ -355,7 +355,7 @@ async def test_shared_publish_order_is_preserved_per_topic_under_batching(shared
 
 async def test_shared_append_failure_keeps_the_local_stream_live(shared_relay_reset: Any) -> None:
     """When the shared log fails, the event is still published to this hub with a local sequence."""
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     with HubCapture() as hub:
         broker = HubStreamBroker(
@@ -371,8 +371,8 @@ async def test_shared_append_failure_keeps_the_local_stream_live(shared_relay_re
 
 def test_shared_mode_requires_a_redis_or_valkey_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """A memory store cannot run shared mode, and the resolver keeps a memory-backed hub broker single-ingress."""
-    from vertebra.agent.core import sse_hub
     from vertebra.cache import AsyncCacheStore
+    from vertebra.framework.realtime import streams as sse_hub
 
     with pytest.raises(ValueError, match="redis or valkey"):
         sse_hub.HubStreamBroker(namespace="mem", shared_store=AsyncCacheStore("memory://"))
@@ -410,7 +410,7 @@ def test_resolve_stream_broker_falls_back_to_cache_for_non_redis_shared_stores(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scheme_name: str, expected_type: str
 ) -> None:
     """Native mounts use CacheSseStreamBroker for non-Redis shared stores and keep HubStreamBroker for Redis/memory."""
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     monkeypatch.setattr(sse_hub, "hub_transport_ready", lambda: True)
     monkeypatch.setattr(AsyncCacheStore, "from_sync", lambda _store: FakeSharedStore())

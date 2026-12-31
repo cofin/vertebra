@@ -16,10 +16,9 @@ from vertebra.di import (
     Dependency,
     DependencyKey,
     Provider,
-    coerce_dependencies,
-    inspect_callable_bindings,
 )
-from vertebra.di.core import unwrap_optional_type
+from vertebra.di.core import inspect_callable_bindings, unwrap_optional_type
+from vertebra.di.registry import coerce_dependencies
 from vertebra.framework.exceptions import (
     ExceptionHandler,
     NoRouteMatchFoundException,

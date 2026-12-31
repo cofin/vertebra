@@ -33,7 +33,8 @@ def test_dev_dispatch_receives_the_ready_scoped_vite_frontend(tmp_path: Path, mo
         '[tool.vertebra]\nentry = "src/app.ts"\nbundler = "vite"\ndev-port = 5191\n',
     )
     (tmp_path / "wasm_app.py").write_text(
-        "from vertebra import CrossOriginIsolationPolicy, Vertebra\n"
+        "from vertebra import Vertebra\n"
+        "from vertebra.framework.config import CrossOriginIsolationPolicy\n"
         "app = Vertebra(cross_origin_isolation=CrossOriginIsolationPolicy(mode='require-corp', frontend_prefix='/site'))\n"
     )
     monkeypatch.chdir(tmp_path)

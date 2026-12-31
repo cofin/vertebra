@@ -424,7 +424,11 @@ def test_route_name_collision_and_no_route_match_exceptions() -> None:
     assert response.status == 500
     assert decode_json(response.body) == {"status_code": 500, "detail": "Internal Server Error"}
 
-    assert vertebra.RouteNameCollisionError is RouteNameCollisionError
-    assert vertebra.NoRouteMatchFoundException is NoRouteMatchFoundException
-    assert framework_pkg.RouteNameCollisionError is RouteNameCollisionError
-    assert framework_pkg.NoRouteMatchFoundException is NoRouteMatchFoundException
+    assert vertebra.HTTPException is HTTPException
+    assert vertebra.NotFoundException is NotFoundException
+    assert vertebra.ValidationException is ValidationException
+    assert framework_pkg.HTTPException is HTTPException
+    assert not hasattr(vertebra, "RouteNameCollisionError")
+    assert not hasattr(vertebra, "NoRouteMatchFoundException")
+    assert not hasattr(framework_pkg, "RouteNameCollisionError")
+    assert not hasattr(framework_pkg, "NoRouteMatchFoundException")

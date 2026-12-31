@@ -52,9 +52,9 @@ from vertebra.utils.validation import FrozenDict, validate_https_url
 if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
     from vertebra.agent.core.identity import IdentitySource
-    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.auth import MCPAuthPolicy
     from vertebra.framework.app import Vertebra
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = [
     "CACHEABLE_METHODS",

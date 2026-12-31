@@ -475,7 +475,7 @@ def _is_sse_return_annotation(handler: Any) -> bool:
 
 
 def _protocol_bindings(protocol: str) -> dict[str, dict[str, Any]]:
-    """Build AsyncAPI 3.0 protocol-keyed channel bindings."""
+    """Build AsyncAPI 3.1 protocol-keyed channel bindings."""
     if protocol in {"ws", "wss"}:
         return {"ws": {}}
     if protocol == "sse":
@@ -484,7 +484,7 @@ def _protocol_bindings(protocol: str) -> dict[str, dict[str, Any]]:
 
 
 def _build_channel_messages(channel: AsyncChannelDef) -> dict[str, Any]:
-    """Build the AsyncAPI 3.0 ``messages`` object for a channel definition."""
+    """Build the AsyncAPI 3.1 ``messages`` object for a channel definition."""
     if channel.receive_schema or channel.send_schema:
         messages: dict[str, Any] = {}
         if channel.receive_schema:

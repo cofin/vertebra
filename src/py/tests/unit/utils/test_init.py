@@ -156,9 +156,17 @@ forbidden_app = (
 loaded_app = [name for name in forbidden_app if name in sys.modules]
 assert not loaded_app, f'Unexpectedly loaded on Vertebra(): {loaded_app}'
 
-cls = vertebra.ProblemDetailsPlugin
+assert 'vertebra.cache' in vertebra.__lazy_modules__
+assert 'vertebra.wasm' in vertebra.__lazy_modules__
+assert 'vertebra._vertebra' not in sys.modules or hasattr(vertebra, 'Request')
+assert vertebra.Request is not None
+assert vertebra.Response is not None
+assert callable(vertebra.main_cli)
+assert 'main_cli' not in vertebra.__all__
+
+from vertebra.framework.problem_details import ProblemDetailsPlugin as _PDP
 assert 'vertebra.framework.problem_details' in sys.modules
-assert cls.__name__ == 'ProblemDetailsPlugin'
+assert _PDP.__name__ == 'ProblemDetailsPlugin'
 
 from vertebra.framework.telemetry import OpenSpanInfo, TelemetryConfig, TelemetryPlugin
 plugin = TelemetryPlugin(TelemetryConfig())
@@ -186,7 +194,7 @@ assert 'vertebra.agent.classifiers' not in sys.modules
 for mod in lazy_subpkgs:
     assert mod not in sys.modules, mod
 
-gate_cls = vertebra.agent.ClassifierToolGate
+gate_cls = vertebra.agent.classifiers.ClassifierToolGate
 assert gate_cls.__name__ == 'ClassifierToolGate'
 assert 'vertebra.agent.classifiers' in sys.modules
 assert 'vertebra.agent.classifiers.gate' in sys.modules
@@ -197,8 +205,8 @@ AgentPlugin(AgentPluginConfig(live=None))
 for mod in lazy_subpkgs:
     assert mod not in sys.modules, mod
 
-assert vertebra.agent.Surface.__name__ == 'Surface'
-assert vertebra.agent.GeminiLiveBridge.__name__ == 'GeminiLiveBridge'
+assert vertebra.agent.ui.Surface.__name__ == 'Surface'
+assert vertebra.agent.live.GeminiLiveBridge.__name__ == 'GeminiLiveBridge'
 assert 'vertebra.agent.ui' in sys.modules
 assert 'vertebra.agent.live' in sys.modules
 
@@ -273,7 +281,7 @@ assert 'vertebra.extensions.starlette.responses' not in sys.modules
     ),
     _ColdImportCase(
         case_id="param-order-json-body",
-        script="from vertebra import JSONBody",
+        script="from vertebra.framework.params import JSONBody",
     ),
     _ColdImportCase(
         case_id="param-order-params",
@@ -767,7 +775,7 @@ for forbidden in (
 assert 'vertebra.extensions.alchemy.broker' in sys.modules
 assert hasattr(alchemy_pkg, 'SyncSessionBroker')
 
-for symbol_name in ('ServiceGroup', 'create_cache_config', 'ObjectStoreBackend'):
+for symbol_name in ('ServiceGroup', 'create_cache_config', 'AlchemyObjectStoreBackend'):
     try:
         getattr(alchemy_pkg, symbol_name)
     except (MissingDependencyError, ImportError):
@@ -872,9 +880,20 @@ def test_typing_lazy_attributes_raise_with_install_hints(
 
 
 def test_root_lazy_exports_resolve_all_and_surface_server_hint(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify every symbol in vertebra.__all__ resolves, unknown names raise AttributeError, and slim-wheel hints work."""
+    """Verify every symbol in vertebra.__all__ and vertebra.framework.__all__ resolves and slim-wheel hints work."""
+    assert len(vertebra.__all__) == 32
+    assert len(vertebra.framework.__all__) == 35
+    assert "Request" in vertebra.__all__
+    assert "Response" in vertebra.__all__
+    assert "main_cli" not in vertebra.__all__
+    assert callable(vertebra.main_cli)
+    assert "vertebra.cache" in vertebra.__lazy_modules__
+    assert "vertebra.wasm" in vertebra.__lazy_modules__
     for name in vertebra.__all__:
         resolved = getattr(vertebra, name)
+        assert resolved is not None
+    for name in vertebra.framework.__all__:
+        resolved = getattr(vertebra.framework, name)
         assert resolved is not None
 
     missing_attr = "nonexistent_vertebra_symbol"

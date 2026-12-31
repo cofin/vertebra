@@ -2,7 +2,7 @@
 
 from vertebra.extensions.sqlspec.reconcile import AdapterReconcilerSpec, make_adapter_reconciler
 
-__all__ = ("down", "downgrade", "reconcile")
+__all__ = ("downgrade", "reconcile")
 
 
 reconcile, downgrade = make_adapter_reconciler(
@@ -17,4 +17,3 @@ reconcile, downgrade = make_adapter_reconciler(
     ),
     module_name=__name__,
 )
-down = downgrade

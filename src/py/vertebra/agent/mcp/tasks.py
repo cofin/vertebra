@@ -25,13 +25,7 @@ from vertebra.agent.core.cursor import decode_cursor, encode_cursor, paginate_se
 from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
-from vertebra.agent.mcp._cache_index import (
-    CLAIM_LEASE_S,
-    CLAIM_WRITE_WINDOW_S,
-    CacheSlotIndex,
-    SlotPosition,
-    claim_revision,
-)
+from vertebra.agent.mcp._cache_index import CacheSlotIndex, SlotPosition
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.middleware import clone_json
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
@@ -39,6 +33,7 @@ from vertebra.agent.mcp.mrtr import MCPInputRequest, check_request, check_respon
 from vertebra.agent.telemetry import AgentTelemetryRecorder
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.keys import resolve_relative_key_prefix
+from vertebra.cache.lease import CLAIM_LEASE_S, CLAIM_WRITE_WINDOW_S, claim_revision
 from vertebra.framework.queues.base import TaskDef, TaskLane
 from vertebra.utils.concurrency import fail_after, move_on_after
 from vertebra.utils.serializers import decode_json, encode_json_bytes

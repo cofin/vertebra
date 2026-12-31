@@ -3,29 +3,26 @@
 from typing import TYPE_CHECKING, Literal
 
 from vertebra.db.adapters.bigquery.core import BigQueryTableIdentifier
-from vertebra.db.driver._async import SyncSelectPort
 from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.bigquery.driver import AsyncBigQueryDriver, SyncBigQueryDriver
+    from vertebra.db.driver._async import SyncSelectPort
 
-__all__ = ("BigQueryEmbeddingPushdown", "BigQuerySelectPort")
+__all__ = ("BigQueryEmbeddingPushdown",)
 
 _DISTANCE_TYPES: frozenset[str] = frozenset({"COSINE", "EUCLIDEAN", "DOT_PRODUCT"})
 
 
-BigQuerySelectPort = SyncSelectPort
-
-
-class BigQueryEmbeddingPushdown(SQLVectorPushdown["AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort"]):
+class BigQueryEmbeddingPushdown(SQLVectorPushdown["AsyncBigQueryDriver | SyncBigQueryDriver | SyncSelectPort"]):
     """Execute BigQuery embedding SQL through a sync or async database driver."""
 
     _ENGINE_NAME = "BigQuery"
 
     def __init__(
         self,
-        driver: "AsyncBigQueryDriver | SyncBigQueryDriver | BigQuerySelectPort",
+        driver: "AsyncBigQueryDriver | SyncBigQueryDriver | SyncSelectPort",
         model: str = "gemini-embedding-001",
         *,
         model_endpoint: str | None = None,

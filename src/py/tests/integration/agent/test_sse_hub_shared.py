@@ -9,8 +9,8 @@ import pytest
 
 from tests.unit.agent._sse import HubCapture, reset_shared_relay
 from vertebra.agent.core.sse import SseFrame
-from vertebra.agent.core.sse_hub import HubStreamBroker, _encode_entry, _LogEntry
 from vertebra.cache import AsyncCacheStore
+from vertebra.framework.realtime.streams import HubStreamBroker, _encode_entry, _LogEntry
 
 
 @pytest.fixture(

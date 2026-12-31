@@ -306,12 +306,12 @@ def test_classifiers_package_all_matches_expected_exports() -> None:
 
 
 @pytest.mark.parametrize("symbol_name", _CLASSIFIER_EXPORTS)
-def test_classifier_exports_resolve_on_classifiers_and_agent(symbol_name: str) -> None:
-    """Every public classifier symbol resolves identically on ``vertebra.agent.classifiers`` and ``vertebra.agent``."""
+def test_classifier_exports_resolve_on_classifiers_subpackage(symbol_name: str) -> None:
+    """Every public classifier symbol resolves on ``vertebra.agent.classifiers``."""
+    assert vertebra.agent.classifiers is vertebra.agent.classifiers
     from_classifiers = getattr(vertebra.agent.classifiers, symbol_name)
-    from_agent = getattr(vertebra.agent, symbol_name)
     assert from_classifiers is not None
-    assert from_agent is from_classifiers
+    assert symbol_name not in vertebra.agent.__all__
 
 
 def test_classifiers_unknown_attribute_raises_attribute_error() -> None:

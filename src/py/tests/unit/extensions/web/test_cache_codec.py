@@ -4,7 +4,6 @@ from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
-import msgspec
 import pytest
 
 from vertebra.extensions.web.cache_codec import (
@@ -25,10 +24,8 @@ from vertebra.extensions.web.cache_codec import (
     [
         (FLASK_CACHE_PREFIXES, "msgpack", b"vtb:fc:\x01"),
         (FLASK_CACHE_PREFIXES, "json", b"vtb:fc:\x02"),
-        (FLASK_CACHE_PREFIXES, "pickle", b"vtb:fc:\x03"),
         (DJANGO_CACHE_PREFIXES, "msgpack", b"vtb:mp:\x01"),
         (DJANGO_CACHE_PREFIXES, "json", b"vtb:js:\x01"),
-        (DJANGO_CACHE_PREFIXES, "pickle", b"vtb:pk:\x01"),
     ],
 )
 def test_cache_codec_roundtrips_with_expected_prefix(
@@ -43,7 +40,7 @@ def test_cache_codec_roundtrips_with_expected_prefix(
     assert decode_framed_value(raw, serializer, prefixes=prefixes) == sample
 
 
-@pytest.mark.parametrize("serializer", ["msgpack", "json", "pickle"])
+@pytest.mark.parametrize("serializer", ["msgpack", "json"])
 def test_cache_codec_rejects_cross_family_prefixes(serializer: CacheSerializer) -> None:
     """Verify FLASK_CACHE_PREFIXES rejects DJANGO_CACHE_PREFIXES payloads and vice versa."""
     django_raw = encode_framed_value({"k": "v"}, serializer, prefixes=DJANGO_CACHE_PREFIXES)
@@ -56,16 +53,46 @@ def test_cache_codec_rejects_cross_family_prefixes(serializer: CacheSerializer) 
 
 
 @pytest.mark.parametrize("prefixes", [FLASK_CACHE_PREFIXES, DJANGO_CACHE_PREFIXES])
-@pytest.mark.parametrize("decoder_serializer", ["msgpack", "json"])
-def test_cache_codec_rejects_unconfigured_pickle(
+@pytest.mark.parametrize(
+    ("encoded_serializer", "decoder_serializer"),
+    [
+        ("msgpack", "json"),
+        ("json", "msgpack"),
+    ],
+)
+def test_cache_codec_rejects_cross_serializer_frames(
     prefixes: CacheCodecPrefixes,
+    encoded_serializer: CacheSerializer,
     decoder_serializer: CacheSerializer,
 ) -> None:
-    """Verify pickle payloads are rejected unless the decoder serializer is explicitly pickle."""
-    pickled = encode_framed_value({"secret": 1}, "pickle", prefixes=prefixes)
-    with pytest.raises(ValueError, match="Refusing to deserialize pickle payload"):
-        decode_framed_value(pickled, decoder_serializer, prefixes=prefixes)
-    assert decode_framed_value(pickled, "pickle", prefixes=prefixes) == {"secret": 1}
+    """Verify decode_framed_value rejects framed payloads from a different serializer."""
+    payload = encode_framed_value({"secret": 1}, encoded_serializer, prefixes=prefixes)
+    with pytest.raises(ValueError, match="Refusing to decode"):
+        decode_framed_value(payload, decoder_serializer, prefixes=prefixes)
+
+
+@pytest.mark.parametrize("legacy_pickle_frame", [b"vtb:fc:\x03payload", b"vtb:pk:\x01payload"])
+@pytest.mark.parametrize("prefixes", [FLASK_CACHE_PREFIXES, DJANGO_CACHE_PREFIXES])
+@pytest.mark.parametrize("serializer", ["msgpack", "json"])
+def test_cache_codec_rejects_pickle_serializer_and_legacy_pickle_frames(
+    legacy_pickle_frame: bytes,
+    prefixes: CacheCodecPrefixes,
+    serializer: CacheSerializer,
+) -> None:
+    """Verify pickle serializer is removed and legacy pickle frame prefixes fail decoding."""
+    bad = cast("CacheSerializer", "pickle")
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        validate_serializer("pickle")
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        encode_framed_value({"k": "v"}, bad, prefixes=prefixes)
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        decode_framed_value(legacy_pickle_frame, bad, prefixes=prefixes)
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        encode_simple_value({"k": "v"}, bad)
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        decode_simple_value(b"{}", bad)
+    with pytest.raises(ValueError):
+        decode_framed_value(legacy_pickle_frame, serializer, prefixes=prefixes)
 
 
 def test_cache_codec_counters_sentinels_and_response_hooks() -> None:
@@ -107,7 +134,7 @@ def test_cache_codec_counters_sentinels_and_response_hooks() -> None:
         validate_serializer("yaml")
 
 
-@pytest.mark.parametrize("serializer", ["json", "msgpack", "pickle"])
+@pytest.mark.parametrize("serializer", ["json", "msgpack"])
 @pytest.mark.parametrize("wrap", [bytes, bytearray, memoryview])
 def test_decode_simple_value_accepts_buffer_types(
     serializer: CacheSerializer,
@@ -119,14 +146,11 @@ def test_decode_simple_value_accepts_buffer_types(
     assert decode_simple_value(wrap(encoded), serializer) == sample
 
 
-def test_simple_value_unexpected_serializer_falls_through_to_msgpack() -> None:
-    """Verify encode_simple_value and decode_simple_value default unknown serializers to msgpack, not pickle."""
+def test_simple_value_rejects_unknown_serializer() -> None:
+    """Verify encode_simple_value and decode_simple_value reject unknown serializers with ValueError."""
     sample = {"count": 7, "tags": ["x", "y"]}
     unknown = cast("CacheSerializer", "unexpected")
-    encoded = encode_simple_value(sample, unknown)
-    assert encoded == encode_simple_value(sample, "msgpack")
-    assert encoded != encode_simple_value(sample, "pickle")
-    assert decode_simple_value(encoded, unknown) == sample
-    pickled = encode_simple_value(sample, "pickle")
-    with pytest.raises(msgspec.DecodeError):
-        decode_simple_value(pickled, unknown)
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        encode_simple_value(sample, unknown)
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        decode_simple_value(b"{}", unknown)

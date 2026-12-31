@@ -31,6 +31,7 @@ from vertebra.framework.security.principal import (
 from vertebra.utils.validation import FrozenDict
 
 __all__ = (
+    "CONNECT_TOKEN_PREFIX",
     "MAXIMUM_CONNECT_TOKEN_TTL",
     "RESERVED_QUERY_PARAMETERS",
     "IssuedWebSocketConnectToken",
@@ -44,9 +45,12 @@ __all__ = (
     "WebSocketHandshakeResult",
     "WebSocketSecurityConfig",
     "extract_websocket_handshake",
+    "is_valid_connect_token",
+    "mint_connect_token_material",
     "validate_websocket_origin",
 )
 
+CONNECT_TOKEN_PREFIX = "wsct."
 MAXIMUM_CONNECT_TOKEN_TTL = timedelta(seconds=120)
 RESERVED_QUERY_PARAMETERS: frozenset[str] = frozenset({"access_token", "authorization", "bearer", "jwt", "token"})
 
@@ -621,6 +625,35 @@ class WebSocketConnectTokenIssuer:
             policy_fingerprint=policy_fingerprint,
             claims=resolved_claims,
         )
+
+
+def is_valid_connect_token(value: str) -> bool:
+    """Return True when ``value`` is a canonical ``wsct.<22-char-id>.<43-char-secret>`` token."""
+    return _parse_connect_token(value) is not None
+
+
+def mint_connect_token_material(
+    *,
+    entropy: Callable[[int], bytes] = secrets.token_bytes,
+) -> tuple[str, str, str]:
+    """Mint raw canonical ``(token, token_id, secret)`` material in ``wsct.<id>.<secret>`` format."""
+    token_id = encode_b64url(
+        read_entropy(
+            entropy,
+            _TOKEN_ID_BYTES,
+            error_cls=ValueError,
+            error_message="WebSocket connect token entropy is unavailable",
+        )
+    )
+    secret = encode_b64url(
+        read_entropy(
+            entropy,
+            _TOKEN_SECRET_BYTES,
+            error_cls=ValueError,
+            error_message="WebSocket connect token entropy is unavailable",
+        )
+    )
+    return f"{_TOKEN_PREFIX}.{token_id}.{secret}", token_id, secret
 
 
 def validate_websocket_origin(origin: str, *, native: bool = False) -> str:

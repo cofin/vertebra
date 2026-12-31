@@ -70,11 +70,9 @@ def test_spanner_config_from_dsn_variants() -> None:
     [
         ("spangres://proj-pg/inst-pg/db-pg", "spangres"),
         ("spanner+spangres://proj-pg/inst-pg/db-pg", "spangres"),
-        ("spangres+vtb://proj-pg/inst-pg/db-pg", "spangres"),
-        ("spangres+vtb_async://proj-pg/inst-pg/db-pg", "spangres"),
+        ("spangres+vertebra://proj-pg/inst-pg/db-pg", "spangres"),
         ("spangres+vertebra_async://proj-pg/inst-pg/db-pg", "spangres"),
-        ("spanner+vtb://proj-pg/inst-pg/db-pg", "googlesql"),
-        ("spanner+vtb_async://proj-pg/inst-pg/db-pg", "googlesql"),
+        ("spanner+vertebra://proj-pg/inst-pg/db-pg", "googlesql"),
         ("spanner+vertebra_async://proj-pg/inst-pg/db-pg", "googlesql"),
     ],
 )

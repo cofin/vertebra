@@ -354,9 +354,7 @@ _ACCEPTED_SPANNER_GOOGLESQL_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "spanner",
         "spanner+googlesql",
-        "spanner+vtb",
         "spanner+vertebra",
-        "spanner+vtb_async",
         "spanner+vertebra_async",
     }
 )
@@ -364,9 +362,7 @@ _ACCEPTED_SPANGRES_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "spangres",
         "spanner+spangres",
-        "spangres+vtb",
         "spangres+vertebra",
-        "spangres+vtb_async",
         "spangres+vertebra_async",
     }
 )

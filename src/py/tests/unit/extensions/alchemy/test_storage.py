@@ -20,8 +20,7 @@ from advanced_alchemy.types.file_object.session_tracker import FileObjectSession
 
 import vertebra.extensions.alchemy.storage as storage_mod
 from vertebra.extensions.alchemy.plugin import create_async_alchemy_config
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
-from vertebra.extensions.alchemy.storage import register_storage_backend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend, register_storage_backend
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -146,7 +145,7 @@ async def test_alchemy_explicit_registration_and_shared_handles(tmp_path: Path, 
     try:
         backend = register_storage_backend("alchemy_explicit", store=store, prefix="uploads", set_default=True)
         assert registry.get_backend("alchemy_explicit") is backend
-        assert registry.default_backend == "vertebra.extensions.alchemy.storage.ObjectStoreBackend"
+        assert registry.default_backend == "vertebra.extensions.alchemy.storage.AlchemyObjectStoreBackend"
         obj = FileObject(backend="alchemy_explicit", filename="uploads/one.bin")
         assert obj.save(b"one") is obj
         assert sync_store.get("uploads/one.bin") == b"one"

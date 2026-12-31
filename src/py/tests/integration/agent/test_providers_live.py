@@ -5,9 +5,9 @@ from contextlib import aclosing
 
 import pytest
 
-from vertebra.agent import (
-    Agent,
-    AgentRuntime,
+from vertebra.agent import Agent, AgentRuntime, TurnRequest
+from vertebra.agent.core import TurnBudget
+from vertebra.agent.providers import (
     AnthropicProvider,
     AzureOpenAIProvider,
     BedrockProvider,
@@ -16,8 +16,6 @@ from vertebra.agent import (
     OpenAICompatibleProvider,
     OpenAIProvider,
     OpenRouterProvider,
-    TurnBudget,
-    TurnRequest,
 )
 
 

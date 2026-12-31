@@ -447,7 +447,6 @@ class SlackBotAdapter:
                 else:
                     break
             if event_id in self._seen_events:
-                self._seen_events.move_to_end(event_id)
                 return True
             if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
                 self._seen_events.popitem(last=False)

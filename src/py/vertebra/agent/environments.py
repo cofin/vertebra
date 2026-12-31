@@ -1,9 +1,11 @@
 """Execution environment protocols and path-contained local workspace implementation."""
 
 import asyncio
+import errno
 import os
 import shutil
 import signal
+import stat
 import tempfile
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -11,7 +13,7 @@ from contextlib import suppress
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
-from typing import BinaryIO, Literal, Protocol, Self, runtime_checkable
+from typing import BinaryIO, Literal, NoReturn, Protocol, Self, runtime_checkable
 
 import msgspec
 
@@ -41,6 +43,12 @@ _DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
 )
 _PIPE_READ_CHUNK_BYTES: int = 65_536
 _TIMEOUT_DRAIN_SECONDS: float = 0.05
+_O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY: int = getattr(os, "O_DIRECTORY", 0)
+_SUPPORTS_DIR_FD_NOFOLLOW: bool = (
+    os.name == "posix" and _O_NOFOLLOW != 0 and _O_DIRECTORY != 0 and os.open in os.supports_dir_fd
+)
 
 
 class EnvironmentScope(StrEnum):
@@ -128,10 +136,12 @@ class AgentEnvironment(Protocol):
 class LocalEnvironment:
     """Workspace-contained local filesystem and subprocess execution environment.
 
-    All file and working-directory paths are resolved relative to ``root`` and verified
-    against traversal segments, absolute host paths, NUL bytes, and symlink escapes.
-    Subprocess commands execute strictly via ``asyncio.create_subprocess_exec`` with an
-    explicit environment allowlist and must only be used for trusted application commands.
+    On POSIX systems, file reads, writes, and listings walk each path segment from the
+    workspace root directory descriptor with ``O_NOFOLLOW`` and ``O_CLOEXEC`` (and
+    ``O_DIRECTORY`` for intermediate segments), preventing symlink swaps between path
+    validation and file open. Subprocess commands execute strictly via
+    ``asyncio.create_subprocess_exec`` with an explicit environment allowlist and must
+    only be used for trusted application commands.
     """
 
     def __init__(
@@ -200,13 +210,10 @@ class LocalEnvironment:
     async def read_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         """Read ``path`` as bytes off the event loop, enforcing ``max_bytes``."""
         limit = self._max_read_bytes if max_bytes is None else require_positive_int(max_bytes, "max_bytes")
-        target = self._resolve_path(path)
+        parts = self._parse_relative_parts(path, allow_root=False)
 
         def _read_sync() -> bytes:
-            if target.is_dir():
-                msg = f"Path is a directory: {path}"
-                raise IsADirectoryError(msg)
-            with target.open("rb") as fp:
+            with self._open_leaf_file(parts, original_path=path, mode="rb") as fp:
                 data = fp.read(limit + 1)
             if len(data) > limit:
                 msg = f"File {path!r} exceeds max_bytes limit of {limit}"
@@ -218,15 +225,8 @@ class LocalEnvironment:
     async def read_file_stream(self, path: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]:
         """Yield ``path`` contents in chunks of at most ``chunk_size`` bytes."""
         validated_chunk_size = require_positive_int(chunk_size, "chunk_size")
-        target = self._resolve_path(path)
-
-        def _open_sync() -> BinaryIO:
-            if target.is_dir():
-                msg = f"Path is a directory: {path}"
-                raise IsADirectoryError(msg)
-            return target.open("rb")
-
-        fp = await run_sync(_open_sync)
+        parts = self._parse_relative_parts(path, allow_root=False)
+        fp = await run_sync(partial(self._open_leaf_file, parts, original_path=path, mode="rb"))
         try:
             while True:
                 chunk = await run_sync(fp.read, validated_chunk_size)
@@ -237,29 +237,30 @@ class LocalEnvironment:
             await shield_cleanup(run_sync(fp.close))
 
     async def write_file(self, path: str, data: bytes | str, *, create_parents: bool = True) -> int:
-        """Write ``data`` to ``path`` after re-verifying containment and return byte count."""
-        target = self._resolve_path(path)
+        """Write ``data`` to ``path`` without following symlinks and return byte count."""
+        parts = self._parse_relative_parts(path, allow_root=False)
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
         def _write_sync() -> int:
-            if create_parents:
-                target.parent.mkdir(parents=True, exist_ok=True)
-            resolved_target = target.resolve(strict=False)
-            if not resolved_target.is_relative_to(self._root) or resolved_target == self._root:
-                msg = f"Path escapes environment root: {path!r}"
-                raise EnvironmentPathError(msg)
-            if resolved_target.is_dir():
-                msg = f"Path is a directory: {path}"
-                raise IsADirectoryError(msg)
-            return resolved_target.write_bytes(payload)
+            with self._open_leaf_file(parts, original_path=path, mode="wb", create_parents=create_parents) as fp:
+                fp.write(payload)
+            return len(payload)
 
         return await run_sync(_write_sync)
 
     async def list_files(self, path: str = "", *, recursive: bool = False) -> list[EnvironmentFileEntry]:
-        """List workspace entries under ``path`` excluding symlinks escaping root."""
-        directory = self._resolve_path(path, allow_root=True)
+        """List workspace entries under ``path`` excluding symlinks."""
+        parts = self._parse_relative_parts(path, allow_root=True)
 
         def _list_sync() -> list[EnvironmentFileEntry]:
+            if _SUPPORTS_DIR_FD_NOFOLLOW:
+                start_fd = self._open_dir_fd(parts, create_missing=False, original_path=path)
+                try:
+                    return self._list_dir_fd_entries(start_fd, parts, recursive=recursive)
+                finally:
+                    os.close(start_fd)
+
+            directory = self._resolve_path(path, allow_root=True)
             if not directory.exists():
                 msg = f"Directory does not exist: {path}"
                 raise FileNotFoundError(msg)
@@ -310,13 +311,19 @@ class LocalEnvironment:
             if max_output_bytes is None
             else require_positive_int(max_output_bytes, "max_output_bytes")
         )
-        work_dir = self._resolve_path(cwd, allow_root=True) if cwd is not None else self._root
+        cwd_parts = self._parse_relative_parts(cwd, allow_root=True) if cwd is not None else ()
+        work_dir = self._root.joinpath(*cwd_parts) if cwd_parts else self._root
 
         def _validate_work_dir() -> None:
-            if not work_dir.exists():
+            if _SUPPORTS_DIR_FD_NOFOLLOW:
+                dir_fd = self._open_dir_fd(cwd_parts, create_missing=False, original_path=cwd or "")
+                os.close(dir_fd)
+                return
+            resolved_dir = self._resolve_path(cwd, allow_root=True) if cwd is not None else self._root
+            if not resolved_dir.exists():
                 msg = f"Working directory does not exist: {cwd}"
                 raise FileNotFoundError(msg)
-            if not work_dir.is_dir():
+            if not resolved_dir.is_dir():
                 msg = f"Working directory is not a directory: {cwd}"
                 raise NotADirectoryError(msg)
 
@@ -389,6 +396,197 @@ class LocalEnvironment:
         if self._released:
             msg = "LocalEnvironment has already been released"
             raise RuntimeError(msg)
+
+    def _parse_relative_parts(self, rel_path: str, *, allow_root: bool = False) -> tuple[str, ...]:
+        self._ensure_active()
+        if "\x00" in rel_path:
+            msg = "Environment path must not contain NUL bytes"
+            raise EnvironmentPathError(msg)
+        raw_path = Path(rel_path)
+        if rel_path.startswith("/") or raw_path.is_absolute() or raw_path.anchor:
+            msg = f"Absolute environment paths are rejected: {rel_path!r}"
+            raise EnvironmentPathError(msg)
+        parts: list[str] = []
+        for segment in raw_path.parts:
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                if not parts:
+                    msg = f"Path escapes environment root: {rel_path!r}"
+                    raise EnvironmentPathError(msg)
+                parts.pop()
+                continue
+            parts.append(segment)
+        if not allow_root and not parts:
+            msg = "Path must target an entry inside the environment root"
+            raise EnvironmentPathError(msg)
+        if not allow_root and rel_path.endswith(("/", "\\")):
+            msg = f"Path is a directory: {rel_path}"
+            raise IsADirectoryError(msg)
+        return tuple(parts)
+
+    def _open_dir_fd(
+        self,
+        segments: tuple[str, ...],
+        *,
+        create_missing: bool,
+        original_path: str,
+    ) -> int:
+        dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+        try:
+            dir_fd = os.open(self._root, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                msg = f"Environment root is a symlink: {self._root}"
+                raise EnvironmentPathError(msg) from exc
+            raise
+        try:
+            for segment in segments:
+                try:
+                    next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT and create_missing:
+                        with suppress(FileExistsError):
+                            os.mkdir(segment, 0o777, dir_fd=dir_fd)
+                        try:
+                            next_fd = os.open(segment, dir_flags, dir_fd=dir_fd)
+                        except OSError as inner_exc:
+                            self._raise_dir_open_error(
+                                inner_exc,
+                                segment,
+                                dir_fd=dir_fd,
+                                original_path=original_path,
+                            )
+                    else:
+                        self._raise_dir_open_error(exc, segment, dir_fd=dir_fd, original_path=original_path)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return dir_fd
+
+    def _raise_dir_open_error(
+        self,
+        exc: OSError,
+        segment: str,
+        *,
+        dir_fd: int,
+        original_path: str,
+    ) -> NoReturn:
+        if exc.errno == errno.ELOOP:
+            msg = f"Path escapes environment root via symlink: {original_path!r}"
+            raise EnvironmentPathError(msg) from exc
+        if exc.errno == errno.ENOTDIR:
+            with suppress(OSError):
+                if stat.S_ISLNK(os.lstat(segment, dir_fd=dir_fd).st_mode):
+                    msg = f"Path escapes environment root via symlink: {original_path!r}"
+                    raise EnvironmentPathError(msg) from exc
+        raise exc
+
+    def _open_leaf_file(
+        self,
+        parts: tuple[str, ...],
+        *,
+        original_path: str,
+        mode: Literal["rb", "wb"],
+        create_parents: bool = False,
+    ) -> BinaryIO:
+        if _SUPPORTS_DIR_FD_NOFOLLOW:
+            parent_fd = self._open_dir_fd(parts[:-1], create_missing=create_parents, original_path=original_path)
+            leaf = parts[-1]
+            fd: int | None = None
+            try:
+                if mode == "rb":
+                    fd = os.open(leaf, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        msg = f"Path is a directory: {original_path}"
+                        raise IsADirectoryError(msg)
+                else:
+                    fd = os.open(
+                        leaf,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC,
+                        0o666,
+                        dir_fd=parent_fd,
+                    )
+                fp = os.fdopen(fd, mode)
+                fd = None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    msg = f"Path escapes environment root via symlink: {original_path!r}"
+                    raise EnvironmentPathError(msg) from exc
+                if exc.errno == errno.EISDIR:
+                    msg = f"Path is a directory: {original_path}"
+                    raise IsADirectoryError(msg) from exc
+                raise
+            else:
+                return fp
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                os.close(parent_fd)
+
+        target = self._resolve_path(original_path)
+        if mode == "wb":
+            if create_parents:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            resolved_target = target.resolve(strict=False)
+            if not resolved_target.is_relative_to(self._root) or resolved_target == self._root:
+                msg = f"Path escapes environment root: {original_path!r}"
+                raise EnvironmentPathError(msg)
+            if resolved_target.is_dir():
+                msg = f"Path is a directory: {original_path}"
+                raise IsADirectoryError(msg)
+            return resolved_target.open("wb")
+        if target.is_dir():
+            msg = f"Path is a directory: {original_path}"
+            raise IsADirectoryError(msg)
+        return target.open("rb")
+
+    def _list_dir_fd_entries(
+        self,
+        start_fd: int,
+        prefix_parts: tuple[str, ...],
+        *,
+        recursive: bool,
+    ) -> list[EnvironmentFileEntry]:
+        entries: list[EnvironmentFileEntry] = []
+        dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+        pending: list[tuple[int, tuple[str, ...], bool]] = [(start_fd, prefix_parts, False)]
+        try:
+            while pending:
+                cur_fd, cur_prefix, owns_fd = pending.pop()
+                try:
+                    with os.scandir(cur_fd) as scanner:
+                        for item in scanner:
+                            try:
+                                info = item.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if stat.S_ISLNK(info.st_mode):
+                                continue
+                            is_dir = stat.S_ISDIR(info.st_mode)
+                            child_parts = (*cur_prefix, item.name)
+                            entries.append(
+                                EnvironmentFileEntry(
+                                    path="/".join(child_parts),
+                                    size=0 if is_dir else info.st_size,
+                                    is_dir=is_dir,
+                                )
+                            )
+                            if recursive and is_dir:
+                                with suppress(OSError):
+                                    child_fd = os.open(item.name, dir_flags, dir_fd=cur_fd)
+                                    pending.append((child_fd, child_parts, True))
+                finally:
+                    if owns_fd:
+                        os.close(cur_fd)
+        finally:
+            for remaining_fd, _, owns_fd in pending:
+                if owns_fd:
+                    os.close(remaining_fd)
+        entries.sort(key=lambda item: item.path)
+        return entries
 
     def _resolve_path(self, rel_path: str, *, allow_root: bool = False) -> Path:
         self._ensure_active()

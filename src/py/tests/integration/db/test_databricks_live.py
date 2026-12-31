@@ -100,7 +100,7 @@ def test_databricks_live_warehouse_roundtrip() -> None:
     register_sqlalchemy_dialects()
     dsn = os.environ.get(
         "VERTEBRA_DATABRICKS_URL",
-        "databricks+vtb://token:test-token-placeholder@127.0.0.1:443/main/default",
+        "databricks+vertebra://token:test-token-placeholder@127.0.0.1:443/main/default",
     )
     engine = create_engine(dsn)
     try:

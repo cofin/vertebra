@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from vertebra.framework import Vertebra, WelcomePageRenderer
+from vertebra.framework import Vertebra
+from vertebra.framework._welcome import WelcomePageRenderer
 from vertebra.framework.frontend.dev import _CLIENT_SRC, HMR_BOOT_PATH, DevMiddleware, TypeBridge
 
 

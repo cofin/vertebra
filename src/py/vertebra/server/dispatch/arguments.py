@@ -1,13 +1,21 @@
 """Compile-time parameter planning, seed resolution, and handler argument assemblers."""
 
+import dataclasses
+import enum
 import types
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin, is_typeddict
+from uuid import UUID
 
 import msgspec
+from msgspec.inspect import is_struct_type
 
-from vertebra._vertebra import Request
+from vertebra._vertebra import Request, Response
 from vertebra.di import (
     DependencyKey,
     DIContext,
@@ -23,6 +31,7 @@ from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
     RequestParams,
+    UploadFile,
     extract_param_declaration,
 )
 from vertebra.framework.routing.router import WEBSOCKET_METHOD, Route
@@ -40,6 +49,41 @@ _WEBSOCKET_SEED_TYPES: frozenset[type[Any]] = frozenset({WebSocket, WebSocketCon
 _FRAMEWORK_SEED_TYPES: frozenset[type[Any]] = frozenset(
     {Request, Route, Vertebra, State, SecurityContext, Principal, AuthorizationSnapshot, *_WEBSOCKET_SEED_TYPES}
 )
+_BARE_DI_EXCLUDED_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        str,
+        int,
+        float,
+        bool,
+        bytes,
+        bytearray,
+        memoryview,
+        dict,
+        list,
+        tuple,
+        set,
+        frozenset,
+        complex,
+        type(None),
+        object,
+        UUID,
+        Decimal,
+        date,
+        datetime,
+        time,
+        timedelta,
+        Counter,
+        OrderedDict,
+        defaultdict,
+        deque,
+        PurePath,
+        Response,
+        UploadFile,
+        DIContext,
+        *_FRAMEWORK_SEED_TYPES,
+    }
+)
+_BARE_DI_EXCLUDED_MODULES: frozenset[str] = frozenset({"builtins", "collections", "collections.abc", "typing", "types"})
 _EMPTY_PARAM_MAP: MappingProxyType[str, Any] = MappingProxyType({})
 EMPTY_VALIDATED_PARAMS: MappingProxyType[ParamKey, Any] = MappingProxyType({})
 _EMPTY_SEED_MAP: dict[DependencyKey, Any] = {}
@@ -257,6 +301,64 @@ def _match_seed_annotation(
             provider = route_registry.providers.get(candidate)
             if provider is not None and provider.is_seed:
                 return candidate, allows_none
+    return None, False
+
+
+def _is_bare_di_eligible_type(candidate: Any) -> bool:
+    """Return True when ``candidate`` is a non-scalar, non-struct type eligible for bare DI."""
+    if not isinstance(candidate, type):
+        return False
+    if candidate in _BARE_DI_EXCLUDED_TYPES or candidate.__module__ in _BARE_DI_EXCLUDED_MODULES:
+        return False
+    return not (
+        is_struct_type(candidate)
+        or dataclasses.is_dataclass(candidate)
+        or is_typeddict(candidate)
+        or issubclass(candidate, (enum.Enum, PurePath))
+        or (issubclass(candidate, tuple) and hasattr(candidate, "_fields"))
+        or hasattr(candidate, "__pydantic_validator__")
+        or hasattr(candidate, "__attrs_attrs__")
+        or hasattr(candidate, "FromString")
+    )
+
+
+def resolve_bare_di_key(
+    annotation: Any,
+    route_registry: DIRegistry | None,
+    *,
+    handler_name: str,
+    param_name: str,
+) -> tuple[DependencyKey | None, bool]:
+    """Resolve an unmarked type annotation to a uniquely registered DI provider key.
+
+    Raises:
+        DIRegistrationError: When two or more non-seed providers match ``annotation`` without a
+            type-keyed binding.
+    """
+    if route_registry is None:
+        return None, False
+    inner, allows_none = _unwrap_optional_type(annotation)
+    origin = get_origin(inner)
+    candidate = origin if isinstance(origin, type) else inner
+    if not _is_bare_di_eligible_type(candidate):
+        return None, False
+    if candidate in route_registry.providers:
+        return candidate, allows_none
+    matching_keys = [
+        key
+        for key, provider in route_registry.providers.items()
+        if not provider.is_seed and provider.return_type is candidate
+    ]
+    if len(matching_keys) == 1:
+        return matching_keys[0], allows_none
+    if len(matching_keys) > 1:
+        formatted = ", ".join(repr(key) for key in matching_keys)
+        msg = (
+            f"Handler {handler_name!r} parameter {param_name!r} has ambiguous bare DI type "
+            f"{candidate.__name__!r} matching multiple providers ({formatted}); "
+            "use NamedDependency[...] to select a specific binding"
+        )
+        raise DIRegistrationError(msg)
     return None, False
 
 
@@ -761,6 +863,32 @@ def compile_handler_param_plans(
                     param_key=param_decl.param_key,
                     has_default=param_decl.has_default,
                     default=param_decl.default,
+                )
+            )
+            continue
+
+        bare_di_key, bare_allows_none = resolve_bare_di_key(
+            binding.annotation,
+            route_registry,
+            handler_name=handler_name,
+            param_name=binding.name,
+        )
+        if bare_di_key is not None and route_registry is not None:
+            plan = route_registry.get_plan(bare_di_key)
+            handler_di_keys.append(bare_di_key)
+            has_di_params = True
+            has_async_di = has_async_di or plan.is_subgraph_async or plan.requires_thread
+            has_gen_di = has_gen_di or plan.is_subgraph_generator or plan.is_subgraph_context_aware
+            param_plans.append(
+                ParamPlan(
+                    name=binding.name,
+                    kind="di",
+                    di_key=bare_di_key,
+                    scope_index=plan.scope_index,
+                    has_default=binding.has_default,
+                    default=binding.default,
+                    allows_none=bare_allows_none,
+                    is_seed=plan.provider.is_seed,
                 )
             )
             continue

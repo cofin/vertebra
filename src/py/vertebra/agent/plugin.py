@@ -56,8 +56,8 @@ if TYPE_CHECKING:
     from vertebra.agent.acp.routes import ACPMount
     from vertebra.agent.acp.service import ACPService
     from vertebra.agent.core.identity import IdentitySource
-    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.live.gemini import GeminiLiveBridge, GeminiLiveConfig
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = [
     "AgentPlugin",

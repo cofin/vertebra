@@ -21,7 +21,7 @@ from vertebra.db.adapters.duckdb import AsyncDuckDBDriver, DuckDBConfig, SyncDuc
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig, SyncSQLiteDriver
 from vertebra.db.driver import AsyncDatabaseDriver, SyncDatabaseDriver
 from vertebra.db.driver.capabilities import NotificationEvent
-from vertebra.extensions.sqlspec import ObjectStoreBackend
+from vertebra.extensions.sqlspec import SQLSpecObjectStoreBackend
 from vertebra.extensions.sqlspec.adapters.duckdb import DuckDBAsyncDriver, DuckDBSyncDriver
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
@@ -1885,10 +1885,10 @@ class SimulatedSyncCoreDriver:
         compression: str = "ZSTD",
         overwrite: bool = True,
     ) -> int:
-        """Export simulated query results to an ``ObjectStoreBackend``."""
+        """Export simulated query results to an ``SQLSpecObjectStoreBackend``."""
         _ = overwrite
         cursor = self.select_to_arrow(sql_or_table)
-        if isinstance(store, ObjectStoreBackend):
+        if isinstance(store, SQLSpecObjectStoreBackend):
             key = destination_uri.split("://", 1)[-1].split("/", 1)[-1]
             store.write_arrow_cursor_sync(key, cursor, file_format=format, compression=compression)
         return cursor.row_count
@@ -1902,12 +1902,12 @@ class SimulatedSyncCoreDriver:
         format: str = "parquet",
         write_disposition: str = "WRITE_APPEND",
     ) -> int:
-        """Load Arrow tables from an ``ObjectStoreBackend`` and return total row count."""
+        """Load Arrow tables from an ``SQLSpecObjectStoreBackend`` and return total row count."""
         _ = (table, write_disposition)
         uris = [source_uris] if isinstance(source_uris, str) else list(source_uris)
         total = 0
         for u in uris:
-            if isinstance(store, ObjectStoreBackend):
+            if isinstance(store, SQLSpecObjectStoreBackend):
                 key = u.split("://", 1)[-1].split("/", 1)[-1]
                 tbl = store.read_arrow_sync(key, file_format=format)
                 total += len(tbl.to_pylist())

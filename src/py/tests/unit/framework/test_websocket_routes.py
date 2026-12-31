@@ -161,16 +161,11 @@ def test_codegen_still_lists_websocket_routes() -> None:
 
 
 def test_public_websocket_names_resolve() -> None:
-    assert (vertebra.WebSocket, vertebra.WebSocketRouteOptions, vertebra.websocket) == (
-        WebSocket,
-        WebSocketRouteOptions,
-        websocket,
-    )
-    assert (
-        vertebra.framework.WebSocket,
-        vertebra.framework.WebSocketRouteOptions,
-        vertebra.framework.websocket,
-    ) == (WebSocket, WebSocketRouteOptions, websocket)
+    assert (vertebra.WebSocket, vertebra.websocket) == (WebSocket, websocket)
+    assert (vertebra.framework.WebSocket, vertebra.framework.websocket) == (WebSocket, websocket)
+    assert WebSocketRouteOptions is not None
+    assert not hasattr(vertebra, "WebSocketRouteOptions")
+    assert not hasattr(vertebra.framework, "WebSocketRouteOptions")
 
 
 def test_security_plugin_app_index_holds_websocket_route() -> None:

@@ -38,7 +38,7 @@ from vertebra.agent.core.sse import SseFrame
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
-    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = ("V03_REST_OPERATIONS", "V03_RPC_METHODS", "V03CompatDispatcher")
 

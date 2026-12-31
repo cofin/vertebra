@@ -1,4 +1,4 @@
-"""Stream broker over the ingress SSE hub, and transport selection for agent streams.
+"""Stream broker over the ingress SSE hub, and transport selection for replayable streams.
 
 On a native Vertebra route, a stream's frames are published once to a scoped hub
 topic and the connection is handed to the ingress with a ``TopicSubscription``.
@@ -10,6 +10,7 @@ subscriptions it attached, and the callbacks to run when they detach.
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import secrets
 import struct
@@ -34,7 +35,6 @@ from vertebra.agent.core.sse import (
     SseStreamBroker,
 )
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
-from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 
 __all__ = (
@@ -115,8 +115,8 @@ class HubStreamBroker(SseStreamBroker):
         """
         super().__init__(replay_capacity=replay_capacity)
         if ttl_seconds is not None:
-            require_positive_finite(ttl_seconds, "HubStreamBroker.ttl_seconds")
-        self.max_outbox_size = require_positive_int(max_outbox_size, "HubStreamBroker.max_outbox_size")
+            _require_positive_finite(ttl_seconds, "HubStreamBroker.ttl_seconds")
+        self.max_outbox_size = _require_positive_int(max_outbox_size, "HubStreamBroker.max_outbox_size")
         scoped_topic(namespace, "probe")
         self.namespace = namespace
         self.ttl_seconds = ttl_seconds
@@ -709,6 +709,20 @@ _WRITER_BATCH: Final = 64
 _RELAY_BACKOFF_MIN: Final = 0.05
 _RELAY_BACKOFF_MAX: Final = 5.0
 _process_local_warned = False
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        msg = f"{name} must be a positive integer, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _require_positive_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        msg = f"{name} must be a positive finite number, got {value!r}"
+        raise ValueError(msg)
+    return float(value)
 
 
 class _HubStream:

@@ -14,7 +14,6 @@ from vertebra.di import (
     CaptiveDependencyError,
     CircularDependencyError,
     Dependency,
-    DependencyBinding,
     DIContext,
     DIContextClosedError,
     DIException,
@@ -35,11 +34,14 @@ from vertebra.di import (
     RequestParameter,
     ScopeMismatchError,
     TypeDependency,
-    extract_dependency_marker,
-    inspect_callable_bindings,
     provide,
 )
 from vertebra.di._context import _TeardownEntry
+from vertebra.di.core import (
+    DependencyBinding,
+    extract_dependency_marker,
+    inspect_callable_bindings,
+)
 from vertebra.di.registry import ProviderPlan, ValueGraphDivergence, coerce_dependencies
 from vertebra.framework.app.offload import RouteLayers
 from vertebra.framework.auth.accounts import LocalAccountState, PasswordPolicy
@@ -54,7 +56,7 @@ from vertebra.framework.params import FromQuery, SkipValidation
 from vertebra.framework.params.markers import SkipValidationMarker
 from vertebra.framework.plugins import FieldDefinition, MsgspecDIPlugin
 from vertebra.framework.problem_details import ProblemDetailsConfig
-from vertebra.framework.realtime.auth import RealtimeSession, RealtimeTicket, RoomSocket, _UpgradeHeaders
+from vertebra.framework.realtime.auth import RealtimeSession, RoomSocket, _UpgradeHeaders
 from vertebra.framework.realtime.live import StateDeltaFrame
 from vertebra.framework.routing.procedures import Procedure, ProcedureRouter, _ProcGuardArg, _ProcGuardPlan
 from vertebra.framework.routing.router import Route
@@ -1197,7 +1199,6 @@ async def test_di_type_resolution_generators_inject_markers_and_scopes() -> None
         _ProcGuardArg,
         _ProcGuardPlan,
         RealtimeSession,
-        RealtimeTicket,
         RoomSocket,
         _UpgradeHeaders,
         RateLimitConfig,

@@ -9,12 +9,7 @@ from typing import Annotated, Any
 import msgspec
 import pytest
 
-from vertebra import (
-    AppConfig,
-    InitPlugin,
-    ReceiveRoutePlugin,
-    Vertebra,
-)
+from vertebra import AppConfig, Vertebra
 from vertebra._vertebra import Response
 from vertebra.di import NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
@@ -39,7 +34,7 @@ from vertebra.framework.openapi import (
     render_rapidoc_html,
 )
 from vertebra.framework.params import BodyKwarg, QueryParameter
-from vertebra.framework.plugins import FieldDefinition
+from vertebra.framework.plugins import FieldDefinition, InitPlugin, ReceiveRoutePlugin
 from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.framework.routing.router import Controller, Route, Router, get, http_query, post, websocket
 from vertebra.framework.routing.websocket import WebSocket

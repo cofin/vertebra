@@ -125,7 +125,7 @@ class _ValkeyInMemoryRESPDriver:
             return jid
 
         if script is resp_queue_store_mod._STORE_CLAIM_LUA:
-            jobs_key, claimed_key, *ready_keys = keys
+            jobs_key, claimed_key, exp_key, *ready_keys = keys
             limit, worker_id, lease_until_s, now_ms_val = (
                 int(args[0]),
                 str(args[1]),
@@ -151,6 +151,7 @@ class _ValkeyInMemoryRESPDriver:
                         data["updated_at_ms"] = now_ms_val
                         encoded = encode_json(data)
                         self.hashes[jobs_key][jid] = encoded
+                        self.zsets[exp_key].pop(jid, None)
                         self.zsets[claimed_key][jid] = float(lease_until_s)
                         claimed.append(encoded)
             return claimed
@@ -219,6 +220,8 @@ class _ValkeyInMemoryRESPDriver:
                     prio = int(data.get("priority") or 0)
                     seq = int(data.get("seq") or 0)
                     self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+                if data.get("expires_at_ms") is not None:
+                    self.zsets[exp_key][jid] = float(data["expires_at_ms"])
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
@@ -516,7 +519,7 @@ class _ValkeyInMemoryRESPDriver:
             return 0
 
         if script is resp_queue_store_mod._STORE_RELEASE_LUA:
-            jobs_key, claimed_key, sched_key = keys
+            jobs_key, claimed_key, sched_key, exp_key = keys
             jid, attempt, delay_ms_s, now_ms, tag = (
                 str(args[0]),
                 int(args[1]),
@@ -549,6 +552,8 @@ class _ValkeyInMemoryRESPDriver:
                 prio = int(data.get("priority") or 0)
                 seq = int(data.get("seq") or 0)
                 self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+            if data.get("expires_at_ms") is not None:
+                self.zsets[exp_key][jid] = float(data["expires_at_ms"])
             self.hashes[jobs_key][jid] = encode_json(data)
             return 1
 
@@ -952,3 +957,55 @@ async def test_resp_queue_replace_payload_statistics_and_ready_only_expire(
         "dlq": 0,
         "total": 3,
     }
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_claim_removes_expires_key_and_release_restores_it(mode: Literal["sync", "async"]) -> None:
+    """Claimed jobs leave expires_key so they cannot starve expire_overdue(limit=1), and release/nack restores them."""
+    store: Any = (
+        SyncValkeyQueueStore(cast("Any", _ValkeyInMemoryRESPDriver()), key_prefix="exp-starve")
+        if mode == "sync"
+        else AsyncValkeyQueueStore(cast("Any", _ValkeyInMemoryAsyncRESPDriver()), key_prefix="exp-starve")
+    )
+    now_ms = int(time.time() * 1000)
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="claimed-earlier",
+                queue="q1",
+                task_name="t",
+                payload=b"1",
+                expires_at_ms=now_ms - 5_000,
+                max_attempts=3,
+            )
+        ),
+    )
+    await settle(
+        mode,
+        store.enqueue(
+            QueueEntry(
+                job_id="ready-later",
+                queue="q1",
+                task_name="t",
+                payload=b"2",
+                expires_at_ms=now_ms - 1_000,
+                max_attempts=3,
+            )
+        ),
+    )
+    claimed = await settle(mode, store.claim(["q1"], limit=1, worker_id="w-1", lease_seconds=30.0))
+    assert [c.job_id for c in claimed] == ["claimed-earlier"]
+
+    assert await settle(mode, store.expire_overdue(now_ms=now_ms, limit=1)) == 1
+    assert [e.job_id for e in await settle(mode, store.list_entries(queue="q1", status="expired"))] == ["ready-later"]
+    assert [e.job_id for e in await settle(mode, store.list_entries(queue="q1", status="claimed"))] == [
+        "claimed-earlier"
+    ]
+
+    assert await settle(mode, store.release("claimed-earlier", attempt=1, worker_id="w-1")) is True
+    assert await settle(mode, store.expire_overdue(now_ms=now_ms, limit=1)) == 1
+    assert [e.job_id for e in await settle(mode, store.list_entries(queue="q1", status="expired"))] == [
+        "claimed-earlier",
+        "ready-later",
+    ]

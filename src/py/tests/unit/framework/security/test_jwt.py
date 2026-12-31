@@ -21,6 +21,7 @@ from vertebra.framework.security import (
     MemoryAccessTokenRevocationStore,
     SecurityPlugin,
 )
+from vertebra.framework.security import jwt as jwt_mod
 from vertebra.framework.security.plugin import mechanisms
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
@@ -693,3 +694,90 @@ async def test_jwks_verifier_rejects_invalid_json_and_jwt_guard_bearer_edges() -
     assert principal.scopes == ("items:read",)
     with pytest.raises(ValueError):
         guard.verify_header("Bearer test-token-placeholder")
+
+
+@pytest.mark.parametrize("bad_secret", ["", "   ", "short-hmac-secret", b"x" * 31])
+def test_jwt_auth_guard_rejects_short_or_blank_hmac_secret(bad_secret: str | bytes) -> None:
+    """JWTAuthGuard enforces a minimum 32-byte non-blank HMAC secret."""
+    with pytest.raises(ValueError, match="secret"):
+        JWTAuthGuard(bad_secret)
+
+
+@pytest.mark.parametrize("bad_alg", ["HS256", "HS384", "HS512", "none", "None"])
+def test_jwks_verifier_rejects_non_asymmetric_algorithms(bad_alg: str) -> None:
+    """JWKSVerifier restricts JWKSConfig.algorithms to asymmetric signature algorithms."""
+    with pytest.raises(ValueError, match="asymmetric"):
+        JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/jwks", algorithms=(bad_alg,)))
+
+
+async def test_jwks_verifier_requires_exp_by_default_and_passes_address_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JWKSVerifier requires exp unless opted out and forwards address_policy matching allow_loopback_http."""
+    private_key, jwk_dict = rsa_key_pair(kid="exp-check-kid")
+    jwks_body = encode_json_bytes({"keys": [jwk_dict]})
+    token_without_exp = pyjwt.encode({"sub": "alice"}, private_key, algorithm="RS256", headers={"kid": "exp-check-kid"})
+
+    strict_verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.test/jwks"),
+        async_client=StubRequester(lambda *_args: HttpResponse(200, content=jwks_body)),
+    )
+    try:
+        with pytest.raises(ValueError, match="JWT verification failed"):
+            await strict_verifier.verify_token(token_without_exp)
+    finally:
+        await strict_verifier.aclose()
+
+    opt_out_verifier = JWKSVerifier(
+        JWKSConfig(jwks_url="https://idp.example.test/jwks", require_exp=False),
+        async_client=StubRequester(lambda *_args: HttpResponse(200, content=jwks_body)),
+    )
+    try:
+        principal = await opt_out_verifier.verify_token(token_without_exp)
+        assert principal.sub == "alice"
+    finally:
+        await opt_out_verifier.aclose()
+
+    captured_async_policies: list[str | None] = []
+    captured_sync_policies: list[str | None] = []
+
+    class _CapturingAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = args
+            captured_async_policies.append(kwargs.get("address_policy"))
+
+        async def request(self, method: str, url: str, **_kwargs: Any) -> HttpResponse:
+            _ = (method, url)
+            return HttpResponse(200, content=jwks_body)
+
+        def close(self) -> None:
+            return None
+
+    class _CapturingSyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = args
+            captured_sync_policies.append(kwargs.get("address_policy"))
+
+        def request(self, method: str, url: str, **_kwargs: Any) -> HttpResponse:
+            _ = (method, url)
+            return HttpResponse(200, content=jwks_body)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(jwt_mod, "AsyncHttpClient", _CapturingAsyncClient)
+    monkeypatch.setattr(jwt_mod, "SyncHttpClient", _CapturingSyncClient)
+    pub_verifier = JWKSVerifier(JWKSConfig(jwks_url="https://idp.example.test/jwks", allow_loopback_http=False))
+    priv_verifier = JWKSVerifier(JWKSConfig(jwks_url="http://127.0.0.1:9999/jwks", allow_loopback_http=True))
+    try:
+        await pub_verifier._fetch_jwks_async(0.0)
+        await priv_verifier._fetch_jwks_async(0.0)
+        pub_verifier._fetch_jwks_sync(0.0)
+        priv_verifier._fetch_jwks_sync(0.0)
+    finally:
+        await pub_verifier.aclose()
+        await priv_verifier.aclose()
+        pub_verifier.close()
+        priv_verifier.close()
+    assert captured_async_policies == ["public", "private"]
+    assert captured_sync_policies == ["public", "private"]

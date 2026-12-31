@@ -46,7 +46,7 @@ from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
 VECTORS = Path(__file__).parents[5] / "src/rs/vertebra-http/tests/fixtures/realtime_admission.json"
 CASES: list[dict[str, Any]] = decode_json(VECTORS.read_bytes())
-TICKET = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+TICKET = "wsct.AAECAwQFBgcICQoLDA0ODw.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 ORIGIN = "https://app.test"
 TAURI_ORIGIN = "tauri://localhost"
 NOW = 1_700_000_000.0
@@ -183,7 +183,7 @@ async def _connect(
         full_root_path="/live",
         headers=[("origin", origin)],
         client=("127.0.0.1", 50000),
-        subprotocols=[LIVE_STATE_PROTOCOL, *([f"vertebra.ticket.{ticket}"] if ticket else [])],
+        subprotocols=[LIVE_STATE_PROTOCOL, *([ticket] if ticket else [])],
         lifespan_state={},
         extensions=None,
     )
@@ -274,7 +274,7 @@ def test_binding_mismatch_spends_grant() -> None:
     table = IngressGrantTable(4, lambda: 1_000.0)
     digest = hashlib.sha256(TICKET.encode("ascii")).digest()
     assert table.put_grant(digest, "/live", "app", ORIGIN, "room-1", b"s", 1_030_000, 1_060_000)
-    headers = [("origin", ORIGIN), ("sec-websocket-protocol", f"vertebra.livestate.v1, vertebra.ticket.{TICKET}")]
+    headers = [("origin", ORIGIN), ("sec-websocket-protocol", f"vertebra.livestate.v1, {TICKET}")]
     mount = _mount()
     assert admit_upgrade(mount, "room-2", headers, secure=True, bind_is_loopback=False, grants=table) == 401
     assert admit_upgrade(mount, "room-1", headers, secure=True, bind_is_loopback=False, grants=table) == 401
@@ -287,7 +287,7 @@ def test_binding_mismatch_spends_grant() -> None:
             _mount(),
             [
                 ("Origin", ORIGIN),
-                ("Sec-WebSocket-Protocol", f"vertebra.livestate.v1, vertebra.ticket.{TICKET}"),
+                ("Sec-WebSocket-Protocol", f"vertebra.livestate.v1, {TICKET}"),
                 ("Authorization", "Bearer token"),
                 ("Cookie", "sid=1"),
                 ("X-Trace", "abc"),
@@ -377,7 +377,7 @@ async def test_unusable_frames_close_the_socket(frame: str | bytes, code: int) -
     ("origin", "ticket", "status"),
     [
         pytest.param("https://evil.test", "issued", 403, id="disallowed-origin"),
-        pytest.param(ORIGIN, "z" * 43, 401, id="unknown-ticket"),
+        pytest.param(ORIGIN, "wsct." + "A" * 22 + "." + "A" * 43, 401, id="unknown-ticket"),
     ],
 )
 async def test_open_denials_map_401_and_403(origin: str, ticket: str, status: int) -> None:

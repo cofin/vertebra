@@ -13,19 +13,8 @@ import msgspec
 import pytest
 
 from tests._support.http import YieldingCacheStore
-from vertebra.agent import (
-    AgentContext,
-    CallerIdentity,
-    Tool,
-    WorkflowAction,
-    WorkflowEngine,
-    WorkflowPlan,
-    WorkflowPlanCheckpoint,
-    WorkflowPlanStep,
-    workflow_store,
-)
-from vertebra.agent.core import cache_lease
-from vertebra.agent.mcp import _cache_index
+from vertebra.agent import AgentContext, CallerIdentity, Tool, WorkflowEngine, workflow_store
+from vertebra.agent.workflow import WorkflowAction, WorkflowPlan, WorkflowPlanCheckpoint, WorkflowPlanStep
 from vertebra.agent.workflow_store import (
     CacheWorkflowCheckpointStore,
     MemoryWorkflowCheckpointStore,
@@ -33,7 +22,8 @@ from vertebra.agent.workflow_store import (
     StoredCheckpoint,
     WorkflowCheckpointStore,
 )
-from vertebra.cache import AsyncCacheStore, SyncCacheStore
+from vertebra.cache import CLAIM_LEASE_S, CLAIM_WRITE_WINDOW_S, AsyncCacheStore, SyncCacheStore, claim_revision
+from vertebra.cache import lease as cache_lease
 from vertebra.db import OperationalError
 from vertebra.utils.concurrency import TaskGroup
 from vertebra.utils.module_loader import ensure_module
@@ -561,13 +551,13 @@ class _HookedCacheStore(YieldingCacheStore):
             await self.on_set(key, value, ttl, self.set_calls)
 
 
-def test_cache_lease_constants_and_reexport() -> None:
-    """Verify claim_revision and both CLAIM constants live in core.cache_lease and re-export from mcp._cache_index."""
+def test_cache_lease_constants_and_exports() -> None:
+    """Verify claim_revision and both CLAIM constants live in vertebra.cache.lease and export from vertebra.cache."""
     assert cache_lease.CLAIM_LEASE_S == 5.0
     assert cache_lease.CLAIM_WRITE_WINDOW_S == 2.5
-    assert _cache_index.CLAIM_LEASE_S is cache_lease.CLAIM_LEASE_S
-    assert _cache_index.CLAIM_WRITE_WINDOW_S is cache_lease.CLAIM_WRITE_WINDOW_S
-    assert _cache_index.claim_revision is cache_lease.claim_revision
+    assert CLAIM_LEASE_S is cache_lease.CLAIM_LEASE_S
+    assert CLAIM_WRITE_WINDOW_S is cache_lease.CLAIM_WRITE_WINDOW_S
+    assert claim_revision is cache_lease.claim_revision
 
 
 async def test_cache_checkpoint_store_race_and_partial_updates() -> None:

@@ -12,8 +12,8 @@ from tests._support.http import status_route
 from vertebra._vertebra import Request, SharedCache
 from vertebra.cache import AsyncCacheStore
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
-from vertebra.framework import TooManyRequestsException
 from vertebra.framework.app import Vertebra
+from vertebra.framework.exceptions import TooManyRequestsException
 from vertebra.framework.security import (
     MemoryRateLimitStore,
     RateLimitConfig,
@@ -160,8 +160,8 @@ def test_rate_limit_guard_refills_and_caps_at_capacity() -> None:
     assert [guard.allow("client-1") for _ in range(3)] == [True, True, False]
 
 
-def test_rate_limit_guard_evicts_oldest_key_at_max_keys() -> None:
-    """RateLimitGuard forwards max_keys to native Rust so keys beyond max_keys evict the oldest bucket."""
+def test_rate_limit_guard_fails_closed_at_max_keys_until_refill() -> None:
+    """RateLimitGuard rejects new keys while max_keys buckets remain depleted and evicts refilled buckets."""
     guard = RateLimitGuard(capacity=1, refill_rate=0.0, max_keys=2)
     assert guard.max_keys == 2
     assert guard.allow("client-a") is True
@@ -169,10 +169,16 @@ def test_rate_limit_guard_evicts_oldest_key_at_max_keys() -> None:
     assert guard.reset_after("client-a") == float("inf")
     assert guard.allow("client-b") is True
     assert guard.remaining("client-b") == 0
-    assert guard.allow("client-c") is True
-    assert guard.remaining("client-c") == 0
-    assert guard.remaining("client-a") == 1
-    assert guard.allow("client-a") is True
+    assert guard.allow("client-c") is False
+    assert guard.remaining("client-a") == 0
+    assert guard.allow("client-a") is False
+
+    refilling = RateLimitGuard(capacity=1, refill_rate=100.0, max_keys=2)
+    assert refilling.allow("client-a") is True
+    assert refilling.allow("client-b") is True
+    assert refilling.allow("client-c") is False
+    time.sleep(0.03)
+    assert refilling.allow("client-c") is True
 
 
 def test_rate_limit_guard_rejects_non_positive_max_keys() -> None:

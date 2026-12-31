@@ -227,9 +227,9 @@ def server_options[F: Callable[..., Any]](func: F) -> F:
         ),
         click.option(
             "--interface",
-            type=click.Choice(["auto", "asgi", "rsgi", "wsgi"], case_sensitive=False),
+            type=click.Choice(["auto", "asgi", "rsgi", "rsgi-sync", "wsgi"], case_sensitive=False),
             default="auto",
-            help="Gateway protocol interface (auto, asgi, rsgi, or wsgi)",
+            help="Gateway protocol interface (auto, asgi, rsgi, rsgi-sync, or wsgi)",
         ),
         click.option("--asgi", is_flag=True, default=False, help="Run in ASGI mode (disable native pipeline)"),
         click.option("--access-log-format", default=None, help="HTTP access log format"),

@@ -11,21 +11,27 @@ from unittest.mock import patch
 import pytest
 
 from vertebra.build import (
-    LOCKFILE_PRIORITY,
-    TAURI_TARGET_ENV,
     BuildConfig,
     TauriConfig,
     TauriTargetPlan,
+    export_tauri_spa,
+)
+from vertebra.build._orchestrator import DevServerProcess, run_vite_build
+from vertebra.build.executor import (
+    LOCKFILE_PRIORITY,
     build_exec_argv,
+    build_node_path_env,
     build_vite_argv,
     detect_package_manager,
-    export_tauri_spa,
+    find_node_modules_dirs,
+    find_workspace_search_dirs,
     resolve_local_bin,
+)
+from vertebra.build.tauri import (
+    TAURI_TARGET_ENV,
     resolve_tauri_target,
     validate_tauri_dev_url,
 )
-from vertebra.build._orchestrator import DevServerProcess, run_vite_build
-from vertebra.build.executor import build_node_path_env, find_node_modules_dirs, find_workspace_search_dirs
 from vertebra.utils.serializers import decode_json, encode_json
 
 

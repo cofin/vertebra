@@ -19,8 +19,8 @@ from vertebra.di import (
     DIContext,
     DIRegistry,
     Provider,
-    inspect_callable_bindings,
 )
+from vertebra.di.core import inspect_callable_bindings
 from vertebra.framework.app import State
 from vertebra.framework.exceptions import HTTPException
 from vertebra.framework.middleware.pipeline import compile_middleware_chain
@@ -1000,7 +1000,7 @@ def _build_async_scoped_unguarded(plan: CompiledHandlerPlan) -> Callable[[Any], 
                     DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx,
                 ):
                     result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
-                    if _h_is_async or inspect.isawaitable(result):
+                    if _h_is_async or is_middleware_awaitable(result):
                         result = await result
                     if _capture:
                         req_ctx.response_status = direct_submit_status(result, _status)
@@ -1031,7 +1031,7 @@ def _build_async_scoped_unguarded(plan: CompiledHandlerPlan) -> Callable[[Any], 
                 request_params=validated,
             ) as req_ctx:
                 result = _h(*(await assemble_async_args(_plans, request, validated, req_ctx)))
-                if _h_is_async or inspect.isawaitable(result):
+                if _h_is_async or is_middleware_awaitable(result):
                     result = await result
                 if _capture:
                     req_ctx.response_status = direct_submit_status(result, _status)
@@ -1056,7 +1056,7 @@ def _build_async_scoped_unguarded(plan: CompiledHandlerPlan) -> Callable[[Any], 
                 _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
-                return await result if _h_is_async or inspect.isawaitable(result) else result
+                return await result if _h_is_async or is_middleware_awaitable(result) else result
 
         return name_invoker(_invoke_handler_only, "_invoke_compiled_async")
 
@@ -1078,7 +1078,7 @@ def _build_async_scoped_unguarded(plan: CompiledHandlerPlan) -> Callable[[Any], 
             else assemble_sync_args(_plans, request, validated, _app_ctx)
         )
         result = _h(*call_args)
-        return await result if _h_is_async or inspect.isawaitable(result) else result
+        return await result if _h_is_async or is_middleware_awaitable(result) else result
 
     return name_invoker(_invoke_unscoped, "_invoke_compiled_async")
 
@@ -1332,12 +1332,15 @@ def is_server_exception(exc: Exception) -> bool:
     return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
 
 
+_COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
 _NON_AWAITABLE_TYPES = (dict, list, bytes, str, int, float, bool, type(None), Response)
 
 
 def is_middleware_awaitable(raw: Any) -> bool:
     """Preserve awaitable subclasses and metaclasses with custom equality."""
     cls = type(raw)
+    if cls is _COROUTINE_TYPE:
+        return True
     return (type(cls) is not type or cls not in _NON_AWAITABLE_TYPES) and inspect.isawaitable(raw)
 
 
@@ -1466,7 +1469,7 @@ def _wrap_route_middleware_spec(
             except BaseException:
                 await pending.abandon(status_code=500)
                 raise
-        if pending.background_tasks:
+        if pending.has_background_tasks:
             bg_cls = ensure_module("vertebra.framework.queues.background").BackgroundResponse
             return bg_cls(content=response, background=tuple(pending.background_tasks))
         return response

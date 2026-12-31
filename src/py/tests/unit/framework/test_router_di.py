@@ -25,9 +25,9 @@ from vertebra.di import (
     Provider,
     ProviderKind,
     TypeDependency,
-    inspect_callable_bindings,
     provide,
 )
+from vertebra.di.core import inspect_callable_bindings
 from vertebra.framework.exceptions import RouteNameCollisionError
 from vertebra.framework.openapi import OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromQuery, ParameterKwarg

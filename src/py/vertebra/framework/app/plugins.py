@@ -24,10 +24,10 @@ from vertebra.framework.plugins import (
     ReceiveRoutePlugin,
     SerializationPlugin,
 )
-from vertebra.framework.routing.router import Route
+from vertebra.framework.routing.router import Route, merge_layer_auth_opt
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security.policy import RUNTIME_PLAN_OPT_KEY
+from vertebra.framework.security.policy import AUTH_OPT_KEY, RUNTIME_PLAN_OPT_KEY, AuthenticationPolicy
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
 from vertebra.framework.stores import MemoryStore, acquire_shared_stores
@@ -157,6 +157,7 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
     live_config = _snapshot_app_config(app, extra_plugins=(target,))
 
     live_config = run_dynamic_plugin_init(live_config, seen=set(existing_plugin_ids))
+    merged_opt = merge_layer_auth_opt(live_config.opt, live_config.auth, layer="Vertebra")
 
     new_plugins = PluginRegistry(live_config.plugins)
     added_deps: dict[DependencyKey, Provider | Callable[..., Any]] = {
@@ -197,6 +198,7 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
     app._di_check_graph_divergence_ignore = frozenset(live_config.di_check_graph_divergence_ignore)
     app._guards = tuple(live_config.guards)
     app._middleware = tuple(live_config.middleware)
+    app._websocket_middleware = tuple(live_config.websocket_middleware)
     app._cors_config = live_config.cors_config
     app._compression_config = live_config.compression_config
     app._proxy_headers_config = live_config.proxy_headers_config
@@ -214,7 +216,7 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
         app._stores[app._response_cache_config.store] = MemoryStore()
     acquire_shared_stores(id(app), app._stores.values())
     app._type_encoders = dict(live_config.type_encoders)
-    app._opt = dict(live_config.opt)
+    app._opt = merged_opt
     app._parameters = coerce_layer_parameters(live_config.parameters)
     app._tags = tuple(live_config.tags)
     app._openapi_config = live_config.openapi_config
@@ -298,6 +300,10 @@ def _collect_app_and_mounted_routes(app: "Vertebra") -> list[Any]:
 
 def _snapshot_app_config(app: "Vertebra", *, extra_plugins: Sequence[Any] = ()) -> AppConfig:
     """Build a mutable ``AppConfig`` snapshot from an initialized ``Vertebra`` instance."""
+    opt_snapshot = dict(app._opt)
+    auth_snapshot = (
+        opt_snapshot.pop(AUTH_OPT_KEY) if isinstance(opt_snapshot.get(AUTH_OPT_KEY), AuthenticationPolicy) else None
+    )
     return AppConfig(
         route_handlers=[],
         dependencies=dict(app._dependencies),
@@ -305,7 +311,9 @@ def _snapshot_app_config(app: "Vertebra", *, extra_plugins: Sequence[Any] = ()) 
         di_check_graph_divergence=app._di_check_graph_divergence,
         di_check_graph_divergence_ignore=list(app._di_check_graph_divergence_ignore),
         guards=list(app._guards),
+        auth=auth_snapshot,
         middleware=list(app._middleware),
+        websocket_middleware=list(app._websocket_middleware),
         cors_config=app._cors_config,
         compression_config=app._compression_config,
         proxy_headers_config=app._proxy_headers_config,
@@ -323,7 +331,7 @@ def _snapshot_app_config(app: "Vertebra", *, extra_plugins: Sequence[Any] = ()) 
         stores=dict(app._stores),
         openapi_config=app._openapi_config,
         type_encoders=dict(app._type_encoders),
-        opt=dict(app._opt),
+        opt=opt_snapshot,
         parameters=list(app._parameters),
         debug=app._debug,
         cross_origin_isolation=app._cross_origin_isolation,

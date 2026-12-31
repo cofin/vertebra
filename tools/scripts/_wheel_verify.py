@@ -87,7 +87,7 @@ _CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
     "vertebra/extensions/alchemy/__init__.py",
     "vertebra/extensions/broker/__init__.py",
 )
-_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"console_scripts", "sqlalchemy.dialects"})
+_CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"sqlalchemy.dialects"})
 _CORE_FORBIDDEN_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
     {"vertebra.agent.host_adapters", "vertebra.server.lifespan_hooks"}
 )
@@ -280,6 +280,11 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
     )
     if not has_binary:
         msg = f"Server wheel {server_wheel.name} is missing the vertebra-server binary"
+        raise RuntimeError(msg)
+
+    has_vtb = any(name.endswith((".data/scripts/vtb", ".data/scripts/vtb.exe")) for name in server_names)
+    if not has_vtb:
+        msg = f"Server wheel {server_wheel.name} is missing the vtb CLI launcher binary"
         raise RuntimeError(msg)
 
     leaked_server_native = sorted(

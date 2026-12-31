@@ -837,8 +837,6 @@ _DEFAULT_SERVER_ENTRY_POINTS = (
 
 
 _DEFAULT_CORE_ENTRY_POINTS = (
-    "[console_scripts]\n"
-    "vtb = vertebra:main_cli\n\n"
     "[sqlalchemy.dialects]\n"
     "postgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n"
 )
@@ -926,6 +924,16 @@ def _base_core_wheel_entries(
             True,
             (
                 "[console_scripts]\nvtb = vertebra:main_cli\n\n"
+                "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n"
+            ),
+            "unexpected entry-point groups",
+        ),
+        (
+            None,
+            (),
+            None,
+            True,
+            (
                 "[sqlalchemy.dialects]\npostgresql.vertebra = vertebra.extensions.sqlalchemy.dialects.postgresql:SyncPostgreSQLDialect\n\n"
                 "[unexpected.group]\nfoo = bar:baz\n"
             ),
@@ -1007,6 +1015,7 @@ def _base_server_wheel_entries(
         entries["vertebra_server-0.12.0.dist-info/entry_points.txt"] = entry_points_text.encode("utf-8")
     if include_binary:
         entries["vertebra_server-0.12.0.data/scripts/vertebra-server"] = b"\x7fELF"
+        entries["vertebra_server-0.12.0.data/scripts/vtb"] = b"\x7fELF"
     return entries
 
 

@@ -527,7 +527,7 @@ def _make_cloud_token_provider(provider_kind: str) -> Any:
     ("dsn", "expected_modes"),
     [
         ("postgresql://iam_user@pg.remote.example:5432/appdb", ["verify-full"]),
-        ("postgresql+vtb://iam_user@pg.remote.example:5432/appdb", ["verify-full"]),
+        ("postgresql+vertebra://iam_user@pg.remote.example:5432/appdb", ["verify-full"]),
         ("postgresql://iam_user@10.0.0.42:5432/appdb", ["verify-full"]),
         ("postgresql://iam_user@localhost%25evil.example.com:5432/appdb", ["verify-full"]),
         ("host=pg.remote.example port=5432 user=iam_user dbname=appdb", ["verify-full"]),
@@ -619,7 +619,7 @@ def test_postgres_cloud_auth_explicit_sslmode_policy_on_remote_targets(
             cfg = PostgreSQLConfig(dsn=f"{remote_dsn}?sslmode={explicit_mode}", token_provider=provider)
         elif mode_source == "vtb_url":
             cfg = PostgreSQLConfig.from_url(
-                f"postgresql+vtb://iam_user@pg.remote.example:5432/appdb?sslmode={explicit_mode}",
+                f"postgresql+vertebra://iam_user@pg.remote.example:5432/appdb?sslmode={explicit_mode}",
                 token_provider=provider,
             )
         elif mode_source == "conninfo":
@@ -679,6 +679,7 @@ def test_postgres_cloud_auth_loopback_targets_keep_explicit_sslmode(
         ({"sslmode": "verify-full", "tls_profile": "modern"}, "expected `compatible` or `strict`"),
         ({"sslmode": "disable", "tls_profile": "strict"}, "sslmode='disable'"),
         ({"sslmode": "prefer", "tls_profile": "strict"}, "sslmode='prefer'"),
+        ({"sslmode": "require", "tls_profile": "strict"}, "ca_pem"),
     ],
 )
 def test_native_postgres_client_rejects_invalid_tls_profile(
@@ -686,7 +687,7 @@ def test_native_postgres_client_rejects_invalid_tls_profile(
     kwargs: dict[str, Any],
     match_pattern: str,
 ) -> None:
-    """Native PostgreSQL clients reject an unknown `tls_profile` and `strict` with a plaintext-capable `sslmode`."""
+    """Native PostgreSQL clients reject an unknown `tls_profile` and unverified `strict` `sslmode` values."""
     with pytest.raises(Exception, match=match_pattern) as exc_info:
         client_cls(user="alice", database="app", host="db.internal", **kwargs)
     assert not isinstance(exc_info.value, TypeError)
@@ -698,7 +699,8 @@ def test_native_postgres_client_rejects_invalid_tls_profile(
     [
         {"sslmode": "prefer"},
         {"sslmode": "disable", "tls_profile": "compatible"},
-        {"sslmode": "require", "tls_profile": "strict"},
+        {"sslmode": "require", "tls_profile": "compatible"},
+        {"sslmode": "require", "tls_profile": "strict", "ca_pem": b"-----BEGIN CERTIFICATE-----\n"},
         {"sslmode": "verify-ca", "tls_profile": "strict"},
         {"sslmode": "verify-full", "tls_profile": "strict"},
         {"sslmode": "prefer", "tls_profile": "strict", "cloud_sql_instance": "proj-a:us-central1:inst-1"},

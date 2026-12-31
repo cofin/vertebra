@@ -31,6 +31,9 @@ __all__ = (
 )
 
 DEFAULT_ORACLE_DSN: Final[str] = "oracle://localhost:1521/FREEPDB1"
+_MAX_WALLET_ZIP_ENTRIES: Final[int] = 64
+_MAX_WALLET_ENTRY_BYTES: Final[int] = 1_048_576
+_MAX_WALLET_TOTAL_BYTES: Final[int] = 4_194_304
 
 
 class OracleConnectDescriptor(FrozenBaseStruct, frozen=True, gc=False):
@@ -130,20 +133,47 @@ class OracleWallet(FrozenBaseStruct, frozen=True):
         """Extract `tnsnames.ora`, `sqlnet.ora`, `ewallet.pem`, and `cwallet.sso` from a `.zip` byte buffer."""
         try:
             with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > _MAX_WALLET_ZIP_ENTRIES:
+                    msg = (
+                        f"Oracle wallet zip archive exceeds maximum entry count "
+                        f"({len(infos)} > {_MAX_WALLET_ZIP_ENTRIES})"
+                    )
+                    raise ImproperConfigurationError(msg)
                 tnsnames = ""
                 sqlnet = ""
                 ewallet = b""
                 cwallet = b""
-                for info in zf.infolist():
+                total_bytes = 0
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    remaining = _MAX_WALLET_TOTAL_BYTES - total_bytes
+                    read_limit = min(_MAX_WALLET_ENTRY_BYTES, remaining)
+                    with zf.open(info, "r") as member:
+                        content = member.read(read_limit + 1)
+                    if len(content) > _MAX_WALLET_ENTRY_BYTES:
+                        msg = (
+                            f"Oracle wallet zip entry {info.filename!r} exceeds maximum uncompressed size "
+                            f"({_MAX_WALLET_ENTRY_BYTES} bytes)"
+                        )
+                        raise ImproperConfigurationError(msg)
+                    total_bytes += len(content)
+                    if total_bytes > _MAX_WALLET_TOTAL_BYTES:
+                        msg = (
+                            "Oracle wallet zip archive exceeds maximum total uncompressed size "
+                            f"({_MAX_WALLET_TOTAL_BYTES} bytes)"
+                        )
+                        raise ImproperConfigurationError(msg)
                     basename = Path(info.filename).name.lower()
                     if basename == "tnsnames.ora":
-                        tnsnames = zf.read(info.filename).decode("utf-8", errors="replace")
+                        tnsnames = content.decode("utf-8", errors="replace")
                     elif basename == "sqlnet.ora":
-                        sqlnet = zf.read(info.filename).decode("utf-8", errors="replace")
+                        sqlnet = content.decode("utf-8", errors="replace")
                     elif basename == "ewallet.pem":
-                        ewallet = zf.read(info.filename)
+                        ewallet = content
                     elif basename == "cwallet.sso":
-                        cwallet = zf.read(info.filename)
+                        cwallet = content
                 aliases = OracleConnectDescriptor.parse_tnsnames_ora(tnsnames) if tnsnames else {}
                 return cls(
                     tnsnames_ora=tnsnames,
@@ -152,7 +182,7 @@ class OracleWallet(FrozenBaseStruct, frozen=True):
                     cwallet_sso=cwallet,
                     aliases=aliases,
                 )
-        except zipfile.BadZipFile as exc:
+        except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
             raise ImproperConfigurationError(f"Invalid Oracle wallet zip archive: {exc}") from exc
 
     @classmethod

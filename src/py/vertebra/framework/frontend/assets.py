@@ -68,7 +68,7 @@ FALLBACK_CLIENT_SUBPATHS: tuple[tuple[str, str, str], ...] = (
     ("./agent/a2ui", "./agent/a2ui.js", "./agent/a2ui.d.ts"),
     ("./agent/stream", "./agent/stream.js", "./agent/stream.d.ts"),
     ("./agent/workflow", "./agent/workflow.js", "./agent/workflow.d.ts"),
-    ("./acp", "./acp.js", "./acp.d.ts"),
+    ("./agent/acp", "./agent/acp.js", "./agent/acp.d.ts"),
 )
 
 type ManifestTarget = Literal["worker", "service-worker"]

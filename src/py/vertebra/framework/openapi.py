@@ -21,9 +21,9 @@ from vertebra.di import (
     DIGraphError,
     DIRegistry,
     Provider,
-    coerce_dependencies,
-    inspect_callable_bindings,
 )
+from vertebra.di.core import inspect_callable_bindings
+from vertebra.di.registry import coerce_dependencies
 from vertebra.framework._openapi_pydantic import (
     SchemaMode,
     build_pydantic_json_schemas,
@@ -67,6 +67,7 @@ from vertebra.framework.security.policy import (
     AuthenticationMechanism,
     SecurityRuntimePlan,
 )
+from vertebra.server.dispatch.arguments import resolve_bare_di_key
 from vertebra.server.routing.paths import make_handler_id, resolve_path_converter
 from vertebra.typing import Empty
 from vertebra.utils.module_loader import ensure_module
@@ -793,6 +794,15 @@ class OpenAPISpecBuilder:
                         annotation=path_fallback_types.get(param_decl.wire_name, str),
                     )
                 handler_param_decls.append(param_decl)
+                continue
+            bare_di_key = self._resolve_bare_di_binding(
+                binding.annotation,
+                effective_registry,
+                handler=handler,
+                param_name=binding.name,
+            )
+            if bare_di_key is not None:
+                di_keys.append(bare_di_key)
                 continue
             if not body_seen and request_body_schema is None:
                 if is_struct_type(binding.annotation):
@@ -1782,6 +1792,28 @@ class OpenAPISpecBuilder:
                 if arg is not Ellipsis
             )
         return False
+
+    @staticmethod
+    def _resolve_bare_di_binding(
+        annotation: Any,
+        effective_registry: DIRegistry | None,
+        *,
+        handler: Callable[..., Any],
+        param_name: str,
+    ) -> DependencyKey | None:
+        """Resolve an unmarked parameter annotation to a registered DI provider key for OpenAPI."""
+        if effective_registry is None:
+            return None
+        try:
+            bare_di_key, _ = resolve_bare_di_key(
+                annotation,
+                effective_registry,
+                handler_name=getattr(handler, "__qualname__", getattr(handler, "__name__", "<handler>")),
+                param_name=param_name,
+            )
+        except DIGraphError:
+            return None
+        return bare_di_key
 
     @staticmethod
     def _match_framework_seed_type(annotation: Any) -> type[Any] | None:

@@ -30,7 +30,7 @@ __all__ = (
     "resolve_test_mount",
 )
 
-type MountProtocol = Literal["vertebra", "asgi", "wsgi", "rsgi"]
+type MountProtocol = Literal["vertebra", "asgi", "wsgi", "rsgi", "rsgi-sync"]
 type MountHttpResult = tuple[int, list[tuple[str, str]], bytes, list[bytes] | None]
 
 
@@ -136,8 +136,8 @@ def compile_test_mounts(
             normalized_protocol = raw_protocol.strip().lower()
             if normalized_protocol == "auto":
                 resolved_protocol = detect_interface(target)
-            elif normalized_protocol in {"asgi", "wsgi", "rsgi"}:
-                resolved_protocol = cast("Literal['asgi', 'wsgi', 'rsgi']", normalized_protocol)
+            elif normalized_protocol in {"asgi", "wsgi", "rsgi", "rsgi-sync"}:
+                resolved_protocol = cast("Literal['asgi', 'wsgi', 'rsgi', 'rsgi-sync']", normalized_protocol)
             else:
                 msg = f"Unsupported mount protocol {raw_protocol!r} for prefix {prefix or '/'!r}"
                 raise ValueError(msg)
@@ -211,10 +211,10 @@ class MountLifespanManager:
 
     def __init__(self) -> None:
         """Initialize an empty lifespan entry stack."""
-        self._entries: list[tuple[Literal["vertebra", "asgi"], Any]] = []
+        self._entries: list[tuple[Literal["vertebra", "asgi", "rsgi"], Any]] = []
 
     async def startup(self, mounts: Sequence[CompiledTestMount]) -> None:
-        """Start all compiled ``Vertebra`` and ASGI mount lifespans, unwinding on failure."""
+        """Start all compiled ``Vertebra``, ASGI, and RSGI mount lifespans, unwinding on failure."""
         try:
             await self._start_mounts(mounts)
         except BaseException:
@@ -235,14 +235,24 @@ class MountLifespanManager:
                 started_state = await lifespan.startup()
                 mount.lifespan_state.update(started_state)
                 self._entries.append(("asgi", lifespan))
+            elif mount.protocol in {"rsgi", "rsgi-sync"}:
+                init_fn = getattr(mount.target, "__rsgi_init__", None)
+                if callable(init_fn):
+                    init_fn()
+                del_fn = getattr(mount.target, "__rsgi_del__", None)
+                if callable(del_fn):
+                    self._entries.append(("rsgi", del_fn))
 
     async def shutdown(self) -> None:
         """Shut down all entered mount lifespans in reverse LIFO order."""
         if not self._entries:
             return
-        _, handle = self._entries.pop()
+        kind, handle = self._entries.pop()
         try:
-            await handle.shutdown()
+            if kind == "rsgi":
+                handle()
+            else:
+                await handle.shutdown()
         finally:
             await self.shutdown()
 
@@ -399,7 +409,7 @@ async def dispatch_http_mount(
         )
         return asgi_response.status, list(asgi_response.headers), body_bytes, None
 
-    if mount.protocol == "rsgi":
+    if mount.protocol in {"rsgi", "rsgi-sync"}:
         raw_sub_path = request.raw_path.decode()
         override_path = None if _path_matches_prefix(raw_sub_path, concrete_prefix) else request.path
         mount_request = _build_mount_request(
@@ -418,16 +428,22 @@ async def dispatch_http_mount(
             client=client_addr,
             root_path=full_root_path,
         )
-        protocol = mount_request.rsgi_protocol()
+        protocol: Any = (
+            mount_request.rsgi_sync_protocol() if mount.protocol == "rsgi-sync" else mount_request.rsgi_protocol()
+        )
         try:
-            result = rsgi_target(rsgi_scope, protocol)
-            if inspect.isawaitable(result):
-                await result
-            rsgi_response = protocol.take_response()
+            if mount.protocol == "rsgi-sync":
+                await asyncio.to_thread(rsgi_target, rsgi_scope, protocol)
+            else:
+                result = rsgi_target(rsgi_scope, protocol)
+                if inspect.isawaitable(result):
+                    await result
         except Exception:
             if raise_server_exceptions:
                 raise
             return _error_response_tuple()
+        protocol.close()
+        rsgi_response = protocol.take_response()
         body_bytes = bytes(rsgi_response.body)
         if not body_bytes and protocol.file_path is not None:
             file_bytes = await asyncio.to_thread(Path(protocol.file_path).read_bytes)

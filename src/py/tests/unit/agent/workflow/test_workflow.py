@@ -9,26 +9,21 @@ from typing import Any, cast
 import msgspec
 import pytest
 
-from vertebra.agent import (
-    AgentContext,
-    AsyncConfirmationGate,
-    CallerIdentity,
+from vertebra.agent import AgentContext, CallerIdentity, Tool, Workflow, WorkflowContext, WorkflowEngine
+from vertebra.agent.confirmation import AsyncConfirmationGate
+from vertebra.agent.workflow import (
     Edge,
     FunctionNode,
-    Tool,
-    Workflow,
     WorkflowAction,
     WorkflowCheckpoint,
-    WorkflowContext,
-    WorkflowEngine,
     WorkflowLiveState,
     WorkflowOutputBinding,
     WorkflowPlan,
     WorkflowPlanCheckpoint,
     WorkflowPlanStep,
     WorkflowReservation,
+    _topology,
 )
-from vertebra.agent.workflow import _topology
 from vertebra.agent.workflow import engine as workflow_engine_mod
 from vertebra.agent.workflow import graph as workflow_graph_mod
 from vertebra.agent.workflow_store import MemoryWorkflowCheckpointStore, StoredCheckpoint

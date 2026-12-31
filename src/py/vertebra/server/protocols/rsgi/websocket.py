@@ -1,4 +1,4 @@
-"""RSGI v1.6 WebSocket protocol served through the ASGI WebSocket session interface."""
+"""RSGI 2.0 WebSocket protocol served through the ASGI WebSocket session interface."""
 
 import asyncio
 import enum
@@ -8,14 +8,18 @@ from typing import Any
 
 import msgspec
 
-from vertebra._vertebra import RsgiScope
+from vertebra._vertebra import RSGIProtocolClosed, RSGIProtocolError, RsgiScope
 
 __all__ = (
-    "RsgiProtocolClosed",
+    "RSGIProtocolClosed",
+    "RSGIProtocolError",
     "RsgiWebSocketApp",
     "RsgiWebSocketMessage",
     "RsgiWebSocketMessageType",
     "RsgiWebSocketProtocol",
+    "RsgiWebSocketReader",
+    "RsgiWebSocketWriter",
+    "build_rsgi_websocket_scope",
 )
 
 type AsgiReceive = Callable[[], Awaitable[dict[str, Any]]]
@@ -23,48 +27,101 @@ type AsgiSend = Callable[[dict[str, Any]], Awaitable[None]]
 
 _HTTP_RESPONSE_EXTENSION = "websocket.http.response"
 _DEFAULT_REJECT_STATUS = 403
+_WS_SCHEME_MAP: dict[str, str] = {"ws": "http", "wss": "https"}
 
 
 class RsgiWebSocketMessageType(enum.IntEnum):
-    """RSGI WebSocket message kinds delivered by `RsgiWebSocketProtocol.receive`."""
+    """RSGI 2.0 WebSocket message kinds delivered by ``RsgiWebSocketReader.read``."""
 
-    closed = 0
+    close = 0
     bytes = 1
     string = 2
 
 
 class RsgiWebSocketMessage(msgspec.Struct, frozen=True, gc=False):
-    """One inbound RSGI WebSocket message."""
+    """One inbound RSGI 2.0 WebSocket message."""
 
     kind: RsgiWebSocketMessageType
-    """Message kind: `closed`, `bytes`, or `string`."""
+    """Message kind: ``close``, ``bytes``, or ``string``."""
     data: bytes | str | None = None
-    """Payload: `bytes` for binary frames, `str` for text frames, `None` once closed."""
+    """Payload: ``bytes`` for binary frames, ``str`` for text frames, ``None`` once closed."""
 
 
-class RsgiProtocolClosed(RuntimeError):
-    """Raised when an application sends on a WebSocket that has already closed."""
+_CLOSE_MESSAGE = RsgiWebSocketMessage(RsgiWebSocketMessageType.close)
 
 
-_CLOSED_MESSAGE = RsgiWebSocketMessage(RsgiWebSocketMessageType.closed)
+class RsgiWebSocketReader:
+    """RSGI 2.0 inbound WebSocket message reader returned by ``RsgiWebSocketProtocol.accept``."""
+
+    __slots__ = ("_protocol",)
+
+    def __init__(self, protocol: "RsgiWebSocketProtocol") -> None:
+        self._protocol = protocol
+
+    async def read(self) -> RsgiWebSocketMessage:
+        """Wait for the next inbound message.
+
+        Returns:
+            The next text or binary message, or a ``close`` message once the connection ends.
+        """
+        return await self._protocol._read_message()
+
+
+class RsgiWebSocketWriter:
+    """RSGI 2.0 outbound WebSocket message writer returned by ``RsgiWebSocketProtocol.accept``."""
+
+    __slots__ = ("_protocol",)
+
+    def __init__(self, protocol: "RsgiWebSocketProtocol") -> None:
+        self._protocol = protocol
+
+    async def write_bytes(self, data: bytes) -> None:
+        """Send a binary message.
+
+        Args:
+            data: Message payload.
+
+        Raises:
+            RSGIProtocolClosed: The writer or connection has closed.
+        """
+        await self._protocol._write_bytes(data)
+
+    async def write_str(self, data: str) -> None:
+        """Send a text message.
+
+        Args:
+            data: Message payload.
+
+        Raises:
+            RSGIProtocolClosed: The writer or connection has closed.
+        """
+        await self._protocol._write_str(data)
+
+    def close(self, code: int = 1000) -> None:
+        """Close the WebSocket connection with ``code``.
+
+        Args:
+            code: WebSocket close code sent to the client.
+        """
+        self._protocol.close(code)
 
 
 class RsgiWebSocketProtocol:
-    """RSGI WebSocket protocol and transport bound to one ASGI WebSocket session.
+    """RSGI 2.0 WebSocket protocol bound to one ASGI WebSocket session.
 
-    `accept()` returns the same object, which then serves as the RSGI transport
-    (`receive`, `send_bytes`, `send_str`).
+    ``accept()`` returns a ``(RsgiWebSocketReader, RsgiWebSocketWriter)`` pair and raises
+    ``RSGIProtocolError`` if called more than once.
     """
 
     __slots__ = ("_accepted", "_close_task", "_closed", "_http_response", "_receive", "_send")
 
     def __init__(self, receive: AsgiReceive, send: AsgiSend, *, http_response: bool) -> None:
-        """Bind the protocol to ASGI `receive`/`send` callables.
+        """Bind the protocol to ASGI ``receive``/``send`` callables.
 
         Args:
-            receive: ASGI receive callable positioned after `websocket.connect`.
+            receive: ASGI receive callable positioned after ``websocket.connect``.
             send: ASGI send callable.
-            http_response: Whether the session supports the `websocket.http.response` extension.
+            http_response: Whether the session supports the ``websocket.http.response`` extension.
         """
         self._receive = receive
         self._send = send
@@ -73,28 +130,35 @@ class RsgiWebSocketProtocol:
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
 
-    async def accept(self) -> "RsgiWebSocketProtocol":
-        """Accept the WebSocket upgrade and return the transport.
+    async def accept(self) -> tuple[RsgiWebSocketReader, RsgiWebSocketWriter]:
+        """Accept the WebSocket upgrade and return ``(reader, writer)``.
 
         Returns:
-            This protocol, acting as the RSGI WebSocket transport.
+            Pair of ``(RsgiWebSocketReader, RsgiWebSocketWriter)`` bound to this session.
 
         Raises:
-            RsgiProtocolClosed: The protocol was closed before accepting.
+            RSGIProtocolError: ``accept()`` was already called on this protocol.
+            RSGIProtocolClosed: The protocol was closed before accepting.
         """
+        if self._accepted:
+            msg = "WebSocket already accepted"
+            raise RSGIProtocolError(msg)
         if self._closed:
             msg = "WebSocket closed before accept"
-            raise RsgiProtocolClosed(msg)
-        if not self._accepted:
+            raise RSGIProtocolClosed(msg)
+        self._accepted = True
+        try:
             await self._send({"type": "websocket.accept"})
-            self._accepted = True
-        return self
+        except BaseException:
+            self._accepted = False
+            raise
+        return RsgiWebSocketReader(self), RsgiWebSocketWriter(self)
 
     def close(self, status: int | None = None) -> None:
-        """Close the connection, or reject the upgrade when called before `accept()`.
+        """Close the connection, or reject the upgrade when called before ``accept()``.
 
-        Before `accept()`, `status` is the HTTP rejection status (403 unless it is a
-        4xx/5xx code). After `accept()`, it is the WebSocket close code (default 1000).
+        Before ``accept()``, ``status`` is the HTTP rejection status (403 unless it is a
+        4xx/5xx code). After ``accept()``, it is the WebSocket close code (default 1000).
 
         Args:
             status: HTTP rejection status or WebSocket close code.
@@ -103,47 +167,6 @@ class RsgiWebSocketProtocol:
             return
         self._closed = True
         self._close_task = asyncio.get_running_loop().create_task(self._send_close(status))
-
-    async def receive(self) -> RsgiWebSocketMessage:
-        """Wait for the next inbound message.
-
-        Returns:
-            The next text or binary message, or a `closed` message once the connection ends.
-        """
-        if self._closed:
-            return _CLOSED_MESSAGE
-        message = await self._receive()
-        if message["type"] == "websocket.receive":
-            text = message.get("text")
-            if text is not None:
-                return RsgiWebSocketMessage(RsgiWebSocketMessageType.string, text)
-            return RsgiWebSocketMessage(RsgiWebSocketMessageType.bytes, bytes(message.get("bytes") or b""))
-        self._closed = True
-        return _CLOSED_MESSAGE
-
-    async def send_bytes(self, data: bytes) -> None:
-        """Send a binary message.
-
-        Args:
-            data: Message payload.
-
-        Raises:
-            RsgiProtocolClosed: The connection has closed.
-        """
-        self._ensure_open()
-        await self._send({"type": "websocket.send", "bytes": bytes(data)})
-
-    async def send_str(self, data: str) -> None:
-        """Send a text message.
-
-        Args:
-            data: Message payload.
-
-        Raises:
-            RsgiProtocolClosed: The connection has closed.
-        """
-        self._ensure_open()
-        await self._send({"type": "websocket.send", "text": data})
 
     async def finish(self) -> None:
         """Close the connection if the application did not, and wait for the close to be sent."""
@@ -157,10 +180,30 @@ class RsgiWebSocketProtocol:
         if self._close_task is not None:
             self._close_task.cancel()
 
+    async def _read_message(self) -> RsgiWebSocketMessage:
+        if self._closed:
+            return _CLOSE_MESSAGE
+        message = await self._receive()
+        if message["type"] == "websocket.receive":
+            text = message.get("text")
+            if text is not None:
+                return RsgiWebSocketMessage(RsgiWebSocketMessageType.string, text)
+            return RsgiWebSocketMessage(RsgiWebSocketMessageType.bytes, bytes(message.get("bytes") or b""))
+        self._closed = True
+        return _CLOSE_MESSAGE
+
+    async def _write_bytes(self, data: bytes) -> None:
+        self._ensure_open()
+        await self._send({"type": "websocket.send", "bytes": bytes(data)})
+
+    async def _write_str(self, data: str) -> None:
+        self._ensure_open()
+        await self._send({"type": "websocket.send", "text": data})
+
     def _ensure_open(self) -> None:
         if self._closed:
             msg = "WebSocket connection is closed"
-            raise RsgiProtocolClosed(msg)
+            raise RSGIProtocolClosed(msg)
 
     async def _send_close(self, status: int | None) -> None:
         if self._accepted:
@@ -175,7 +218,7 @@ class RsgiWebSocketProtocol:
 
 
 class RsgiWebSocketApp:
-    """ASGI WebSocket callable that drives an RSGI v1.6 application's WebSocket protocol.
+    """ASGI WebSocket callable that drives an RSGI 2.0 application's WebSocket protocol.
 
     Lets the server's WebSocket bridge and the test client serve RSGI mounts with
     the same ASGI session machinery, security checks, and close handling as ASGI mounts.
@@ -187,7 +230,7 @@ class RsgiWebSocketApp:
         """Wrap an RSGI application.
 
         Args:
-            app: RSGI application object or `(scope, protocol)` callable.
+            app: RSGI application object or ``(scope, protocol)`` callable.
         """
         self._target: Callable[[RsgiScope, RsgiWebSocketProtocol], Any] = getattr(app, "__rsgi__", app)
 
@@ -216,25 +259,23 @@ class RsgiWebSocketApp:
 
 
 def build_rsgi_websocket_scope(scope: Mapping[str, Any]) -> RsgiScope:
-    """Translate an ASGI WebSocket scope into an RSGI v1.6 `ws` scope.
+    """Translate an ASGI WebSocket scope into an RSGI 2.0 ``ws`` scope.
 
     Args:
-        scope: ASGI WebSocket scope with the mount-relative `path` and mount `root_path`.
+        scope: ASGI WebSocket scope with the mount-relative ``path``.
 
     Returns:
-        RSGI scope whose `path` is mount-relative and whose `root_path` is the mount prefix.
+        RSGI 2.0 scope whose ``path`` is mount-relative.
     """
-    root_path = str(scope.get("root_path") or "")
-    path = str(scope["path"])
+    raw_scheme = str(scope["scheme"])
     return RsgiScope(
         proto="ws",
         http_version=str(scope.get("http_version") or "1.1"),
         server=_format_address(scope.get("server"), "127.0.0.1:8000"),
         client=_format_address(scope.get("client"), "127.0.0.1:0"),
-        scheme=str(scope["scheme"]),
+        scheme=_WS_SCHEME_MAP.get(raw_scheme, raw_scheme),
         method="GET",
-        path=f"{root_path}{path}",
-        root_path=root_path,
+        path=str(scope["path"]),
         query_string=bytes(scope["query_string"]).decode("latin-1"),
         headers=[(bytes(name).decode("latin-1"), bytes(value).decode("latin-1")) for name, value in scope["headers"]],
     )

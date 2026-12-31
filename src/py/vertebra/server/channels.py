@@ -85,8 +85,11 @@ class ChannelBus:
         "_lock",
         "_max_history",
         "_maxsize",
+        "_native_pubsub",
         "_node_id",
         "_notification_source",
+        "_pubsub_topic_prefix",
+        "_pump_tasks",
         "_queues",
         "_running",
         "_subscribed_channels",
@@ -105,12 +108,18 @@ class ChannelBus:
         change_feed: "ChangeFeed | None" = None,
         node_id: str | None = None,
         maxsize: int = 256,
+        native_pubsub: bool = False,
+        pubsub_topic_prefix: str = "",
     ) -> None:
         self._backend_kind: str = backend if isinstance(backend, str) else "memory"
         bus_backend = backend if isinstance(backend, ChannelBus) else None
         self._max_history = max(0, history)
         self._maxsize = max(1, maxsize)
         self._node_id = str(node_id) if node_id is not None else None
+        self._native_pubsub = bool(native_pubsub or (bus_backend.native_pubsub if bus_backend is not None else False))
+        self._pubsub_topic_prefix: str = pubsub_topic_prefix or (
+            bus_backend._pubsub_topic_prefix if bus_backend is not None else ""
+        )
         self._notification_source = (
             notification_source
             if notification_source is not None
@@ -135,6 +144,7 @@ class ChannelBus:
         self._queues: dict[asyncio.Queue[tuple[str, bytes] | None], asyncio.AbstractEventLoop | None] = {}
         self._closed_queues: weakref.WeakSet[asyncio.Queue[tuple[str, bytes] | None]] = weakref.WeakSet()
         self._listeners: list[Callable[[str, bytes], None]] = []
+        self._pump_tasks: list[asyncio.Task[None]] = []
         self._lock = threading.Lock()
         self._running = False
         if self._change_feed is not None:
@@ -180,6 +190,42 @@ class ChannelBus:
         """Return the feed used for local fan-in and spill hydration."""
         return self._change_feed
 
+    @property
+    def native_pubsub(self) -> bool:
+        """Whether publications are forwarded to the active Rust Pub/Sub bridge."""
+        return self._native_pubsub
+
+    def start_pumps(self, *, change_channel: str | None = None) -> tuple[asyncio.Task[None], ...]:
+        """Spawn background tasks pumping configured notification and change sources."""
+        loop = running_loop_or_none()
+        if loop is None:
+            return ()
+        self._pump_tasks = [task for task in self._pump_tasks if not task.done()]
+        existing_names = {task.get_name() for task in self._pump_tasks}
+        if self._notification_source is not None and "vertebra-channel-notify-pump" not in existing_names:
+            self._pump_tasks.append(loop.create_task(self.pump_notifications(), name="vertebra-channel-notify-pump"))
+        if self._change_source is not None and "vertebra-channel-change-pump" not in existing_names:
+            self._pump_tasks.append(
+                loop.create_task(
+                    self.pump_change_source(channel=change_channel),
+                    name="vertebra-channel-change-pump",
+                )
+            )
+        return tuple(self._pump_tasks)
+
+    async def stop_pumps(self) -> None:
+        """Cancel and await any active notification and change-source pump tasks."""
+        tasks = list(self._pump_tasks)
+        self._pump_tasks.clear()
+        if not tasks:
+            return
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
     def add_listener(self, listener: Callable[[str, bytes], None]) -> None:
         """Register an immediate callback for local message arrivals."""
         if listener not in self._listeners:
@@ -195,8 +241,9 @@ class ChannelBus:
         self._running = True
 
     async def on_shutdown(self) -> None:
-        """Stop streams and detach active subscriber queues."""
+        """Stop pump tasks, streams, and detach active subscriber queues."""
         self._running = False
+        await self.stop_pumps()
         running_loop = running_loop_or_none()
         with self._lock:
             targets = list(self._queues.items())
@@ -233,7 +280,7 @@ class ChannelBus:
                 close_meth()
 
     async def publish(self, data: bytes | str, channels: Iterable[str]) -> None:
-        """Forward publications to an optional transport and fan out locally once."""
+        """Forward publications to optional transports and fan out locally once."""
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         shared_feed = (
             self._change_feed is not None
@@ -243,16 +290,20 @@ class ChannelBus:
         for channel in channels:
             if not shared_feed:
                 self._fan_in_local(channel, payload)
+            if self._native_pubsub:
+                self._forward_native_pubsub(channel, payload)
             if self._notification_source is not None:
                 await self._notification_source.publish(channel, self._encode_wire_payload(channel, payload))
             elif self._sync_notification_source is not None:
                 self._sync_notification_source.publish(channel, self._encode_wire_payload(channel, payload))
 
     def publish_sync(self, data: bytes | str, channels: Iterable[str]) -> None:
-        """Forward publications synchronously to the transport and fan out locally."""
+        """Forward publications synchronously to optional transports and fan out locally."""
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
         for channel in channels:
             self._fan_in_local(channel, payload)
+            if self._native_pubsub:
+                self._forward_native_pubsub(channel, payload)
             if self._sync_notification_source is not None:
                 self._sync_notification_source.publish(channel, self._encode_wire_payload(channel, payload))
 
@@ -399,6 +450,11 @@ class ChannelBus:
             topic, payload = self._decode_change_event(event)
             if not shared_feed or (channel is not None and channel != topic):
                 self._fan_in_local(channel if channel is not None else topic, payload)
+
+    def _forward_native_pubsub(self, channel: str, payload: bytes) -> None:
+        topic = f"{self._pubsub_topic_prefix}{channel}" if self._pubsub_topic_prefix else channel
+        with contextlib.suppress(KeyError, RuntimeError):
+            pubsub_publish(topic, payload)
 
     def _encode_wire_payload(self, channel: str, payload: bytes) -> bytes:
         """Wrap ``payload`` in a stamped ``ChannelEnvelope`` when ``node_id`` is configured."""

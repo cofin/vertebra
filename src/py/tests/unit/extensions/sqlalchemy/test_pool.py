@@ -59,7 +59,7 @@ from vertebra.typing import ImproperConfigurationError
 
 def test_sync_dbapi_connection_driver_ownership_and_broker_isolation() -> None:
     """Shared registry drivers survive connection close while dedicated and custom-broker drivers close."""
-    url = "postgresql+vtb://localhost:5432/ownership_sync_db"
+    url = "postgresql+vertebra://localhost:5432/ownership_sync_db"
     shared_conn = SyncDBAPIConnection(url, share_pool=True)
     shared_driver: object = shared_conn.driver
     assert isinstance(shared_driver, SyncPostgreSQLDriver)
@@ -91,7 +91,7 @@ async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_clos
     tmp_path: Path,
 ) -> None:
     """Async DBAPI connections keep shared drivers open, isolate custom brokers, and settle active transactions."""
-    url = "postgresql+vtb_async://localhost:5432/ownership_async_db"
+    url = "postgresql+vertebra_async://localhost:5432/ownership_async_db"
     shared_conn = AsyncDBAPIConnection(url, share_pool=True)
     shared_driver: object = shared_conn.driver
     assert isinstance(shared_driver, AsyncPostgreSQLDriver)
@@ -118,7 +118,7 @@ async def test_async_dbapi_connection_driver_ownership_broker_isolation_and_clos
     assert broker_driver._closed is True
     assert shared_driver._closed is False
 
-    sqlite_url = f"sqlite+vtb_async:///{tmp_path / 'close_tx.db'}"
+    sqlite_url = f"sqlite+vertebra_async:///{tmp_path / 'close_tx.db'}"
     setup_conn = AsyncDBAPIConnection(sqlite_url, share_pool=True)
     sqlite_drv: object = setup_conn.driver
     assert isinstance(sqlite_drv, AsyncSQLiteDriver)
@@ -140,14 +140,14 @@ def test_sync_dbapi_connection_rejects_unparsable_url() -> None:
     """SyncDBAPIConnection and SyncDBAPIModule.connect raise PEP 249 InterfaceError on unparsable URLs."""
     with pytest.raises(
         InterfaceError,
-        match=r"Cannot parse Vertebra database URL: Unsupported database URL scheme: 'nonsense\+vtb'",
+        match=r"Cannot parse Vertebra database URL: Unsupported database URL scheme: 'nonsense\+vertebra'",
     ) as exc_info:
-        SyncDBAPIConnection("nonsense+vtb://host/db", share_pool=False)
+        SyncDBAPIConnection("nonsense+vertebra://host/db", share_pool=False)
     assert isinstance(exc_info.value.__cause__, ValueError)
 
     assert SyncDBAPIModule.InterfaceError is InterfaceError
     with pytest.raises(InterfaceError):
-        SyncDBAPIModule().connect("nonsense+vtb://host/db")
+        SyncDBAPIModule().connect("nonsense+vertebra://host/db")
 
     with pytest.raises(InterfaceError) as empty_exc:
         SyncDBAPIConnection("", share_pool=False)
@@ -157,7 +157,7 @@ def test_sync_dbapi_connection_rejects_unparsable_url() -> None:
     driver = SyncSQLiteDriver()
     try:
         with pytest.raises(InterfaceError):
-            SyncDBAPIConnection("nonsense+vtb://host/db", driver=driver, share_pool=False)
+            SyncDBAPIConnection("nonsense+vertebra://host/db", driver=driver, share_pool=False)
     finally:
         driver.close()
 
@@ -166,14 +166,14 @@ def test_async_dbapi_connection_rejects_unparsable_url() -> None:
     """AsyncDBAPIConnection and AsyncDBAPIModule.connect raise PEP 249 InterfaceError on unparsable URLs."""
     with pytest.raises(
         InterfaceError,
-        match=r"'nonsense\+vtb_async'",
+        match=r"'nonsense\+vertebra_async'",
     ) as exc_info:
-        AsyncDBAPIConnection("nonsense+vtb_async://host/db", share_pool=False)
+        AsyncDBAPIConnection("nonsense+vertebra_async://host/db", share_pool=False)
     assert isinstance(exc_info.value.__cause__, ValueError)
 
     assert cast("Any", AsyncSQLAlchemyDBAPI.InterfaceError) is InterfaceError
     with pytest.raises(InterfaceError):
-        AsyncSQLAlchemyDBAPI().connect("nonsense+vtb_async://host/db")
+        AsyncSQLAlchemyDBAPI().connect("nonsense+vertebra_async://host/db")
 
 
 @pytest.mark.parametrize(
@@ -182,7 +182,7 @@ def test_async_dbapi_connection_rejects_unparsable_url() -> None:
         SyncBrokerPool,
         AsyncBrokerPool,
         lambda: SyncBrokerPool(broker=SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))),
-        lambda: broker_creator("sqlite+vtb:///:memory:", broker=None),
+        lambda: broker_creator("sqlite+vertebra:///:memory:", broker=None),
         lambda: broker_creator("", broker=SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0))),
     ],
 )
@@ -194,7 +194,7 @@ def test_broker_pool_and_creator_reject_unconfigured_inputs(factory: Any) -> Non
 
 def test_sync_broker_pool_checkout_rollback_quarantine_and_recreate(tmp_path: Path) -> None:
     """Verify SyncBrokerPool acquires partition leases, releases healthy checkins, and quarantines rollback errors."""
-    url = f"sqlite+vtb:///{tmp_path / 'broker_pool.db'}"
+    url = f"sqlite+vertebra:///{tmp_path / 'broker_pool.db'}"
     transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     pool = SyncBrokerPool(broker=transport, url=url)
     pool_key_tuple = DatabaseRegistry.parse_url(url, broker=transport).pool_key()
@@ -246,7 +246,7 @@ def test_sync_broker_pool_checkout_rollback_quarantine_and_recreate(tmp_path: Pa
 
 async def test_async_broker_pool_checkout_rollback_and_quarantine() -> None:
     """Verify AsyncBrokerPool coordinates greenlet checkouts with AsyncBrokerTransport and quarantines failures."""
-    url = "sqlite+vtb_async:///:memory:"
+    url = "sqlite+vertebra_async:///:memory:"
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     pool = AsyncBrokerPool(broker=transport, url=url)
     async_engine = create_async_engine(url, pool=pool)
@@ -293,11 +293,11 @@ def test_alchemy_plugin_wires_broker_pool_classes(is_async: bool) -> None:
     )
     try:
         if is_async:
-            async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:", broker=broker)
+            async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:", broker=broker)
             assert isinstance(async_cfg.engine_config.poolclass, type)
             assert issubclass(async_cfg.engine_config.poolclass, AsyncBrokerPool)
         else:
-            sync_cfg = create_sync_alchemy_config("sqlite+vtb:///:memory:", broker=broker)
+            sync_cfg = create_sync_alchemy_config("sqlite+vertebra:///:memory:", broker=broker)
             assert isinstance(sync_cfg.engine_config.poolclass, type)
             assert issubclass(sync_cfg.engine_config.poolclass, SyncBrokerPool)
     finally:
@@ -312,9 +312,13 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
     db1 = tmp_path / "one.db"
     db2 = tmp_path / "two.db"
     sync_t = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
-    p1 = SyncBrokerPool(broker=sync_t, url=f"sqlite+vtb:///{db1}", pool_size=1, max_overflow=0, acquire_timeout_ms=50)
-    p2 = SyncBrokerPool(broker=sync_t, url=f"sqlite+vtb:///{db2}", pool_size=1, max_overflow=0, acquire_timeout_ms=50)
-    mem_pool = SyncBrokerPool(broker=sync_t, url="sqlite+vtb:///:memory:", pool_size=1, max_overflow=0)
+    p1 = SyncBrokerPool(
+        broker=sync_t, url=f"sqlite+vertebra:///{db1}", pool_size=1, max_overflow=0, acquire_timeout_ms=50
+    )
+    p2 = SyncBrokerPool(
+        broker=sync_t, url=f"sqlite+vertebra:///{db2}", pool_size=1, max_overflow=0, acquire_timeout_ms=50
+    )
+    mem_pool = SyncBrokerPool(broker=sync_t, url="sqlite+vertebra:///:memory:", pool_size=1, max_overflow=0)
     try:
         try:
             assert p1.partition_key != p2.partition_key
@@ -348,7 +352,7 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
             p2.dispose()
             p1.dispose()
 
-        creator_sync = broker_creator("sqlite+vtb:///:memory:", broker=sync_t)
+        creator_sync = broker_creator("sqlite+vertebra:///:memory:", broker=sync_t)
         raw_sync = creator_sync()
         try:
             assert raw_sync.broker is sync_t
@@ -399,7 +403,7 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
 
     async_t = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     try:
-        creator_async = broker_creator("sqlite+vtb_async:///:memory:", broker=async_t, is_async=True)
+        creator_async = broker_creator("sqlite+vertebra_async:///:memory:", broker=async_t, is_async=True)
         raw_async = await greenlet_spawn(creator_async)
         try:
             assert raw_async._connection.broker is async_t
@@ -410,7 +414,7 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
 
     alchemy_sync_t = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     try:
-        sync_cfg = create_sync_alchemy_config("sqlite+vtb:///:memory:", broker=alchemy_sync_t)
+        sync_cfg = create_sync_alchemy_config("sqlite+vertebra:///:memory:", broker=alchemy_sync_t)
         sync_engine = sync_cfg.get_engine()
         try:
             with sync_engine.connect() as sa_conn:
@@ -428,7 +432,7 @@ async def test_broker_pool_partitions_timeouts_real_rollback_invalidate_and_alch
 
     alchemy_async_t = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     try:
-        async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:", broker=alchemy_async_t)
+        async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:", broker=alchemy_async_t)
         async_engine = async_cfg.get_engine()
         try:
             async with async_engine.connect() as asa_conn:
@@ -450,7 +454,7 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
 ) -> None:
     """Verify shared file pool contention, active dispose, creator failure quarantine, bind_class, and non-SQLite URL."""
     shared_db = tmp_path / "shared_sync.db"
-    shared_url = f"sqlite+vtb:///{shared_db}"
+    shared_url = f"sqlite+vertebra:///{shared_db}"
     transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     e1 = create_engine(
         shared_url,
@@ -485,7 +489,7 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
     dispose_t = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     dispose_pool = SyncBrokerPool(
         broker=dispose_t,
-        url=f"sqlite+vtb:///{tmp_path / 'dispose.db'}",
+        url=f"sqlite+vertebra:///{tmp_path / 'dispose.db'}",
         pool_size=2,
         max_overflow=0,
         acquire_timeout_ms=50,
@@ -533,15 +537,17 @@ def test_broker_pool_shared_contention_dispose_creator_failure_bind_class_and_no
             fail_pool.dispose()
 
         pg_cfg = create_sync_alchemy_config(
-            "postgresql+vtb://user:secret@db.internal:5432/orders?shm_broker=true",
+            "postgresql+vertebra://user:secret@db.internal:5432/orders?shm_broker=true",
             broker=fail_t,
         )
         pg_engine = pg_cfg.get_engine()
         try:
-            assert pg_cfg.connection_string == "postgresql+vtb://user:secret@db.internal:5432/orders?shm_broker=true"
+            assert (
+                pg_cfg.connection_string == "postgresql+vertebra://user:secret@db.internal:5432/orders?shm_broker=true"
+            )
             assert cast("Any", SyncPostgreSQLDialect)().create_connect_args(pg_engine.url) == (
                 [],
-                {"url": "postgresql+vtb://user:secret@db.internal:5432/orders"},
+                {"url": "postgresql+vertebra://user:secret@db.internal:5432/orders"},
             )
         finally:
             pg_engine.dispose()
@@ -567,7 +573,7 @@ async def test_async_broker_pool_shared_contention_dispose_and_real_rollback_fai
 ) -> None:
     """Verify shared async contention, minimal async double dispose, and async rollback quarantine."""
     async_db = tmp_path / "shared_async.db"
-    async_url = f"sqlite+vtb_async:///{async_db}"
+    async_url = f"sqlite+vertebra_async:///{async_db}"
     async_t = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
     e1 = create_async_engine(
         async_url,
@@ -717,7 +723,7 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
             lease.release()
         assert sync_transport.metrics().active_leases == 0
 
-        pool = SyncBrokerPool(broker=sync_transport, url="sqlite+vtb:///%3Amemory%3A", pool_size=1, max_overflow=0)
+        pool = SyncBrokerPool(broker=sync_transport, url="sqlite+vertebra:///%3Amemory%3A", pool_size=1, max_overflow=0)
         assert pool.partition_key is not None
         assert pool.partition_key.endswith(f"#pool-{id(pool)}")
         conn = pool.connect()
@@ -737,7 +743,7 @@ def test_sync_shm_broker_across_pool_proxy_and_async_transport_rejects_sync() ->
         assert sync_transport.metrics().active_leases == 0
 
         async_pool = SyncBrokerPool(
-            broker=async_transport, url="sqlite+vtb:///%3Amemory%3A", pool_size=1, max_overflow=0
+            broker=async_transport, url="sqlite+vertebra:///%3Amemory%3A", pool_size=1, max_overflow=0
         )
         with pytest.raises(DriverInterfaceError):
             async_pool.connect()
@@ -793,7 +799,7 @@ def test_get_pool_class_broker_query_param(
 ) -> None:
     """Verify ?broker=true resolves DatabaseRegistry.default_broker() or raises ImproperConfigurationError."""
     dialect_cls: Any = AsyncPostgreSQLDialect if is_async else SyncPostgreSQLDialect
-    scheme = "postgresql+vtb_async" if is_async else "postgresql+vtb"
+    scheme = "postgresql+vertebra_async" if is_async else "postgresql+vertebra"
     assert dialect_cls.get_pool_class(make_url(f"{scheme}://localhost/app")) is expected_default_pool
     assert dialect_cls.get_pool_class(make_url(f"{scheme}://localhost/app?shm_broker=true")) is NullPool
 
@@ -815,7 +821,7 @@ def test_broker_pool_reuses_connections_across_checkins(tmp_path: Path) -> None:
     """Verify SyncBrokerPool keeps checked-in DBAPI connections open and reuses them across checkouts."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=50))
     db_path = tmp_path / "reuse.db"
-    url = f"sqlite+vtb:///{db_path}"
+    url = f"sqlite+vertebra:///{db_path}"
     created_conns: list[SyncDBAPIConnection] = []
 
     def _creator() -> SyncDBAPIConnection:
@@ -861,7 +867,7 @@ def test_broker_pool_reuses_connections_across_checkins(tmp_path: Path) -> None:
 def test_broker_pool_single_reset_on_return_and_quarantine(tmp_path: Path) -> None:
     """Verify Pool delegates reset_on_return once per checkin and quarantines poisoned slots on failure."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, acquire_timeout_ms=50))
-    url = f"sqlite+vtb:///{tmp_path / 'reset_once.db'}"
+    url = f"sqlite+vertebra:///{tmp_path / 'reset_once.db'}"
     rollback_calls = 0
     fail_next_rollback = False
     created: list[SyncDBAPIConnection] = []
@@ -917,7 +923,7 @@ def test_broker_pool_single_reset_on_return_and_quarantine(tmp_path: Path) -> No
 def test_broker_pool_dispose_keeps_checked_out_and_closes_idle(tmp_path: Path) -> None:
     """Verify pool.dispose() closes idle connections immediately while checked-out connections finish cleanly."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=4, max_overflow=0, acquire_timeout_ms=50))
-    url = f"sqlite+vtb:///{tmp_path / 'dispose_idle.db'}"
+    url = f"sqlite+vertebra:///{tmp_path / 'dispose_idle.db'}"
     pool = SyncBrokerPool(broker=transport, url=url, pool_size=2, max_overflow=0)
     try:
         conn_a = pool.connect()
@@ -952,7 +958,7 @@ def test_broker_pool_dispose_keeps_checked_out_and_closes_idle(tmp_path: Path) -
 async def test_async_broker_pool_in_greenlet_and_unawaited_guard(tmp_path: Path) -> None:
     """Verify AsyncBrokerPool reuses connections in greenlets and emits zero RuntimeWarnings outside greenlet."""
     transport = AsyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
-    url = f"sqlite+vtb_async:///{tmp_path / 'async_guard.db'}"
+    url = f"sqlite+vertebra_async:///{tmp_path / 'async_guard.db'}"
     created: list[Any] = []
     async_dbapi = AsyncSQLAlchemyDBAPI(dialect="sqlite")
 
@@ -1014,7 +1020,7 @@ def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
     with pytest.raises(TypeError, match=pattern):
         SyncBrokerPool.bind_class(broker=bad_broker)
     with pytest.raises(TypeError, match=pattern):
-        broker_creator("sqlite+vtb:///:memory:", broker=bad_broker)
+        broker_creator("sqlite+vertebra:///:memory:", broker=bad_broker)
 
     async def _sample_coro() -> None:
         return None
@@ -1031,7 +1037,7 @@ def test_broker_pool_rejects_non_conforming_broker_without_quarantine() -> None:
 def test_sync_broker_pool_idle_do_get_acquires_lease_lock_once(tmp_path: Path) -> None:
     """Verify SyncBrokerPool._do_get acquires _lease_lock only once on the hot idle-hit path."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=50))
-    url = f"sqlite+vtb:///{tmp_path / 'single_lock.db'}"
+    url = f"sqlite+vertebra:///{tmp_path / 'single_lock.db'}"
     pool = SyncBrokerPool(broker=transport, url=url, pool_size=2, max_overflow=0)
     try:
         conn = pool.connect()

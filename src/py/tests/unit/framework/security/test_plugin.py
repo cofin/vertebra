@@ -32,9 +32,10 @@ from vertebra._vertebra import HttpResponse, Request
 from vertebra.agent.core.context import CallerIdentity, LoweredHeaders
 from vertebra.agent.core.identity import IAP_ISSUER, IdentityRequest
 from vertebra.di import DIContext, Provider, TypeDependency
-from vertebra.framework import NotAuthorizedException, TooManyRequestsException, get, post
+from vertebra.framework import get, post
 from vertebra.framework.app import Vertebra
 from vertebra.framework.auth.local import LocalAccessTokenIssuer
+from vertebra.framework.exceptions import NotAuthorizedException, TooManyRequestsException
 from vertebra.framework.routing.procedures import query
 from vertebra.framework.security import (
     CsrfConfig,
@@ -91,7 +92,7 @@ async def test_security_plugin_guards_csrf_and_rate_limit(
     """Verify SecurityPlugin attaches guards, optional CSRF/rate-limit primitives, and security_context DI."""
     admin_guard = requires_role("admin")
     cfg = SecurityConfig(
-        csrf=CsrfConfig(secret="test-token-placeholder") if enable_csrf else None,
+        csrf=CsrfConfig(secret=CSRF_SECRET) if enable_csrf else None,
         rate_limit=RateLimitConfig() if enable_rate_limit else None,
     )
     plugin = SecurityPlugin(cfg, guards=[admin_guard])
@@ -167,7 +168,7 @@ async def test_security_plugin_custom_and_preserved_context_provider() -> None:
 async def test_security_plugin_enforces_csrf_rate_limit_and_procedure_calls() -> None:
     """SecurityPlugin enforces CSRF and rate-limit guards on HTTP routes while letting non-HTTP procedures run."""
     cfg = SecurityConfig(
-        csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook",)),
+        csrf=CsrfConfig(secret=CSRF_SECRET, exclude_paths=("/webhook",)),
         rate_limit=RateLimitConfig(requests_per_window=2, window_seconds=60),
     )
     plugin = SecurityPlugin(cfg)
@@ -863,7 +864,7 @@ def test_security_plugin_precomputes_exclude_patterns_once() -> None:
     """SecurityPlugin enforces global and per-guard exclude patterns across normalized request paths."""
     cfg = SecurityConfig(
         exclude_paths=("/healthz", "/public/*"),
-        csrf=CsrfConfig(secret="csrf-secret", exclude_paths=("/webhook/",)),
+        csrf=CsrfConfig(secret=CSRF_SECRET, exclude_paths=("/webhook/",)),
         rate_limit=RateLimitConfig(requests_per_window=1, window_seconds=60, exclude_paths=("/metrics",)),
     )
     plugin = SecurityPlugin(cfg, jwt_auth=JWTAuthGuard(b"shared-hmac-secret-32-bytes-long"))
@@ -1532,7 +1533,7 @@ def test_cookie_jwt_csrf_enforcement_and_bearer_exemption(
         secure=False,
         allow_insecure=True,
     )
-    csrf_cfg = CsrfConfig(secret="test-token-placeholder", secure=False, allow_insecure=True)
+    csrf_cfg = CsrfConfig(secret=CSRF_SECRET, secure=False, allow_insecure=True)
     plugin = SecurityPlugin(
         SecurityConfig(
             csrf=csrf_cfg,
@@ -1605,7 +1606,7 @@ def test_cached_route_and_plan_lookup_runs_once_per_request(monkeypatch: pytest.
     plugin = SecurityPlugin(
         SecurityConfig(
             require_default=True,
-            csrf=CsrfConfig(secret="csrf-cache-secret", secure=False, allow_insecure=True),
+            csrf=CsrfConfig(secret="csrf-cache-secret-at-least-32-bytes", secure=False, allow_insecure=True),
             csrf_exempt_header_credentials=True,
             headers=SecurityHeadersConfig(
                 static={"X-Frame-Options": "DENY"},
@@ -1652,7 +1653,7 @@ def test_precomputed_security_cookies_exempt_header_auth_and_reject_prefix_cooki
     plugin = SecurityPlugin(
         SecurityConfig(
             require_default=True,
-            csrf=CsrfConfig(secret="csrf-precomp-secret", secure=False, allow_insecure=True),
+            csrf=CsrfConfig(secret="csrf-precomp-secret-at-least-32-bytes", secure=False, allow_insecure=True),
             csrf_exempt_header_credentials=True,
             session_cookie="vtb_sid",
         ),

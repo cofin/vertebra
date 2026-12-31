@@ -43,7 +43,7 @@ from vertebra.extensions.sqlspec.driver.contexts import (
     record_exit_exception,
 )
 from vertebra.extensions.sqlspec.driver.helpers import extract_url_alias
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 
@@ -633,7 +633,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](Adap
         driver_config: SpannerConfig
         enable_sqlcommenter: bool
         statement_cache_size: int
-        storage_backend: ObjectStoreBackend | str | None
+        storage_backend: SQLSpecObjectStoreBackend | str | None
         tenant_id: Any
         tenant_predicate: Any
         _dialect_value: str
@@ -669,7 +669,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](Adap
         use_shm_cache: bool = True,
         statement_cache_capacity: int = 512,
         ca_pem: bytes | None = None,
-        storage_backend: ObjectStoreBackend | str | None = None,
+        storage_backend: SQLSpecObjectStoreBackend | str | None = None,
         connection_instance: Any = None,
         statement_cache_size: int = 256,
         enable_sqlcommenter: bool = False,
@@ -704,8 +704,8 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](Adap
         """Return the canonical ``SpannerConfig`` for this SQLSpec configuration."""
         return self._resolved_config
 
-    def resolve_storage_backend(self) -> ObjectStoreBackend | None:
-        """Resolve the configured ``ObjectStoreBackend`` instance, if any."""
+    def resolve_storage_backend(self) -> SQLSpecObjectStoreBackend | None:
+        """Resolve the configured ``SQLSpecObjectStoreBackend`` instance, if any."""
         return resolve_storage_backend(self.storage_backend)
 
     def create_driver(self) -> DriverT:
@@ -882,7 +882,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](Adap
         *,
         connection_config: SpannerConnectionParams | SpannerPoolParams | Mapping[str, Any] | None,
         driver_features: SpannerDriverFeatures | Mapping[str, Any] | None,
-        storage_backend: ObjectStoreBackend | str | None,
+        storage_backend: SQLSpecObjectStoreBackend | str | None,
         connection_instance: Any,
         statement_cache_size: int,
         enable_sqlcommenter: bool,
@@ -985,7 +985,7 @@ class _SpannerConfigMixin[DriverT: (SpannerSyncDriver, SpannerAsyncDriver)](Adap
     def _filter_driver_features(
         driver_features: Mapping[str, Any] | None,
         *,
-        storage_backend: ObjectStoreBackend | str | None,
+        storage_backend: SQLSpecObjectStoreBackend | str | None,
         statement_cache_size: int,
         enable_sqlcommenter: bool,
         reset_session_on_release: bool | None = None,

@@ -14,7 +14,7 @@ from vertebra.agent.a2a.service.streaming import frames_as_bytes, message_frames
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException, JSONRPCRequest
 from vertebra.agent.core.sse import SseFrame
-from vertebra.agent.core.sse_hub import StreamBody
+from vertebra.framework.realtime.streams import StreamBody
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:

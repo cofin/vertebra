@@ -17,15 +17,8 @@ from litestar.testing import create_test_client
 import vertebra.agent.providers as agent_providers
 from tests._support.http import stateless_mcp_request
 from vertebra._vertebra import Request as NativeRequest
-from vertebra.agent import (
-    A2AConfig,
-    AgentCard,
-    AgentMessage,
-    AgentPlugin,
-    AgentPluginConfig,
-    ModelDelta,
-    Tool,
-)
+from vertebra.agent import AgentMessage, AgentPlugin, AgentPluginConfig, ModelDelta, Tool
+from vertebra.agent.a2a import A2AConfig, AgentCard
 from vertebra.agent.a2a.service import A2AService
 from vertebra.agent.bots import (
     BotRouter,

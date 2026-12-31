@@ -1193,7 +1193,13 @@ class DIContext:
             return cell._value
         if cell is None:
             cell = owner._get_or_create_cell(cache_key)
-        return cell.get_or_init_sync(lambda: self._instantiate_sync(plan, registry, owner))
+        return cell.get_or_init_sync(self._instantiate_sync, plan, registry, owner)
+
+    async def _instantiate_checked_async(self, plan: ProviderPlan, registry: DIRegistry, owner: "DIContext") -> Any:
+        val = await self._instantiate_async(plan, registry, owner)
+        if owner._closed:
+            _raise_closed_while_resolving(owner, plan.key, plan.provider.fn)
+        return val
 
     async def _resolve_plan_async(self, plan: ProviderPlan, registry: DIRegistry) -> Any:
         provider = plan.provider
@@ -1263,13 +1269,7 @@ class DIContext:
         if cell is None:
             cell = owner._get_or_create_cell(cache_key)
 
-        async def _factory() -> Any:
-            val = await self._instantiate_async(plan, registry, owner)
-            if owner._closed:
-                _raise_closed_while_resolving(owner, plan.key, provider.fn)
-            return val
-
-        return await cell.get_or_init_async(_factory)
+        return await cell.get_or_init_async(self._instantiate_checked_async, plan, registry, owner)
 
     def _build_non_dep_kwargs(self, plan: ProviderPlan, registry: DIRegistry, owner: "DIContext") -> dict[str, Any]:
         kwargs: dict[str, Any] = dict(plan.default_params)
@@ -1404,19 +1404,17 @@ class DIContext:
                 gen_ctx = initial_gen_ctx if initial_gen_ctx is not None else contextvars.copy_context()
                 loop = asyncio.get_running_loop()
 
-                def _run_enter() -> tuple[Generator[Any, Any, Any], Any]:
-                    inner_token = _CTX_RUNNING_PROVIDER_SLOT.set(provider)
-                    try:
-                        return _enter_sync_generator(plan.key, dep, kwargs)
-                    finally:
-                        _CTX_RUNNING_PROVIDER_SLOT.reset(inner_token)
-
-                def _enter() -> tuple[Generator[Any, Any, Any], Any]:
-                    return gen_ctx.run(_run_enter)
-
                 executor, executor_pooled = _checkout_sync_gen_executor()
                 try:
-                    entering = loop.run_in_executor(executor, _enter)
+                    entering = loop.run_in_executor(
+                        executor,
+                        _enter_sync_generator_in_context,
+                        gen_ctx,
+                        provider,
+                        plan.key,
+                        dep,
+                        kwargs,
+                    )
                     cancellation = await _wait_until_done(entering)
                 except BaseException:
                     _release_sync_gen_executor(executor, pooled=executor_pooled)
@@ -1824,7 +1822,7 @@ class _ProviderCell:
         )
         self._async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
 
-    def get_or_init_sync(self, factory: Callable[[], Any]) -> Any:
+    def get_or_init_sync(self, factory: Callable[..., Any], *args: Any) -> Any:
         """Return the cached value or synchronize initialization across concurrent threads."""
         with self._cond:
             while self._state == _CELL_RESOLVING:
@@ -1834,7 +1832,7 @@ class _ProviderCell:
             self._state = _CELL_RESOLVING
 
         try:
-            value = factory()
+            value = factory(*args)
         except BaseException:
             with self._cond:
                 self._state = _CELL_UNSET
@@ -1851,7 +1849,7 @@ class _ProviderCell:
         self._signal_async_waiters(waiters)
         return value
 
-    async def get_or_init_async(self, factory: Callable[[], Awaitable[Any]]) -> Any:
+    async def get_or_init_async(self, factory: Callable[..., Awaitable[Any]], *args: Any) -> Any:
         """Return the cached value or synchronize async initialization across loops and threads."""
         loop = asyncio.get_running_loop()
         with self._cond:
@@ -1883,7 +1881,7 @@ class _ProviderCell:
                     raise
 
             try:
-                value = await factory()
+                value = await factory(*args)
             except BaseException:
                 with self._cond:
                     self._state = _CELL_UNSET
@@ -1998,6 +1996,37 @@ async def _wait_until_done(future: asyncio.Future[Any]) -> asyncio.CancelledErro
     return cancellation
 
 
+def _enter_sync_generator_in_slot(
+    provider: Provider,
+    key: DependencyKey,
+    dep: Callable[..., Any],
+    kwargs: dict[str, Any] | None,
+) -> tuple[Generator[Any, Any, Any], Any]:
+    inner_token = _CTX_RUNNING_PROVIDER_SLOT.set(provider)
+    try:
+        return _enter_sync_generator(key, dep, kwargs)
+    finally:
+        _CTX_RUNNING_PROVIDER_SLOT.reset(inner_token)
+
+
+def _enter_sync_generator_in_context(
+    gen_ctx: contextvars.Context,
+    provider: Provider,
+    key: DependencyKey,
+    dep: Callable[..., Any],
+    kwargs: dict[str, Any] | None,
+) -> tuple[Generator[Any, Any, Any], Any]:
+    return gen_ctx.run(_enter_sync_generator_in_slot, provider, key, dep, kwargs)
+
+
+def _exit_sync_generator_in_context(
+    gen_ctx: contextvars.Context,
+    gen: Generator[Any, Any, Any],
+    active_exc: BaseException | None,
+) -> BaseException | None:
+    return gen_ctx.run(_step_sync_teardown, gen, active_exc)
+
+
 async def _exit_sync_generator_dedicated(
     gen: Generator[Any, Any, Any],
     gen_ctx: contextvars.Context,
@@ -2011,11 +2040,8 @@ async def _exit_sync_generator_dedicated(
     pooled = executor_pooled if executor is not None else False
     loop = asyncio.get_running_loop()
 
-    def _exit() -> BaseException | None:
-        return gen_ctx.run(_step_sync_teardown, gen, active_exc)
-
     try:
-        exiting = loop.run_in_executor(active_executor, _exit)
+        exiting = loop.run_in_executor(active_executor, _exit_sync_generator_in_context, gen_ctx, gen, active_exc)
         cancellation = await _wait_until_done(exiting)
     finally:
         _release_sync_gen_executor(active_executor, pooled=pooled)

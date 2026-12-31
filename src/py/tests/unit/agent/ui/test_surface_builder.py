@@ -589,3 +589,18 @@ def test_t12_surface_template_resets_inherited_settings_and_form_action_context(
         "name": "submit_intake",
         "context": {"tenant": "acme", "region": {"@path": "/region"}},
     }
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        (r"/\evil.com", None),
+        (r"\/evil.com", None),
+        (r"https://evil.com\foo", None),
+        ("/safe/path", "/safe/path"),
+        ("https://example.com/path", "https://example.com/path"),
+    ],
+)
+def test_sanitize_url_rejects_backslash_paths(raw_url: str, expected: str | None) -> None:
+    r"""sanitize_url blocks backslash-obfuscated URLs such as /\evil.com."""
+    assert sanitize_url(raw_url) == expected

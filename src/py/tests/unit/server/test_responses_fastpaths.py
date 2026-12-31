@@ -20,6 +20,7 @@ from vertebra.server import responses
 from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, mark_observation_before_send
 from vertebra.server.responses import coercion as response_coercion
 from vertebra.server.responses import media as response_media
+from vertebra.server.responses.streaming import PendingStream
 from vertebra.server.routing.paths import make_handler_id
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
@@ -370,3 +371,49 @@ def test_request_views(path: str, query: str | None) -> None:
     second = request.headers
     del request
     assert first["x-custom"] == second["X-CUSTOM"] == "value"
+
+
+def test_pending_stream_uses_opaque_sentinel_direct_cm_and_lazy_background_tasks() -> None:
+    """PendingStream stamps opaque nonce markers, avoids generator activate(), and lazily allocates tasks."""
+    pending = PendingStream()
+    assert pending._background_tasks is None
+    assert pending.has_background_tasks is False
+    pending.clear_background_tasks()
+    assert pending._background_tasks is None
+
+    assert pending.activate() is pending
+    assert PendingStream.current() is None
+    with pending.activate() as active:
+        assert active is pending
+        assert PendingStream.current() is pending
+        resp = Response(status=200, body=b"", request_id=9)
+        pending.mark(iter((b"chunk",)), resp)
+        marker_vals = [val for name, val in resp.headers if name.lower() == b"x-vertebra-stream-sentinel"]
+        assert len(marker_vals) == 1
+        marker = marker_vals[0]
+        assert marker != f"{id(resp):x}".encode("ascii")
+        assert b"-" in marker
+        assert pending.matches(resp) is True
+    assert PendingStream.current() is None
+    assert pending._background_tasks is None
+
+
+def test_pending_stream_rejects_nested_reentry_without_corrupting_outer_token() -> None:
+    """Nested re-entry on the same PendingStream fails loudly while preserving outer restoration and distinct nesting."""
+    outer = PendingStream()
+    inner = PendingStream()
+    assert PendingStream.current() is None
+
+    with outer.activate():
+        assert PendingStream.current() is outer
+        with pytest.raises(RuntimeError, match="already active"), outer.activate():
+            pass
+        assert PendingStream.current() is outer
+        with inner.activate():
+            assert PendingStream.current() is inner
+        assert PendingStream.current() is outer
+
+    assert PendingStream.current() is None
+    with outer.activate():
+        assert PendingStream.current() is outer
+    assert PendingStream.current() is None

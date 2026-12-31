@@ -37,9 +37,9 @@ async def test_async_dbapi_cursor_execution_close_and_invalid_url() -> None:
     """Verify AsyncDBAPIModule and native async cursor execute queries, fetch batches, close cleanly, and guard URLs."""
     async_mod = AsyncDBAPIModule(paramstyle="qmark")
     with pytest.raises(InterfaceError):
-        async_mod.connect("unknown+vtb_async://host/db", share_pool=False)
+        async_mod.connect("unknown+vertebra_async://host/db", share_pool=False)
 
-    async_conn = async_mod.connect("sqlite+vtb_async:///:memory:", share_pool=False)
+    async_conn = async_mod.connect("sqlite+vertebra_async:///:memory:", share_pool=False)
     try:
         assert isinstance(async_conn, AsyncDBAPIConnection)
         cur = async_conn.cursor()
@@ -112,8 +112,8 @@ async def test_dbapi_closed_state_errors_and_size_hints() -> None:
     with pytest.raises((InterfaceError, OperationalError)):
         await open_async_cur.execute("SELECT 1")
 
-    default_mem_sync_a = SyncDBAPIConnection("sqlite+vtb:///:memory:")
-    default_mem_sync_b = SyncDBAPIConnection("sqlite+vtb:///:memory:")
+    default_mem_sync_a = SyncDBAPIConnection("sqlite+vertebra:///:memory:")
+    default_mem_sync_b = SyncDBAPIConnection("sqlite+vertebra:///:memory:")
     default_mem_sync_driver = default_mem_sync_a.driver
     try:
         assert default_mem_sync_driver is not None
@@ -130,8 +130,8 @@ async def test_dbapi_closed_state_errors_and_size_hints() -> None:
     assert default_mem_sync_a.closed is True
     assert default_mem_sync_driver.closed is True
 
-    default_mem_async_a = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:")
-    default_mem_async_b = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:")
+    default_mem_async_a = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:")
+    default_mem_async_b = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:")
     default_mem_async_driver = default_mem_async_a.driver
     try:
         assert default_mem_async_driver is not None
@@ -168,7 +168,9 @@ def test_dbapi_driver_lastrowid_sequence_binds_and_lease_isolation() -> None:
     sentinel_broker = object()
     DatabaseRegistry._DEFAULT_BROKER = sentinel_broker
     try:
-        lease_conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=True, lease_managed=True, broker=None)
+        lease_conn = SyncDBAPIConnection(
+            "sqlite+vertebra:///:memory:", share_pool=True, lease_managed=True, broker=None
+        )
         try:
             assert lease_conn.broker is None
         finally:
@@ -184,7 +186,7 @@ def test_sync_dbapi_sqlite_comment_prefixed_insert_captures_and_clears_lastrowid
     conn = (
         SyncDBAPIConnection(driver=driver, share_pool=False)
         if driver is not None
-        else SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+        else SyncDBAPIConnection("sqlite+vertebra:///:memory:", share_pool=False)
     )
     try:
         cur = conn.cursor()
@@ -235,7 +237,7 @@ async def test_async_dbapi_non_sqlite_and_async_sqlite_driver_dml_lastrowid() ->
 
 async def test_dbapi_sqlite_insert_returning_and_empty_autocommit_commit() -> None:
     """Verify INSERT ... RETURNING refreshes lastrowid and empty select/description autocommit commits cleanly."""
-    sync_conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+    sync_conn = SyncDBAPIConnection("sqlite+vertebra:///:memory:", share_pool=False)
     try:
         cur = sync_conn.cursor()
         cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
@@ -250,7 +252,7 @@ async def test_dbapi_sqlite_insert_returning_and_empty_autocommit_commit() -> No
     finally:
         sync_conn.close()
 
-    async_conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    async_conn = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
     try:
         acur = async_conn.cursor()
         await acur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
@@ -268,7 +270,7 @@ async def test_dbapi_sqlite_insert_returning_and_empty_autocommit_commit() -> No
 
 def test_sync_dbapi_sqlite_uses_native_driver_and_has_no_sqlite_conn() -> None:
     """Verify SyncDBAPIConnection operates over SyncSQLiteDriver and returns SyncSQLiteCursor."""
-    conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+    conn = SyncDBAPIConnection("sqlite+vertebra:///:memory:", share_pool=False)
     try:
         assert isinstance(cast("object", conn.driver), SyncSQLiteDriver)
         cur = conn.cursor()
@@ -323,10 +325,10 @@ async def test_dbapi_executemany_returning_and_negative_fetchmany() -> None:
 @pytest.mark.parametrize(
     ("mode", "url", "expected_cls"),
     [
-        pytest.param("sync", "sqlite+vtb:///:memory:", SyncSQLiteCursor, id="sync-sqlite"),
-        pytest.param("sync", "duckdb+vtb:///:memory:", SyncDuckDBCursor, id="sync-duckdb"),
-        pytest.param("async", "sqlite+vtb_async:///:memory:", AsyncSQLiteCursor, id="async-sqlite"),
-        pytest.param("async", "duckdb+vtb_async:///:memory:", AsyncDuckDBCursor, id="async-duckdb"),
+        pytest.param("sync", "sqlite+vertebra:///:memory:", SyncSQLiteCursor, id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vertebra:///:memory:", SyncDuckDBCursor, id="sync-duckdb"),
+        pytest.param("async", "sqlite+vertebra_async:///:memory:", AsyncSQLiteCursor, id="async-sqlite"),
+        pytest.param("async", "duckdb+vertebra_async:///:memory:", AsyncDuckDBCursor, id="async-duckdb"),
     ],
 )
 async def test_dbapi_native_engine_cursor_is_native_cursor(
@@ -361,10 +363,10 @@ async def test_dbapi_native_engine_cursor_is_native_cursor(
 @pytest.mark.parametrize(
     ("mode", "url"),
     [
-        pytest.param("sync", "sqlite+vtb:///:memory:", id="sync-sqlite"),
-        pytest.param("sync", "duckdb+vtb:///:memory:", id="sync-duckdb"),
-        pytest.param("async", "sqlite+vtb_async:///:memory:", id="async-sqlite"),
-        pytest.param("async", "duckdb+vtb_async:///:memory:", id="async-duckdb"),
+        pytest.param("sync", "sqlite+vertebra:///:memory:", id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vertebra:///:memory:", id="sync-duckdb"),
+        pytest.param("async", "sqlite+vertebra_async:///:memory:", id="async-sqlite"),
+        pytest.param("async", "duckdb+vertebra_async:///:memory:", id="async-duckdb"),
     ],
 )
 async def test_dbapi_native_cursor_rollback_commit_and_reuse(mode: Literal["sync", "async"], url: str) -> None:
@@ -406,7 +408,7 @@ async def test_dbapi_native_cursor_rollback_commit_and_reuse(mode: Literal["sync
 def test_sync_dbapi_native_cursor_autocommit_persists_without_commit(tmp_path: Path) -> None:
     """Verify autocommit=True persists writes to file-backed SQLite without explicit commit."""
     db_file = tmp_path / "autocommit.db"
-    url = f"sqlite+vtb:///{db_file}"
+    url = f"sqlite+vertebra:///{db_file}"
     conn = connect(url, share_pool=False, autocommit=True)
     try:
         cur = conn.cursor()
@@ -430,9 +432,9 @@ def test_sync_dbapi_native_cursor_autocommit_persists_without_commit(tmp_path: P
 async def test_dbapi_native_cursor_dml_rowcount_lastrowid_and_description(mode: Literal["sync", "async"]) -> None:
     """Verify native SQLite cursor sets description, rowcount, and lastrowid for DML and RETURNING."""
     conn: Any = (
-        connect("sqlite+vtb:///:memory:", share_pool=False)
+        connect("sqlite+vertebra:///:memory:", share_pool=False)
         if mode == "sync"
-        else AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+        else AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
     )
     try:
         cur = conn.cursor()
@@ -722,7 +724,7 @@ async def test_dbapi_lazy_begin_still_opens_transaction(mode: Literal["sync", "a
     """Verify a bound partial lazy_begin cursor still opens a transaction undone by rollback()."""
     db_file = tmp_path / f"lazy_begin_{mode}.sqlite3"
     conn_cls: Any = {"sync": SyncDBAPIConnection, "async": AsyncDBAPIConnection}[mode]
-    scheme = {"sync": "sqlite+vtb", "async": "sqlite+vtb_async"}[mode]
+    scheme = {"sync": "sqlite+vertebra", "async": "sqlite+vertebra_async"}[mode]
     conn = conn_cls(f"{scheme}:///{db_file}", share_pool=False, autocommit=False)
     try:
         setup_cur = conn.cursor()
@@ -1137,9 +1139,9 @@ async def test_deferred_begin_async_cursor_resets_stale_cursor_on_new_transactio
 async def test_dbapi_connection_supports_weakref(mode: Literal["sync", "async"]) -> None:
     """SyncDBAPIConnection and AsyncDBAPIConnection remain slotted while supporting weakref.ref()."""
     if mode == "sync":
-        conn: Any = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+        conn: Any = SyncDBAPIConnection("sqlite+vertebra:///:memory:", share_pool=False)
     else:
-        conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+        conn = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
     try:
         assert not hasattr(conn, "__dict__")
         ref = weakref.ref(conn)
@@ -1346,7 +1348,7 @@ async def test_async_db_drivers_and_dbapi_connection_expose_aclose_parity() -> N
     await sqlite_driver.aclose()
     assert sqlite_driver.closed is True
 
-    conn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+    conn = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
     assert conn.closed is False
     await conn.aclose()
     assert conn.closed is True

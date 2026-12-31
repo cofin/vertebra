@@ -15,10 +15,12 @@ import msgspec
 import pytest
 
 import vertebra.agent as agent_pkg
+import vertebra.agent.acp as acp_pkg
 import vertebra.agent.acp.client as acp_client_mod
 import vertebra.agent.acp.proxy as acp_proxy_mod
+import vertebra.agent.bridges as bridges_pkg
 import vertebra.utils.serializers as serializers_mod
-from vertebra import Vertebra, WebSocketDisconnect
+from vertebra import Vertebra
 from vertebra.agent.a2a.models import Message, TextPart
 from vertebra.agent.acp.client import (
     ACPClient,
@@ -45,6 +47,7 @@ from vertebra.agent.mcp.models import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import ModelDelta
 from vertebra.agent.services import AgentServices
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketSecurityConfig,
@@ -247,25 +250,26 @@ async def test_acp_bridges_agent_to_acp_to_tools_and_a2a() -> None:
 
 
 @pytest.mark.parametrize(
-    "symbol_name",
+    ("pkg", "symbol_name"),
     [
-        "acp",
-        "ACPClient",
-        "ACPConfig",
-        "ACPMount",
-        "ACPProxyConfig",
-        "ACPProxyMount",
-        "ACPService",
-        "AgentServices",
-        "agent_to_acp",
-        "acp_to_tools",
-        "acp_to_a2a",
+        (agent_pkg, "acp"),
+        (agent_pkg, "ACPMount"),
+        (agent_pkg, "AgentServices"),
+        (acp_pkg, "ACPClient"),
+        (acp_pkg, "ACPConfig"),
+        (acp_pkg, "ACPMount"),
+        (acp_pkg, "ACPProxyConfig"),
+        (acp_pkg, "ACPProxyMount"),
+        (acp_pkg, "ACPService"),
+        (bridges_pkg, "agent_to_acp"),
+        (bridges_pkg, "acp_to_tools"),
+        (bridges_pkg, "acp_to_a2a"),
     ],
 )
-def test_agent_lazy_exports_include_acp_symbols(symbol_name: str) -> None:
-    """vertebra.agent exposes all ACP and AgentServices symbols lazily."""
-    assert symbol_name in agent_pkg.__all__
-    assert getattr(agent_pkg, symbol_name) is not None
+def test_agent_lazy_exports_include_acp_symbols(pkg: Any, symbol_name: str) -> None:
+    """ACP, bridge, and core agent entry points resolve lazily from their canonical packages."""
+    assert symbol_name in pkg.__all__
+    assert getattr(pkg, symbol_name) is not None
 
 
 def test_vertebra_import_stays_lazy_and_does_not_load_acp() -> None:

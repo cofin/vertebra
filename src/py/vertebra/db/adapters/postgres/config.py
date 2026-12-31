@@ -306,9 +306,7 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
         if sep and "+" in raw_scheme:
             prefix, _, driver_tag = raw_scheme.lower().rpartition("+")
             if prefix in {"postgresql", "postgres"} and driver_tag in {
-                "vtb",
                 "vertebra",
-                "vtb_async",
                 "vertebra_async",
             }:
                 normalized_url = f"{prefix}://{rest}"

@@ -426,14 +426,13 @@ class _RsgiEchoSocket:
         if scope.path == "/deny":
             protocol.close(401)
             return
-        transport = await protocol.accept()
-        await transport.send_str(
+        reader, writer = await protocol.accept()
+        await writer.write_str(
             json.dumps(
                 {
                     "proto": scope.proto,
                     "http_version": scope.http_version,
                     "path": scope.path,
-                    "root_path": scope.root_path,
                     "query_string": scope.query_string,
                     "scheme": scope.scheme,
                     "client": scope.client,
@@ -442,13 +441,13 @@ class _RsgiEchoSocket:
             )
         )
         while True:
-            message = await transport.receive()
+            message = await reader.read()
             if message.kind == 0:
                 return
             if message.data == "bye":
-                protocol.close(4001)
+                writer.close(4001)
                 return
-            await transport.send_str(message.data.upper())
+            await writer.write_str(message.data.upper())
 
 
 def _ws_request(request_id: int, path: bytes, body: bytes, *, query: bytes = b"") -> AsgiWebSocketRequest:
@@ -504,9 +503,8 @@ async def test_ws_bridge_serves_rsgi_mount_websocket_protocol() -> None:
         "proto": "ws",
         "http_version": "2",
         "path": "/room a",
-        "root_path": "/rsgi",
         "query_string": "q=1",
-        "scheme": "wss",
+        "scheme": "https",
         "client": "203.0.113.9:51234",
         "server": "10.0.0.5:8443",
     }

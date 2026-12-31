@@ -76,9 +76,7 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
         "mysql",
         "mariadb",
         "mysql+pymysql",
-        "mysql+vtb",
         "mysql+vertebra",
-        "mysql+vtb_async",
         "mysql+vertebra_async",
     )
     driver_module: ClassVar[str] = "vertebra.db.adapters.mysql.driver"
@@ -135,9 +133,9 @@ class MySQLConfig(BaseDatabaseConfig, frozen=True):
 
     @property
     def effective_direct_dsn(self) -> str:
-        """Return the direct migration DSN, converting plain mysql:// to mysql+vtb://."""
+        """Return the direct migration DSN, converting plain mysql:// to mysql+vertebra://."""
         if self.dsn.startswith("mysql://"):
-            return "mysql+vtb://" + self.dsn[len("mysql://") :]
+            return "mysql+vertebra://" + self.dsn[len("mysql://") :]
         return self.dsn
 
     @property

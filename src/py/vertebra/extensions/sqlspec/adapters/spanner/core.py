@@ -37,7 +37,7 @@ from vertebra.db.adapters.spanner.farmhash import farm_fingerprint64 as farmhash
 from vertebra.extensions.sqlspec.driver import helpers as driver_helpers
 from vertebra.extensions.sqlspec.driver.helpers import map_native_database_exception
 from vertebra.extensions.sqlspec.statement import native_statement_config
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json
 
@@ -524,14 +524,14 @@ def resolve_spanner_config(
     return _apply_spanner_overrides(config, dsn, dialect, overrides)
 
 
-def resolve_storage_backend(backend: object) -> ObjectStoreBackend | None:
-    """Resolve a storage backend instance or URI string into an ``ObjectStoreBackend``."""
+def resolve_storage_backend(backend: object) -> SQLSpecObjectStoreBackend | None:
+    """Resolve a storage backend instance or URI string into an ``SQLSpecObjectStoreBackend``."""
     if backend is None:
         return None
-    if isinstance(backend, ObjectStoreBackend):
+    if isinstance(backend, SQLSpecObjectStoreBackend):
         return backend
     if isinstance(backend, str):
-        return ObjectStoreBackend(backend)
+        return SQLSpecObjectStoreBackend(backend)
     msg = f"Unsupported Spanner storage_backend: {backend!r}"
     raise ImproperConfigurationError(msg)
 

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qsl
 
 from vertebra.db.registry import SCHEME_REGISTRY
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend, register_storage_backend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend, register_storage_backend
 from vertebra.extensions.sqlalchemy.pool import AsyncBrokerPool, SyncBrokerPool
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 
@@ -77,14 +77,14 @@ _NORMALIZABLE_ENGINES: frozenset[str] = frozenset(
 
 
 def normalize_alchemy_url(connection_string: str, *, is_async: bool = True) -> str:
-    """Normalize shorthand URLs across registered database configs into canonical `+vtb` / `+vtb_async` dialect URLs."""
+    """Normalize shorthand URLs across registered database configs into canonical `+vertebra` / `+vertebra_async` dialect URLs."""
     if "://" not in connection_string:
         return connection_string
     scheme, rest = connection_string.split("://", 1)
     if "+" in scheme:
         return connection_string
     lowered = scheme.lower()
-    driver_suffix = "+vtb_async" if is_async else "+vtb"
+    driver_suffix = "+vertebra_async" if is_async else "+vertebra"
     cfg_cls = SCHEME_REGISTRY.get(lowered)
     if cfg_cls is not None:
         target_engine = "spangres" if lowered == "spangres" else cfg_cls.url_schemes[0]
@@ -111,7 +111,7 @@ class _AlchemyConfigMixin:
     broker: Any = None
     storage_backend: Any = None
     storage_key: str = "default"
-    _owned_storage_backend: ObjectStoreBackend | None = field(default=None, init=False, repr=False)
+    _owned_storage_backend: AlchemyObjectStoreBackend | None = field(default=None, init=False, repr=False)
     _storage_registered: bool = field(default=False, init=False, repr=False)
 
     def should_commit(self, status_code: int) -> bool:
@@ -153,7 +153,9 @@ class _AlchemyConfigMixin:
             self._owned_storage_backend = register_config_storage(self.storage_backend, self.storage_key)
             self._storage_registered = True
 
-    def _detach_shutdown_state(self, state: MutableMapping[str, Any]) -> tuple[Any, Any, ObjectStoreBackend | None]:
+    def _detach_shutdown_state(
+        self, state: MutableMapping[str, Any]
+    ) -> tuple[Any, Any, AlchemyObjectStoreBackend | None]:
         """Clear app state keys and return ``(session_maker, engine, owned_backend)`` for disposal."""
         state.pop(self.session_maker_app_state_key, None)
         state.pop(self.engine_app_state_key, None)
@@ -368,7 +370,7 @@ def guard_and_attach_broker(
     if engine_config.poolclass is Empty:
         engine_config.poolclass = pool_cls.bind_class(broker=broker, url=probe_url)
     scheme = probe_url.split("://", 1)[0].lower() if "://" in probe_url else ""
-    if any(marker in scheme for marker in ("+vtb", "+vertebra")):
+    if "+vertebra" in scheme:
         existing_args = engine_config.connect_args if isinstance(engine_config.connect_args, dict) else {}
         connect_args: dict[str, object] = dict(existing_args)
         if probe_url:
@@ -380,11 +382,11 @@ def guard_and_attach_broker(
 
 
 def register_config_storage(
-    storage_backend: "ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str",
+    storage_backend: "AlchemyObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str",
     storage_key: str,
-) -> ObjectStoreBackend | None:
+) -> AlchemyObjectStoreBackend | None:
     """Register storage_backend in Advanced Alchemy's storages registry and return it if owned by this config."""
-    if isinstance(storage_backend, ObjectStoreBackend):
+    if isinstance(storage_backend, AlchemyObjectStoreBackend):
         for existing_key in storages.registered_backends():
             if storages.get_backend(existing_key) is storage_backend and existing_key != storage_key:
                 msg = f"StorageBackend is already registered under key {existing_key!r}"

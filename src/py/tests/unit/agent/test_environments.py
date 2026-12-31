@@ -329,3 +329,105 @@ async def test_local_environment_aclose_and_timeout_kills_process_group(tmp_path
                 assert stat_path.exists() and ") Z " in stat_path.read_text()
     finally:
         await env.aclose()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX dir_fd + O_NOFOLLOW containment checks")
+@pytest.mark.parametrize(
+    "operation",
+    ["read", "stream", "write", "list"],
+)
+async def test_local_environment_posix_nofollow_blocks_dangling_and_leaf_symlinks(
+    tmp_path: Path,
+    operation: Literal["read", "stream", "write", "list"],
+) -> None:
+    """POSIX O_NOFOLLOW traversal rejects dangling and leaf symlinks without creating outside files."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_target = outside / "created_via_dangling.txt"
+    (workspace / "dangling.txt").symlink_to(outside_target)
+    (workspace / "nested").mkdir()
+    (workspace / "nested" / "link_dir").symlink_to(outside)
+
+    env = LocalEnvironment(workspace)
+    try:
+        if operation == "read":
+            with pytest.raises(EnvironmentPathError):
+                await env.read_file("dangling.txt")
+            with pytest.raises(EnvironmentPathError):
+                await env.read_file("nested/link_dir/any.txt")
+        elif operation == "stream":
+            with pytest.raises(EnvironmentPathError):
+                await _collect_chunks(env.read_file_stream("dangling.txt"))
+            with pytest.raises(EnvironmentPathError):
+                await _collect_chunks(env.read_file_stream("nested/link_dir/any.txt"))
+        elif operation == "write":
+            with pytest.raises(EnvironmentPathError):
+                await env.write_file("dangling.txt", b"should-not-create")
+            assert not outside_target.exists()
+            with pytest.raises(EnvironmentPathError):
+                await env.write_file("nested/link_dir/sub/file.txt", b"should-not-create", create_parents=True)
+            assert not (outside / "sub").exists()
+        elif operation == "list":
+            listed = await env.list_files(recursive=True)
+            assert [entry.path for entry in listed] == ["nested"]
+            with pytest.raises(EnvironmentPathError):
+                await env.list_files("nested/link_dir")
+    finally:
+        await env.aclose()
+
+
+async def test_local_environment_directory_and_file_type_errors(tmp_path: Path) -> None:
+    """Verify reading/writing a directory and listing a regular file raise standard OS errors."""
+    env = LocalEnvironment(tmp_path)
+    try:
+        await env.write_file("dir/item.txt", "hello")
+        with pytest.raises(IsADirectoryError):
+            await env.read_file("dir")
+        with pytest.raises(IsADirectoryError):
+            await _collect_chunks(env.read_file_stream("dir"))
+        with pytest.raises(IsADirectoryError):
+            await env.write_file("dir", b"nope")
+        with pytest.raises(NotADirectoryError):
+            await env.list_files("dir/item.txt")
+        with pytest.raises(FileNotFoundError):
+            await env.write_file("missing_parent/item.txt", b"nope", create_parents=False)
+    finally:
+        await env.aclose()
+
+
+@pytest.mark.parametrize("trailing_path", ["foo/", "foo\\", "nested/bar/"])
+async def test_local_environment_rejects_trailing_slash_on_file_operations(
+    tmp_path: Path,
+    trailing_path: str,
+) -> None:
+    """File reads, streams, and writes reject trailing directory separators while list_files and exec cwd allow them."""
+    env = LocalEnvironment(tmp_path)
+    try:
+        await env.write_file("existing", b"hello")
+        await env.write_file("sub/item.txt", b"data")
+
+        with pytest.raises(IsADirectoryError):
+            await env.write_file(trailing_path, b"nope")
+        assert not (tmp_path / trailing_path.rstrip("/\\")).exists()
+
+        with pytest.raises(IsADirectoryError):
+            await env.read_file("existing/")
+        with pytest.raises(IsADirectoryError):
+            await env.read_file("existing\\")
+        with pytest.raises(IsADirectoryError):
+            await _collect_chunks(env.read_file_stream("existing/"))
+
+        with pytest.raises(EnvironmentPathError):
+            await env.write_file("../outside/", b"nope")
+        with pytest.raises(EnvironmentPathError):
+            await env.read_file("./")
+
+        listed = await env.list_files("sub/")
+        assert listed == [EnvironmentFileEntry(path="sub/item.txt", size=4, is_dir=False)]
+        exec_res = await env.exec([sys.executable, "-c", "import os; print(os.path.basename(os.getcwd()))"], cwd="sub/")
+        assert exec_res.exit_code == 0
+        assert exec_res.stdout.strip() == "sub"
+    finally:
+        await env.aclose()

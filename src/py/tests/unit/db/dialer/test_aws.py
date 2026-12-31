@@ -1062,3 +1062,17 @@ def test_aws_custom_signer_caches_inspect_signature_plan(monkeypatch: pytest.Mon
     provider.resolve_sync()
     assert mint_count == 3
     assert sig_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("raw_xml", "err_match"),
+    [
+        (b"<Credentials>\x00</Credentials>", "NUL"),
+        ("<!DOCTYPE foo><Credentials/>".encode("utf-16"), "NUL|UTF-8"),
+        (b"\xff\xfe<Credentials/>", "UTF-8"),
+    ],
+)
+def test_aws_sts_xml_parser_rejects_nul_bytes_and_non_utf8(raw_xml: bytes, err_match: str) -> None:
+    """_parse_sts_credentials_xml rejects NUL bytes and non-UTF-8 payloads before XML parsing."""
+    with pytest.raises(ImproperConfigurationError, match=err_match):
+        aws_mod._parse_sts_credentials_xml(raw_xml, action_label="AssumeRole")

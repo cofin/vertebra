@@ -83,19 +83,32 @@ def test_vtb_init_web_template_scaffolding(tmp_path: Path) -> None:
     pyproject = (app_dir / "pyproject.toml").read_text(encoding="utf-8")
     assert 'entry = "src/main.ts"' in pyproject
     assert (app_dir / "src" / "main.ts").is_file()
-    _check_generated_health_route(app_dir / "app.py")
+    _check_generated_health_route(app_dir / "app.py", web=True)
 
 
-def _check_generated_health_route(path: Path) -> None:
-    """Import the generated app and invoke the registered health route."""
+def _check_generated_health_route(path: Path, *, web: bool = False) -> None:
+    """Import the generated app and invoke the registered health and web index routes."""
     source = path.read_text(encoding="utf-8")
-    assert "from vertebra import Vertebra, get" in source
+    if web:
+        assert "from vertebra import Response, Vertebra, get" in source
+        assert "Vertebra(route_handlers=[index, health], plugins=_plugins)" in source
+    else:
+        assert "from vertebra import Vertebra, get" in source
+        assert "Vertebra(route_handlers=[health])" in source
     assert '@get("/health")' in source
-    assert "Vertebra(route_handlers=[health])" in source
     app = runpy.run_path(str(path))["app"]
     assert isinstance(app, Vertebra)
-    handler = compile_handler_table(app._handlers)[make_handler_id("GET", "/health")]
+    table = compile_handler_table(app._handlers)
+    handler = table[make_handler_id("GET", "/health")]
     assert handler.invoker(None) == {"status": "ok"}
+    if web:
+        index_handler = table[make_handler_id("GET", "/")]
+        index_resp = index_handler.invoker(None)
+        assert isinstance(index_resp, Response)
+        assert index_resp.status == 200
+        headers = {k.lower(): v for k, v in index_resp.headers}
+        assert b"text/html" in headers[b"content-type"]
+        assert bytes(index_resp.body) == (path.parent / "index.html").read_bytes()
 
 
 def test_vtb_init_refuses_non_empty_directory(tmp_path: Path) -> None:
@@ -672,7 +685,7 @@ def test_supervisor_worker_main_exits_78_on_worker_startup_error(
 class _FailingRsgiInitApp:
     """RSGI application whose ``__rsgi_init__`` hook fails during worker startup."""
 
-    def __rsgi_init__(self, _loop: Any) -> None:
+    def __rsgi_init__(self) -> None:
         msg = "rsgi init boom"
         raise RuntimeError(msg)
 

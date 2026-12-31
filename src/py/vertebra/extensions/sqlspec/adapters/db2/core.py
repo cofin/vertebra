@@ -50,7 +50,6 @@ from vertebra.utils.serializers import decode_json, encode_json
 __all__ = (
     "build_connection_config",
     "build_statement_config",
-    "db2_ensure_utc",
     "db2_naive_utc",
     "db2_row_value",
     "db2_table_ref",
@@ -213,12 +212,9 @@ def db2_table_ref(table_name: str) -> str:
     return quote_db2_identifier(bare_table)
 
 
-db2_ensure_utc = ensure_utc
-
-
 def db2_naive_utc(value: datetime | str) -> datetime:
     """Convert a ``datetime`` or ISO-8601 string into a naive UTC ``datetime`` for Db2 ``TIMESTAMP``."""
-    return db2_ensure_utc(value).replace(tzinfo=None)
+    return ensure_utc(value).replace(tzinfo=None)
 
 
 def db2_row_value(row: Any, column: str, index: int = 0) -> Any:

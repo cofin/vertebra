@@ -308,9 +308,8 @@ class _RsgiScopeProxy:
 
 
 async def drive_rsgi_mount(adapter: RsgiAdapter, request: Request) -> Response:
-    """Drive an RSGI mount and return a unary response or streaming placeholder."""
+    """Drive an RSGI 2.0 mount and return a unary response or streaming placeholder."""
     request.state["_vertebra_mount_matched"] = True
-    protocol = RsgiMountProtocol(request.body or b"", capacity=DEFAULT_STREAM_HIGH_WATERMARK)
     scope: Any = request.rsgi_scope(
         scheme=adapter._scheme,
         server=adapter._server,
@@ -321,6 +320,17 @@ async def drive_rsgi_mount(adapter: RsgiAdapter, request: Request) -> Response:
         inherited = {key: value for key, value in request.state.items() if key not in EXCLUDED_STATE_KEYS}
         if inherited:
             scope = _RsgiScopeProxy(scope, inherited)
+    if adapter.is_sync:
+        loop = asyncio.get_running_loop()
+        sync_protocol = request.rsgi_sync_protocol()
+        try:
+            await loop.run_in_executor(get_worker_executor(), adapter._target, scope, sync_protocol)
+        finally:
+            sync_protocol.close()
+        sync_response = sync_protocol.take_response()
+        sync_response.request_id = request.request_id
+        return sync_response
+    protocol = RsgiMountProtocol(request.body or b"", capacity=DEFAULT_STREAM_HIGH_WATERMARK)
     task = _start_eager_task(_drive_rsgi(adapter._target, scope, protocol))
     task.add_done_callback(_consume_failure)
     stream = _MountBodyStream(protocol, task=task)

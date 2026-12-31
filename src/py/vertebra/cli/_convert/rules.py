@@ -44,7 +44,15 @@ _VERTEBRA_CORE_SYMBOLS: Final[frozenset[str]] = frozenset(
     }
 )
 
-_VERTEBRA_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
+_VERTEBRA_ROOT_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
+    {
+        "HTTPException",
+        "NotFoundException",
+        "ValidationException",
+    }
+)
+
+_VERTEBRA_FRAMEWORK_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
     {
         "BadGatewayException",
         "BadRequestException",
@@ -52,14 +60,12 @@ _VERTEBRA_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
         "ConflictException",
         "GatewayTimeoutException",
         "GoneException",
-        "HTTPException",
         "InternalServerException",
         "LengthRequiredException",
         "MethodNotAllowedException",
         "NoRouteMatchFoundException",
         "NotAcceptableException",
         "NotAuthorizedException",
-        "NotFoundException",
         "NotImplementedException",
         "PayloadTooLargeException",
         "PermissionDeniedException",
@@ -69,26 +75,40 @@ _VERTEBRA_EXCEPTION_SYMBOLS: Final[frozenset[str]] = frozenset(
         "TooManyRequestsException",
         "UnprocessableEntityException",
         "UnsupportedMediaTypeException",
-        "ValidationException",
         "WebSocketDisconnect",
         "WebSocketException",
     }
 )
 
-_VERTEBRA_CONFIG_SYMBOLS: Final[frozenset[str]] = frozenset(
+_VERTEBRA_FRAMEWORK_PARAM_SYMBOLS: Final[frozenset[str]] = frozenset(
     {
-        "AllowedHostsConfig",
-        "CACHE_FOREVER",
-        "CORSConfig",
-        "CompressionConfig",
-        "ProblemDetailsConfig",
-        "ProblemDetailsException",
-        "ProblemDetailsPlugin",
-        "ResponseCacheConfig",
-        "ServerSideSessionConfig",
-        "default_cache_key_builder",
+        "BodyKwarg",
+        "CookieParameter",
+        "HeaderParameter",
+        "JSONBody",
+        "MsgPackBody",
+        "MultipartBody",
+        "ParameterKwarg",
+        "PathParameter",
+        "QueryParameter",
+        "RawBody",
+        "RequestBody",
+        "URLEncodedBody",
     }
 )
+
+_VERTEBRA_CONFIG_SYMBOL_MODULES: Final[dict[str, str]] = {
+    "AllowedHostsConfig": "vertebra.framework.middleware",
+    "CACHE_FOREVER": "vertebra.framework.routing.response_cache",
+    "CORSConfig": "vertebra.framework.middleware",
+    "CompressionConfig": "vertebra.framework.middleware",
+    "ProblemDetailsConfig": "vertebra.framework.problem_details",
+    "ProblemDetailsException": "vertebra.framework.problem_details",
+    "ProblemDetailsPlugin": "vertebra.framework.problem_details",
+    "ProxyHeadersConfig": "vertebra.framework.middleware",
+    "ResponseCacheConfig": "vertebra.framework.routing.response_cache",
+    "default_cache_key_builder": "vertebra.framework.routing.response_cache",
+}
 
 _VERTEBRA_TESTING_SYMBOLS: Final[frozenset[str]] = frozenset(
     {
@@ -156,10 +176,10 @@ NON_BODY_MARKER_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 RESERVED_PARAM_SUGGESTIONS: Final[dict[str, str]] = {
-    "body": "Annotate as `body: RawBody` or `body: RequestBody[...]` imported from `vertebra`.",
-    "cookies": "Read cookies via `request: Request` (`request.cookies`) or `CookieParameter(...)`.",
-    "headers": "Read headers via `request: Request` (`request.headers`) or `HeaderParameter(...)`.",
-    "query": "Read query parameters via `request: Request` (`request.query_params`) or `QueryParameter(...)`.",
+    "body": "Annotate as `body: RawBody` or `body: RequestBody[...]` imported from `vertebra.framework.params`.",
+    "cookies": "Read cookies via `request: Request` (`request.cookies`) or `CookieParameter(...)` from `vertebra.framework.params`.",
+    "headers": "Read headers via `request: Request` (`request.headers`) or `HeaderParameter(...)` from `vertebra.framework.params`.",
+    "query": "Read query parameters via `request: Request` (`request.query_params`) or `QueryParameter(...)` from `vertebra.framework.params`.",
     "request": "Annotate explicitly as `request: Request` imported from `vertebra._vertebra`.",
     "state": "Annotate explicitly as `state: State` imported from `vertebra`.",
 }
@@ -351,7 +371,7 @@ def classify_import_symbol(module: str, name: str) -> tuple[ImportRule | None, D
             code="VTB305",
             severity="unconvertible",
             message=f"Litestar middleware construct `{name}` cannot be converted automatically.",
-            suggestion="Implement Vertebra `MiddlewareProtocol` / `MiddlewareCallable` from `vertebra`.",
+            suggestion="Implement Vertebra `MiddlewareProtocol` / `MiddlewareCallable` from `vertebra.framework.middleware`.",
         )
 
     if name in _JWT_UNCONVERTIBLE_SYMBOLS:
@@ -460,14 +480,20 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[Impor
     if name in ("Provider", "provide") and module in ("litestar.di", "litestar"):
         return ImportRule(module="vertebra"), None
 
-    if name in ("NamedDependency", "TypeDependency") and module in ("litestar.di", "litestar.params", "litestar"):
+    if name == "NamedDependency" and module in ("litestar.di", "litestar.params", "litestar"):
         return ImportRule(module="vertebra"), None
 
-    if name in ("Body", "Dependency", "FromPath", "FromQuery", "RequestBody") and module in (
+    if name == "TypeDependency" and module in ("litestar.di", "litestar.params", "litestar"):
+        return ImportRule(module="vertebra.di"), None
+
+    if name in ("Body", "Dependency", "FromCookie", "FromHeader", "FromPath", "FromQuery") and module in (
         "litestar.params",
         "litestar",
     ):
         return ImportRule(module="vertebra"), None
+
+    if name in _VERTEBRA_FRAMEWORK_PARAM_SYMBOLS and module in ("litestar.params", "litestar"):
+        return ImportRule(module="vertebra.framework.params"), None
 
     if name == "ImproperlyConfiguredException" and module in (
         "litestar.exceptions",
@@ -476,23 +502,29 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[Impor
     ):
         return ImportRule(module="vertebra.typing", target_name="ImproperConfigurationError"), None
 
-    if name in _VERTEBRA_EXCEPTION_SYMBOLS and (
+    if name in _VERTEBRA_ROOT_EXCEPTION_SYMBOLS and (
         module in ("litestar.exceptions", "litestar") or module.startswith("litestar.exceptions.")
     ):
         return ImportRule(module="vertebra"), None
 
+    if name in _VERTEBRA_FRAMEWORK_EXCEPTION_SYMBOLS and (
+        module in ("litestar.exceptions", "litestar") or module.startswith("litestar.exceptions.")
+    ):
+        return ImportRule(module="vertebra.framework.exceptions"), None
+
     if name == "ServerSideSessionConfig" and (
         module in ("litestar", "litestar.middleware.session", "litestar.middleware.session.server_side")
     ):
-        return ImportRule(module="vertebra"), DiagSpec(
+        return ImportRule(module="vertebra.framework.sessions"), DiagSpec(
             code="VTB103",
             severity="info",
             message="`ServerSideSessionConfig` requires registering `SessionPlugin(config)` in Vertebra.",
-            suggestion="Import `SessionPlugin` from `vertebra` and add `SessionPlugin(config)` to `Vertebra(plugins=[...])`.",
+            suggestion="Import `SessionPlugin` from `vertebra.framework.sessions` and add `SessionPlugin(config)` to `Vertebra(plugins=[...])`.",
         )
 
-    if name in _VERTEBRA_CONFIG_SYMBOLS:
-        return ImportRule(module="vertebra"), None
+    config_target_module = _VERTEBRA_CONFIG_SYMBOL_MODULES.get(name)
+    if config_target_module is not None:
+        return ImportRule(module=config_target_module), None
 
     if name == "OpenAPIConfig" and module in ("litestar.openapi", "litestar.openapi.config", "litestar"):
         return ImportRule(module="vertebra.framework.openapi"), None
@@ -505,7 +537,7 @@ def _classify_convertible_litestar_symbol(module: str, name: str) -> tuple[Impor
         "litestar.middleware",
         "litestar",
     ):
-        return ImportRule(module="vertebra", target_name="RequestLoggingConfig"), None
+        return ImportRule(module="vertebra.telemetry.logger", target_name="RequestLoggingConfig"), None
 
     if name in ("MemoryStore", "RedisStore") and (
         module in ("litestar.stores", "litestar.stores.memory", "litestar.stores.redis")

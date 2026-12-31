@@ -4,10 +4,20 @@ import contextlib
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Buffer, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Self, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, cast, overload
 from urllib.parse import unquote, urlparse
 
-from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
+from vertebra.extensions.storage_common import (
+    ObjectStoreBackendMixin,
+    normalize_storage_protocol,
+    normalize_storage_uri,
+    presign_object_async,
+    presign_object_sync,
+    qualify_storage_key,
+    reject_path_traversal,
+    resolve_object_store_pair,
+    unqualify_storage_key,
+)
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -55,8 +65,8 @@ if TYPE_CHECKING:
 
 __all__ = (
     "ArrowFlightSerializer",
-    "ObjectStoreBackend",
     "ObjectStoreRegistry",
+    "SQLSpecObjectStoreBackend",
     "get_object_store_registry",
     "register_storage_alias",
 )
@@ -78,7 +88,7 @@ class ArrowFlightSerializer:
         return decode_msgpack(payload)
 
 
-class ObjectStoreBackend(ObjectStoreBase):
+class SQLSpecObjectStoreBackend(ObjectStoreBackendMixin, ObjectStoreBase):
     """SQLSpec ObjectStoreBase implementation backed by Vertebra's native ObjectStore."""
 
     __slots__ = (
@@ -173,63 +183,9 @@ class ObjectStoreBackend(ObjectStoreBase):
             self._local_root = Path(unquote(authority + parsed.path)).resolve()
 
     @property
-    def closed(self) -> bool:
-        """Return True after `close()` or `aclose()` has been called."""
-        return self._closed
-
-    @property
-    def sync_store(self) -> SyncObjectStore:
-        """Return the underlying SyncObjectStore instance."""
-        return self._sync_store
-
-    @property
-    def async_store(self) -> AsyncObjectStore:
-        """Return the underlying AsyncObjectStore instance."""
-        return self._async_store
-
-    @property
     def base_path(self) -> str:
         """Return the configured base path prefix."""
         return self._base_path
-
-    @property
-    def supports_signing(self) -> bool:
-        """Return True when presigned URL generation is configured on the underlying store."""
-        return self._sync_store.supports_signing
-
-    def close(self) -> None:
-        """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_store:
-            self._sync_store.close()
-            self._async_store.close()
-
-    async def aclose(self) -> None:
-        """Asynchronously close owned underlying object stores; no-op on injected external stores."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_store:
-            await self._async_store.aclose()
-            self._sync_store.close()
-
-    def __enter__(self) -> Self:
-        """Enter the synchronous context manager and return self."""
-        return self
-
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Close owned stores when exiting the synchronous context manager."""
-        self.close()
-
-    async def __aenter__(self) -> Self:
-        """Enter the asynchronous context manager and return self."""
-        return self
-
-    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Close owned stores when exiting the asynchronous context manager."""
-        await self.aclose()
 
     def resolve_uri(self, path: str | Path) -> str:
         """Resolve a backend-relative path to its unsigned canonical address."""
@@ -725,27 +681,25 @@ class ObjectStoreBackend(ObjectStoreBase):
                 async for batch in batches:
                     yield batch
 
-    def _require_signing(self) -> None:
-        """Reject signing requests when the underlying store has no `SigningConfig`."""
-        if not self.supports_signing:
-            msg = f"URL signing not supported by backend ({self.protocol}): no SigningConfig is configured"
-            raise NotImplementedError(msg)
-
     def _sign_single(self, path: str, *, expires_in: int, for_upload: bool) -> str:
         """Sign a single object key using the underlying ObjectStore."""
-        qualified = self._qualify(path)
-        self._require_signing()
-        if for_upload:
-            return self._sync_store.presign_put(qualified, expires_in_secs=expires_in)
-        return self._sync_store.presign_get(qualified, expires_in_secs=expires_in)
+        return presign_object_sync(
+            self._sync_store,
+            self._qualify(path),
+            expires_in=expires_in,
+            for_upload=for_upload,
+            unavailable_message=f"URL signing not supported by backend ({self.protocol}): no SigningConfig is configured",
+        )
 
     async def _sign_single_async(self, path: str, *, expires_in: int, for_upload: bool) -> str:
         """Sign a single object key asynchronously using the underlying AsyncObjectStore."""
-        qualified = self._qualify(path)
-        self._require_signing()
-        if for_upload:
-            return await self._async_store.presign_put(qualified, expires_in_secs=expires_in)
-        return await self._async_store.presign_get(qualified, expires_in_secs=expires_in)
+        return await presign_object_async(
+            self._async_store,
+            self._qualify(path),
+            expires_in=expires_in,
+            for_upload=for_upload,
+            unavailable_message=f"URL signing not supported by backend ({self.protocol}): no SigningConfig is configured",
+        )
 
     def _strip_matching_uri_prefix(self, raw_path_or_pattern: str) -> tuple[str, bool]:
         """Strip a matching store URI prefix and report whether one was removed."""
@@ -858,28 +812,16 @@ class ObjectStoreBackend(ObjectStoreBase):
                 return rel_to_root.as_posix()
 
         cleaned = raw_str.strip().lstrip("/")
-        if not self._base_path:
-            return cleaned
-        if not cleaned:
-            return self._base_path
-        if uri_prefix_stripped and (cleaned == self._base_path or cleaned.startswith(f"{self._base_path}/")):
-            return cleaned
-        return f"{self._base_path}/{cleaned}"
+        return qualify_storage_key(cleaned, self._base_path, allow_existing_prefix=uri_prefix_stripped)
 
     def _unqualify(self, qualified_path: str) -> str:
         """Strip any configured `base_path` prefix from a returned store key."""
-        if self._base_path and qualified_path.startswith(f"{self._base_path}/"):
-            return qualified_path[len(self._base_path) + 1 :]
-        if self._base_path and qualified_path == self._base_path:
-            return ""
-        return qualified_path
+        return unqualify_storage_key(qualified_path, self._base_path)
 
     @staticmethod
     def _reject_traversal(path: str) -> None:
         """Reject parent segments before resolving a key or configured namespace."""
-        if ".." in path.split("/"):
-            msg = f"Path traversal rejected: {path}"
-            raise ValueError(msg)
+        reject_path_traversal(path)
 
     @staticmethod
     def _write_options(
@@ -981,16 +923,7 @@ class ObjectStoreBackend(ObjectStoreBase):
     @staticmethod
     def _normalize_protocol(scheme: str) -> str:
         """Normalize scheme names to SQLSpec protocol strings."""
-        lowered = scheme.lower()
-        if lowered == "gcs":
-            return "gs"
-        if lowered in {"azure", "abfs", "abfss", "wasb", "wasbs", "adl"}:
-            return "az"
-        if lowered == "s3a":
-            return "s3"
-        if lowered == "local":
-            return "file"
-        return lowered
+        return normalize_storage_protocol(scheme, style="sqlspec")
 
 
 class _DestinationCache(dict[str, Any]):
@@ -1006,7 +939,7 @@ _REGISTRY_LOCK = threading.Lock()
 
 
 class ObjectStoreRegistry(StorageRegistry):
-    """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `ObjectStoreBackend`."""
+    """SQLSpec `StorageRegistry` resolving `memory://` and cloud URIs through `SQLSpecObjectStoreBackend`."""
 
     __slots__ = ("_async_pipeline", "_fallback_registry", "_sync_pipeline")
 
@@ -1048,7 +981,7 @@ class ObjectStoreRegistry(StorageRegistry):
         backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
-        """Resolve a storage URI or named alias using native `ObjectStoreBackend` fallback."""
+        """Resolve a storage URI or named alias using native `SQLSpecObjectStoreBackend` fallback."""
         path_str = str(uri_or_alias)
         if path_str:
             potential_alias = path_str.split("/", 1)[0]
@@ -1069,7 +1002,7 @@ class ObjectStoreRegistry(StorageRegistry):
     def _register_native_backend(registry: StorageRegistry) -> None:
         """Register the native `"vertebra"` storage backend on `registry` when absent."""
         if not registry.is_backend_registered("vertebra"):
-            registry.register_backend("vertebra", cast("type[ObjectStoreProtocol]", ObjectStoreBackend))
+            registry.register_backend("vertebra", cast("type[ObjectStoreProtocol]", SQLSpecObjectStoreBackend))
 
     def _backend_from_uri(
         self,
@@ -1078,24 +1011,24 @@ class ObjectStoreRegistry(StorageRegistry):
         backend_override: "str | type[ObjectStoreProtocol] | StorageBackendFactory | None" = None,
         **kwargs: Any,
     ) -> ObjectStoreProtocol:
-        """Instantiate a backend for `uri`, preferring `ObjectStoreBackend` when third-party stores are absent."""
+        """Instantiate a backend for `uri`, preferring `SQLSpecObjectStoreBackend` when third-party stores are absent."""
         scheme = self._scheme(uri)
         if backend_override is None and scheme in _NATIVE_ONLY_SCHEMES:
-            return cast("ObjectStoreProtocol", ObjectStoreBackend(uri, **kwargs))
+            return cast("ObjectStoreProtocol", SQLSpecObjectStoreBackend(uri, **kwargs))
         try:
             return super()._backend_from_uri(uri, backend_override=backend_override, **kwargs)
         except SQLSpecMissingDependencyError:
-            return cast("ObjectStoreProtocol", ObjectStoreBackend(uri, **kwargs))
+            return cast("ObjectStoreProtocol", SQLSpecObjectStoreBackend(uri, **kwargs))
 
     def _determine_backend_class(self, uri: str) -> "StorageBackendFactory":
-        """Select the backend factory for `uri`, falling back to `ObjectStoreBackend`."""
+        """Select the backend factory for `uri`, falling back to `SQLSpecObjectStoreBackend`."""
         scheme = self._scheme(uri)
         if scheme in _NATIVE_ONLY_SCHEMES:
-            return cast("StorageBackendFactory", ObjectStoreBackend)
+            return cast("StorageBackendFactory", SQLSpecObjectStoreBackend)
         try:
             return super()._determine_backend_class(uri)
         except SQLSpecMissingDependencyError:
-            return cast("StorageBackendFactory", ObjectStoreBackend)
+            return cast("StorageBackendFactory", SQLSpecObjectStoreBackend)
 
 
 def _get_object_store_registry_locked(reg_mod: Any) -> ObjectStoreRegistry:
@@ -1116,16 +1049,16 @@ def get_object_store_registry() -> ObjectStoreRegistry:
 
 def register_storage_alias(
     alias: str,
-    uri_or_store: str | SyncObjectStore | AsyncObjectStore | ObjectStoreBackend,
+    uri_or_store: str | SyncObjectStore | AsyncObjectStore | SQLSpecObjectStoreBackend,
     *,
     registry: StorageRegistry | None = None,
     backend: "str | type[ObjectStoreProtocol] | StorageBackendFactory | ObjectStoreProtocol | None" = None,
     base_path: str = "",
     **kwargs: Any,
 ) -> None:
-    """Register a storage URI, native ObjectStore, or pre-configured `ObjectStoreBackend` under `alias`.
+    """Register a storage URI, native ObjectStore, or pre-configured `SQLSpecObjectStoreBackend` under `alias`.
 
-    When `uri_or_store` is a pre-configured `SyncObjectStore`, `AsyncObjectStore`, or `ObjectStoreBackend`
+    When `uri_or_store` is a pre-configured `SyncObjectStore`, `AsyncObjectStore`, or `SQLSpecObjectStoreBackend`
     instance (and no non-`"vertebra"` backend override is specified), registers it directly as a live
     instance alias via SQLSpec's public `StorageRegistry.register_alias(..., backend=instance)` contract
     so signing keys, credentials, endpoints, and in-memory state are preserved.
@@ -1140,9 +1073,12 @@ def register_storage_alias(
             else [_get_object_store_registry_locked(reg_mod), reg_mod.storage_registry]
         )
 
-        if isinstance(uri_or_store, ObjectStoreBackend):
+        if isinstance(uri_or_store, SQLSpecObjectStoreBackend):
             if backend is not None and backend is not uri_or_store:
-                msg = "Cannot supply a conflicting `backend` alongside a pre-configured `ObjectStoreBackend` instance."
+                msg = (
+                    "Cannot supply a conflicting `backend` alongside a pre-configured "
+                    "`SQLSpecObjectStoreBackend` instance."
+                )
                 raise ImproperConfigurationError(msg)
             if base_path or kwargs:
                 msg = (
@@ -1158,7 +1094,8 @@ def register_storage_alias(
         if isinstance(uri_or_store, (SyncObjectStore, AsyncObjectStore)):
             if backend is None or (isinstance(backend, str) and backend.strip().lower() == "vertebra"):
                 wrapped = cast(
-                    "ObjectStoreProtocol", ObjectStoreBackend(store=uri_or_store, base_path=base_path, **kwargs)
+                    "ObjectStoreProtocol",
+                    SQLSpecObjectStoreBackend(store=uri_or_store, base_path=base_path, **kwargs),
                 )
                 for target in targets:
                     target.register_alias(alias, uri_or_store.url, backend=wrapped)

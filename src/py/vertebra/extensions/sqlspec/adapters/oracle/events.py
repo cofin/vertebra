@@ -23,7 +23,6 @@ from sqlspec.extensions.events import (
 
 from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, SyncOracleNotificationSource
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
-    escape_oracle_literal,
     is_oracle_table_missing,
     oracle_ensure_utc,
     oracle_identifier,
@@ -37,6 +36,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     validate_oracle_table_name,
 )
+from vertebra.extensions.sqlspec.driver.helpers import escape_sql_literal
 from vertebra.extensions.sqlspec.events import (
     AdapterEventQueueStore,
     AsyncNotifyPumpMixin,
@@ -182,7 +182,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
 
     @staticmethod
     def _plsql_ignore_condition(stmt: str, cond: str) -> str:
-        escaped = escape_oracle_literal(stmt)
+        escaped = escape_sql_literal(stmt)
         return (
             f"BEGIN\n    EXECUTE IMMEDIATE '{escaped}';\nEXCEPTION WHEN OTHERS THEN IF {cond} THEN RAISE; END IF;\nEND;"
         )

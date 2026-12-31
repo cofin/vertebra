@@ -27,7 +27,7 @@ from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request
 from vertebra.db.arrow import ArrowCursor
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend
 from vertebra.extensions.django.fastpath import CompiledRoute as DjangoCompiledRoute
 from vertebra.extensions.django.fastpath import dispatch_django_direct
 from vertebra.extensions.fastapi.fastpath import CompiledRoute as FastAPICompiledRoute
@@ -38,9 +38,9 @@ from vertebra.extensions.litestar.fastpath import execute_direct_signature_plan
 from vertebra.extensions.sqlspec.storage import (
     ArrowFlightSerializer,
     ObjectStoreRegistry,
+    SQLSpecObjectStoreBackend,
     register_storage_alias,
 )
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend as SQLSpecObjectStoreBackend
 from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCompiledRoute
 from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
 from vertebra.server.responses.coercion import coerce_response

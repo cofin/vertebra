@@ -1,5 +1,7 @@
 """Unit tests for the SQLSpec ``AdapterLitestarStore`` base class."""
 
+import gc
+import weakref
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -8,6 +10,7 @@ from typing import Any, Literal
 
 import pytest
 
+from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarStore
 from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
 
@@ -293,3 +296,36 @@ class _ConcreteLitestarStore(AdapterLitestarStore):
 
     def _is_table_missing(self, exc: Exception) -> bool:
         return self._table_missing_token in str(exc)
+
+
+def test_sqlite_litestar_store_tracks_configured_drivers_with_weakset() -> None:
+    """SQLiteLitestarStore tracks PRAGMA-configured drivers via WeakSet without retaining strong refs."""
+
+    class _WeakRefDriver:
+        def __init__(self) -> None:
+            self.pragmas: list[str] = []
+
+        def execute_script(self, sql: str) -> None:
+            self.pragmas.append(sql)
+
+        def execute(self, sql: str, *_args: Any) -> None:
+            self.pragmas.append(sql)
+
+    cfg = SimpleNamespace(
+        extension_config={"litestar": {"pragma_profile": True}},
+        provide_session=lambda: None,
+    )
+    store = SQLiteLitestarStore(cfg)
+    driver = _WeakRefDriver()
+    ref = weakref.ref(driver)
+
+    store.prepare_schema_sync(driver)
+    initial_count = len(driver.pragmas)
+    assert initial_count > 0
+    store.prepare_schema_sync(driver)
+    assert len(driver.pragmas) == initial_count
+
+    del driver
+    gc.collect()
+    assert ref() is None
+    assert len(store._configured_drivers) == 0

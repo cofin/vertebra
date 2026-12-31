@@ -105,13 +105,13 @@ _STREAMING_FIXTURE_MODULE = textwrap.dedent(
             qs = scope.query_string or ""
             stream_id = qs.removeprefix("id=") or "default-rsgi"
             gate = _gate_for(stream_id)
-            stream = protocol.response_stream(
+            stream = protocol.writer(
                 200,
                 [("content-type", "text/event-stream"), ("cache-control", "no-cache")],
             )
-            await stream.send_str("data: rsgi-first\\n\\n")
+            await stream.write_str("data: rsgi-first\\n\\n")
             await gate.wait()
-            await stream.send_bytes(b"data: rsgi-second\\n\\n")
+            await stream.write_bytes(b"data: rsgi-second\\n\\n")
 
 
     app = Vertebra()

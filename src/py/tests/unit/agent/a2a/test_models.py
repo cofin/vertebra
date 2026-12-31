@@ -118,7 +118,7 @@ def test_a2a_1_0_models_camel_case_wire_roundtrip_and_card_validation() -> None:
 def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     """Verify RFC 7515 JWS HS256 signing and constant-time tamper rejection."""
     card = sample_a2a_card()
-    secret = "test-secret-signing-key-12345"
+    secret = "test-secret-signing-key-32-bytes!"
 
     signed_card = AgentCardSigner.sign(card, secret)
     assert len(signed_card.signatures) == 1
@@ -127,7 +127,7 @@ def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     assert sig.signature
 
     assert AgentCardSigner.verify(signed_card, secret) is True
-    assert AgentCardSigner.verify(signed_card, "wrong-secret-key") is False
+    assert AgentCardSigner.verify(signed_card, "wrong-secret-signing-key-32-bytes") is False
 
     tampered_skill = AgentSkill(
         id="summarize",
@@ -146,10 +146,40 @@ def test_agent_card_jws_signing_and_tamper_rejection() -> None:
     assert AgentCardSigner.verify(tampered_card, secret) is False
 
 
+@pytest.mark.parametrize("bad_secret", ["", "   ", "short-secret", b"x" * 31])
+def test_agent_card_signer_rejects_short_or_blank_secrets(bad_secret: str | bytes) -> None:
+    """Verify AgentCardSigner rejects empty, blank, or under-32-byte HMAC secrets."""
+    card = sample_a2a_card()
+    with pytest.raises(ValueError, match="secret"):
+        AgentCardSigner.sign(card, bad_secret)
+    signed = AgentCardSigner.sign(card, "valid-signing-secret-at-least-32-bytes")
+    with pytest.raises(ValueError, match="secret"):
+        AgentCardSigner.verify(signed, bad_secret)
+
+
+def test_agent_card_signer_rejects_invalid_base64url_characters() -> None:
+    """Verify AgentCardSigner.verify strictly validates base64url characters."""
+    card = sample_a2a_card()
+    secret = "valid-signing-secret-at-least-32-bytes"
+    signed = AgentCardSigner.sign(card, secret)
+    sig = signed.signatures[0]
+    corrupted_sig = type(sig)(protected=f"{sig.protected}!!", signature=sig.signature)
+    corrupted_card = AgentCard(
+        name=signed.name,
+        description=signed.description,
+        version=signed.version,
+        supported_interfaces=signed.supported_interfaces,
+        capabilities=signed.capabilities,
+        skills=signed.skills,
+        signatures=(corrupted_sig,),
+    )
+    assert AgentCardSigner.verify(corrupted_card, secret) is False
+
+
 def test_agent_card_signature_bytes_are_stable() -> None:
     """Verify a fixed card and secret produce the recorded JWS header, payload, and signature bytes."""
     card = sample_a2a_card()
-    secret = "test-secret-signing-key-12345"
+    secret = "test-secret-signing-key-32-bytes!"
 
     assert AgentCardSigner.canonical_payload_bytes(card) == (
         b'{"capabilities":{},"description":"A2A test agent","name":"test-agent",'
@@ -162,7 +192,7 @@ def test_agent_card_signature_bytes_are_stable() -> None:
 
     signature = AgentCardSigner.sign(card, secret).signatures[0]
     assert signature.protected == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpPU0UifQ"
-    assert signature.signature == "KojK80QH1-adE2u5VLEROtF5wb4LGEnYj-VRtKzx6fA"
+    assert signature.signature == "n6dP5586NUopnuHlXtSczrH82gb7syQ8kRDsN0FCVtI"
     assert AgentCard(name="default-version").to_dict()["version"] == "1.0"
 
 

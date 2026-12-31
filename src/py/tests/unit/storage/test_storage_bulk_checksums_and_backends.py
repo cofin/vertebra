@@ -29,8 +29,8 @@ from sqlspec.storage.registry import StorageRegistry
 import vertebra.storage._native as native_st
 from vertebra.db.arrow import ArrowCursor
 from vertebra.extensions.sqlspec.storage import (
-    ObjectStoreBackend,
     ObjectStoreRegistry,
+    SQLSpecObjectStoreBackend,
     register_storage_alias,
 )
 from vertebra.extensions.storage_common import normalize_storage_uri
@@ -1473,16 +1473,16 @@ def test_artifact_reference_and_metadata_gc_collection() -> None:
 def test_sqlspec_object_store_backend_validation_and_uri_resolution(tmp_path: Path) -> None:
     """Verify ObjectStoreBackend configuration validation, base_path scoping, and traversal guards."""
     with pytest.raises(ImproperConfigurationError, match="requires an explicit store"):
-        ObjectStoreBackend("")
+        SQLSpecObjectStoreBackend("")
 
     prebuilt = SyncObjectStore(MemoryConfig())
     with pytest.raises(ImproperConfigurationError, match="apply only when building"):
-        ObjectStoreBackend(
+        SQLSpecObjectStoreBackend(
             store=prebuilt,
             signing=SigningConfig(provider="hmac", hmac_secret="secret"),
         )
 
-    backend = ObjectStoreBackend(f"file://{tmp_path}", base_path="nested/sub/")
+    backend = SQLSpecObjectStoreBackend(f"file://{tmp_path}", base_path="nested/sub/")
     assert backend.protocol == "file"
     assert backend.base_path == "nested/sub"
     assert backend.resolve_uri("a/b.txt") == f"{tmp_path}/nested/sub/a/b.txt"
@@ -1495,7 +1495,7 @@ def test_sqlspec_object_store_backend_validation_and_uri_resolution(tmp_path: Pa
 def test_sqlspec_object_store_backend_sync_and_async_parity(scheme: str, tmp_path: Path) -> None:
     """Verify sync and async ObjectStoreBackend CRUD, streaming, file open, and Arrow operations."""
     uri = "memory://" if scheme == "memory" else f"file://{tmp_path}"
-    backend = ObjectStoreBackend(uri, base_path="root")
+    backend = SQLSpecObjectStoreBackend(uri, base_path="root")
 
     backend.write_bytes_sync("dir/hello.bin", b"hello-bytes")
     assert backend.read_bytes_sync("dir/hello.bin") == b"hello-bytes"
@@ -1599,7 +1599,7 @@ def test_sqlspec_object_store_backend_sync_and_async_parity(scheme: str, tmp_pat
 
 def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
     """Verify ObjectStoreBackend presigning parity and StorageRegistry alias registration."""
-    unsigned = ObjectStoreBackend("memory://")
+    unsigned = SQLSpecObjectStoreBackend("memory://")
     assert unsigned.supports_signing is False
     with pytest.raises(NotImplementedError):
         unsigned.sign_sync("reports/daily.csv")
@@ -1612,7 +1612,7 @@ def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
         access_key_id="AKIAIOSFODNN7EXAMPLE",
         secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     )
-    signed_backend = ObjectStoreBackend(
+    signed_backend = SQLSpecObjectStoreBackend(
         s3_cfg,
         signing=SigningConfig(
             provider="s3",
@@ -1644,8 +1644,8 @@ def test_sqlspec_object_store_backend_signing_and_registry_alias() -> None:
     assert registry.is_alias_registered("store_artifacts") is True
     assert isinstance(registry.get("store_artifacts"), ObjectStoreProtocol)
 
-    direct_backend = ObjectStoreBackend("memory://", base_path="tenant-a")
-    assert isinstance(direct_backend, ObjectStoreBackend)
+    direct_backend = SQLSpecObjectStoreBackend("memory://", base_path="tenant-a")
+    assert isinstance(direct_backend, SQLSpecObjectStoreBackend)
     direct_backend.write_bytes_sync("run-1/out.bin", b"ok-alias")
     assert direct_backend.read_bytes_sync("run-1/out.bin") == b"ok-alias"
     assert direct_backend.resolve_uri("run-1/out.bin").startswith("memory://tenant-a/run-1/out.bin")
@@ -1682,7 +1682,7 @@ def test_object_store_delete_many_sync_and_async_and_recursive_backend(scheme: s
         assert await async_store.exists("x.txt") is False
         assert await async_store.exists("y.txt") is False
 
-        backend = ObjectStoreBackend(store=sync_store, base_path="tree")
+        backend = SQLSpecObjectStoreBackend(store=sync_store, base_path="tree")
         backend.write_bytes_sync("dir/1.bin", b"1")
         backend.write_bytes_sync("dir/sub/2.bin", b"2")
         backend.delete_sync("dir", recursive=True)
@@ -1698,7 +1698,7 @@ def test_object_store_delete_many_sync_and_async_and_recursive_backend(scheme: s
 
 def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path) -> None:
     """Verify AsyncObjectStore.aclose and ObjectStoreBackend owned vs injected store lifecycle."""
-    owned_sync = ObjectStoreBackend(f"file://{tmp_path}/owned")
+    owned_sync = SQLSpecObjectStoreBackend(f"file://{tmp_path}/owned")
     with owned_sync:
         owned_sync.write_bytes_sync("k.txt", b"v")
     assert owned_sync.closed is True
@@ -1708,7 +1708,7 @@ def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path)
 
     external_store = SyncObjectStore("memory://")
     external_store.put("stay.txt", b"alive")
-    injected = ObjectStoreBackend(store=external_store)
+    injected = SQLSpecObjectStoreBackend(store=external_store)
     with injected:
         assert injected.read_bytes_sync("stay.txt") == b"alive"
     assert injected.closed is True
@@ -1721,7 +1721,7 @@ def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path)
         with pytest.raises(RuntimeError, match="closed"):
             await async_store.get("ping.txt")
 
-        async with ObjectStoreBackend("memory://bucket/nested/prefix") as owned_async:
+        async with SQLSpecObjectStoreBackend("memory://bucket/nested/prefix") as owned_async:
             assert owned_async.base_path == "nested/prefix"
             await owned_async.write_bytes_async("item.bin", b"123")
             assert await owned_async.read_bytes_async("item.bin") == b"123"
@@ -1730,7 +1730,7 @@ def test_async_object_store_aclose_and_sqlspec_backend_lifecycle(tmp_path: Path)
         with pytest.raises(RuntimeError, match="closed"):
             await owned_async.read_bytes_async("item.bin")
 
-        async with ObjectStoreBackend(store=external_store) as injected_async:
+        async with SQLSpecObjectStoreBackend(store=external_store) as injected_async:
             assert await injected_async.read_bytes_async("stay.txt") == b"alive"
         assert external_store.get("stay.txt") == b"alive"
 
@@ -1857,7 +1857,7 @@ def test_object_store_accepts_wasb_aliases_as_azure_blob_uris(
 ) -> None:
     """`wasb://` and `wasbs://` targets build the same store as their `abfs://` and `abfss://` forms."""
     store = SyncObjectStore(alias_uri)
-    backend = ObjectStoreBackend(f"{alias_uri}/warehouse")
+    backend = SQLSpecObjectStoreBackend(f"{alias_uri}/warehouse")
 
     assert (store.url, store.scheme) == (expected_url, expected_scheme)
     assert (backend.protocol, backend.base_path) == ("az", "warehouse")
@@ -1876,7 +1876,7 @@ def test_file_uri_store_creates_missing_root_unless_disabled(
     backend_root = tmp_path / "backend" / "root"
 
     SyncObjectStore(store_root.as_uri(), options=options)
-    ObjectStoreBackend(backend_root.as_uri(), options=options)
+    SQLSpecObjectStoreBackend(backend_root.as_uri(), options=options)
 
     assert (store_root.is_dir(), backend_root.is_dir()) == (True, True)
 
@@ -1892,7 +1892,7 @@ def test_file_uri_store_with_create_dirs_disabled_requires_an_existing_root(tmp_
     with pytest.raises(ImproperConfigurationError, match="create_dirs"):
         SyncObjectStore(missing_root.as_uri(), options=options)
     with pytest.raises(ImproperConfigurationError, match="create_dirs"):
-        ObjectStoreBackend(missing_root.as_uri(), options=options)
+        SQLSpecObjectStoreBackend(missing_root.as_uri(), options=options)
     with pytest.raises(ImproperConfigurationError, match="create_dirs"):
         SyncObjectStore.from_local(missing_root, create_dirs=False)
     store = SyncObjectStore(existing_root.as_uri(), options=options)
@@ -1920,7 +1920,7 @@ def test_sqlspec_object_store_backend_preserves_special_local_path_characters(
     """Verify local paths with '#', '?', '%XX', or spaces survive URI normalization without double decoding."""
     root = tmp_path / dirname
     root.mkdir(parents=True)
-    backend = ObjectStoreBackend(root)
+    backend = SQLSpecObjectStoreBackend(root)
     try:
         backend.write_bytes_sync("item.bin", b"hello")
         assert backend.read_bytes_sync("item.bin") == b"hello"
