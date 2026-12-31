@@ -48,6 +48,7 @@ All notable changes to Vertebra are documented on this page.
 
 ### Fixed
 
+- Fixed awaiting an in-flight native request task (`RequestTask`) on Python 3.15 and 3.15t, which never finished because asyncio now reads `_get_snapshot` from chained futures.
 - Fixed path normalization before ingress policy checks (`AllowedHosts`, `JwksVerifier`, static and compression exclusions, `/mcp` segment boundaries), HTTP/3 and WebTransport ingress limits, trusted-proxy `XFCC` and `x-vertebra-mtls-*` stripping, unpredictable POSIX SHM names, lazy `PubSubBroker` and `SseHub` topic buffer allocation, and RFC 8441 HTTP/2 WebSocket upgrades.
 - Fixed free-threaded `PyBuffer` snapshot copies, `snapshot_readonly_view` writable-buffer detection, `stream_is_closed` GIL detachment, `StoragePlugin` shutdown and shared `"memory://"` sync/async backing store, `RESPStreamQueueBackend` overdue-job expiry, `MemoryQueueBackend` lane cleanup, SQLite Litestar driver tracking, and `CredentialRestrictions.tenant_roles` GC traversal.
 - Fixed runtime and FFI hot paths across `FlushedProtocolResponse.submit_raw`, detached `LeaseGuard` and `SybaseClient` drops, `WsgiExecutor` loop attach hoisting, `BatchBridge` inline stream fast paths, `RequestTaskScope` deferrals, runtime `sys._is_gil_enabled()` thread sizing, and lazy `dbapi` imports.

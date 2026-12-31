@@ -590,6 +590,18 @@ impl RequestTask {
         }
     }
 
+    /// Return `(done, cancelled, result, exception)`, which `asyncio.futures._chain_future`
+    /// reads from its source on Python 3.15 and later.
+    #[pyo3(name = "_get_snapshot")]
+    fn snapshot(&self, py: Python<'_>) -> (bool, bool, Option<Py<PyAny>>, Option<Py<PyAny>>) {
+        match self.lock().outcome {
+            Some(Outcome::Done(ref v)) => (true, false, Some(v.clone_ref(py)), None),
+            Some(Outcome::Failed(ref e)) => (true, false, None, Some(e.clone_ref(py))),
+            Some(Outcome::Cancelled(_)) => (true, true, None, None),
+            None => (false, false, None, None),
+        }
+    }
+
     #[pyo3(signature = (callback, *, context=None))]
     fn add_done_callback(
         slf: &Bound<'_, Self>,

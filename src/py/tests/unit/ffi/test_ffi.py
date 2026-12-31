@@ -494,6 +494,7 @@ async def test_request_task_full_asyncio_contract() -> None:
         await asyncio.wait_for(started.wait(), timeout=2.0)
         inspect_task = captured[1]
         assert active_request_tasks() >= 1
+        assert inspect_task._get_snapshot() == (False, False, None, None)
         assert inspect_task in asyncio.all_tasks(loop) - before
         stack = inspect_task.get_stack()
         assert len(stack) >= 1
@@ -506,7 +507,9 @@ async def test_request_task_full_asyncio_contract() -> None:
         assert isinstance(gathered[0], asyncio.CancelledError)
         assert cancel_task.cancelled() is True
         assert cancel_task._cancel_message == "before-first-yield"
-        assert await inspect_task == b"ok"
+        assert cancel_task._get_snapshot() == (True, True, None, None)
+        assert await asyncio.wait_for(inspect_task, timeout=2.0) == b"ok"
+        assert inspect_task._get_snapshot() == (True, False, b"ok", None)
         assert inspect_task.done() is True
         assert inspect_task.exception() is None
     await asyncio.sleep(0)
