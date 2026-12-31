@@ -43,7 +43,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 - Native TDS 5.0 wire protocol for SAP ASE / Sybase with zero Open Client, FreeTDS, or ODBC native library dependency.
 - Synchronous (`SyncSybaseDriver`) and asynchronous (`AsyncSybaseDriver`) drivers with `?`, `:name`, and `@name` placeholder rewriting for `TDS_DYNAMIC` execution while preserving `@@` system globals, `use_database` catalog switching, and transactional pipelines.
-- Lossless exact decimal scaling (`Decimal128(p, s)`, including `MONEY` and `SMALLMONEY`) in zero-row schema-preserving `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`).
+- Lossless exact decimal scaling (`Decimal128(p, s)`, including `MONEY` and `SMALLMONEY`) in zero-row schema-preserving `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`). Results with fewer than `threshold_rows` rows (256 by default) and less than 64 KiB of data stay in process memory.
 - Direct TLS (`sybases://`, `tls_mode`, `tls_profile="compatible"` or `"strict"`), custom CA bundles via `ca_pem` / `ssl_ca`, mTLS client certificates (`client_cert_pem`, `client_key_pem`), `ENCRYPT4` RSA-OAEP-SHA1 password encryption, out-of-band `ATTENTION` cancellation, and `DBRPC v2` cross-worker shared-memory broker leasing.
 - `load_from_arrow` loads Arrow data with parameterized `INSERT` statements.
 - `tls_profile="strict"` needs `tls_mode` set to `"verify-ca"`, `"verify-full"`, or `"require"` with `ca_pem`. `sybases://` URLs use `"verify-full"`.

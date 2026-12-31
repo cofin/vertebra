@@ -82,8 +82,9 @@ pub use arrow_shm::{
 };
 #[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
 pub use arrow_shm::{
-    IpcDataFrameKind, ParsedIpcDataFrame, ParsedIpcStream, ShmArrowBatchWriter,
-    parse_ipc_stream_frames, write_batches_to_shm_ipc,
+    IpcDataFrameKind, MAX_INLINE_ARROW_IPC_BYTES, ParsedIpcDataFrame, ParsedIpcStream,
+    ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
+    write_batches_to_shm_ipc,
 };
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;

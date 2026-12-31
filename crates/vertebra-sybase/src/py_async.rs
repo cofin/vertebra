@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use vertebra_db::py_async::{TaskAwaitable, WireResult, raw_status, spawn_rust_db_task_with_attr};
+use vertebra_db::py_async::{
+    TaskAwaitable, WireResult, construct_py_arrow_delivery, raw_status,
+    spawn_rust_db_task_with_attr,
+};
 use vertebra_db::wire_encode::WireQuery;
 
 use crate::SYBASE_COMPLETION_DRAINER_ATTR;
@@ -14,9 +17,8 @@ use crate::cursor_common::prepare_sql_and_params_cached;
 use crate::errors::{SybaseError, sybase_error_to_py};
 use crate::py_params::prepare_many_sql_and_params;
 use crate::py_sync::{
-    encode_sybase_wire, impl_sybase_client_pymethods, result_to_py_dicts,
-    result_to_py_rows_and_cols, result_to_py_value, shm_part_to_py_arrow_cursor,
-    shm_parts_to_py_arrow_list,
+    arrow_parts_to_py_list, encode_sybase_wire, impl_sybase_client_pymethods, result_to_py_dicts,
+    result_to_py_rows_and_cols, result_to_py_value,
 };
 
 /// Asynchronous pure-Rust SAP ASE / Sybase (TDS 5.0) client (`vertebra.db.adapters.sybase._native.AsyncSybaseClient`).
@@ -295,19 +297,24 @@ impl_sybase_client_pymethods!(
             )
         }
 
-        #[pyo3(signature = (sql, parameters = None))]
+        #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<TaskAwaitable> {
             let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
             let client = Arc::clone(&self.inner);
             spawn_rust_db_task_with_attr(
                 py,
-                async move { client.select_to_arrow(&rewritten, &bound).await },
-                shm_part_to_py_arrow_cursor,
+                async move {
+                    client
+                        .select_to_arrow(&rewritten, &bound, threshold_rows)
+                        .await
+                },
+                construct_py_arrow_delivery,
                 sybase_error_to_py,
                 SYBASE_COMPLETION_DRAINER_ATTR,
             )
@@ -330,7 +337,7 @@ impl_sybase_client_pymethods!(
                         .stream_arrow_batch_parts(&rewritten, &bound, batch_size)
                         .await
                 },
-                |py, parts| Ok(shm_parts_to_py_arrow_list(py, parts)?.into_any()),
+                |py, parts| Ok(arrow_parts_to_py_list(py, parts)?.into_any()),
                 sybase_error_to_py,
                 SYBASE_COMPLETION_DRAINER_ATTR,
             )

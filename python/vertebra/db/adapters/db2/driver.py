@@ -530,8 +530,10 @@ class SyncDB2Driver(_DB2DriverBase["SyncDB2Client"], SyncDatabaseDriver[DB2Confi
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query and return a zero-copy ``ArrowCursor``."""
-        raw_cursor: object = self._ensure_client().select_to_arrow(sql, parameters)
+        """Execute a query and return an ``ArrowCursor``, spilling to ``VTBARROW`` SHM at ``threshold_rows``."""
+        raw_cursor: object = self._ensure_client().select_to_arrow(
+            sql, parameters, threshold_rows=max(0, int(threshold_rows))
+        )
         return _wrap_arrow_cursor(raw_cursor)
 
     def load_from_arrow(
@@ -921,9 +923,9 @@ class AsyncDB2Driver(_DB2DriverBase["AsyncDB2Client"], AsyncDatabaseDriver[DB2Co
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query asynchronously and return a zero-copy ``ArrowCursor``."""
+        """Execute a query asynchronously and return an ``ArrowCursor``, spilling to SHM at ``threshold_rows``."""
         client = await self._ensure_client()
-        raw_cursor: object = await client.select_to_arrow(sql, parameters)
+        raw_cursor: object = await client.select_to_arrow(sql, parameters, threshold_rows=max(0, int(threshold_rows)))
         return _wrap_arrow_cursor(raw_cursor)
 
     async def load_from_arrow(

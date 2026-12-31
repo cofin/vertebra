@@ -484,8 +484,8 @@ class SyncSybaseDriver(_SybaseDriverBase["SyncSybaseClient"], SyncDatabaseDriver
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query and materialize the result set as a zero-copy ``ArrowCursor``."""
-        raw_cursor = self._ensure_open().select_to_arrow(sql, parameters)
+        """Execute a query and return an ``ArrowCursor``, spilling to ``VTBARROW`` SHM at ``threshold_rows``."""
+        raw_cursor = self._ensure_open().select_to_arrow(sql, parameters, threshold_rows=max(0, int(threshold_rows)))
         return self._wrap_arrow_cursor(raw_cursor)
 
     def stream_arrow_batches(
@@ -802,9 +802,9 @@ class AsyncSybaseDriver(_SybaseDriverBase["AsyncSybaseClient"], AsyncDatabaseDri
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query asynchronously and materialize the result set as a zero-copy ``ArrowCursor``."""
+        """Execute a query asynchronously and return an ``ArrowCursor``, spilling to SHM at ``threshold_rows``."""
         client = await self._ensure_open_async()
-        raw_cursor = await client.select_to_arrow(sql, parameters)
+        raw_cursor = await client.select_to_arrow(sql, parameters, threshold_rows=max(0, int(threshold_rows)))
         return self._wrap_arrow_cursor(raw_cursor)
 
     async def stream_arrow_batches(

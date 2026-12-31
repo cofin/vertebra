@@ -43,7 +43,7 @@ For optional integrations, install the packages you use directly alongside `vert
 
 - Native DRDA wire protocol for IBM Db2 LUW 11.5 and 12.1 with zero IBM CLI/ODBC (`clidriver` / `libdb2`) native library dependency.
 - Synchronous (`SyncDB2Driver`, `SyncDB2Pool`) and asynchronous (`AsyncDB2Driver`, `AsyncDB2Pool`) drivers, bounded connection pools, transactional pipelines, and out-of-band `INTRDBRQS` query cancellation.
-- Exact Arrow `Decimal128(p, s)` preservation in zero-copy streaming `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`) and progressive LOB streaming (`stream_lob`).
+- Exact Arrow `Decimal128(p, s)` preservation in zero-copy streaming `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`) and progressive LOB streaming (`stream_lob`). Results with fewer than `threshold_rows` rows (256 by default) and less than 64 KiB of data stay in process memory.
 - TLS transport (`db2s://`, `tls_enabled=True`, `security="ssl"` / `"kerberos+ssl"`, `tls_profile="compatible"`) with mandatory server certificate verification and custom CA bundles via `ca_pem` / `ssl_ca`, DRDA password mechanisms (`USRIDPWD`, `USRENCPWD`, `EUSRIDPWD`), fail-closed Kerberos/GSSAPI token authentication (`krb_token` / `token_provider`), and `DBRPC v2` cross-worker shared-memory broker leasing.
 - `load_from_arrow` loads Arrow data with batched `INSERT` statements.
 - `DB2Config` takes `ca_pem`. `ssl_ca` is a DB-API option.

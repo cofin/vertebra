@@ -177,6 +177,8 @@ class SyncSybaseClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> ArrowCursor: ...
     def stream_arrow_batches(
         self,
@@ -364,6 +366,8 @@ class AsyncSybaseClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> Awaitable[ArrowCursor]: ...
     def stream_arrow_batches(
         self,

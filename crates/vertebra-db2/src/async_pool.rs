@@ -5,7 +5,8 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use vertebra_db::py_async::{
-    ReadyAwaitable, WireResult, ready_err, ready_ok, spawn_rust_db_task_with_attr,
+    ReadyAwaitable, WireResult, construct_py_arrow_delivery, ready_err, ready_ok,
+    spawn_rust_db_task_with_attr,
 };
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
@@ -15,12 +16,11 @@ use crate::errors::{Db2Error, db2_error_to_py};
 use crate::pool::{Db2PoolCore, Db2PoolSettings};
 use crate::py_codecs::extract_py_params;
 use crate::py_common::{
-    Db2ClientCore, arrow_part_to_py_cursor, build_config_from_kwargs, dml_pair_to_py,
-    encode_db2_wire, outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names,
-    raw_status,
+    Db2ClientCore, build_config_from_kwargs, dml_pair_to_py, encode_db2_wire, outcome_to_dicts,
+    outcome_to_first_scalar, outcome_to_rows_and_names, raw_status,
 };
 use crate::runner::Db2StatementRunner;
-use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
+use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow};
 
 /// Asynchronous bounded IBM Db2 connection pool (`vertebra.db.adapters.db2._native.AsyncDB2Pool`).
 #[pyclass(module = "vertebra.db.adapters.db2._native", frozen, immutable_type)]
@@ -348,12 +348,13 @@ impl AsyncDB2Pool {
         Ok(Py::new(py, aw)?.into_any())
     }
 
-    #[pyo3(signature = (sql, parameters = None))]
+    #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
     fn select_to_arrow(
         &self,
         py: Python<'_>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
+        threshold_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         if let Err(err) = self.check_open() {
             return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
@@ -369,11 +370,12 @@ impl AsyncDB2Pool {
             py,
             async move {
                 let mut conn = pool.acquire().await?;
-                let res = run_to_arrow_shm(&mut conn, &sql_owned, &bound, chunk_rows).await;
+                let res =
+                    run_to_arrow(&mut conn, &sql_owned, &bound, chunk_rows, threshold_rows).await;
                 conn.return_to_pool().await;
                 res
             },
-            arrow_part_to_py_cursor,
+            construct_py_arrow_delivery,
             db2_error_to_py,
             DB2_COMPLETION_DRAINER_ATTR,
         )?;

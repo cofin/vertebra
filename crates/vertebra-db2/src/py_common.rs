@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
 use vertebra_core::TlsProfile;
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 use vertebra_db::py_async::{WireResult, db_runtime_handle};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, lock_state, names_to_py_list};
@@ -37,7 +38,7 @@ use crate::runner::{Db2StatementOutcome, Db2StatementRunner, extract_first_scala
 use crate::secrets::Db2StagedSecrets;
 use crate::streaming::{
     Db2ArrowBatchChannel, Db2LobChannel, Db2LobChunkSource, Db2OwnedConn, open_arrow_batch_stream,
-    open_lob_stream, run_to_arrow_shm,
+    open_lob_stream, run_to_arrow,
 };
 
 fn extract_str_opt(key: &str, val: &Bound<'_, PyAny>) -> Result<Option<String>, Db2Error> {
@@ -1013,7 +1014,8 @@ impl Db2ClientCore {
         self: Arc<Self>,
         sql: String,
         params: Vec<Db2Param>,
-    ) -> Result<ShmArrowBatchPart, Db2Error> {
+        threshold_rows: usize,
+    ) -> Result<ArrowIpcDelivery, Db2Error> {
         self.check_usable()?;
         let chunk_rows = self.config.fetch_batch_size;
         let mut guard = self.conn.lock().await;
@@ -1021,7 +1023,7 @@ impl Db2ClientCore {
         let Some(ref mut owned) = *guard else {
             return Err(Db2Error::config("client is closed"));
         };
-        let res = run_to_arrow_shm(owned, &sql, &params, chunk_rows).await;
+        let res = run_to_arrow(owned, &sql, &params, chunk_rows, threshold_rows).await;
         self.in_transaction
             .store(owned.in_transaction, Ordering::Release);
         res

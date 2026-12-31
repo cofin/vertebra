@@ -279,3 +279,81 @@ fn write_batches_to_shm_ipc_handles_inline_threshold_and_eperm_in_process_fallba
         "simulated EPERM write_batches_to_shm_ipc child test failed: {status}"
     );
 }
+
+#[cfg(feature = "arrow-ffi")]
+#[test]
+fn threshold_batch_writer_moves_to_shm_at_the_row_or_byte_limit() {
+    use std::sync::Arc;
+
+    use arrow_array::{RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use vertebra_db::arrow_shm::{
+        ArrowIpcDelivery, MAX_INLINE_ARROW_IPC_BYTES, ThresholdArrowBatchWriter,
+    };
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+    let wide = "x".repeat(MAX_INLINE_ARROW_IPC_BYTES / 2);
+    let cases = [
+        ("threshold 0, empty", 0, vec![], false),
+        ("empty result", 1, vec![], true),
+        ("below threshold", 4, vec!["a", "b", "c"], true),
+        ("at threshold", 3, vec!["a", "b", "c"], false),
+        ("above threshold", 2, vec!["a", "b", "c"], false),
+        ("over byte limit", 100, vec![wide.as_str(); 3], false),
+    ];
+    for (label, threshold_rows, values, inline) in cases {
+        let mut writer =
+            ThresholdArrowBatchWriter::create("test-vtb-threshold", 0, &schema, threshold_rows)
+                .expect("create");
+        for value in &values {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(vec![*value]))],
+            )
+            .expect("record batch");
+            writer.write(&batch).expect("write");
+        }
+        let (payload, rows) = match writer.finish().expect("finish") {
+            ArrowIpcDelivery::Inline {
+                ipc_bytes,
+                row_count,
+                columns,
+            } => {
+                assert!(inline, "{label}: expected shared memory");
+                assert_eq!(columns, ["v"], "{label}");
+                (ipc_bytes, row_count)
+            }
+            ArrowIpcDelivery::Shm {
+                byte_len,
+                row_count,
+                region,
+                ..
+            } => {
+                assert!(!inline, "{label}: expected inline bytes");
+                // SAFETY: `region` is finished, immutable, and owned by this test.
+                let raw = unsafe { region.as_slice() };
+                let start = ShmArrowFrameHeader::SIZE;
+                (raw[start..start + byte_len].to_vec(), row_count)
+            }
+        };
+        assert_eq!(rows, values.len(), "{label}");
+        let decoded: Vec<String> =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(payload), None)
+                .expect("decode")
+                .flat_map(|batch| {
+                    let batch = batch.expect("batch");
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("utf8 column")
+                        .clone();
+                    column
+                        .iter()
+                        .map(|v| v.expect("non-null").to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        assert_eq!(decoded, values, "{label}");
+    }
+}

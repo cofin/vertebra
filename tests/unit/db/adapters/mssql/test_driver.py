@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import inspect
 import socket
 import struct
 import weakref
@@ -139,7 +140,7 @@ def test_sync_mssql_driver_loopback_execution_arrow_and_transactions() -> None:
             driver.release_savepoint("sp_nested")
             driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (3, "c"))
 
-        cursor = driver.select_to_arrow("SELECT_ITEMS")
+        cursor = driver.select_to_arrow("SELECT_ITEMS", threshold_rows=2)
         assert isinstance(cursor, ArrowCursor)
         assert cursor.used_shm is True
         assert cursor.row_count == 2
@@ -219,7 +220,7 @@ async def test_async_mssql_driver_loopback_execution_arrow_and_cancel() -> None:
             assert await driver.execute("INSERT INTO items (id, label) VALUES (?, ?)", (5, "five")) == 1
             assert await driver.execute_dml("INSERT INTO items (id, label) VALUES (?, ?)", (6, "six")) == (1, None)
 
-        cursor = await driver.select_to_arrow("SELECT_ITEMS")
+        cursor = await driver.select_to_arrow("SELECT_ITEMS", threshold_rows=2)
         assert cursor.used_shm is True
         assert cursor.to_pylist() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
         cursor.close()
@@ -1364,3 +1365,37 @@ async def test_mssql_cursor_nextset_advances_multi_result_sets(mode: Literal["sy
     finally:
         await settle(mode, client.close())
         server.close()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "used_shm"),
+    [({}, False), ({"threshold_rows": 3}, False), ({"threshold_rows": 2}, True), ({"threshold_rows": 0}, True)],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_select_to_arrow_honors_threshold_rows(
+    mode: Literal["sync", "async"], kwargs: dict[str, int], used_shm: bool
+) -> None:
+    """Results below ``threshold_rows`` stay inline and larger results use shared memory."""
+    server = LoopbackTdsServer()
+    driver: Any = SyncMSSQLDriver(server.dsn) if mode == "sync" else AsyncMSSQLDriver(server.dsn)
+    try:
+        with await settle(mode, driver.select_to_arrow("SELECT_ITEMS", **kwargs)) as cursor:
+            assert isinstance(cursor, ArrowCursor)
+            assert cursor.used_shm is used_shm
+            assert cursor.row_count == 2
+            assert cursor.columns == ["id", "label"]
+            assert cursor.to_pylist() == [{"id": 1, "label": "alpha"}, {"id": 2, "label": "beta"}]
+    finally:
+        await settle(mode, driver.close())
+        server.close()
+
+
+@pytest.mark.parametrize(
+    ("native_cls", "driver_cls"),
+    [(mssql_native.SyncMSSQLClient, SyncMSSQLDriver), (mssql_native.AsyncMSSQLClient, AsyncMSSQLDriver)],
+)
+def test_mssql_stream_arrow_batches_native_and_driver_defaults_match(native_cls: Any, driver_cls: Any) -> None:
+    """The native client and the Python driver use the same default ``batch_size``."""
+    native_default = inspect.signature(native_cls.stream_arrow_batches).parameters["batch_size"].default
+    driver_default = inspect.signature(driver_cls.stream_arrow_batches).parameters["batch_size"].default
+    assert native_default == driver_default == 65_536

@@ -22,6 +22,7 @@ use chrono::{NaiveDate, NaiveTime};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 
 use super::server::{GOLDEN_SELECT_SQL, LoopbackConfig, LoopbackServer, MockAuthMode};
 
@@ -88,15 +89,28 @@ async fn zero_row_select_to_arrow_and_stream_arrow_preserve_explicit_schema() {
 
     for part in [
         client
-            .select_to_arrow("SELECT id, label, amount FROM items WHERE 1 = 0", &[])
+            .select_to_arrow("SELECT id, label, amount FROM items WHERE 1 = 0", &[], 0)
             .await
             .expect("select_to_arrow"),
         client
-            .stream_arrow_batches("SELECT id, label, amount FROM items WHERE 1 = 0", &[], 64)
+            .stream_arrow_batches(
+                "SELECT id, label, amount FROM items WHERE 1 = 0",
+                &[],
+                64,
+                0,
+            )
             .await
             .expect("stream_arrow_batches"),
     ] {
-        let (shm_name, byte_len, row_count, region) = part;
+        let ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } = part
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
         assert!(shm_name.starts_with("/vtb-sy-"));
         assert_eq!(row_count, 0);
         // SAFETY: `region` was finalized and remains owned for this slice read.
@@ -440,13 +454,22 @@ async fn lowercase_column_names_controls_query_result_and_arrow_schema() {
         assert_eq!(labels, expected_labels);
         assert_eq!(res.columns[2].name, expected_raw_name);
 
-        let (_shm_name, byte_len, row_count, region) = client
+        let ArrowIpcDelivery::Shm {
+            byte_len,
+            row_count,
+            region,
+            ..
+        } = client
             .select_to_arrow(
                 "SELECT USER_ID, DisplayName, RAW_COL AS TotalCount FROM t",
                 &[],
+                0,
             )
             .await
-            .expect("select_to_arrow");
+            .expect("select_to_arrow")
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
         assert_eq!(row_count, 1);
         // SAFETY: `region` was finalized and remains owned for this slice read.
         let bytes = unsafe { &region.as_slice()[..16 + byte_len] };

@@ -5,18 +5,18 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use vertebra_db::py_async::construct_py_arrow_delivery;
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::errors::{Db2Error, db2_error_to_py};
 use crate::pool::{Db2PoolCore, Db2PoolSettings};
 use crate::py_codecs::extract_py_params;
 use crate::py_common::{
-    Db2ClientCore, arrow_part_to_py_cursor, build_config_from_kwargs, dml_pair_to_py,
-    encode_db2_wire, outcome_to_dicts, outcome_to_first_scalar, outcome_to_rows_and_names,
-    raw_status, run_sync_with_completion_queue,
+    Db2ClientCore, build_config_from_kwargs, dml_pair_to_py, encode_db2_wire, outcome_to_dicts,
+    outcome_to_first_scalar, outcome_to_rows_and_names, raw_status, run_sync_with_completion_queue,
 };
 use crate::runner::Db2StatementRunner;
-use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow_shm};
+use crate::streaming::{Db2OwnedConn, open_arrow_batch_stream, run_to_arrow};
 use crate::sync_client::{SyncDB2ArrowStream, SyncDB2Client};
 
 /// Synchronous bounded IBM Db2 connection pool (`vertebra.db.adapters.db2._native.SyncDB2Pool`).
@@ -266,12 +266,13 @@ impl SyncDB2Pool {
         dml_pair_to_py(py, rc, lastrowid)
     }
 
-    #[pyo3(signature = (sql, parameters = None))]
+    #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
     fn select_to_arrow(
         &self,
         py: Python<'_>,
         sql: &str,
         parameters: Option<&Bound<'_, PyAny>>,
+        threshold_rows: usize,
     ) -> PyResult<Py<PyAny>> {
         self.check_open(py)?;
         let bound = extract_py_params(py, parameters).map_err(|err| db2_error_to_py(py, err))?;
@@ -280,12 +281,12 @@ impl SyncDB2Pool {
         let sql_owned = sql.to_string();
         let part = run_sync_with_completion_queue(py, async move {
             let mut conn = pool.acquire().await?;
-            let res = run_to_arrow_shm(&mut conn, &sql_owned, &bound, chunk_rows).await;
+            let res = run_to_arrow(&mut conn, &sql_owned, &bound, chunk_rows, threshold_rows).await;
             conn.return_to_pool().await;
             res
         })
         .map_err(|err| db2_error_to_py(py, err))?;
-        arrow_part_to_py_cursor(py, part)
+        construct_py_arrow_delivery(py, part)
     }
 
     #[pyo3(signature = (sql, parameters = None, batch_size = 1024))]

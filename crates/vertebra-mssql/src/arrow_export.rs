@@ -11,7 +11,9 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use tiberius::ColumnType;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ArrowIpcDelivery, write_batches_to_shm_ipc};
+use vertebra_db::arrow_shm::{
+    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_ipc,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{MssqlCellValue, MssqlColumnMeta, MssqlQueryResult, format_numeric};
@@ -23,6 +25,7 @@ pub type ShmArrowBatchPart = (String, usize, usize, Arc<ShmRegion>);
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 const MSSQL_SHM_PREFIX: &str = "/vtb-ms";
 const MSSQL_SHM_SEP: char = '-';
+const MSSQL_ARROW_SHM_CAPACITY: usize = 64 * 1024;
 
 /// Map a [`ColumnType`] and sample column values onto an Arrow [`DataType`].
 pub fn column_to_arrow_data_type(
@@ -251,12 +254,26 @@ fn write_batch_to_shm(batch: &RecordBatch) -> Result<ShmArrowBatchPart, MssqlErr
     }
 }
 
-/// Materialize an [`MssqlQueryResult`] into an unregistered `VTBARROW` POSIX shared-memory
-/// [`ShmRegion`], returning `(shm_name, payload_len, row_count, Arc<ShmRegion>)`.
-pub fn query_result_to_shm_arrow(res: &MssqlQueryResult) -> Result<ShmArrowBatchPart, MssqlError> {
+/// Materialize an [`MssqlQueryResult`] into one Arrow IPC stream.
+///
+/// Results with fewer than `threshold_rows` rows are delivered inline while they stay below
+/// [`MAX_INLINE_ARROW_IPC_BYTES`](vertebra_db::arrow_shm::MAX_INLINE_ARROW_IPC_BYTES).
+/// Larger results use an unregistered `VTBARROW` shared-memory region.
+pub fn query_result_to_arrow(
+    res: &MssqlQueryResult,
+    threshold_rows: usize,
+) -> Result<ArrowIpcDelivery, MssqlError> {
     let schema = build_arrow_schema(&res.columns, &res.rows);
     let batch = rows_to_record_batch(schema, &res.rows)?;
-    write_batch_to_shm(&batch)
+    let mut writer = ThresholdArrowBatchWriter::create(
+        &next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP),
+        MSSQL_ARROW_SHM_CAPACITY,
+        batch.schema_ref(),
+        threshold_rows,
+    )
+    .map_err(MssqlError::data)?;
+    writer.write(&batch).map_err(MssqlError::data)?;
+    writer.finish().map_err(MssqlError::data)
 }
 
 /// Materialize an [`MssqlQueryResult`] into chunked `VTBARROW` shared-memory [`ShmRegion`]s
@@ -290,9 +307,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn mssql_query_result_materializes_into_vtbarrow_shm_region() {
-        let res = MssqlQueryResult {
+    fn two_row_result() -> MssqlQueryResult {
+        MssqlQueryResult {
             columns: vec![
                 MssqlColumnMeta {
                     name: "id".to_string(),
@@ -321,10 +337,44 @@ mod tests {
             ],
             rows_affected: 2,
             extra_sets: Vec::new(),
-        };
+        }
+    }
 
-        let (shm_name, byte_len, row_count, region) =
-            query_result_to_shm_arrow(&res).expect("materialize VTBARROW");
+    #[test]
+    fn mssql_query_result_below_threshold_rows_stays_inline() {
+        let res = two_row_result();
+        let ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        } = query_result_to_arrow(&res, 3).expect("inline Arrow")
+        else {
+            panic!("2 rows with threshold_rows=3 must be delivered inline");
+        };
+        assert_eq!(row_count, 2);
+        assert_eq!(columns, ["id", "amount", "active"]);
+        let mut reader =
+            StreamReader::try_new(Cursor::new(ipc_bytes), None).expect("open Arrow StreamReader");
+        assert_eq!(reader.next().unwrap().expect("first batch").num_rows(), 2);
+
+        assert!(matches!(
+            query_result_to_arrow(&res, 2).expect("shm Arrow"),
+            ArrowIpcDelivery::Shm { row_count: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn mssql_query_result_materializes_into_vtbarrow_shm_region() {
+        let res = two_row_result();
+        let ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } = query_result_to_arrow(&res, 0).expect("materialize VTBARROW")
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
         assert!(shm_name.starts_with("/vtb-ms-"));
         assert_eq!(row_count, 2);
         assert!(byte_len > 0);

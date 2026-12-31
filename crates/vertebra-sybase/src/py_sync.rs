@@ -6,7 +6,8 @@ use std::time::Duration;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use vertebra_core::tls::TlsProfile;
-use vertebra_db::py_async::{WireResult, construct_py_arrow_cursor, raw_status};
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
+use vertebra_db::py_async::{WireResult, construct_py_arrow_delivery, raw_status};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::names_to_py_list;
 use vertebra_db::wire_encode::{
@@ -14,7 +15,6 @@ use vertebra_db::wire_encode::{
     write_json_cell,
 };
 
-use crate::arrow_export::ShmArrowBatchPart;
 use crate::client::SybaseClient;
 use crate::codecs::temporal::cell_to_py;
 use crate::codecs::{SybaseCellValue, SybaseQueryResult};
@@ -337,21 +337,13 @@ pub(crate) fn result_to_py_value(
     cell_to_py(py, first_cell)
 }
 
-pub(crate) fn shm_part_to_py_arrow_cursor(
+pub(crate) fn arrow_parts_to_py_list(
     py: Python<'_>,
-    part: ShmArrowBatchPart,
-) -> PyResult<Py<PyAny>> {
-    let (shm_name, byte_len, row_count, region) = part;
-    construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-}
-
-pub(crate) fn shm_parts_to_py_arrow_list(
-    py: Python<'_>,
-    parts: Vec<ShmArrowBatchPart>,
+    parts: Vec<ArrowIpcDelivery>,
 ) -> PyResult<Py<PyList>> {
     let mut cursors = Vec::with_capacity(parts.len());
     for part in parts {
-        cursors.push(shm_part_to_py_arrow_cursor(py, part)?);
+        cursors.push(construct_py_arrow_delivery(py, part)?);
     }
     Ok(PyList::new(py, cursors)?.unbind())
 }
@@ -868,20 +860,23 @@ impl_sybase_client_pymethods!(
                 .map_err(|e| sybase_error_to_py(py, e))
         }
 
-        #[pyo3(signature = (sql, parameters = None))]
+        #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<Py<PyAny>> {
             let (rewritten, bound) = prepare_sql_and_params_cached(py, sql, parameters)?;
             let client = Arc::clone(&self.inner);
             let part = run_sync_with_completion_queue(py, async move {
-                client.select_to_arrow(&rewritten, &bound).await
+                client
+                    .select_to_arrow(&rewritten, &bound, threshold_rows)
+                    .await
             })
             .map_err(|e| sybase_error_to_py(py, e))?;
-            shm_part_to_py_arrow_cursor(py, part)
+            construct_py_arrow_delivery(py, part)
         }
 
         #[pyo3(signature = (sql, parameters = None, batch_size = 1024))]
@@ -900,7 +895,7 @@ impl_sybase_client_pymethods!(
                     .await
             })
             .map_err(|e| sybase_error_to_py(py, e))?;
-            shm_parts_to_py_arrow_list(py, parts)
+            arrow_parts_to_py_list(py, parts)
         }
     }
 );

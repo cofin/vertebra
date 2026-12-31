@@ -17,7 +17,9 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc};
+use vertebra_db::arrow_shm::{
+    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_ipc,
+};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{Db2ColumnMeta, Db2SqlType, parse_db2_date, parse_db2_timestamp};
@@ -466,18 +468,27 @@ fn reset_builders(builders: &mut [Db2ColumnBuilder]) {
 }
 
 /// Stream every row from `stream` in bounded `chunk_rows` `RecordBatch` chunks into a single
-/// unregistered `VTBARROW` POSIX shared-memory region.
-pub async fn stream_to_shm_region<S: Db2RowStream>(
+/// Arrow IPC stream.
+///
+/// Results with fewer than `threshold_rows` rows are delivered inline while they stay below
+/// [`MAX_INLINE_ARROW_IPC_BYTES`](vertebra_db::arrow_shm::MAX_INLINE_ARROW_IPC_BYTES).
+/// Larger results use an unregistered `VTBARROW` POSIX shared-memory region.
+pub async fn stream_to_arrow<S: Db2RowStream>(
     stream: &mut S,
     chunk_rows: usize,
-) -> Result<ShmArrowBatchPart, Db2Error> {
+    threshold_rows: usize,
+) -> Result<ArrowIpcDelivery, Db2Error> {
     let eff_chunk = chunk_rows.max(1);
     let schema = build_arrow_schema(stream.columns());
     let mut builders = new_column_builders(stream.columns(), eff_chunk);
     let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
-    let mut writer =
-        ShmArrowBatchWriter::create(&shm_name, DEFAULT_DB2_ARROW_SHM_CAPACITY, schema.as_ref())
-            .map_err(Db2Error::internal)?;
+    let mut writer = ThresholdArrowBatchWriter::create(
+        &shm_name,
+        DEFAULT_DB2_ARROW_SHM_CAPACITY,
+        &schema,
+        threshold_rows,
+    )
+    .map_err(Db2Error::internal)?;
 
     loop {
         let mut rows_in_chunk = 0usize;
@@ -501,7 +512,7 @@ pub async fn stream_to_shm_region<S: Db2RowStream>(
         }
     }
 
-    writer.finish_unregistered().map_err(Db2Error::internal)
+    writer.finish().map_err(Db2Error::internal)
 }
 
 /// Pull at most `chunk_rows` rows from `stream` into reusable `builders` and write a single
@@ -626,6 +637,20 @@ mod tests {
         }
     }
 
+    fn expect_shm_part(delivery: ArrowIpcDelivery) -> ShmArrowBatchPart {
+        match delivery {
+            ArrowIpcDelivery::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            } => (shm_name, byte_len, row_count, region),
+            ArrowIpcDelivery::Inline { row_count, .. } => {
+                panic!("expected shared memory, got {row_count} inline row(s)")
+            }
+        }
+    }
+
     fn decode_shm_part(part: &ShmArrowBatchPart) -> (Arc<Schema>, Vec<RecordBatch>) {
         let (_, byte_len, _, region) = part;
         // SAFETY: Test owns the finished immutable `ShmRegion` for the duration of this borrow.
@@ -701,9 +726,10 @@ mod tests {
             fail_at: None,
         };
 
-        let part = stream_to_shm_region(&mut stream, 128)
+        let delivery = stream_to_arrow(&mut stream, 128, 0)
             .await
             .expect("zero row export");
+        let part = expect_shm_part(delivery);
         assert_eq!(part.2, 0);
         let (schema, batches) = decode_shm_part(&part);
         assert_eq!(schema.fields().len(), 3);
@@ -731,9 +757,10 @@ mod tests {
             fail_at: None,
         };
 
-        let part = stream_to_shm_region(&mut stream, 32)
+        let delivery = stream_to_arrow(&mut stream, 32, 0)
             .await
             .expect("36 MiB export");
+        let part = expect_shm_part(delivery);
         assert!(part.1 > 32 * 1024 * 1024, "expected > 32 MiB IPC payload");
         assert_eq!(part.2, row_count);
         let (_schema, batches) = decode_shm_part(&part);
@@ -791,7 +818,7 @@ mod tests {
             fail_at: Some(2),
         };
 
-        let err = stream_to_shm_region(&mut stream, 1)
+        let err = stream_to_arrow(&mut stream, 1, 0)
             .await
             .expect_err("mid-stream failure");
         assert_eq!(err.kind, Db2ErrorKind::ConnectionFailure);
@@ -801,6 +828,46 @@ mod tests {
                 .all(|entry| !entry.key().starts_with(DB2_SHM_PREFIX)),
             "failed export must not leave registered segments"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_to_arrow_delivers_inline_only_below_threshold_rows() {
+        for (threshold_rows, inline) in [(0, false), (4, false), (5, false), (6, true)] {
+            let mut stream = InMemoryRowStream {
+                columns: vec![make_col("id", Db2SqlType::Integer)],
+                rows: (0..5)
+                    .map(|n| vec![justybase_db2::Db2Value::Integer(n)])
+                    .collect(),
+                index: 0,
+                fail_at: None,
+            };
+            let delivery = stream_to_arrow(&mut stream, 2, threshold_rows)
+                .await
+                .expect("export");
+            let counts: Vec<usize> = match delivery {
+                ArrowIpcDelivery::Inline {
+                    ipc_bytes,
+                    row_count,
+                    columns,
+                } => {
+                    assert!(inline, "threshold_rows={threshold_rows} must use SHM");
+                    assert_eq!(row_count, 5);
+                    assert_eq!(columns, ["id"]);
+                    StreamReader::try_new(Cursor::new(ipc_bytes), None)
+                        .expect("open StreamReader")
+                        .map(|r| r.expect("valid batch").num_rows())
+                        .collect()
+                }
+                shm => {
+                    assert!(!inline, "threshold_rows={threshold_rows} must stay inline");
+                    let part = expect_shm_part(shm);
+                    assert_eq!(part.2, 5);
+                    let (_schema, batches) = decode_shm_part(&part);
+                    batches.iter().map(RecordBatch::num_rows).collect()
+                }
+            };
+            assert_eq!(counts, [2, 2, 1]);
+        }
     }
 
     #[tokio::test]
@@ -814,7 +881,7 @@ mod tests {
             index: 0,
             fail_at: None,
         };
-        let err = stream_to_shm_region(&mut stream, 4)
+        let err = stream_to_arrow(&mut stream, 4, 0)
             .await
             .expect_err("width mismatch");
         assert_eq!(err.kind, Db2ErrorKind::Data);

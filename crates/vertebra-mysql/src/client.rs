@@ -20,8 +20,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, raw_status,
-    spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, construct_py_arrow_delivery,
+    raw_status, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_wire_result,
@@ -29,8 +29,8 @@ use vertebra_db::wire_encode::{
 };
 
 use crate::arrow_ipc::{
-    MysqlBatchReader, ShmArrowBatchHandle, decode_arrow_ipc_to_ffi_input, encode_result_set_to_shm,
-    encode_result_set_to_shm_batches, resolve_mysql_column_positions,
+    MysqlBatchReader, ShmArrowBatchHandle, decode_arrow_ipc_to_ffi_input,
+    encode_result_set_to_arrow, encode_result_set_to_shm_batches, resolve_mysql_column_positions,
 };
 use crate::config::MySQLConnectConfig;
 use crate::cursor::{AsyncMySQLCursor, SyncMySQLCursor};
@@ -2123,23 +2123,24 @@ impl_mysql_client_pymethods!(
             Ok(())
         }
 
-        #[pyo3(signature = (sql, parameters=None, *, batch_size=65536))]
+        #[pyo3(signature = (sql, parameters=None, *, batch_size=65536, threshold_rows=0))]
         pub fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
             batch_size: usize,
+            threshold_rows: usize,
         ) -> PyResult<Py<PyAny>> {
             let (norm_sql, params) = prepare_sql_and_params(sql, parameters)?;
             let core = Arc::clone(&self.core);
-            let (shm_name, byte_len, row_count, region) = py.detach(|| {
+            let delivery = py.detach(|| {
                 block_on_db(async move {
                     let rs = core.execute_result_set(norm_sql, params).await?;
-                    encode_result_set_to_shm(&rs.columns, &rs.rows, batch_size)
+                    encode_result_set_to_arrow(&rs.columns, &rs.rows, batch_size, threshold_rows)
                 })
             })?;
-            construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+            construct_py_arrow_delivery(py, delivery)
         }
 
         #[pyo3(signature = (sql, parameters=None, *, batch_size=65536))]
@@ -2457,13 +2458,14 @@ impl_mysql_client_pymethods!(
             )
         }
 
-        #[pyo3(signature = (sql, parameters=None, *, batch_size=65536))]
+        #[pyo3(signature = (sql, parameters=None, *, batch_size=65536, threshold_rows=0))]
         pub fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
             batch_size: usize,
+            threshold_rows: usize,
         ) -> PyResult<TaskAwaitable> {
             let (norm_sql, params) = prepare_sql_and_params(sql, parameters)?;
             let core = Arc::clone(&self.core);
@@ -2471,11 +2473,9 @@ impl_mysql_client_pymethods!(
                 py,
                 async move {
                     let rs = core.execute_result_set(norm_sql, params).await?;
-                    encode_result_set_to_shm(&rs.columns, &rs.rows, batch_size)
+                    encode_result_set_to_arrow(&rs.columns, &rs.rows, batch_size, threshold_rows)
                 },
-                |py, (shm_name, byte_len, row_count, region)| {
-                    construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
-                },
+                construct_py_arrow_delivery,
             )
         }
 
@@ -2533,6 +2533,8 @@ impl_mysql_client_pymethods!(
 
 #[cfg(test)]
 mod tests {
+    use vertebra_db::arrow_shm::ArrowIpcDelivery;
+
     use super::*;
     use crate::arrow_ipc::decode_arrow_ipc_to_mysql_rows;
     use crate::errors::MySQLErrorKind;
@@ -2793,8 +2795,19 @@ mod tests {
                 .expect("select");
             assert_eq!(rs.rows.len(), 3);
 
-            let (shm_name, byte_len, row_count, region) =
-                encode_result_set_to_shm(&rs.columns, &rs.rows, 2).expect("shm encode");
+            assert!(matches!(
+                encode_result_set_to_arrow(&rs.columns, &rs.rows, 2, 4).expect("inline encode"),
+                ArrowIpcDelivery::Inline { row_count: 3, .. }
+            ));
+            let ArrowIpcDelivery::Shm {
+                shm_name,
+                byte_len,
+                row_count,
+                region,
+            } = encode_result_set_to_arrow(&rs.columns, &rs.rows, 2, 3).expect("shm encode")
+            else {
+                panic!("3 rows with threshold_rows=3 must use shared memory");
+            };
             assert!(shm_name.starts_with("/vtb-my-"));
             assert!(byte_len > 0);
             assert_eq!(row_count, 3);

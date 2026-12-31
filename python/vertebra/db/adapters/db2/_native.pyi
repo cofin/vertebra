@@ -307,6 +307,8 @@ class SyncDB2Client:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> ArrowCursor: ...
     def stream_arrow_batches(
         self,
@@ -474,6 +476,8 @@ class AsyncDB2Client:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> Awaitable[ArrowCursor]: ...
     def stream_arrow_batches(
         self,
@@ -608,6 +612,8 @@ class SyncDB2Pool:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> ArrowCursor: ...
     def stream_arrow_batches(
         self,
@@ -734,6 +740,8 @@ class AsyncDB2Pool:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> Awaitable[ArrowCursor]: ...
     def stream_arrow_batches(
         self,

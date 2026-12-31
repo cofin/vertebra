@@ -18,6 +18,7 @@ use _mssql::transport::MssqlSession;
 use pyo3::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 
 const PKT_SQL_BATCH: u8 = 0x01;
 const PKT_RPC: u8 = 0x03;
@@ -586,10 +587,19 @@ async fn tds_vtbarrow_shm_export_and_bulk_load_roundtrip() {
     assert_eq!(backend.dialect(), "mssql");
 
     // 1. select_to_arrow exports result set into a VTBARROW POSIX SHM segment
-    let (shm_name, byte_len, row_count, region) = client
-        .select_to_arrow("SELECT id, name FROM users".to_string(), vec![])
+    let delivery = client
+        .select_to_arrow("SELECT id, name FROM users".to_string(), vec![], 0)
         .await
         .expect("select_to_arrow");
+    let ArrowIpcDelivery::Shm {
+        shm_name,
+        byte_len,
+        row_count,
+        region,
+    } = delivery
+    else {
+        panic!("threshold_rows=0 must always use shared memory");
+    };
     assert_eq!(row_count, 2);
     assert!(byte_len > 64);
 

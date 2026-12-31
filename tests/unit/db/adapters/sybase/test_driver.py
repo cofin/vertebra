@@ -215,9 +215,11 @@ class _FakeSyncClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> ArrowCursor:
         """Record select_to_arrow call and return synthetic ArrowCursor."""
-        self.calls.append(("select_to_arrow", (sql, parameters)))
+        self.calls.append(("select_to_arrow", (sql, parameters, threshold_rows)))
         return self.arrow_cursor
 
     def stream_arrow_batches(
@@ -389,9 +391,11 @@ class _FakeAsyncClient:
         self,
         sql: str,
         parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        threshold_rows: int = 0,
     ) -> ArrowCursor:
         """Async select_to_arrow."""
-        return self._inner.select_to_arrow(sql, parameters)
+        return self._inner.select_to_arrow(sql, parameters, threshold_rows=threshold_rows)
 
     async def stream_arrow_batches(
         self,
@@ -1043,3 +1047,18 @@ async def test_async_lazy_open_acquires_broker_lease_and_cleans_up_on_exhaustion
     assert broker.active == 1
     await driver.close()
     assert broker.active == 0
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "native_threshold"),
+    [({}, 256), ({"threshold_rows": 10}, 10), ({"threshold_rows": 0}, 0), ({"threshold_rows": -5}, 0)],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_select_to_arrow_forwards_threshold_rows(
+    mode: Literal["sync", "async"], kwargs: dict[str, int], native_threshold: int
+) -> None:
+    """``threshold_rows`` reaches the native client, clamped to zero or more."""
+    fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
+    driver = _make_driver(mode, client=fake)
+    await settle(mode, driver.select_to_arrow("SELECT id FROM items", **kwargs))
+    assert fake.calls[-1] == ("select_to_arrow", ("SELECT id FROM items", None, native_threshold))

@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 use tokio::sync::Mutex as AsyncMutex;
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 use vertebra_db::py_cursor::lock_state;
 use vertebra_db::{LeaseGuard, LeaseSlot};
 
-use crate::arrow_export::{ShmArrowBatchPart, SybaseArrowStreamExporter};
+use crate::arrow_export::SybaseArrowStreamExporter;
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseQueryResult};
 use crate::config::{SybaseClientConfig, SybaseIsolationLevel, validate_database_name};
 use crate::errors::{SybaseError, is_untyped_dynamic_param_error};
@@ -516,14 +517,21 @@ impl SybaseClient {
         result
     }
 
-    /// Execute a query and stream decoded rows directly into a `VTBARROW` POSIX shared-memory segment.
+    /// Execute a query and stream decoded rows into one Arrow IPC stream, inline below
+    /// `threshold_rows` rows and in a `VTBARROW` POSIX shared-memory segment otherwise.
     pub async fn select_to_arrow(
         &self,
         sql: &str,
         params: &[SybaseParam],
-    ) -> Result<ShmArrowBatchPart, SybaseError> {
-        self.stream_arrow_batches(sql, params, DEFAULT_SELECT_TO_ARROW_BATCH_SIZE)
-            .await
+        threshold_rows: usize,
+    ) -> Result<ArrowIpcDelivery, SybaseError> {
+        self.stream_arrow_batches(
+            sql,
+            params,
+            DEFAULT_SELECT_TO_ARROW_BATCH_SIZE,
+            threshold_rows,
+        )
+        .await
     }
 
     /// Execute a query (language or parameterized dynamic) and stream rows directly into
@@ -533,7 +541,8 @@ impl SybaseClient {
         sql: &str,
         params: &[SybaseParam],
         batch_size: usize,
-    ) -> Result<ShmArrowBatchPart, SybaseError> {
+        threshold_rows: usize,
+    ) -> Result<ArrowIpcDelivery, SybaseError> {
         if batch_size == 0 {
             return Err(SybaseError::config(
                 "Sybase Arrow stream batch_size must be >= 1",
@@ -552,8 +561,11 @@ impl SybaseClient {
                 sql,
                 params,
                 |cols| {
-                    *lock_state(&exporter) =
-                        Some(SybaseArrowStreamExporter::new(cols, batch_size)?);
+                    *lock_state(&exporter) = Some(SybaseArrowStreamExporter::new(
+                        cols,
+                        batch_size,
+                        threshold_rows,
+                    )?);
                     Ok(())
                 },
                 |row| {
@@ -571,7 +583,7 @@ impl SybaseClient {
         let finalized = lock_state(&exporter).take();
         match finalized {
             Some(exp) => exp.finish(),
-            None => SybaseArrowStreamExporter::new(&[], batch_size)?.finish(),
+            None => SybaseArrowStreamExporter::new(&[], batch_size, threshold_rows)?.finish(),
         }
     }
 
@@ -581,7 +593,7 @@ impl SybaseClient {
         sql: &str,
         params: &[SybaseParam],
         batch_size: usize,
-    ) -> Result<Vec<ShmArrowBatchPart>, SybaseError> {
+    ) -> Result<Vec<ArrowIpcDelivery>, SybaseError> {
         if batch_size == 0 {
             return Err(SybaseError::config(
                 "Sybase Arrow stream batch_size must be >= 1",
@@ -596,7 +608,7 @@ impl SybaseClient {
             cols: Vec<crate::codecs::SybaseColumnMeta>,
             current: Option<SybaseArrowStreamExporter>,
             current_rows: usize,
-            finished: Vec<ShmArrowBatchPart>,
+            finished: Vec<ArrowIpcDelivery>,
         }
 
         let state = Mutex::new(ChunkedState {
@@ -614,14 +626,14 @@ impl SybaseClient {
                 |cols| {
                     let mut st = lock_state(&state);
                     st.cols = cols.to_vec();
-                    st.current = Some(SybaseArrowStreamExporter::new(cols, batch_size)?);
+                    st.current = Some(SybaseArrowStreamExporter::new(cols, batch_size, 0)?);
                     st.current_rows = 0;
                     Ok(())
                 },
                 |row| {
                     let mut st = lock_state(&state);
                     if st.current.is_none() {
-                        st.current = Some(SybaseArrowStreamExporter::new(&st.cols, batch_size)?);
+                        st.current = Some(SybaseArrowStreamExporter::new(&st.cols, batch_size, 0)?);
                         st.current_rows = 0;
                     }
                     if let Some(exp) = st.current.as_mut() {
@@ -650,7 +662,7 @@ impl SybaseClient {
             st.finished.push(exp.finish()?);
         }
         if st.finished.is_empty() {
-            let empty_part = SybaseArrowStreamExporter::new(&st.cols, batch_size)?.finish()?;
+            let empty_part = SybaseArrowStreamExporter::new(&st.cols, batch_size, 0)?.finish()?;
             st.finished.push(empty_part);
         }
         Ok(std::mem::take(&mut st.finished))
@@ -1094,10 +1106,18 @@ mod tests {
         let (port, _log, handle) = spawn_recording_peer(vec![10, 20, 30, 40, 50]).await;
         let client = SybaseClient::new(client_cfg(port, 4)).expect("new");
 
-        let (shm_name, byte_len, row_count, region) = client
-            .stream_arrow_batches("SELECT ?", &[SybaseParam::Int64(1)], 2)
+        let ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } = client
+            .stream_arrow_batches("SELECT ?", &[SybaseParam::Int64(1)], 2, 5)
             .await
-            .expect("arrow stream");
+            .expect("arrow stream")
+        else {
+            panic!("5 rows with threshold_rows=5 must use shared memory");
+        };
         assert!(shm_name.starts_with("/vtb-sy-"));
         assert_eq!(row_count, 5);
 
@@ -1107,6 +1127,31 @@ mod tests {
         let batches: Vec<RecordBatch> = decoded.map(|r| r.expect("batch")).collect();
         let counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
         assert_eq!(counts, vec![2, 2, 1]);
+
+        client.close().await.expect("close");
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn select_to_arrow_below_threshold_rows_stays_inline() {
+        let (port, _log, handle) = spawn_recording_peer(vec![10, 20, 30, 40, 50]).await;
+        let client = SybaseClient::new(client_cfg(port, 4)).expect("new");
+
+        let ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            ..
+        } = client
+            .select_to_arrow("SELECT ?", &[SybaseParam::Int64(1)], 6)
+            .await
+            .expect("inline arrow")
+        else {
+            panic!("5 rows with threshold_rows=6 must be delivered inline");
+        };
+        assert_eq!(row_count, 5);
+        let decoded = decode_arrow_ipc_or_vtbarrow(&ipc_bytes).expect("decode inline IPC");
+        let rows: usize = decoded.map(|r| r.expect("batch").num_rows()).sum();
+        assert_eq!(rows, 5);
 
         client.close().await.expect("close");
         let _ = handle.await;
@@ -1152,7 +1197,7 @@ mod tests {
         assert_eq!(affected, 2);
 
         let _ = client
-            .stream_arrow_batches(sql, &[SybaseParam::Int64(4)], 2)
+            .stream_arrow_batches(sql, &[SybaseParam::Int64(4)], 2, 0)
             .await
             .expect("stream_arrow_batches");
         let _ = client
@@ -1222,10 +1267,16 @@ mod tests {
                 .expect("execute_dynamic_streaming fallback");
             assert_eq!(streamed.len(), 2);
 
-            let (_name, _len, batch_rows, _region) = client
-                .stream_arrow_batches("SELECT ?", &[SybaseParam::Int64(1)], 2)
+            let ArrowIpcDelivery::Shm {
+                row_count: batch_rows,
+                ..
+            } = client
+                .stream_arrow_batches("SELECT ?", &[SybaseParam::Int64(1)], 2, 0)
                 .await
-                .expect("stream_arrow_batches fallback");
+                .expect("stream_arrow_batches fallback")
+            else {
+                panic!("threshold_rows=0 must always use shared memory");
+            };
             assert_eq!(batch_rows, 2);
 
             let parts = client
@@ -1233,8 +1284,11 @@ mod tests {
                 .await
                 .expect("stream_arrow_batch_parts fallback");
             assert_eq!(parts.len(), 2);
-            assert_eq!(parts[0].2, 1);
-            assert_eq!(parts[1].2, 1);
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| matches!(part, ArrowIpcDelivery::Shm { row_count: 1, .. }))
+            );
 
             let affected = client
                 .execute_many(

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use vertebra_db::py_async::WireResult;
+use vertebra_db::py_async::{WireResult, construct_py_arrow_delivery};
 use vertebra_db::wire_encode::WireQuery;
 
 use crate::cursor::SyncDB2Cursor;
@@ -410,12 +410,13 @@ impl_db2_client_pymethods!(
                 .map_err(|err| db2_error_to_py(py, err))
         }
 
-        #[pyo3(signature = (sql, parameters = None))]
+        #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<Py<PyAny>> {
             self.core
                 .check_usable()
@@ -425,10 +426,10 @@ impl_db2_client_pymethods!(
             let core = Arc::clone(&self.core);
             let part = run_sync_with_completion_queue(
                 py,
-                core.select_to_arrow_async(sql.to_string(), bound),
+                core.select_to_arrow_async(sql.to_string(), bound, threshold_rows),
             )
             .map_err(|err| db2_error_to_py(py, err))?;
-            arrow_part_to_py_cursor(py, part)
+            construct_py_arrow_delivery(py, part)
         }
 
         #[pyo3(signature = (sql, parameters = None, batch_size = 1024))]
