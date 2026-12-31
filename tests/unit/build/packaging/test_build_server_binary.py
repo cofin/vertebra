@@ -971,6 +971,14 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     assert verify_dists["runs-on"] == "ubuntu-latest"
     assert upload_release["runs-on"] == "ubuntu-latest"
     assert upload_pypi["runs-on"] == "ubuntu-latest"
+    assert upload_pypi["environment"]["name"] == "pypi-${{ matrix.package }}"
+    publish_refs = [
+        step["uses"]
+        for step in upload_pypi["steps"]
+        if str(step.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")
+    ]
+    assert len(publish_refs) == 1
+    assert re.fullmatch(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}", publish_refs[0])
 
     on_block = release_wf.get("on", release_wf.get(True, {}))
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]

@@ -383,6 +383,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         postinstall_probe=(
             "import socket\n"
             "from vertebra.db.driver import ConnectionFailure, InterfaceError\n"
+            "assert mod.GIL_USED is False\n"
             "assert mod.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED is False\n"
             "sync_client = mod.SyncOracleClient(host='localhost', service_name='FREEPDB1')\n"
             "async_client = mod.AsyncOracleClient(host='localhost', service_name='FREEPDB1')\n"

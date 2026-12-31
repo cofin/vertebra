@@ -700,7 +700,7 @@ jobs:
               )
           extras = [n.removeprefix("vertebra-") for n in names if n != "vertebra-core"]
           subprocess.run(
-              [uv_bin, "pip", "install", "--python", str(py_bin), "--no-index", "--no-deps", "--find-links", str(dist_dir), *names],
+              [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", "--no-index", "--no-deps", "--find-links", str(dist_dir), *names],
               check=True,
           )
           subprocess.run(
@@ -1129,7 +1129,7 @@ jobs:
           - sybase
           - valkey
     environment:
-      name: pypi
+      name: pypi-${{ matrix.package }}
       url: https://pypi.org/p/vertebra-${{ matrix.package }}
     permissions:
       contents: read
@@ -1278,7 +1278,7 @@ jobs:
           cp "${sdist_matches[@]}" dist/
 
       - name: Publish vertebra-${{ matrix.package }} to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/
           skip-existing: true
