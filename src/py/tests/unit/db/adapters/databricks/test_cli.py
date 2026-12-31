@@ -101,14 +101,14 @@ def test_cli_argv_rejects_invalid_databricks_host(bad_host: str) -> None:
         ),
         (
             "gcloud",
-            "ya29.gcloud-tok-1\n",
-            "ya29.gcloud-tok-1",
+            "mock-gcloud-tok-1\n",
+            "mock-gcloud-tok-1",
             None,
         ),
         (
             "gcloud",
-            "  ya29.gcloud-tok-padded  \n",
-            "ya29.gcloud-tok-padded",
+            "  mock-gcloud-tok-padded  \n",
+            "mock-gcloud-tok-padded",
             None,
         ),
     ],
