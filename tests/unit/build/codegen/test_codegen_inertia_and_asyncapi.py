@@ -68,8 +68,8 @@ class LiveTick(msgspec.Struct, frozen=True, gc=False):
 
 
 def _find_tsc_bin() -> Path | None:
-    repo_root = Path(__file__).resolve().parents[6]
-    tsc_bin = repo_root / "src" / "ts" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
+    repo_root = Path(__file__).resolve().parents[4]
+    tsc_bin = repo_root / "js" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
     return tsc_bin if tsc_bin.exists() else None
 
 
@@ -326,7 +326,7 @@ def test_generated_inertia_and_channels_ts_pass_strict_tsc_and_runtime(tmp_path:
     """Generated populated and empty page-props.ts, inertia.d.ts, and channels.ts pass strict tsc and bun checks."""
     tsc_bin = _find_tsc_bin()
     if tsc_bin is None:
-        pytest.skip("TypeScript compiler binary not installed in src/ts/vertebra-client/node_modules/.bin/tsc")
+        pytest.skip("TypeScript compiler binary not installed in js/vertebra-client/node_modules/.bin/tsc")
 
     pages = [
         InertiaPageMetadata(
@@ -647,7 +647,7 @@ def test_inertia_shared_page_routes_ordering_hidden_exclusion_and_recursion(tmp_
 
     tsc_bin = _find_tsc_bin()
     if tsc_bin is None:
-        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+        pytest.skip("Requires local tsc in js/vertebra-client/node_modules")
     props_file = tmp_path / "page-props.ts"
     consumer_file = tmp_path / "consumer.ts"
     props_file.write_text(ts_with_defaults, encoding="utf-8")

@@ -125,6 +125,6 @@ For private CAs on self-hosted clusters, pass `tls=True` and `tls_ca_pem=...` or
 - [Documentation](https://cofin.github.io/vertebra/)
 - [Databases guide](https://cofin.github.io/vertebra/usage/databases/)
 - [CDC and Arrow analytics guide](https://cofin.github.io/vertebra/usage/analytics-and-cdc/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-mongodb)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-mongodb)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

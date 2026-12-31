@@ -19,25 +19,25 @@ verified:
     at: "2026-12-11T18:54:05Z"
 sources:
   - id: replay-growth
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix
+    resource: repo:crates/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix
     title: Linear growth bound for streamed text
   - id: core-client
-    resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClient
+    resource: repo:crates/vertebra-core/src/outbound/client.rs::OutboundClient
     title: "Pooled reqwest client, permits, timeouts, and address policy"
   - id: core-lines
-    resource: repo:src/rs/vertebra-core/src/outbound/lines.rs
+    resource: repo:crates/vertebra-core/src/outbound/lines.rs
     title: "SIMD memchr2 incremental WHATWG line and SSE scanner"
   - id: core-provider
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/stream.rs::ProviderStreamHandle
+    resource: repo:crates/vertebra-core/src/outbound/provider/stream.rs::ProviderStreamHandle
     title: "Provider stream reader task and bounded delta queue"
   - id: py-http
-    resource: repo:src/rs/vertebra-py/src/http_client.rs::PyAsyncHttpClient
+    resource: repo:crates/vertebra-py/src/http_client.rs::PyAsyncHttpClient
     title: "AsyncHttpClient, SyncHttpClient, HttpResponse, HttpResponseStream bindings"
   - id: py-provider
-    resource: repo:src/rs/vertebra-py/src/provider_stream.rs::PyProviderStream
+    resource: repo:crates/vertebra-py/src/provider_stream.rs::PyProviderStream
     title: "ProviderStream and batch bindings"
   - id: py-transport
-    resource: repo:src/py/vertebra/agent/providers/_http.py::stream_batches
+    resource: repo:python/vertebra/agent/providers/_http.py::stream_batches
     title: "Adapter batch loop over the native stream"
 ---
 # Native Outbound HTTP Client and Provider Streams
@@ -58,7 +58,7 @@ sources:
 | Signing | `sigv4.rs`, `util.rs` | Shared ungated SigV4 primitives and the `outbound-http` SigV4 header signer (`sigv4.rs`, re-exported from `outbound`), plus HMAC/SHA-256/clock helpers (`util.rs`); `vertebra-storage` delegates to them |
 | Provider streams | `outbound/provider/` | Driver, queue, and seven dialect state machines [^core-provider] |
 | Bindings | `vertebra-py/src/http_client.rs`, `provider_stream.rs` | Python classes and exception mapping [^py-http] [^py-provider] |
-| Adapters | `src/py/vertebra/agent/providers/` (including `google.py::GoogleGenAIProvider`) | Request building, history, replay keys, auth headers [^py-transport] |
+| Adapters | `python/vertebra/agent/providers/` (including `google.py::GoogleGenAIProvider`) | Request building, history, replay keys, auth headers [^py-transport] |
 
 Both Rust layers ship in the `vertebra-core` wheel, which already links `reqwest`.
 
@@ -112,10 +112,10 @@ Text deltas keep upstream fragment boundaries. Tool-call arguments are joined in
 | Buffered body over the limit | `HttpResponseTooLargeError` (`ValueError`) |
 | Closed client or stream | `HttpClientError` |
 
-[^core-client]: [`client.rs`](../../../../../src/rs/vertebra-core/src/outbound/client.rs)
-[^core-lines]: [`lines.rs`](../../../../../src/rs/vertebra-core/src/outbound/lines.rs) — SIMD `memchr2` incremental WHATWG line and SSE scanner.
-[^core-provider]: [`stream.rs`](../../../../../src/rs/vertebra-core/src/outbound/provider/stream.rs)
-[^py-http]: [`http_client.rs`](../../../../../src/rs/vertebra-py/src/http_client.rs)
-[^py-provider]: [`provider_stream.rs`](../../../../../src/rs/vertebra-py/src/provider_stream.rs)
-[^py-transport]: [`_http.py`](../../../../../src/py/vertebra/agent/providers/_http.py)
-[^replay-growth]: `src/rs/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix` — Linear growth bound for streamed text.
+[^core-client]: [`client.rs`](../../../../../crates/vertebra-core/src/outbound/client.rs)
+[^core-lines]: [`lines.rs`](../../../../../crates/vertebra-core/src/outbound/lines.rs) — SIMD `memchr2` incremental WHATWG line and SSE scanner.
+[^core-provider]: [`stream.rs`](../../../../../crates/vertebra-core/src/outbound/provider/stream.rs)
+[^py-http]: [`http_client.rs`](../../../../../crates/vertebra-py/src/http_client.rs)
+[^py-provider]: [`provider_stream.rs`](../../../../../crates/vertebra-py/src/provider_stream.rs)
+[^py-transport]: [`_http.py`](../../../../../python/vertebra/agent/providers/_http.py)
+[^replay-growth]: `crates/vertebra-core/src/outbound/provider/anthropic.rs::long_stream_appends_text_without_rebuilding_each_prefix` — Linear growth bound for streamed text.

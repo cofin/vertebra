@@ -48,9 +48,9 @@ You are a write-enabled specialist executing fixes and implementations in `pytho
 
 # Verification
 
-1. Run `uv run --no-sync ruff check src/py/vertebra`.
-2. Run `uv run --no-sync mypy src/py/vertebra`.
-3. Run `uv run --no-sync pytest src/py/tests/unit`.
+1. Run `uv run --no-sync ruff check python/vertebra`.
+2. Run `uv run --no-sync mypy python/vertebra`.
+3. Run `uv run --no-sync pytest tests/unit`.
 
 # Output Contract
 

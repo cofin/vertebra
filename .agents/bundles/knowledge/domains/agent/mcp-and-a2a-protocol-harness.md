@@ -74,178 +74,178 @@ verified:
     commit: 18baadcd
 sources:
   - id: peer-validation
-    resource: repo:src/py/vertebra/agent/core/validation.py::is_disallowed_ip
+    resource: repo:python/vertebra/agent/core/validation.py::is_disallowed_ip
     title: Shared address policy
   - id: auth-common
-    resource: repo:src/py/vertebra/framework/auth/_common.py
+    resource: repo:python/vertebra/framework/auth/_common.py
     title: Authentication utilities
   - id: rpc-envelope
-    resource: repo:src/py/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope
+    resource: repo:python/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope
     title: Deferred JSON-RPC decoding
   - id: a2a-shared
-    resource: repo:src/py/vertebra/agent/a2a/service/core.py
+    resource: repo:python/vertebra/agent/a2a/service/core.py
     title: A2A response conversion
   - id: mcp-client
-    resource: repo:src/py/vertebra/agent/mcp/client/__init__.py::MCPClient
+    resource: repo:python/vertebra/agent/mcp/client/__init__.py::MCPClient
     title: "Unified multi-transport MCPClient and typed CallToolResult"
   - id: mcp-transports
-    resource: repo:src/py/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport
+    resource: repo:python/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport
     title: "In-memory, stdio, and mcpServers aggregate MCP transports"
   - id: mcp-host-mounts
-    resource: repo:src/py/vertebra/extensions/web/asgi_mcp.py::mount_fastapi_mcp_routes
+    resource: repo:python/vertebra/extensions/web/asgi_mcp.py::mount_fastapi_mcp_routes
     title: "FastAPI and Starlette MCP route mounts"
   - id: a2a-grpc-routes
-    resource: repo:src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc
+    resource: repo:python/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc
     title: A2A gRPC on the native ingress
   - id: native-a2a-bindings
-    resource: repo:src/py/vertebra/agent/a2a/routes.py
+    resource: repo:python/vertebra/agent/a2a/routes.py
     title: Native A2A HTTP and SSE bindings
   - id: a2a-sdk-binding
-    resource: repo:src/py/vertebra/agent/a2a/sdk.py
+    resource: repo:python/vertebra/agent/a2a/sdk.py
     title: Shared A2A Protobuf handler
   - id: a2a-v03-compat
-    resource: repo:src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher
+    resource: repo:python/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher
     title: Circular-import-safe a2a.compat.v0_3 JSON-RPC and HTTP+JSON dispatcher
   - id: a2a-wire
-    resource: repo:src/py/vertebra/agent/a2a/wire.py
+    resource: repo:python/vertebra/agent/a2a/wire.py
     title: ProtoJSON wire structs for A2A 1.0 JSON bindings
   - id: a2a-tasks
-    resource: repo:src/py/vertebra/agent/a2a/tasks.py
+    resource: repo:python/vertebra/agent/a2a/tasks.py
     title: Indexed A2A task store and listeners
   - id: workflow-checkpoint-store
-    resource: repo:src/py/vertebra/agent/workflow_store.py
+    resource: repo:python/vertebra/agent/workflow_store.py
     title: Revisioned owner-scoped workflow checkpoints on the native SQLite client
   - id: agent-runtime
-    resource: repo:src/py/vertebra/agent/runtime/core.py
+    resource: repo:python/vertebra/agent/runtime/core.py
     title: Shared agent turn runner and model replay
   - id: agent-confirmation
-    resource: repo:src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate
+    resource: repo:python/vertebra/agent/confirmation.py::AsyncConfirmationGate
     title: Single-use caller- and argument-bound tool confirmation gates
   - id: agent-chat-controller
-    resource: repo:src/py/vertebra/agent/controller.py
+    resource: repo:python/vertebra/agent/controller.py
     title: Chat entry points, session persistence, and background stream replay
   - id: agent-context
-    resource: repo:src/py/vertebra/agent/core/context.py::AgentContext
+    resource: repo:python/vertebra/agent/core/context.py::AgentContext
     title: Trusted context construction, independent forks, and binding restoration
   - id: agent-identity
-    resource: repo:src/py/vertebra/agent/core/identity.py::IapIdentitySource
+    resource: repo:python/vertebra/agent/core/identity.py::IapIdentitySource
     title: IAP ES256, mTLS CIDR, and callable identity sources
   - id: mcp-sse
-    resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
+    resource: repo:python/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
     title: SSE replay broker with per-frame SyncCacheStore slots
   - id: mcp-tasks
-    resource: repo:src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore
+    resource: repo:python/vertebra/agent/mcp/tasks.py::MCPTaskStore
     title: Exact-owner async task store, deadline-heap expiry, QueueService dispatch, and CacheMCPTaskStore
   - id: mcp-cache-index
-    resource: repo:src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
+    resource: repo:python/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex
     title: Time-bucketed member index and leased revision claims over AsyncCacheStore
   - id: mcp-catalog-pages
-    resource: repo:src/py/vertebra/agent/mcp/_core/base.py::CatalogPageCache
+    resource: repo:python/vertebra/agent/mcp/_core/base.py::CatalogPageCache
     title: Bounded cache of encoded MCP list-result pages and owner-scoped ETags
   - id: mcp-sessions
-    resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
+    resource: repo:python/vertebra/agent/mcp/sessions.py::MCPSessionStore
     title: Owner-scoped MCP sessions, subscriptions, and AsyncCacheStore CacheMCPSessionStore
   - id: agent-plugin
-    resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin
+    resource: repo:python/vertebra/agent/plugin.py::AgentPlugin
     title: Native and framework MCP/A2A mounting with SkillCatalog and UI validation
   - id: src-typing-public-py
-    resource: repo:src/py/vertebra/typing.py
+    resource: repo:python/vertebra/typing.py
     title: Public neutral ToolProvider and ToolPolicyError exports
   - id: src-db-tools-py
-    resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
+    resource: repo:python/vertebra/db/adapters/bigquery/tools.py
     title: Adapter-owned BigQuery and Spanner ToolProvider policies
   - id: src-agent-core-schema-py
-    resource: repo:src/py/vertebra/agent/core/schema.py
+    resource: repo:python/vertebra/agent/core/schema.py
     title: Single-pass Tool.authorize/Tool.call and SchemaBuilder compilation
   - id: src-agent-tools-init-py
-    resource: repo:src/py/vertebra/agent/tools/__init__.py
+    resource: repo:python/vertebra/agent/tools/__init__.py
     title: Generic provider adaptation and caller-bound confirmation
   - id: src-agent-mcp-models-py
-    resource: repo:src/py/vertebra/agent/mcp/models.py
+    resource: repo:python/vertebra/agent/mcp/models.py
     title: SUPPORTED_PROTOCOL_VERSIONS, UI/skills constants, and MCPHttpResponse
   - id: src-agent-mcp-registry-py
-    resource: repo:src/py/vertebra/agent/mcp/registry/core.py
+    resource: repo:python/vertebra/agent/mcp/registry/core.py
     title: ToolRegistry capability catalog and UI link validation
   - id: src-agent-mcp-webmcp-py
-    resource: repo:src/py/vertebra/agent/mcp/webmcp.py
+    resource: repo:python/vertebra/agent/mcp/webmcp.py
     title: WebMCP manifest builder and app-only tool filtering
   - id: src-agent-mcp-service-py
-    resource: repo:src/py/vertebra/agent/mcp/service.py
+    resource: repo:python/vertebra/agent/mcp/service.py
     title: Dual-mode MCPCore engine composing mcp/_core mixin handlers
   - id: src-agent-mcp-core-http-py
-    resource: repo:src/py/vertebra/agent/mcp/_core/http.py
+    resource: repo:python/vertebra/agent/mcp/_core/http.py
     title: MCPCore HTTP, version, header, and early-rejection handlers
   - id: src-agent-mcp-routes-py
-    resource: repo:src/py/vertebra/agent/mcp/routes.py
+    resource: repo:python/vertebra/agent/mcp/routes.py
     title: AsgiMCPApp, WsgiMCPApp, and .well-known/mcp.json handlers
   - id: src-agent-mcp-stdio-py
-    resource: repo:src/py/vertebra/agent/mcp/stdio.py
+    resource: repo:python/vertebra/agent/mcp/stdio.py
     title: Incremental cancellable stdio server with session relay
   - id: src-agent-mcp-stdio-bridge-py
-    resource: repo:src/py/vertebra/agent/mcp/stdio_bridge.py
+    resource: repo:python/vertebra/agent/mcp/stdio_bridge.py
     title: Dual-mode stdio-to-HTTP bridge, GET SSE relay, and OidcTokenSource
   - id: src-agent-mcp-skills-py
-    resource: repo:src/py/vertebra/agent/mcp/skills.py
+    resource: repo:python/vertebra/agent/mcp/skills.py
     title: SkillCatalog progressive disclosure and skill:// resource resolution
   - id: src-agent-a2a-service-py
-    resource: repo:src/py/vertebra/agent/a2a/service/core.py
+    resource: repo:python/vertebra/agent/a2a/service/core.py
     title: A2A 1.0 AgentCard JWS signing, dynamic URLs, and task lifecycle
   - id: src-agent-a2a-config-py
-    resource: repo:src/py/vertebra/agent/a2a/config.py::A2AConfig
+    resource: repo:python/vertebra/agent/a2a/config.py::A2AConfig
     title: A2A service configuration
   - id: src-agent-a2a-push-py
-    resource: repo:src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
+    resource: repo:python/vertebra/agent/a2a/push.py::PushNotificationDispatcher
     title: Background A2A webhook delivery with DNS validation and address policy
   - id: src-agent-a2a-task-cache-py
-    resource: repo:src/py/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore
+    resource: repo:python/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore
     title: SyncCacheStore-backed A2A task store
   - id: a2a-policy
-    resource: repo:src/py/vertebra/agent/a2a/policy.py::FileUriPolicy
+    resource: repo:python/vertebra/agent/a2a/policy.py::FileUriPolicy
     title: Fail-closed external file URI policy for A2A messages and artifacts
   - id: a2a-interactions
-    resource: repo:src/py/vertebra/agent/a2a/interactions.py::InteractionsAPITransport
+    resource: repo:python/vertebra/agent/a2a/interactions.py::InteractionsAPITransport
     title: A2A 1.0 transport backed by Gemini Interactions API
   - id: bridges-a2a
-    resource: repo:src/py/vertebra/agent/bridges/a2a.py::a2a_to_tools
+    resource: repo:python/vertebra/agent/bridges/a2a.py::a2a_to_tools
     title: A2A to callable Tool and agent bridge helpers
   - id: a2a-client
-    resource: repo:src/py/vertebra/agent/bridges/a2a.py::A2AClient
+    resource: repo:python/vertebra/agent/bridges/a2a.py::A2AClient
     title: Pure-Vertebra outbound A2A 0.3/1.0 JSON-RPC and HTTP+JSON client
   - id: bridges-mcp
-    resource: repo:src/py/vertebra/agent/bridges/mcp.py::workflow_to_mcp
+    resource: repo:python/vertebra/agent/bridges/mcp.py::workflow_to_mcp
     title: Single-tool agent_to_mcp and workflow_to_mcp MCP bridges
   - id: src-agent-workflow-py
-    resource: repo:src/py/vertebra/agent/workflow/__init__.py
+    resource: repo:python/vertebra/agent/workflow/__init__.py
     title: Workflow, Edge, ClassifierNode, WorkflowEngine, and WorkflowLiveState graph orchestration
   - id: src-agent-planning-py
-    resource: repo:src/py/vertebra/agent/planning.py
+    resource: repo:python/vertebra/agent/planning.py
     title: Hierarchical PlanTree, PlanNode, and PlanNodeStatus goal decomposition
   - id: src-agent-agents-py
-    resource: repo:src/py/vertebra/agent/agents.py
+    resource: repo:python/vertebra/agent/agents.py
     title: Agent, AgentGroup, and AgentMessage multi-agent transfer primitives
   - id: src-vertebra-py-src-agent-rs
-    resource: repo:src/rs/vertebra-py/src/agent.rs
+    resource: repo:crates/vertebra-py/src/agent.rs
     title: Rust JSON-RPC classification and SchemaDigestCache fastpaths
   - id: src-vertebra-http-src-discovery-rs
-    resource: repo:src/rs/vertebra-http/src/discovery.rs
+    resource: repo:crates/vertebra-http/src/discovery.rs
     title: Rust WellKnownDiscoveryCache discovery document cache
   - id: src-agent-acp-routes-py
-    resource: repo:src/py/vertebra/agent/acp/routes.py
+    resource: repo:python/vertebra/agent/acp/routes.py
     title: ACPMount WebSocket and optional Streamable HTTP handler
   - id: src-agent-mcp-server-py
-    resource: repo:src/py/vertebra/agent/mcp/server.py
+    resource: repo:python/vertebra/agent/mcp/server.py
     title: Standalone MCPServer facade, composition, proxy, and OpenAPI import
   - id: src-agent-mcp-oauth-proxy-py
-    resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/proxy.py
+    resource: repo:python/vertebra/agent/mcp/oauth_proxy/proxy.py
     title: OAuthProxy, OIDCProxy, RFC 7662 introspection, and PKCE provider
   - id: src-agent-ui-builder-py
-    resource: repo:src/py/vertebra/agent/ui/builder.py
+    resource: repo:python/vertebra/agent/ui/builder.py
     title: A2UI v1.0 dual Surface builder and SEP-1865 HTML fallback
   - id: src-agent-aistudio-py
-    resource: repo:src/py/vertebra/agent/aistudio/exporter.py
+    resource: repo:python/vertebra/agent/aistudio/exporter.py
     title: Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes
   - id: src-agent-live-gemini-py
-    resource: repo:src/py/vertebra/agent/live/gemini.py
+    resource: repo:python/vertebra/agent/live/gemini.py
     title: GeminiLiveBridge ASGI WebSocket mount and server-side tool dispatch
 ---
 
@@ -276,14 +276,14 @@ sources:
 
 | Component | Responsibility |
 | :--- | :--- |
-| [`ToolSpec`, `Tool`, `SchemaBuilder`](../../../../../src/py/vertebra/agent/core/schema.py)[^src-agent-core-schema-py] | Derives input/output schemas without `eval()`; splits `Tool.authorize` (`-32004` permission, `-32005` rate/budget limit) from `Tool.call` (`Tool.invoke` composes both). Default `exposure` excludes `"webmcp"` unless opted in. |
-| [`ToolRegistry` & `SkillCatalog`](../../../../../src/py/vertebra/agent/mcp/registry/core.py)[^src-agent-mcp-registry-py] | Canonical protocol-neutral registry across MCP, A2A, WebMCP, and host extensions unifying `ToolProvider`, `@tool`, controllers, completion callbacks (`get_completion`), and route handlers. Validates `ui://` resource links (`validate_ui_links`) and exposes filtered `SKILL.md` resources/prompts under `SKILLS_EXTENSION` [^src-agent-mcp-skills-py]. |
-| [`MCPCore` & `MCPSessionStore` / `CacheMCPSessionStore`](../../../../../src/py/vertebra/agent/mcp/service.py) | Composes `agent/mcp/_core/{http,lifecycle,streams,subscriptions,tools,resources}.py` to validate `Origin`, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), `ETag` `304`, and `SUPPORTED_PROTOCOL_VERSIONS` (`-32022`). Handles `completion/complete`, gates `SESSION_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`), and selects per-process (`MCPSessionStore`, `SseStreamBroker`) or `vertebra.cache`-backed (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheSseStreamBroker` in `agent/core/sse_cache.py` over `SyncCacheStore`) stores via `MCPConfig(cache_url=...)` [^src-agent-mcp-core-http-py] [^mcp-sessions] [^mcp-sse]. |
-| [`AgentPlugin` & WebMCP](../../../../../src/py/vertebra/agent/plugin.py) | Coerces `SkillCatalog` and runs `MCPCore.validate()` at mount across native `App`, Litestar (`litestar-mcp>=0.22.0` with awaitable `ObjectStoreSkillSource` reads), Starlette, FastAPI, Flask, and Django; mounts configured `bots` (`SlackBotAdapter`, `DiscordBotAdapter`, `GoogleChatBotAdapter`) with shared `BotRouter` routes; `build_webmcp_manifest` filters `"webmcp"` tools, omits app-only tools for non-UI clients, and emits `confirmationEndpoint` from `WebMCPConfig.confirmation_endpoint` (JSON `null` when unset) [^src-agent-mcp-webmcp-py]. When `AgentPlugin` builds `MCPCore` from an `MCPConfig` whose `webmcp` is a `WebMCPConfig` without an endpoint, it sets `{agent_base_path}/confirmations/{token}`; a pre-built `MCPServer` keeps its own config [^agent-plugin]. |
-| [`run_stdio_server`](../../../../../src/py/vertebra/agent/mcp/stdio.py) & [`run_stdio_http_bridge`](../../../../../src/py/vertebra/agent/mcp/stdio_bridge.py) | Incremental task-group stdio dispatch (`notifications/cancelled`, `notifications/progress` relay, EOF cleanup) wired into `vtb run APP --stdio`; dual-mode HTTP/GET SSE bridge (`Last-Event-ID`, `5` reconnects, EOF `DELETE`) + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` single retry) for `vtb ai bridge URL --audience` [^src-agent-mcp-stdio-bridge-py]. |
-| [`MCPServer`, `MCPContext`, `MCPMiddleware` & Composition](../../../../../src/py/vertebra/agent/mcp/server.py)[^src-agent-mcp-server-py] | Zero-boilerplate facade over `MCPCore`/`ToolRegistry` with lifespan state, signature-inferred prompts, `MCPContext` helpers (`elicit`, `sample`, `list_roots`, `read_resource`), declarative `Elicit`, zero-overhead-when-empty `MCPMiddleware`, `ComponentTransform`, `mount`/`as_proxy`/`from_openapi`, unified multi-transport `MCPClient`, and `validate_mcp_readiness`. |
-| [`OAuthProxy` & `OIDCProxy`](../../../../../src/py/vertebra/agent/mcp/oauth_proxy/proxy.py)[^src-agent-mcp-oauth-proxy-py] | Interactive OAuth 2.1 proxy (DCR RFC 7591, CIMD with SSRF guard, PKCE S256-only), RFC 7662 `IntrospectionTokenVerifier`, client `OAuthPKCETokenProvider`, SEP-835 `403 insufficient_scope` step-up headers, and lazy `vertebra-core[oauth]` (`pyjwt[crypto]`). |
-| [`ACP`, `A2UI v1.0`, AI Studio Export & `GeminiLiveBridge`](../../../../../src/py/vertebra/agent/acp/routes.py)[^src-agent-acp-routes-py] | ACP (`protocolVersion: 1`) WebSocket + opt-in Streamable HTTP (`enable_http_transport=True`) + TS `ACPClient`; A2UI v1.0 MCP (`org.a2ui/ui`) and A2A extensions + native `msgspec` dual `Surface` builder emitting A2UI envelopes and XSS-escaped SEP-1865 HTML [^src-agent-ui-builder-py]; `export_aistudio_app` targeting Python 3.12+ and Node 22 [^src-agent-aistudio-py]; and `GeminiLiveBridge` (`/agent/live`) server-side tool dispatch [^src-agent-live-gemini-py]. |
+| [`ToolSpec`, `Tool`, `SchemaBuilder`](../../../../../python/vertebra/agent/core/schema.py)[^src-agent-core-schema-py] | Derives input/output schemas without `eval()`; splits `Tool.authorize` (`-32004` permission, `-32005` rate/budget limit) from `Tool.call` (`Tool.invoke` composes both). Default `exposure` excludes `"webmcp"` unless opted in. |
+| [`ToolRegistry` & `SkillCatalog`](../../../../../python/vertebra/agent/mcp/registry/core.py)[^src-agent-mcp-registry-py] | Canonical protocol-neutral registry across MCP, A2A, WebMCP, and host extensions unifying `ToolProvider`, `@tool`, controllers, completion callbacks (`get_completion`), and route handlers. Validates `ui://` resource links (`validate_ui_links`) and exposes filtered `SKILL.md` resources/prompts under `SKILLS_EXTENSION` [^src-agent-mcp-skills-py]. |
+| [`MCPCore` & `MCPSessionStore` / `CacheMCPSessionStore`](../../../../../python/vertebra/agent/mcp/service.py) | Composes `agent/mcp/_core/{http,lifecycle,streams,subscriptions,tools,resources}.py` to validate `Origin`, `Mcp-Method`/`Mcp-Name`/`Mcp-Param-*` (`-32020`), `ETag` `304`, and `SUPPORTED_PROTOCOL_VERSIONS` (`-32022`). Handles `completion/complete`, gates `SESSION_ONLY_METHODS` (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`), and selects per-process (`MCPSessionStore`, `SseStreamBroker`) or `vertebra.cache`-backed (`CacheMCPSessionStore` over `AsyncCacheStore`, `CacheSseStreamBroker` in `agent/core/sse_cache.py` over `SyncCacheStore`) stores via `MCPConfig(cache_url=...)` [^src-agent-mcp-core-http-py] [^mcp-sessions] [^mcp-sse]. |
+| [`AgentPlugin` & WebMCP](../../../../../python/vertebra/agent/plugin.py) | Coerces `SkillCatalog` and runs `MCPCore.validate()` at mount across native `App`, Litestar (`litestar-mcp>=0.22.0` with awaitable `ObjectStoreSkillSource` reads), Starlette, FastAPI, Flask, and Django; mounts configured `bots` (`SlackBotAdapter`, `DiscordBotAdapter`, `GoogleChatBotAdapter`) with shared `BotRouter` routes; `build_webmcp_manifest` filters `"webmcp"` tools, omits app-only tools for non-UI clients, and emits `confirmationEndpoint` from `WebMCPConfig.confirmation_endpoint` (JSON `null` when unset) [^src-agent-mcp-webmcp-py]. When `AgentPlugin` builds `MCPCore` from an `MCPConfig` whose `webmcp` is a `WebMCPConfig` without an endpoint, it sets `{agent_base_path}/confirmations/{token}`; a pre-built `MCPServer` keeps its own config [^agent-plugin]. |
+| [`run_stdio_server`](../../../../../python/vertebra/agent/mcp/stdio.py) & [`run_stdio_http_bridge`](../../../../../python/vertebra/agent/mcp/stdio_bridge.py) | Incremental task-group stdio dispatch (`notifications/cancelled`, `notifications/progress` relay, EOF cleanup) wired into `vtb run APP --stdio`; dual-mode HTTP/GET SSE bridge (`Last-Event-ID`, `5` reconnects, EOF `DELETE`) + `OidcTokenSource` (`AsyncGcpIdTokenCache`, `401` single retry) for `vtb ai bridge URL --audience` [^src-agent-mcp-stdio-bridge-py]. |
+| [`MCPServer`, `MCPContext`, `MCPMiddleware` & Composition](../../../../../python/vertebra/agent/mcp/server.py)[^src-agent-mcp-server-py] | Zero-boilerplate facade over `MCPCore`/`ToolRegistry` with lifespan state, signature-inferred prompts, `MCPContext` helpers (`elicit`, `sample`, `list_roots`, `read_resource`), declarative `Elicit`, zero-overhead-when-empty `MCPMiddleware`, `ComponentTransform`, `mount`/`as_proxy`/`from_openapi`, unified multi-transport `MCPClient`, and `validate_mcp_readiness`. |
+| [`OAuthProxy` & `OIDCProxy`](../../../../../python/vertebra/agent/mcp/oauth_proxy/proxy.py)[^src-agent-mcp-oauth-proxy-py] | Interactive OAuth 2.1 proxy (DCR RFC 7591, CIMD with SSRF guard, PKCE S256-only), RFC 7662 `IntrospectionTokenVerifier`, client `OAuthPKCETokenProvider`, SEP-835 `403 insufficient_scope` step-up headers, and lazy `vertebra-core[oauth]` (`pyjwt[crypto]`). |
+| [`ACP`, `A2UI v1.0`, AI Studio Export & `GeminiLiveBridge`](../../../../../python/vertebra/agent/acp/routes.py)[^src-agent-acp-routes-py] | ACP (`protocolVersion: 1`) WebSocket + opt-in Streamable HTTP (`enable_http_transport=True`) + TS `ACPClient`; A2UI v1.0 MCP (`org.a2ui/ui`) and A2A extensions + native `msgspec` dual `Surface` builder emitting A2UI envelopes and XSS-escaped SEP-1865 HTML [^src-agent-ui-builder-py]; `export_aistudio_app` targeting Python 3.12+ and Node 22 [^src-agent-aistudio-py]; and `GeminiLiveBridge` (`/agent/live`) server-side tool dispatch [^src-agent-live-gemini-py]. |
 
 ### SSE transport selection
 
@@ -323,7 +323,7 @@ A tool captures its signature and resolved annotations at registration. MCP uses
 
 `AgentContext.from_scope` / `from_wsgi_environ` read framework-authenticated callers, while proxy headers require `MCPConfig(trust_proxy_identity=True)` paired with `IdentitySource`: `IapIdentitySource` (`vertebra-core[iap]`) cryptographically verifies ES256 `x-goog-iap-jwt-assertion` JWTs (`aud`, `iss`, `exp`), refusing plain `x-goog-authenticated-user-email`; `MtlsIdentitySource` validates immediate proxy peers against CIDRs; and `CallableIdentitySource` delegates to app policy. Inbound HTTP/gRPC Bearer JWT verification uses `JWKSVerifier` (`vertebra.framework.security`) [^agent-context] [^agent-identity].
 
-Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `CacheMCPTaskStore` (with `enqueue_execution` dispatching through `QueueService` and expiry enforcing `ttl_ms`) so owner `tasks/cancel` stops execution while preserving terminal states and owner isolation [^mcp-tasks]. [`build_tools`](../../../../../src/py/vertebra/agent/tools/__init__.py)[^src-agent-tools-init-py] adapts [`ToolProvider`](../../../../../src/py/vertebra/typing.py)[^src-typing-public-py] implementations (`BigQueryToolProvider`, `SpannerToolProvider`[^src-db-tools-py]) lazily with canonical single-use expiring `AsyncConfirmationGate` argument/owner checks [^agent-confirmation].
+Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `CacheMCPTaskStore` (with `enqueue_execution` dispatching through `QueueService` and expiry enforcing `ttl_ms`) so owner `tasks/cancel` stops execution while preserving terminal states and owner isolation [^mcp-tasks]. [`build_tools`](../../../../../python/vertebra/agent/tools/__init__.py)[^src-agent-tools-init-py] adapts [`ToolProvider`](../../../../../python/vertebra/typing.py)[^src-typing-public-py] implementations (`BigQueryToolProvider`, `SpannerToolProvider`[^src-db-tools-py]) lazily with canonical single-use expiring `AsyncConfirmationGate` argument/owner checks [^agent-confirmation].
 
 ## 4. A2A 1.0, Workflows & Native FFI Acceleration
 
@@ -335,7 +335,7 @@ Promoted tasks fork independent `CancellationToken` state in `MCPTaskStore` / `C
 - **Task store and streams**: `A2ATaskStore` evicts and pages through ordered indexes and announces settlements and evictions to listeners. A task stream follows the local broker and wakes on settlement; only a `CacheSseStreamBroker`, or a store with `settlement_notifications = False`, keeps the 50 ms replay poll. An evicted task's replay buffer is closed, and `A2AService.close` releases the buffers it published to. Webhooks leave through `PushNotificationDispatcher.enqueue`, a bounded per-loop queue ordered per task with a DNS validation cache and one native `AsyncHttpClient`. The client posts to the configured URL without redirects and enforces `address_policy="public"` at connect time, or `address_policy="private"` (still refusing link-local addresses) when `allow_insecure_webhooks` is set. [^a2a-tasks] [^src-agent-a2a-service-py] [^src-agent-a2a-push-py]
 - **Request task entry**: native ingress runs every async request coroutine inside a native `RequestTask` (`RequestTaskScope`) with its own `contextvars.Context` from its first step, so A2A and MCP endpoints use cancel scopes, thread offload, user awaitables, and `bind_agent_context` directly without a manual yield. The public agent card is memoized per origin and answers `If-None-Match` before building. [^native-a2a-bindings]
 - **A2A `FileUriPolicy`, `InteractionsAPITransport`, `A2AClient` & bridges**: `FileUriPolicy` applies fail-closed URI filtering across A2A parts, messages, artifacts, and tasks (`PLACEHOLDER` default, `DROP`, `REJECT`, `allow_prefixes`, `allow_all`), blocking `file:`, `data:`, `javascript:`, loopback, and cloud metadata hosts [^a2a-policy]. `InteractionsAPITransport` maps A2A `send_message` and `send_streaming_message` operations onto the Gemini Interactions API [^a2a-interactions]. `A2AClient` (`agent/bridges/a2a.py`, re-exported from `agent/bridges/__init__.py`) and `a2a_to_tools(target, ..., dialect="auto", protocol_binding="auto")` auto-detect remote `0.3`/`1.0` dialect, `JSONRPC`/`HTTP+JSON` binding, endpoint URL, and tenant from `AgentCard` or raw card mappings (checking `supportedInterfaces` alongside `0.3.0` top-level `url`, `preferredTransport`, `protocolVersion`, and `additionalInterfaces`). Outbound HTTP+JSON `0.3.0` sends `POST {base}/v1/message:send` and SSE `POST {base}/v1/message:stream` with `A2A-Version: 0.3`, mirrors `A2A-Extensions` to `X-A2A-Extensions` when unset, enforces SSRF endpoint checks without redirects over native `AsyncHttpClient`, and sanitizes outbound and inbound payloads with `FileUriPolicy` [^bridges-a2a] [^a2a-client]. `a2a_to_tools` also wraps callable `transport` and `InteractionsAPITransport` targets into `Tool`s, while `agent_to_mcp(..., mode="catalog" | "tool")` and `workflow_to_mcp` expose agents and `Workflow` graphs as MCP tools with progress notifications [^bridges-mcp].
-- **Workflows, Planning, Agents & Native Caches ([`workflow/`](../../../../../src/py/vertebra/agent/workflow/__init__.py)[^src-agent-workflow-py], [`planning.py`](../../../../../src/py/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../src/py/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../src/rs/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../src/rs/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `Edge`, `@node`, `ClassifierNode`, `JoinNode`, `ToolNode`, `WorkflowEngine`, and `WorkflowLiveState` (`agent/workflow/`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime/core.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and the ingress `WellKnownDiscoveryCache`.
+- **Workflows, Planning, Agents & Native Caches ([`workflow/`](../../../../../python/vertebra/agent/workflow/__init__.py)[^src-agent-workflow-py], [`planning.py`](../../../../../python/vertebra/agent/planning.py)[^src-agent-planning-py], [`agents.py`](../../../../../python/vertebra/agent/agents.py)[^src-agent-agents-py], [`agent.rs`](../../../../../crates/vertebra-py/src/agent.rs)[^src-vertebra-py-src-agent-rs], [`discovery.rs`](../../../../../crates/vertebra-http/src/discovery.rs)[^src-vertebra-http-src-discovery-rs])**: `Workflow`, `Edge`, `@node`, `ClassifierNode`, `JoinNode`, `ToolNode`, `WorkflowEngine`, and `WorkflowLiveState` (`agent/workflow/`), hierarchical `PlanTree`/`PlanNode` (`planning.py`), multi-agent `Agent`/`AgentGroup`/`AgentMessage` (`agents.py`), and `AgentRuntime` (`runtime/core.py`) pair with PyO3 `classify_jsonrpc_frame`, `SchemaDigestCache`, and the ingress `WellKnownDiscoveryCache`.
 - **Published discovery documents**: on a native `App`, `MCPHttpHandler.mount` publishes the Server Card, AI Catalog, authorization metadata, `mcp.json`, and the WebMCP manifest through `App.publish_discovery_document` (`vertebra.server.discovery.DiscoveryDocument`), and `A2AHttpHandler.mount` publishes `discovery_document()`, which is `None` unless `A2AConfig.base_url` or explicit interfaces fix the card origin [^src-agent-a2a-config-py]. The manifests are memoized and republished when the tool registry or skill catalog changes. Each document keeps a sync Python route that returns the same bytes and ETag; Litestar handlers are sync with `sync_to_thread=False`. In shared-memory topology a worker whose document differs from the ingress copy withdraws it, and every worker then serves its own document from Python. [^src-vertebra-http-src-discovery-rs]
 
 The shared agent turn runner preserves ordered tool calls and results, resolves specialist providers at handoff, and coordinates approval resumption. `run_turn` runs the turn in the caller's task. `stream_turn` runs it in one producer task that hands frames to the consumer through a deque relay, one wake per batch. A provider that defines `stream_chat_batches` (`BatchedModelProvider`) delivers every ready delta per wake. `SyncConfirmationGate` and `AsyncConfirmationGate` check and consume each ticket under one thread lock, so an approval is consumed once on free-threaded builds. `consume_call_approvals` consumes a tool batch all or nothing. [^agent-runtime] [^agent-confirmation]
@@ -363,69 +363,69 @@ The repository keeps engineering knowledge in OKF Markdown bundles. Validate sta
 | Server Cards Beta | `MCPBindingsConfig.server_card` mounts a static card at the MCP endpoint suffix and optionally an AI Catalog. Static cards carry configured public identity and transport information. Vertebra's `/.well-known/mcp.json` remains a separate descriptor. [Server Card pin](https://github.com/modelcontextprotocol/ext-server-card/tree/28db12c9b4a379489d46e49bf1bd4a991f05c9b7) |
 | Draft bindings | Explicit policy/backend registration and matching peer revision admit ordered request Interceptors, static Server Variants, Action Metadata and Trust Annotations, single-stage Files transfers, and Resource Operations `stat/create/update/delete` with conditional writes. These bindings only advertise configured operations. [Interceptors](https://github.com/modelcontextprotocol/experimental-ext-interceptors/tree/b488d14e34564dbe4e325632bd73d5f29b25af78) · [Variants](https://github.com/modelcontextprotocol/experimental-ext-variants/tree/cfc05d6f5eb8829f9896d44a6d47360bd15c3b5c) · [Annotations](https://github.com/modelcontextprotocol/experimental-ext-tool-annotations/tree/fecace78a9552f70ba735d750fc3c4b190e20429) · [Files](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/tree/8a859b8f268926fe4beb84d78565e7cc6f9fa617) · [Resource Operations](https://github.com/modelcontextprotocol/experimental-ext-filesystems/tree/80238acb936513e74cb82359585215fe6299dd59) |
 
-Native wire fixtures live in `src/py/tests/unit/agent/mcp/{test_extensions,test_skills,test_tasks,test_native_mount,test_auth}.py` and `src/py/tests/unit/agent/mcp/experimental/test_bindings.py`.
+Native wire fixtures live in `tests/unit/agent/mcp/{test_extensions,test_skills,test_tasks,test_native_mount,test_auth}.py` and `tests/unit/agent/mcp/experimental/test_bindings.py`.
 
 
 MCP resource reads preserve binary data and return private zero-TTL cache hints. Configure `allowed_hosts` for exact local or public authority validation. Native A2A SDK handlers carry incoming W3C trace context through request and task transition spans in JSON-RPC, HTTP+JSON and gRPC. [A2A usage](../../../../../docs/usage/a2a-and-workflows.md)
 
-[^mcp-client]: `src/py/vertebra/agent/mcp/client/__init__.py::MCPClient` — Unified multi-transport client facade and typed `CallToolResult`.
-[^mcp-transports]: `src/py/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport` — `mcpServers` aggregation, with `transports/memory.py::InMemoryMCPTransport` and `transports/stdio.py::StdioMCPTransport`.
-[^mcp-host-mounts]: `src/py/vertebra/extensions/web/asgi_mcp.py::mount_fastapi_mcp_routes` — FastAPI MCP mount alongside shared `mount_asgi_mcp_routes` for Starlette.
-[^agent-context]: `src/py/vertebra/agent/core/context.py::AgentContext` — Trusted constructors, independent forks, and binding restoration.
-[^agent-identity]: `src/py/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
-[^mcp-sse]: `src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker` in `agent/core/sse.py`.
-[^mcp-tasks]: `src/py/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated async task records, deadline-heap expiry, `QueueService` dispatch, and `CacheMCPTaskStore`.
-[^mcp-cache-index]: `src/py/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex` — Time-bucketed member index and leased revision claims.
-[^mcp-catalog-pages]: `src/py/vertebra/agent/mcp/_core/base.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
-[^mcp-sessions]: `src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
-[^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
-[^src-typing-public-py]: `src/py/vertebra/typing.py` — Neutral `ToolProvider` and `ToolPolicyError` exports.
-[^src-db-tools-py]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery/Spanner `ToolProvider` policies.
-[^src-agent-core-schema-py]: `src/py/vertebra/agent/core/schema.py` — `ToolSpec`, `Tool.authorize`/`call`, and `SchemaBuilder`.
-[^src-agent-tools-init-py]: `src/py/vertebra/agent/tools/__init__.py` — Generic `build_tools` provider adaptation.
-[^src-agent-mcp-models-py]: `src/py/vertebra/agent/mcp/models.py` — Protocol constants, extensions, and `MCPHttpResponse`.
-[^src-agent-mcp-registry-py]: `src/py/vertebra/agent/mcp/registry/core.py` — Canonical `ToolRegistry` capability catalog and `validate_ui_links`.
-[^src-agent-mcp-webmcp-py]: `src/py/vertebra/agent/mcp/webmcp.py` — WebMCP manifest generation and app-only filtering.
-[^src-agent-mcp-service-py]: `src/py/vertebra/agent/mcp/service.py` — Dual-mode `MCPCore` engine composing `mcp/_core` mixin handlers.
-[^src-agent-mcp-core-http-py]: `src/py/vertebra/agent/mcp/_core/http.py` — `MCPCore` HTTP, version, header, and early-rejection handlers.
-[^src-agent-mcp-routes-py]: `src/py/vertebra/agent/mcp/routes.py` — `AsgiMCPApp`, `WsgiMCPApp`, and `.well-known` handlers.
-[^src-agent-mcp-stdio-py]: `src/py/vertebra/agent/mcp/stdio.py` — Incremental cancellable stdio transport runner.
-[^src-agent-mcp-stdio-bridge-py]: `src/py/vertebra/agent/mcp/stdio_bridge.py` — Dual-mode HTTP/SSE bridge and `OidcTokenSource`.
-[^src-agent-mcp-skills-py]: `src/py/vertebra/agent/mcp/skills.py` — `SkillCatalog` disclosure and `skill://` resolution.
-[^src-agent-a2a-service-py]: `src/py/vertebra/agent/a2a/service/core.py` — A2A 1.0 `AgentCard` signing and task execution.
-[^src-agent-a2a-config-py]: `src/py/vertebra/agent/a2a/config.py::A2AConfig` — A2A service configuration.
-[^src-agent-a2a-push-py]: `src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher` — Background A2A webhook delivery with DNS validation and address policy.
-[^src-agent-a2a-task-cache-py]: `src/py/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore` — `SyncCacheStore`-backed A2A task store.
-[^a2a-policy]: `src/py/vertebra/agent/a2a/policy.py::FileUriPolicy` — Fail-closed external file URI policy for A2A messages and artifacts.
-[^a2a-interactions]: `src/py/vertebra/agent/a2a/interactions.py::InteractionsAPITransport` — A2A 1.0 transport backed by Gemini Interactions API.
-[^bridges-a2a]: `src/py/vertebra/agent/bridges/a2a.py::a2a_to_tools` — A2A to callable `Tool` and agent bridge helpers.
-[^a2a-client]: `src/py/vertebra/agent/bridges/a2a.py::A2AClient` — pure-Vertebra outbound A2A `0.3`/`1.0` JSON-RPC and HTTP+JSON client.
-[^bridges-mcp]: `src/py/vertebra/agent/bridges/mcp.py::workflow_to_mcp` — Single-tool `agent_to_mcp` and `workflow_to_mcp` MCP bridges.
-[^src-agent-workflow-py]: `src/py/vertebra/agent/workflow/__init__.py` — `Workflow`, `Edge`, `ClassifierNode`, `WorkflowEngine`, and `WorkflowLiveState`.
-[^src-agent-planning-py]: `src/py/vertebra/agent/planning.py` — `PlanTree`, `PlanNode`, and `PlanNodeStatus` hierarchical decomposition.
-[^src-agent-agents-py]: `src/py/vertebra/agent/agents.py` — `Agent`, `AgentGroup`, and `AgentMessage` transfer primitives.
-[^src-vertebra-py-src-agent-rs]: `src/rs/vertebra-py/src/agent.rs` — Rust JSON-RPC classifier and `SchemaDigestCache`.
-[^src-vertebra-http-src-discovery-rs]: `src/rs/vertebra-http/src/discovery.rs` — Rust `WellKnownDiscoveryCache` document cache and shared-memory withdraw forwarder.
+[^mcp-client]: `python/vertebra/agent/mcp/client/__init__.py::MCPClient` — Unified multi-transport client facade and typed `CallToolResult`.
+[^mcp-transports]: `python/vertebra/agent/mcp/transports/multi.py::MultiServerMCPTransport` — `mcpServers` aggregation, with `transports/memory.py::InMemoryMCPTransport` and `transports/stdio.py::StdioMCPTransport`.
+[^mcp-host-mounts]: `python/vertebra/extensions/web/asgi_mcp.py::mount_fastapi_mcp_routes` — FastAPI MCP mount alongside shared `mount_asgi_mcp_routes` for Starlette.
+[^agent-context]: `python/vertebra/agent/core/context.py::AgentContext` — Trusted constructors, independent forks, and binding restoration.
+[^agent-identity]: `python/vertebra/agent/core/identity.py::IapIdentitySource` — ES256 IAP JWT, mTLS CIDR, and callable identity policies.
+[^mcp-sse]: `python/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker` — SSE replay broker with per-frame `SyncCacheStore` slots alongside `SseStreamBroker` in `agent/core/sse.py`.
+[^mcp-tasks]: `python/vertebra/agent/mcp/tasks.py::MCPTaskStore` — Owner-isolated async task records, deadline-heap expiry, `QueueService` dispatch, and `CacheMCPTaskStore`.
+[^mcp-cache-index]: `python/vertebra/agent/mcp/_cache_index.py::CacheSlotIndex` — Time-bucketed member index and leased revision claims.
+[^mcp-catalog-pages]: `python/vertebra/agent/mcp/_core/base.py::CatalogPageCache` — Encoded list-result pages and owner-scoped ETags.
+[^mcp-sessions]: `python/vertebra/agent/mcp/sessions.py::MCPSessionStore` — Owner-scoped sessions, subscriptions, and `CacheMCPSessionStore`.
+[^agent-plugin]: `python/vertebra/agent/plugin.py::AgentPlugin` — Native and host-framework MCP/A2A mounting.
+[^src-typing-public-py]: `python/vertebra/typing.py` — Neutral `ToolProvider` and `ToolPolicyError` exports.
+[^src-db-tools-py]: `python/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery/Spanner `ToolProvider` policies.
+[^src-agent-core-schema-py]: `python/vertebra/agent/core/schema.py` — `ToolSpec`, `Tool.authorize`/`call`, and `SchemaBuilder`.
+[^src-agent-tools-init-py]: `python/vertebra/agent/tools/__init__.py` — Generic `build_tools` provider adaptation.
+[^src-agent-mcp-models-py]: `python/vertebra/agent/mcp/models.py` — Protocol constants, extensions, and `MCPHttpResponse`.
+[^src-agent-mcp-registry-py]: `python/vertebra/agent/mcp/registry/core.py` — Canonical `ToolRegistry` capability catalog and `validate_ui_links`.
+[^src-agent-mcp-webmcp-py]: `python/vertebra/agent/mcp/webmcp.py` — WebMCP manifest generation and app-only filtering.
+[^src-agent-mcp-service-py]: `python/vertebra/agent/mcp/service.py` — Dual-mode `MCPCore` engine composing `mcp/_core` mixin handlers.
+[^src-agent-mcp-core-http-py]: `python/vertebra/agent/mcp/_core/http.py` — `MCPCore` HTTP, version, header, and early-rejection handlers.
+[^src-agent-mcp-routes-py]: `python/vertebra/agent/mcp/routes.py` — `AsgiMCPApp`, `WsgiMCPApp`, and `.well-known` handlers.
+[^src-agent-mcp-stdio-py]: `python/vertebra/agent/mcp/stdio.py` — Incremental cancellable stdio transport runner.
+[^src-agent-mcp-stdio-bridge-py]: `python/vertebra/agent/mcp/stdio_bridge.py` — Dual-mode HTTP/SSE bridge and `OidcTokenSource`.
+[^src-agent-mcp-skills-py]: `python/vertebra/agent/mcp/skills.py` — `SkillCatalog` disclosure and `skill://` resolution.
+[^src-agent-a2a-service-py]: `python/vertebra/agent/a2a/service/core.py` — A2A 1.0 `AgentCard` signing and task execution.
+[^src-agent-a2a-config-py]: `python/vertebra/agent/a2a/config.py::A2AConfig` — A2A service configuration.
+[^src-agent-a2a-push-py]: `python/vertebra/agent/a2a/push.py::PushNotificationDispatcher` — Background A2A webhook delivery with DNS validation and address policy.
+[^src-agent-a2a-task-cache-py]: `python/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore` — `SyncCacheStore`-backed A2A task store.
+[^a2a-policy]: `python/vertebra/agent/a2a/policy.py::FileUriPolicy` — Fail-closed external file URI policy for A2A messages and artifacts.
+[^a2a-interactions]: `python/vertebra/agent/a2a/interactions.py::InteractionsAPITransport` — A2A 1.0 transport backed by Gemini Interactions API.
+[^bridges-a2a]: `python/vertebra/agent/bridges/a2a.py::a2a_to_tools` — A2A to callable `Tool` and agent bridge helpers.
+[^a2a-client]: `python/vertebra/agent/bridges/a2a.py::A2AClient` — pure-Vertebra outbound A2A `0.3`/`1.0` JSON-RPC and HTTP+JSON client.
+[^bridges-mcp]: `python/vertebra/agent/bridges/mcp.py::workflow_to_mcp` — Single-tool `agent_to_mcp` and `workflow_to_mcp` MCP bridges.
+[^src-agent-workflow-py]: `python/vertebra/agent/workflow/__init__.py` — `Workflow`, `Edge`, `ClassifierNode`, `WorkflowEngine`, and `WorkflowLiveState`.
+[^src-agent-planning-py]: `python/vertebra/agent/planning.py` — `PlanTree`, `PlanNode`, and `PlanNodeStatus` hierarchical decomposition.
+[^src-agent-agents-py]: `python/vertebra/agent/agents.py` — `Agent`, `AgentGroup`, and `AgentMessage` transfer primitives.
+[^src-vertebra-py-src-agent-rs]: `crates/vertebra-py/src/agent.rs` — Rust JSON-RPC classifier and `SchemaDigestCache`.
+[^src-vertebra-http-src-discovery-rs]: `crates/vertebra-http/src/discovery.rs` — Rust `WellKnownDiscoveryCache` document cache and shared-memory withdraw forwarder.
 
-[^agent-runtime]: `src/py/vertebra/agent/runtime/core.py` — shared turn runner and model replay.
-[^agent-confirmation]: `src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate` — single-use caller- and argument-bound tool confirmation gates.
-[^agent-chat-controller]: `src/py/vertebra/agent/controller.py` — chat sessions and queued replay.
+[^agent-runtime]: `python/vertebra/agent/runtime/core.py` — shared turn runner and model replay.
+[^agent-confirmation]: `python/vertebra/agent/confirmation.py::AsyncConfirmationGate` — single-use caller- and argument-bound tool confirmation gates.
+[^agent-chat-controller]: `python/vertebra/agent/controller.py` — chat sessions and queued replay.
 
-[^workflow-checkpoint-store]: `src/py/vertebra/agent/workflow_store.py` — revisioned workflow checkpoints on the native SQLite client.
+[^workflow-checkpoint-store]: `python/vertebra/agent/workflow_store.py` — revisioned workflow checkpoints on the native SQLite client.
 
-[^a2a-grpc-routes]: `src/py/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc` — eleven A2A gRPC methods as native routes with shared metadata and status rules.
-[^native-a2a-bindings]: `src/py/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
-[^a2a-sdk-binding]: `src/py/vertebra/agent/a2a/sdk.py` — shared Protobuf, `OpenTelemetryPlugin`, and Agent Card adapter.
-[^a2a-v03-compat]: `src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher` — circular-import-safe `a2a.compat.v0_3` JSON-RPC and HTTP+JSON dispatcher.
-[^a2a-wire]: `src/py/vertebra/agent/a2a/wire.py` — ProtoJSON-shaped msgspec structs and converters.
-[^a2a-tasks]: `src/py/vertebra/agent/a2a/tasks.py::A2ATaskStore` — indexed task store with settlement and eviction listeners.
-[^src-agent-acp-routes-py]: `src/py/vertebra/agent/acp/routes.py` — `ACPMount` WebSocket and optional Streamable HTTP handler.
-[^src-agent-mcp-server-py]: `src/py/vertebra/agent/mcp/server.py` — `MCPServer` facade, composition, proxy, and OpenAPI import.
-[^src-agent-mcp-oauth-proxy-py]: `src/py/vertebra/agent/mcp/oauth_proxy/proxy.py` — `OAuthProxy`, `OIDCProxy`, RFC 7662 introspection, and PKCE provider.
-[^src-agent-ui-builder-py]: `src/py/vertebra/agent/ui/builder.py` — A2UI v1.0 dual `Surface` builder and SEP-1865 HTML fallback.
-[^src-agent-aistudio-py]: `src/py/vertebra/agent/aistudio/exporter.py` — Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes.
-[^src-agent-live-gemini-py]: `src/py/vertebra/agent/live/gemini.py` — `GeminiLiveBridge` ASGI WebSocket mount and server-side tool dispatch.
-[^peer-validation]: `src/py/vertebra/agent/core/validation.py::is_disallowed_ip` — Shared address policy.
-[^auth-common]: `src/py/vertebra/framework/auth/_common.py` — Authentication utilities.
-[^rpc-envelope]: `src/py/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope` — Deferred JSON-RPC decoding.
-[^a2a-shared]: `src/py/vertebra/agent/a2a/service/core.py` — A2A response conversion.
+[^a2a-grpc-routes]: `python/vertebra/agent/a2a/grpc_routes.py::mount_a2a_grpc` — eleven A2A gRPC methods as native routes with shared metadata and status rules.
+[^native-a2a-bindings]: `python/vertebra/agent/a2a/routes.py` — native HTTP binding and SSE delivery.
+[^a2a-sdk-binding]: `python/vertebra/agent/a2a/sdk.py` — shared Protobuf, `OpenTelemetryPlugin`, and Agent Card adapter.
+[^a2a-v03-compat]: `python/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher` — circular-import-safe `a2a.compat.v0_3` JSON-RPC and HTTP+JSON dispatcher.
+[^a2a-wire]: `python/vertebra/agent/a2a/wire.py` — ProtoJSON-shaped msgspec structs and converters.
+[^a2a-tasks]: `python/vertebra/agent/a2a/tasks.py::A2ATaskStore` — indexed task store with settlement and eviction listeners.
+[^src-agent-acp-routes-py]: `python/vertebra/agent/acp/routes.py` — `ACPMount` WebSocket and optional Streamable HTTP handler.
+[^src-agent-mcp-server-py]: `python/vertebra/agent/mcp/server.py` — `MCPServer` facade, composition, proxy, and OpenAPI import.
+[^src-agent-mcp-oauth-proxy-py]: `python/vertebra/agent/mcp/oauth_proxy/proxy.py` — `OAuthProxy`, `OIDCProxy`, RFC 7662 introspection, and PKCE provider.
+[^src-agent-ui-builder-py]: `python/vertebra/agent/ui/builder.py` — A2UI v1.0 dual `Surface` builder and SEP-1865 HTML fallback.
+[^src-agent-aistudio-py]: `python/vertebra/agent/aistudio/exporter.py` — Google AI Studio Build exporter for Python 3.12+ and Node 22 runtimes.
+[^src-agent-live-gemini-py]: `python/vertebra/agent/live/gemini.py` — `GeminiLiveBridge` ASGI WebSocket mount and server-side tool dispatch.
+[^peer-validation]: `python/vertebra/agent/core/validation.py::is_disallowed_ip` — Shared address policy.
+[^auth-common]: `python/vertebra/framework/auth/_common.py` — Authentication utilities.
+[^rpc-envelope]: `python/vertebra/agent/core/jsonrpc.py::_RawJSONRPCEnvelope` — Deferred JSON-RPC decoding.
+[^a2a-shared]: `python/vertebra/agent/a2a/service/core.py` — A2A response conversion.

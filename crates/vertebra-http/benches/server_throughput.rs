@@ -7,7 +7,7 @@
 //! - **bridge_dispatch**: Rust bridge batching path (arena + slab + mock Rust consumer, no Python worker).
 //!
 //! Run with:
-//!   cd src/rs && cargo bench --package vertebra-http --bench server_throughput
+//!   cargo bench --package vertebra-http --bench server_throughput
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;

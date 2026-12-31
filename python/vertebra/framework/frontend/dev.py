@@ -26,7 +26,7 @@ _HMR_BOOT_SCRIPT: Final = b'import { initHotReload } from "/__vertebra/client/hm
 _HMR_SCRIPT_TAG: Final = b'<script type="module" src="/__vertebra/hmr-boot.js"></script>'
 _BODY_CLOSE_RE: Final = re.compile(rb"</body\s*>", re.IGNORECASE)
 _MAX_HTML_BYTES: Final = 8 * 1024 * 1024
-_CLIENT_SRC: Final = (Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "src").resolve()
+_CLIENT_SRC: Final = (Path(__file__).resolve().parents[4] / "js" / "vertebra-client" / "src").resolve()
 
 
 class ASGIApp(Protocol):

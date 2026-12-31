@@ -23,7 +23,7 @@ fn ensure_repo_python_paths<'py>(py: Python<'py>) -> Bound<'py, PyModule> {
     let sys = py.import("sys").expect("import sys");
     let path_any = sys.getattr("path").expect("sys.path");
     let path_list = path_any.cast::<PyList>().expect("sys.path list");
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let py_ver = py.version_info();
     let venv_unix = repo_root.join(".venv/lib").join(format!(
         "python{}.{}/site-packages",
@@ -32,7 +32,7 @@ fn ensure_repo_python_paths<'py>(py: Python<'py>) -> Bound<'py, PyModule> {
     if venv_unix.is_dir() {
         let _ = path_list.insert(0, venv_unix.to_string_lossy().as_ref());
     }
-    let src_py = repo_root.join("src/py");
+    let src_py = repo_root.join("python");
     if src_py.is_dir() {
         let _ = path_list.insert(0, src_py.to_string_lossy().as_ref());
     }

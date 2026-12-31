@@ -139,7 +139,7 @@ def _command(port: int, topology: str, workers: int, module: str) -> list[str]:
 
 
 def _environment(app_dir: Path) -> dict[str, str]:
-    repo_root = Path(__file__).resolve().parents[5]
+    repo_root = Path(__file__).resolve().parents[3]
     try:
         binary_path = find_server_binary()
     except SystemExit:
@@ -152,7 +152,7 @@ def _environment(app_dir: Path) -> dict[str, str]:
     env.pop("VERTEBRA_OFFLOAD_CONFIG", None)
     vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
     env["PYTHONPATH"] = os.pathsep.join(
-        [str(app_dir), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
+        [str(app_dir), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "python")]
     )
     return env
 
@@ -183,7 +183,7 @@ def server(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFact
     port = _reserve_ephemeral_port()
     proc = subprocess.Popen(
         _command(port, topology, workers, module),
-        cwd=str(Path(__file__).resolve().parents[5]),
+        cwd=str(Path(__file__).resolve().parents[3]),
         env=_environment(app_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -358,7 +358,7 @@ def test_embedded_multi_process_refuses_realtime_mounts(tmp_path: Path) -> None:
     _write_app(tmp_path, module)
     proc = subprocess.run(
         _command(_reserve_ephemeral_port(), "embedded", 2, module),
-        cwd=str(Path(__file__).resolve().parents[5]),
+        cwd=str(Path(__file__).resolve().parents[3]),
         env=_environment(tmp_path),
         capture_output=True,
         text=True,

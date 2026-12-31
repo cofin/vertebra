@@ -1056,7 +1056,7 @@ def test_dev_sets_vertebra_bot_loops_env(
 
 def test_worker_boot_never_imports_click_or_cli() -> None:
     """Importing worker and supervisor modules in a fresh interpreter imports neither click nor vertebra.cli."""
-    src_py = str(Path(__file__).resolve().parents[3])
+    src_py = str(Path(__file__).resolve().parents[3] / "python")
     env = {**os.environ, "PYTHONPATH": src_py}
     proc = subprocess.run(
         [

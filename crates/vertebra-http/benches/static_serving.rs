@@ -5,7 +5,7 @@
 //! worker, and reads every response body to its end.
 //!
 //! Run with:
-//!   cd src/rs && cargo bench --package vertebra-http --bench static_serving
+//!   cargo bench --package vertebra-http --bench static_serving
 
 use std::fs;
 use std::hint::black_box;

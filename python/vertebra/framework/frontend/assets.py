@@ -474,6 +474,6 @@ def _format_link_header(href: str, rel: str, as_kind: str, crossorigin: str | No
 def client_package_json_candidates() -> tuple[Path, ...]:
     """Return candidate paths to the ``@vertebra/client`` ``package.json`` manifest."""
     return (
-        Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json",
+        Path(__file__).resolve().parents[4] / "js" / "vertebra-client" / "package.json",
         Path(__file__).resolve().parents[2] / "server" / "_js" / "bundle" / "package.json",
     )

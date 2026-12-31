@@ -137,7 +137,7 @@ def build_ci_distributions(
         for pkg in packages:
             if pkg not in SDIST_VERIFIED_PACKAGES:
                 continue
-            crate_dir = resolved_root / "src" / "rs" / crate_dir_for_package(pkg)
+            crate_dir = resolved_root / "crates" / crate_dir_for_package(pkg)
             pkg_sdist_out = sdist_dir / pkg
             sdist_path = build_dist(resolved_root, crate_dir, pkg_sdist_out, kind="sdist")
             dest = sdist_dir / sdist_path.name
@@ -151,7 +151,7 @@ def stage_wheel_binaries(
     wheel_paths: "Sequence[Path]",
     package_dir: Path,
 ) -> list[Path]:
-    """Extract compiled native extensions and bundled server binary into ``src/py/vertebra``."""
+    """Extract compiled native extensions and bundled server binary into ``python/vertebra``."""
     package_dir.mkdir(parents=True, exist_ok=True)
     staged: list[Path] = []
     for wheel_path in wheel_paths:
@@ -191,13 +191,13 @@ def install_prebuilt_wheels(
     python_bin: Path | None = None,
     stage_editable: bool = True,
 ) -> list[Path]:
-    """Install selected prebuilt wheels into the active venv and expose live ``src/py/vertebra``.
+    """Install selected prebuilt wheels into the active venv and expose live ``python/vertebra``.
 
     When ``stage_editable`` is enabled, compiled native extensions and the bundled
-    server binary are extracted into ``src/py/vertebra``, the copied ``vertebra``
+    server binary are extracted into ``python/vertebra``, the copied ``vertebra``
     package directory is removed from the target environment's site-packages, and
     a ``_vertebra_editable.pth`` entry points imports (including spawned
-    subprocesses without ``PYTHONPATH``) directly at ``src/py``.
+    subprocesses without ``PYTHONPATH``) directly at ``python``.
     """
     resolved_root = repo_root.resolve()
     target_python = Path(python_bin if python_bin is not None else sys.executable).absolute()
@@ -232,7 +232,7 @@ def install_prebuilt_wheels(
             check=True,
         )
 
-    src_py = resolved_root / "src" / "py"
+    src_py = resolved_root / "python"
     if stage_editable:
         stage_wheel_binaries(wheel_paths, src_py / "vertebra")
     _sync_editable_pth(target_python, src_py, enabled=stage_editable)
@@ -394,7 +394,7 @@ def _maturin_build_command(
     if skip_auditwheel and sys.platform.startswith("linux"):
         cmd.extend(["--auditwheel", "skip"])
     if package != "core":
-        manifest = repo_root / "src" / "rs" / crate_dir_for_package(package) / "Cargo.toml"
+        manifest = repo_root / "crates" / crate_dir_for_package(package) / "Cargo.toml"
         cmd.extend(["--manifest-path", str(manifest)])
     if package == "mysql" and profile == "dev":
         cmd.extend(["--features", "test-server"])

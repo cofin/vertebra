@@ -1390,9 +1390,7 @@ def _verify_release_extensions(repo_root: Path, *, target_dir: Path | None = Non
     """Verify probed native extensions match their compiled release cdylibs."""
     env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
     effective_target_dir = (
-        target_dir
-        if target_dir is not None
-        else (Path(env_target) if env_target else repo_root / "src" / "rs" / "target")
+        target_dir if target_dir is not None else (Path(env_target) if env_target else repo_root / "target")
     )
     release_dir = effective_target_dir / "release"
     for module_name, lib_stem in _REQUIRED_RELEASE_EXTENSIONS:

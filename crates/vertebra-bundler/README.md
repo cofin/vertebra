@@ -107,6 +107,6 @@ vtb js test
 - [Documentation](https://cofin.github.io/vertebra/)
 - [Frontend and SSR guide](https://cofin.github.io/vertebra/usage/frontend-and-ssr/)
 - [Native bundler stub reference](https://cofin.github.io/vertebra/reference/native-stubs/bundler/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-bundler)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-bundler)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

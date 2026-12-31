@@ -313,7 +313,7 @@ def test_grpc_routes_protobuf_hint_pins_a2a_sdk_floor(monkeypatch: pytest.Monkey
         return original_import_optional(module_name)
 
     monkeypatch.setattr(module_loader, "import_optional", hide_module)
-    module_path = Path(__file__).resolve().parents[4] / "vertebra" / "agent" / "a2a" / "grpc_routes.py"
+    module_path = Path(__file__).resolve().parents[4] / "python" / "vertebra" / "agent" / "a2a" / "grpc_routes.py"
     spec = importlib.util.spec_from_file_location("_a2a_grpc_routes_probe", module_path)
     assert spec is not None and spec.loader is not None
     probe = importlib.util.module_from_spec(spec)
@@ -324,7 +324,7 @@ def test_grpc_routes_protobuf_hint_pins_a2a_sdk_floor(monkeypatch: pytest.Monkey
 
 def test_pyproject_pins_a2a_sdk_signing_floor() -> None:
     """``test-protocols`` requires ``a2a-sdk[signing]>=1.4.1`` without git pins."""
-    pyproject_path = Path(__file__).resolve().parents[6] / "pyproject.toml"
+    pyproject_path = Path(__file__).resolve().parents[4] / "pyproject.toml"
     with pyproject_path.open("rb") as handle:
         manifest = tomllib.load(handle)
     test_protocols = manifest["dependency-groups"]["test-protocols"]

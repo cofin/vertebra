@@ -33,67 +33,67 @@ verified:
     commit: 067fa901
 sources:
   - id: dev-cli
-    resource: repo:src/py/vertebra/cli/dev.py::hmr_base_url
+    resource: repo:python/vertebra/cli/dev.py::hmr_base_url
     title: Dev listener selection
   - id: dev-loop
-    resource: repo:src/py/vertebra/build/_orchestrator.py::BuildOrchestrator
+    resource: repo:python/vertebra/build/_orchestrator.py::BuildOrchestrator
     title: Watcher and notification loop
   - id: map-client
-    resource: repo:src/py/vertebra/build/import_map.py::ImportMapGenerator
+    resource: repo:python/vertebra/build/import_map.py::ImportMapGenerator
     title: Explicit import targets
   - id: src-vertebra-bundler-src-lib-rs
-    resource: repo:src/rs/vertebra-bundler/src/lib.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/lib.rs)"
+    resource: repo:crates/vertebra-bundler/src/lib.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/lib.rs)"
   - id: src-vertebra-bundler-src-bundler-rs
-    resource: repo:src/rs/vertebra-bundler/src/bundler.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/bundler.rs)"
+    resource: repo:crates/vertebra-bundler/src/bundler.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/bundler.rs)"
   - id: src-vertebra-bundler-src-config-rs
-    resource: repo:src/rs/vertebra-bundler/src/config.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/config.rs)"
+    resource: repo:crates/vertebra-bundler/src/config.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/config.rs)"
   - id: src-vertebra-bundler-src-css-rs
-    resource: repo:src/rs/vertebra-bundler/src/css.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/css.rs)"
+    resource: repo:crates/vertebra-bundler/src/css.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/css.rs)"
   - id: src-vertebra-bundler-src-hmr-rs
-    resource: repo:src/rs/vertebra-bundler/src/hmr.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/hmr.rs)"
+    resource: repo:crates/vertebra-bundler/src/hmr.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/hmr.rs)"
   - id: src-vertebra-bundler-src-linker-rs
-    resource: repo:src/rs/vertebra-bundler/src/linker/mod.rs
+    resource: repo:crates/vertebra-bundler/src/linker/mod.rs
     title: "Single-pass Oxc linker with oxc_ast_visit and incremental line offsets"
   - id: src-vertebra-bundler-src-ssr-rs
-    resource: repo:src/rs/vertebra-bundler/src/ssr.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/ssr.rs)"
+    resource: repo:crates/vertebra-bundler/src/ssr.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/ssr.rs)"
   - id: src-vertebra-bundler-src-declarations-rs
-    resource: repo:src/rs/vertebra-bundler/src/declarations.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/declarations.rs)"
+    resource: repo:crates/vertebra-bundler/src/declarations.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/declarations.rs)"
   - id: src-vertebra-bundler-src-errors-rs
-    resource: repo:src/rs/vertebra-bundler/src/errors.rs
-    title: "Rust implementation module (src/rs/vertebra-bundler/src/errors.rs)"
+    resource: repo:crates/vertebra-bundler/src/errors.rs
+    title: "Rust implementation module (crates/vertebra-bundler/src/errors.rs)"
   - id: src-bundler-pyi
-    resource: repo:src/py/vertebra/build/_native.pyi
-    title: "Python implementation module (src/py/vertebra/build/_native.pyi)"
+    resource: repo:python/vertebra/build/_native.pyi
+    title: "Python implementation module (python/vertebra/build/_native.pyi)"
   - id: src-build-orchestrator-py
-    resource: repo:src/py/vertebra/build/_orchestrator.py
-    title: "Python implementation module (src/py/vertebra/build/_orchestrator.py)"
+    resource: repo:python/vertebra/build/_orchestrator.py
+    title: "Python implementation module (python/vertebra/build/_orchestrator.py)"
   - id: src-build-config-py
-    resource: repo:src/py/vertebra/build/config.py
-    title: "Python implementation module (src/py/vertebra/build/config.py)"
+    resource: repo:python/vertebra/build/config.py
+    title: "Python implementation module (python/vertebra/build/config.py)"
   - id: src-build-vite-py
-    resource: repo:src/py/vertebra/build/_orchestrator.py::DevServerProcess
-    title: "Vite dev server fallback and one-shot build (src/py/vertebra/build/_orchestrator.py)"
+    resource: repo:python/vertebra/build/_orchestrator.py::DevServerProcess
+    title: "Vite dev server fallback and one-shot build (python/vertebra/build/_orchestrator.py)"
   - id: src-build-import-map-py
-    resource: repo:src/py/vertebra/build/import_map.py
-    title: "Python implementation module (src/py/vertebra/build/import_map.py)"
+    resource: repo:python/vertebra/build/import_map.py
+    title: "Python implementation module (python/vertebra/build/import_map.py)"
   - id: src-framework-ssr-init-py
-    resource: repo:src/py/vertebra/framework/frontend/ssr/__init__.py
-    title: "Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py)"
+    resource: repo:python/vertebra/framework/frontend/ssr/__init__.py
+    title: "Python implementation module (python/vertebra/framework/frontend/ssr/__init__.py)"
   - id: src-framework-vite-py
-    resource: repo:src/py/vertebra/framework/frontend/vite.py
+    resource: repo:python/vertebra/framework/frontend/vite.py
     title: "Framework-neutral Vite asset manifest, HMR tags, and @vertebra/client alias helpers"
   - id: src-litestar-vite-plugin-py
-    resource: repo:src/py/vertebra/extensions/litestar/vite.py
+    resource: repo:python/vertebra/extensions/litestar/vite.py
     title: "Litestar BundlerVitePlugin integration exposing client_aliases"
   - id: src-ts-vite-index-ts
-    resource: repo:src/ts/vertebra-client/src/vite/index.ts
+    resource: repo:js/vertebra-client/src/vite/index.ts
     title: "Vite plugin fetching /__vertebra/manifest.json and polling /__vertebra/types/version"
 ---
 
@@ -107,13 +107,13 @@ sources:
 - `vtb dev` passes the HTTP listener’s `hmr_base_url` to `BuildOrchestrator`. After generation, `HmrNotifier` signals that listener and the connected browser receives the update [^dev-cli][^dev-loop].
 <!-- truth: end -->
 
-[`vertebra-bundler`](../../../../../src/rs/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../src/py/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `TypeDeclarationGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/build/_native.pyi`](../../../../../src/py/vertebra/build/_native.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra.build._native` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
+[`vertebra-bundler`](../../../../../crates/vertebra-bundler/src/lib.rs)[^src-vertebra-bundler-src-lib-rs] builds the `_bundler` PyO3 module (`crate-type = ["cdylib", "rlib"]`, `#[pymodule(gil_used = false)]`, module constant `GIL_USED = False`), re-exported publicly through the lazy [`vertebra.build`](../../../../../python/vertebra/build/_bundler.py) facade (`Bundler`, `BundleConfig`, `BundleDevConfig`, `BundleResult`, `BundleOutput`, `SourceWatcher`, `TypeDeclarationGenerator`, `minify_css`). The module also exports `precompress_assets`. [`vertebra/build/_native.pyi`](../../../../../python/vertebra/build/_native.pyi)[^src-bundler-pyi] declares the matching stub types alongside `SSRPool`, `SSRResult`, and `GIL_USED`. When `vertebra.build._native` is unavailable, `BuildOrchestrator._run_bundler` catches `ImportError` (`MissingDependencyError` from `ensure_module`) and delegates to Vite.
 
 ## Single-pass Oxc transform & linking (`bundler.rs`, `linker/mod.rs`, `config.rs`)
 
 `Bundler(config=None, *, dev_config=None)` (or `Bundler.from_config(config, *, dev_config=None)`) caches normalized build configurations at construction time, exposes `.config`/`.dev_config` getters and context-manager teardown (`__enter__`/`__exit__` calling `stop_dev()`), and runs `build(config=None)` with the GIL released (`py.detach`):
 
-1. Parse with `oxc_parser` in a single pass, collect imports/exports through `oxc_ast_visit` (`resolver/scanner.rs`), and track source positions with incremental line offsets in [`linker/mod.rs`](../../../../../src/rs/vertebra-bundler/src/linker/mod.rs)[^src-vertebra-bundler-src-linker-rs].
+1. Parse with `oxc_parser` in a single pass, collect imports/exports through `oxc_ast_visit` (`resolver/scanner.rs`), and track source positions with incremental line offsets in [`linker/mod.rs`](../../../../../crates/vertebra-bundler/src/linker/mod.rs)[^src-vertebra-bundler-src-linker-rs].
 2. Build scoping with `oxc_semantic::SemanticBuilder`, strip TypeScript/JSX with `oxc_transformer`, and emit with `oxc_codegen` (`CodegenOptions { minify, .. }`).
 3. Write `<outdir>/<entry_stem>.js` and return `BundleResult { outputs: [BundleOutput], duration_ms, warnings }`.
 
@@ -136,7 +136,7 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 - **Cache**: always on, guarded by `std::sync::RwLock` for concurrent read hits across free-threaded callers. Entries compare full `(component, page_json)` key equality alongside the pool `generation` and fixed 60 s TTL (`cache_len` exposes the entry count).
 - **Reload**: `invalidate()` re-reads the bundle with the GIL detached, increments `generation`, and clears the cache; stale slots rebuild on next checkout. `shutdown()` clears slots and cache.
 
-`SSRPool.render(component, page_json)` releases the GIL and returns `SSRResult(head, body)`. [`SyncEmbeddedSSRClient` and `AsyncEmbeddedSSRClient`](../../../../../src/py/vertebra/framework/frontend/ssr/__init__.py)[^src-framework-ssr-init-py] wrap `SSRPool` directly, while `SSRFrame.encode` and `SSRFrame.decode` handle 4-byte big-endian length-prefixed JSON framing for sidecar IPC.
+`SSRPool.render(component, page_json)` releases the GIL and returns `SSRResult(head, body)`. [`SyncEmbeddedSSRClient` and `AsyncEmbeddedSSRClient`](../../../../../python/vertebra/framework/frontend/ssr/__init__.py)[^src-framework-ssr-init-py] wrap `SSRPool` directly, while `SSRFrame.encode` and `SSRFrame.decode` handle 4-byte big-endian length-prefixed JSON framing for sidecar IPC.
 
 ## Declarations and CSS minification (`declarations.rs`, `css.rs`)
 
@@ -147,11 +147,11 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 
 `precompress_assets(root, paths, *, min_size=1024, threads=None)` writes zstd (level 19), brotli (quality 11, window 22), and gzip (level 9, zero mtime, no file name) siblings for the listed relative paths with the GIL released, on scoped worker threads, largest file first. It returns the sorted relative paths it wrote. Each sibling is the source file name with `.zst`, `.br`, or `.gz` appended, the name `resolve_precompressed_sidecar` in `vertebra-http/src/assets/mod.rs` builds for `Accept-Encoding`. Files that are not regular, smaller than `min_size`, or outside the compressible extensions (`js`, `mjs`, `cjs`, `css`, `html`, `htm`, `json`, `map`, `svg`, `txt`, `xml`, `wasm`, `webmanifest`, `ttf`, `otf`, `eot`) are skipped; an existing sibling is never overwritten, and an output that is not smaller than its source is not written. Unsafe paths fail before any write.
 
-[`export_static_spa`](../../../../../src/py/vertebra/build/spa.py) calls it after copying `public/` and before writing the ownership manifest, for every staged file except `manifest.json`, when `BuildConfig.precompress` (`precompress` under `[tool.vertebra]`, default `true`) is set and the export is not a development export. The siblings are listed in the ownership manifest like any other output.
+[`export_static_spa`](../../../../../python/vertebra/build/spa.py) calls it after copying `public/` and before writing the ownership manifest, for every staged file except `manifest.json`, when `BuildConfig.precompress` (`precompress` under `[tool.vertebra]`, default `true`) is set and the export is not a development export. The siblings are listed in the ownership manifest like any other output.
 
 ## Build orchestration (`build/_orchestrator.py`, `build/import_map.py`)
 
-[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../src/py/vertebra/build/config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `codegen-targets=("zod",)` (accepting `zod`, `valibot`, `openapi`, `protobuf`, or `[]`), `app`, `precompress=True`, and `js.{dependencies,dev-dependencies}`.
+[`BuildOrchestrator(project_dir, config=None, *, app_path=None, hmr_base_url=None)`](../../../../../python/vertebra/build/_orchestrator.py)[^src-build-orchestrator-py] loads [`BuildConfig`](../../../../../python/vertebra/build/config.py)[^src-build-config-py] from `[tool.vertebra]` (or `[tool.vtb]`) in `pyproject.toml`: `entry`, `outdir="dist"`, `bundler="native"`, `dev-port`, `codegen=False`, `codegen-output=".vertebra/generated"`, `codegen-targets=("zod",)` (accepting `zod`, `valibot`, `openapi`, `protobuf`, or `[]`), `app`, `precompress=True`, and `js.{dependencies,dev-dependencies}`.
 
 | Method | Callers | Stages |
 | --- | --- | --- |
@@ -161,12 +161,12 @@ The Python class (`SourceWatcherHandle`, exported as `SourceWatcher`) takes `(wa
 
 1. **Codegen**: `import_app(app)`, `RouteCollector().collect(app)`, then delegate artifact emission to `CodegenPlugin(CodegenConfig.from_targets(resolved_targets, output_dir=out)).emit_all(routes, output_dir=out)` (writing `types.d.ts`, `routes.ts`, `manifest.json`, and each enabled schema target among `schemas.zod.ts`, `schemas.valibot.ts`, `openapi.json`, and `service.proto`) plus `litestar-vite.json` / `asyncapi.json` when an app plugin or state value exposes `export_vite_metadata` / `export_asyncapi_schema`. Skipped with a warning when `app` is unset. See [Codegen & Inertia](codegen-and-inertia.md).
 2. `ImportMapGenerator` maps each subpath to its entry file. `@vertebra/client/react` resolves to `/__vertebra/client/react/index.js`, so relative imports such as `../chunk-*.js` resolve beside the other shared chunks at `/__vertebra/client/` [^map-client].
-3. **Bundler**: `BuildOrchestrator._run_native` resolves the extension via `ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")` (`ImportError` triggers `_run_vite`). Production passes `BundleConfig(entry, outdir, minify=True, sourcemap=True)`; dev uses `BundleDevConfig(entry, watch_dirs=[<project>/src], hmr_port=<port>)` and `start_dev`. Isolated frontend dev (`frontend_prefix` set) copies the SDK client once per session into `.vertebra/dev-sdk/client` and runs `export_static_spa(..., development=True, sdk_client=...)` on each change, which bundles without minification, skips precompression, and reuses that copy. When `bundler != "native"` or `_bundler` is unavailable, it falls back to Vite: [`DevServerProcess`](../../../../../src/py/vertebra/build/_orchestrator.py)[^src-build-vite-py] (`vite --port` or `npx vite --port`, sets `VERTEBRA_VITE_PROXY`) in dev, `run_vite_build` (`vite build`) in production.
+3. **Bundler**: `BuildOrchestrator._run_native` resolves the extension via `ensure_module("vertebra.build._native", package="vertebra-core[bundler]", extra="bundler")` (`ImportError` triggers `_run_vite`). Production passes `BundleConfig(entry, outdir, minify=True, sourcemap=True)`; dev uses `BundleDevConfig(entry, watch_dirs=[<project>/src], hmr_port=<port>)` and `start_dev`. Isolated frontend dev (`frontend_prefix` set) copies the SDK client once per session into `.vertebra/dev-sdk/client` and runs `export_static_spa(..., development=True, sdk_client=...)` on each change, which bundles without minification, skips precompression, and reuses that copy. When `bundler != "native"` or `_bundler` is unavailable, it falls back to Vite: [`DevServerProcess`](../../../../../python/vertebra/build/_orchestrator.py)[^src-build-vite-py] (`vite --port` or `npx vite --port`, sets `VERTEBRA_VITE_PROXY`) in dev, `run_vite_build` (`vite build`) in production.
 
 ## Vite Virtual Module & Full `@vertebra/client/*` Aliases
 
-- **Virtual route manifest (`vite/index.ts`)**: [`vitePlugin`](../../../../../src/ts/vertebra-client/src/vite/index.ts)[^src-ts-vite-index-ts] resolves `virtual:vertebra-types` (configurable via `virtualModuleName`), fetches `${serverUrl}/__vertebra/manifest.json` during `load`, normalizes `manifest.routes` entries to `{ method, path }` (defaulting `method` to `"GET"` and mapping `entry.route` to `path`) and `manifest.websocketRoutes` entries to `{ method: "WS", path }`, and emits frozen runtime JS exports (`export const routes = Object.freeze(...); export const websocketRoutes = Object.freeze(...);`, or `EMPTY_MANIFEST_MODULE` on fetch failure). In `configureServer` with `hmr=true`, it polls `/__vertebra/types/version` every second (and immediately in `handleHotUpdate` on `.py` changes) to invalidate the virtual module and send custom HMR event `"vertebra:types-update"`.
-- **Vite `@vertebra/client/*` aliases (`framework/frontend/vite.py`, `extensions/litestar/vite.py`)**: [`get_vertebra_client_vite_aliases()`](../../../../../src/py/vertebra/framework/frontend/vite.py)[^src-framework-vite-py] maps `@vertebra/client` and every `@vertebra/client/<subpath>` entry from `load_client_subpaths()` to its compiled `dist/` file (or `src/` entry in source checkouts without `dist/`). [`create_vite_plugin(..., include_client_alias=True)`](../../../../../src/py/vertebra/extensions/litestar/vite.py)[^src-litestar-vite-plugin-py] instantiates the slotted `BundlerVitePlugin(VitePlugin)` subclass (`__slots__ = ("client_aliases",)`), attaching those full alias mappings to `plugin.client_aliases` when `include_client_alias` is `True` (or `{}` when `False`).
+- **Virtual route manifest (`vite/index.ts`)**: [`vitePlugin`](../../../../../js/vertebra-client/src/vite/index.ts)[^src-ts-vite-index-ts] resolves `virtual:vertebra-types` (configurable via `virtualModuleName`), fetches `${serverUrl}/__vertebra/manifest.json` during `load`, normalizes `manifest.routes` entries to `{ method, path }` (defaulting `method` to `"GET"` and mapping `entry.route` to `path`) and `manifest.websocketRoutes` entries to `{ method: "WS", path }`, and emits frozen runtime JS exports (`export const routes = Object.freeze(...); export const websocketRoutes = Object.freeze(...);`, or `EMPTY_MANIFEST_MODULE` on fetch failure). In `configureServer` with `hmr=true`, it polls `/__vertebra/types/version` every second (and immediately in `handleHotUpdate` on `.py` changes) to invalidate the virtual module and send custom HMR event `"vertebra:types-update"`.
+- **Vite `@vertebra/client/*` aliases (`framework/frontend/vite.py`, `extensions/litestar/vite.py`)**: [`get_vertebra_client_vite_aliases()`](../../../../../python/vertebra/framework/frontend/vite.py)[^src-framework-vite-py] maps `@vertebra/client` and every `@vertebra/client/<subpath>` entry from `load_client_subpaths()` to its compiled `dist/` file (or `src/` entry in source checkouts without `dist/`). [`create_vite_plugin(..., include_client_alias=True)`](../../../../../python/vertebra/extensions/litestar/vite.py)[^src-litestar-vite-plugin-py] instantiates the slotted `BundlerVitePlugin(VitePlugin)` subclass (`__slots__ = ("client_aliases",)`), attaching those full alias mappings to `plugin.client_aliases` when `include_client_alias` is `True` (or `{}` when `False`).
 
 Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundler-src-config-rs], [^src-vertebra-bundler-src-hmr-rs], [^src-vertebra-bundler-src-ssr-rs], [^src-vertebra-bundler-src-errors-rs].
 
@@ -174,24 +174,24 @@ Provenance sources: [^src-vertebra-bundler-src-bundler-rs], [^src-vertebra-bundl
 
 `CrossOriginIsolationPolicy` scopes HTML and worker headers, private assets and shared prefixes. The Vite development proxy accepts a configured loopback upstream and applies the same policy after registered API routes. Native development and release deliver hashed WASM and match compressed variants to their original MIME. [Frontend guide](../../../../../docs/usage/frontend-and-ssr.md)
 
-[^src-vertebra-bundler-src-lib-rs]: `src/rs/vertebra-bundler/src/lib.rs` — Rust implementation module (src/rs/vertebra-bundler/src/lib.rs).
-[^src-vertebra-bundler-src-bundler-rs]: `src/rs/vertebra-bundler/src/bundler.rs` — Rust implementation module (src/rs/vertebra-bundler/src/bundler.rs).
-[^src-vertebra-bundler-src-config-rs]: `src/rs/vertebra-bundler/src/config.rs` — Rust implementation module (src/rs/vertebra-bundler/src/config.rs).
-[^src-vertebra-bundler-src-css-rs]: `src/rs/vertebra-bundler/src/css.rs` — Rust implementation module (src/rs/vertebra-bundler/src/css.rs).
-[^src-vertebra-bundler-src-hmr-rs]: `src/rs/vertebra-bundler/src/hmr.rs` — Rust implementation module (src/rs/vertebra-bundler/src/hmr.rs).
-[^src-vertebra-bundler-src-linker-rs]: `src/rs/vertebra-bundler/src/linker/mod.rs` — Single-pass Oxc linker with `oxc_ast_visit` and incremental line offsets.
-[^src-vertebra-bundler-src-ssr-rs]: `src/rs/vertebra-bundler/src/ssr.rs` — Rust implementation module (src/rs/vertebra-bundler/src/ssr.rs).
-[^src-vertebra-bundler-src-declarations-rs]: `src/rs/vertebra-bundler/src/declarations.rs` — Rust implementation module (src/rs/vertebra-bundler/src/declarations.rs).
-[^src-vertebra-bundler-src-errors-rs]: `src/rs/vertebra-bundler/src/errors.rs` — Rust implementation module (src/rs/vertebra-bundler/src/errors.rs).
-[^src-bundler-pyi]: `src/py/vertebra/build/_native.pyi` — Python implementation module (src/py/vertebra/build/_native.pyi).
-[^src-build-orchestrator-py]: `src/py/vertebra/build/_orchestrator.py` — Python implementation module (src/py/vertebra/build/_orchestrator.py).
-[^src-build-config-py]: `src/py/vertebra/build/config.py` — Python implementation module (src/py/vertebra/build/config.py).
-[^src-build-vite-py]: `src/py/vertebra/build/_orchestrator.py::DevServerProcess` — Vite dev server fallback and `run_vite_build`.
-[^src-build-import-map-py]: `src/py/vertebra/build/import_map.py` — Python implementation module (src/py/vertebra/build/import_map.py).
-[^src-framework-ssr-init-py]: `src/py/vertebra/framework/frontend/ssr/__init__.py` — Python implementation module (src/py/vertebra/framework/frontend/ssr/__init__.py).
-[^src-framework-vite-py]: `src/py/vertebra/framework/frontend/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
-[^src-litestar-vite-plugin-py]: `src/py/vertebra/extensions/litestar/vite.py` — Litestar `BundlerVitePlugin` integration exposing `client_aliases`.
-[^src-ts-vite-index-ts]: `src/ts/vertebra-client/src/vite/index.ts` — Vite plugin fetching `/__vertebra/manifest.json` and polling `/__vertebra/types/version`.
-[^dev-cli]: `src/py/vertebra/cli/dev.py::hmr_base_url` — Dev listener selection.
-[^dev-loop]: `src/py/vertebra/build/_orchestrator.py::BuildOrchestrator` — Watcher and notification loop.
-[^map-client]: `src/py/vertebra/build/import_map.py::ImportMapGenerator` — Explicit import targets.
+[^src-vertebra-bundler-src-lib-rs]: `crates/vertebra-bundler/src/lib.rs` — Rust implementation module (crates/vertebra-bundler/src/lib.rs).
+[^src-vertebra-bundler-src-bundler-rs]: `crates/vertebra-bundler/src/bundler.rs` — Rust implementation module (crates/vertebra-bundler/src/bundler.rs).
+[^src-vertebra-bundler-src-config-rs]: `crates/vertebra-bundler/src/config.rs` — Rust implementation module (crates/vertebra-bundler/src/config.rs).
+[^src-vertebra-bundler-src-css-rs]: `crates/vertebra-bundler/src/css.rs` — Rust implementation module (crates/vertebra-bundler/src/css.rs).
+[^src-vertebra-bundler-src-hmr-rs]: `crates/vertebra-bundler/src/hmr.rs` — Rust implementation module (crates/vertebra-bundler/src/hmr.rs).
+[^src-vertebra-bundler-src-linker-rs]: `crates/vertebra-bundler/src/linker/mod.rs` — Single-pass Oxc linker with `oxc_ast_visit` and incremental line offsets.
+[^src-vertebra-bundler-src-ssr-rs]: `crates/vertebra-bundler/src/ssr.rs` — Rust implementation module (crates/vertebra-bundler/src/ssr.rs).
+[^src-vertebra-bundler-src-declarations-rs]: `crates/vertebra-bundler/src/declarations.rs` — Rust implementation module (crates/vertebra-bundler/src/declarations.rs).
+[^src-vertebra-bundler-src-errors-rs]: `crates/vertebra-bundler/src/errors.rs` — Rust implementation module (crates/vertebra-bundler/src/errors.rs).
+[^src-bundler-pyi]: `python/vertebra/build/_native.pyi` — Python implementation module (python/vertebra/build/_native.pyi).
+[^src-build-orchestrator-py]: `python/vertebra/build/_orchestrator.py` — Python implementation module (python/vertebra/build/_orchestrator.py).
+[^src-build-config-py]: `python/vertebra/build/config.py` — Python implementation module (python/vertebra/build/config.py).
+[^src-build-vite-py]: `python/vertebra/build/_orchestrator.py::DevServerProcess` — Vite dev server fallback and `run_vite_build`.
+[^src-build-import-map-py]: `python/vertebra/build/import_map.py` — Python implementation module (python/vertebra/build/import_map.py).
+[^src-framework-ssr-init-py]: `python/vertebra/framework/frontend/ssr/__init__.py` — Python implementation module (python/vertebra/framework/frontend/ssr/__init__.py).
+[^src-framework-vite-py]: `python/vertebra/framework/frontend/vite.py` — Framework-neutral Vite asset manifest, HMR tags, and `@vertebra/client` alias helpers.
+[^src-litestar-vite-plugin-py]: `python/vertebra/extensions/litestar/vite.py` — Litestar `BundlerVitePlugin` integration exposing `client_aliases`.
+[^src-ts-vite-index-ts]: `js/vertebra-client/src/vite/index.ts` — Vite plugin fetching `/__vertebra/manifest.json` and polling `/__vertebra/types/version`.
+[^dev-cli]: `python/vertebra/cli/dev.py::hmr_base_url` — Dev listener selection.
+[^dev-loop]: `python/vertebra/build/_orchestrator.py::BuildOrchestrator` — Watcher and notification loop.
+[^map-client]: `python/vertebra/build/import_map.py::ImportMapGenerator` — Explicit import targets.

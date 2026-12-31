@@ -43,8 +43,8 @@ class AlertEvent(msgspec.Struct, frozen=True, gc=False):
 
 
 def _find_tsc_bin() -> Path | None:
-    repo_root = Path(__file__).resolve().parents[6]
-    tsc_bin = repo_root / "src" / "ts" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
+    repo_root = Path(__file__).resolve().parents[4]
+    tsc_bin = repo_root / "js" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
     return tsc_bin if tsc_bin.exists() else None
 
 
@@ -273,7 +273,7 @@ def test_render_channels_ts_escaped_refs_recursion_allof_directions_and_paths(tm
 
     tsc_bin = _find_tsc_bin()
     if tsc_bin is None:
-        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+        pytest.skip("Requires local tsc in js/vertebra-client/node_modules")
     consumer = tmp_path / "consumer.ts"
     consumer.write_text(
         textwrap.dedent(
@@ -473,7 +473,7 @@ def test_asyncapi_31_draft07_boolean_multiformat_reply_and_fragment_refs(tmp_pat
 
     tsc_bin = _find_tsc_bin()
     if tsc_bin is None:
-        pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+        pytest.skip("Requires local tsc in js/vertebra-client/node_modules")
     channels_file = tmp_path / "channels.ts"
     channels_file.write_text(ts_code, encoding="utf-8")
     consumer = tmp_path / "consumer.ts"

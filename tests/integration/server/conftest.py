@@ -182,7 +182,7 @@ def launch_vertebra_server(
     Yields:
         The address and topology of the healthy server.
     """
-    repo_root = Path(__file__).resolve().parents[5]
+    repo_root = Path(__file__).resolve().parents[3]
     try:
         binary_path = find_server_binary()
     except SystemExit:
@@ -198,7 +198,7 @@ def launch_vertebra_server(
     EmbeddedPythonRuntime.detect().apply(env)
     env["VERTEBRA_SHM_PROFILE"] = "compact"
     vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
-    py_paths = [str(app_dir), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
+    py_paths = [str(app_dir), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "python")]
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
     if extra_env:
         env.update(extra_env)
@@ -276,7 +276,7 @@ def spawn_vtb_run(
     Returns:
         The running ``vtb run`` process; ``stdout.log`` and ``stderr.log`` in ``tmp_path`` receive its output.
     """
-    repo_root = Path(__file__).resolve().parents[5]
+    repo_root = Path(__file__).resolve().parents[3]
     try:
         binary_path = find_server_binary()
     except SystemExit:
@@ -290,7 +290,7 @@ def spawn_vtb_run(
     EmbeddedPythonRuntime.detect().apply(env)
     env["VERTEBRA_SHM_PROFILE"] = "compact"
     vtb_pkg_root = str(Path(_vtb_cli.__file__).resolve().parents[2])
-    py_paths = [str(tmp_path), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "src" / "py")]
+    py_paths = [str(tmp_path), vtb_pkg_root, *(p for p in sys.path if p), str(repo_root / "python")]
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
     env.update(extra_env)
 

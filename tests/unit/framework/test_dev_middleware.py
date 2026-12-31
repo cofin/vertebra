@@ -232,7 +232,7 @@ async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monke
 
 
 def test_client_src_resolves_to_repo_ts_package_src() -> None:
-    """_CLIENT_SRC resolves to <repo_root>/src/ts/vertebra-client/src after moving dev.py into frontend/."""
-    expected = (Path(__file__).resolve().parents[5] / "src" / "ts" / "vertebra-client" / "src").resolve()
+    """_CLIENT_SRC resolves to <repo_root>/js/vertebra-client/src after moving dev.py into frontend/."""
+    expected = (Path(__file__).resolve().parents[3] / "js" / "vertebra-client" / "src").resolve()
     assert expected == _CLIENT_SRC
     assert _CLIENT_SRC.is_dir()

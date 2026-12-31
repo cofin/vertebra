@@ -162,7 +162,7 @@ def _vertebra_run(
 def _ft_server_binary() -> str:
     """Return path to the free-threaded-linked vertebra-server binary."""
     repo = Path(__file__).resolve().parents[2]
-    return str(repo / "src" / "rs" / "target-ft" / "release" / "vertebra-server")
+    return str(repo / "target-ft" / "release" / "vertebra-server")
 
 
 def _ft_env() -> dict[str, str]:
@@ -184,7 +184,7 @@ def _ft_env() -> dict[str, str]:
         return {}
     lib_dir = (Path(py_path).parent / ".." / "lib").resolve()
     repo = Path(__file__).resolve().parents[2]
-    src_py = repo / "src" / "py"
+    src_py = repo / "python"
     venv_ft = repo / ".venv-ft"
 
     site_packages = ""

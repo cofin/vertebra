@@ -1,6 +1,6 @@
 ---
 name: typescript-client-reviewer
-description: Reviews TypeScript client SDK, Biome linting, tsup builds, framework adapters, bundler integration, and Inertia/SSR/WebMCP interfaces in src/ts/vertebra-client.
+description: Reviews TypeScript client SDK, Biome linting, tsup builds, framework adapters, bundler integration, and Inertia/SSR/WebMCP interfaces in js/vertebra-client.
 model: inherit
 readonly: true
 mainAgent: false
@@ -59,9 +59,9 @@ You are a read-only reviewer for `typescript-client`. You report findings; you n
 # Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
-- `cd src/ts/vertebra-client && bunx biome check .`
-- `cd src/ts/vertebra-client && bun run test`
-- `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-bundler`
+- `cd js/vertebra-client && bunx biome check .`
+- `cd js/vertebra-client && bun run test`
+- `cargo check --manifest-path Cargo.toml -p vertebra-bundler`
 - `uv run --no-sync python -m tools.scripts.review_setup route`
 - `uv run --no-sync python -m tools.scripts.review_setup ledger`
 

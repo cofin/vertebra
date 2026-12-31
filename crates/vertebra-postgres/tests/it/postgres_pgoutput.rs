@@ -53,7 +53,7 @@ fn import_postgres_types<'py>(py: Python<'py>) -> Option<Bound<'py, PyModule>> {
         if venv_unix.is_dir() {
             let _ = path_list.insert(0, venv_unix.to_string_lossy().as_ref());
         }
-        let src_py = repo_root.join("src/py");
+        let src_py = repo_root.join("python");
         if src_py.is_dir() {
             let _ = path_list.insert(0, src_py.to_string_lossy().as_ref());
         }

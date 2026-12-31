@@ -163,6 +163,6 @@ asyncio.run(main())
 
 - [Documentation](https://cofin.github.io/vertebra/)
 - [Databases guide](https://cofin.github.io/vertebra/usage/databases/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-sybase)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-sybase)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

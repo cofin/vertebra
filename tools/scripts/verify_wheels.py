@@ -129,7 +129,7 @@ _POSTGRES_CLASSES_LITERAL = ", ".join(repr(name) for name in POSTGRES_EXPORTED_C
 def _companion_paths(package: CompanionPackage) -> tuple[str, str, str, str]:
     """Derive ``(crate_dir, module_name, stub_entry, binary_prefix)`` from crate manifests."""
     crate_name = crate_dir_for_package(package)
-    crate_dir = f"src/rs/{crate_name}"
+    crate_dir = f"crates/{crate_name}"
     module_name = extension_module_name(_REPO_ROOT / crate_dir / "Cargo.toml")
     return (
         crate_dir,
@@ -178,7 +178,7 @@ def _standalone_spec(
 ) -> StandaloneWheelSpec:
     """Build a ``StandaloneWheelSpec`` whose paths come from ``pyproject.toml``."""
     crate_name = crate_dir_for_package(package)
-    crate_dir = f"src/rs/{crate_name}"
+    crate_dir = f"crates/{crate_name}"
     module_name = extension_module_name(_REPO_ROOT / crate_dir / "Cargo.toml")
     return StandaloneWheelSpec(
         package=package,
@@ -747,7 +747,7 @@ def verify_server_package(
         if resolved_server is None:
             resolved_server = build_dist(
                 repo_root,
-                repo_root / "src" / "rs" / "vertebra-http",
+                repo_root / "crates" / "vertebra-http",
                 out_dir / "server",
                 kind="wheel",
             )
@@ -781,7 +781,7 @@ def verify_companion_package(
             if resolved_server is None:
                 resolved_server = build_dist(
                     repo_root,
-                    repo_root / "src" / "rs" / "vertebra-http",
+                    repo_root / "crates" / "vertebra-http",
                     out_dir / "server",
                     kind="wheel",
                 )

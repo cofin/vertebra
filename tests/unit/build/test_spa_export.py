@@ -846,7 +846,7 @@ def test_static_cli_polyglot_src_js_layout_resolves_frontend_packages_for_projec
 [tool.vertebra]
 frontend_root = "src/js"
 entry = "src/main.ts"
-outdir = "src/py/app/static/dist"
+outdir = "python/app/static/dist"
 precompress = false
 
 [[tool.vertebra.entries]]

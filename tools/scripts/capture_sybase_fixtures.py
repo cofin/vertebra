@@ -472,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=Path("src/rs/vertebra-sybase/tests/fixtures"),
+        default=Path("crates/vertebra-sybase/tests/fixtures"),
         help="Destination directory for captured .bin fixture files.",
     )
     parser.add_argument(

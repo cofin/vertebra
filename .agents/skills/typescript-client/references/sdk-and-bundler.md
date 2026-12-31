@@ -31,7 +31,7 @@
 | `@vertebra/client/agent/workflow` | `src/agent/workflow.ts` | `WorkflowLiveSubscriber` and workflow live-state payload types |
 | `@vertebra/client/acp` | `src/acp.ts` | `ACPClient` protocol v1 client and reverse-RPC session updates |
 
-## Native Wheel Distribution (`src/py/vertebra/server/_js/bundle/`)
+## Native Wheel Distribution (`python/vertebra/server/_js/bundle/`)
 
-- `@vertebra/client` is distributed inside the `vertebra-server` Python wheel under `src/py/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `src/py/vertebra/framework/frontend/dev.py`.
+- `@vertebra/client` is distributed inside the `vertebra-server` Python wheel under `python/vertebra/server/_js/bundle/` and served over HTTP (`/__vertebra/client/*`) by `python/vertebra/framework/frontend/dev.py`.
 - `bun scripts/sync-bundle.mjs` (invoked after `tsup` and `tsc --emitDeclarationOnly`) and `ImportMapGenerator.sync_wheel_client` sync all subpath entry points and `.d.ts` declaration files on build, and projects manage JS dependencies via `[tool.vertebra.js]` in `pyproject.toml` (`vtb js install` generating `.vertebra/import_map.json`).

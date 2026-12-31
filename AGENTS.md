@@ -34,8 +34,8 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
 make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, bun install/build, make dev
 make dev         # Build non-extension Rust crates and install debug vertebra-server + 17 PyO3 extensions (vertebra._vertebra, vertebra.build._native, vertebra.storage._native, and 14 vertebra.db.adapters.<engine>._native)
-make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (conftest.py, src/py/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
-make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (conftest.py, src/py/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
+make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (conftest.py, python/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
+make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (conftest.py, python/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
 make review-check # Validate agentic review setup, skills, and manifests
 make review-route # Route changed files to owning review areas and shards (BASE=origin/main)
 flow okf validate --strict --json # Validate OKF v0.3 bundle schemas, frontmatter, repo: citations, and relative links
@@ -61,7 +61,7 @@ make build       # Release build: TS client, non-extension Rust crates, release 
 make build-pgo   # Two-phase Rust PGO instrumentation and profile-use build (or PROFDATA=<path>)
 make bench       # make build, then tools.benchmarks (TARGETS=vtb, SCENARIOS=default by default)
 make bench-all   # make build, then tools.benchmarks across all targets and full scenarios
-make bench-ft    # Build .venv-ft + src/rs/target-ft and benchmark free-threaded Python (FT_PYTHON=3.15t fallback 3.14t)
+make bench-ft    # Build .venv-ft + target-ft and benchmark free-threaded Python (FT_PYTHON=3.15t fallback 3.14t)
 make bench-report # Show latest benchmark report (make bench-diff compares latest run vs previous)
 make rs-bench    # Run Rust Criterion microbenchmarks across vertebra-core, vertebra-http, and vertebra-postgres
 make bench-micro # Run Python microbenchmarks across hot-path primitives and warm import times

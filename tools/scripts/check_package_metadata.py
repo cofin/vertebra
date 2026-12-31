@@ -13,12 +13,12 @@ def iter_package_pyprojects(repo_root: Path) -> list[Path]:
     """Return the root ``pyproject.toml`` and every native extension ``pyproject.toml``.
 
     Args:
-        repo_root: Repository root containing ``pyproject.toml`` and ``src/rs``.
+        repo_root: Repository root containing ``pyproject.toml`` and ``crates``.
 
     Returns:
         Sorted list of package manifest paths, root first.
     """
-    return [repo_root / "pyproject.toml", *sorted((repo_root / "src" / "rs").glob("vertebra-*/pyproject.toml"))]
+    return [repo_root / "pyproject.toml", *sorted((repo_root / "crates").glob("vertebra-*/pyproject.toml"))]
 
 
 def find_metadata_problems(pyproject_path: Path) -> list[str]:
@@ -75,7 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root containing pyproject.toml and src/rs",
+        help="Repository root containing pyproject.toml and crates",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     repo_root = args.repo_root.resolve()

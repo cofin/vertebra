@@ -34,7 +34,7 @@ from vertebra.cli.build import build as build_command
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.serializers import decode_json
 
-_REPO_ROOT = Path(__file__).resolve().parents[6]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _payload_tree(root: Path, files: dict[str, bytes]) -> Path:
@@ -1573,7 +1573,7 @@ def test_standalone_and_onefile_launch_bundled_server_for_app_asgi_and_wsgi(
         encoding="utf-8",
     )
 
-    repo_py = str(_REPO_ROOT / "src" / "py")
+    repo_py = str(_REPO_ROOT / "python")
     marker_file = tmp_path / "launched_server.json"
     shebang = chr(35) + f"!{sys.executable}\n"
     fake_server = tmp_path / "vertebra-server"
@@ -1655,7 +1655,7 @@ def test_standalone_missing_server_binary_reports_error(tmp_path: Path) -> None:
     target = BuildTarget.resolve("linux-x86_64", python_version="3.15")
     StandaloneBuilder(project_dir=project_dir, target=target, entrypoint="app:app").build(no_bin_dist)
     missing_env = dict(os.environ)
-    missing_env["PYTHONPATH"] = str(_REPO_ROOT / "src" / "py")
+    missing_env["PYTHONPATH"] = str(_REPO_ROOT / "python")
     missing_env["VERTEBRA_SERVER_BINARY"] = str(tmp_path / "does-not-exist-vertebra-server")
     missing_proc = subprocess.run(
         [sys.executable, str(no_bin_dist / "__main__.py")],
@@ -2137,8 +2137,8 @@ def test_standalone_builder_build_and_sidecar_validation(tmp_path: Path, monkeyp
         StandaloneBuilder(tmp_path / "missing", target).build(tmp_path / "out")
 
     fake_repo = tmp_path / "repo"
-    (fake_repo / "src/rs/vertebra-core").mkdir(parents=True)
-    (fake_repo / "src/py/vertebra").mkdir(parents=True)
+    (fake_repo / "crates/vertebra-core").mkdir(parents=True)
+    (fake_repo / "python/vertebra").mkdir(parents=True)
     with pytest.raises(ValueError, match="Refusing to bundle Vertebra"):
         StandaloneBuilder(fake_repo, target, include_agent_skills=True).build(tmp_path / "out_repo")
 

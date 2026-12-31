@@ -48,9 +48,9 @@ You are a write-enabled specialist executing fixes and implementations in `pyo3-
 
 # Verification
 
-1. Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py -p vertebra-bundler -p vertebra-storage -p vertebra-mysql -p vertebra-bigquery -p vertebra-databricks -p vertebra-db2 -p vertebra-mongodb -p vertebra-mssql -p vertebra-spanner -p vertebra-duckdb -p vertebra-oracle -p vertebra-postgres -p vertebra-sqlite -p vertebra-sybase -p vertebra-redis -p vertebra-valkey`.
+1. Run `cargo test --manifest-path Cargo.toml -p vertebra-py -p vertebra-bundler -p vertebra-storage -p vertebra-mysql -p vertebra-bigquery -p vertebra-databricks -p vertebra-db2 -p vertebra-mongodb -p vertebra-mssql -p vertebra-spanner -p vertebra-duckdb -p vertebra-oracle -p vertebra-postgres -p vertebra-sqlite -p vertebra-sybase -p vertebra-redis -p vertebra-valkey`.
 2. Run `make dev && make stubtest`.
-3. Run `uv run --no-sync mypy src/py/vertebra`.
+3. Run `uv run --no-sync mypy python/vertebra`.
 
 # Output Contract
 

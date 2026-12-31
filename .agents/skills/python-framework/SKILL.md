@@ -1,21 +1,21 @@
 ---
 name: python-framework
-description: Use when implementing or refactoring Python framework routing, controllers, procedures, DI, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, or serializers under src/py/vertebra. Don't use for Rust crates or reviews (use review-python-framework).
+description: Use when implementing or refactoring Python framework routing, controllers, procedures, DI, server runners, Litestar/Starlette/FastAPI/Flask/Django extensions, msgspec schemas, or serializers under python/vertebra. Don't use for Rust crates or reviews (use review-python-framework).
 ---
 
 <!-- truth: start -->
-- **Zero Inline `#` Comments**: Never write inline `#` comments in Python files (`src/py/`, `tools/`, `examples/`); place all explanations in Google-style docstrings (`PY-02`).
+- **Zero Inline `#` Comments**: Never write inline `#` comments in Python files (`python/`, `tools/`, `examples/`); place all explanations in Google-style docstrings (`PY-02`).
 - **Value Objects**: All config, metadata, and wire frame types use `msgspec.Struct(..., frozen=True)` (`PY-04`). Keep GC enabled unless immutable primitive fields rule out cycles.
 - **Centralized JSON**: Route all JSON and arena encoding/decoding through `vertebra.utils.serializers` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `encode_json_into_arena`, `encode_msgpack_into_arena`, `format_json`, `decode_json`) (`PY-05`).
 - **Imports & Lazy Loading**: Place grouped imports at module top-level, import shared types/structs/exceptions from `vertebra.typing` (never `vertebra._typing`), use `vertebra.utils.module_loader` (`import_optional`, `ensure_module`), and expose heavy package exports via PEP 810 `__lazy_modules__` and PEP 562 `__getattr__` (`PY-01`, `PY-06`, `PY-08`).
 - **Domain Naming & Layout**: Name classes after their domain role without `Vertebra*` or `Native*` prefixes (`PY-07`) and order class members as class attributes -> `__init__` -> `@property` -> public methods -> private `_` methods (`PY-01`).
 - **CLI Surface (`PY-15`)**: Reuse top-level `vtb` verbs (`run`, `dev`, `build`, `doctor`, `routes`, `schema`, `shell`, `convert`) via flags instead of adding duplicate commands, single-command subgroups, or framework-named groups.
-- **Verify**: `uv run --no-sync ruff check src/py/ tools/ && uv run --no-sync mypy src/py/vertebra tools/`
+- **Verify**: `uv run --no-sync ruff check python/ tools/ && uv run --no-sync mypy python/vertebra tools/`
 <!-- truth: end -->
 
 # Python Framework & Extensions (`python-framework`)
 
-Implementation guide for the `vertebra` Python package (`src/py/vertebra/`, distributed on PyPI as `vertebra-core`), including `Vertebra`, `Controller`/`Router`/`Route`/`Procedure`, hierarchical dependency injection (`Provide`, `Inject`, `Container`), server runners, and framework extensions (`litestar`, `starlette`, `fastapi`, `flask`, `django`, `sqlspec`, `alchemy`, `sqlalchemy`, `apex`, `grpc`).
+Implementation guide for the `vertebra` Python package (`python/vertebra/`, distributed on PyPI as `vertebra-core`), including `Vertebra`, `Controller`/`Router`/`Route`/`Procedure`, hierarchical dependency injection (`Provide`, `Inject`, `Container`), server runners, and framework extensions (`litestar`, `starlette`, `fastapi`, `flask`, `django`, `sqlspec`, `alchemy`, `sqlalchemy`, `apex`, `grpc`).
 
 ## Architecture & Domain References
 
@@ -51,7 +51,7 @@ Implementation guide for the `vertebra` Python package (`src/py/vertebra/`, dist
 ## Verification
 
 ```bash
-uv run --no-sync ruff check src/py/ tools/
-uv run --no-sync mypy src/py/vertebra tools/
-GOOGLE_API_USE_CLIENT_CERTIFICATE=false uv run --no-sync pytest src/py/tests/unit -q
+uv run --no-sync ruff check python/ tools/
+uv run --no-sync mypy python/vertebra tools/
+GOOGLE_API_USE_CLIENT_CERTIFICATE=false uv run --no-sync pytest tests/unit -q
 ```

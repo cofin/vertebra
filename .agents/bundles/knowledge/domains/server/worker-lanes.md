@@ -24,35 +24,35 @@ verified:
     commit: 067fa901
 sources:
   - id: src-server-lanes-py
-    resource: repo:src/py/vertebra/server/lanes.py
-    title: "Python implementation module (src/py/vertebra/server/lanes.py)"
+    resource: repo:python/vertebra/server/lanes.py
+    title: "Python implementation module (python/vertebra/server/lanes.py)"
   - id: src-cli-workers-py
-    resource: repo:src/py/vertebra/cli/workers.py
-    title: "Python implementation module (src/py/vertebra/cli/workers.py)"
+    resource: repo:python/vertebra/cli/workers.py
+    title: "Python implementation module (python/vertebra/cli/workers.py)"
   - id: src-cli-run-py
-    resource: repo:src/py/vertebra/cli/run.py
-    title: "Python implementation module (src/py/vertebra/cli/run.py)"
+    resource: repo:python/vertebra/cli/run.py
+    title: "Python implementation module (python/vertebra/cli/run.py)"
   - id: src-cli-dev-py
-    resource: repo:src/py/vertebra/cli/dev.py
-    title: "Python implementation module (src/py/vertebra/cli/dev.py)"
+    resource: repo:python/vertebra/cli/dev.py
+    title: "Python implementation module (python/vertebra/cli/dev.py)"
 ---
 
 # Multi-Lane Worker Runner
 
 <!-- truth: start -->
-- **Canonical Server Module (`vertebra.server.lanes`)**: [`LaneConfig`](../../../../../src/py/vertebra/server/lanes.py)[^src-server-lanes-py], [`LaneMetrics`](../../../../../src/py/vertebra/server/lanes.py), and [`WorkerRunner`](../../../../../src/py/vertebra/server/lanes.py) live in `vertebra.server.lanes` alongside `QUEUE_SERVICE_STATE_KEY` (`"vertebra_queue_service"`), `parse_lanes`, `parse_lane_concurrency`, and `run_oneshot` (`vertebra.cli.workers` exports `execute_worker_cli`, `run_workers`, `workers`).
+- **Canonical Server Module (`vertebra.server.lanes`)**: [`LaneConfig`](../../../../../python/vertebra/server/lanes.py)[^src-server-lanes-py], [`LaneMetrics`](../../../../../python/vertebra/server/lanes.py), and [`WorkerRunner`](../../../../../python/vertebra/server/lanes.py) live in `vertebra.server.lanes` alongside `QUEUE_SERVICE_STATE_KEY` (`"vertebra_queue_service"`), `parse_lanes`, `parse_lane_concurrency`, and `run_oneshot` (`vertebra.cli.workers` exports `execute_worker_cli`, `run_workers`, `workers`).
 - **Co-Located, Worker-Only & Oneshot Execution**: `vtb run` and `vtb dev` support `--with-workers / --no-workers`, `--queues`, `--lane-concurrency` (e.g. `high=16,default=8,embeddings=2`), and `[tool.vertebra.workers]` in `pyproject.toml` to co-locate `WorkerRunner` inside the server lifecycle; `vtb run --worker-only` runs lanes with `HealthProbeServer` only, while `vtb run --oneshot-job <job> --payload <json>` executes standalone jobs.
 <!-- truth: end -->
 
-[`vertebra.server.lanes`](../../../../../src/py/vertebra/server/lanes.py) defines [`LaneConfig`](../../../../../src/py/vertebra/server/lanes.py), [`LaneMetrics`](../../../../../src/py/vertebra/server/lanes.py), and [`WorkerRunner`](../../../../../src/py/vertebra/server/lanes.py), which [`vertebra.cli.workers`](../../../../../src/py/vertebra/cli/workers.py)[^src-cli-workers-py] drives for admission-controlled background queues (`asyncio.Semaphore` isolation), co-located HTTP worker execution, `--worker-only` probe deployments, and oneshot job execution.
+[`vertebra.server.lanes`](../../../../../python/vertebra/server/lanes.py) defines [`LaneConfig`](../../../../../python/vertebra/server/lanes.py), [`LaneMetrics`](../../../../../python/vertebra/server/lanes.py), and [`WorkerRunner`](../../../../../python/vertebra/server/lanes.py), which [`vertebra.cli.workers`](../../../../../python/vertebra/cli/workers.py)[^src-cli-workers-py] drives for admission-controlled background queues (`asyncio.Semaphore` isolation), co-located HTTP worker execution, `--worker-only` probe deployments, and oneshot job execution.
 
 ## 1. Domain Types (`server/lanes.py`)
 
 | Symbol | Source | Responsibility |
 |---|---|---|
-| [`LaneConfig`](../../../../../src/py/vertebra/server/lanes.py) | `vertebra.server.lanes` | Frozen `msgspec.Struct(gc=False, kw_only=True)` defining a queue lane's `queue_name`, `concurrency: int = 10`, `drain_timeout_s: float = 30.0`, and `lane_kind: TaskLane = "io"`. |
-| [`LaneMetrics`](../../../../../src/py/vertebra/server/lanes.py) | `vertebra.server.lanes` | Frozen `msgspec.Struct(gc=False, kw_only=True)` tracking per-lane `in_flight`, `processed_total`, `failed_total`, and `dlq_total`. |
-| [`WorkerRunner`](../../../../../src/py/vertebra/server/lanes.py) | `vertebra.server.lanes` | Manages per-lane `asyncio.Semaphore` pools, structured task names (`vertebra.worker.runner`, `vertebra.worker.lane.{lane}.{seq}`, `vertebra.worker.heartbeat.{lane}`, `vertebra.worker.shutdown`), visibility lease heartbeats (`heartbeat_interval_seconds=10.0`), stale-lease reaping (`reap_interval_seconds=60.0`), optional `CronScheduler` ticks, scoped DI `Container`, OTel `SpanExporter` spans, and in-flight tracking (`submit`, `process_once`, `run`, `stop`, `parse_lanes`, `parse_lane_concurrency`, `resolve_job`, `resolve_queue_service`, `run_oneshot`). |
+| [`LaneConfig`](../../../../../python/vertebra/server/lanes.py) | `vertebra.server.lanes` | Frozen `msgspec.Struct(gc=False, kw_only=True)` defining a queue lane's `queue_name`, `concurrency: int = 10`, `drain_timeout_s: float = 30.0`, and `lane_kind: TaskLane = "io"`. |
+| [`LaneMetrics`](../../../../../python/vertebra/server/lanes.py) | `vertebra.server.lanes` | Frozen `msgspec.Struct(gc=False, kw_only=True)` tracking per-lane `in_flight`, `processed_total`, `failed_total`, and `dlq_total`. |
+| [`WorkerRunner`](../../../../../python/vertebra/server/lanes.py) | `vertebra.server.lanes` | Manages per-lane `asyncio.Semaphore` pools, structured task names (`vertebra.worker.runner`, `vertebra.worker.lane.{lane}.{seq}`, `vertebra.worker.heartbeat.{lane}`, `vertebra.worker.shutdown`), visibility lease heartbeats (`heartbeat_interval_seconds=10.0`), stale-lease reaping (`reap_interval_seconds=60.0`), optional `CronScheduler` ticks, scoped DI `Container`, OTel `SpanExporter` spans, and in-flight tracking (`submit`, `process_once`, `run`, `stop`, `parse_lanes`, `parse_lane_concurrency`, `resolve_job`, `resolve_queue_service`, `run_oneshot`). |
 
 ## 2. Admission Control, Draining & Oneshot Execution
 
@@ -63,11 +63,11 @@ sources:
 
 ## 3. CLI Integration (`cli/workers.py`)
 
-- **[`execute_worker_cli`](../../../../../src/py/vertebra/cli/workers.py)** (invoked by `vtb run APP --worker-only` and `vtb run APP --oneshot-job <job>`): Sets `LITESTAR_APP` and `VERTEBRA_APP`, imports `APP` via `import_app`, enters lifespan via `enter_app_server_lifespan` (and non-`App` async `app.lifespan()` when callable), resolves `queue_service = WorkerRunner.resolve_queue_service(app)`, attaches `WorkerRunner`, `LameDuckController`, `ZPagesRegistry` (registering `"worker"` loop for `/taskz` and optional `VERTEBRA_LOOP_TELEMETRY` sampling), and optional `HealthProbeServer` (`health_probe=(host, port)` for `vtb run --worker-only`) to `app.state`, runs `await runner.run(install_signal_handlers=True)` continuously when `run_until_stopped=oneshot_job is None`, drains via `runner.stop()` on shutdown, and executes `--oneshot-job` tasks through `WorkerRunner.run_oneshot`.
+- **[`execute_worker_cli`](../../../../../python/vertebra/cli/workers.py)** (invoked by `vtb run APP --worker-only` and `vtb run APP --oneshot-job <job>`): Sets `LITESTAR_APP` and `VERTEBRA_APP`, imports `APP` via `import_app`, enters lifespan via `enter_app_server_lifespan` (and non-`App` async `app.lifespan()` when callable), resolves `queue_service = WorkerRunner.resolve_queue_service(app)`, attaches `WorkerRunner`, `LameDuckController`, `ZPagesRegistry` (registering `"worker"` loop for `/taskz` and optional `VERTEBRA_LOOP_TELEMETRY` sampling), and optional `HealthProbeServer` (`health_probe=(host, port)` for `vtb run --worker-only`) to `app.state`, runs `await runner.run(install_signal_handlers=True)` continuously when `run_until_stopped=oneshot_job is None`, drains via `runner.stop()` on shutdown, and executes `--oneshot-job` tasks through `WorkerRunner.run_oneshot`.
 
 Provenance sources: [^src-cli-run-py], [^src-cli-dev-py].
 
-[^src-server-lanes-py]: `src/py/vertebra/server/lanes.py` — Python implementation module (src/py/vertebra/server/lanes.py).
-[^src-cli-workers-py]: `src/py/vertebra/cli/workers.py` — Python implementation module (src/py/vertebra/cli/workers.py).
-[^src-cli-run-py]: `src/py/vertebra/cli/run.py` — Python implementation module (src/py/vertebra/cli/run.py).
-[^src-cli-dev-py]: `src/py/vertebra/cli/dev.py` — Python implementation module (src/py/vertebra/cli/dev.py).
+[^src-server-lanes-py]: `python/vertebra/server/lanes.py` — Python implementation module (python/vertebra/server/lanes.py).
+[^src-cli-workers-py]: `python/vertebra/cli/workers.py` — Python implementation module (python/vertebra/cli/workers.py).
+[^src-cli-run-py]: `python/vertebra/cli/run.py` — Python implementation module (python/vertebra/cli/run.py).
+[^src-cli-dev-py]: `python/vertebra/cli/dev.py` — Python implementation module (python/vertebra/cli/dev.py).

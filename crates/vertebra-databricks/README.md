@@ -143,6 +143,6 @@ Use `DatabricksAsyncConfig` with the same parameters for asynchronous SQLSpec se
 - [Documentation](https://cofin.github.io/vertebra/)
 - [Databases guide](https://cofin.github.io/vertebra/usage/databases/)
 - [SQLSpec and SQLAlchemy guide](https://cofin.github.io/vertebra/usage/extensions/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-databricks)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-databricks)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

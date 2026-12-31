@@ -4,18 +4,18 @@ description: Use when implementing or debugging HTTP/1.1, HTTP/2, HTTP/3, or gRP
 ---
 
 <!-- truth: start -->
-- **Crate**: `src/rs/vertebra-http` (`main.rs`, `server.rs`, `response/`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets/`, `payload.rs`; re-exports `router` and `multipart` from `vertebra-core`).
+- **Crate**: `crates/vertebra-http` (`main.rs`, `server.rs`, `response/`, `batcher.rs`, `dispatcher/{mod,bridge,shm,shm_reader,streams}.rs`, `http3.rs`, `grpc.rs`, `sse.rs`, `pubsub.rs`, `ws_mount.rs`, `cors.rs`, `compression.rs`, `assets/`, `payload.rs`; re-exports `router` and `multipart` from `vertebra-core`).
 - **Stream Delivery**: `ResponseStreamRegistry` (`dispatcher/streams.rs`) unifies progressive `PendingResponse::streaming` backpressure across `BridgeCorrelation` (`deliver_blocking`) and `shm_reader::drain_worker` (`deliver`).
 - **Payload Bounds**: Enforce `payload_limits`, `multipart_limits`, and `max_grpc_message_size` via `collect_bounded_body` before buffering into memory or SHM (`HTTP-01`).
 - **Backpressure**: `BackpressureController` sheds excess load with `503 Service Unavailable` and `Retry-After`; priority routes bypass admission shedding (`HTTP-02`).
 - **Protocol Framing**: Prior-knowledge h2c matches the exact 24-byte preface; gRPC validates the 5-byte length-prefixed header and `application/grpc` content type (`HTTP-04`, `HTTP-05`).
 - **Router Parity**: `normalize_typed_path` and FNV-1a `handler_id` match Python route table compilation across all 7 HTTP methods (`HTTP-10`).
-- **Verify**: `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression`
+- **Verify**: `cargo test --manifest-path Cargo.toml -p vertebra-http --features tls,http3,compression`
 <!-- truth: end -->
 
 # HTTP Ingress & Protocol Dispatch (`http-ingress`)
 
-Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::handle_with_peer_shard` pipeline, `RouteTable`, `RequestBatcher`, `ShmDispatcher`, offload modules, and realtime streams in `src/rs/vertebra-http`.
+Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::handle_with_peer_shard` pipeline, `RouteTable`, `RequestBatcher`, `ShmDispatcher`, offload modules, and realtime streams in `crates/vertebra-http`.
 
 ## Architecture & Domain References
 
@@ -35,7 +35,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
 
 2. **Header Sanitization & Security (`HTTP-06`, `HTTP-07`)**:
    - Strip untrusted inbound proxy identity headers (`x-goog-iap-jwt-assertion` and `x-forwarded-client-cert` via `apply_ingress_proxy_headers` when the peer IP is outside `TrustedProxyConfig.trusted_cidrs`) before injecting verified mTLS (`tls.rs` `WebPkiClientVerifier` + `extract_client_identity_from_der`) or proxy auth metadata.
-   - Native HS256 JWT validation (`JWTGuard`) lives in `src/rs/vertebra-py/src/telemetry.rs` rather than `vertebra-http`; enforce constant-time token comparisons (`profile.rs`) and header redaction (`access_log.rs`) in ingress.
+   - Native HS256 JWT validation (`JWTGuard`) lives in `crates/vertebra-py/src/telemetry.rs` rather than `vertebra-http`; enforce constant-time token comparisons (`profile.rs`) and header redaction (`access_log.rs`) in ingress.
 
 3. **Radix Router & Offload Paths (`HTTP-08`, `HTTP-10`)**:
    - Keep `RouteTable` (`vertebra-core/src/router.rs`) path normalization (`normalize_typed_path`) and FNV-1a handler hashes identical between Rust and Python (`vertebra.framework.routing.router`).
@@ -48,7 +48,7 @@ Implementation guide for the Rust Hyper/Tokio/Quinn ingress engine, `response::h
 ## Verification
 
 ```bash
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression
-cargo clippy --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings
-cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --all-targets --features tls,compression
+cargo test --manifest-path Cargo.toml -p vertebra-http --features tls,http3,compression
+cargo clippy --manifest-path Cargo.toml -p vertebra-http --all-targets --features tls,http3,compression -- -D warnings
+cargo check --manifest-path Cargo.toml -p vertebra-http --all-targets --features tls,compression
 ```

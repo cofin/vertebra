@@ -21,55 +21,55 @@ tags:
 - limitations
 sources:
 - id: vtb-dispatch
-  resource: repo:src/py/vertebra/server/dispatch/batch.py::dispatch_batch
+  resource: repo:python/vertebra/server/dispatch/batch.py::dispatch_batch
   title: Native batch dispatch and exception policy routing
 - id: vtb-handler-spec
-  resource: repo:src/py/vertebra/server/dispatch/handlers.py::compile_handler_table
+  resource: repo:python/vertebra/server/dispatch/handlers.py::compile_handler_table
   title: Handler spec compilation and pre-merged route exception contexts
 - id: vtb-guards
-  resource: repo:src/py/vertebra/server/dispatch/guards.py::GuardPlan
+  resource: repo:python/vertebra/server/dispatch/guards.py::GuardPlan
   title: Precompiled guard plans and security context resolution
 - id: vtb-responses
-  resource: repo:src/py/vertebra/server/responses/coercion.py::await_async_item
+  resource: repo:python/vertebra/server/responses/coercion.py::await_async_item
   title: Async response completion and before_send predicate
 - id: vtb-worker
-  resource: repo:src/py/vertebra/server/worker/runner.py::Worker._process_native_batch
+  resource: repo:python/vertebra/server/worker/runner.py::Worker._process_native_batch
   title: Worker native batch loop and exception context wiring
 - id: vtb-dispatch-tests
-  resource: repo:src/py/tests/unit/server/test_dispatch.py
+  resource: repo:tests/unit/server/test_dispatch.py
   title: Guard binding and dispatch exception handling tests
 - id: vtb-http-tls
-  resource: repo:src/rs/vertebra-http/src/tls.rs
+  resource: repo:crates/vertebra-http/src/tls.rs
   title: RFC 7239 Forwarded parsing and CompiledProxyHeaders.identity_trusted isolation
 - id: vtb-http-config
-  resource: repo:src/rs/vertebra-http/src/config/mod.rs
+  resource: repo:crates/vertebra-http/src/config/mod.rs
   title: CompiledAllowedHosts optional port matching and proxy header configuration
 - id: vtb-http-access-log
-  resource: repo:src/rs/vertebra-http/src/access_log.rs
+  resource: repo:crates/vertebra-http/src/access_log.rs
   title: Default obfuscate_cookies set including CSRF, session binding, and inertia flash
 - id: vtb-py-response
-  resource: repo:src/rs/vertebra-py/src/response.rs
+  resource: repo:crates/vertebra-py/src/response.rs
   title: RFC 9110 tchar and CTL-free header validation in set_header and append_header
 - id: vtb-security-guards
-  resource: repo:src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan
+  resource: repo:python/vertebra/framework/security/guards.py::compile_callable_guard_plan
   title: Guard parameter annotation and positional binding compilation
 - id: vtb-cli-workers
-  resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
+  resource: repo:python/vertebra/cli/workers.py::execute_worker_cli
   title: Worker CLI import, lifespan, and startup error handling
 - id: vtb-cli-banner
-  resource: repo:src/py/vertebra/cli/banner.py::inspect_app_summary
+  resource: repo:python/vertebra/cli/banner.py::inspect_app_summary
   title: Startup banner route count and plugin inspection
 - id: vtb-middleware-builtin
-  resource: repo:src/py/vertebra/framework/middleware/builtin.py
+  resource: repo:python/vertebra/framework/middleware/builtin.py
   title: Python Forwarded trust boundary, AllowedHostsMiddleware port matching, and RequestLoggingMiddleware
 - id: vtb-dispatch-exceptions
-  resource: repo:src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer
+  resource: repo:python/vertebra/server/dispatch/exceptions.py::prepare_response_coercer
   title: Pre-bound response coercer validation and weak-identity arity caches
 - id: vtb-weak-cache
-  resource: repo:src/py/vertebra/utils/weak_cache.py::WeakIdentityCache
+  resource: repo:python/vertebra/utils/weak_cache.py::WeakIdentityCache
   title: Cycle-free re-entrant WeakIdentityCache and callable_cache_target
 - id: vtb-telemetry-logging-setup
-  resource: repo:src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env
+  resource: repo:python/vertebra/telemetry/logging_setup.py::configure_logging_from_env
   title: Zero-dependency root logging setup (auto, plain, json, pretty)
 ---
 
@@ -112,14 +112,14 @@ sources:
 - The `Tty` format renders control characters in `method` and `path` as `\xNN` escapes. The token formats (`Common`, `Combined`, `Custom`) write those fields as received.
 - The `stderr` terminal detection in `ServerConfig::from_env` is covered only through `apply_access_log_env` with injected flags. No test runs the server under a real terminal.
 - `vertebra-http` has no `gcp` feature. Package-scoped commands must use `--features tls,http3,compression`; `gcp` works only with `--workspace`.
-- Enabling the `tracing-subscriber` `json` feature adds `tracing-serde` to `src/rs/Cargo.lock`.
+- Enabling the `tracing-subscriber` `json` feature adds `tracing-serde` to `Cargo.lock`.
 
 ## PyO3 unhandled exception logging (`vertebra-py`)
 
 - `log_app_exception` puts `protocol`, `method`, `path`, and `request_id` on the `vertebra.server` record through `extra`. `path` is the full request path from the batch snapshot: no query string, mount prefix and `root_path` not stripped.
 - Native handlers given 3-tuple `(request_id, coro, status)` items without a `Request` log `request_id` only (`method=None`, `path=None`). 4-tuple items `(request_id, coro, status, req)` propagate `method`, `path`, and `request_id` through `ProtocolFinalizer::Native`, `ProtocolFinalizer::StreamDone`, `ResponseStream`, and `try_submit_native_special`.
 - `ProtocolFinalizer::into_stream_done` consumes `self` by value (`clippy::wrong_self_convention`) to transfer `error_meta` without cloning. `try_submit_native_special`'s `AfterSubmit` arm accepts `error_meta: Option<(&str, &str)>`, though inline `AfterSubmit` with `Some((method, path))` is verified by code inspection while Rust unit tests pass `None` and suspended `AfterSubmit` is covered via `ProtocolFinalizer::Native::on_return`.
-- Rebuilding `_vertebra` after Rust edits requires `uv run --no-sync maturin develop --uv` (using root `pyproject.toml`) rather than `-m src/rs/vertebra-py/Cargo.toml`, which installs a separate `vertebra_py` wheel outside `src/py/vertebra/`.
+- Rebuilding `_vertebra` after Rust edits requires `uv run --no-sync maturin develop --uv` (using root `pyproject.toml`) rather than `-m crates/vertebra-py/Cargo.toml`, which installs a separate `vertebra_py` wheel outside `python/vertebra/`.
 - The WSGI response-submit failure in `wsgi/pool.rs` logs `request_id` only, and no test covers it. The sync-raising ASGI/RSGI call paths remain untested.
 - `execute_single_wsgi_item` takes one extra `Arc::clone` of the batch snapshot per request so the error arm can read method and path. That is a refcount increment, not an allocation.
 - A logging failure inside `log_app_exception` is swallowed.
@@ -136,7 +136,7 @@ sources:
 ## Rust `vertebra-server` tracing, embedded logging, and exit `78` (`vertebra-http/src/main.rs`)
 
 - The default filter is `vertebra_server={lvl},vertebra_http={lvl},vertebra_core={lvl},hyper=warn,h2=warn,quinn=warn,rustls=warn,warn`. Without the `vertebra_server` directive the binary's own records (`vertebra-server starting`) fall to the trailing `warn`. `_vertebra` (`vertebra-py`) and the database crates still sit at `warn` unless `RUST_LOG` names them.
-- `find_server_binary` returns `src/py/vertebra/bin/vertebra-server` before any `target/` build, and `make dev` does not refresh that git-ignored copy. A stale copy that lacks newer `_vertebra` symbols fails live-server tests at import; set `VERTEBRA_SERVER_BINARY` to the `target/debug` build or remove the stale file.
+- `find_server_binary` returns `python/vertebra/bin/vertebra-server` before any `target/` build, and `make dev` does not refresh that git-ignored copy. A stale copy that lacks newer `_vertebra` symbols fails live-server tests at import; set `VERTEBRA_SERVER_BINARY` to the `target/debug` build or remove the stale file.
 - `cargo clippy -p vertebra-http --features tls,http3,compression,gcp` fails: `vertebra-http` has no `gcp` feature. Package-scoped Clippy must use `--features tls,http3,compression`.
 - Exit `78` covers an app import or attribute failure, an embedded worker `WorkerStartupError`, and an SHM worker startup failure. Other embedded worker errors still exit `1` with the Rust `Error: ...` line. Errors raised while `spawn_python_workers` prepares the app (for example `init_transport`) also exit `1`.
 - `Topology::Embedded` with `workers > 1` runs `EmbeddedSupervisor`; whether the parent exits `78` when its children do is not changed or tested here.
@@ -146,7 +146,7 @@ sources:
 
 ## Proxy headers, streaming middleware, and header validation
 
-- RFC 7239 `Forwarded` trust-boundary walks isolate client-supplied values outside trusted CIDRs in both [`tls.rs`](../../../../../src/rs/vertebra-http/src/tls.rs)[^vtb-http-tls] and [`builtin.py`](../../../../../src/py/vertebra/framework/middleware/builtin.py)[^vtb-middleware-builtin]. `CompiledProxyHeaders.identity_trusted` is configured separately from forwarding `trusted_hosts` so proxy identity headers are accepted only from explicitly trusted identity proxies [^vtb-http-tls] [^vtb-http-config].
+- RFC 7239 `Forwarded` trust-boundary walks isolate client-supplied values outside trusted CIDRs in both [`tls.rs`](../../../../../crates/vertebra-http/src/tls.rs)[^vtb-http-tls] and [`builtin.py`](../../../../../python/vertebra/framework/middleware/builtin.py)[^vtb-middleware-builtin]. `CompiledProxyHeaders.identity_trusted` is configured separately from forwarding `trusted_hosts` so proxy identity headers are accepted only from explicitly trusted identity proxies [^vtb-http-tls] [^vtb-http-config].
 - `CompiledAllowedHosts` and `AllowedHostsMiddleware` accept optional `:port` suffixes on configured host patterns [^vtb-http-config] [^vtb-middleware-builtin].
 - Default `obfuscate_cookies` redaction covers `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash` in both Rust access logging and Python `RequestLoggingConfig` [^vtb-http-access-log].
 - Streaming responses, `TopicSubscription`, `GrpcResponseStream`, and async `StreamingStorageResponse` pass through app and route middleware (including `BackgroundResponse` unwrapping) without collapsing into unary buffers [^vtb-responses] [^vtb-handler-spec] [^vtb-dispatch].
@@ -157,20 +157,20 @@ sources:
 - `execute_worker_cli` returns `EXIT_STARTUP_FAILURE` (`78`) on `import_app` exceptions, pre-entry `enter_app_server_lifespan` failures, and post-entry `(WorkerStartupError, ImproperConfigurationError)` errors [^vtb-cli-workers]. Invalid `WorkerRunner.parse_lanes` inputs (`ValueError`) and other post-lifespan exceptions (such as `KeyError`/`ValueError` from `WorkerRunner.run_oneshot`) still propagate, and `Worker.startup()` / native `app.startup()` failures inside `_serve_workers` that do not wrap in `WorkerStartupError` or `ImproperConfigurationError` are not converted to `78`.
 - `inspect_app_summary` computes `max(len(routes), len(handlers))` across sized `routes` and `_handlers` attributes so `Vertebra` apps with handler-only routes (such as `ensure_dev_welcome_route`) include them [^vtb-cli-banner].
 
-[^vtb-dispatch]: `src/py/vertebra/server/dispatch/batch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
-[^vtb-handler-spec]: `src/py/vertebra/server/dispatch/handlers.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
-[^vtb-guards]: `src/py/vertebra/server/dispatch/guards.py::GuardPlan` — Precompiled guard plans and security context resolution.
-[^vtb-responses]: `src/py/vertebra/server/responses/coercion.py::await_async_item` — Async response completion and `before_send` predicate.
-[^vtb-worker]: `src/py/vertebra/server/worker/runner.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
-[^vtb-dispatch-tests]: `src/py/tests/unit/server/test_dispatch.py` — Guard binding and dispatch exception handling tests.
-[^vtb-http-tls]: `src/rs/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.
-[^vtb-http-config]: `src/rs/vertebra-http/src/config/mod.rs` — `CompiledAllowedHosts` optional port matching and proxy header configuration.
-[^vtb-http-access-log]: `src/rs/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
-[^vtb-py-response]: `src/rs/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
-[^vtb-middleware-builtin]: `src/py/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
-[^vtb-security-guards]: `src/py/vertebra/framework/security/guards.py::compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
-[^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
-[^vtb-cli-banner]: `src/py/vertebra/cli/banner.py::inspect_app_summary` — Startup banner route count and plugin inspection.
-[^vtb-dispatch-exceptions]: `src/py/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.
-[^vtb-weak-cache]: `src/py/vertebra/utils/weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
-[^vtb-telemetry-logging-setup]: `src/py/vertebra/telemetry/logging_setup.py::configure_logging_from_env` — Zero-dependency root logging setup (`auto`, `plain`, `json`, `pretty`).
+[^vtb-dispatch]: `python/vertebra/server/dispatch/batch.py::dispatch_batch` — Native batch dispatch and exception policy routing.
+[^vtb-handler-spec]: `python/vertebra/server/dispatch/handlers.py::compile_handler_table` — Handler spec compilation and pre-merged route exception contexts.
+[^vtb-guards]: `python/vertebra/server/dispatch/guards.py::GuardPlan` — Precompiled guard plans and security context resolution.
+[^vtb-responses]: `python/vertebra/server/responses/coercion.py::await_async_item` — Async response completion and `before_send` predicate.
+[^vtb-worker]: `python/vertebra/server/worker/runner.py::Worker._process_native_batch` — Worker native batch loop and exception context wiring.
+[^vtb-dispatch-tests]: `tests/unit/server/test_dispatch.py` — Guard binding and dispatch exception handling tests.
+[^vtb-http-tls]: `crates/vertebra-http/src/tls.rs` — RFC 7239 `Forwarded` parsing and `CompiledProxyHeaders.identity_trusted` isolation.
+[^vtb-http-config]: `crates/vertebra-http/src/config/mod.rs` — `CompiledAllowedHosts` optional port matching and proxy header configuration.
+[^vtb-http-access-log]: `crates/vertebra-http/src/access_log.rs` — Default `obfuscate_cookies` set including `vtb_csrf`, `__host-vtb-session-binding`, and `inertia_flash`.
+[^vtb-py-response]: `crates/vertebra-py/src/response.rs` — RFC 9110 `tchar` and CTL-free header validation in `set_header` and `append_header`.
+[^vtb-middleware-builtin]: `python/vertebra/framework/middleware/builtin.py` — Python `Forwarded` trust boundary, `AllowedHostsMiddleware` port matching, and `RequestLoggingMiddleware`.
+[^vtb-security-guards]: `python/vertebra/framework/security/guards.py::compile_callable_guard_plan` — Guard parameter annotation and positional binding compilation.
+[^vtb-cli-workers]: `python/vertebra/cli/workers.py::execute_worker_cli` — Worker CLI import, lifespan, and startup error handling.
+[^vtb-cli-banner]: `python/vertebra/cli/banner.py::inspect_app_summary` — Startup banner route count and plugin inspection.
+[^vtb-dispatch-exceptions]: `python/vertebra/server/dispatch/exceptions.py::prepare_response_coercer` — Pre-bound response coercer validation and weak-identity arity caches.
+[^vtb-weak-cache]: `python/vertebra/utils/weak_cache.py::WeakIdentityCache` — Cycle-free re-entrant `WeakIdentityCache` and `callable_cache_target`.
+[^vtb-telemetry-logging-setup]: `python/vertebra/telemetry/logging_setup.py::configure_logging_from_env` — Zero-dependency root logging setup (`auto`, `plain`, `json`, `pretty`).

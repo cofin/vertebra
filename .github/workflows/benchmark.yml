@@ -60,7 +60,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('js/vertebra-client/bun.lock') }}
           restore-keys: |
             bun-${{ runner.os }}-
 
@@ -74,7 +74,7 @@ jobs:
           uv python pin 3.12
           uv venv --clear
           uv sync --frozen --no-install-local --all-extras --dev --group bench
-          cd src/ts/vertebra-client && bun install --frozen-lockfile
+          cd js/vertebra-client && bun install --frozen-lockfile
 
       - name: Build Optimized
         run: UV_NO_SYNC=1 make build

@@ -384,9 +384,7 @@ class StandaloneBuilder:
 
 def is_vertebra_repo_root(project_root: Path) -> bool:
     """Return True when ``project_root`` is Vertebra's own framework source repository."""
-    return (project_root / "src" / "rs" / "vertebra-core").exists() and (
-        project_root / "src" / "py" / "vertebra"
-    ).exists()
+    return (project_root / "crates" / "vertebra-core").exists() and (project_root / "python" / "vertebra").exists()
 
 
 def stage_app_tree(

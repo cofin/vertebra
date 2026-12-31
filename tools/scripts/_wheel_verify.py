@@ -34,7 +34,7 @@ __all__ = (
     "verify_standalone_extension_wheel",
 )
 
-_RS_WORKSPACE = Path(__file__).resolve().parents[2] / "src" / "rs"
+_RS_WORKSPACE = Path(__file__).resolve().parents[2] / "crates"
 
 NATIVE_SUFFIXES: tuple[str, ...] = (".so", ".pyd", ".dylib")
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
@@ -115,7 +115,7 @@ _SERVER_REQUIRED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(
 
 
 def crate_dir_for_package(package: str) -> str:
-    """Return the crate directory name under ``src/rs`` for a distribution slug."""
+    """Return the crate directory name under ``crates`` for a distribution slug."""
     if package == "server":
         return "vertebra-http"
     if package == "core":
@@ -124,8 +124,8 @@ def crate_dir_for_package(package: str) -> str:
 
 
 def discover_companion_packages(repo_root: Path) -> tuple[str, ...]:
-    """Discover optional companion package slugs from ``src/rs/vertebra-*/pyproject.toml``."""
-    rs_workspace = repo_root / "src" / "rs"
+    """Discover optional companion package slugs from ``crates/vertebra-*/pyproject.toml``."""
+    rs_workspace = repo_root / "crates"
     slugs = sorted(
         pyproject.parent.name.removeprefix("vertebra-")
         for pyproject in rs_workspace.glob("vertebra-*/pyproject.toml")

@@ -45,8 +45,8 @@ RUN --mount=type=bind,from=repo,target=/tmp/vertebra-src \
             fi; \
             pip install --no-cache-dir --no-build-isolation \
                 "${SRC_DIR}" \
-                "${SRC_DIR}/src/rs/vertebra-http" \
-                "${SRC_DIR}/src/rs/vertebra-postgres"; \
+                "${SRC_DIR}/crates/vertebra-http" \
+                "${SRC_DIR}/crates/vertebra-postgres"; \
             apt-get purge -y --auto-remove build-essential curl git pkg-config libssl-dev cmake perl; \
             rm -rf /var/lib/apt/lists/* /tmp/vertebra-git /tmp/cargo-target /root/.cargo /root/.rustup ;; \
         *) \

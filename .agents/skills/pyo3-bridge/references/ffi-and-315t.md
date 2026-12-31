@@ -32,5 +32,5 @@ pub fn get_batch(py: Python<'_>, timeout_ms: u64) -> PyResult<Option<RequestBatc
 
 ## Free-Threaded Build Isolation
 
-- Standard GIL-enabled builds use `.venv` and `src/rs/target`.
-- Free-threaded 3.14t/3.15t builds (`make bench-ft`) isolate artifacts in `.venv-ft` and `CARGO_TARGET_DIR=src/rs/target-ft` because `Py_GIL_DISABLED` alters the CPython C-API ABI header layout (`PyObject` reference count fields).
+- Standard GIL-enabled builds use `.venv` and `target`.
+- Free-threaded 3.14t/3.15t builds (`make bench-ft`) isolate artifacts in `.venv-ft` and `CARGO_TARGET_DIR=target-ft` because `Py_GIL_DISABLED` alters the CPython C-API ABI header layout (`PyObject` reference count fields).

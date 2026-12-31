@@ -50,8 +50,8 @@ def read_current_version(repo_root: Path) -> str:
 
 
 def discover_companion_pyprojects(repo_root: Path) -> tuple[Path, ...]:
-    """Return sorted companion ``src/rs/vertebra-*/pyproject.toml`` manifests excluding ``vertebra-http``."""
-    rs_dir = repo_root / "src" / "rs"
+    """Return sorted companion ``crates/vertebra-*/pyproject.toml`` manifests excluding ``vertebra-http``."""
+    rs_dir = repo_root / "crates"
     return tuple(
         sorted(
             path
@@ -194,7 +194,7 @@ def _plan_changes(
         root_labels.append(old_pin)
     changes.append(VersionChange(path=root_pyproject, replacements=tuple(root_labels), updated_text=root_text))
 
-    server_pyproject = repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml"
+    server_pyproject = repo_root / "crates" / "vertebra-http" / "pyproject.toml"
     server_rel = server_pyproject.relative_to(repo_root).as_posix()
     server_text = server_pyproject.read_text(encoding="utf-8")
     server_text = _replace_toml_section_version(server_text, "project", old, new, label=server_rel)
@@ -206,7 +206,7 @@ def _plan_changes(
         server_labels.append(old_pin)
     changes.append(VersionChange(path=server_pyproject, replacements=tuple(server_labels), updated_text=server_text))
 
-    init_path = repo_root / "src" / "py" / "vertebra" / "__init__.py"
+    init_path = repo_root / "python" / "vertebra" / "__init__.py"
     init_rel = init_path.relative_to(repo_root).as_posix()
     init_text = _replace_exact_once(
         init_path.read_text(encoding="utf-8"),
@@ -216,7 +216,7 @@ def _plan_changes(
     )
     changes.append(VersionChange(path=init_path, replacements=("__version__",), updated_text=init_text))
 
-    cargo_path = repo_root / "src" / "rs" / "Cargo.toml"
+    cargo_path = repo_root / "Cargo.toml"
     cargo_rel = cargo_path.relative_to(repo_root).as_posix()
     cargo_text = _replace_toml_section_version(
         cargo_path.read_text(encoding="utf-8"),
@@ -247,7 +247,7 @@ def _plan_changes(
             )
         )
 
-    pkg_json_path = repo_root / "src" / "ts" / "vertebra-client" / "package.json"
+    pkg_json_path = repo_root / "js" / "vertebra-client" / "package.json"
     pkg_json_rel = pkg_json_path.relative_to(repo_root).as_posix()
     pkg_json_raw = pkg_json_path.read_text(encoding="utf-8")
     pkg_json_data = json.loads(pkg_json_raw)
@@ -342,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root containing pyproject.toml and src/rs.",
+        help="Repository root containing pyproject.toml and crates.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     repo_root = args.repo_root.resolve()

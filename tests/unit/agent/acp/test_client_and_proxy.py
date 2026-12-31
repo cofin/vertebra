@@ -275,7 +275,7 @@ def test_agent_lazy_exports_include_acp_symbols(pkg: Any, symbol_name: str) -> N
 def test_vertebra_import_stays_lazy_and_does_not_load_acp() -> None:
     """Importing core Vertebra and AgentPlugin(acp=None) does not eagerly load vertebra.agent.acp."""
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4])
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4] / "python")
     code = (
         "import sys\n"
         "from vertebra import Vertebra, get\n"
@@ -481,7 +481,7 @@ async def test_subprocess_acp_client_handles_large_frames_and_heavy_stderr(
     tmp_path: Path,
 ) -> None:
     """SubprocessACPTransport handles frames larger than 64 KiB and heavy child stderr without deadlocking."""
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4] / "python"))
     agent_script = tmp_path / "large_stderr_agent.py"
     agent_script.write_text(
         "import sys\nfrom vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server\nfrom vertebra.agent.agents import Agent\nfrom vertebra.agent.runtime import AgentRuntime, ModelDelta\nfrom vertebra.utils.concurrency import run_async\nclass LargeProvider:\n    async def stream_chat(self, *args, **kwargs):\n        sys.stderr.write('E' * 262_144 + '\\n')\n        sys.stderr.flush()\n        yield ModelDelta(event_type='delta', text='A' * 131_072)\nsvc = ACPService(\n    AgentRuntime(agent=Agent(name='big'), model_provider=LargeProvider()),\n    config=ACPConfig(agent_name='big'),\n)\nrun_async(run_acp_stdio_server(svc))",

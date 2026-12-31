@@ -50,7 +50,7 @@ __all__ = (
 logger = logging.getLogger("vertebra.pgo")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RS_WORKSPACE = _REPO_ROOT / "src" / "rs"
+_RS_WORKSPACE = _REPO_ROOT / "crates"
 _DEFAULT_MANIFEST = _RS_WORKSPACE / "vertebra-http" / "Cargo.toml"
 _PY_EXT_MANIFEST = _RS_WORKSPACE / "vertebra-py" / "Cargo.toml"
 _DEFAULT_PROFILE_DIR = _REPO_ROOT / ".profiles" / "raw"
@@ -154,7 +154,7 @@ def resolve_cargo_release_dir(
         if not target_path.is_absolute():
             target_path = _REPO_ROOT / target_path
         return target_path / "release"
-    return config.manifest_path.parent.parent / "target" / "release"
+    return config.manifest_path.parent.parent.parent / "target" / "release"
 
 
 def build_flags(
@@ -391,7 +391,7 @@ def run_default_pgo_workload(
         srv_env["VERTEBRA_PORT"] = str(port)
         srv_env["VERTEBRA_WORKERS"] = "1"
         existing_py_path = srv_env.get("PYTHONPATH", "")
-        py_parts = [tmpdir, str(_REPO_ROOT / "src" / "py")]
+        py_parts = [tmpdir, str(_REPO_ROOT / "python")]
         if existing_py_path:
             py_parts.append(existing_py_path)
         srv_env["PYTHONPATH"] = os.pathsep.join(py_parts)
@@ -531,7 +531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--no-extensions",
         action="store_true",
-        help="Skip building the PyO3 extension crates discovered under src/rs/vertebra-*.",
+        help="Skip building the PyO3 extension crates discovered under crates/vertebra-*.",
     )
     parser.add_argument(
         "--use-existing",

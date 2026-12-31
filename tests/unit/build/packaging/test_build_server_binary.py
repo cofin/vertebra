@@ -236,7 +236,7 @@ def test_server_binary_builder_targets_python_fallback_macos_and_repair(
 
     recorded_cargo: dict[str, object] = {}
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
-    built_exe = tmp_path / "src" / "rs" / "target" / linux_target.rust_target / "release" / "vertebra-server"
+    built_exe = tmp_path / "target" / linux_target.rust_target / "release" / "vertebra-server"
     built_exe.parent.mkdir(parents=True)
     built_exe.write_bytes(b"ELF-SERVER")
 
@@ -251,7 +251,7 @@ def test_server_binary_builder_targets_python_fallback_macos_and_repair(
 
     monkeypatch.setattr("tools.scripts.build_server_binary.subprocess.run", fake_cargo_run)
     staged = builder.build(build_python=shared_py)
-    assert staged == tmp_path / "src" / "py" / "vertebra" / "bin" / "vertebra-server"
+    assert staged == tmp_path / "python" / "vertebra" / "bin" / "vertebra-server"
     assert staged.read_bytes() == b"ELF-SERVER"
     assert recorded_cargo["PYO3_PYTHON"] == str(shared_py)
 
@@ -407,7 +407,7 @@ def test_build_ci_wheels_parsing_staging_and_server_profiles(tmp_path: Path) -> 
     assert "--profile" in cmd and "dev" in cmd
     assert "--strip" in cmd
     assert "--manifest-path" in cmd
-    assert str(tmp_path / "src" / "rs" / "vertebra-postgres" / "Cargo.toml") in cmd
+    assert str(tmp_path / "crates" / "vertebra-postgres" / "Cargo.toml") in cmd
 
     mysql_dev_cmd = build_ci_wheels_mod._maturin_build_command(
         maturin_bin="maturin",
@@ -922,7 +922,7 @@ def test_link_build_python_propagates_missing_shared_python(
 
 def test_release_workflow_owns_release_environment_and_linux_server_python_overrides() -> None:
     """Verify release.yaml is the sole release workflow and maps every ABI to a shared Python symlink."""
-    repo_root = Path(__file__).resolve().parents[6]
+    repo_root = Path(__file__).resolve().parents[4]
     workflows_dir = repo_root / ".github" / "workflows"
     release_triggers: list[str] = []
     release_env_owners: list[tuple[str, str]] = []
@@ -948,7 +948,7 @@ def test_release_workflow_owns_release_environment_and_linux_server_python_overr
     assert "uv python install" in server_env["CIBW_BEFORE_ALL_LINUX"]
     assert "link-build-python /tmp/cibw-shared-py" in server_env["CIBW_BEFORE_BUILD_LINUX"]
 
-    server_pyproject = tomllib.loads((repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text("utf-8"))
+    server_pyproject = tomllib.loads((repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text("utf-8"))
     overrides = server_pyproject["tool"]["cibuildwheel"]["overrides"]
     override_map = {
         entry["select"]: entry["config-settings"]["maturin.build-args"] for entry in overrides if "select" in entry
@@ -1039,9 +1039,9 @@ def test_install_prebuilt_wheels_links_editable_source_for_subprocesses(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify editable prebuilt installs drop copied site-packages modules so subprocesses import live src/py."""
+    """Verify editable prebuilt installs drop copied site-packages modules so subprocesses import live python."""
     repo_root = tmp_path / "repo"
-    src_pkg = repo_root / "src" / "py" / "vertebra"
+    src_pkg = repo_root / "python" / "vertebra"
     src_pkg.mkdir(parents=True)
     (src_pkg / "__init__.py").write_text('ORIGIN = "src"\n', encoding="utf-8")
 
@@ -1091,7 +1091,7 @@ def test_install_prebuilt_wheels_links_editable_source_for_subprocesses(
         stage_editable=True,
     )
     assert not (purelib / "vertebra").exists()
-    expected_pth = f"{(repo_root / 'src' / 'py').resolve()}\n"
+    expected_pth = f"{(repo_root / 'python').resolve()}\n"
     assert (purelib / "_vertebra_editable.pth").read_text(encoding="utf-8") == expected_pth
     assert (src_pkg / "_vertebra.cpython-312-x86_64-linux-gnu.so").read_bytes() == b"NATIVE"
 
@@ -1129,7 +1129,7 @@ def test_sync_editable_pth_deduplicates_purelib_and_platlib(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify _sync_editable_pth clears split purelib/platlib copies and avoids duplicating .pth files."""
-    src_py = tmp_path / "src" / "py"
+    src_py = tmp_path / "python"
     src_py.mkdir(parents=True)
     purelib = tmp_path / "purelib"
     platlib = tmp_path / "platlib"

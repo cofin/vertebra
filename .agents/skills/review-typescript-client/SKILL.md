@@ -47,8 +47,8 @@ Shared catalog: [`false-positive-suppressions.md`](../review-core/references/fal
 ## Focused Commands
 
 ```bash
-cd src/ts/vertebra-client && bunx biome check .
-cd src/ts/vertebra-client && bunx tsc --noEmit
-cd src/ts/vertebra-client && bun run test
-cd src/ts/vertebra-client && bun run build
+cd js/vertebra-client && bunx biome check .
+cd js/vertebra-client && bunx tsc --noEmit
+cd js/vertebra-client && bun run test
+cd js/vertebra-client && bun run build
 ```

@@ -747,7 +747,7 @@ def _require_binary_for_this_interpreter(binary_path: str) -> None:
         pytest.fail(
             f"{binary_path} embeds Python {', '.join(sorted(versions))} but the tests run on {expected}; "
             "rebuild it with `make dev`, which exports PYO3_PYTHON from .venv, or export "
-            f"PYO3_PYTHON={sys.executable} before running cargo under src/rs"
+            f"PYO3_PYTHON={sys.executable} before running cargo at the repository root"
         )
 
 
@@ -764,7 +764,7 @@ def _live_embedded_zpages_server(
         pytest.skip("vertebra-server binary not built yet")
     _require_binary_for_this_interpreter(binary_path)
 
-    repo_root = Path(__file__).resolve().parents[5]
+    repo_root = Path(__file__).resolve().parents[3]
     module_name = "live_zpages_app"
     (tmp_path / f"{module_name}.py").write_text(_LIVE_ZPAGES_APP_MODULE, encoding="utf-8")
 
@@ -781,7 +781,7 @@ def _live_embedded_zpages_server(
     env["VERTEBRA_HOST"] = "127.0.0.1"
     env["VERTEBRA_PORT"] = str(port)
     EmbeddedPythonRuntime.detect().apply(env)
-    py_paths = [str(tmp_path), str(repo_root / "src" / "py")]
+    py_paths = [str(tmp_path), str(repo_root / "python")]
     if existing_pythonpath := env.get("PYTHONPATH"):
         py_paths.append(existing_pythonpath)
     env["PYTHONPATH"] = os.pathsep.join(py_paths)

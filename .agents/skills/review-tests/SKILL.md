@@ -8,7 +8,7 @@ description: Use when evaluating test strength, observable assertions, negative 
 - **Concurrency**: Real multi-threaded synchronization using barriers; no wall-clock sleeps (`TEST-04`).
 - **Failures**: Defect fixes require a test that fails without the change (red/green proof) (`TEST-01`).
 - **Hygiene**: Canonical test naming; no `test_*_fix.py`, `*remediation*`, or stage numbers (`TEST-02`).
-- **Async**: Async tests run natively via `src/py/tests/conftest.py` `asyncio.Runner` hooks without `pytest-asyncio` or `anyio` plugins (`TEST-07`).
+- **Async**: Async tests run natively via `tests/conftest.py` `asyncio.Runner` hooks without `pytest-asyncio` or `anyio` plugins (`TEST-07`).
 - **Suppressions**: Respect `FP-TEST-12` in the shared catalog.
 <!-- truth: end -->
 
@@ -44,7 +44,7 @@ Shared catalog: [`false-positive-suppressions.md`](../review-core/references/fal
 ## Focused Commands
 
 ```bash
-uv run pytest src/py/tests/unit
-cargo test --manifest-path src/rs/Cargo.toml --workspace --no-run
-cd src/ts/vertebra-client && bun run test
+uv run pytest tests/unit
+cargo test --manifest-path Cargo.toml --workspace --no-run
+cd js/vertebra-client && bun run test
 ```

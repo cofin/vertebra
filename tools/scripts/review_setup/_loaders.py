@@ -73,7 +73,7 @@ def _get_tracked_files(repo_root: Path) -> list[str]:
         "dist",
     }
     src_files: list[str] = []
-    for base in ("src", ".agents", "tools", "docs"):
+    for base in ("crates", "python", "tests", "js", ".agents", "tools", "docs"):
         p = repo_root / base
         if p.exists():
             src_files.extend(

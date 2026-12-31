@@ -686,8 +686,8 @@ def test_configure_logging_rejects_invalid_format_and_level(kwargs: dict[str, An
 def _resolve_test_server_binary() -> str:
     if explicit := os.environ.get("VERTEBRA_SERVER_BINARY"):
         return explicit
-    repo_root = Path(__file__).resolve().parents[4]
-    candidates = [repo_root / "src" / "rs" / "target" / profile / "vertebra-server" for profile in ("debug", "release")]
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates = [repo_root / "target" / profile / "vertebra-server" for profile in ("debug", "release")]
     existing = [path for path in candidates if path.is_file()]
     if existing:
         return str(max(existing, key=lambda path: path.stat().st_mtime_ns))

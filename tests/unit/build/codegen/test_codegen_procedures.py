@@ -42,8 +42,8 @@ class StreamChunk(msgspec.Struct, frozen=True, gc=False):
 
 
 def _find_tsc_bin() -> Path | None:
-    repo_root = Path(__file__).resolve().parents[6]
-    tsc_bin = repo_root / "src" / "ts" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
+    repo_root = Path(__file__).resolve().parents[4]
+    tsc_bin = repo_root / "js" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
     return tsc_bin if tsc_bin.exists() else None
 
 
@@ -182,7 +182,7 @@ def test_procedure_async_gen_detection_and_ts_client_execution(tmp_path: Path) -
 
         tsc_bin = _find_tsc_bin()
         if tsc_bin is None:
-            pytest.skip("Requires local tsc in src/ts/vertebra-client/node_modules")
+            pytest.skip("Requires local tsc in js/vertebra-client/node_modules")
         consumer = tmp_path / "consumer.ts"
         consumer.write_text(
             textwrap.dedent(

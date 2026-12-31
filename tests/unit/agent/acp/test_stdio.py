@@ -244,7 +244,7 @@ def test_vtb_ai_send_acp_runs_prompt_over_subprocess_and_websocket(
     tmp_path: Path,
 ) -> None:
     """Vtb ai send invokes ACPClient over --command subprocess and --url ws:// endpoints and outputs JSON."""
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4]))
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[4] / "python"))
     agent_script = tmp_path / "acp_agent.py"
     agent_script.write_text(
         "from vertebra.agent.acp import ACPConfig, ACPService, run_acp_stdio_server\nfrom vertebra.agent.agents import Agent\nfrom vertebra.agent.runtime import AgentRuntime, ModelDelta\nfrom vertebra.utils.concurrency import run_async\nclass Provider:\n    async def stream_chat(self, *args, **kwargs):\n        yield ModelDelta(event_type='delta', text='cli-reply')\nsvc = ACPService(\n    AgentRuntime(agent=Agent(name='sub'), model_provider=Provider()),\n    config=ACPConfig(agent_name='sub'),\n)\nrun_async(run_acp_stdio_server(svc))",
@@ -509,7 +509,7 @@ def test_vtb_run_stdio_isolates_protocol_stdout_from_stray_prints(tmp_path: Path
         encoding="utf-8",
     )
     env = dict(os.environ)
-    src_py = str(Path(__file__).resolve().parents[4])
+    src_py = str(Path(__file__).resolve().parents[4] / "python")
     env["PYTHONPATH"] = f"{tmp_path}{os.pathsep}{src_py}"
     init_req = (
         encode_json_bytes({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}).decode(

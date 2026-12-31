@@ -50,6 +50,6 @@ Shared catalog: [`false-positive-suppressions.md`](../review-core/references/fal
 ## Focused Commands
 
 ```bash
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --test it
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres
+cargo test --manifest-path Cargo.toml -p vertebra-core --test it
+cargo test --manifest-path Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres
 ```

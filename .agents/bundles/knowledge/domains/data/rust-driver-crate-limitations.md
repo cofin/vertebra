@@ -32,352 +32,352 @@ verified:
     commit: "0e7787446"
 sources:
   - id: cargo-toml
-    resource: repo:src/rs/Cargo.toml
+    resource: repo:Cargo.toml
     title: Workspace rustls aws_lc_rs feature and pinned dependency manifests
   - id: cargo-lock
-    resource: repo:src/rs/Cargo.lock
+    resource: repo:Cargo.lock
     title: Pinned rustls 0.23.49, aws-lc-rs 1.20.0, mongodb 3.11.0, and justybase-db2 versions
   - id: core-tls
-    resource: repo:src/rs/vertebra-core/src/tls.rs::TlsProfile
+    resource: repo:crates/vertebra-core/src/tls.rs::TlsProfile
     title: TlsProfile protocol versions and Strict key exchange group selection
   - id: spanner-client
-    resource: repo:src/rs/vertebra-spanner/src/client.rs::validate_spanner_config
+    resource: repo:crates/vertebra-spanner/src/client.rs::validate_spanner_config
     title: Spanner channel pool, admin endpoint derivation, DDL polling, and ca_pem scoping
   - id: spanner-rw-tx
-    resource: repo:src/rs/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx
+    resource: repo:crates/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx
     title: Spanner read-write transaction channel, precommit retries, and PartialResultDecoder
   - id: spanner-cursor
-    resource: repo:src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached
+    resource: repo:crates/vertebra-spanner/src/cursor.rs::classify_statement_uncached
     title: Spanner statement classification and DML-only executemany check
   - id: spanner-arrow
-    resource: repo:src/rs/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder
+    resource: repo:crates/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder
     title: Spanner Arrow batch cell limit and unsupported Arrow types
   - id: spanner-codec
-    resource: repo:src/rs/vertebra-spanner/src/codec.rs::SpannerTypeCode
+    resource: repo:crates/vertebra-spanner/src/codec.rs::SpannerTypeCode
     title: Spanner type decoding, Spangres placeholder rewriting, and value widening
   - id: spanner-errors
-    resource: repo:src/rs/vertebra-spanner/src/errors.rs::SpannerError
+    resource: repo:crates/vertebra-spanner/src/errors.rs::SpannerError
     title: Spanner gRPC code and transient error classification
   - id: bq-client
-    resource: repo:src/rs/vertebra-bigquery/src/client.rs::collect_query_response_pages
+    resource: repo:crates/vertebra-bigquery/src/client.rs::collect_query_response_pages
     title: BigQuery REST pool, gRPC caching, polling loop, ca_pem scope, and append retry limits
   - id: bq-cursor
-    resource: repo:src/rs/vertebra-bigquery/src/cursor.rs::run_executemany_jobs
+    resource: repo:crates/vertebra-bigquery/src/cursor.rs::run_executemany_jobs
     title: BigQuery sequential executemany job execution
   - id: bq-arrow
-    resource: repo:src/rs/vertebra-bigquery/src/arrow_ipc.rs::ArrowAppendPlan
+    resource: repo:crates/vertebra-bigquery/src/arrow_ipc.rs::ArrowAppendPlan
     title: BigQuery 9 MiB append chunking, dictionary check, and zero-row batch skipping
   - id: bq-codec
-    resource: repo:src/rs/vertebra-bigquery/src/codec.rs::requires_jobs_insert_sql
+    resource: repo:crates/vertebra-bigquery/src/codec.rs::requires_jobs_insert_sql
     title: BigQuery strict cell decoding, script promotion, compression validation, and nested parameter handling
   - id: bq-errors
-    resource: repo:src/rs/vertebra-bigquery/src/errors.rs::BigQueryError
+    resource: repo:crates/vertebra-bigquery/src/errors.rs::BigQueryError
     title: BigQuery canonical status, row error, and transient mapping
   - id: dbx-client
-    resource: repo:src/rs/vertebra-databricks/src/client.rs::WorkspaceTls
+    resource: repo:crates/vertebra-databricks/src/client.rs::WorkspaceTls
     title: Databricks dual REST and Thrift transport selection, workspace mTLS, and TLS profile enforcement
   - id: dbx-rest-client
-    resource: repo:src/rs/vertebra-databricks/src/rest_client.rs
+    resource: repo:crates/vertebra-databricks/src/rest_client.rs
     title: Databricks REST redirect policy, backoff, compression, and inline fallback
   - id: dbx-rest-models
-    resource: repo:src/rs/vertebra-databricks/src/rest_models.rs::MAX_INLINE_BYTES
+    resource: repo:crates/vertebra-databricks/src/rest_models.rs::MAX_INLINE_BYTES
     title: Databricks REST inline payload cap, wait_timeout bounds, and row decoding
   - id: dbx-rest-results
-    resource: repo:src/rs/vertebra-databricks/src/rest_results.rs::get_chunk
+    resource: repo:crates/vertebra-databricks/src/rest_results.rs::get_chunk
     title: Databricks REST expired presigned URL refresh path
   - id: dbx-download
-    resource: repo:src/rs/vertebra-databricks/src/download.rs::PresignedDownloader
+    resource: repo:crates/vertebra-databricks/src/download.rs::PresignedDownloader
     title: Databricks presigned download prefetch, redirect cap, and header stripping
   - id: dbx-thrift-client
-    resource: repo:src/rs/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient
+    resource: repo:crates/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient
     title: Databricks Thrift polling, fetch size, and cancel timeout
   - id: dbx-thrift-fetch
-    resource: repo:src/rs/vertebra-databricks/src/thrift_fetch.rs
+    resource: repo:crates/vertebra-databricks/src/thrift_fetch.rs
     title: Databricks Thrift Cloud Fetch presigned link refresh and download handling
   - id: dbx-thrift-proto
-    resource: repo:src/rs/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES
+    resource: repo:crates/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES
     title: Databricks TBinaryProtocol depth, frame cap, and checked i32 length bounds
   - id: dbx-token
-    resource: repo:src/rs/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL
+    resource: repo:crates/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL
     title: Databricks token callback cache TTL and expiry margin
   - id: dbx-arrow
-    resource: repo:src/rs/vertebra-databricks/src/arrow_ipc.rs::arrow_schema_from_columns
+    resource: repo:crates/vertebra-databricks/src/arrow_ipc.rs::arrow_schema_from_columns
     title: Databricks Arrow SHM limits, LZ4_FRAME compression, and schema mapping
   - id: dbx-arrow-rows
-    resource: repo:src/rs/vertebra-databricks/src/arrow_rows.rs::arrow_cell_to_value
+    resource: repo:crates/vertebra-databricks/src/arrow_rows.rs::arrow_cell_to_value
     title: Databricks Arrow cell conversion limits and UInt64 stringification
   - id: dbx-codec
-    resource: repo:src/rs/vertebra-databricks/src/codec.rs::rewrite_positional_params_for_rest
+    resource: repo:crates/vertebra-databricks/src/codec.rs::rewrite_positional_params_for_rest
     title: Databricks positional and named parameter rewriting checks
   - id: dbx-errors
-    resource: repo:src/rs/vertebra-databricks/src/errors.rs::DatabricksError
+    resource: repo:crates/vertebra-databricks/src/errors.rs::DatabricksError
     title: Databricks secret redaction, SQLSTATE precedence, and Thrift fallback mapping
   - id: resp-lib
-    resource: repo:src/rs/vertebra-resp/src/lib.rs::ensure_rustls_provider
+    resource: repo:crates/vertebra-resp/src/lib.rs::ensure_rustls_provider
     title: Shared RESP aws-lc-rs provider installer and Cluster redirect parser
   - id: resp-config
-    resource: repo:src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier
+    resource: repo:crates/vertebra-resp/src/config.rs::InsecureServerCertVerifier
     title: Shared RESP TLS profile validation, RedisBuildOptions, and URL checks
   - id: resp-transport
-    resource: repo:src/rs/vertebra-resp/src/transport.rs::effective_read_timeout
+    resource: repo:crates/vertebra-resp/src/transport.rs::effective_read_timeout
     title: RESP blocking command read timeout handling
   - id: resp-codec
-    resource: repo:src/rs/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH
+    resource: repo:crates/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH
     title: RESP nesting depth cap
   - id: resp-client
-    resource: repo:src/rs/vertebra-resp/src/client/engine.rs::checkout_connection
+    resource: repo:crates/vertebra-resp/src/client/engine.rs::checkout_connection
     title: RESP semaphore-bounded pool_max_size checkout and cluster redirection retry loop
   - id: resp-cluster
-    resource: repo:src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT
+    resource: repo:crates/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT
     title: RESP 16,384 cluster hash slots
   - id: resp-pubsub
-    resource: repo:src/rs/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES
+    resource: repo:crates/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES
     title: RESP pub/sub queue caps and subscribe confirmation timeout
   - id: resp-tracking
-    resource: repo:src/rs/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS
+    resource: repo:crates/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS
     title: RESP client-side tracking invalidation buffer cap
   - id: resp-error
-    resource: repo:src/rs/vertebra-resp/src/error.rs::RespError
+    resource: repo:crates/vertebra-resp/src/error.rs::RespError
     title: RESP error classification and optional sqlstate/vendor_code metadata
   - id: redis-py-client
-    resource: repo:src/rs/vertebra-resp/src/py_commands.rs::validate_set_options
+    resource: repo:crates/vertebra-resp/src/py_commands.rs::validate_set_options
     title: Shared RESP SET option mutual-exclusion check
   - id: valkey-config
-    resource: repo:src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig
+    resource: repo:crates/vertebra-valkey/src/config.rs::ValkeyClientConfig
     title: Valkey client defaults and mTLS configuration surface
   - id: valkey-pubsub
-    resource: repo:src/rs/vertebra-resp/src/pubsub.rs::drain_messages
+    resource: repo:crates/vertebra-resp/src/pubsub.rs::drain_messages
     title: Shared RESP pub/sub drain_messages default batch size
   - id: db2-config
-    resource: repo:src/rs/vertebra-db2/src/config.rs::parse_tls_profile
+    resource: repo:crates/vertebra-db2/src/config.rs::parse_tls_profile
     title: Db2 defaults, port 50000 TLS rejection, strict profile rejection, and GSSAPI pool cap
   - id: db2-transport
-    resource: repo:src/rs/vertebra-db2/src/transport.rs::Db2CancelHandle
+    resource: repo:crates/vertebra-db2/src/transport.rs::Db2CancelHandle
     title: Db2 cancel handle and rustls provider installation
   - id: db2-secrets
-    resource: repo:src/rs/vertebra-db2/src/secrets.rs::TempSecretFile
+    resource: repo:crates/vertebra-db2/src/secrets.rs::TempSecretFile
     title: Db2 zeroized temporary secret files and empty token rejection
   - id: db2-pool
-    resource: repo:src/rs/vertebra-db2/src/pool.rs::Db2PoolCore
+    resource: repo:crates/vertebra-db2/src/pool.rs::Db2PoolCore
     title: Db2 pool sizing and acquire timeout
   - id: db2-broker
-    resource: repo:src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend
+    resource: repo:crates/vertebra-db2/src/broker.rs::Db2BrokerBackend
     title: Db2 broker cancel registry and LOB/scalar RPC mapping
   - id: db2-streaming
-    resource: repo:src/rs/vertebra-db2/src/streaming.rs::open_arrow_batch_stream
+    resource: repo:crates/vertebra-db2/src/streaming.rs::open_arrow_batch_stream
     title: Db2 bounded Arrow and LOB channels and early-drop poisoning
   - id: db2-arrow
-    resource: repo:src/rs/vertebra-db2/src/arrow_export.rs::sql_type_to_arrow
+    resource: repo:crates/vertebra-db2/src/arrow_export.rs::sql_type_to_arrow
     title: Db2 Arrow SHM defaults, Decimal128 mapping, Utf8 widening, and rejected LOB export
   - id: db2-codecs
-    resource: repo:src/rs/vertebra-db2/src/codecs.rs::cell_from_upstream
+    resource: repo:crates/vertebra-db2/src/codecs.rs::cell_from_upstream
     title: Db2 ProgressiveLobReference rejection and timestamp truncation
   - id: db2-conn
-    resource: repo:src/rs/vertebra-db2/src/connection.rs::validate_identifier
+    resource: repo:crates/vertebra-db2/src/connection.rs::validate_identifier
     title: Db2 ASCII identifier validation
   - id: db2-runner
-    resource: repo:src/rs/vertebra-db2/src/runner.rs::Db2StatementRunner
+    resource: repo:crates/vertebra-db2/src/runner.rs::Db2StatementRunner
     title: Db2 statement runner and progressive LOB materialization
   - id: db2-errors
-    resource: repo:src/rs/vertebra-db2/src/errors.rs::classify_sqlstate
+    resource: repo:crates/vertebra-db2/src/errors.rs::classify_sqlstate
     title: Db2 SQLCODE, SQLSTATE, and pool error mapping
   - id: sybase-config
-    resource: repo:src/rs/vertebra-sybase/src/config.rs::SybasePasswordEncryption
+    resource: repo:crates/vertebra-sybase/src/config.rs::SybasePasswordEncryption
     title: Sybase defaults and password encryption modes
   - id: sybase-tls
-    resource: repo:src/rs/vertebra-sybase/src/tls.rs::EncryptOnlyVerifier
+    resource: repo:crates/vertebra-sybase/src/tls.rs::EncryptOnlyVerifier
     title: Sybase TLS verifiers and mTLS requirements
   - id: sybase-broker
-    resource: repo:src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend
+    resource: repo:crates/vertebra-sybase/src/broker.rs::SybaseBrokerBackend
     title: Sybase bounded SybaseBrokerPool and broker RPC backend
   - id: sybase-session
-    resource: repo:src/rs/vertebra-sybase/src/session.rs::RetryPlain
+    resource: repo:crates/vertebra-sybase/src/session.rs::RetryPlain
     title: Sybase bootstrap SQL, opt-in allow_plaintext_login Auto retry, and database name validation
   - id: sybase-exec
-    resource: repo:src/rs/vertebra-sybase/src/exec.rs::send_attention_and_drain
+    resource: repo:crates/vertebra-sybase/src/exec.rs::send_attention_and_drain
     title: Sybase attention cancel flow for timeouts and explicit cancels
   - id: sybase-stmt-cache
-    resource: repo:src/rs/vertebra-sybase/src/stmt_cache.rs
+    resource: repo:crates/vertebra-sybase/src/stmt_cache.rs
     title: Sybase dynamic statement cache naming and disable switch
   - id: sybase-packet
-    resource: repo:src/rs/vertebra-sybase/src/tds/packet.rs::DEFAULT_MAX_MESSAGE_BYTES
+    resource: repo:crates/vertebra-sybase/src/tds/packet.rs::DEFAULT_MAX_MESSAGE_BYTES
     title: Sybase TDS packet clamping and message size cap
   - id: sybase-login
-    resource: repo:src/rs/vertebra-sybase/src/tds/login.rs::TDS_LOGIN_RECORD_LEN
+    resource: repo:crates/vertebra-sybase/src/tds/login.rs::TDS_LOGIN_RECORD_LEN
     title: Sybase fixed TDS 5.0 login record field lengths
   - id: sybase-auth
-    resource: repo:src/rs/vertebra-sybase/src/tds/auth.rs
+    resource: repo:crates/vertebra-sybase/src/tds/auth.rs
     title: Sybase ENCRYPT3/ENCRYPT4 RSA-OAEP-SHA1 authentication limits
   - id: sybase-arrow
-    resource: repo:src/rs/vertebra-sybase/src/arrow_export.rs::rescale_decimal
+    resource: repo:crates/vertebra-sybase/src/arrow_export.rs::rescale_decimal
     title: Sybase Arrow SHM defaults and checked exact decimal rescale
   - id: sybase-numeric
-    resource: repo:src/rs/vertebra-sybase/src/codecs/numeric.rs::MAX_SYBASE_NUMERIC_PRECISION
+    resource: repo:crates/vertebra-sybase/src/codecs/numeric.rs::MAX_SYBASE_NUMERIC_PRECISION
     title: Sybase numeric precision cap
   - id: sybase-temporal
-    resource: repo:src/rs/vertebra-sybase/src/codecs/temporal.rs
+    resource: repo:crates/vertebra-sybase/src/codecs/temporal.rs
     title: Sybase BIGDATETIME bounds
   - id: sybase-errors
-    resource: repo:src/rs/vertebra-sybase/src/errors.rs::is_fatal_severity
+    resource: repo:crates/vertebra-sybase/src/errors.rs::is_fatal_severity
     title: Sybase severity, msgno, and transient QueryCancelled mapping
   - id: mongo-config
-    resource: repo:src/rs/vertebra-mongodb/src/config.rs::build_client_options
+    resource: repo:crates/vertebra-mongodb/src/config.rs::build_client_options
     title: MongoDB config validation, GSSAPI feature gating, DocumentDB defaults, and TLS limits
   - id: mongo-tls-ca
-    resource: repo:src/rs/vertebra-mongodb/src/tls_ca.rs::TempCaFile
+    resource: repo:crates/vertebra-mongodb/src/tls_ca.rs::TempCaFile
     title: MongoDB zeroized temporary CA PEM file
   - id: mongo-engine
-    resource: repo:src/rs/vertebra-mongodb/src/engine.rs::MongoEngine
+    resource: repo:crates/vertebra-mongodb/src/engine.rs::MongoEngine
     title: MongoDB socket_timeout_ms enforcement and immediate shutdown behavior
   - id: mongo-cursor
-    resource: repo:src/rs/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS
+    resource: repo:crates/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS
     title: MongoDB cursor batching and Arrow schema inference buffering
   - id: mongo-oidc
-    resource: repo:src/rs/vertebra-mongodb/src/oidc.rs
+    resource: repo:crates/vertebra-mongodb/src/oidc.rs
     title: MongoDB machine-only OIDC callback execution
   - id: mongo-arrow
-    resource: repo:src/rs/vertebra-mongodb/src/arrow_export.rs::DEFAULT_ARROW_BATCH_ROWS
+    resource: repo:crates/vertebra-mongodb/src/arrow_export.rs::DEFAULT_ARROW_BATCH_ROWS
     title: MongoDB Arrow SHM defaults and exact Int64-to-Float64 range check
   - id: mongo-arrow-schema
-    resource: repo:src/rs/vertebra-mongodb/src/arrow_schema.rs
+    resource: repo:crates/vertebra-mongodb/src/arrow_schema.rs
     title: MongoDB eight-type Arrow export surface and dotted field traversal
   - id: mongo-bson-decode
-    resource: repo:src/rs/vertebra-mongodb/src/bson_decode.rs
+    resource: repo:crates/vertebra-mongodb/src/bson_decode.rs
     title: MongoDB DbPointer rejection and UUID representation limits
   - id: mongo-bson-encode
-    resource: repo:src/rs/vertebra-mongodb/src/bson_encode.rs::MAX_BSON_NESTING_DEPTH
+    resource: repo:crates/vertebra-mongodb/src/bson_encode.rs::MAX_BSON_NESTING_DEPTH
     title: MongoDB 16 MiB size cap, 128 depth cap, and Python type coercion limits
   - id: mongo-py-args
-    resource: repo:src/rs/vertebra-mongodb/src/py_client_args.rs
+    resource: repo:crates/vertebra-mongodb/src/py_client_args.rs
     title: MongoDB runtime AWS RDS CA PEM lookup
   - id: mongo-py-async
-    resource: repo:src/rs/vertebra-mongodb/src/py_async_client.rs::AsyncMongoDBClient
+    resource: repo:crates/vertebra-mongodb/src/py_async_client.rs::AsyncMongoDBClient
     title: MongoDB async client exposed method surface
   - id: mongo-py-sync
-    resource: repo:src/rs/vertebra-mongodb/src/py_sync_client.rs::SyncMongoDBClient
+    resource: repo:crates/vertebra-mongodb/src/py_sync_client.rs::SyncMongoDBClient
     title: MongoDB sync client exposed method surface
   - id: mongo-error
-    resource: repo:src/rs/vertebra-mongodb/src/error.rs
+    resource: repo:crates/vertebra-mongodb/src/error.rs
     title: MongoDB URI redaction, code mapping, aggregated bulk write errors, and sqlstate=None
   - id: pg-lib
-    resource: repo:src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn
+    resource: repo:crates/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn
     title: PostgreSQL broker DSN verify-full sslmode default and savepoint identifier check
   - id: pg-config
-    resource: repo:src/rs/vertebra-postgres/src/config.rs::RawPostgresOptions
+    resource: repo:crates/vertebra-postgres/src/config.rs::RawPostgresOptions
     title: PostgreSQL option defaults, strict TLS rejection, and unix socket constraints
   - id: pg-tls
-    resource: repo:src/rs/vertebra-postgres/src/tls.rs
+    resource: repo:crates/vertebra-postgres/src/tls.rs
     title: PostgreSQL TLS profile forwarding, ca_pem gating, and strict channel binding enforcement
   - id: pg-protocol
-    resource: repo:src/rs/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH
+    resource: repo:crates/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH
     title: PostgreSQL 16 MiB backend frame limit
   - id: pg-auth
-    resource: repo:src/rs/vertebra-postgres/src/auth.rs::MAX_SCRAM_ITERATIONS
+    resource: repo:crates/vertebra-postgres/src/auth.rs::MAX_SCRAM_ITERATIONS
     title: PostgreSQL SCRAM iteration cap and rejected legacy auth mechanisms
   - id: pg-binding
-    resource: repo:src/rs/vertebra-postgres/src/binding.rs::UnsupportedAuth
+    resource: repo:crates/vertebra-postgres/src/binding.rs::UnsupportedAuth
     title: PostgreSQL tls_server_end_point Ed25519/Ed448 rejection
   - id: pg-cancel
-    resource: repo:src/rs/vertebra-postgres/src/cancel.rs::MAX_VARIABLE_CANCEL_SECRET_BYTES
+    resource: repo:crates/vertebra-postgres/src/cancel.rs::MAX_VARIABLE_CANCEL_SECRET_BYTES
     title: PostgreSQL variable cancel secret size limit
   - id: pg-pool
-    resource: repo:src/rs/vertebra-postgres/src/pool.rs::PostgresPoolOptions
+    resource: repo:crates/vertebra-postgres/src/pool.rs::PostgresPoolOptions
     title: PostgreSQL pool sizing and timeout defaults
   - id: pg-pipeline
-    resource: repo:src/rs/vertebra-postgres/src/pipeline.rs::PipelineLimits
+    resource: repo:crates/vertebra-postgres/src/pipeline.rs::PipelineLimits
     title: PostgreSQL pipeline operation and byte limits
   - id: pg-pipeline-guard
-    resource: repo:src/rs/vertebra-postgres/src/pipeline_guard.rs
+    resource: repo:crates/vertebra-postgres/src/pipeline_guard.rs
     title: PostgreSQL pipeline transaction and COPY statement blocklist
   - id: pg-statements
-    resource: repo:src/rs/vertebra-postgres/src/statements.rs::PoolerMode
+    resource: repo:crates/vertebra-postgres/src/statements.rs::PoolerMode
     title: PostgreSQL statement cache behavior across pooler modes
   - id: pg-notify
-    resource: repo:src/rs/vertebra-postgres/src/notifications.rs::PostgresListener
+    resource: repo:crates/vertebra-postgres/src/notifications.rs::PostgresListener
     title: PostgreSQL listener queue caps, channel length, and pooler restrictions
   - id: pg-alloydb
-    resource: repo:src/rs/vertebra-postgres/src/cloud/alloydb.rs::ALLOYDB_SERVER_PORT
+    resource: repo:crates/vertebra-postgres/src/cloud/alloydb.rs::ALLOYDB_SERVER_PORT
     title: PostgreSQL AlloyDB v1beta/v1alpha fallback and certificate duration
   - id: pg-keys
-    resource: repo:src/rs/vertebra-postgres/src/cloud/keys.rs
+    resource: repo:crates/vertebra-postgres/src/cloud/keys.rs
     title: PostgreSQL cloud ephemeral 2048-bit RSA keypair generation
   - id: pg-material
-    resource: repo:src/rs/vertebra-postgres/src/cloud/material.rs::MATERIAL_REFRESH_LEAD_MS
+    resource: repo:crates/vertebra-postgres/src/cloud/material.rs::MATERIAL_REFRESH_LEAD_MS
     title: PostgreSQL cloud material refresh lead and admin endpoint limits
   - id: pg-copy-binary
-    resource: repo:src/rs/vertebra-postgres/src/copy/binary.rs::DEFAULT_MAX_COPY_ROW_BYTES
+    resource: repo:crates/vertebra-postgres/src/copy/binary.rs::DEFAULT_MAX_COPY_ROW_BYTES
     title: PostgreSQL binary COPY row, field, extension, and flag restrictions
   - id: pg-copy-in
-    resource: repo:src/rs/vertebra-postgres/src/copy/copy_in.rs::write_arrow_input
+    resource: repo:crates/vertebra-postgres/src/copy/copy_in.rs::write_arrow_input
     title: PostgreSQL Arrow COPY import channel bound
   - id: pg-codecs-mod
-    resource: repo:src/rs/vertebra-postgres/src/codecs/mod.rs::DEFAULT_MAX_FIELD_BYTES
+    resource: repo:crates/vertebra-postgres/src/codecs/mod.rs::DEFAULT_MAX_FIELD_BYTES
     title: PostgreSQL codec field byte and nesting depth caps
   - id: pg-codecs-array
-    resource: repo:src/rs/vertebra-postgres/src/codecs/array.rs::MAX_ARRAY_DIMS
+    resource: repo:crates/vertebra-postgres/src/codecs/array.rs::MAX_ARRAY_DIMS
     title: PostgreSQL 6-dimension array cap
   - id: pg-codecs-json
-    resource: repo:src/rs/vertebra-postgres/src/codecs/json.rs
+    resource: repo:crates/vertebra-postgres/src/codecs/json.rs
     title: PostgreSQL JSONB null escape rejection
   - id: pg-codecs-numeric
-    resource: repo:src/rs/vertebra-postgres/src/codecs/numeric.rs::MAX_NUMERIC_DIGITS
+    resource: repo:crates/vertebra-postgres/src/codecs/numeric.rs::MAX_NUMERIC_DIGITS
     title: PostgreSQL numeric scale and digit caps
   - id: pg-codecs-temporal
-    resource: repo:src/rs/vertebra-postgres/src/codecs/temporal.rs
+    resource: repo:crates/vertebra-postgres/src/codecs/temporal.rs
     title: PostgreSQL temporal wire bounds
   - id: pg-types
-    resource: repo:src/rs/vertebra-postgres/src/types.rs::MAX_DOMAIN_DEPTH
+    resource: repo:crates/vertebra-postgres/src/types.rs::MAX_DOMAIN_DEPTH
     title: PostgreSQL domain depth and type discovery bounds
   - id: pg-arrow-schema
-    resource: repo:src/rs/vertebra-postgres/src/arrow/schema.rs::MAX_PGVECTOR_ARROW_DIM
+    resource: repo:crates/vertebra-postgres/src/arrow/schema.rs::MAX_PGVECTOR_ARROW_DIM
     title: PostgreSQL Arrow export batch limits, pgvector cap, and binary rejections
   - id: pg-arrow-writer
-    resource: repo:src/rs/vertebra-postgres/src/arrow/ipc_writer.rs
+    resource: repo:crates/vertebra-postgres/src/arrow/ipc_writer.rs
     title: PostgreSQL Arrow SHM prefix
   - id: pg-arrow-import
-    resource: repo:src/rs/vertebra-postgres/src/arrow/import/plan.rs::MAX_ARROW_COPY_CALL_BYTES
+    resource: repo:crates/vertebra-postgres/src/arrow/import/plan.rs::MAX_ARROW_COPY_CALL_BYTES
     title: PostgreSQL Arrow COPY call and batch byte caps
   - id: pg-deadline
-    resource: repo:src/rs/vertebra-postgres/src/session/deadline.rs::CommandBudget
+    resource: repo:crates/vertebra-postgres/src/session/deadline.rs::CommandBudget
     title: PostgreSQL command deadline validation
   - id: pg-errors
-    resource: repo:src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py
+    resource: repo:crates/vertebra-postgres/src/errors.rs::postgres_error_to_py
     title: PostgreSQL Rust-to-Python exception mapping and transient propagation
   - id: duckdb-inner
-    resource: repo:src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner
+    resource: repo:crates/vertebra-duckdb/src/inner.rs::DuckDBInner
     title: DuckDB pool execution, ColumnHint UUID/TimestampTz hints, and httpfs bootstrap
   - id: duckdb-values
-    resource: repo:src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types
+    resource: repo:crates/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types
     title: DuckDB Timestamp and nested Python value conversion
   - id: sqlite-config
-    resource: repo:src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig
+    resource: repo:crates/vertebra-sqlite/src/config.rs::SqliteClientConfig
     title: SQLite shared and isolated in-memory URI classification
   - id: sqlite-worker
-    resource: repo:src/rs/vertebra-sqlite/src/worker.rs::SqlitePool
+    resource: repo:crates/vertebra-sqlite/src/worker.rs::SqlitePool
     title: SQLite worker pool, shared-memory readers, and clear_bindings on interrupt
   - id: mssql-client
-    resource: repo:src/rs/vertebra-mssql/src/client.rs::MssqlClient
+    resource: repo:crates/vertebra-mssql/src/client.rs::MssqlClient
     title: MSSQL client reset_session and session lifecycle
   - id: mssql-config
-    resource: repo:src/rs/vertebra-mssql/src/config.rs::MssqlClientConfig
+    resource: repo:crates/vertebra-mssql/src/config.rs::MssqlClientConfig
     title: MSSQL ca_pem and server_ca_pem TLS configuration
   - id: mssql-cursor
-    resource: repo:src/rs/vertebra-mssql/src/cursor.rs
+    resource: repo:crates/vertebra-mssql/src/cursor.rs
     title: MSSQL cursor nextset multi-result-set stepping
   - id: mssql-transport
-    resource: repo:src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream
+    resource: repo:crates/vertebra-mssql/src/transport.rs::ResettableTdsStream
     title: MSSQL TDS RESETCONNECTION packet flag wrapper
   - id: db-py-async
-    resource: repo:src/rs/vertebra-db/src/py_async.rs::block_on_db
+    resource: repo:crates/vertebra-db/src/py_async.rs::block_on_db
     title: Sync future bridge via block_on_db and EPERM ShmRegion::create_in_process fallback
   - id: db-py-cursor
-    resource: repo:src/rs/vertebra-db/src/py_cursor.rs::StructHydrationPlan
+    resource: repo:crates/vertebra-db/src/py_cursor.rs::StructHydrationPlan
     title: ABA-safe cached StructHydrationPlan and opt-in PyList column names
   - id: db-wire-encode
-    resource: repo:src/rs/vertebra-db/src/wire_encode.rs::WireQuery
+    resource: repo:crates/vertebra-db/src/wire_encode.rs::WireQuery
     title: Monomorphized WireQuery shared across Rust SQL crates and DataFusion
   - id: gcp-live-tests
-    resource: repo:src/py/tests/integration/db/test_gcp_cloud_db_live.py
+    resource: repo:tests/integration/db/test_gcp_cloud_db_live.py
     title: Opt-in live GCP Spangres SEARCH/CYCLE xfail and emulator lazy_begin tests
 ---
 
@@ -400,7 +400,7 @@ sources:
 
 ### TLS and Post-Quantum Key Exchange (`rustls 0.23.49`)
 
-- **Upstream `rustls 0.23.49` PQ omissions**: `src/rs/Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`, with `aws_lc_rs` enabled in `src/rs/Cargo.toml` (`ring 0.17.14` is also present in the lockfile) [^cargo-toml] [^cargo-lock]. `TlsProfile::crypto_provider` now configures `[kx_group::X25519MLKEM768, kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1]` for `TlsProfile::Strict` [^core-tls], whereas upstream `DEFAULT_KX_GROUPS` and `NamedGroup::post_quantum_secure()` in `rustls-0.23.49` still omit `secp384r1MLKEM1024`.
+- **Upstream `rustls 0.23.49` PQ omissions**: `Cargo.lock` pins `rustls 0.23.49` and `aws-lc-rs 1.20.0`, with `aws_lc_rs` enabled in `Cargo.toml` (`ring 0.17.14` is also present in the lockfile) [^cargo-toml] [^cargo-lock]. `TlsProfile::crypto_provider` now configures `[kx_group::X25519MLKEM768, kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1]` for `TlsProfile::Strict` [^core-tls], whereas upstream `DEFAULT_KX_GROUPS` and `NamedGroup::post_quantum_secure()` in `rustls-0.23.49` still omit `secp384r1MLKEM1024`.
 - **Remaining `TlsProfile::Strict` gaps**: `vertebra-bigquery` REST (`build_rest_http_client`) and `vertebra-spanner` `UpdateDatabaseDdl` REST (`admin_http_client`) enforce `TlsProfile::Strict` (`rustls` TLS 1.3 + PQ groups), and `vertebra-databricks` `WorkspaceTls` enforces minimum TLS 1.3 and `https://` on workspace REST/Thrift `reqwest` clients (`tls_profile="compatible"` default vs `"strict"`, without custom PQ key-exchange group hooks and leaving external `PresignedDownloader`/`TokenSource` clients origin-isolated) [^bq-client] [^spanner-client] [^dbx-client]. `vertebra-spanner` gRPC channels and `vertebra-bigquery` Storage Read/Write gRPC clients have no `TlsProfile::Strict` hook [^spanner-client] [^bq-client], and `vertebra-db2` and `vertebra-mongodb` reject `tls_profile="strict"` [^db2-config] [^mongo-config].
 - **Incomplete `ca_pem` propagation**: In `vertebra-spanner`, `ca_pem` configures `Spanner::builder().with_omni_tls(...)`, `SpannerReadWriteTx`'s `tonic::transport::ClientTlsConfig`, and `UpdateDatabaseDdl`'s `admin_http_client`, but `get_admin_client()` (`DatabaseAdmin::builder()`) does not accept `ca_pem` [^spanner-client] [^spanner-rw-tx]. In `vertebra-bigquery`, `ca_pem` applies only to the REST `reqwest::Client`; Storage Read/Write gRPC clients ignore `ca_pem` and use system plus bundled roots [^bq-client].
 
@@ -473,7 +473,7 @@ sources:
   - `MssqlClient::reset_session` arms `ResettableTdsStream` (`TDS_STATUS_RESETCONNECTION = 0x08`) on the next outgoing `SQLBatch`/`RPCRequest`, `MssqlQueryResult.extra_sets` / `nextset()` steps across multi-result sets, and `MssqlClientConfig.ca_pem` configures custom PEM trust roots (falling back to `server_ca_pem` on Cloud SQL mTLS) [^mssql-client] [^mssql-transport] [^mssql-cursor] [^mssql-config].
 - **`vertebra-oracle` wire vectors and shared `vertebra-db` bounds**:
   - `OracleCellValue::Vector` rejects `NaN` and `Infinity` in both `JsonBytes` and `MsgPackBytes` because vectors encode through `WireCell::RawJson` (`serde_json::to_vec`) [^db-wire-encode].
-  - In `src/rs/vertebra-oracle/src/dialer.rs`, bare `access_token` or `bearer_token` paired with `impersonate_service_account` still returns the bare token through `extract_static_token`. Prefixed (`google_*` and `gcs_*`) and ambient static tokens go through `GcpTokenCache::from_options` and bypass `ORACLE_TOKEN_CACHES` when `is_static()` returns `true`.
+  - In `crates/vertebra-oracle/src/dialer.rs`, bare `access_token` or `bearer_token` paired with `impersonate_service_account` still returns the bare token through `extract_static_token`. Prefixed (`google_*` and `gcs_*`) and ambient static tokens go through `GcpTokenCache::from_options` and bypass `ORACLE_TOKEN_CACHES` when `is_static()` returns `true`.
   - Pinned `trigger_cancel` on PostgreSQL, Oracle, MSSQL, MySQL, Sybase, and DuckDB stays lease-scoped rather than matching an exact `request_id`. For unpinned `DbRpcOp::Cancel`, only PostgreSQL, Oracle, and SQLite match an exact `request_id` (PostgreSQL and Oracle match generation 0 or the same slot up to `lease_generation`, and SQLite keys both pool and dedicated operations by `(lease_slot, lease_generation, request_id)`). MSSQL, Sybase, Db2, MySQL, and DuckDB ignore `request_id` and cancel all active queries in the matching scope: unleased queries when `lease_generation` is 0 (regardless of `lease_slot`, without cancelling leased or pinned queries), or the exact `(lease_slot, lease_generation)` when `lease_generation` is greater than 0. DuckDB interrupts matching unpinned queries through `DuckDBInner::interrupt_matching`, and `begin_close_pool` sets all flags and calls `interrupt_all()`. MySQL tracks active unpinned connection IDs in `MySqlBrokerPool` and sends `KILL QUERY` only for matching active queries (never idle connections), and `MySQLBrokerDialect` defines no `begin_close_pool`. In `GenericBrokerEngine`, `cancel_cursors` runs its scope-wide fallback only when `request_id` is 0, so a missing non-zero `request_id` preserves sibling cursors.
   - `AsyncSQLiteCursor` keeps synchronous call-time state errors, while `AsyncSpannerCursor` returns `ready_err` on `await` to match `impl_async_buffered_cursor_methods!`.
 
@@ -521,7 +521,7 @@ sources:
   - Upstream `NamedGroup::post_quantum_secure(&self)` in `rustls-0.23.49/src/msgs/enums.rs` omits `Self::secp384r1MLKEM1024`, even though `NamedGroup::rank()` in the same file ranks `secp384r1MLKEM1024` at `0` alongside the other post-quantum groups.
   - `SECP384R1MLKEM1024` pairs `SECP384R1` with `MLKEM1024` using `post_quantum_first: false` (`rustls-0.23.49/src/crypto/aws_lc_rs/pq/mod.rs`). Under `Hybrid::fips()` (`rustls-0.23.49/src/crypto/aws_lc_rs/pq/hybrid.rs`), FIPS status checks `classical.fips()` whenever `post_quantum_first` is `false`.
 - **Upstream `mongodb 3.11.0` and `bson 3.1.0`**: `Cargo.lock` pins `mongodb = "=3.11.0"` (`rustls-tls-aws-lc`, `dns-resolver`, `compat-3-3-0`, `bson-3`) and `bson = "=3.1.0"` [^cargo-lock]. `mongodb 3.11.0` constructs `rustls::ClientConfig` internally without protocol or key-exchange hooks, so `tls_profile="strict"` is rejected, and `tls_allow_invalid_hostnames=True` is unsupported under `rustls` [^mongo-config]. BSON limits objects to `16 MiB` and nesting depth to `128`, and BSON `DateTime` truncates Python `datetime` microseconds to milliseconds [^mongo-bson-encode].
-- **Upstream `justybase-db2 = "=0.1.0-alpha.3"`**: `vertebra-db2` rejects explicit port `50000` with TLS because upstream `justybase-db2` rewrites `50000` to `50001` under `use_ssl`, and `justybase-db2` remains the sole transitive source of `ring 0.17.14` in `src/rs/Cargo.lock` [^cargo-lock] [^db2-config].
+- **Upstream `justybase-db2 = "=0.1.0-alpha.3"`**: `vertebra-db2` rejects explicit port `50000` with TLS because upstream `justybase-db2` rewrites `50000` to `50001` under `use_ssl`, and `justybase-db2` remains the sole transitive source of `ring 0.17.14` in `Cargo.lock` [^cargo-lock] [^db2-config].
 - **Spanner service limits**: `MAX_MUTATION_CELLS_PER_BATCH = 80_000`, and `SpannerReadWriteTx` sets `max_decoding_message_size(usize::MAX)` on `tonic` [^spanner-client] [^spanner-rw-tx].
 - **BigQuery Storage Write limit**: `MAX_APPEND_ROWS_CHUNK_BYTES = 9 MiB` with `APPEND_ROWS_FRAME_HEADROOM_BYTES = 64 KiB` [^bq-arrow].
 - **Databricks API and Thrift limits**: Statement Execution REST v2.0 limits `INLINE` payloads to `25 MiB` (`26_214_400` bytes) and `wait_timeout` to `0` or `5..=50` seconds [^dbx-rest-models]. Thrift `TBinaryProtocol` uses `VERSION_1 = 0x8001_0000`, `MAX_THRIFT_DEPTH = 64`, and `MAX_THRIFT_FRAME_BYTES = 256 MiB` [^dbx-thrift-proto].
@@ -531,7 +531,7 @@ sources:
 
 ## Audit Scope and Open Questions
 
-- **Skipped subtrees**: `src/rs/vertebra-postgres/src/replication/`, `tests/`, `benches/`, `mysql`, `oracle`, and non-inherited `vertebra-resp` command handlers (`py_commands.rs` and `streams.rs`) remain outside the full crate-wide audit (`duckdb`, `sqlite`, and `mssql` entries above cover recent driver fixes only). PyO3 glue files sampled rather than read line by line are omitted from findings above.
+- **Skipped subtrees**: `crates/vertebra-postgres/src/replication/`, `tests/`, `benches/`, `mysql`, `oracle`, and non-inherited `vertebra-resp` command handlers (`py_commands.rs` and `streams.rs`) remain outside the full crate-wide audit (`duckdb`, `sqlite`, and `mssql` entries above cover recent driver fixes only). PyO3 glue files sampled rather than read line by line are omitted from findings above.
 - **Open questions**:
   - Should `vertebra-spanner` (`get_admin_client()` and gRPC channels) and `vertebra-bigquery` (Storage Read/Write gRPC clients) wire `ca_pem` and `TlsProfile::Strict` beyond the REST paths?
 
@@ -543,119 +543,119 @@ sources:
 - [Valkey Native Driver Limitations](valkey-limitations.md)
 - [GCP BigQuery and Spanner Drivers](gcp-bigquery-and-spanner-drivers.md)
 
-[^cargo-toml]: `src/rs/Cargo.toml`: Workspace `rustls` `aws_lc_rs` feature and dependency pins.
-[^cargo-lock]: `src/rs/Cargo.lock`: Pinned `rustls 0.23.49`, `aws-lc-rs 1.20.0`, `mongodb 3.11.0`, `bson 3.1.0`, and `justybase-db2 0.1.0-alpha.3`.
-[^core-tls]: `src/rs/vertebra-core/src/tls.rs::TlsProfile`: `TlsProfile` protocol versions and `Strict` key exchange groups.
-[^spanner-client]: `src/rs/vertebra-spanner/src/client.rs::validate_spanner_config`: Spanner channel pool, admin endpoint derivation, DDL polling, and `ca_pem` scoping.
-[^spanner-rw-tx]: `src/rs/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx`: Spanner read-write transaction channel, precommit retries, and `PartialResultDecoder`.
-[^spanner-cursor]: `src/rs/vertebra-spanner/src/cursor.rs::classify_statement_uncached`: Spanner statement classification and DML-only `executemany`.
-[^spanner-arrow]: `src/rs/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder`: Spanner Arrow cell cap and rejected types.
-[^spanner-codec]: `src/rs/vertebra-spanner/src/codec.rs::SpannerTypeCode`: Spanner type decoding, Spangres placeholder rewriting, and value widening.
-[^spanner-errors]: `src/rs/vertebra-spanner/src/errors.rs::SpannerError`: Spanner gRPC code and transient error classification.
-[^bq-client]: `src/rs/vertebra-bigquery/src/client.rs::collect_query_response_pages`: BigQuery REST pool, gRPC caching, polling loop, `ca_pem` scope, and append retry limits.
-[^bq-cursor]: `src/rs/vertebra-bigquery/src/cursor.rs::run_executemany_jobs`: BigQuery sequential `executemany` job execution.
-[^bq-arrow]: `src/rs/vertebra-bigquery/src/arrow_ipc.rs::ArrowAppendPlan`: BigQuery `9 MiB` append chunking, dictionary check, and zero-row batch skipping.
-[^bq-codec]: `src/rs/vertebra-bigquery/src/codec.rs::requires_jobs_insert_sql`: BigQuery strict cell decoding, script promotion, compression validation, and nested parameter handling.
-[^bq-errors]: `src/rs/vertebra-bigquery/src/errors.rs::BigQueryError`: BigQuery canonical status, row error, and transient mapping.
-[^dbx-client]: `src/rs/vertebra-databricks/src/client.rs::WorkspaceTls`: Databricks dual REST and Thrift transport selection, workspace mTLS, and TLS profile enforcement.
-[^dbx-rest-client]: `src/rs/vertebra-databricks/src/rest_client.rs`: Databricks REST redirect policy, backoff, compression, and inline fallback.
-[^dbx-rest-models]: `src/rs/vertebra-databricks/src/rest_models.rs::MAX_INLINE_BYTES`: Databricks REST inline payload cap, `wait_timeout` bounds, and row decoding.
-[^dbx-rest-results]: `src/rs/vertebra-databricks/src/rest_results.rs::get_chunk`: Databricks REST expired presigned URL refresh path.
-[^dbx-download]: `src/rs/vertebra-databricks/src/download.rs::PresignedDownloader`: Databricks presigned download prefetch, redirect cap, and header stripping.
-[^dbx-thrift-client]: `src/rs/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient`: Databricks Thrift polling, fetch size, and cancel timeout.
-[^dbx-thrift-fetch]: `src/rs/vertebra-databricks/src/thrift_fetch.rs`: Databricks Thrift Cloud Fetch presigned link refresh and download handling.
-[^dbx-thrift-proto]: `src/rs/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES`: Databricks `TBinaryProtocol` depth, frame cap, and checked `i32` length bounds.
-[^dbx-token]: `src/rs/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL`: Databricks token callback cache TTL and expiry margin.
-[^dbx-arrow]: `src/rs/vertebra-databricks/src/arrow_ipc.rs::arrow_schema_from_columns`: Databricks Arrow SHM limits, `LZ4_FRAME` compression, and schema mapping.
-[^dbx-arrow-rows]: `src/rs/vertebra-databricks/src/arrow_rows.rs::arrow_cell_to_value`: Databricks Arrow cell conversion limits and `UInt64` stringification.
-[^dbx-codec]: `src/rs/vertebra-databricks/src/codec.rs::rewrite_positional_params_for_rest`: Databricks positional and named parameter rewriting checks.
-[^dbx-errors]: `src/rs/vertebra-databricks/src/errors.rs::DatabricksError`: Databricks secret redaction, SQLSTATE precedence, and Thrift fallback mapping.
-[^resp-lib]: `src/rs/vertebra-resp/src/lib.rs::ensure_rustls_provider`: Shared RESP `aws-lc-rs` provider installer and Cluster redirect parser.
-[^resp-config]: `src/rs/vertebra-resp/src/config.rs::InsecureServerCertVerifier`: Shared RESP TLS profile validation, `RedisBuildOptions`, and URL checks.
-[^resp-transport]: `src/rs/vertebra-resp/src/transport.rs::effective_read_timeout`: RESP blocking command read timeout handling.
-[^resp-codec]: `src/rs/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH`: RESP nesting depth cap.
-[^resp-client]: `src/rs/vertebra-resp/src/client/engine.rs::checkout_connection`: RESP semaphore-bounded `pool_max_size` checkout and cluster redirection retry loop.
-[^resp-cluster]: `src/rs/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT`: RESP `16,384` cluster hash slots.
-[^resp-pubsub]: `src/rs/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES`: RESP pub/sub queue caps and subscribe confirmation timeout.
-[^resp-tracking]: `src/rs/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS`: RESP client-side tracking invalidation buffer cap.
-[^resp-error]: `src/rs/vertebra-resp/src/error.rs::RespError`: RESP error classification and optional `sqlstate`/`vendor_code` metadata.
-[^redis-py-client]: `src/rs/vertebra-resp/src/py_commands.rs::validate_set_options`: Shared RESP `SET` option mutual-exclusion check.
-[^valkey-config]: `src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig`: Valkey client defaults and mTLS configuration surface.
-[^valkey-pubsub]: `src/rs/vertebra-resp/src/pubsub.rs::drain_messages`: Shared RESP pub/sub `drain_messages` default batch size.
-[^db2-config]: `src/rs/vertebra-db2/src/config.rs::parse_tls_profile`: Db2 defaults, port `50000` TLS rejection, strict profile rejection, and GSSAPI pool cap.
-[^db2-transport]: `src/rs/vertebra-db2/src/transport.rs::Db2CancelHandle`: Db2 cancel handle and `rustls` provider installation.
-[^db2-secrets]: `src/rs/vertebra-db2/src/secrets.rs::TempSecretFile`: Db2 zeroized temporary secret files and empty token rejection.
-[^db2-pool]: `src/rs/vertebra-db2/src/pool.rs::Db2PoolCore`: Db2 pool sizing and acquire timeout.
-[^db2-broker]: `src/rs/vertebra-db2/src/broker.rs::Db2BrokerBackend`: Db2 broker cancel registry and LOB/scalar RPC mapping.
-[^db2-streaming]: `src/rs/vertebra-db2/src/streaming.rs::open_arrow_batch_stream`: Db2 bounded Arrow and LOB channels and early-drop poisoning.
-[^db2-arrow]: `src/rs/vertebra-db2/src/arrow_export.rs::sql_type_to_arrow`: Db2 Arrow SHM defaults, `Decimal128` mapping, `Utf8` widening, and rejected LOB export.
-[^db2-codecs]: `src/rs/vertebra-db2/src/codecs.rs::cell_from_upstream`: Db2 `ProgressiveLobReference` rejection and timestamp truncation.
-[^db2-conn]: `src/rs/vertebra-db2/src/connection.rs::validate_identifier`: Db2 ASCII identifier validation.
-[^db2-runner]: `src/rs/vertebra-db2/src/runner.rs::Db2StatementRunner`: Db2 statement runner and progressive LOB materialization.
-[^db2-errors]: `src/rs/vertebra-db2/src/errors.rs::classify_sqlstate`: Db2 SQLCODE, SQLSTATE, and pool error mapping.
-[^sybase-config]: `src/rs/vertebra-sybase/src/config.rs::SybasePasswordEncryption`: Sybase defaults and password encryption modes.
-[^sybase-tls]: `src/rs/vertebra-sybase/src/tls.rs::EncryptOnlyVerifier`: Sybase TLS verifiers and mTLS requirements.
-[^sybase-broker]: `src/rs/vertebra-sybase/src/broker.rs::SybaseBrokerBackend`: Sybase bounded `SybaseBrokerPool` and broker RPC backend.
-[^sybase-session]: `src/rs/vertebra-sybase/src/session.rs::RetryPlain`: Sybase bootstrap SQL, opt-in `allow_plaintext_login` `Auto` retry, and database name validation.
-[^sybase-exec]: `src/rs/vertebra-sybase/src/exec.rs::send_attention_and_drain`: Sybase attention cancel flow for timeouts and explicit cancels.
-[^sybase-stmt-cache]: `src/rs/vertebra-sybase/src/stmt_cache.rs`: Sybase dynamic statement cache naming and disable switch.
-[^sybase-packet]: `src/rs/vertebra-sybase/src/tds/packet.rs::DEFAULT_MAX_MESSAGE_BYTES`: Sybase TDS packet clamping and message size cap.
-[^sybase-login]: `src/rs/vertebra-sybase/src/tds/login.rs::TDS_LOGIN_RECORD_LEN`: Sybase fixed TDS 5.0 login record field lengths.
-[^sybase-auth]: `src/rs/vertebra-sybase/src/tds/auth.rs`: Sybase `ENCRYPT3`/`ENCRYPT4` RSA-OAEP-SHA1 authentication limits.
-[^sybase-arrow]: `src/rs/vertebra-sybase/src/arrow_export.rs::rescale_decimal`: Sybase Arrow SHM defaults and checked exact decimal rescale.
-[^sybase-numeric]: `src/rs/vertebra-sybase/src/codecs/numeric.rs::MAX_SYBASE_NUMERIC_PRECISION`: Sybase numeric precision cap.
-[^sybase-temporal]: `src/rs/vertebra-sybase/src/codecs/temporal.rs`: Sybase `BIGDATETIME` bounds.
-[^sybase-errors]: `src/rs/vertebra-sybase/src/errors.rs::is_fatal_severity`: Sybase severity, msgno, and transient `QueryCancelled` mapping.
-[^mongo-config]: `src/rs/vertebra-mongodb/src/config.rs::build_client_options`: MongoDB config validation, GSSAPI feature gating, DocumentDB defaults, and TLS limits.
-[^mongo-tls-ca]: `src/rs/vertebra-mongodb/src/tls_ca.rs::TempCaFile`: MongoDB zeroized temporary CA PEM file.
-[^mongo-engine]: `src/rs/vertebra-mongodb/src/engine.rs::MongoEngine`: MongoDB `socket_timeout_ms` enforcement and immediate shutdown behavior.
-[^mongo-cursor]: `src/rs/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS`: MongoDB cursor batching and Arrow schema inference buffering.
-[^mongo-oidc]: `src/rs/vertebra-mongodb/src/oidc.rs`: MongoDB machine-only OIDC callback execution.
-[^mongo-arrow]: `src/rs/vertebra-mongodb/src/arrow_export.rs::DEFAULT_ARROW_BATCH_ROWS`: MongoDB Arrow SHM defaults and exact `Int64`-to-`Float64` range check.
-[^mongo-arrow-schema]: `src/rs/vertebra-mongodb/src/arrow_schema.rs`: MongoDB eight-type Arrow export surface and dotted field traversal.
-[^mongo-bson-decode]: `src/rs/vertebra-mongodb/src/bson_decode.rs`: MongoDB `DbPointer` rejection and UUID representation limits.
-[^mongo-bson-encode]: `src/rs/vertebra-mongodb/src/bson_encode.rs::MAX_BSON_NESTING_DEPTH`: MongoDB `16 MiB` size cap, `128` depth cap, and Python type coercion limits.
-[^mongo-py-args]: `src/rs/vertebra-mongodb/src/py_client_args.rs`: MongoDB runtime AWS RDS CA PEM lookup.
-[^mongo-py-async]: `src/rs/vertebra-mongodb/src/py_async_client.rs::AsyncMongoDBClient`: MongoDB async client exposed method surface.
-[^mongo-py-sync]: `src/rs/vertebra-mongodb/src/py_sync_client.rs::SyncMongoDBClient`: MongoDB sync client exposed method surface.
-[^mongo-error]: `src/rs/vertebra-mongodb/src/error.rs`: MongoDB URI redaction, code mapping, aggregated bulk write errors, and `sqlstate=None`.
-[^pg-lib]: `src/rs/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn`: PostgreSQL broker DSN `verify-full` `sslmode` default and savepoint identifier check.
-[^pg-config]: `src/rs/vertebra-postgres/src/config.rs::RawPostgresOptions`: PostgreSQL option defaults, strict TLS rejection, and unix socket constraints.
-[^pg-tls]: `src/rs/vertebra-postgres/src/tls.rs`: PostgreSQL TLS profile forwarding, `ca_pem` gating, and strict channel binding enforcement.
-[^pg-protocol]: `src/rs/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH`: PostgreSQL `16 MiB` backend frame limit.
-[^pg-auth]: `src/rs/vertebra-postgres/src/auth.rs::MAX_SCRAM_ITERATIONS`: PostgreSQL SCRAM iteration cap and rejected legacy auth mechanisms.
-[^pg-binding]: `src/rs/vertebra-postgres/src/binding.rs::UnsupportedAuth`: PostgreSQL `tls_server_end_point` Ed25519/Ed448 rejection.
-[^pg-cancel]: `src/rs/vertebra-postgres/src/cancel.rs::MAX_VARIABLE_CANCEL_SECRET_BYTES`: PostgreSQL variable cancel secret size limit.
-[^pg-pool]: `src/rs/vertebra-postgres/src/pool.rs::PostgresPoolOptions`: PostgreSQL pool sizing and timeout defaults.
-[^pg-pipeline]: `src/rs/vertebra-postgres/src/pipeline.rs::PipelineLimits`: PostgreSQL pipeline operation and byte limits.
-[^pg-pipeline-guard]: `src/rs/vertebra-postgres/src/pipeline_guard.rs`: PostgreSQL pipeline transaction and `COPY` statement blocklist.
-[^pg-statements]: `src/rs/vertebra-postgres/src/statements.rs::PoolerMode`: PostgreSQL statement cache behavior across pooler modes.
-[^pg-notify]: `src/rs/vertebra-postgres/src/notifications.rs::PostgresListener`: PostgreSQL listener queue caps, channel length, and pooler restrictions.
-[^pg-alloydb]: `src/rs/vertebra-postgres/src/cloud/alloydb.rs::ALLOYDB_SERVER_PORT`: PostgreSQL AlloyDB `v1beta`/`v1alpha` fallback and certificate duration.
-[^pg-keys]: `src/rs/vertebra-postgres/src/cloud/keys.rs`: PostgreSQL cloud ephemeral 2048-bit RSA keypair generation.
-[^pg-material]: `src/rs/vertebra-postgres/src/cloud/material.rs::MATERIAL_REFRESH_LEAD_MS`: PostgreSQL cloud material refresh lead and admin endpoint limits.
-[^pg-copy-binary]: `src/rs/vertebra-postgres/src/copy/binary.rs::DEFAULT_MAX_COPY_ROW_BYTES`: PostgreSQL binary `COPY` row, field, extension, and flag restrictions.
-[^pg-copy-in]: `src/rs/vertebra-postgres/src/copy/copy_in.rs::write_arrow_input`: PostgreSQL Arrow `COPY` import channel bound.
-[^pg-codecs-mod]: `src/rs/vertebra-postgres/src/codecs/mod.rs::DEFAULT_MAX_FIELD_BYTES`: PostgreSQL codec field byte and nesting depth caps.
-[^pg-codecs-array]: `src/rs/vertebra-postgres/src/codecs/array.rs::MAX_ARRAY_DIMS`: PostgreSQL 6-dimension array cap.
-[^pg-codecs-json]: `src/rs/vertebra-postgres/src/codecs/json.rs`: PostgreSQL JSONB null escape rejection.
-[^pg-codecs-numeric]: `src/rs/vertebra-postgres/src/codecs/numeric.rs::MAX_NUMERIC_DIGITS`: PostgreSQL numeric scale and digit caps.
-[^pg-codecs-temporal]: `src/rs/vertebra-postgres/src/codecs/temporal.rs`: PostgreSQL temporal wire bounds.
-[^pg-types]: `src/rs/vertebra-postgres/src/types.rs::MAX_DOMAIN_DEPTH`: PostgreSQL domain depth and type discovery bounds.
-[^pg-arrow-schema]: `src/rs/vertebra-postgres/src/arrow/schema.rs::MAX_PGVECTOR_ARROW_DIM`: PostgreSQL Arrow export batch limits, pgvector cap, and binary rejections.
-[^pg-arrow-writer]: `src/rs/vertebra-postgres/src/arrow/ipc_writer.rs`: PostgreSQL Arrow SHM prefix.
-[^pg-arrow-import]: `src/rs/vertebra-postgres/src/arrow/import/plan.rs::MAX_ARROW_COPY_CALL_BYTES`: PostgreSQL Arrow `COPY` call and batch byte caps.
-[^pg-deadline]: `src/rs/vertebra-postgres/src/session/deadline.rs::CommandBudget`: PostgreSQL command deadline validation.
-[^pg-errors]: `src/rs/vertebra-postgres/src/errors.rs::postgres_error_to_py`: PostgreSQL Rust-to-Python exception mapping and transient propagation.
-[^duckdb-inner]: `src/rs/vertebra-duckdb/src/inner.rs::DuckDBInner`: DuckDB pool execution, `ColumnHint` `Uuid`/`TimestampTz` hints, and `httpfs` bootstrap.
-[^duckdb-values]: `src/rs/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types`: DuckDB `Timestamp` and nested Python value conversion.
-[^sqlite-config]: `src/rs/vertebra-sqlite/src/config.rs::SqliteClientConfig`: SQLite shared and isolated in-memory URI classification.
-[^sqlite-worker]: `src/rs/vertebra-sqlite/src/worker.rs::SqlitePool`: SQLite worker pool, shared-memory readers, and `clear_bindings` on interrupt.
-[^mssql-client]: `src/rs/vertebra-mssql/src/client.rs::MssqlClient`: MSSQL client `reset_session` and session lifecycle.
-[^mssql-config]: `src/rs/vertebra-mssql/src/config.rs::MssqlClientConfig`: MSSQL `ca_pem` and `server_ca_pem` TLS configuration.
-[^mssql-cursor]: `src/rs/vertebra-mssql/src/cursor.rs`: MSSQL cursor `nextset` multi-result-set stepping.
-[^mssql-transport]: `src/rs/vertebra-mssql/src/transport.rs::ResettableTdsStream`: MSSQL TDS `RESETCONNECTION` packet flag wrapper.
-[^db-py-async]: `src/rs/vertebra-db/src/py_async.rs::block_on_db`: Sync future bridge via `block_on_db` and `EPERM` `ShmRegion::create_in_process` fallback.
-[^db-py-cursor]: `src/rs/vertebra-db/src/py_cursor.rs::StructHydrationPlan`: ABA-safe cached `StructHydrationPlan` and opt-in `PyList` column names.
-[^db-wire-encode]: `src/rs/vertebra-db/src/wire_encode.rs::WireQuery`: Monomorphized `WireQuery` shared across Rust SQL crates and DataFusion.
-[^gcp-live-tests]: `src/py/tests/integration/db/test_gcp_cloud_db_live.py`: Opt-in live GCP Spangres `SEARCH`/`CYCLE` xfail and emulator `lazy_begin` tests.
+[^cargo-toml]: `Cargo.toml`: Workspace `rustls` `aws_lc_rs` feature and dependency pins.
+[^cargo-lock]: `Cargo.lock`: Pinned `rustls 0.23.49`, `aws-lc-rs 1.20.0`, `mongodb 3.11.0`, `bson 3.1.0`, and `justybase-db2 0.1.0-alpha.3`.
+[^core-tls]: `crates/vertebra-core/src/tls.rs::TlsProfile`: `TlsProfile` protocol versions and `Strict` key exchange groups.
+[^spanner-client]: `crates/vertebra-spanner/src/client.rs::validate_spanner_config`: Spanner channel pool, admin endpoint derivation, DDL polling, and `ca_pem` scoping.
+[^spanner-rw-tx]: `crates/vertebra-spanner/src/rw_tx.rs::SpannerReadWriteTx`: Spanner read-write transaction channel, precommit retries, and `PartialResultDecoder`.
+[^spanner-cursor]: `crates/vertebra-spanner/src/cursor.rs::classify_statement_uncached`: Spanner statement classification and DML-only `executemany`.
+[^spanner-arrow]: `crates/vertebra-spanner/src/arrow_ipc.rs::SpannerColumnEncoder`: Spanner Arrow cell cap and rejected types.
+[^spanner-codec]: `crates/vertebra-spanner/src/codec.rs::SpannerTypeCode`: Spanner type decoding, Spangres placeholder rewriting, and value widening.
+[^spanner-errors]: `crates/vertebra-spanner/src/errors.rs::SpannerError`: Spanner gRPC code and transient error classification.
+[^bq-client]: `crates/vertebra-bigquery/src/client.rs::collect_query_response_pages`: BigQuery REST pool, gRPC caching, polling loop, `ca_pem` scope, and append retry limits.
+[^bq-cursor]: `crates/vertebra-bigquery/src/cursor.rs::run_executemany_jobs`: BigQuery sequential `executemany` job execution.
+[^bq-arrow]: `crates/vertebra-bigquery/src/arrow_ipc.rs::ArrowAppendPlan`: BigQuery `9 MiB` append chunking, dictionary check, and zero-row batch skipping.
+[^bq-codec]: `crates/vertebra-bigquery/src/codec.rs::requires_jobs_insert_sql`: BigQuery strict cell decoding, script promotion, compression validation, and nested parameter handling.
+[^bq-errors]: `crates/vertebra-bigquery/src/errors.rs::BigQueryError`: BigQuery canonical status, row error, and transient mapping.
+[^dbx-client]: `crates/vertebra-databricks/src/client.rs::WorkspaceTls`: Databricks dual REST and Thrift transport selection, workspace mTLS, and TLS profile enforcement.
+[^dbx-rest-client]: `crates/vertebra-databricks/src/rest_client.rs`: Databricks REST redirect policy, backoff, compression, and inline fallback.
+[^dbx-rest-models]: `crates/vertebra-databricks/src/rest_models.rs::MAX_INLINE_BYTES`: Databricks REST inline payload cap, `wait_timeout` bounds, and row decoding.
+[^dbx-rest-results]: `crates/vertebra-databricks/src/rest_results.rs::get_chunk`: Databricks REST expired presigned URL refresh path.
+[^dbx-download]: `crates/vertebra-databricks/src/download.rs::PresignedDownloader`: Databricks presigned download prefetch, redirect cap, and header stripping.
+[^dbx-thrift-client]: `crates/vertebra-databricks/src/thrift_client.rs::ThriftHttpClient`: Databricks Thrift polling, fetch size, and cancel timeout.
+[^dbx-thrift-fetch]: `crates/vertebra-databricks/src/thrift_fetch.rs`: Databricks Thrift Cloud Fetch presigned link refresh and download handling.
+[^dbx-thrift-proto]: `crates/vertebra-databricks/src/thrift_proto.rs::MAX_THRIFT_FRAME_BYTES`: Databricks `TBinaryProtocol` depth, frame cap, and checked `i32` length bounds.
+[^dbx-token]: `crates/vertebra-databricks/src/token.rs::DEFAULT_CALLBACK_CACHE_TTL`: Databricks token callback cache TTL and expiry margin.
+[^dbx-arrow]: `crates/vertebra-databricks/src/arrow_ipc.rs::arrow_schema_from_columns`: Databricks Arrow SHM limits, `LZ4_FRAME` compression, and schema mapping.
+[^dbx-arrow-rows]: `crates/vertebra-databricks/src/arrow_rows.rs::arrow_cell_to_value`: Databricks Arrow cell conversion limits and `UInt64` stringification.
+[^dbx-codec]: `crates/vertebra-databricks/src/codec.rs::rewrite_positional_params_for_rest`: Databricks positional and named parameter rewriting checks.
+[^dbx-errors]: `crates/vertebra-databricks/src/errors.rs::DatabricksError`: Databricks secret redaction, SQLSTATE precedence, and Thrift fallback mapping.
+[^resp-lib]: `crates/vertebra-resp/src/lib.rs::ensure_rustls_provider`: Shared RESP `aws-lc-rs` provider installer and Cluster redirect parser.
+[^resp-config]: `crates/vertebra-resp/src/config.rs::InsecureServerCertVerifier`: Shared RESP TLS profile validation, `RedisBuildOptions`, and URL checks.
+[^resp-transport]: `crates/vertebra-resp/src/transport.rs::effective_read_timeout`: RESP blocking command read timeout handling.
+[^resp-codec]: `crates/vertebra-resp/src/codec.rs::MAX_RESP_DEPTH`: RESP nesting depth cap.
+[^resp-client]: `crates/vertebra-resp/src/client/engine.rs::checkout_connection`: RESP semaphore-bounded `pool_max_size` checkout and cluster redirection retry loop.
+[^resp-cluster]: `crates/vertebra-resp/src/cluster.rs::CLUSTER_SLOTS_COUNT`: RESP `16,384` cluster hash slots.
+[^resp-pubsub]: `crates/vertebra-resp/src/pubsub.rs::MAX_PUBSUB_MESSAGES`: RESP pub/sub queue caps and subscribe confirmation timeout.
+[^resp-tracking]: `crates/vertebra-resp/src/tracking.rs::MAX_INVALIDATION_EVENTS`: RESP client-side tracking invalidation buffer cap.
+[^resp-error]: `crates/vertebra-resp/src/error.rs::RespError`: RESP error classification and optional `sqlstate`/`vendor_code` metadata.
+[^redis-py-client]: `crates/vertebra-resp/src/py_commands.rs::validate_set_options`: Shared RESP `SET` option mutual-exclusion check.
+[^valkey-config]: `crates/vertebra-valkey/src/config.rs::ValkeyClientConfig`: Valkey client defaults and mTLS configuration surface.
+[^valkey-pubsub]: `crates/vertebra-resp/src/pubsub.rs::drain_messages`: Shared RESP pub/sub `drain_messages` default batch size.
+[^db2-config]: `crates/vertebra-db2/src/config.rs::parse_tls_profile`: Db2 defaults, port `50000` TLS rejection, strict profile rejection, and GSSAPI pool cap.
+[^db2-transport]: `crates/vertebra-db2/src/transport.rs::Db2CancelHandle`: Db2 cancel handle and `rustls` provider installation.
+[^db2-secrets]: `crates/vertebra-db2/src/secrets.rs::TempSecretFile`: Db2 zeroized temporary secret files and empty token rejection.
+[^db2-pool]: `crates/vertebra-db2/src/pool.rs::Db2PoolCore`: Db2 pool sizing and acquire timeout.
+[^db2-broker]: `crates/vertebra-db2/src/broker.rs::Db2BrokerBackend`: Db2 broker cancel registry and LOB/scalar RPC mapping.
+[^db2-streaming]: `crates/vertebra-db2/src/streaming.rs::open_arrow_batch_stream`: Db2 bounded Arrow and LOB channels and early-drop poisoning.
+[^db2-arrow]: `crates/vertebra-db2/src/arrow_export.rs::sql_type_to_arrow`: Db2 Arrow SHM defaults, `Decimal128` mapping, `Utf8` widening, and rejected LOB export.
+[^db2-codecs]: `crates/vertebra-db2/src/codecs.rs::cell_from_upstream`: Db2 `ProgressiveLobReference` rejection and timestamp truncation.
+[^db2-conn]: `crates/vertebra-db2/src/connection.rs::validate_identifier`: Db2 ASCII identifier validation.
+[^db2-runner]: `crates/vertebra-db2/src/runner.rs::Db2StatementRunner`: Db2 statement runner and progressive LOB materialization.
+[^db2-errors]: `crates/vertebra-db2/src/errors.rs::classify_sqlstate`: Db2 SQLCODE, SQLSTATE, and pool error mapping.
+[^sybase-config]: `crates/vertebra-sybase/src/config.rs::SybasePasswordEncryption`: Sybase defaults and password encryption modes.
+[^sybase-tls]: `crates/vertebra-sybase/src/tls.rs::EncryptOnlyVerifier`: Sybase TLS verifiers and mTLS requirements.
+[^sybase-broker]: `crates/vertebra-sybase/src/broker.rs::SybaseBrokerBackend`: Sybase bounded `SybaseBrokerPool` and broker RPC backend.
+[^sybase-session]: `crates/vertebra-sybase/src/session.rs::RetryPlain`: Sybase bootstrap SQL, opt-in `allow_plaintext_login` `Auto` retry, and database name validation.
+[^sybase-exec]: `crates/vertebra-sybase/src/exec.rs::send_attention_and_drain`: Sybase attention cancel flow for timeouts and explicit cancels.
+[^sybase-stmt-cache]: `crates/vertebra-sybase/src/stmt_cache.rs`: Sybase dynamic statement cache naming and disable switch.
+[^sybase-packet]: `crates/vertebra-sybase/src/tds/packet.rs::DEFAULT_MAX_MESSAGE_BYTES`: Sybase TDS packet clamping and message size cap.
+[^sybase-login]: `crates/vertebra-sybase/src/tds/login.rs::TDS_LOGIN_RECORD_LEN`: Sybase fixed TDS 5.0 login record field lengths.
+[^sybase-auth]: `crates/vertebra-sybase/src/tds/auth.rs`: Sybase `ENCRYPT3`/`ENCRYPT4` RSA-OAEP-SHA1 authentication limits.
+[^sybase-arrow]: `crates/vertebra-sybase/src/arrow_export.rs::rescale_decimal`: Sybase Arrow SHM defaults and checked exact decimal rescale.
+[^sybase-numeric]: `crates/vertebra-sybase/src/codecs/numeric.rs::MAX_SYBASE_NUMERIC_PRECISION`: Sybase numeric precision cap.
+[^sybase-temporal]: `crates/vertebra-sybase/src/codecs/temporal.rs`: Sybase `BIGDATETIME` bounds.
+[^sybase-errors]: `crates/vertebra-sybase/src/errors.rs::is_fatal_severity`: Sybase severity, msgno, and transient `QueryCancelled` mapping.
+[^mongo-config]: `crates/vertebra-mongodb/src/config.rs::build_client_options`: MongoDB config validation, GSSAPI feature gating, DocumentDB defaults, and TLS limits.
+[^mongo-tls-ca]: `crates/vertebra-mongodb/src/tls_ca.rs::TempCaFile`: MongoDB zeroized temporary CA PEM file.
+[^mongo-engine]: `crates/vertebra-mongodb/src/engine.rs::MongoEngine`: MongoDB `socket_timeout_ms` enforcement and immediate shutdown behavior.
+[^mongo-cursor]: `crates/vertebra-mongodb/src/cursor.rs::DEFAULT_CURSOR_BATCH_DOCS`: MongoDB cursor batching and Arrow schema inference buffering.
+[^mongo-oidc]: `crates/vertebra-mongodb/src/oidc.rs`: MongoDB machine-only OIDC callback execution.
+[^mongo-arrow]: `crates/vertebra-mongodb/src/arrow_export.rs::DEFAULT_ARROW_BATCH_ROWS`: MongoDB Arrow SHM defaults and exact `Int64`-to-`Float64` range check.
+[^mongo-arrow-schema]: `crates/vertebra-mongodb/src/arrow_schema.rs`: MongoDB eight-type Arrow export surface and dotted field traversal.
+[^mongo-bson-decode]: `crates/vertebra-mongodb/src/bson_decode.rs`: MongoDB `DbPointer` rejection and UUID representation limits.
+[^mongo-bson-encode]: `crates/vertebra-mongodb/src/bson_encode.rs::MAX_BSON_NESTING_DEPTH`: MongoDB `16 MiB` size cap, `128` depth cap, and Python type coercion limits.
+[^mongo-py-args]: `crates/vertebra-mongodb/src/py_client_args.rs`: MongoDB runtime AWS RDS CA PEM lookup.
+[^mongo-py-async]: `crates/vertebra-mongodb/src/py_async_client.rs::AsyncMongoDBClient`: MongoDB async client exposed method surface.
+[^mongo-py-sync]: `crates/vertebra-mongodb/src/py_sync_client.rs::SyncMongoDBClient`: MongoDB sync client exposed method surface.
+[^mongo-error]: `crates/vertebra-mongodb/src/error.rs`: MongoDB URI redaction, code mapping, aggregated bulk write errors, and `sqlstate=None`.
+[^pg-lib]: `crates/vertebra-postgres/src/lib.rs::parse_postgres_broker_dsn`: PostgreSQL broker DSN `verify-full` `sslmode` default and savepoint identifier check.
+[^pg-config]: `crates/vertebra-postgres/src/config.rs::RawPostgresOptions`: PostgreSQL option defaults, strict TLS rejection, and unix socket constraints.
+[^pg-tls]: `crates/vertebra-postgres/src/tls.rs`: PostgreSQL TLS profile forwarding, `ca_pem` gating, and strict channel binding enforcement.
+[^pg-protocol]: `crates/vertebra-postgres/src/protocol.rs::MAX_BACKEND_FRAME_LENGTH`: PostgreSQL `16 MiB` backend frame limit.
+[^pg-auth]: `crates/vertebra-postgres/src/auth.rs::MAX_SCRAM_ITERATIONS`: PostgreSQL SCRAM iteration cap and rejected legacy auth mechanisms.
+[^pg-binding]: `crates/vertebra-postgres/src/binding.rs::UnsupportedAuth`: PostgreSQL `tls_server_end_point` Ed25519/Ed448 rejection.
+[^pg-cancel]: `crates/vertebra-postgres/src/cancel.rs::MAX_VARIABLE_CANCEL_SECRET_BYTES`: PostgreSQL variable cancel secret size limit.
+[^pg-pool]: `crates/vertebra-postgres/src/pool.rs::PostgresPoolOptions`: PostgreSQL pool sizing and timeout defaults.
+[^pg-pipeline]: `crates/vertebra-postgres/src/pipeline.rs::PipelineLimits`: PostgreSQL pipeline operation and byte limits.
+[^pg-pipeline-guard]: `crates/vertebra-postgres/src/pipeline_guard.rs`: PostgreSQL pipeline transaction and `COPY` statement blocklist.
+[^pg-statements]: `crates/vertebra-postgres/src/statements.rs::PoolerMode`: PostgreSQL statement cache behavior across pooler modes.
+[^pg-notify]: `crates/vertebra-postgres/src/notifications.rs::PostgresListener`: PostgreSQL listener queue caps, channel length, and pooler restrictions.
+[^pg-alloydb]: `crates/vertebra-postgres/src/cloud/alloydb.rs::ALLOYDB_SERVER_PORT`: PostgreSQL AlloyDB `v1beta`/`v1alpha` fallback and certificate duration.
+[^pg-keys]: `crates/vertebra-postgres/src/cloud/keys.rs`: PostgreSQL cloud ephemeral 2048-bit RSA keypair generation.
+[^pg-material]: `crates/vertebra-postgres/src/cloud/material.rs::MATERIAL_REFRESH_LEAD_MS`: PostgreSQL cloud material refresh lead and admin endpoint limits.
+[^pg-copy-binary]: `crates/vertebra-postgres/src/copy/binary.rs::DEFAULT_MAX_COPY_ROW_BYTES`: PostgreSQL binary `COPY` row, field, extension, and flag restrictions.
+[^pg-copy-in]: `crates/vertebra-postgres/src/copy/copy_in.rs::write_arrow_input`: PostgreSQL Arrow `COPY` import channel bound.
+[^pg-codecs-mod]: `crates/vertebra-postgres/src/codecs/mod.rs::DEFAULT_MAX_FIELD_BYTES`: PostgreSQL codec field byte and nesting depth caps.
+[^pg-codecs-array]: `crates/vertebra-postgres/src/codecs/array.rs::MAX_ARRAY_DIMS`: PostgreSQL 6-dimension array cap.
+[^pg-codecs-json]: `crates/vertebra-postgres/src/codecs/json.rs`: PostgreSQL JSONB null escape rejection.
+[^pg-codecs-numeric]: `crates/vertebra-postgres/src/codecs/numeric.rs::MAX_NUMERIC_DIGITS`: PostgreSQL numeric scale and digit caps.
+[^pg-codecs-temporal]: `crates/vertebra-postgres/src/codecs/temporal.rs`: PostgreSQL temporal wire bounds.
+[^pg-types]: `crates/vertebra-postgres/src/types.rs::MAX_DOMAIN_DEPTH`: PostgreSQL domain depth and type discovery bounds.
+[^pg-arrow-schema]: `crates/vertebra-postgres/src/arrow/schema.rs::MAX_PGVECTOR_ARROW_DIM`: PostgreSQL Arrow export batch limits, pgvector cap, and binary rejections.
+[^pg-arrow-writer]: `crates/vertebra-postgres/src/arrow/ipc_writer.rs`: PostgreSQL Arrow SHM prefix.
+[^pg-arrow-import]: `crates/vertebra-postgres/src/arrow/import/plan.rs::MAX_ARROW_COPY_CALL_BYTES`: PostgreSQL Arrow `COPY` call and batch byte caps.
+[^pg-deadline]: `crates/vertebra-postgres/src/session/deadline.rs::CommandBudget`: PostgreSQL command deadline validation.
+[^pg-errors]: `crates/vertebra-postgres/src/errors.rs::postgres_error_to_py`: PostgreSQL Rust-to-Python exception mapping and transient propagation.
+[^duckdb-inner]: `crates/vertebra-duckdb/src/inner.rs::DuckDBInner`: DuckDB pool execution, `ColumnHint` `Uuid`/`TimestampTz` hints, and `httpfs` bootstrap.
+[^duckdb-values]: `crates/vertebra-duckdb/src/values.rs::duck_value_to_py_with_types`: DuckDB `Timestamp` and nested Python value conversion.
+[^sqlite-config]: `crates/vertebra-sqlite/src/config.rs::SqliteClientConfig`: SQLite shared and isolated in-memory URI classification.
+[^sqlite-worker]: `crates/vertebra-sqlite/src/worker.rs::SqlitePool`: SQLite worker pool, shared-memory readers, and `clear_bindings` on interrupt.
+[^mssql-client]: `crates/vertebra-mssql/src/client.rs::MssqlClient`: MSSQL client `reset_session` and session lifecycle.
+[^mssql-config]: `crates/vertebra-mssql/src/config.rs::MssqlClientConfig`: MSSQL `ca_pem` and `server_ca_pem` TLS configuration.
+[^mssql-cursor]: `crates/vertebra-mssql/src/cursor.rs`: MSSQL cursor `nextset` multi-result-set stepping.
+[^mssql-transport]: `crates/vertebra-mssql/src/transport.rs::ResettableTdsStream`: MSSQL TDS `RESETCONNECTION` packet flag wrapper.
+[^db-py-async]: `crates/vertebra-db/src/py_async.rs::block_on_db`: Sync future bridge via `block_on_db` and `EPERM` `ShmRegion::create_in_process` fallback.
+[^db-py-cursor]: `crates/vertebra-db/src/py_cursor.rs::StructHydrationPlan`: ABA-safe cached `StructHydrationPlan` and opt-in `PyList` column names.
+[^db-wire-encode]: `crates/vertebra-db/src/wire_encode.rs::WireQuery`: Monomorphized `WireQuery` shared across Rust SQL crates and DataFusion.
+[^gcp-live-tests]: `tests/integration/db/test_gcp_cloud_db_live.py`: Opt-in live GCP Spangres `SEARCH`/`CYCLE` xfail and emulator `lazy_begin` tests.

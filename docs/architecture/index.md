@@ -1,6 +1,6 @@
 # Architecture Overview
 
-Vertebra is split into Rust crates (`src/rs/`), Python packages (`src/py/vertebra/`), and the `@vertebra/client` TypeScript SDK (`src/ts/vertebra-client/`).
+Vertebra is split into Rust crates (`crates/`), Python packages (`python/vertebra/`), and the `@vertebra/client` TypeScript SDK (`js/vertebra-client/`).
 
 ## Architecture Chapters
 

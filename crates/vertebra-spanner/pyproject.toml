@@ -48,12 +48,12 @@ classifiers = [
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
 Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-spanner"
+Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-spanner"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 
 [tool.maturin]
-python-source = "../../py"
+python-source = "../../python"
 python-packages = []
 module-name = "vertebra.db.adapters.spanner._native"
 features = ["extension-module"]
@@ -63,16 +63,16 @@ include = [
 exclude = [
     "**/__pycache__/**",
     "**/*.pyc",
-    "**/py/vertebra/**/*.py",
-    "**/py/vertebra/**/*.so",
-    "**/py/vertebra/**/*.pyd",
-    "**/py/vertebra/**/*.dylib",
-    "**/py/vertebra/py.typed",
-    "**/py/vertebra/_vertebra.pyi",
-    "**/py/vertebra/_testing.py*",
-    "**/py/vertebra/framework/**",
-    "**/py/vertebra/server/**",
-    "**/py/vertebra/build/**",
-    "**/py/vertebra/storage/**",
-    "**/py/vertebra/db/adapters/{bigquery,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,sqlite,sybase,valkey}/**",
+    "**/python/vertebra/**/*.py",
+    "**/python/vertebra/**/*.so",
+    "**/python/vertebra/**/*.pyd",
+    "**/python/vertebra/**/*.dylib",
+    "**/python/vertebra/py.typed",
+    "**/python/vertebra/_vertebra.pyi",
+    "**/python/vertebra/_testing.py*",
+    "**/python/vertebra/framework/**",
+    "**/python/vertebra/server/**",
+    "**/python/vertebra/build/**",
+    "**/python/vertebra/storage/**",
+    "**/python/vertebra/db/adapters/{bigquery,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,sqlite,sybase,valkey}/**",
 ]

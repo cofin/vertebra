@@ -49,8 +49,8 @@ You are a write-enabled specialist executing fixes and implementations in `runti
 
 # Verification
 
-1. Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`.
-2. Run `cargo clippy --manifest-path src/rs/Cargo.toml --workspace --all-targets --features tls,compression,gcp -- -D warnings`.
+1. Run `cargo test --manifest-path Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`.
+2. Run `cargo clippy --manifest-path Cargo.toml --workspace --all-targets --features tls,compression,gcp -- -D warnings`.
 
 # Output Contract
 

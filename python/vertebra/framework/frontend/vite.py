@@ -355,7 +355,7 @@ def vite_asset(
 def get_vertebra_client_path() -> Path:
     """Return the filesystem path to the ``@vertebra/client`` TypeScript SDK package."""
     cwd = Path.cwd()
-    repo_ts_path = cwd / "src" / "ts" / "vertebra-client"
+    repo_ts_path = cwd / "js" / "vertebra-client"
     if repo_ts_path.is_dir():
         return repo_ts_path
 

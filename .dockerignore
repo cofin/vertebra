@@ -18,9 +18,9 @@ build/
 site/
 scratch/
 node_modules/
-src/rs/target/
-src/rs/target-ft/
-src/ts/vertebra-client/node_modules/
+target/
+target-ft/
+js/vertebra-client/node_modules/
 tools/benchmarks/results/*.jsonl
 tools/benchmarks/results/*.duckdb
 tools/benchmarks/results/*.duckdb.wal

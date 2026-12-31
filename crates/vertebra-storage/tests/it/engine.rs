@@ -439,7 +439,7 @@ fn test_pyo3_sync_and_async_streaming_multipart_conditional_pagination_and_renam
         _storage::_storage(&storage_mod).expect("populate _storage module");
         let sys_mod = py.import("sys").expect("import sys");
         let sys_path = sys_mod.getattr("path").expect("sys.path");
-        let py_src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../py");
+        let py_src_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../python");
         let _ = sys_path.call_method1("insert", (0, py_src_dir));
         let vertebra_pkg = py.import("vertebra").expect("import vertebra");
         let storage_pkg = PyModule::new(py, "vertebra.storage").expect("create vertebra.storage");

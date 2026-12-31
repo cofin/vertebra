@@ -131,7 +131,7 @@ def test_generate_import_map_include_client_and_sync_wheel_bundle(tmp_path: Path
     assert mapped["imports"]["@vertebra/client"] == "/__vertebra/client/index.js"
     assert mapped["imports"]["@vertebra/client/"] == "/__vertebra/client/"
 
-    ts_pkg = Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json"
+    ts_pkg = Path(__file__).resolve().parents[3] / "js" / "vertebra-client" / "package.json"
     expected_version = decode_json(ts_pkg.read_text(encoding="utf-8"))["version"]
 
     client_dir = ImportMapGenerator.sync_wheel_client(tmp_path)
@@ -170,7 +170,7 @@ def test_resolve_client_version_fallback_when_package_json_absent(
 
 def test_client_subpaths_derived_dynamically_from_package_json(tmp_path: Path) -> None:
     """ImportMapGenerator.load_client_subpaths derives subpaths directly from package.json exports."""
-    ts_pkg = Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json"
+    ts_pkg = Path(__file__).resolve().parents[3] / "js" / "vertebra-client" / "package.json"
     raw_exports = decode_json(ts_pkg.read_text(encoding="utf-8"))["exports"]
     assert [sub for sub, _, _ in _CLIENT_SUBPATHS] == list(raw_exports.keys())
 
@@ -188,7 +188,7 @@ def test_client_subpaths_derived_dynamically_from_package_json(tmp_path: Path) -
 
 def test_fallback_client_subpaths_match_package_json_and_sync_csrf(tmp_path: Path) -> None:
     """FALLBACK_CLIENT_SUBPATHS stays synchronized with package.json exports including ./csrf."""
-    ts_pkg = Path(__file__).resolve().parents[4] / "ts" / "vertebra-client" / "package.json"
+    ts_pkg = Path(__file__).resolve().parents[3] / "js" / "vertebra-client" / "package.json"
     expected_subpaths = load_client_subpaths(ts_pkg)
     assert ("./csrf", "./csrf.js", "./csrf.d.ts") in FALLBACK_CLIENT_SUBPATHS
     assert expected_subpaths == FALLBACK_CLIENT_SUBPATHS

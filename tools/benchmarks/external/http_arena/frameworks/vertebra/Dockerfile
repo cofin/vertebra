@@ -34,8 +34,8 @@ RUN --mount=type=bind,from=repo,target=/tmp/vertebra-src \
             fi; \
             pip install --no-cache-dir --no-build-isolation \
                 "${SRC_DIR}" \
-                "${SRC_DIR}/src/rs/vertebra-http" \
-                "${SRC_DIR}/src/rs/vertebra-postgres"; \
+                "${SRC_DIR}/crates/vertebra-http" \
+                "${SRC_DIR}/crates/vertebra-postgres"; \
             pip install --no-cache-dir jinja2; \
             apt-get purge -y --auto-remove build-essential cmake curl git libssl-dev perl pkg-config; \
             rm -rf /tmp/vertebra-git /tmp/cargo-target /var/lib/apt/lists/* "$HOME/.cargo" "$HOME/.rustup" ;; \

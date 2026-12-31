@@ -135,10 +135,10 @@ _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 
 
 def find_extras_mismatches(repo_root: Path) -> list[str]:
-    """Compare optional imports under ``src/py/vertebra`` against ``pyproject.toml`` extras.
+    """Compare optional imports under ``python/vertebra`` against ``pyproject.toml`` extras.
 
     Args:
-        repo_root: Repository root containing ``pyproject.toml`` and ``src/py/vertebra``.
+        repo_root: Repository root containing ``pyproject.toml`` and ``python/vertebra``.
 
     Returns:
         Sorted list of human-readable parity mismatch descriptions.
@@ -163,7 +163,7 @@ def find_extras_mismatches(repo_root: Path) -> list[str]:
         for pkg in pkg_set:
             package_to_extras.setdefault(pkg, set()).add(extra_name)
 
-    source_root = repo_root / "src" / "py" / "vertebra"
+    source_root = repo_root / "python" / "vertebra"
     if not source_root.is_dir():
         return [f"Missing source directory at {source_root}"]
 
@@ -221,7 +221,7 @@ def find_extras_mismatches(repo_root: Path) -> list[str]:
                     )
 
     mismatches.extend(
-        f"pyproject.toml: optional extra {extra_name!r} has no importers under src/py/vertebra"
+        f"pyproject.toml: optional extra {extra_name!r} has no importers under python/vertebra"
         for extra_name in sorted(declared_extras)
         if extra_name not in used_extras
     )
@@ -236,7 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root containing pyproject.toml and src/py/vertebra",
+        help="Repository root containing pyproject.toml and python/vertebra",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     mismatches = find_extras_mismatches(args.repo_root.resolve())

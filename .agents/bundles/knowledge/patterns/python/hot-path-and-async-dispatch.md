@@ -48,107 +48,107 @@ verified:
     commit: f741701
 sources:
   - id: type-cache
-    resource: repo:src/py/vertebra/server/responses/coercion.py::_classify_return_type
+    resource: repo:python/vertebra/server/responses/coercion.py::_classify_return_type
     title: Return type classification via CopyOnWriteBoundedCache
   - id: scope-lifecycle
-    resource: repo:src/py/vertebra/di/_context.py::DIContext
+    resource: repo:python/vertebra/di/_context.py::DIContext
     title: Request-scoped cleanup and error handling
   - id: send-asgi
-    resource: repo:src/py/vertebra/server/protocols/asgi/queues.py::AsgiSend
+    resource: repo:python/vertebra/server/protocols/asgi/queues.py::AsgiSend
     title: Synchronous ASGI message handling
   - id: asgi-mount
-    resource: repo:src/rs/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel
+    resource: repo:crates/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel
     title: Bounded ASGI stream handoff
   - id: sink-capture
-    resource: repo:src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink
+    resource: repo:crates/vertebra-py/src/transport/capture.rs::TestResponseSink
     title: Native test sink
   - id: src-server-worker-py
-    resource: repo:src/py/vertebra/server/worker/runner.py
-    title: "Python implementation module (src/py/vertebra/server/worker/runner.py)"
+    resource: repo:python/vertebra/server/worker/runner.py
+    title: "Python implementation module (python/vertebra/server/worker/runner.py)"
   - id: src-server-dispatch-py
-    resource: repo:src/py/vertebra/server/dispatch/batch.py
-    title: "Batch partitioning and dispatch execution (src/py/vertebra/server/dispatch/batch.py)"
+    resource: repo:python/vertebra/server/dispatch/batch.py
+    title: "Batch partitioning and dispatch execution (python/vertebra/server/dispatch/batch.py)"
   - id: src-server-handler-spec-py
-    resource: repo:src/py/vertebra/server/dispatch/handlers.py
-    title: "HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/dispatch/handlers.py)"
+    resource: repo:python/vertebra/server/dispatch/handlers.py
+    title: "HandlerSpec compilation and specialized invoker builders (python/vertebra/server/dispatch/handlers.py)"
   - id: src-server-handler-spec-cache
-    resource: repo:src/py/vertebra/server/dispatch/handlers.py::_wrap_response_cache_spec
-    title: "Compiled per-route response cache wrapper in HandlerSpec (src/py/vertebra/server/dispatch/handlers.py)"
+    resource: repo:python/vertebra/server/dispatch/handlers.py::_wrap_response_cache_spec
+    title: "Compiled per-route response cache wrapper in HandlerSpec (python/vertebra/server/dispatch/handlers.py)"
   - id: src-framework-cache-py
-    resource: repo:src/py/vertebra/framework/routing/response_cache.py::_CachedResponseEnvelope
-    title: "Compact array-like MessagePack response envelope and v2 key builder (src/py/vertebra/framework/routing/response_cache.py)"
+    resource: repo:python/vertebra/framework/routing/response_cache.py::_CachedResponseEnvelope
+    title: "Compact array-like MessagePack response envelope and v2 key builder (python/vertebra/framework/routing/response_cache.py)"
   - id: src-server-responses-py
-    resource: repo:src/py/vertebra/server/responses/coercion.py
-    title: "Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/responses/coercion.py)"
+    resource: repo:python/vertebra/server/responses/coercion.py
+    title: "Response coercion, streaming, async completion, and worker executor lifecycle (python/vertebra/server/responses/coercion.py)"
   - id: src-framework-params-request-py
-    resource: repo:src/py/vertebra/framework/params/request.py
-    title: "One-shot RequestParams compiler (src/py/vertebra/framework/params/request.py)"
+    resource: repo:python/vertebra/framework/params/request.py
+    title: "One-shot RequestParams compiler (python/vertebra/framework/params/request.py)"
   - id: src-framework-di-context-py
-    resource: repo:src/py/vertebra/di/_context.py
-    title: "DIContext scoped resolution and solve_sync_fast (src/py/vertebra/di/_context.py)"
+    resource: repo:python/vertebra/di/_context.py
+    title: "DIContext scoped resolution and solve_sync_fast (python/vertebra/di/_context.py)"
   - id: src-framework-stores-py
-    resource: repo:src/py/vertebra/framework/stores.py
-    title: "Lazy Litestar and Redis/Valkey key-value store registrations (src/py/vertebra/framework/stores.py)"
+    resource: repo:python/vertebra/framework/stores.py
+    title: "Lazy Litestar and Redis/Valkey key-value store registrations (python/vertebra/framework/stores.py)"
   - id: src-framework-app-py
-    resource: repo:src/py/vertebra/framework/app/core.py
-    title: "Vertebra application container, deferred offload/mount imports, and slotted State (src/py/vertebra/framework/app/core.py)"
+    resource: repo:python/vertebra/framework/app/core.py
+    title: "Vertebra application container, deferred offload/mount imports, and slotted State (python/vertebra/framework/app/core.py)"
   - id: src-framework-live-py
-    resource: repo:src/py/vertebra/framework/realtime/live.py
-    title: "Slotted LiveState and HLC containers (src/py/vertebra/framework/realtime/live.py)"
+    resource: repo:python/vertebra/framework/realtime/live.py
+    title: "Slotted LiveState and HLC containers (python/vertebra/framework/realtime/live.py)"
   - id: src-framework-security-principal-py
-    resource: repo:src/py/vertebra/framework/security/principal.py
-    title: "Acyclic frozen gc=False security value objects (src/py/vertebra/framework/security/principal.py)"
+    resource: repo:python/vertebra/framework/security/principal.py
+    title: "Acyclic frozen gc=False security value objects (python/vertebra/framework/security/principal.py)"
   - id: src-utils-serializers-json-py
-    resource: repo:src/py/vertebra/utils/serializers/_json.py
-    title: "Lock-free copy-on-write JSON typed decoder and custom encoder caches (src/py/vertebra/utils/serializers/_json.py)"
+    resource: repo:python/vertebra/utils/serializers/_json.py
+    title: "Lock-free copy-on-write JSON typed decoder and custom encoder caches (python/vertebra/utils/serializers/_json.py)"
   - id: src-utils-serializers-msgpack-py
-    resource: repo:src/py/vertebra/utils/serializers/_msgpack.py
-    title: "Lock-free copy-on-write MsgPack typed decoder cache (src/py/vertebra/utils/serializers/_msgpack.py)"
+    resource: repo:python/vertebra/utils/serializers/_msgpack.py
+    title: "Lock-free copy-on-write MsgPack typed decoder cache (python/vertebra/utils/serializers/_msgpack.py)"
   - id: src-cache-memory-py
-    resource: repo:src/py/vertebra/cache/_memory.py
-    title: "MemoryCache Lock, in-place entry updates, and conditional clock skipping (src/py/vertebra/cache/_memory.py)"
+    resource: repo:python/vertebra/cache/_memory.py
+    title: "MemoryCache Lock, in-place entry updates, and conditional clock skipping (python/vertebra/cache/_memory.py)"
   - id: src-server-loops-py
-    resource: repo:src/py/vertebra/server/loops.py
-    title: "Python implementation module (src/py/vertebra/server/loops.py)"
+    resource: repo:python/vertebra/server/loops.py
+    title: "Python implementation module (python/vertebra/server/loops.py)"
   - id: src-server-fastpath-py
-    resource: repo:src/py/vertebra/server/routing/direct.py
-    title: "Python implementation module (src/py/vertebra/server/routing/direct.py)"
+    resource: repo:python/vertebra/server/routing/direct.py
+    title: "Python implementation module (python/vertebra/server/routing/direct.py)"
   - id: src-server-fastpath-core-py
-    resource: repo:src/py/vertebra/server/routing/compiled.py
-    title: "Shared RouteDispatchProvider registry and direct route compilation core (src/py/vertebra/server/routing/compiled.py)"
+    resource: repo:python/vertebra/server/routing/compiled.py
+    title: "Shared RouteDispatchProvider registry and direct route compilation core (python/vertebra/server/routing/compiled.py)"
   - id: src-server-asgi-runner-py
-    resource: repo:src/py/vertebra/server/protocols/asgi/runner.py
-    title: "Python implementation module (src/py/vertebra/server/protocols/asgi/runner.py)"
+    resource: repo:python/vertebra/server/protocols/asgi/runner.py
+    title: "Python implementation module (python/vertebra/server/protocols/asgi/runner.py)"
   - id: src-server-rsgi-adapter-py
-    resource: repo:src/py/vertebra/server/protocols/rsgi/adapter.py
-    title: "Python implementation module (src/py/vertebra/server/protocols/rsgi/adapter.py)"
+    resource: repo:python/vertebra/server/protocols/rsgi/adapter.py
+    title: "Python implementation module (python/vertebra/server/protocols/rsgi/adapter.py)"
   - id: src-server-wsgi-adapter-py
-    resource: repo:src/py/vertebra/server/protocols/wsgi/adapter.py
-    title: "Python implementation module (src/py/vertebra/server/protocols/wsgi/adapter.py)"
+    resource: repo:python/vertebra/server/protocols/wsgi/adapter.py
+    title: "Python implementation module (python/vertebra/server/protocols/wsgi/adapter.py)"
   - id: src-utils-concurrency-py
-    resource: repo:src/py/vertebra/utils/concurrency/__init__.py
-    title: "Python implementation package (src/py/vertebra/utils/concurrency)"
+    resource: repo:python/vertebra/utils/concurrency/__init__.py
+    title: "Python implementation package (python/vertebra/utils/concurrency)"
   - id: src-extensions-litestar-fastpath-py
-    resource: repo:src/py/vertebra/extensions/litestar/fastpath.py
-    title: "Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py)"
+    resource: repo:python/vertebra/extensions/litestar/fastpath.py
+    title: "Python implementation module (python/vertebra/extensions/litestar/fastpath.py)"
   - id: src-extensions-litestar-direct-plan-py
-    resource: repo:src/py/vertebra/extensions/litestar/fastpath.py::compile_direct_signature_plan
-    title: "Litestar direct signature plan compilation and execution (src/py/vertebra/extensions/litestar/fastpath.py)"
+    resource: repo:python/vertebra/extensions/litestar/fastpath.py::compile_direct_signature_plan
+    title: "Litestar direct signature plan compilation and execution (python/vertebra/extensions/litestar/fastpath.py)"
   - id: src-extensions-web-fastpath-base-py
-    resource: repo:src/py/vertebra/extensions/web/fastpath_base.py
-    title: "Shared ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/web/fastpath_base.py)"
+    resource: repo:python/vertebra/extensions/web/fastpath_base.py
+    title: "Shared ASGI DirectRouteDispatcher base class (python/vertebra/extensions/web/fastpath_base.py)"
   - id: src-extensions-web-wsgi-fastpath-py
-    resource: repo:src/py/vertebra/extensions/web/wsgi_fastpath.py
-    title: "Shared WSGI/ASGI DirectRouteDispatcher base class (src/py/vertebra/extensions/web/wsgi_fastpath.py)"
+    resource: repo:python/vertebra/extensions/web/wsgi_fastpath.py
+    title: "Shared WSGI/ASGI DirectRouteDispatcher base class (python/vertebra/extensions/web/wsgi_fastpath.py)"
   - id: src-vertebra-py-src-request-task-rs
-    resource: repo:src/rs/vertebra-py/src/asgi/request_task.rs::RequestTaskScope
+    resource: repo:crates/vertebra-py/src/asgi/request_task.rs::RequestTaskScope
     title: "Native RequestTask and RequestTaskScope for task-scoped batch stepping"
   - id: src-vertebra-py-src-asgi-rs
-    resource: repo:src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch
+    resource: repo:crates/vertebra-py/src/asgi/batch.rs::drive_native_batch
     title: "Eager native coroutine stepping with PyIter_Send"
   - id: src-vertebra-py-src-request-rs
-    resource: repo:src/rs/vertebra-py/src/request.rs
-    title: "Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs)"
+    resource: repo:crates/vertebra-py/src/request.rs
+    title: "Rust Request PyO3 binding and direct Request::body access (crates/vertebra-py/src/request.rs)"
 ---
 
 # Hot-Path Caching & Single-Wake Async Dispatch
@@ -167,18 +167,18 @@ sources:
 - Opt-in route response caching compiles strictly for routes with `cache` enabled inside `compile_handler_spec` (`_wrap_response_cache_spec`), storing materialized responses as compact `_CachedResponseEnvelope(msgspec.Struct, frozen=True, array_like=True, gc=False)` `msgpack` payloads in `app.stores[config.store]` (direct sync `MemoryStore._cache._backend._get_sync` on unsubclassed sync handlers, async `store.get`/`store.set` otherwise) with zero wrapper overhead on uncached routes while skipping status `>= 400`, `Set-Cookie` headers, and streaming/offload returns [^src-server-handler-spec-cache][^src-framework-cache-py].
 <!-- truth: end -->
 
-Python worker code on the request hot path ([`worker/runner.py`](../../../../../src/py/vertebra/server/worker/runner.py)[^src-server-worker-py], [`dispatch/handlers.py`](../../../../../src/py/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-py], [`partition_batch` / `dispatch_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py], [`responses/coercion.py`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py], [`loops.py`](../../../../../src/py/vertebra/server/loops.py)[^src-server-loops-py], [`protocols/asgi/runner.py`](../../../../../src/py/vertebra/server/protocols/asgi/runner.py)[^src-server-asgi-runner-py]) avoids per-request reflection, GIL-thrashing thread pools, per-request cross-thread wakeups, and unnecessary `asyncio.Task` allocations.
+Python worker code on the request hot path ([`worker/runner.py`](../../../../../python/vertebra/server/worker/runner.py)[^src-server-worker-py], [`dispatch/handlers.py`](../../../../../python/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-py], [`partition_batch` / `dispatch_batch`](../../../../../python/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py], [`responses/coercion.py`](../../../../../python/vertebra/server/responses/coercion.py)[^src-server-responses-py], [`loops.py`](../../../../../python/vertebra/server/loops.py)[^src-server-loops-py], [`protocols/asgi/runner.py`](../../../../../python/vertebra/server/protocols/asgi/runner.py)[^src-server-asgi-runner-py]) avoids per-request reflection, GIL-thrashing thread pools, per-request cross-thread wakeups, and unnecessary `asyncio.Task` allocations.
 
 ## 1. Startup Signature Caching (`HandlerSpec` / `compile_handler_spec`)
 
-Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../src/py/vertebra/server/dispatch/handlers.py) (pre-compiled at worker startup via `compile_handler_table(handlers, exception_context=...)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../src/py/vertebra/framework/params/request.py)[^src-framework-params-request-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, pre-merged per-route `ExceptionDispatchContext`, and a specialized invoker closure once:
+Never call `inspect.signature()` on the request path. [`compile_handler_spec(handler, sync_to_thread=..., route=..., di_registry=..., app_di_context=...)`](../../../../../python/vertebra/server/dispatch/handlers.py) (pre-compiled at worker startup via `compile_handler_table(handlers, exception_context=...)`) compiles a `HandlerSpec`, one-shot [`RequestParams`](../../../../../python/vertebra/framework/params/request.py)[^src-framework-params-request-py] `msgspec.Struct` validation (`compile_request_params`), DI v3 plans, guards, pre-merged per-route `ExceptionDispatchContext`, and a specialized invoker closure once:
 
 - **Zero-Argument, 0-Dep/1-Arg & Typed `Request` Seed Specialization**: Zero-argument handlers (`_invoke_no_args`), 0-dependency/1-argument sync handlers, and single typed `Request` seed handlers (`invoker=handler`) dispatch directly without `dict`/`kwargs` packing or per-request context allocation.
-- **Direct Header Extraction & Positional `RequestParams` Compilation**: [`RequestParams`](../../../../../src/py/vertebra/framework/params/request.py)[^src-framework-params-request-py] resolves `get_type_hints()` and body codec plans once at startup. When a route declares `<= 4` headers (`_DIRECT_HEADER_LOOKUP_LIMIT`), it queries `request.headers.get(wire_name)` directly instead of materializing `headers.as_dict()`. When all declared route parameters validate through `validation_struct` without a request body, `RequestParams.compile_positional_extractor` compiles an `operator.attrgetter`-backed positional tuple extractor so handler invocation skips intermediate `dict[ParamKey, Any]` construction; body declarations compile once through `TypeCodecRegistry.compile`. Cookie parameters read every `Cookie` field line (HTTP/2 and HTTP/3 clients split them) through `_parse_cookies` in `security/surface.py`, the parser `WebSocket.cookies` also uses: the first pair for a name wins and one pair of surrounding quotes is removed. `_find_cookie` applies the same rules with an early exit for single-cookie security lookups.
+- **Direct Header Extraction & Positional `RequestParams` Compilation**: [`RequestParams`](../../../../../python/vertebra/framework/params/request.py)[^src-framework-params-request-py] resolves `get_type_hints()` and body codec plans once at startup. When a route declares `<= 4` headers (`_DIRECT_HEADER_LOOKUP_LIMIT`), it queries `request.headers.get(wire_name)` directly instead of materializing `headers.as_dict()`. When all declared route parameters validate through `validation_struct` without a request body, `RequestParams.compile_positional_extractor` compiles an `operator.attrgetter`-backed positional tuple extractor so handler invocation skips intermediate `dict[ParamKey, Any]` construction; body declarations compile once through `TypeCodecRegistry.compile`. Cookie parameters read every `Cookie` field line (HTTP/2 and HTTP/3 clients split them) through `_parse_cookies` in `security/surface.py`, the parser `WebSocket.cookies` also uses: the first pair for a name wins and one pair of surrounding quotes is removed. `_find_cookie` applies the same rules with an early exit for single-cookie security lookups.
 - **Flattened Async Fast Path**: `async def` handlers without DI or guards compile to `_invoke_async_no_di_flat`, validating parameters in one shot via `RequestParams.extract_and_validate(request, path_map)` and returning the handler coroutine directly without an extra wrapper coroutine.
-- **Sync-Fast DI (`DIContext.solve_sync_fast`) vs Lazy Child `DIContext`**: Pure-sync, non-generator DI subgraphs compile to `_invoke_sync_fast` backed by [`DIContext.solve_sync_fast`](../../../../../src/py/vertebra/di/_context.py)[^src-framework-di-context-py] (avoiding per-request `DIContext` allocation). Single-request `DIContext` scopes store resolved values in a plain `dict` cache keyed by `(provider, predecessors)` rather than per-provider wrapper cells. Root `DIContext` instances eagerly create `_lock`, while single-request child scopes keep `_lock`, `_cells`, and `_teardown` as `None` until needed and initialize `_lock`, `_values`, and `_attachments` lazily under a 64-stripe `_LOCK_INIT_GUARDS` table (`_ensure_lock`, `_ensure_values`, `set_attachment`, and `_begin_teardown`). `DIContext`, `PreparedDIContext`, [`LiveState`](../../../../../src/py/vertebra/framework/realtime/live.py)[^src-framework-live-py], and [`State`](../../../../../src/py/vertebra/framework/app/core.py)[^src-framework-app-py] declare `__slots__` to cut per-instance allocation overhead.
-- **Deferred Startup Imports**: [`stores.py`](../../../../../src/py/vertebra/framework/stores.py)[^src-framework-stores-py] inherits `BaseKeyValueStore` directly from `object`, registers the 6 store classes with `litestar.stores.base.Store` lazily via `_register_stores()` only when `"litestar" in sys.modules`, and resolves `vertebra.db.adapters.redis` / `valkey` via `ensure_module(...)` only when constructing a default driver. [`app/core.py`](../../../../../src/py/vertebra/framework/app/core.py)[^src-framework-app-py] places `DiscoveryDocument`, `OffloadPlan`, and `StaticMountOffloadSpec` under `if TYPE_CHECKING:` and resolves `vertebra.server.offload`, `vertebra.server.mounts.spec`, and `vertebra.framework._welcome` via `ensure_module(...)` on demand.
-- **Compiled Opt-In Response Caching (`_wrap_response_cache_spec`)**: Routes with `cache=False` compile untouched with zero wrapper frames or store lookups. When `_resolve_route_cache` resolves an attached [`CompiledRouteCache`](../../../../../src/py/vertebra/framework/routing/response_cache.py)[^src-framework-cache-py] or non-`False` `Route.cache` (excluding `WEBSOCKET` routes), [`_wrap_response_cache_spec`](../../../../../src/py/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-cache] compiles `_invoke_cached_sync` when the handler is sync and `_resolve_sync_memory_store(store)` confirms an unsubclassed `MemoryStore` without custom driver/method overrides (reading `_cache._backend._get_sync(key)` and writing `_cache._state.set(...)`), or `_invoke_cached_async` for async handlers, `sync_to_thread` handlers, and external stores (`RedisStore`/`ValkeyStore`). Cache writes materialize the output via `_materialize_cached_response`, encode `(status, headers, body)` into `_CachedResponseEnvelope(msgspec.Struct, frozen=True, array_like=True, gc=False)` via `encode_cached_response` / `decode_cached_response`, delete corrupt entries on decode failure, and bypass caching when `_is_uncacheable_result` matches streams, generators, `TopicSubscription`, `FileResponse`, or background responses, `cache_response_filter(status)` returns `False`, `_has_set_cookie_header` detects `set-cookie`, or `_resolve_cache_ttl` yields `False` or `<= 0`.
+- **Sync-Fast DI (`DIContext.solve_sync_fast`) vs Lazy Child `DIContext`**: Pure-sync, non-generator DI subgraphs compile to `_invoke_sync_fast` backed by [`DIContext.solve_sync_fast`](../../../../../python/vertebra/di/_context.py)[^src-framework-di-context-py] (avoiding per-request `DIContext` allocation). Single-request `DIContext` scopes store resolved values in a plain `dict` cache keyed by `(provider, predecessors)` rather than per-provider wrapper cells. Root `DIContext` instances eagerly create `_lock`, while single-request child scopes keep `_lock`, `_cells`, and `_teardown` as `None` until needed and initialize `_lock`, `_values`, and `_attachments` lazily under a 64-stripe `_LOCK_INIT_GUARDS` table (`_ensure_lock`, `_ensure_values`, `set_attachment`, and `_begin_teardown`). `DIContext`, `PreparedDIContext`, [`LiveState`](../../../../../python/vertebra/framework/realtime/live.py)[^src-framework-live-py], and [`State`](../../../../../python/vertebra/framework/app/core.py)[^src-framework-app-py] declare `__slots__` to cut per-instance allocation overhead.
+- **Deferred Startup Imports**: [`stores.py`](../../../../../python/vertebra/framework/stores.py)[^src-framework-stores-py] inherits `BaseKeyValueStore` directly from `object`, registers the 6 store classes with `litestar.stores.base.Store` lazily via `_register_stores()` only when `"litestar" in sys.modules`, and resolves `vertebra.db.adapters.redis` / `valkey` via `ensure_module(...)` only when constructing a default driver. [`app/core.py`](../../../../../python/vertebra/framework/app/core.py)[^src-framework-app-py] places `DiscoveryDocument`, `OffloadPlan`, and `StaticMountOffloadSpec` under `if TYPE_CHECKING:` and resolves `vertebra.server.offload`, `vertebra.server.mounts.spec`, and `vertebra.framework._welcome` via `ensure_module(...)` on demand.
+- **Compiled Opt-In Response Caching (`_wrap_response_cache_spec`)**: Routes with `cache=False` compile untouched with zero wrapper frames or store lookups. When `_resolve_route_cache` resolves an attached [`CompiledRouteCache`](../../../../../python/vertebra/framework/routing/response_cache.py)[^src-framework-cache-py] or non-`False` `Route.cache` (excluding `WEBSOCKET` routes), [`_wrap_response_cache_spec`](../../../../../python/vertebra/server/dispatch/handlers.py)[^src-server-handler-spec-cache] compiles `_invoke_cached_sync` when the handler is sync and `_resolve_sync_memory_store(store)` confirms an unsubclassed `MemoryStore` without custom driver/method overrides (reading `_cache._backend._get_sync(key)` and writing `_cache._state.set(...)`), or `_invoke_cached_async` for async handlers, `sync_to_thread` handlers, and external stores (`RedisStore`/`ValkeyStore`). Cache writes materialize the output via `_materialize_cached_response`, encode `(status, headers, body)` into `_CachedResponseEnvelope(msgspec.Struct, frozen=True, array_like=True, gc=False)` via `encode_cached_response` / `decode_cached_response`, delete corrupt entries on decode failure, and bypass caching when `_is_uncacheable_result` matches streams, generators, `TopicSubscription`, `FileResponse`, or background responses, `cache_response_filter(status)` returns `False`, `_has_set_cookie_header` detects `set-cookie`, or `_resolve_cache_ttl` yields `False` or `<= 0`.
 - JSON and MessagePack typed decoder snapshots allow reads without locking. A miss publishes a new snapshot under the writer lock [^src-utils-serializers-json-py][^src-utils-serializers-msgpack-py].
 
 `HandlerSpec` is frozen and GC-tracked because handler metadata can retain application objects.
@@ -187,20 +187,20 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 
 ## 2. Single-Pass `all_sync_native` / `native_only` Dispatch, Split Inline Drain & `O(1)` Mounts
 
-- **Merged Single-Pass `all_sync_native` / `native_only`, Cached Middleware Pipeline & Inline Vectorized Sync Execution**: Non-async native handlers default to `sync_to_thread=False`. `_WorkerRuntime` pre-composes `app_middleware_pipeline` once at startup and forwards it through [`Worker._process_batch`](../../../../../src/py/vertebra/server/worker/runner.py) into [`dispatch_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] instead of rebuilding middleware chains per batch. When no mounted apps, app middleware, or `sync_to_thread=True` handlers are registered, `Worker._process_batch` delegates both `all_sync_native` and `native_only` batches to `Worker._process_native_batch`—bypassing `partition_batch` bucket allocation, flushing sync completions through `submit_batch_raw(raw_items)`, and handing async items straight to `drive_native_batch` (`0` `ThreadPoolExecutor` submissions). Single-root `"/"` mounts bypass `partition_batch` directly into `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` (adaptive `WsgiExecutor` with `ResponseSubmitter::submit_batch_flushed`). Only handlers explicitly opted into `sync_to_thread=True` (the effective route flag for native registrations or the callable marker for standalone integrations) allocate the worker sync `ThreadPoolExecutor` (`max_workers=max(16, worker_count * 8)`, or cached [`get_worker_executor(min_workers=32)`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py]).
-- **Split `_on_notify_readable` / `_drain_batches` & Dekker Polling**: [`create_event_loop()`](../../../../../src/py/vertebra/server/loops.py) resolves `LoopBackend` via `_LOOP_BACKEND_SPECS` (`winloop` on `win32`, `uvloop` on `posix`, `zuvloop` on all platforms, `rloop` on `posix`, or stdlib `asyncio`, honoring `--loop` / `VERTEBRA_LOOP` and `GilAuditReport` `quarantined_modules` without deprecated `EventLoopPolicy` APIs) and attaches `_eager_task_factory`. In SHM mode and per-consumer Embedded mode on Unix (`get_request_notify_fd() >= 0`), `Worker._run_inline_event_loop` registers `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` to drain `eventfd` only on wakeup and delegates batch draining to `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn), scheduling a 1-turn `loop.call_soon` grace check when the ring empties before arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers—cutting redundant `eventfd` reads/writes under steady load while executing async, ASGI, and RSGI coroutines inline with zero `call_soon_threadsafe` hops (Windows returns `notify_fd = -1` and polls `get_batch`).
-- **`O(1)` `MOUNT_HANDLER_BASE` Mount Dispatch, `drive_native_batch` & `RouteDispatchProvider` Stacking**: Mounted prefixes encode `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`) in the Rust router's longest-prefix mount list beside the `matchit` trees so [`partition_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] resolves compiled `HandlerSpec` entries and mounts strictly via `O(1)` bitmask indexing. Native `async def` handlers without guards or DI compile to the flattened `_invoke_async_no_di_flat` invoker (returning the handler coroutine directly without a wrapper coroutine) and step via C-API `drive_native_batch` (`PyIter_Send`), while async handlers with guards or DI compile to `_invoke_compiled_async`. Standalone and `App.mount("/prefix", sub_app)` applications across `Litestar`, `FastAPI`, `Starlette`, `Flask`, and `Django` auto-attach their zero-closure `DirectRouteDispatcher` (`__vertebra_fastpath__`) via [`attach_framework_fastpath`](../../../../../src/py/vertebra/server/routing/direct.py)[^src-server-fastpath-py] and [`routing/compiled.py`](../../../../../src/py/vertebra/server/routing/compiled.py)[^src-server-fastpath-core-py], enforcing `extract_scope_body_fast(..., max_body_size=...)` (`413 Payload Too Large` on oversized chunked streams), zero-copy `ArrowCursor` buffer-view responses, and raw `bytes` header preservation in `AsgiSend.send_raw_response`.
+- **Merged Single-Pass `all_sync_native` / `native_only`, Cached Middleware Pipeline & Inline Vectorized Sync Execution**: Non-async native handlers default to `sync_to_thread=False`. `_WorkerRuntime` pre-composes `app_middleware_pipeline` once at startup and forwards it through [`Worker._process_batch`](../../../../../python/vertebra/server/worker/runner.py) into [`dispatch_batch`](../../../../../python/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] instead of rebuilding middleware chains per batch. When no mounted apps, app middleware, or `sync_to_thread=True` handlers are registered, `Worker._process_batch` delegates both `all_sync_native` and `native_only` batches to `Worker._process_native_batch`—bypassing `partition_batch` bucket allocation, flushing sync completions through `submit_batch_raw(raw_items)`, and handing async items straight to `drive_native_batch` (`0` `ThreadPoolExecutor` submissions). Single-root `"/"` mounts bypass `partition_batch` directly into `drive_asgi_batch`, `drive_rsgi_batch`, or `drive_wsgi_batch` (adaptive `WsgiExecutor` with `ResponseSubmitter::submit_batch_flushed`). Only handlers explicitly opted into `sync_to_thread=True` (the effective route flag for native registrations or the callable marker for standalone integrations) allocate the worker sync `ThreadPoolExecutor` (`max_workers=max(16, worker_count * 8)`, or cached [`get_worker_executor(min_workers=32)`](../../../../../python/vertebra/server/responses/coercion.py)[^src-server-responses-py]).
+- **Split `_on_notify_readable` / `_drain_batches` & Dekker Polling**: [`create_event_loop()`](../../../../../python/vertebra/server/loops.py) resolves `LoopBackend` via `_LOOP_BACKEND_SPECS` (`winloop` on `win32`, `uvloop` on `posix`, `zuvloop` on all platforms, `rloop` on `posix`, or stdlib `asyncio`, honoring `--loop` / `VERTEBRA_LOOP` and `GilAuditReport` `quarantined_modules` without deprecated `EventLoopPolicy` APIs) and attaches `_eager_task_factory`. In SHM mode and per-consumer Embedded mode on Unix (`get_request_notify_fd() >= 0`), `Worker._run_inline_event_loop` registers `_on_notify_readable` on `loop.add_reader(notify_fd, ...)` to drain `eventfd` only on wakeup and delegates batch draining to `_drain_batches` (up to `_INLINE_DRAIN_BUDGET = 16` batches/turn), scheduling a 1-turn `loop.call_soon` grace check when the ring empties before arming Dekker `prepare_request_sleep` / `cancel_request_sleep` barriers—cutting redundant `eventfd` reads/writes under steady load while executing async, ASGI, and RSGI coroutines inline with zero `call_soon_threadsafe` hops (Windows returns `notify_fd = -1` and polls `get_batch`).
+- **`O(1)` `MOUNT_HANDLER_BASE` Mount Dispatch, `drive_native_batch` & `RouteDispatchProvider` Stacking**: Mounted prefixes encode `MOUNT_HANDLER_BASE | mount_idx` (`0xFFFF_0000_0000_0000 | idx`) in the Rust router's longest-prefix mount list beside the `matchit` trees so [`partition_batch`](../../../../../python/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] resolves compiled `HandlerSpec` entries and mounts strictly via `O(1)` bitmask indexing. Native `async def` handlers without guards or DI compile to the flattened `_invoke_async_no_di_flat` invoker (returning the handler coroutine directly without a wrapper coroutine) and step via C-API `drive_native_batch` (`PyIter_Send`), while async handlers with guards or DI compile to `_invoke_compiled_async`. Standalone and `App.mount("/prefix", sub_app)` applications across `Litestar`, `FastAPI`, `Starlette`, `Flask`, and `Django` auto-attach their zero-closure `DirectRouteDispatcher` (`__vertebra_fastpath__`) via [`attach_framework_fastpath`](../../../../../python/vertebra/server/routing/direct.py)[^src-server-fastpath-py] and [`routing/compiled.py`](../../../../../python/vertebra/server/routing/compiled.py)[^src-server-fastpath-core-py], enforcing `extract_scope_body_fast(..., max_body_size=...)` (`413 Payload Too Large` on oversized chunked streams), zero-copy `ArrowCursor` buffer-view responses, and raw `bytes` header preservation in `AsgiSend.send_raw_response`.
 
 ## 3. Direct `Request::body`, Zero-Copy Response Coercion & Snapshot Unpinning
 
-- **Direct `Request::body` & Zero-Copy Buffer Coercion (`_submit_coerced` / `_coerce_response`)**: [`Request::body`](../../../../../src/rs/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] materializes Python `bytes` directly from the `BatchSnapshot` body slice (`PyBytes::new`), while `req.body_view` exposes a zero-copy `memoryview`. [`_submit_coerced` and `_coerce_response`](../../../../../src/py/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` (`bytes`, `bytearray`, `memoryview`), `str`, `Response`, and `msgspec`-serializable values (`encode_json_bytes`), forwarding buffers directly to Rust `submit_batch_raw` (`PyBuffer` extraction).
-- **Unpinning `BatchSnapshot` & Lazy Async Error Metadata Across `await`**: On default async native routes (`not effective_ctx.has_custom_pipeline`), `Worker._process_native_batch` and [`dispatch_batch`](../../../../../src/py/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] pass 4-tuples `(coro, req_id, status_code, req_or_none)` directly to `drive_native_batch` (omitting `req` and skipping eager `AsyncErrorStub` when `spec.error_method` and `spec.error_path` are static on `HandlerSpec`, and falling back to `await_async_item` with `AsyncErrorStub` only when needed) so suspended I/O tasks never pin `Arc<BatchSnapshot>` buffers or pay per-request error-stub allocation on the success path.
-- **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../src/py/vertebra/utils/concurrency/_pool.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`. Host-framework fast paths share [`AsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] across Litestar, Starlette, and FastAPI and [`WsgiDirectRouteBase`](../../../../../src/py/vertebra/extensions/web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] across Flask and Django, while Litestar pairs [`DirectRouteDispatcher` / `dispatch_handler_direct`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] with [`compile_direct_signature_plan` / `execute_direct_signature_plan`](../../../../../src/py/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-direct-plan-py] for fused direct dispatch.
+- **Direct `Request::body` & Zero-Copy Buffer Coercion (`_submit_coerced` / `_coerce_response`)**: [`Request::body`](../../../../../crates/vertebra-py/src/request.rs)[^src-vertebra-py-src-request-rs] materializes Python `bytes` directly from the `BatchSnapshot` body slice (`PyBytes::new`), while `req.body_view` exposes a zero-copy `memoryview`. [`_submit_coerced` and `_coerce_response`](../../../../../python/vertebra/server/responses/coercion.py)[^src-server-responses-py] accept `_RAW_BUFFER_TYPES` (`bytes`, `bytearray`, `memoryview`), `str`, `Response`, and `msgspec`-serializable values (`encode_json_bytes`), forwarding buffers directly to Rust `submit_batch_raw` (`PyBuffer` extraction).
+- **Unpinning `BatchSnapshot` & Lazy Async Error Metadata Across `await`**: On default async native routes (`not effective_ctx.has_custom_pipeline`), `Worker._process_native_batch` and [`dispatch_batch`](../../../../../python/vertebra/server/dispatch/batch.py)[^src-server-dispatch-py] pass 4-tuples `(coro, req_id, status_code, req_or_none)` directly to `drive_native_batch` (omitting `req` and skipping eager `AsyncErrorStub` when `spec.error_method` and `spec.error_path` are static on `HandlerSpec`, and falling back to `await_async_item` with `AsyncErrorStub` only when needed) so suspended I/O tasks never pin `Arc<BatchSnapshot>` buffers or pay per-request error-stub allocation on the success path.
+- **Loop-Local & Fused Fast Paths**: Use [`SyncLoopShardedResource[T]` / `AsyncLoopShardedResource[T]`](../../../../../python/vertebra/utils/concurrency/_pool.py) to shard non-thread-safe primitives across `EventLoopPool` loops on free-threaded Python `3.14t`/`3.15t`. Host-framework fast paths share [`AsgiDirectRouteBase`](../../../../../python/vertebra/extensions/web/fastpath_base.py)[^src-extensions-web-fastpath-base-py] across Litestar, Starlette, and FastAPI and [`WsgiDirectRouteBase`](../../../../../python/vertebra/extensions/web/wsgi_fastpath.py)[^src-extensions-web-wsgi-fastpath-py] across Flask and Django, while Litestar pairs [`DirectRouteDispatcher` / `dispatch_handler_direct`](../../../../../python/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-fastpath-py] with [`compile_direct_signature_plan` / `execute_direct_signature_plan`](../../../../../python/vertebra/extensions/litestar/fastpath.py)[^src-extensions-litestar-direct-plan-py] for fused direct dispatch.
 - **Prepared Database & Tool Boundaries**: Prepared statement retention, native parameter bind modes, and Arrow zero-copy rules are documented in [Database Drivers, Native Dialers & Arrow Zero-Copy](../../domains/data/database-drivers-and-dialers.md), while typed tool schema compilation and confirmation gates live in [MCP, WebMCP & A2A Protocol Harness](../../domains/agent/mcp-and-a2a-protocol-harness.md).
 
 ## 4. Native `RequestTask` & Task-Scoped First Step
 
-`drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` open a [`RequestTaskScope`](../../../../../src/rs/vertebra-py/src/asgi/request_task.rs)[^src-vertebra-py-src-request-task-rs] per batch so every async request runs inside a native `RequestTask` with its own `contextvars.Context` from its first step (`PyIter_Send`). [^src-vertebra-py-src-asgi-rs]
+`drive_native_batch`, `drive_asgi_batch`, and `drive_rsgi_batch` open a [`RequestTaskScope`](../../../../../crates/vertebra-py/src/asgi/request_task.rs)[^src-vertebra-py-src-request-task-rs] per batch so every async request runs inside a native `RequestTask` with its own `contextvars.Context` from its first step (`PyIter_Send`). [^src-vertebra-py-src-asgi-rs]
 
 - Task-scoped `asyncio` and `anyio` primitives (`asyncio.timeout`, `TaskGroup`, `CancelScope`, Starlette `BaseHTTPMiddleware`, and FastAPI `@app.middleware("http")`) see an active current task immediately with zero manual task-promotion yields.
 - Request-scoped context variables (`bind_agent_context`, trace spans, and `PendingStream`) stay isolated per request and travel automatically into the task if it suspends.
@@ -208,37 +208,37 @@ Native `App` registrations hold route metadata on an app-owned callable. At star
 
 Provenance sources: [^src-server-rsgi-adapter-py], [^src-server-wsgi-adapter-py], [^src-utils-concurrency-py].
 
-[^src-server-worker-py]: `src/py/vertebra/server/worker/runner.py` — Python implementation module (src/py/vertebra/server/worker/runner.py).
-[^src-server-dispatch-py]: `src/py/vertebra/server/dispatch/batch.py` — Batch partitioning and dispatch execution (src/py/vertebra/server/dispatch/batch.py).
-[^src-server-handler-spec-py]: `src/py/vertebra/server/dispatch/handlers.py` — HandlerSpec compilation and specialized invoker builders (src/py/vertebra/server/dispatch/handlers.py).
-[^src-server-handler-spec-cache]: `src/py/vertebra/server/dispatch/handlers.py::_wrap_response_cache_spec` — Compiled per-route response cache wrapper in `HandlerSpec`.
-[^src-framework-cache-py]: `src/py/vertebra/framework/routing/response_cache.py::_CachedResponseEnvelope` — Compact array-like MessagePack response envelope and `v2:` key builder.
-[^src-server-responses-py]: `src/py/vertebra/server/responses/coercion.py` — Response coercion, streaming, async completion, and worker executor lifecycle (src/py/vertebra/server/responses/coercion.py).
-[^src-framework-params-request-py]: `src/py/vertebra/framework/params/request.py` — One-shot `RequestParams` compiler (`compile_request_params`).
-[^src-framework-di-context-py]: `src/py/vertebra/di/_context.py` — `DIContext` scoped resolution, lazy child lock/cells/teardown, and `solve_sync_fast`.
-[^src-framework-stores-py]: `src/py/vertebra/framework/stores.py` — Lazy Litestar and Redis/Valkey key-value store registrations.
-[^src-framework-app-py]: `src/py/vertebra/framework/app/core.py` — Vertebra application container, deferred offload/mount imports, and slotted `State`.
-[^src-framework-live-py]: `src/py/vertebra/framework/realtime/live.py` — Slotted `LiveState` and HLC containers.
-[^src-framework-security-principal-py]: `src/py/vertebra/framework/security/principal.py` — Acyclic frozen `gc=False` security value objects.
-[^src-utils-serializers-json-py]: `src/py/vertebra/utils/serializers/_json.py` — Lock-free copy-on-write JSON typed decoder and custom encoder caches.
-[^src-utils-serializers-msgpack-py]: `src/py/vertebra/utils/serializers/_msgpack.py` — Lock-free copy-on-write MsgPack typed decoder cache.
-[^src-cache-memory-py]: `src/py/vertebra/cache/_memory.py` — `MemoryCache` `Lock`, in-place entry updates, and conditional clock skipping.
-[^src-server-loops-py]: `src/py/vertebra/server/loops.py` — Python implementation module (src/py/vertebra/server/loops.py).
-[^src-server-fastpath-py]: `src/py/vertebra/server/routing/direct.py` — Python implementation module (src/py/vertebra/server/routing/direct.py).
-[^src-server-fastpath-core-py]: `src/py/vertebra/server/routing/compiled.py` — Shared RouteDispatchProvider registry and direct route compilation core (src/py/vertebra/server/routing/compiled.py).
-[^src-server-asgi-runner-py]: `src/py/vertebra/server/protocols/asgi/runner.py` — Python implementation module (src/py/vertebra/server/protocols/asgi/runner.py).
-[^src-server-rsgi-adapter-py]: `src/py/vertebra/server/protocols/rsgi/adapter.py` — Python implementation module (src/py/vertebra/server/protocols/rsgi/adapter.py).
-[^src-server-wsgi-adapter-py]: `src/py/vertebra/server/protocols/wsgi/adapter.py` — Python implementation module (src/py/vertebra/server/protocols/wsgi/adapter.py).
-[^src-utils-concurrency-py]: `src/py/vertebra/utils/concurrency/__init__.py` — Python implementation package (src/py/vertebra/utils/concurrency).
-[^src-extensions-litestar-fastpath-py]: `src/py/vertebra/extensions/litestar/fastpath.py` — Python implementation module (src/py/vertebra/extensions/litestar/fastpath.py).
-[^src-extensions-litestar-direct-plan-py]: `src/py/vertebra/extensions/litestar/fastpath.py::compile_direct_signature_plan` — Litestar direct signature plan compilation and execution.
-[^src-extensions-web-fastpath-base-py]: `src/py/vertebra/extensions/web/fastpath_base.py` — Shared ASGI DirectRouteDispatcher skeleton (`AsgiDirectRouteBase`) for Litestar, Starlette, and FastAPI.
-[^src-extensions-web-wsgi-fastpath-py]: `src/py/vertebra/extensions/web/wsgi_fastpath.py` — Shared WSGI/ASGI DirectRouteDispatcher skeleton (`WsgiDirectRouteBase`) for Flask and Django.
-[^src-vertebra-py-src-request-task-rs]: `src/rs/vertebra-py/src/asgi/request_task.rs::RequestTaskScope` — Native `RequestTask` and `RequestTaskScope` for task-scoped batch stepping.
-[^src-vertebra-py-src-asgi-rs]: `src/rs/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
-[^src-vertebra-py-src-request-rs]: `src/rs/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (src/rs/vertebra-py/src/request.rs).
-[^type-cache]: `src/py/vertebra/server/responses/coercion.py::_classify_return_type` — Return type classification via `CopyOnWriteBoundedCache`.
-[^scope-lifecycle]: `src/py/vertebra/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
-[^send-asgi]: `src/py/vertebra/server/protocols/asgi/queues.py::AsgiSend` — Synchronous ASGI message handling.
-[^asgi-mount]: `src/rs/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel` — Bounded ASGI stream handoff.
-[^sink-capture]: `src/rs/vertebra-py/src/transport/capture.rs::TestResponseSink` — Native test sink.
+[^src-server-worker-py]: `python/vertebra/server/worker/runner.py` — Python implementation module (python/vertebra/server/worker/runner.py).
+[^src-server-dispatch-py]: `python/vertebra/server/dispatch/batch.py` — Batch partitioning and dispatch execution (python/vertebra/server/dispatch/batch.py).
+[^src-server-handler-spec-py]: `python/vertebra/server/dispatch/handlers.py` — HandlerSpec compilation and specialized invoker builders (python/vertebra/server/dispatch/handlers.py).
+[^src-server-handler-spec-cache]: `python/vertebra/server/dispatch/handlers.py::_wrap_response_cache_spec` — Compiled per-route response cache wrapper in `HandlerSpec`.
+[^src-framework-cache-py]: `python/vertebra/framework/routing/response_cache.py::_CachedResponseEnvelope` — Compact array-like MessagePack response envelope and `v2:` key builder.
+[^src-server-responses-py]: `python/vertebra/server/responses/coercion.py` — Response coercion, streaming, async completion, and worker executor lifecycle (python/vertebra/server/responses/coercion.py).
+[^src-framework-params-request-py]: `python/vertebra/framework/params/request.py` — One-shot `RequestParams` compiler (`compile_request_params`).
+[^src-framework-di-context-py]: `python/vertebra/di/_context.py` — `DIContext` scoped resolution, lazy child lock/cells/teardown, and `solve_sync_fast`.
+[^src-framework-stores-py]: `python/vertebra/framework/stores.py` — Lazy Litestar and Redis/Valkey key-value store registrations.
+[^src-framework-app-py]: `python/vertebra/framework/app/core.py` — Vertebra application container, deferred offload/mount imports, and slotted `State`.
+[^src-framework-live-py]: `python/vertebra/framework/realtime/live.py` — Slotted `LiveState` and HLC containers.
+[^src-framework-security-principal-py]: `python/vertebra/framework/security/principal.py` — Acyclic frozen `gc=False` security value objects.
+[^src-utils-serializers-json-py]: `python/vertebra/utils/serializers/_json.py` — Lock-free copy-on-write JSON typed decoder and custom encoder caches.
+[^src-utils-serializers-msgpack-py]: `python/vertebra/utils/serializers/_msgpack.py` — Lock-free copy-on-write MsgPack typed decoder cache.
+[^src-cache-memory-py]: `python/vertebra/cache/_memory.py` — `MemoryCache` `Lock`, in-place entry updates, and conditional clock skipping.
+[^src-server-loops-py]: `python/vertebra/server/loops.py` — Python implementation module (python/vertebra/server/loops.py).
+[^src-server-fastpath-py]: `python/vertebra/server/routing/direct.py` — Python implementation module (python/vertebra/server/routing/direct.py).
+[^src-server-fastpath-core-py]: `python/vertebra/server/routing/compiled.py` — Shared RouteDispatchProvider registry and direct route compilation core (python/vertebra/server/routing/compiled.py).
+[^src-server-asgi-runner-py]: `python/vertebra/server/protocols/asgi/runner.py` — Python implementation module (python/vertebra/server/protocols/asgi/runner.py).
+[^src-server-rsgi-adapter-py]: `python/vertebra/server/protocols/rsgi/adapter.py` — Python implementation module (python/vertebra/server/protocols/rsgi/adapter.py).
+[^src-server-wsgi-adapter-py]: `python/vertebra/server/protocols/wsgi/adapter.py` — Python implementation module (python/vertebra/server/protocols/wsgi/adapter.py).
+[^src-utils-concurrency-py]: `python/vertebra/utils/concurrency/__init__.py` — Python implementation package (python/vertebra/utils/concurrency).
+[^src-extensions-litestar-fastpath-py]: `python/vertebra/extensions/litestar/fastpath.py` — Python implementation module (python/vertebra/extensions/litestar/fastpath.py).
+[^src-extensions-litestar-direct-plan-py]: `python/vertebra/extensions/litestar/fastpath.py::compile_direct_signature_plan` — Litestar direct signature plan compilation and execution.
+[^src-extensions-web-fastpath-base-py]: `python/vertebra/extensions/web/fastpath_base.py` — Shared ASGI DirectRouteDispatcher skeleton (`AsgiDirectRouteBase`) for Litestar, Starlette, and FastAPI.
+[^src-extensions-web-wsgi-fastpath-py]: `python/vertebra/extensions/web/wsgi_fastpath.py` — Shared WSGI/ASGI DirectRouteDispatcher skeleton (`WsgiDirectRouteBase`) for Flask and Django.
+[^src-vertebra-py-src-request-task-rs]: `crates/vertebra-py/src/asgi/request_task.rs::RequestTaskScope` — Native `RequestTask` and `RequestTaskScope` for task-scoped batch stepping.
+[^src-vertebra-py-src-asgi-rs]: `crates/vertebra-py/src/asgi/batch.rs::drive_native_batch` — Eager native coroutine stepping with `PyIter_Send`.
+[^src-vertebra-py-src-request-rs]: `crates/vertebra-py/src/request.rs` — Rust Request PyO3 binding and direct Request::body access (crates/vertebra-py/src/request.rs).
+[^type-cache]: `python/vertebra/server/responses/coercion.py::_classify_return_type` — Return type classification via `CopyOnWriteBoundedCache`.
+[^scope-lifecycle]: `python/vertebra/di/_context.py::DIContext` — Request-scoped cleanup and error handling.
+[^send-asgi]: `python/vertebra/server/protocols/asgi/queues.py::AsgiSend` — Synchronous ASGI message handling.
+[^asgi-mount]: `crates/vertebra-py/src/asgi/channel.rs::AsgiStreamChannel` — Bounded ASGI stream handoff.
+[^sink-capture]: `crates/vertebra-py/src/transport/capture.rs::TestResponseSink` — Native test sink.

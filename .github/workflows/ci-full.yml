@@ -172,11 +172,11 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
             --wheel-dir dist/wheels \
             --profile dev \
             --with-server
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           make stubtest
       - uses: actions/upload-artifact@v7
         with:
@@ -214,9 +214,9 @@ jobs:
           package-manager-cache: false
       - name: Run full Python suite
         run: |
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/unit -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/server tests/integration/agent tests/integration/framework -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/db tests/integration/extensions tests/integration/embeddings -q
 
   test-rust-macos:
     runs-on: macos-latest
@@ -248,13 +248,12 @@ jobs:
       - name: Provision Python runtime for embedded PyO3 tests
         run: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python "msgspec>=0.23.0" "pydantic>=2.9.0" "attrs>=24.0.0" "sqlalchemy>=2.1.0" "django>=6.0"
       - name: Test with macOS feature flags
-        working-directory: src/rs
         run: |
           PY_BIN="$(realpath "$GITHUB_WORKSPACE/.venv/bin/python")"
           PY_PREFIX="$("$PY_BIN" -c 'import sys; print(sys.base_prefix)')"
           PY_LIBDIR="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           PY_SITE="$("$GITHUB_WORKSPACE/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
-          PYTHONPATH="$GITHUB_WORKSPACE/src/py:$PY_SITE" PYTHONHOME="$PY_PREFIX" DYLD_FALLBACK_LIBRARY_PATH="$PY_LIBDIR" PYO3_PYTHON="$PY_BIN" cargo test --workspace --features tls,http3,compression,gcp
+          PYTHONPATH="$GITHUB_WORKSPACE/python:$PY_SITE" PYTHONHOME="$PY_PREFIX" DYLD_FALLBACK_LIBRARY_PATH="$PY_LIBDIR" PYO3_PYTHON="$PY_BIN" cargo test --workspace --features tls,http3,compression,gcp
 
   test-windows:
     runs-on: windows-latest
@@ -291,13 +290,13 @@ jobs:
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
           export PYO3_PYTHON="$PY_BIN"
           uv run --no-sync maturin develop --uv
-          uv run --no-sync maturin develop --uv -m src/rs/vertebra-sqlite/Cargo.toml
-          cargo build --manifest-path src/rs/Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
+          uv run --no-sync maturin develop --uv -m crates/vertebra-sqlite/Cargo.toml
+          cargo build --manifest-path Cargo.toml -p vertebra-http --bin vertebra-server --features python,tls,compression
       - name: Check Windows MSVC targets for postgres
         run: |
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
           export PYO3_PYTHON="$PY_BIN"
-          cargo check --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
+          cargo check --manifest-path Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
       - name: Run Windows Rust SHM and HTTP tests
         run: |
           PY_BIN="$(uv run --no-sync python -c 'import sys; print(sys.executable)' | tr -d '\r')"
@@ -306,22 +305,22 @@ jobs:
           PY_BASE_UNIX="$(cygpath -u "$PY_PREFIX")"
           WORKSPACE_WIN="$(cygpath -w "$GITHUB_WORKSPACE")"
           export PATH="${PY_BASE_UNIX}:${PATH}"
-          export PYTHONPATH="${WORKSPACE_WIN}\\src\\py;${PY_SITE}"
+          export PYTHONPATH="${WORKSPACE_WIN}\\python;${PY_SITE}"
           export PYTHONHOME="$PY_PREFIX"
           export PYO3_PYTHON="$PY_BIN"
-          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --features compression
-          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,compression
-          cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py --lib
+          cargo test --manifest-path Cargo.toml -p vertebra-core --features compression
+          cargo test --manifest-path Cargo.toml -p vertebra-http --features tls,compression
+          cargo test --manifest-path Cargo.toml -p vertebra-py --lib
       - name: Run Windows Python cross-process SHM and broker tests
         run: |
-          uv run --no-sync pytest src/py/tests/unit/cache/test_cache.py -k "shm" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_lease_broker.py -k "not async_driver_releases_async_broker_transport_lease_without_warnings and not multi_url_pool" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/extensions/broker/test_shm_broker.py -k "not broker_engine_discovery and not engine_capsules and not duckdb_broker_capsule" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/db/test_registry.py -k "test_first_process_creates_a_named_segment_and_exports_its_name or test_spawned_process_draws_on_the_parent_segment or test_named_segment_in_the_environment_is_attached or test_size_variables_bound_a_created_segment" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/framework/test_queue_backends.py -k "shared_queue or default_kind_by_platform" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/cli/test_cli_commands.py -k "windows_auto_topology" -q --tb=short
-          uv run --no-sync pytest src/py/tests/unit/server/test_pubsub_bridge.py -q --tb=short
-          uv run --no-sync pytest src/py/tests/integration/server/test_vertebra_server.py -k "shm_multi_worker" -q --tb=short
+          uv run --no-sync pytest tests/unit/cache/test_cache.py -k "shm" -q --tb=short
+          uv run --no-sync pytest tests/unit/extensions/broker/test_lease_broker.py -k "not async_driver_releases_async_broker_transport_lease_without_warnings and not multi_url_pool" -q --tb=short
+          uv run --no-sync pytest tests/unit/extensions/broker/test_shm_broker.py -k "not broker_engine_discovery and not engine_capsules and not duckdb_broker_capsule" -q --tb=short
+          uv run --no-sync pytest tests/unit/db/test_registry.py -k "test_first_process_creates_a_named_segment_and_exports_its_name or test_spawned_process_draws_on_the_parent_segment or test_named_segment_in_the_environment_is_attached or test_size_variables_bound_a_created_segment" -q --tb=short
+          uv run --no-sync pytest tests/unit/framework/test_queue_backends.py -k "shared_queue or default_kind_by_platform" -q --tb=short
+          uv run --no-sync pytest tests/unit/cli/test_cli_commands.py -k "windows_auto_topology" -q --tb=short
+          uv run --no-sync pytest tests/unit/server/test_pubsub_bridge.py -q --tb=short
+          uv run --no-sync pytest tests/integration/server/test_vertebra_server.py -k "shm_multi_worker" -q --tb=short
 
   postgres-conformance-full:
     runs-on: ubuntu-latest
@@ -353,7 +352,7 @@ jobs:
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
-        run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
+        run: uv run --no-sync pytest tests/integration/db/test_driver_conformance.py -v
       - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG19)
         if: matrix.pg_version == '19'
         env:
@@ -361,7 +360,7 @@ jobs:
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
-        run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+        run: uv run --no-sync pytest tests/integration/db/test_postgres_replication_live.py tests/integration/db/test_postgres_native_features_live.py tests/integration/db/test_postgres_command_deadlines.py tests/integration/db/test_postgres_queue_live.py tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
       - name: Dump Docker diagnostics on failure
         if: failure()
         uses: $/.github/actions/dump-docker-diagnostics

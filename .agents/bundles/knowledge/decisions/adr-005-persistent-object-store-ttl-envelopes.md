@@ -14,13 +14,13 @@ generated:
   at: '2026-11-08T18:27:30Z'
 sources:
 - id: litestar-store
-  resource: repo:src/py/vertebra/extensions/litestar/store.py::ObjectKVStore
+  resource: repo:python/vertebra/extensions/litestar/store.py::ObjectKVStore
   title: Versioned envelope encoding and expiration semantics
 - id: native-storage
-  resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
+  resource: repo:crates/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Local backend fallback without unsupported attributes
 - id: store-consumers
-  resource: repo:src/py/tests/unit/extensions/litestar/test_plugin.py
+  resource: repo:tests/unit/extensions/litestar/test_plugin.py
   title: Native Local reconstruction, namespace, and corruption consumers
 verified:
 - by: agent:flow-setup
@@ -62,6 +62,6 @@ Each stored value carries envelope and decoding overhead. One object write publi
 
 Native consumer tests cover cross-instance Local expiration and renewal, immortal-value behavior, corrupt-envelope rejection, and confined namespace deletion. Preserve these consumer contracts when changing the encoding or metadata path [^store-consumers].
 
-[^litestar-store]: `src/py/vertebra/extensions/litestar/store.py::ObjectKVStore` — Authoritative persistent value envelope and Store behavior.
-[^native-storage]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
-[^store-consumers]: `src/py/tests/unit/extensions/litestar/test_plugin.py` — Real native storage and Litestar consumers.
+[^litestar-store]: `python/vertebra/extensions/litestar/store.py::ObjectKVStore` — Authoritative persistent value envelope and Store behavior.
+[^native-storage]: `crates/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Native backend attributes and Local fallback.
+[^store-consumers]: `tests/unit/extensions/litestar/test_plugin.py` — Real native storage and Litestar consumers.

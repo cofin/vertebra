@@ -224,7 +224,7 @@ custom_templates = "tools/docs/templates"
 enable_inventory = true
 
 [project.plugins.mkdocstrings.handlers.python]
-paths = ["src/py"]
+paths = ["python"]
 inventories = [
   "https://docs.python.org/3/objects.inv",
   "https://typing-extensions.readthedocs.io/en/stable/objects.inv",

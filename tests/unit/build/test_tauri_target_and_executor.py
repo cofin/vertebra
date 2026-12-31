@@ -394,7 +394,7 @@ def test_resolve_tauri_target_resolves_public_dir_frontend_first_with_project_fa
         ("assets/../desktop", "must not escape the project"),
         ("../outside", "must not escape the project"),
         ("linked/desktop", "symbolic link"),
-        ("src/py", "overlaps protected directory"),
+        ("python", "overlaps protected directory"),
         (".git", "overlaps protected directory"),
         ("src-tauri", "overlaps protected directory"),
         (".vertebra", "overlaps protected directory"),
@@ -413,7 +413,7 @@ def test_resolve_tauri_target_rejects_public_dir_naming_roots_or_escaping(
     real = tmp_path / "real"
     (real / "desktop").mkdir(parents=True)
     (tmp_path / "src" / "js" / "linked").symlink_to(real, target_is_directory=True)
-    for protected in ("src/py", ".git", ".vertebra", "node_modules"):
+    for protected in ("python", ".git", ".vertebra", "node_modules"):
         (tmp_path / protected).mkdir()
 
     with pytest.raises(ValueError, match=match):
@@ -432,7 +432,7 @@ def test_resolve_public_dir_rejects_project_ancestor_of_frontend_root(tmp_path: 
 
 @pytest.mark.skipif(shutil.which("bun") is None, reason="Static SPA export uses Bun's browser bundler")
 def test_export_tauri_spa_polyglot_src_js_layout_resolves_packages_and_public_dir(tmp_path: Path) -> None:
-    """A src/py plus src/js Tauri export resolves frontend packages for project-root sources and the public_dir."""
+    """A python plus src/js Tauri export resolves frontend packages for project-root sources and the public_dir."""
     _write_polyglot_tauri_project(tmp_path, "public-desktop")
     (tmp_path / "src" / "py" / "app").mkdir(parents=True)
     (tmp_path / "src" / "py" / "app" / "__init__.py").write_text("")

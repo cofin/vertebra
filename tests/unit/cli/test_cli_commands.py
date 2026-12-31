@@ -316,7 +316,7 @@ def test_find_server_binary_honors_cargo_target_dir_and_newest_release(
     """Verify find_server_binary prioritizes CARGO_TARGET_DIR and freshest release artifacts."""
     monkeypatch.delenv("VERTEBRA_SERVER_BINARY", raising=False)
     fake_repo = tmp_path / "repo"
-    stale_bin = fake_repo / "src" / "rs" / "target" / "release" / "vertebra-server"
+    stale_bin = fake_repo / "target" / "release" / "vertebra-server"
     stale_bin.parent.mkdir(parents=True)
     stale_bin.write_bytes(b"stale")
     os.utime(stale_bin, ns=(1_000_000_000, 1_000_000_000))

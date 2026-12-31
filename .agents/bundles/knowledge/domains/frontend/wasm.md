@@ -30,14 +30,14 @@ verified:
     commit: 067fa901
 sources:
   - id: src-wasm-init-py
-    resource: repo:src/py/vertebra/wasm/__init__.py
-    title: "Python implementation module (src/py/vertebra/wasm/__init__.py)"
+    resource: repo:python/vertebra/wasm/__init__.py
+    title: "Python implementation module (python/vertebra/wasm/__init__.py)"
   - id: src-src-wasm-ts
-    resource: repo:src/ts/vertebra-client/src/wasm.ts
-    title: "TypeScript client module (src/ts/vertebra-client/src/wasm.ts)"
+    resource: repo:js/vertebra-client/src/wasm.ts
+    title: "TypeScript client module (js/vertebra-client/src/wasm.ts)"
   - id: src-tests-wasm-test-ts
-    resource: repo:src/ts/vertebra-client/tests/wasm.test.ts
-    title: "TypeScript client module (src/ts/vertebra-client/tests/wasm.test.ts)"
+    resource: repo:js/vertebra-client/tests/wasm.test.ts
+    title: "TypeScript client module (js/vertebra-client/tests/wasm.test.ts)"
   - id: src-pyproject-toml
     resource: repo:pyproject.toml
     title: "Optional [wasmtime] dependency declaration in pyproject.toml"
@@ -55,17 +55,17 @@ sources:
 - `@vertebra/client/wasm` exports `WASMClient` and `WASM_MAGIC_BYTES` for validated browser and worker module instantiation under bounded memory page limits [^src-src-wasm-ts].
 <!-- truth: end -->
 
-Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`vertebra.wasm`](../../../../../src/py/vertebra/wasm/__init__.py)[^src-wasm-init-py], optional `[wasmtime]` extra in [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml]) and a matching browser/worker instantiation helper in TypeScript ([`@vertebra/client/wasm`](../../../../../src/ts/vertebra-client/src/wasm.ts)[^src-src-wasm-ts]).
+Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`vertebra.wasm`](../../../../../python/vertebra/wasm/__init__.py)[^src-wasm-init-py], optional `[wasmtime]` extra in [`pyproject.toml`](../../../../../pyproject.toml)[^src-pyproject-toml]) and a matching browser/worker instantiation helper in TypeScript ([`@vertebra/client/wasm`](../../../../../js/vertebra-client/src/wasm.ts)[^src-src-wasm-ts]).
 
 ## 1. Python Sandboxed Host (`vertebra.wasm`)
 
 | Symbol | Responsibility |
 |---|---|
-| [`WASM_MAGIC_HEADER`](../../../../../src/py/vertebra/wasm/__init__.py) | Canonical 8-byte WebAssembly core module binary magic + version header (`b"\x00asm\x01\x00\x00\x00"`). |
-| [`WASM_COMPONENT_MAGIC_HEADER`](../../../../../src/py/vertebra/wasm/__init__.py) | Canonical 8-byte WebAssembly Component Model binary magic + layer header (`b"\x00asm\x0d\x00\x01\x00"`). |
-| [`WASMSandboxPolicy`](../../../../../src/py/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` specifying `max_memory_bytes` (default `64 MiB`), `max_fuel` (`10_000_000`), `max_table_elements` (`10_000`), `epoch_timeout_ms` (`500`), `allow_network` (`False`), `allowed_preopen_dirs`, `allow_preopen_write` (`False`), and `env_vars`; rejects non-positive limits, and `env_vars` keys that are empty or contain `=` or NUL or values that contain NUL, with `ValueError`. |
-| [`WASMModuleConfig`](../../../../../src/py/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` pairing `name: str`, `wasm_source: str \| Path \| bytes`, and `policy: WASMSandboxPolicy \| None` (`None` inherits the host policy); `validate_binary` accepts both core and Component Model headers and `is_component` identifies Component Model binaries. |
-| [`WASMPluginHost`](../../../../../src/py/vertebra/wasm/__init__.py) | Validates core and Component Model binaries via `validate_binary(wasm_bytes)`, applies its optional policy as the default and ceiling for modules, enforces fail-closed policy support via `_require_wasi_support` on `__init__` and `_validate_policy_support` on `register_module(config, exports=...)`, returns each module's effective policy from `get_module`, raises `MissingDependencyError("wasmtime", extra="wasmtime")` for guest Wasm registration when `[wasmtime]` is not installed, shares a `wasmtime.Engine` and caches compiled `InstancePre` (core) and configured `wasmtime.component.Linker` instances, links WASI preview1 (`Linker.define_wasi`) or WASI 0.2 (`wasmtime.component.Linker.add_wasip2` and `add_wasi_http`), resolves top-level and `interface#func` component exports (calling `post_return` when present), enforces fuel, memory, table-element, and epoch deadlines on `call_export` through a per-module epoch ticker (10 ms tick, thread exits when idle, a call never traps before its own budget), and provides `owned-v1`-aware `call_json`, `call_msgpack`, and `dispatch_http` (`WASMHttpEnvelope` / `WASMHttpResponse`). |
+| [`WASM_MAGIC_HEADER`](../../../../../python/vertebra/wasm/__init__.py) | Canonical 8-byte WebAssembly core module binary magic + version header (`b"\x00asm\x01\x00\x00\x00"`). |
+| [`WASM_COMPONENT_MAGIC_HEADER`](../../../../../python/vertebra/wasm/__init__.py) | Canonical 8-byte WebAssembly Component Model binary magic + layer header (`b"\x00asm\x0d\x00\x01\x00"`). |
+| [`WASMSandboxPolicy`](../../../../../python/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` specifying `max_memory_bytes` (default `64 MiB`), `max_fuel` (`10_000_000`), `max_table_elements` (`10_000`), `epoch_timeout_ms` (`500`), `allow_network` (`False`), `allowed_preopen_dirs`, `allow_preopen_write` (`False`), and `env_vars`; rejects non-positive limits, and `env_vars` keys that are empty or contain `=` or NUL or values that contain NUL, with `ValueError`. |
+| [`WASMModuleConfig`](../../../../../python/vertebra/wasm/__init__.py) | Frozen `msgspec.Struct(gc=False, kw_only=True)` pairing `name: str`, `wasm_source: str \| Path \| bytes`, and `policy: WASMSandboxPolicy \| None` (`None` inherits the host policy); `validate_binary` accepts both core and Component Model headers and `is_component` identifies Component Model binaries. |
+| [`WASMPluginHost`](../../../../../python/vertebra/wasm/__init__.py) | Validates core and Component Model binaries via `validate_binary(wasm_bytes)`, applies its optional policy as the default and ceiling for modules, enforces fail-closed policy support via `_require_wasi_support` on `__init__` and `_validate_policy_support` on `register_module(config, exports=...)`, returns each module's effective policy from `get_module`, raises `MissingDependencyError("wasmtime", extra="wasmtime")` for guest Wasm registration when `[wasmtime]` is not installed, shares a `wasmtime.Engine` and caches compiled `InstancePre` (core) and configured `wasmtime.component.Linker` instances, links WASI preview1 (`Linker.define_wasi`) or WASI 0.2 (`wasmtime.component.Linker.add_wasip2` and `add_wasi_http`), resolves top-level and `interface#func` component exports (calling `post_return` when present), enforces fuel, memory, table-element, and epoch deadlines on `call_export` through a per-module epoch ticker (10 ms tick, thread exits when idle, a call never traps before its own budget), and provides `owned-v1`-aware `call_json`, `call_msgpack`, and `dispatch_http` (`WASMHttpEnvelope` / `WASMHttpResponse`). |
 
 - **Fail-closed sandbox enforcement**: `WASMPluginHost(policy)` runs `_require_wasi_support` on its policy whether or not `wasmtime` is installed, rejecting widening fields no runtime can enforce while accepting any `epoch_timeout_ms`, which Python exports always enforce. `register_module(config, exports=...)` resolves the effective policy, rejects one that widens the host ceiling, then runs `_validate_policy_support(policy, exports_mode=..., is_component=...)`. Core modules importing `wasi_snapshot_preview1` require `WasiConfig`, `Linker.define_wasi`, and `Store.set_wasi`; Component Model binaries require `wasmtime.component` (`Component`, `Linker.instantiate`, `Component.type.imports`), reject `wasi:http/*` or `wasi:sockets/*` imports when `allow_network=False`, require `WasiConfig.inherit_network` for `wasi:sockets/*`, and require `Linker.add_wasip2` / `Store.set_wasi` for `wasi:*` imports (plus `Linker.add_wasi_http` / `Store.set_wasi_http` when `allow_network=True`). Python `exports` callables run outside any WASI sandbox, so `exports_mode=True` rejects every widening field with `ImproperConfigurationError`. Wasmtime mode rejects a custom `epoch_timeout_ms != 500` unless `Config.epoch_interruption`, `Engine.increment_epoch`, and `Store.set_epoch_deadline` exist. `register_module` enables epoch interruption with the same `_has_runtime_attr` predicate, so validation and configuration agree.
 
@@ -81,8 +81,8 @@ Vertebra provides a capability-scoped WebAssembly plugin host in Python ([`verte
 
 ## 2. TypeScript Client Loader (`@vertebra/client/wasm`)
 
-- **[`WASMClient`](../../../../../src/ts/vertebra-client/src/wasm.ts) & [`WASM_MAGIC_BYTES`](../../../../../src/ts/vertebra-client/src/wasm.ts)**: Validates the 8-byte `0x00 0x61 0x73 0x6d 0x01 0x00 0x00 0x00` header via `WASMClient.isValidBinary(bytes)`, tracks `memoryLimitBytes` (`maxMemoryPages * 65536`, default `256` pages = `16 MiB`), and instantiates validated modules via `instantiateBytes(bytes)` with configured `WebAssembly.Imports`.
-- **Packaging Note**: `WASMClient` and `WASM_MAGIC_BYTES` are re-exported from the `@vertebra/client` root entrypoint (`src/ts/vertebra-client/src/index.ts`) as well as `src/ts/vertebra-client/src/wasm.ts`.
+- **[`WASMClient`](../../../../../js/vertebra-client/src/wasm.ts) & [`WASM_MAGIC_BYTES`](../../../../../js/vertebra-client/src/wasm.ts)**: Validates the 8-byte `0x00 0x61 0x73 0x6d 0x01 0x00 0x00 0x00` header via `WASMClient.isValidBinary(bytes)`, tracks `memoryLimitBytes` (`maxMemoryPages * 65536`, default `256` pages = `16 MiB`), and instantiates validated modules via `instantiateBytes(bytes)` with configured `WebAssembly.Imports`.
+- **Packaging Note**: `WASMClient` and `WASM_MAGIC_BYTES` are re-exported from the `@vertebra/client` root entrypoint (`js/vertebra-client/src/index.ts`) as well as `js/vertebra-client/src/wasm.ts`.
 
 ## 3. Browser example
 
@@ -97,9 +97,9 @@ Provenance sources: [^src-tests-wasm-test-ts].
 
 `CrossOriginIsolationPolicy` defaults to `off`. The `require-corp` and `credentialless` modes scope COOP and COEP to frontend documents, COEP to selected workers, and CORP to private assets. API routes and separate mounts retain their response policies. Shared asset prefixes use the serving origin’s own CORS or CORP policy. The Vite dev proxy and native static delivery preserve `application/wasm` for identity and precompressed WASM. `WASMClient.instantiateStreaming()` uses the streaming API for an eligible response and falls back to consuming the same response as bytes when streaming is unavailable or MIME is ineligible. [HTML embedder policy](https://html.spec.whatwg.org/multipage/browsers.html#embedder-policy-checks) · [WebAssembly Web API](https://www.w3.org/TR/wasm-web-api-2/)
 
-`src/py/vertebra/framework/app/core.py`, `src/rs/vertebra-http/src/assets/mod.rs`, `src/rs/vertebra-http/src/dev_proxy.rs`, and `src/ts/vertebra-client/src/wasm.ts` define the serving and SDK boundaries. Chrome for Testing on macOS verifies both isolation modes through Vite-backed `vtb dev` and native `vtb run`. An isolated page and worker update the same WASM memory, and the API outside the frontend scope stays non-isolated. Tauri’s bundled asset protocol owns its headers through `app.security.headers`. Each target WebView needs independent measurement of its origin, secure context, and isolation. WebGPU capability depends separately on adapter and device availability. [Tauri response headers](https://v2.tauri.app/reference/config/#headers-1) · [WebGPU](https://www.w3.org/TR/webgpu/)
+`python/vertebra/framework/app/core.py`, `crates/vertebra-http/src/assets/mod.rs`, `crates/vertebra-http/src/dev_proxy.rs`, and `js/vertebra-client/src/wasm.ts` define the serving and SDK boundaries. Chrome for Testing on macOS verifies both isolation modes through Vite-backed `vtb dev` and native `vtb run`. An isolated page and worker update the same WASM memory, and the API outside the frontend scope stays non-isolated. Tauri’s bundled asset protocol owns its headers through `app.security.headers`. Each target WebView needs independent measurement of its origin, secure context, and isolation. WebGPU capability depends separately on adapter and device availability. [Tauri response headers](https://v2.tauri.app/reference/config/#headers-1) · [WebGPU](https://www.w3.org/TR/webgpu/)
 
-[^src-wasm-init-py]: `src/py/vertebra/wasm/__init__.py` — Python implementation module (src/py/vertebra/wasm/__init__.py).
-[^src-src-wasm-ts]: `src/ts/vertebra-client/src/wasm.ts` — TypeScript client module (src/ts/vertebra-client/src/wasm.ts).
-[^src-tests-wasm-test-ts]: `src/ts/vertebra-client/tests/wasm.test.ts` — TypeScript client module (src/ts/vertebra-client/tests/wasm.test.ts).
+[^src-wasm-init-py]: `python/vertebra/wasm/__init__.py` — Python implementation module (python/vertebra/wasm/__init__.py).
+[^src-src-wasm-ts]: `js/vertebra-client/src/wasm.ts` — TypeScript client module (js/vertebra-client/src/wasm.ts).
+[^src-tests-wasm-test-ts]: `js/vertebra-client/tests/wasm.test.ts` — TypeScript client module (js/vertebra-client/tests/wasm.test.ts).
 [^src-pyproject-toml]: `pyproject.toml` — Optional `[wasmtime]` dependency declaration in `pyproject.toml`.

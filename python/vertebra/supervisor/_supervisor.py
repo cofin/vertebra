@@ -333,7 +333,7 @@ def find_server_binary() -> str:
 
     repo_root = find_repo_root(Path(__file__).resolve())
     if repo_root:
-        target_dirs.extend([repo_root / "target", repo_root / "src" / "rs" / "target"])
+        target_dirs.append(repo_root / "target")
 
     for profile in ("release", "debug"):
         existing = [

@@ -174,7 +174,7 @@ def test_sqlspec_micro_report_decodes_legacy_payload_without_metadata() -> None:
 @pytest.mark.parametrize(
     ("pkg_rel", "native_rel"),
     [
-        ("src/py/vertebra/__init__.py", "src/py/vertebra/_vertebra.so"),
+        ("python/vertebra/__init__.py", "python/vertebra/_vertebra.so"),
         (
             ".venv/lib/python3.14/site-packages/vertebra/__init__.py",
             ".venv/lib/python3.14/site-packages/vertebra/_vertebra.so",
@@ -211,7 +211,7 @@ def test_verify_runtime_provenance_rejects_stray_or_missing_module(tmp_path: Pat
     stray_file = tmp_path / "other" / "site-packages" / "vertebra" / "_vertebra.so"
     stray_file.parent.mkdir(parents=True, exist_ok=True)
     stray_file.touch()
-    local_pkg = repo_root / "src" / "py" / "vertebra" / "__init__.py"
+    local_pkg = repo_root / "python" / "vertebra" / "__init__.py"
     local_pkg.parent.mkdir(parents=True, exist_ok=True)
     local_pkg.touch()
 

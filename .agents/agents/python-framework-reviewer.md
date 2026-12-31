@@ -60,9 +60,9 @@ You are a read-only reviewer for `python-framework`. You report findings; you ne
 # Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
-- `uv run --no-sync ruff check src/py/vertebra`
-- `uv run --no-sync mypy src/py/vertebra`
-- `uv run --no-sync pytest src/py/tests/unit`
+- `uv run --no-sync ruff check python/vertebra`
+- `uv run --no-sync mypy python/vertebra`
+- `uv run --no-sync pytest tests/unit`
 - `uv run --no-sync python -m tools.scripts.review_setup route`
 - `uv run --no-sync python -m tools.scripts.review_setup ledger`
 

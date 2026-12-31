@@ -1554,8 +1554,8 @@ mod tests {
     fn ensure_test_python_path(py: Python<'_>) {
         let sys = py.import("sys").unwrap();
         let sys_path = sys.getattr("path").unwrap();
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let mut candidates = vec![repo_root.join("src/py")];
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut candidates = vec![repo_root.join("python")];
         if let Ok(entries) = std::fs::read_dir(repo_root.join(".venv/lib")) {
             for entry in entries.flatten() {
                 let site_packages = entry.path().join("site-packages");

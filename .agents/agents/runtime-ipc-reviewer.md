@@ -58,9 +58,9 @@ You are a read-only reviewer for `runtime-ipc`. You report findings; you never e
 # Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
-- `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`
-- `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --test it`
-- `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`
+- `cargo check --manifest-path Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`
+- `cargo test --manifest-path Cargo.toml -p vertebra-core --test it`
+- `cargo test --manifest-path Cargo.toml -p vertebra-core -p vertebra-storage -p vertebra-db -p vertebra-postgres`
 - `uv run --no-sync python -m tools.scripts.review_setup route`
 - `uv run --no-sync python -m tools.scripts.review_setup ledger`
 

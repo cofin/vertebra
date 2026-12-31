@@ -24,85 +24,85 @@ verified:
     commit: 59bad1dcc
 sources:
   - id: classifiers-init
-    resource: repo:src/py/vertebra/agent/classifiers/__init__.py
+    resource: repo:python/vertebra/agent/classifiers/__init__.py
     title: "Native Decisions API and model-backed classifier exports"
   - id: classifiers-types
-    resource: repo:src/py/vertebra/agent/classifiers/types.py::Classifier
+    resource: repo:python/vertebra/agent/classifiers/types.py::Classifier
     title: "Typed Question, Answer, ClassifierInput, and Classifier protocol contracts"
   - id: classifiers-gemini
-    resource: repo:src/py/vertebra/agent/classifiers/gemini.py::GeminiDecisionsClassifier
+    resource: repo:python/vertebra/agent/classifiers/gemini.py::GeminiDecisionsClassifier
     title: "Gemini Developer and Vertex AI Decisions classifier"
   - id: classifiers-openai
-    resource: repo:src/py/vertebra/agent/classifiers/openai.py::OpenAIDecisionsClassifier
+    resource: repo:python/vertebra/agent/classifiers/openai.py::OpenAIDecisionsClassifier
     title: "OpenAI /decisions classifier"
   - id: classifiers-typesafe
-    resource: repo:src/py/vertebra/agent/classifiers/typesafe.py::TypesafeDecisionsClassifier
+    resource: repo:python/vertebra/agent/classifiers/typesafe.py::TypesafeDecisionsClassifier
     title: "Typesafe System One classifier"
   - id: classifiers-llm
-    resource: repo:src/py/vertebra/agent/classifiers/llm.py::LLMClassifier
+    resource: repo:python/vertebra/agent/classifiers/llm.py::LLMClassifier
     title: "ModelProvider-backed fallback classifier"
   - id: classifiers-gate
-    resource: repo:src/py/vertebra/agent/classifiers/gate.py::ClassifierToolGate
+    resource: repo:python/vertebra/agent/classifiers/gate.py::ClassifierToolGate
     title: "Fail-closed tool authorization gate backed by any Classifier"
   - id: workflow-graph
-    resource: repo:src/py/vertebra/agent/workflow/graph.py::Workflow
+    resource: repo:python/vertebra/agent/workflow/graph.py::Workflow
     title: "Edges-first Workflow, Edge, RequestInput, and WorkflowCheckpoint contracts"
   - id: workflow-nodes
-    resource: repo:src/py/vertebra/agent/workflow/nodes.py::ClassifierNode
+    resource: repo:python/vertebra/agent/workflow/nodes.py::ClassifierNode
     title: "FunctionNode, @node, ClassifierNode, JoinNode, and ToolNode primitives"
   - id: workflow-engine
-    resource: repo:src/py/vertebra/agent/workflow/engine.py::WorkflowEngine
+    resource: repo:python/vertebra/agent/workflow/engine.py::WorkflowEngine
     title: "Event-driven WorkflowEngine with durable checkpoints and interrupt resume"
   - id: workflow-store
-    resource: repo:src/py/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore
+    resource: repo:python/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore
     title: "Multi-host CacheWorkflowCheckpointStore and SQLiteWorkflowCheckpointStore"
   - id: confirmation-store
-    resource: repo:src/py/vertebra/agent/confirmation.py::CacheConfirmationStore
+    resource: repo:python/vertebra/agent/confirmation.py::CacheConfirmationStore
     title: "Cache-backed ConfirmationTicketStore, SyncConfirmationGate, and AsyncConfirmationGate helpers"
   - id: agent-delegation
-    resource: repo:src/py/vertebra/agent/agents.py::Agent
+    resource: repo:python/vertebra/agent/agents.py::Agent
     title: "Agent execution modes, schema contracts, Agent.as_tool, and multimodal AgentMessage"
   - id: runtime-hooks
-    resource: repo:src/py/vertebra/agent/hooks.py::RuntimeHook
+    resource: repo:python/vertebra/agent/hooks.py::RuntimeHook
     title: "Ten-callback RuntimeHook protocol and built-in safety hooks"
   - id: fallback-provider
-    resource: repo:src/py/vertebra/agent/providers/fallback.py::FallbackModelProvider
+    resource: repo:python/vertebra/agent/providers/fallback.py::FallbackModelProvider
     title: "Pre-output failover ModelProvider wrapper"
   - id: buffered-sessions
-    resource: repo:src/py/vertebra/agent/sessions/buffered.py::BufferedSessionStore
+    resource: repo:python/vertebra/agent/sessions/buffered.py::BufferedSessionStore
     title: "Write-behind BufferedSessionStore, scoped prefixes, and session rewind"
   - id: agent-artifacts
-    resource: repo:src/py/vertebra/agent/artifacts.py::AgentArtifactService
+    resource: repo:python/vertebra/agent/artifacts.py::AgentArtifactService
     title: "Versioned AsyncObjectStore artifact service with presigned URLs"
   - id: agent-environments
-    resource: repo:src/py/vertebra/agent/environments.py::LocalEnvironment
+    resource: repo:python/vertebra/agent/environments.py::LocalEnvironment
     title: "Workspace-contained AgentEnvironment and LocalEnvironment"
   - id: gcp-hooks
-    resource: repo:src/py/vertebra/agent/gcp/hooks.py::ModelArmorHook
+    resource: repo:python/vertebra/agent/gcp/hooks.py::ModelArmorHook
     title: "ModelArmorHook and GroundingHook over native AsyncHttpClient"
   - id: gcp-auth
-    resource: repo:src/py/vertebra/agent/gcp/auth.py::GCPAgentIdentityAuthProvider
+    resource: repo:python/vertebra/agent/gcp/auth.py::GCPAgentIdentityAuthProvider
     title: "Google Cloud agent identity auth provider"
   - id: gcp-bigquery
-    resource: repo:src/py/vertebra/agent/gcp/bigquery.py::BigQueryAgentAnalytics
+    resource: repo:python/vertebra/agent/gcp/bigquery.py::BigQueryAgentAnalytics
     title: "BigQueryAgentAnalytics runtime hook"
   - id: agent-eval
-    resource: repo:src/py/vertebra/agent/eval.py::evaluate_pass_at_k
+    resource: repo:python/vertebra/agent/eval.py::evaluate_pass_at_k
     title: "Evaluation helpers for pass@k, pass^k, ToolArgsMatcher, and threshold tuning"
   - id: bots-router
-    resource: repo:src/py/vertebra/agent/bots/router.py::BotRouter
+    resource: repo:python/vertebra/agent/bots/router.py::BotRouter
     title: "Owner- and thread-scoped chat bot router with HITL workflow resume"
   - id: bots-slack
-    resource: repo:src/py/vertebra/agent/bots/slack.py::SlackBotAdapter
+    resource: repo:python/vertebra/agent/bots/slack.py::SlackBotAdapter
     title: "Slack webhook, Block Kit, and Socket Mode adapter"
   - id: bots-discord
-    resource: repo:src/py/vertebra/agent/bots/discord.py::DiscordBotAdapter
+    resource: repo:python/vertebra/agent/bots/discord.py::DiscordBotAdapter
     title: "Discord Ed25519 interaction, modal, and Gateway adapter"
   - id: bots-gchat
-    resource: repo:src/py/vertebra/agent/bots/gchat.py::GoogleChatBotAdapter
+    resource: repo:python/vertebra/agent/bots/gchat.py::GoogleChatBotAdapter
     title: "Google Chat JWKS bearer, Card v2, and ADC adapter"
   - id: cli-bot
-    resource: repo:src/py/vertebra/cli/ai/inspect.py
+    resource: repo:python/vertebra/cli/ai/inspect.py
     title: "vtb ai inspect, vtb doctor --app, vtb dev, and vtb run --bots-only CLI commands"
 ---
 

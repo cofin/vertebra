@@ -187,6 +187,6 @@ Use `SpannerAsyncConfig` and `SpangresAsyncConfig` for asynchronous SQLSpec sess
 - [Documentation](https://cofin.github.io/vertebra/)
 - [Databases guide](https://cofin.github.io/vertebra/usage/databases/#spanner-and-bigquery)
 - [SQLSpec and SQLAlchemy guide](https://cofin.github.io/vertebra/usage/extensions/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-spanner)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-spanner)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

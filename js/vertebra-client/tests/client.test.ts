@@ -12,7 +12,7 @@ import { WebSocketClient, type WebSocketConnection, type WebSocketConnector } fr
 
 const packageDir = fileURLToPath(new URL("../", import.meta.url));
 const dist = path.join(packageDir, "dist");
-const wheel = path.resolve(packageDir, "../../py/vertebra/server/_js/bundle");
+const wheel = path.resolve(packageDir, "../../python/vertebra/server/_js/bundle");
 
 function staticModules(entry: string): Map<string, string> {
   const modules = new Map<string, string>();

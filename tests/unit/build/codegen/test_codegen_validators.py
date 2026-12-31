@@ -23,19 +23,19 @@ from vertebra.framework.params import ParameterKwarg
 from vertebra.framework.routing.router import Route, WebSocketRouteOptions
 from vertebra.utils.serializers import encode_json
 
-_REPO_ROOT = Path(__file__).resolve().parents[6]
-_CLIENT_NODE_MODULES = _REPO_ROOT / "src" / "ts" / "vertebra-client" / "node_modules"
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_CLIENT_NODE_MODULES = _REPO_ROOT / "js" / "vertebra-client" / "node_modules"
 _LOCAL_TSC = _CLIENT_NODE_MODULES / ".bin" / "tsc"
 _LOCAL_ZOD = _CLIENT_NODE_MODULES / "zod"
 _LOCAL_VALIBOT = _CLIENT_NODE_MODULES / "valibot"
 
 _REQUIRES_ZOD_RUNTIME = pytest.mark.skipif(
     shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_ZOD.is_dir(),
-    reason="Requires bun, local tsc, and installed zod package in src/ts/vertebra-client/node_modules",
+    reason="Requires bun, local tsc, and installed zod package in js/vertebra-client/node_modules",
 )
 _REQUIRES_VALIBOT_RUNTIME = pytest.mark.skipif(
     shutil.which("bun") is None or not _LOCAL_TSC.is_file() or not _LOCAL_VALIBOT.is_dir(),
-    reason="Requires bun, local tsc, and installed valibot package in src/ts/vertebra-client/node_modules",
+    reason="Requires bun, local tsc, and installed valibot package in js/vertebra-client/node_modules",
 )
 
 type _ValidatorGenerator = ZodGenerator | ValibotGenerator

@@ -35,22 +35,22 @@ sources:
   resource: repo:pyproject.toml
   title: Core distribution and optional engine dependencies
 - id: src-db-manifest
-  resource: repo:src/rs/vertebra-db/Cargo.toml
+  resource: repo:crates/vertebra-db/Cargo.toml
   title: Shared Rust primitives and optional GCP and PyO3 features
 - id: src-db-py-async
-  resource: repo:src/rs/vertebra-db/src/py_async.rs
+  resource: repo:crates/vertebra-db/src/py_async.rs
   title: Independent completion queues and producer-owned capsule callbacks
 - id: src-core-shm
-  resource: repo:src/rs/vertebra-core/src/shm.rs
+  resource: repo:crates/vertebra-core/src/shm.rs
   title: C ABI capsule and shared-memory mapping lifetime
 - id: src-py-arrow-cursor
-  resource: repo:src/rs/vertebra-py/src/db/cursor.rs
+  resource: repo:crates/vertebra-py/src/db/cursor.rs
   title: Core ArrowCursor adoption of a producer-owned mapping
 - id: src-named-arrow-allocation
-  resource: repo:src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region
+  resource: repo:crates/vertebra-db/src/arrow_shm.rs::allocate_shm_region
   title: Required named Arrow allocation
 - id: src-python-arrow-construction
-  resource: repo:src/py/vertebra/db/arrow.py::ArrowCursor.from_rows
+  resource: repo:python/vertebra/db/arrow.py::ArrowCursor.from_rows
   title: Real IPC and native SHM construction
 ---
 
@@ -92,12 +92,12 @@ Preserve capsule validation, single adoption, failure cleanup and the lifetime o
 The [extension architecture](../architecture/worker/pyo3-ffi-and-batch-dispatch.md#database--storage-extension-boundaries), [FFI pattern](../patterns/rust/ffi-and-gil-discipline.md#cross-extension-ownership), and [runtime gotchas](../gotchas/pyo3-and-python-runtime.md#cross-extension-arrow-capsules-and-release) define the implementation rules.
 
 [^src-python-packaging]: `pyproject.toml` — Core distribution and optional engine dependencies.
-[^src-db-manifest]: `src/rs/vertebra-db/Cargo.toml` — Shared Rust primitives and optional GCP and PyO3 features.
-[^src-db-py-async]: `src/rs/vertebra-db/src/py_async.rs` — Independent completion queues and producer-owned capsule callbacks.
-[^src-core-shm]: `src/rs/vertebra-core/src/shm.rs` — C ABI capsule and shared-memory mapping lifetime.
-[^src-py-arrow-cursor]: `src/rs/vertebra-py/src/db/cursor.rs` — Core ArrowCursor adoption of a producer-owned mapping.
+[^src-db-manifest]: `crates/vertebra-db/Cargo.toml` — Shared Rust primitives and optional GCP and PyO3 features.
+[^src-db-py-async]: `crates/vertebra-db/src/py_async.rs` — Independent completion queues and producer-owned capsule callbacks.
+[^src-core-shm]: `crates/vertebra-core/src/shm.rs` — C ABI capsule and shared-memory mapping lifetime.
+[^src-py-arrow-cursor]: `crates/vertebra-py/src/db/cursor.rs` — Core ArrowCursor adoption of a producer-owned mapping.
 
-[^src-named-arrow-allocation]: `src/rs/vertebra-db/src/arrow_shm.rs::allocate_shm_region` — Required named Arrow allocation.
+[^src-named-arrow-allocation]: `crates/vertebra-db/src/arrow_shm.rs::allocate_shm_region` — Required named Arrow allocation.
 
-[^src-python-arrow-construction]: `src/py/vertebra/db/arrow.py::ArrowCursor.from_rows` — Real IPC and native SHM construction.
+[^src-python-arrow-construction]: `python/vertebra/db/arrow.py::ArrowCursor.from_rows` — Real IPC and native SHM construction.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

@@ -9,7 +9,7 @@ from sqlalchemy.engine.interfaces import Dialect
 
 from vertebra.utils.module_loader import ensure_module
 
-_REPO_ROOT = Path(__file__).resolve().parents[6]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
@@ -96,10 +96,10 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
     expected_module: str,
     expected_stub: str,
 ) -> None:
-    """Verify optional extension manifests isolate src/py/vertebra and ship only their own relocated stub."""
+    """Verify optional extension manifests isolate python/vertebra and ship only their own relocated stub."""
     repo_root = _REPO_ROOT
     ext_toml = tomllib.loads(
-        (repo_root / "src" / "rs" / f"vertebra-{pkg_slug}" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / f"vertebra-{pkg_slug}" / "pyproject.toml").read_text(encoding="utf-8")
     )
     assert ext_toml["build-system"]["requires"] == ["maturin>=1.12,<2"]
     project = ext_toml["project"]
@@ -110,7 +110,7 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
     assert "Programming Language :: Python :: Free Threading :: 3 - Stable" in project["classifiers"]
     assert not any(c.startswith("License ::") for c in project["classifiers"])
     maturin_cfg = ext_toml["tool"]["maturin"]
-    assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-source"] == "../../python"
     assert maturin_cfg["python-packages"] == []
     assert maturin_cfg["module-name"] == expected_module
     assert maturin_cfg["include"] == [{"path": expected_stub, "format": ["sdist", "wheel"]}]
@@ -118,32 +118,32 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
     for required_exclude in (
         "**/__pycache__/**",
         "**/*.pyc",
-        "**/py/vertebra/**/*.py",
-        "**/py/vertebra/**/*.so",
-        "**/py/vertebra/**/*.pyd",
-        "**/py/vertebra/**/*.dylib",
-        "**/py/vertebra/py.typed",
-        "**/py/vertebra/_vertebra.pyi",
-        "**/py/vertebra/_testing.py*",
+        "**/python/vertebra/**/*.py",
+        "**/python/vertebra/**/*.so",
+        "**/python/vertebra/**/*.pyd",
+        "**/python/vertebra/**/*.dylib",
+        "**/python/vertebra/py.typed",
+        "**/python/vertebra/_vertebra.pyi",
+        "**/python/vertebra/_testing.py*",
     ):
         assert required_exclude in excludes
     assert all(not pattern.startswith("!") for pattern in excludes)
-    assert (repo_root / "src" / "py" / expected_stub).is_file()
+    assert (repo_root / "python" / expected_stub).is_file()
 
 
 def test_build_rs_and_maturin_wheel_include_for_relocatable_server() -> None:
     """Verify build.rs omits host rpath and core/server manifests split packaged binaries."""
     repo_root = _REPO_ROOT
-    build_rs = (repo_root / "src" / "rs" / "vertebra-http" / "build.rs").read_text(encoding="utf-8")
+    build_rs = (repo_root / "crates" / "vertebra-http" / "build.rs").read_text(encoding="utf-8")
     assert "-Wl,-rpath" not in build_rs
     assert "pyo3_build_config::use_pyo3_cfgs()" in build_rs
 
     core_pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     core_exclude = core_pyproject["tool"]["maturin"]["exclude"]
-    assert {"path": "src/py/vertebra/bin/**/*", "format": "wheel"} in core_exclude
+    assert {"path": "python/vertebra/bin/**/*", "format": "wheel"} in core_exclude
 
     server_pyproject = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )
     assert server_pyproject["tool"]["maturin"]["bindings"] == "bin"
 
@@ -153,7 +153,7 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
     repo_root = _REPO_ROOT
     core_project = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     server_project = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]
 
     assert "scripts" not in core_project
@@ -171,9 +171,7 @@ def test_core_and_server_entry_points_are_partitioned() -> None:
     assert "pack" in core_project["optional-dependencies"]
     assert "pack" in server_project["optional-dependencies"]
     assert "scripts" not in server_project
-    server_cargo = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "Cargo.toml").read_text(encoding="utf-8")
-    )
+    server_cargo = tomllib.loads((repo_root / "crates" / "vertebra-http" / "Cargo.toml").read_text(encoding="utf-8"))
     server_bins = {entry["name"] for entry in server_cargo.get("bin", [])}
     assert {"vertebra-server", "vtb"} <= server_bins
 
@@ -183,7 +181,7 @@ def test_vacpack_extra_and_test_group_pin_030_without_git_source() -> None:
     repo_root = _REPO_ROOT
     core_pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     server_pyproject = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )
 
     assert core_pyproject["project"]["optional-dependencies"]["pack"] == ["vacpack>=0.3.0"]
@@ -213,10 +211,10 @@ def _resolve_wheel_rule_paths(py_root: Path, raw_entries: list[str | dict[str, o
             pattern = str(entry)
         if "extensions" not in pattern:
             continue
-        if pattern.startswith("src/py/"):
-            pattern = pattern.removeprefix("src/py/")
-        elif pattern.startswith("**/py/"):
-            pattern = pattern.removeprefix("**/py/")
+        if pattern.startswith("python/"):
+            pattern = pattern.removeprefix("python/")
+        elif pattern.startswith("**/python/"):
+            pattern = pattern.removeprefix("**/python/")
         if pattern.endswith("/**"):
             pattern = f"{pattern}/*"
         for candidate in py_root.glob(pattern):
@@ -228,7 +226,7 @@ def _resolve_wheel_rule_paths(py_root: Path, raw_entries: list[str | dict[str, o
 def test_core_and_server_extension_manifests_partition_all_modules() -> None:
     """Verify core and server Maturin rules partition every Python file under vertebra/extensions/."""
     repo_root = _REPO_ROOT
-    py_root = repo_root / "src" / "py"
+    py_root = repo_root / "python"
     extensions_root = py_root / "vertebra" / "extensions"
     all_ext_files = {p.resolve() for p in extensions_root.rglob("*.py") if p.is_file()}
     assert all_ext_files
@@ -238,7 +236,7 @@ def test_core_and_server_extension_manifests_partition_all_modules() -> None:
     core_shipped = all_ext_files - core_excluded
 
     server_maturin = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )["tool"]["maturin"]
     server_included = _resolve_wheel_rule_paths(py_root, server_maturin["include"])
     server_excluded = _resolve_wheel_rule_paths(py_root, server_maturin["exclude"])
@@ -259,19 +257,19 @@ def test_server_wheel_excludes_new_sqlspec_adapter_packages(engine: str) -> None
     """Verify vertebra-server excludes every module under the new SQLSpec adapter packages."""
     repo_root = _REPO_ROOT
     server_pyproject = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )
     excludes: list[str] = [
         str(entry["path"]) if isinstance(entry, dict) else str(entry)
         for entry in server_pyproject["tool"]["maturin"]["exclude"]
     ]
-    adapter_dir = repo_root / "src" / "py" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
+    adapter_dir = repo_root / "python" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
     py_files = sorted(adapter_dir.rglob("*.py"))
     assert py_files
     for py_file in py_files:
-        rel_posix = py_file.relative_to(repo_root).as_posix()
-        assert any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes), (
-            f"{rel_posix} is not matched by vertebra-server tool.maturin.exclude"
+        posix_path = py_file.as_posix()
+        assert any(fnmatch.fnmatch(posix_path, pattern) for pattern in excludes), (
+            f"{posix_path} is not matched by vertebra-server tool.maturin.exclude"
         )
 
 
@@ -279,17 +277,17 @@ def test_server_wheel_keeps_sqlspec_native_and_store() -> None:
     """Verify vertebra-server keeps sqlspec native.py and store.py un-excluded."""
     repo_root = _REPO_ROOT
     server_pyproject = tomllib.loads(
-        (repo_root / "src" / "rs" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
+        (repo_root / "crates" / "vertebra-http" / "pyproject.toml").read_text(encoding="utf-8")
     )
     excludes: list[str] = [
         str(entry["path"]) if isinstance(entry, dict) else str(entry)
         for entry in server_pyproject["tool"]["maturin"]["exclude"]
     ]
     for rel_posix in (
-        "src/py/vertebra/extensions/sqlspec/native.py",
-        "src/py/vertebra/extensions/sqlspec/store.py",
+        "python/vertebra/extensions/sqlspec/native.py",
+        "python/vertebra/extensions/sqlspec/store.py",
     ):
-        assert not any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes), (
+        assert not any(fnmatch.fnmatch((repo_root / rel_posix).as_posix(), pattern) for pattern in excludes), (
             f"{rel_posix} must not be excluded from vertebra-server"
         )
 
@@ -303,7 +301,7 @@ def test_core_wheel_keeps_new_sqlspec_adapter_packages(engine: str) -> None:
         str(entry["path"]) if isinstance(entry, dict) else str(entry)
         for entry in core_pyproject["tool"]["maturin"]["exclude"]
     ]
-    adapter_dir = repo_root / "src" / "py" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
+    adapter_dir = repo_root / "python" / "vertebra" / "extensions" / "sqlspec" / "adapters" / engine
     py_files = sorted(adapter_dir.rglob("*.py"))
     assert py_files
     for py_file in py_files:

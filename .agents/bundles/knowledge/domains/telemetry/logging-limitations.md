@@ -23,34 +23,34 @@ verified:
   commit: 7f7970d5b
 sources:
 - id: vtb-cli-logging
-  resource: repo:src/py/vertebra/telemetry/logging_setup.py::configure_logging
+  resource: repo:python/vertebra/telemetry/logging_setup.py::configure_logging
   title: Zero-dependency logging formatters (auto, plain, json, pretty) and root logger setup
 - id: vtb-telemetry-logger
-  resource: repo:src/py/vertebra/telemetry/logger.py::LogHandler
+  resource: repo:python/vertebra/telemetry/logger.py::LogHandler
   title: Telemetry LogHandler and LoggingConfig
 - id: vtb-cli-logging-tests
-  resource: repo:src/py/tests/unit/cli/test_cli_logging.py
+  resource: repo:tests/unit/cli/test_cli_logging.py
   title: CLI logging formatter and configuration tests
 - id: vtb-cli-launch
-  resource: repo:src/py/vertebra/cli/launch.py::ServerLaunchEnv
+  resource: repo:python/vertebra/cli/launch.py::ServerLaunchEnv
   title: Launch environment export and pyproject logging overrides
 - id: vtb-cli-run
-  resource: repo:src/py/vertebra/cli/run.py::resolve_logging_options
+  resource: repo:python/vertebra/cli/run.py::resolve_logging_options
   title: vtb run logging resolution, startup summary, and startup failure handling
 - id: vtb-cli-dev
-  resource: repo:src/py/vertebra/cli/dev.py::dev
+  resource: repo:python/vertebra/cli/dev.py::dev
   title: vtb dev logging, TTY access-log defaults, and startup failure handling
 - id: vtb-cli-banner
-  resource: repo:src/py/vertebra/cli/banner.py::render_banner
+  resource: repo:python/vertebra/cli/banner.py::render_banner
   title: Startup banner and summary rendering
 - id: vtb-cli-plugin-registry
-  resource: repo:src/py/vertebra/supervisor/integration.py::enter_app_server_lifespan
+  resource: repo:python/vertebra/supervisor/integration.py::enter_app_server_lifespan
   title: Parent-process server lifespan entry in vertebra.supervisor.integration
 - id: vtb-framework-app
-  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra
+  resource: repo:python/vertebra/framework/app/core.py::Vertebra
   title: Vertebra lifespan, routes, and dev welcome route
 - id: vtb-cli-workers
-  resource: repo:src/py/vertebra/cli/workers.py::execute_worker_cli
+  resource: repo:python/vertebra/cli/workers.py::execute_worker_cli
   title: Worker-only CLI execution
 ---
 
@@ -77,17 +77,17 @@ sources:
 
 ## Verification gaps
 
-- Stale `src/py/vertebra/bin/vertebra-server` binaries that lag behind the compiled `_vertebra` extension cause the `test_live_embedded_server_zpages_*` tests in `src/py/tests/unit/server/test_platform.py` to fail with `ImportError` while importing `framework/app/core.py` inside the spawned server before logging code runs; rebuilding with `make dev` resolves the mismatch.
+- Stale `python/vertebra/bin/vertebra-server` binaries that lag behind the compiled `_vertebra` extension cause the `test_live_embedded_server_zpages_*` tests in `tests/unit/server/test_platform.py` to fail with `ImportError` while importing `framework/app/core.py` inside the spawned server before logging code runs; rebuilding with `make dev` resolves the mismatch.
 - The `vtb dev` TTY access-log tests replace `sys` in `vertebra.cli.dev` with a stand-in whose `stderr.isatty()` is fixed, because `CliRunner` swaps `sys.stderr` for a non-TTY stream. No test runs `vtb dev` on a real terminal.[^vtb-cli-logging-tests]
 - Parent startup failure tests exercise `server_lifespan` and broken `import_app`; no parent CLI test covers `on_startup`, because the parent process does not run those hooks.
 
-[^vtb-cli-logging]: `src/py/vertebra/telemetry/logging_setup.py::configure_logging` — Zero-dependency logging formatters (`auto`, `plain`, `json`, `pretty`) and root logger setup.
-[^vtb-telemetry-logger]: `src/py/vertebra/telemetry/logger.py::LogHandler` — Telemetry LogHandler and LoggingConfig.
-[^vtb-cli-logging-tests]: `src/py/tests/unit/cli/test_cli_logging.py` — CLI logging formatter and configuration tests.
-[^vtb-cli-launch]: `src/py/vertebra/cli/launch.py::ServerLaunchEnv` — Launch environment export and pyproject logging overrides.
-[^vtb-cli-run]: `src/py/vertebra/cli/run.py::resolve_logging_options` — vtb run logging resolution, startup summary, and startup failure handling.
-[^vtb-cli-dev]: `src/py/vertebra/cli/dev.py::dev` — vtb dev logging, TTY access-log defaults, and startup failure handling.
-[^vtb-cli-banner]: `src/py/vertebra/cli/banner.py::render_banner` — Startup banner and summary rendering.
-[^vtb-cli-plugin-registry]: `src/py/vertebra/supervisor/integration.py::enter_app_server_lifespan` — Parent-process server lifespan entry in `vertebra.supervisor.integration`.
-[^vtb-framework-app]: `src/py/vertebra/framework/app/core.py::Vertebra` — Vertebra lifespan, routes, and dev welcome route.
-[^vtb-cli-workers]: `src/py/vertebra/cli/workers.py::execute_worker_cli` — Worker-only CLI execution.
+[^vtb-cli-logging]: `python/vertebra/telemetry/logging_setup.py::configure_logging` — Zero-dependency logging formatters (`auto`, `plain`, `json`, `pretty`) and root logger setup.
+[^vtb-telemetry-logger]: `python/vertebra/telemetry/logger.py::LogHandler` — Telemetry LogHandler and LoggingConfig.
+[^vtb-cli-logging-tests]: `tests/unit/cli/test_cli_logging.py` — CLI logging formatter and configuration tests.
+[^vtb-cli-launch]: `python/vertebra/cli/launch.py::ServerLaunchEnv` — Launch environment export and pyproject logging overrides.
+[^vtb-cli-run]: `python/vertebra/cli/run.py::resolve_logging_options` — vtb run logging resolution, startup summary, and startup failure handling.
+[^vtb-cli-dev]: `python/vertebra/cli/dev.py::dev` — vtb dev logging, TTY access-log defaults, and startup failure handling.
+[^vtb-cli-banner]: `python/vertebra/cli/banner.py::render_banner` — Startup banner and summary rendering.
+[^vtb-cli-plugin-registry]: `python/vertebra/supervisor/integration.py::enter_app_server_lifespan` — Parent-process server lifespan entry in `vertebra.supervisor.integration`.
+[^vtb-framework-app]: `python/vertebra/framework/app/core.py::Vertebra` — Vertebra lifespan, routes, and dev welcome route.
+[^vtb-cli-workers]: `python/vertebra/cli/workers.py::execute_worker_cli` — Worker-only CLI execution.

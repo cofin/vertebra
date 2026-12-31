@@ -667,10 +667,10 @@ def test_explicit_route_name_collision_raises_before_codegen(tmp_path: Path, mon
 
 def test_generated_routes_ts_passes_strict_tsc_and_runtime_checks(tmp_path: Path) -> None:
     """Generated populated and empty routes.ts pass strict tsc checks and runtime path-safety tests."""
-    repo_root = Path(__file__).resolve().parents[6]
-    tsc_bin = repo_root / "src" / "ts" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
+    repo_root = Path(__file__).resolve().parents[4]
+    tsc_bin = repo_root / "js" / "vertebra-client" / "node_modules" / ".bin" / "tsc"
     if not tsc_bin.exists():
-        pytest.skip("TypeScript compiler binary not installed in src/ts/vertebra-client/node_modules/.bin/tsc")
+        pytest.skip("TypeScript compiler binary not installed in js/vertebra-client/node_modules/.bin/tsc")
 
     app = Vertebra()
 
@@ -1429,11 +1429,11 @@ def test_typescript_visible_params_method_aware_to_route_catchalls_and_repeated_
     routes_ts = render_routes_ts(routes)
     assert "} as const;" in routes_ts
 
-    repo_root = Path(__file__).resolve().parents[6]
-    node_modules = repo_root / "src" / "ts" / "vertebra-client" / "node_modules"
+    repo_root = Path(__file__).resolve().parents[4]
+    node_modules = repo_root / "js" / "vertebra-client" / "node_modules"
     local_tsc = node_modules / ".bin" / "tsc"
     if shutil.which("bun") is None or not local_tsc.is_file():
-        pytest.skip("Requires bun and local tsc in src/ts/vertebra-client/node_modules")
+        pytest.skip("Requires bun and local tsc in js/vertebra-client/node_modules")
 
     (tmp_path / "routes.ts").write_text(routes_ts, encoding="utf-8")
     (tmp_path / "types.d.ts").write_text(types_dts, encoding="utf-8")

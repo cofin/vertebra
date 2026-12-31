@@ -1,6 +1,6 @@
 # Vertebra Knowledge Base Index
 
-Curated current-state engineering documentation for Vertebra (`src/py/vertebra/`, `src/rs/`, `src/ts/vertebra-client/`).
+Curated current-state engineering documentation for Vertebra (`python/vertebra/`, `crates/`, `js/vertebra-client/`).
 
 ## Workflow & Quality Gates
 

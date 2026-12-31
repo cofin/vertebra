@@ -14,7 +14,7 @@ from vertebra.build.packaging import BuildTarget, PackagingPlugin
 from vertebra.build.packaging import plugin as plugin_mod
 from vertebra.utils.serializers import decode_json
 
-_REPO_ROOT = Path(__file__).resolve().parents[6]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def test_packaging_plugin_avoids_eager_vacpack_import_and_satisfies_protocol() -> None:

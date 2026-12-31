@@ -451,7 +451,7 @@ class ReviewSetupValidator:
     def _check_python_imports(self) -> list[ReviewIssue]:
         """Validate PY-07 domain naming rules and storage-plane native awaitable rules.
 
-        Enforces clean domain naming across ``src/py/vertebra`` Python modules and
+        Enforces clean domain naming across ``python/vertebra`` Python modules and
         extension stubs: rejects forbidden class prefixes/suffixes (``Vertebra*``,
         ``*Vtb*``, ``Native*``, public ``Shm*``/``SHM*``, ``ZeroCopy*``, ``*_vtb``,
         and ``AsyncAdapt_vertebra_*``), top-level ``py_*`` functions in ``.pyi``
@@ -462,7 +462,7 @@ class ReviewSetupValidator:
         extension in ``vertebra.server.protocols.asgi._wire``).
         """
         issues: list[ReviewIssue] = []
-        pkg_root = self.repo_root / "src/py/vertebra"
+        pkg_root = self.repo_root / "python/vertebra"
         if not pkg_root.exists():
             return issues
 
@@ -479,10 +479,10 @@ class ReviewSetupValidator:
         allowed_shm_classes = {"SHMAllocationPolicy"}
         allowed_zero_copy_classes = {"ZeroCopySendResponse"}
         storage_extension_files = {
-            "src/py/vertebra/extensions/alchemy/storage.py",
-            "src/py/vertebra/extensions/sqlspec/storage.py",
-            "src/py/vertebra/extensions/django/storage.py",
-            "src/py/vertebra/extensions/litestar/store.py",
+            "python/vertebra/extensions/alchemy/storage.py",
+            "python/vertebra/extensions/sqlspec/storage.py",
+            "python/vertebra/extensions/django/storage.py",
+            "python/vertebra/extensions/litestar/store.py",
         }
 
         py_files = sorted(list(pkg_root.rglob("*.py")) + list(pkg_root.rglob("*.pyi")))
@@ -499,7 +499,7 @@ class ReviewSetupValidator:
 
             is_stub = py_file.suffix == ".pyi"
             in_storage_async_plane = (
-                rel_file.startswith("src/py/vertebra/storage/") or rel_file in storage_extension_files
+                rel_file.startswith("python/vertebra/storage/") or rel_file in storage_extension_files
             )
             exported_names = self._extract_module_exports(tree)
             rel_mod = py_file.relative_to(pkg_root.parent).with_suffix("")

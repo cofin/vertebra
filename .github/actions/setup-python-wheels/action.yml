@@ -22,7 +22,7 @@ inputs:
     required: false
     default: ""
   ts-artifact:
-    description: Optional TypeScript bundle artifact name to download into src
+    description: Optional TypeScript bundle artifact name to download into the repository root
     required: false
     default: ""
   install-wheels:
@@ -89,7 +89,7 @@ runs:
       uses: actions/download-artifact@v8
       with:
         name: ${{ inputs.ts-artifact }}
-        path: src
+        path: .
 
     - name: Sync Python environment on cache miss
       if: >-
@@ -141,6 +141,6 @@ runs:
       env:
         WHEEL_PACKAGES: ${{ inputs.wheel-packages }}
       run: |
-        PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install \
+        PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install \
           --wheel-dir dist/wheels \
           --packages "$WHEEL_PACKAGES"

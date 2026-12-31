@@ -21,40 +21,40 @@ verified:
   commit: 57b99760
 sources:
 - id: wire-prepare
-  resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::_WireProjection
+  resource: repo:python/vertebra/extensions/sqlspec/driver/base.py::_WireProjection
   title: Per-execution native projection
 - id: observed-write
-  resource: repo:src/py/tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count
+  resource: repo:tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count
   title: One observer event per projected write
 - id: wire-count
-  resource: repo:src/rs/vertebra-db/src/py_async.rs::WireResult
+  resource: repo:crates/vertebra-db/src/py_async.rs::WireResult
   title: Encoded response and native count
 - id: projection-tests
-  resource: repo:src/py/tests/unit/extensions/sqlspec/test_driver.py::test_native_projections
+  resource: repo:tests/unit/extensions/sqlspec/test_driver.py::test_native_projections
   title: Native JSON scalar and status semantics
 - id: response-status
-  resource: repo:src/py/vertebra/server/responses/coercion.py::direct_submit_status
+  resource: repo:python/vertebra/server/responses/coercion.py::direct_submit_status
   title: Status selection on native routes
 - id: db-wire
-  resource: repo:src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder
+  resource: repo:crates/vertebra-db/src/wire_encode.rs::RowWireEncoder
   title: Native row projection
 - id: capsule-wire
-  resource: repo:src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule
+  resource: repo:crates/vertebra-db/src/py_async.rs::RawBytesCapsule
   title: Buffer ownership transfer between extensions
 - id: raw-response
-  resource: repo:src/rs/vertebra-py/src/response.rs::RawJsonResponse
+  resource: repo:crates/vertebra-py/src/response.rs::RawJsonResponse
   title: Immutable JSON and MessagePack response buffers
 - id: raw-types
-  resource: repo:src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES
+  resource: repo:python/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES
   title: Directly submitted response classes
 - id: driver-wire
-  resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
+  resource: repo:python/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
   title: Sync and async SQLSpec projections
 - id: arrow-wire
-  resource: repo:src/rs/vertebra-py/src/db/arrow_wire.rs
+  resource: repo:crates/vertebra-py/src/db/arrow_wire.rs
   title: Arrow record batch encoding
 - id: arrow-cursor
-  resource: repo:src/rs/vertebra-py/src/db/cursor.rs
+  resource: repo:crates/vertebra-py/src/db/cursor.rs
   title: Arrow cursor projection methods
 ---
 
@@ -92,15 +92,15 @@ The [optional wheel boundary](adr-004-optional-driver-wheels-and-shm-ownership.m
 
 On a wire projection, `response_status` sets the HTTP status. Without a wire format, `execute` leaves `response_status` available as an ordinary SQL bind parameter. When a native handler returns either raw response type with status 200, dispatch uses the route’s default status. Other response statuses take precedence [^driver-wire][^response-status].
 
-[^projection-tests]: `src/py/tests/unit/extensions/sqlspec/test_driver.py::test_native_projections` — Scalar JSON, missing rows and response status.
-[^response-status]: `src/py/vertebra/server/responses/coercion.py::direct_submit_status` — Effective status of native handler results.
-[^db-wire]: `src/rs/vertebra-db/src/wire_encode.rs::RowWireEncoder` — Native row projection.
-[^capsule-wire]: `src/rs/vertebra-db/src/py_async.rs::RawBytesCapsule` — Buffer ownership transfer between extensions.
-[^raw-response]: `src/rs/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
-[^raw-types]: `src/py/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
-[^driver-wire]: `src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
-[^arrow-wire]: `src/rs/vertebra-py/src/db/arrow_wire.rs` — Arrow record batch encoding.
-[^arrow-cursor]: `src/rs/vertebra-py/src/db/cursor.rs` — Arrow cursor projection methods.
-[^wire-count]: `src/rs/vertebra-db/src/py_async.rs::WireResult` — Encoded response and native count.
-[^observed-write]: `src/py/tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count` — One observer event per projected write.
-[^wire-prepare]: `src/py/vertebra/extensions/sqlspec/driver/base.py::_WireProjection` — Per-execution native projection.
+[^projection-tests]: `tests/unit/extensions/sqlspec/test_driver.py::test_native_projections` — Scalar JSON, missing rows and response status.
+[^response-status]: `python/vertebra/server/responses/coercion.py::direct_submit_status` — Effective status of native handler results.
+[^db-wire]: `crates/vertebra-db/src/wire_encode.rs::RowWireEncoder` — Native row projection.
+[^capsule-wire]: `crates/vertebra-db/src/py_async.rs::RawBytesCapsule` — Buffer ownership transfer between extensions.
+[^raw-response]: `crates/vertebra-py/src/response.rs::RawJsonResponse` — Immutable JSON and MessagePack response buffers.
+[^raw-types]: `python/vertebra/server/responses/media.py::DIRECT_SUBMIT_TYPES` — Directly submitted response classes.
+[^driver-wire]: `python/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — Sync and async SQLSpec projections.
+[^arrow-wire]: `crates/vertebra-py/src/db/arrow_wire.rs` — Arrow record batch encoding.
+[^arrow-cursor]: `crates/vertebra-py/src/db/cursor.rs` — Arrow cursor projection methods.
+[^wire-count]: `crates/vertebra-db/src/py_async.rs::WireResult` — Encoded response and native count.
+[^observed-write]: `tests/unit/extensions/sqlspec/test_driver.py::test_observed_wire_reports_write_count` — One observer event per projected write.
+[^wire-prepare]: `python/vertebra/extensions/sqlspec/driver/base.py::_WireProjection` — Per-execution native projection.

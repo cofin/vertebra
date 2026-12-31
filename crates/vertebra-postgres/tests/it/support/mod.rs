@@ -67,7 +67,7 @@ pub fn format_py_err(py: Python<'_>, err: &PyErr) -> String {
     }
 }
 
-/// RAII guard that snapshots `sys.path`, adds the repository `.venv` site-packages and `src/py`,
+/// RAII guard that snapshots `sys.path`, adds the repository `.venv` site-packages and `python`,
 /// and restores `sys.path` in place on drop.
 pub struct SysPathGuard<'py> {
     path_list: Bound<'py, PyList>,
@@ -88,8 +88,8 @@ impl<'py> SysPathGuard<'py> {
 
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
-            .nth(3)
-            .expect("repository root above src/rs/vertebra-postgres");
+            .nth(2)
+            .expect("repository root above crates/vertebra-postgres");
         let py_ver = py.version_info();
         let site = py
             .import("site")
@@ -112,7 +112,7 @@ impl<'py> SysPathGuard<'py> {
                     });
             }
         }
-        let src_py = repo_root.join("src/py");
+        let src_py = repo_root.join("python");
         if src_py.is_dir() {
             guard
                 .path_list

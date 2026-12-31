@@ -1337,7 +1337,7 @@ def test_launch_env_preserves_inherited_vertebra_loop_and_factory_case() -> None
     assert defaulted["VERTEBRA_LOOP"] == "auto"
 
 
-REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[4]
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 
 
 class _DuckDbProbePayload(msgspec.Struct, frozen=True):
@@ -1431,7 +1431,7 @@ def test_embedded_server_names_vtb_http_and_omits_vtb_py() -> None:
         }
     )
     existing_py_path = env.get("PYTHONPATH", "")
-    py_entries = [str(REPO_ROOT / "src" / "py"), str(REPO_ROOT), *sys.path]
+    py_entries = [str(REPO_ROOT / "python"), str(REPO_ROOT), *sys.path]
     if existing_py_path:
         py_entries.insert(0, existing_py_path)
     env["PYTHONPATH"] = os.pathsep.join(entry for entry in dict.fromkeys(py_entries) if entry)

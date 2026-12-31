@@ -44,7 +44,7 @@ from vertebra.testing._ingress import (
 from vertebra.testing._websocket import AsyncWebSocketTestSession, WebSocketDenialError, build_websocket_scope
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
-VECTORS = Path(__file__).parents[5] / "src/rs/vertebra-http/tests/fixtures/realtime_admission.json"
+VECTORS = Path(__file__).parents[3] / "crates/vertebra-http/tests/fixtures/realtime_admission.json"
 CASES: list[dict[str, Any]] = decode_json(VECTORS.read_bytes())
 TICKET = "wsct.AAECAwQFBgcICQoLDA0ODw.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 ORIGIN = "https://app.test"

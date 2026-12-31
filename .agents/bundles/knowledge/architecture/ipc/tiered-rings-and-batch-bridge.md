@@ -39,56 +39,56 @@ verified:
     commit: f741701
 sources:
   - id: wire-node
-    resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
+    resource: repo:crates/vertebra-core/src/transport/node.rs::TransportNode
     title: Request descriptor and method tags
   - id: wire-frame
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC
+    resource: repo:crates/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC
     title: Response encoding and overflow handling
   - id: wire-events
-    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+    resource: repo:crates/vertebra-core/src/bridge/mod.rs::BatchBridge
     title: Embedded sinks and SHM discovery events
   - id: router-core
-    resource: repo:src/rs/vertebra-core/src/router.rs::Router
+    resource: repo:crates/vertebra-core/src/router.rs::Router
     title: Request path and mount matching
   - id: wire-streams
-    resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+    resource: repo:crates/vertebra-py/src/transport/stream.rs::submit_stream_frame
     title: Stream delivery
   - id: src-vertebra-http-src-dispatcher-streams-rs
-    resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs
+    resource: repo:crates/vertebra-http/src/dispatcher/streams.rs
     title: Bounded response stream registry and worker lifecycle cleanup
   - id: src-vertebra-core-src-transport-mod-rs
-    resource: repo:src/rs/vertebra-core/src/transport/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs)"
+    resource: repo:crates/vertebra-core/src/transport/mod.rs
+    title: "Rust implementation module (crates/vertebra-core/src/transport/mod.rs)"
   - id: src-vertebra-http-src-routing-rs
-    resource: repo:src/rs/vertebra-core/src/router.rs
-    title: "Native router and RouteMatch::encoded_params (src/rs/vertebra-core/src/router.rs)"
+    resource: repo:crates/vertebra-core/src/router.rs
+    title: "Native router and RouteMatch::encoded_params (crates/vertebra-core/src/router.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
+    resource: repo:crates/vertebra-core/src/transport/ring_pair.rs
+    title: "Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-tiered-ring-rs
-    resource: repo:src/rs/vertebra-core/src/tiered_ring.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs)"
+    resource: repo:crates/vertebra-core/src/tiered_ring.rs
+    title: "Rust implementation module (crates/vertebra-core/src/tiered_ring.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
+    resource: repo:crates/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (crates/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-core-src-protocol-codec-rs
-    resource: repo:src/rs/vertebra-core/src/protocol/codec.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs)"
+    resource: repo:crates/vertebra-core/src/protocol/codec.rs
+    title: "Rust implementation module (crates/vertebra-core/src/protocol/codec.rs)"
   - id: src-vertebra-py-src-transport-rs
-    resource: repo:src/rs/vertebra-py/src/transport/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs)"
+    resource: repo:crates/vertebra-py/src/transport/mod.rs
+    title: "Rust implementation module (crates/vertebra-py/src/transport/mod.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-reader-rs
-    resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs)"
+    resource: repo:crates/vertebra-http/src/dispatcher/shm_reader.rs
+    title: "Rust implementation module (crates/vertebra-http/src/dispatcher/shm_reader.rs)"
   - id: src-vertebra-core-src-channel-mpmc-rs
-    resource: repo:src/rs/vertebra-core/src/channel/mpmc.rs::MpmcRing
+    resource: repo:crates/vertebra-core/src/channel/mpmc.rs::MpmcRing
     title: "Waiter-gated MPMC futex counters and zero-alloc try_recv_batch"
   - id: src-vertebra-core-src-transport-control-rs
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing
+    resource: repo:crates/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing
     title: "Mutex-serialized SPSC control ring for closed-stream notices"
   - id: src-vertebra-py-src-webtransport-rs
-    resource: repo:src/rs/vertebra-py/src/webtransport.rs
-    title: "Rust implementation module (src/rs/vertebra-py/src/webtransport.rs)"
+    resource: repo:crates/vertebra-py/src/webtransport.rs
+    title: "Rust implementation module (crates/vertebra-py/src/webtransport.rs)"
 ---
 
 # Tiered Rings & In-Process Batch Bridge
@@ -103,7 +103,7 @@ sources:
 - SPSC and MPMC rings gate futex wakeups behind waiter counters, `MpmcRing::try_recv_batch` returns an empty `Vec` without allocating when idle, and `ClosedStreamRing` serializes control-ring drains under a mutex [^src-vertebra-core-src-channel-mpmc-rs][^src-vertebra-core-src-transport-control-rs].
 <!-- truth: end -->
 
-Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../src/rs/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../src/rs/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
+Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode passes `InProcessRequest` snapshots through [`BatchBridge`](../../../../../crates/vertebra-core/src/bridge/mod.rs)[^src-vertebra-core-src-bridge-rs]; SHM mode serializes batches into per-worker [`RingPair`](../../../../../crates/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs] slots borrowed zero-copy on the Python side. [`Transport`](../../../../../crates/vertebra-core/src/transport/mod.rs)[^src-vertebra-core-src-transport-mod-rs] wraps both backends.
 
 ## Request Batches (`transport/mod.rs`)
 
@@ -118,13 +118,13 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 `BatchBridge::init(max_workers)` registers embedded worker queues. Workers share request snapshots directly, avoiding about 17 MiB of startup allocations for a staging pool. SHM uses a separate `ShmBatchWriter` [^wire-events].
 
 - **Request Queue & Per-Consumer Dekker Notifiers**: `submit_inprocess_batch` pushes `Arc<BatchSnapshot>` onto an unbounded `crossbeam_channel` (bounded at ingress by `BackpressureController` to avoid ABBA deadlocks). Each embedded worker thread claims one `ConsumerSlotGuard<'static>` entry on Unix (stored in TLS via `try_with` / `try_borrow`) with a lazily created `Mutex<Option<Arc<Notifier>>>` so transient `EMFILE` does not poison entry `0`. `notify_consumer_if_sleeping` checks `sleeping_count` in O(1) on the busy path and rotates `wake_cursor` to wake at most one sleeping consumer per batch; `notify_all_sleeping` wakes every initialized notifier unconditionally on shutdown. Workers fall back to blocking `get_batch` when entries are exhausted or on non-Unix platforms.
-- **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../src/rs/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
-- **Streaming, Pub/Sub & WebTransport Sinks**: `StreamSink` delivers `ResponseStreamFrame`s via `ResponseStreamRegistry::deliver_blocking` on a detached producer thread (returning `Closed` if mistakenly called inside Tokio) [^src-vertebra-http-src-dispatcher-streams-rs]. `PubSubSink` delivers `pubsub_publish` straight to `PubSubBroker` (SHM workers use `SHM_PUBSUB_CHANNEL`). `WebTransportSink` forwards `WebTransportSessionHandle` / `WebTransportStreamHandle` to embedded Python handlers ([`webtransport.rs`](../../../../../src/rs/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
+- **Batched & Direct Response Completion (`BatchResponseSink` / `ResponseSink`)**: `BatchBridge` registers a lock-free `OnceLock<BatchResponseSink>` (with `RwLock` test override) alongside `ResponseSink`. [`ResponseSubmitter::submit_batch_flushed`](../../../../../crates/vertebra-py/src/transport/mod.rs)[^src-vertebra-py-src-transport-rs] hands owned `Vec<u8>` header and body buffers into `BridgeResponse` (`Bytes::from(Vec<u8>)`, zero extra memcpy) and flushes the whole batch through `BatchResponseSink`, allowing `BridgeCorrelation::complete_many` to pop `oneshot::Sender`s per shard in a single lock acquisition and wake Hyper outside shard locks.
+- **Streaming, Pub/Sub & WebTransport Sinks**: `StreamSink` delivers `ResponseStreamFrame`s via `ResponseStreamRegistry::deliver_blocking` on a detached producer thread (returning `Closed` if mistakenly called inside Tokio) [^src-vertebra-http-src-dispatcher-streams-rs]. `PubSubSink` delivers `pubsub_publish` straight to `PubSubBroker` (SHM workers use `SHM_PUBSUB_CHANNEL`). `WebTransportSink` forwards `WebTransportSessionHandle` / `WebTransportStreamHandle` to embedded Python handlers ([`webtransport.rs`](../../../../../crates/vertebra-py/src/webtransport.rs)[^src-vertebra-py-src-webtransport-rs]).
 
 ## Per-Worker `RingPair` & Response Tiers (`ring_pair.rs`, `tiered_ring.rs`)
 
-- **Container-Aware Sizing & Futex Waiter Gating**: `RingPairConfig::default()` allocates 256 x 64 KiB request slots (16 MiB) + 30 MiB response tiers (46 MiB/worker). `compact()` allocates 64 request slots (4 MiB) + 8 MiB response tiers (12 MiB/worker). `RingPairConfig::for_environment` auto-selects `compact()` when `VERTEBRA_SHM_PROFILE=compact`, cgroup `memory.max <= 1 GiB`, or `/dev/shm` headroom is below `max(128 MiB, workers * 48 MiB)`. Waiter-gated SPSC and MPMC futex counters (`consumer_sleeping` / waiter counts in `ShmHeader` ABI v3) avoid wake syscalls when no consumer is parked; [`MpmcRing::try_recv_batch`](../../../../../src/rs/vertebra-core/src/channel/mpmc.rs)[^src-vertebra-core-src-channel-mpmc-rs] allocates zero buffers on an empty ring, and [`ClosedStreamRing`](../../../../../src/rs/vertebra-core/src/transport/ring_pair/control.rs)[^src-vertebra-core-src-transport-control-rs] serializes SPSC control-ring access under a mutex. Overflow segments fall back to `/tmp/vtb-*` when `/dev/shm` is tight or `VERTEBRA_OVERFLOW_BACKEND=tmp`.
-- **Response Tiers (`TieredRingSet` in [`tiered_ring.rs`](../../../../../src/rs/vertebra-core/src/tiered_ring.rs)[^src-vertebra-core-src-tiered-ring-rs])**:
+- **Container-Aware Sizing & Futex Waiter Gating**: `RingPairConfig::default()` allocates 256 x 64 KiB request slots (16 MiB) + 30 MiB response tiers (46 MiB/worker). `compact()` allocates 64 request slots (4 MiB) + 8 MiB response tiers (12 MiB/worker). `RingPairConfig::for_environment` auto-selects `compact()` when `VERTEBRA_SHM_PROFILE=compact`, cgroup `memory.max <= 1 GiB`, or `/dev/shm` headroom is below `max(128 MiB, workers * 48 MiB)`. Waiter-gated SPSC and MPMC futex counters (`consumer_sleeping` / waiter counts in `ShmHeader` ABI v3) avoid wake syscalls when no consumer is parked; [`MpmcRing::try_recv_batch`](../../../../../crates/vertebra-core/src/channel/mpmc.rs)[^src-vertebra-core-src-channel-mpmc-rs] allocates zero buffers on an empty ring, and [`ClosedStreamRing`](../../../../../crates/vertebra-core/src/transport/ring_pair/control.rs)[^src-vertebra-core-src-transport-control-rs] serializes SPSC control-ring access under a mutex. Overflow segments fall back to `/tmp/vtb-*` when `/dev/shm` is tight or `VERTEBRA_OVERFLOW_BACKEND=tmp`.
+- **Response Tiers (`TieredRingSet` in [`tiered_ring.rs`](../../../../../crates/vertebra-core/src/tiered_ring.rs)[^src-vertebra-core-src-tiered-ring-rs])**:
 
 | Tier | Slot size | Slots |
 |---|---|---|
@@ -139,25 +139,25 @@ Both runtime topologies move requests as `BatchSnapshot` values. Embedded mode p
 ## Native `VRE2` Stream Frames & Bounded Delivery
 
 - `submit_stream_frame` checks the `max_stream_frame_payload` budget. Stream frames stay on the `xlarge` ring and never use `VROV` [^wire-streams].
-- **Frame Draining**: `drain_frames_with` yields borrowed `ResponseFrameView`s for both unary and stream frames; the HTTP reader ([`shm_reader.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs]) copies stream chunks into `Bytes` before releasing ring slots. Python uses `submit_stream_frame` and `max_stream_frame_payload` to chunk progressive ASGI, RSGI, and native responses [^src-vertebra-py-src-transport-rs].
+- **Frame Draining**: `drain_frames_with` yields borrowed `ResponseFrameView`s for both unary and stream frames; the HTTP reader ([`shm_reader.rs`](../../../../../crates/vertebra-http/src/dispatcher/shm_reader.rs)[^src-vertebra-http-src-dispatcher-shm-reader-rs]) copies stream chunks into `Bytes` before releasing ring slots. Python uses `submit_stream_frame` and `max_stream_frame_payload` to chunk progressive ASGI, RSGI, and native responses [^src-vertebra-py-src-transport-rs].
 - **Stream Lifecycle (`streams.rs`)**: `ResponseStreamRegistry` defaults to 64 queued frames per response. The first nonterminal frame converts the correlation to `PendingResponse::streaming` and exits the 30 s pending-request timeout slab. Final data and valid trailers flush before close; error frames terminate the body cleanly. Worker crashes sweep and close that worker's streams to unblock backpressured senders [^src-vertebra-http-src-dispatcher-streams-rs].
 
 Provenance sources: [^src-vertebra-core-src-protocol-codec-rs].
 
-[^src-vertebra-core-src-transport-mod-rs]: `src/rs/vertebra-core/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/mod.rs).
-[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-vertebra-http-src-routing-rs]: `src/rs/vertebra-core/src/router.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router (re-exported as `vertebra_http::routing`).
-[^src-vertebra-core-src-tiered-ring-rs]: `src/rs/vertebra-core/src/tiered_ring.rs` — Rust implementation module (src/rs/vertebra-core/src/tiered_ring.rs).
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
-[^src-vertebra-core-src-protocol-codec-rs]: `src/rs/vertebra-core/src/protocol/codec.rs` — Rust implementation module (src/rs/vertebra-core/src/protocol/codec.rs).
-[^src-vertebra-py-src-transport-rs]: `src/rs/vertebra-py/src/transport/mod.rs` — Rust implementation module (src/rs/vertebra-py/src/transport/mod.rs).
-[^src-vertebra-http-src-dispatcher-shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm_reader.rs).
-[^src-vertebra-core-src-channel-mpmc-rs]: `src/rs/vertebra-core/src/channel/mpmc.rs::MpmcRing` — Waiter-gated MPMC futex counters and zero-alloc `try_recv_batch`.
-[^src-vertebra-core-src-transport-control-rs]: `src/rs/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing` — Mutex-serialized SPSC control ring for closed-stream notices.
-[^src-vertebra-py-src-webtransport-rs]: `src/rs/vertebra-py/src/webtransport.rs` — Rust implementation module (src/rs/vertebra-py/src/webtransport.rs).
-[^src-vertebra-http-src-dispatcher-streams-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.
-[^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
-[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
-[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
-[^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
-[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
+[^src-vertebra-core-src-transport-mod-rs]: `crates/vertebra-core/src/transport/mod.rs` — Rust implementation module (crates/vertebra-core/src/transport/mod.rs).
+[^src-vertebra-core-src-transport-ring-pair-rs]: `crates/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs).
+[^src-vertebra-http-src-routing-rs]: `crates/vertebra-core/src/router.rs` — `RouteMatch::encoded_params` and the method-tag-indexed matchit router (re-exported as `vertebra_http::routing`).
+[^src-vertebra-core-src-tiered-ring-rs]: `crates/vertebra-core/src/tiered_ring.rs` — Rust implementation module (crates/vertebra-core/src/tiered_ring.rs).
+[^src-vertebra-core-src-bridge-rs]: `crates/vertebra-core/src/bridge/mod.rs` — Rust implementation module (crates/vertebra-core/src/bridge/mod.rs).
+[^src-vertebra-core-src-protocol-codec-rs]: `crates/vertebra-core/src/protocol/codec.rs` — Rust implementation module (crates/vertebra-core/src/protocol/codec.rs).
+[^src-vertebra-py-src-transport-rs]: `crates/vertebra-py/src/transport/mod.rs` — Rust implementation module (crates/vertebra-py/src/transport/mod.rs).
+[^src-vertebra-http-src-dispatcher-shm-reader-rs]: `crates/vertebra-http/src/dispatcher/shm_reader.rs` — Rust implementation module (crates/vertebra-http/src/dispatcher/shm_reader.rs).
+[^src-vertebra-core-src-channel-mpmc-rs]: `crates/vertebra-core/src/channel/mpmc.rs::MpmcRing` — Waiter-gated MPMC futex counters and zero-alloc `try_recv_batch`.
+[^src-vertebra-core-src-transport-control-rs]: `crates/vertebra-core/src/transport/ring_pair/control.rs::ClosedStreamRing` — Mutex-serialized SPSC control ring for closed-stream notices.
+[^src-vertebra-py-src-webtransport-rs]: `crates/vertebra-py/src/webtransport.rs` — Rust implementation module (crates/vertebra-py/src/webtransport.rs).
+[^src-vertebra-http-src-dispatcher-streams-rs]: `crates/vertebra-http/src/dispatcher/streams.rs` — Bounded native response delivery and worker lifecycle cleanup.
+[^wire-node]: `crates/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
+[^wire-frame]: `crates/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-events]: `crates/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
+[^router-core]: `crates/vertebra-core/src/router.rs::Router` — Request path and mount matching.
+[^wire-streams]: `crates/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.

@@ -53,7 +53,7 @@ from vertebra.storage.signing import ensure_native_module as storage_ensure_nati
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import reset_dependency_cache
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 _ROOT_PYPROJECT_DATA = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 _NON_DUCKDB_DEPENDENCY_GROUPS = tuple(
     group_name
@@ -64,87 +64,87 @@ _NON_DUCKDB_DEPENDENCY_GROUPS = tuple(
 SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
     (
         "vertebra-duckdb",
-        "src/rs/vertebra-duckdb/pyproject.toml",
+        "crates/vertebra-duckdb/pyproject.toml",
         "vertebra.db.adapters.duckdb._native",
         "db/adapters/duckdb/_native.pyi",
     ),
     (
         "vertebra-mongodb",
-        "src/rs/vertebra-mongodb/pyproject.toml",
+        "crates/vertebra-mongodb/pyproject.toml",
         "vertebra.db.adapters.mongodb._native",
         "db/adapters/mongodb/_native.pyi",
     ),
     (
         "vertebra-mssql",
-        "src/rs/vertebra-mssql/pyproject.toml",
+        "crates/vertebra-mssql/pyproject.toml",
         "vertebra.db.adapters.mssql._native",
         "db/adapters/mssql/_native.pyi",
     ),
     (
         "vertebra-mysql",
-        "src/rs/vertebra-mysql/pyproject.toml",
+        "crates/vertebra-mysql/pyproject.toml",
         "vertebra.db.adapters.mysql._native",
         "db/adapters/mysql/_native.pyi",
     ),
     (
         "vertebra-oracle",
-        "src/rs/vertebra-oracle/pyproject.toml",
+        "crates/vertebra-oracle/pyproject.toml",
         "vertebra.db.adapters.oracle._native",
         "db/adapters/oracle/_native.pyi",
     ),
     (
         "vertebra-postgres",
-        "src/rs/vertebra-postgres/pyproject.toml",
+        "crates/vertebra-postgres/pyproject.toml",
         "vertebra.db.adapters.postgres._native",
         "db/adapters/postgres/_native.pyi",
     ),
     (
         "vertebra-sqlite",
-        "src/rs/vertebra-sqlite/pyproject.toml",
+        "crates/vertebra-sqlite/pyproject.toml",
         "vertebra.db.adapters.sqlite._native",
         "db/adapters/sqlite/_native.pyi",
     ),
     (
         "vertebra-bigquery",
-        "src/rs/vertebra-bigquery/pyproject.toml",
+        "crates/vertebra-bigquery/pyproject.toml",
         "vertebra.db.adapters.bigquery._native",
         "db/adapters/bigquery/_native.pyi",
     ),
     (
         "vertebra-databricks",
-        "src/rs/vertebra-databricks/pyproject.toml",
+        "crates/vertebra-databricks/pyproject.toml",
         "vertebra.db.adapters.databricks._native",
         "db/adapters/databricks/_native.pyi",
     ),
     (
         "vertebra-db2",
-        "src/rs/vertebra-db2/pyproject.toml",
+        "crates/vertebra-db2/pyproject.toml",
         "vertebra.db.adapters.db2._native",
         "db/adapters/db2/_native.pyi",
     ),
     (
         "vertebra-spanner",
-        "src/rs/vertebra-spanner/pyproject.toml",
+        "crates/vertebra-spanner/pyproject.toml",
         "vertebra.db.adapters.spanner._native",
         "db/adapters/spanner/_native.pyi",
     ),
-    ("vertebra-storage", "src/rs/vertebra-storage/pyproject.toml", "vertebra.storage._native", "storage/_native.pyi"),
+    ("vertebra-storage", "crates/vertebra-storage/pyproject.toml", "vertebra.storage._native", "storage/_native.pyi"),
     (
         "vertebra-sybase",
-        "src/rs/vertebra-sybase/pyproject.toml",
+        "crates/vertebra-sybase/pyproject.toml",
         "vertebra.db.adapters.sybase._native",
         "db/adapters/sybase/_native.pyi",
     ),
-    ("vertebra-bundler", "src/rs/vertebra-bundler/pyproject.toml", "vertebra.build._native", "build/_native.pyi"),
+    ("vertebra-bundler", "crates/vertebra-bundler/pyproject.toml", "vertebra.build._native", "build/_native.pyi"),
     (
         "vertebra-redis",
-        "src/rs/vertebra-redis/pyproject.toml",
+        "crates/vertebra-redis/pyproject.toml",
         "vertebra.db.adapters.redis._native",
         "db/adapters/redis/_native.pyi",
     ),
     (
         "vertebra-valkey",
-        "src/rs/vertebra-valkey/pyproject.toml",
+        "crates/vertebra-valkey/pyproject.toml",
         "vertebra.db.adapters.valkey._native",
         "db/adapters/valkey/_native.pyi",
     ),
@@ -154,7 +154,7 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
 def test_root_pyproject_omits_pypi_duckdb_from_core_and_non_duckdb_groups() -> None:
     """Root `pyproject.toml` installs DuckDB through `vertebra-duckdb` and keeps PyPI `duckdb` out of core."""
     uv_sources = _ROOT_PYPROJECT_DATA["tool"]["uv"]["sources"]
-    assert uv_sources["vertebra-duckdb"] == {"path": "src/rs/vertebra-duckdb", "editable": True}
+    assert uv_sources["vertebra-duckdb"] == {"path": "crates/vertebra-duckdb", "editable": True}
 
     core_deps = _ROOT_PYPROJECT_DATA["project"].get("dependencies", [])
     assert not any(str(dep).startswith("duckdb") and not str(dep).startswith("vertebra-duckdb") for dep in core_deps)
@@ -181,21 +181,21 @@ def test_root_pyproject_dependency_group_omits_pypi_duckdb(group_name: str) -> N
 
 
 def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
-    """`src/rs/vertebra-duckdb/pyproject.toml` ships only `vertebra.db.adapters.duckdb._native` and its stub."""
-    data = tomllib.loads((_REPO_ROOT / "src/rs/vertebra-duckdb/pyproject.toml").read_text(encoding="utf-8"))
+    """`crates/vertebra-duckdb/pyproject.toml` ships only `vertebra.db.adapters.duckdb._native` and its stub."""
+    data = tomllib.loads((_REPO_ROOT / "crates/vertebra-duckdb/pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["name"] == "vertebra-duckdb"
     maturin_cfg = data["tool"]["maturin"]
     assert maturin_cfg["module-name"] == "vertebra.db.adapters.duckdb._native"
-    assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-source"] == "../../python"
     assert maturin_cfg["python-packages"] == []
     assert maturin_cfg["include"] == [{"path": "vertebra/db/adapters/duckdb/_native.pyi", "format": ["sdist", "wheel"]}]
 
     excludes = maturin_cfg["exclude"]
-    assert "**/py/vertebra/**/*.py" in excludes
-    assert "**/py/vertebra/_vertebra.pyi" in excludes
-    assert "**/py/vertebra/_testing.py*" in excludes
-    assert "**/py/vertebra/build/**" in excludes
-    assert "**/py/vertebra/storage/**" in excludes
+    assert "**/python/vertebra/**/*.py" in excludes
+    assert "**/python/vertebra/_vertebra.pyi" in excludes
+    assert "**/python/vertebra/_testing.py*" in excludes
+    assert "**/python/vertebra/build/**" in excludes
+    assert "**/python/vertebra/storage/**" in excludes
     assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
 
 
@@ -468,19 +468,19 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     assert data["project"]["name"] == pkg_name
     maturin_cfg = data["tool"]["maturin"]
-    assert maturin_cfg["python-source"] == "../../py"
+    assert maturin_cfg["python-source"] == "../../python"
     assert maturin_cfg["python-packages"] == []
     assert maturin_cfg["module-name"] == expected_module
     assert maturin_cfg["include"] == [{"path": f"vertebra/{own_stub}", "format": ["sdist", "wheel"]}]
     excludes = set(maturin_cfg.get("exclude", []))
-    assert "**/py/vertebra/**/*.py" in excludes
-    assert "**/py/vertebra/**/*.so" in excludes
-    assert "**/py/vertebra/**/*.pyd" in excludes
-    assert "**/py/vertebra/**/*.dylib" in excludes
-    assert "**/py/vertebra/py.typed" in excludes
-    assert "**/py/vertebra/_vertebra.pyi" in excludes
-    assert "**/py/vertebra/_testing.py*" in excludes
-    stub_file = _REPO_ROOT / "src" / "py" / "vertebra" / own_stub
+    assert "**/python/vertebra/**/*.py" in excludes
+    assert "**/python/vertebra/**/*.so" in excludes
+    assert "**/python/vertebra/**/*.pyd" in excludes
+    assert "**/python/vertebra/**/*.dylib" in excludes
+    assert "**/python/vertebra/py.typed" in excludes
+    assert "**/python/vertebra/_vertebra.pyi" in excludes
+    assert "**/python/vertebra/_testing.py*" in excludes
+    stub_file = _REPO_ROOT / "python" / "vertebra" / own_stub
     assert stub_file.is_file()
 
 
@@ -587,7 +587,7 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
     sdist_ok = _write_sdist_archive(
         tmp_path / f"vertebra_{package}-0.3.0.tar.gz",
         f"vertebra_{package}-0.3.0",
-        {"Cargo.toml": b"", "build.rs": b"", "src/lib.rs": b"", f"src/py/{spec.stub_entry}": b""},
+        {"Cargo.toml": b"", "build.rs": b"", "src/lib.rs": b"", f"python/{spec.stub_entry}": b""},
     )
     verify_companion_sdist_contents(sdist_ok, package=package)
 

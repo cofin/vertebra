@@ -4,7 +4,7 @@
 //! the runtime's worker threads.
 //!
 //! Run with:
-//!   cd src/rs && cargo bench --package vertebra-http --bench sse_hub
+//!   cargo bench --package vertebra-http --bench sse_hub
 
 use std::time::Duration;
 

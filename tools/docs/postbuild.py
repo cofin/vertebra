@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rust-doc-dir",
         type=Path,
-        default=Path(os.environ.get("CARGO_TARGET_DIR", "src/rs/target")) / "doc",
+        default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "doc",
         help="Optional Cargo rustdoc output directory to copy into site/rustdoc.",
     )
     args = parser.parse_args(argv)

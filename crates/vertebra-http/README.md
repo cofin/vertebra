@@ -109,6 +109,6 @@ For zero-copy Protobuf routes over native ingress framing, register `grpc_unary_
 - [Server and workers guide](https://cofin.github.io/vertebra/usage/server-and-workers/)
 - [Extensions and gRPC guide](https://cofin.github.io/vertebra/usage/extensions/)
 - [CLI reference](https://cofin.github.io/vertebra/reference/cli/)
-- [Source](https://github.com/cofin/vertebra/tree/main/src/rs/vertebra-http)
+- [Source](https://github.com/cofin/vertebra/tree/main/crates/vertebra-http)
 - [Issues](https://github.com/cofin/vertebra/issues)
 - [Changelog](https://cofin.github.io/vertebra/changelog/)

@@ -1,29 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "vertebra-core",
-    "vertebra-http",
-    "vertebra-py",
-    "vertebra-bundler",
-    "vertebra-storage",
-    "vertebra-db",
-    "vertebra-mysql",
-    "vertebra-bigquery",
-    "vertebra-mssql",
-    "vertebra-spanner",
-    "vertebra-databricks",
-    "vertebra-db2",
-    "vertebra-duckdb",
-    "vertebra-mongodb",
-    "vertebra-oracle",
-    "vertebra-postgres",
-    "vertebra-sqlite",
-    "vertebra-resp",
-    "vertebra-redis",
-    "vertebra-valkey",
-    "vertebra-sybase",
-    "vertebra-test-support",
-]
+members = ["crates/*"]
 
 [workspace.package]
 version = "0.14.0"

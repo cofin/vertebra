@@ -1,6 +1,6 @@
 # Bundler, QuickJS SSR & TypeScript SDK
 
-Vertebra pairs its Python and Rust backend with a built-in frontend bundler (`vertebra-bundler`) and the `@vertebra/client` TypeScript SDK (`src/ts/vertebra-client/`).
+Vertebra pairs its Python and Rust backend with a built-in frontend bundler (`vertebra-bundler`) and the `@vertebra/client` TypeScript SDK (`js/vertebra-client/`).
 
 ## Built-In JavaScript Bundler
 

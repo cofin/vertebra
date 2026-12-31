@@ -77,11 +77,11 @@ prohibition_line_markers = ["never use", "never refer", "do not use", "forbidden
 prefix = "RT"
 title = "Rust runtime and IPC"
 paths = [
-  "src/rs/vertebra-core/**",
-  "src/rs/vertebra-db/**",
-  "src/rs/vertebra-postgres/**",
-  "src/rs/vertebra-storage/**",
-  "src/rs/*"
+  "crates/vertebra-core/**",
+  "crates/vertebra-db/**",
+  "crates/vertebra-postgres/**",
+  "crates/vertebra-storage/**",
+  "crates/*"
 ]
 knowledge = [
   ".agents/bundles/knowledge/patterns/rust/lock-free-shm-and-sharding.md",
@@ -95,127 +95,127 @@ knowledge = [
   ".agents/bundles/knowledge/domains/data/database-driver-limitations.md"
 ]
 focused_commands = [
-  "cargo test --manifest-path src/rs/Cargo.toml -p vertebra-core --test it",
-  "cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres"
+  "cargo test --manifest-path Cargo.toml -p vertebra-core --test it",
+  "cargo test --manifest-path Cargo.toml -p vertebra-postgres"
 ]
 
 [[areas.runtime-ipc.shards]]
 name = "rings"
 paths = [
-  "src/rs/vertebra-core/src/channel/**",
-  "src/rs/vertebra-core/src/ipc.rs",
-  "src/rs/vertebra-core/src/tiered_ring.rs",
-  "src/rs/vertebra-core/src/buffer.rs"
+  "crates/vertebra-core/src/channel/**",
+  "crates/vertebra-core/src/ipc.rs",
+  "crates/vertebra-core/src/tiered_ring.rs",
+  "crates/vertebra-core/src/buffer.rs"
 ]
 
 [[areas.runtime-ipc.shards]]
 name = "platform-and-transport"
 paths = [
-  "src/rs/vertebra-core/src/platform/**",
-  "src/rs/vertebra-core/src/transport/**",
-  "src/rs/vertebra-core/src/shm.rs",
-  "src/rs/vertebra-core/src/notify.rs",
-  "src/rs/vertebra-core/src/sync.rs",
-  "src/rs/vertebra-core/src/cleanup.rs",
-  "src/rs/vertebra-core/src/process.rs"
+  "crates/vertebra-core/src/platform/**",
+  "crates/vertebra-core/src/transport/**",
+  "crates/vertebra-core/src/shm.rs",
+  "crates/vertebra-core/src/notify.rs",
+  "crates/vertebra-core/src/sync.rs",
+  "crates/vertebra-core/src/cleanup.rs",
+  "crates/vertebra-core/src/process.rs"
 ]
 
 [[areas.runtime-ipc.shards]]
 name = "database-and-postgres"
 paths = [
-  "src/rs/vertebra-db/**",
-  "src/rs/vertebra-postgres/**",
-  "src/rs/vertebra-storage/**"
+  "crates/vertebra-db/**",
+  "crates/vertebra-postgres/**",
+  "crates/vertebra-storage/**"
 ]
 
 [areas.http-ingress]
 prefix = "HTTP"
 title = "HTTP ingress and protocols"
-paths = ["src/rs/vertebra-http/**"]
+paths = ["crates/vertebra-http/**"]
 knowledge = [
   ".agents/bundles/knowledge/architecture/http/ingress-and-routing.md",
   ".agents/bundles/knowledge/architecture/http/batching-dispatch-and-backpressure.md",
   ".agents/bundles/knowledge/architecture/http/protocol-and-offload-modules.md",
   ".agents/bundles/knowledge/domains/http/server-and-dispatch.md"
 ]
-focused_commands = ["cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http"]
+focused_commands = ["cargo test --manifest-path Cargo.toml -p vertebra-http"]
 
 [[areas.http-ingress.shards]]
 name = "ingress-and-dispatch"
 paths = [
-  "src/rs/vertebra-http/src/dispatcher/**",
-  "src/rs/vertebra-http/src/workers/**",
-  "src/rs/vertebra-http/src/access_log.rs",
-  "src/rs/vertebra-http/src/assets/**",
-  "src/rs/vertebra-http/src/backpressure.rs",
-  "src/rs/vertebra-http/src/batcher.rs",
-  "src/rs/vertebra-http/src/body.rs",
-  "src/rs/vertebra-http/src/config/**",
-  "src/rs/vertebra-http/src/cors.rs",
-  "src/rs/vertebra-http/src/health.rs",
-  "src/rs/vertebra-http/src/lib.rs",
-  "src/rs/vertebra-http/src/main.rs",
-  "src/rs/vertebra-http/src/payload.rs",
-  "src/rs/vertebra-http/src/profile.rs",
-  "src/rs/vertebra-http/src/response/**",
-  "src/rs/vertebra-http/src/server.rs"
+  "crates/vertebra-http/src/dispatcher/**",
+  "crates/vertebra-http/src/workers/**",
+  "crates/vertebra-http/src/access_log.rs",
+  "crates/vertebra-http/src/assets/**",
+  "crates/vertebra-http/src/backpressure.rs",
+  "crates/vertebra-http/src/batcher.rs",
+  "crates/vertebra-http/src/body.rs",
+  "crates/vertebra-http/src/config/**",
+  "crates/vertebra-http/src/cors.rs",
+  "crates/vertebra-http/src/health.rs",
+  "crates/vertebra-http/src/lib.rs",
+  "crates/vertebra-http/src/main.rs",
+  "crates/vertebra-http/src/payload.rs",
+  "crates/vertebra-http/src/profile.rs",
+  "crates/vertebra-http/src/response/**",
+  "crates/vertebra-http/src/server.rs"
 ]
 
 [[areas.http-ingress.shards]]
 name = "protocols-and-realtime"
 paths = [
-  "src/rs/vertebra-http/src/compression.rs",
-  "src/rs/vertebra-http/src/discovery.rs",
-  "src/rs/vertebra-http/src/grpc.rs",
-  "src/rs/vertebra-http/src/h2c.rs",
-  "src/rs/vertebra-http/src/hmr.rs",
-  "src/rs/vertebra-http/src/http3.rs",
-  "src/rs/vertebra-http/src/pubsub.rs",
-  "src/rs/vertebra-http/src/sse.rs",
-  "src/rs/vertebra-http/src/tls.rs",
-  "src/rs/vertebra-http/src/ws_mount.rs"
+  "crates/vertebra-http/src/compression.rs",
+  "crates/vertebra-http/src/discovery.rs",
+  "crates/vertebra-http/src/grpc.rs",
+  "crates/vertebra-http/src/h2c.rs",
+  "crates/vertebra-http/src/hmr.rs",
+  "crates/vertebra-http/src/http3.rs",
+  "crates/vertebra-http/src/pubsub.rs",
+  "crates/vertebra-http/src/sse.rs",
+  "crates/vertebra-http/src/tls.rs",
+  "crates/vertebra-http/src/ws_mount.rs"
 ]
 
 [areas.pyo3-bridge]
 prefix = "FFI"
 title = "PyO3 native extension bridge"
 paths = [
-  "src/rs/vertebra-py/**",
-  "src/rs/vertebra-mysql/**",
-  "src/rs/vertebra-bigquery/**",
-  "src/rs/vertebra-databricks/**",
-  "src/rs/vertebra-db2/**",
-  "src/rs/vertebra-mongodb/**",
-  "src/rs/vertebra-mssql/**",
-  "src/rs/vertebra-postgres/**",
-  "src/rs/vertebra-spanner/**",
-  "src/rs/vertebra-duckdb/**",
-  "src/rs/vertebra-oracle/**",
-  "src/rs/vertebra-sqlite/**",
-  "src/rs/vertebra-sybase/**",
-  "src/rs/vertebra-redis/**",
-  "src/rs/vertebra-resp/**",
-  "src/rs/vertebra-valkey/**",
-  "src/rs/vertebra-bundler/src/lib.rs",
-  "src/rs/vertebra-storage/src/lib.rs",
-  "src/py/vertebra/_vertebra.pyi",
-  "src/py/vertebra/_testing.py*",
-  "src/py/vertebra/build/_native.pyi",
-  "src/py/vertebra/storage/_native.pyi",
-  "src/py/vertebra/db/adapters/mysql/_native.pyi",
-  "src/py/vertebra/db/adapters/bigquery/_native.pyi",
-  "src/py/vertebra/db/adapters/databricks/_native.pyi",
-  "src/py/vertebra/db/adapters/db2/_native.pyi",
-  "src/py/vertebra/db/adapters/mongodb/_native.pyi",
-  "src/py/vertebra/db/adapters/mssql/_native.pyi",
-  "src/py/vertebra/db/adapters/postgres/_native.pyi",
-  "src/py/vertebra/db/adapters/spanner/_native.pyi",
-  "src/py/vertebra/db/adapters/duckdb/_native.pyi",
-  "src/py/vertebra/db/adapters/oracle/_native.pyi",
-  "src/py/vertebra/db/adapters/sqlite/_native.pyi",
-  "src/py/vertebra/db/adapters/sybase/_native.pyi",
-  "src/py/vertebra/db/adapters/redis/_native.pyi",
-  "src/py/vertebra/db/adapters/valkey/_native.pyi"
+  "crates/vertebra-py/**",
+  "crates/vertebra-mysql/**",
+  "crates/vertebra-bigquery/**",
+  "crates/vertebra-databricks/**",
+  "crates/vertebra-db2/**",
+  "crates/vertebra-mongodb/**",
+  "crates/vertebra-mssql/**",
+  "crates/vertebra-postgres/**",
+  "crates/vertebra-spanner/**",
+  "crates/vertebra-duckdb/**",
+  "crates/vertebra-oracle/**",
+  "crates/vertebra-sqlite/**",
+  "crates/vertebra-sybase/**",
+  "crates/vertebra-redis/**",
+  "crates/vertebra-resp/**",
+  "crates/vertebra-valkey/**",
+  "crates/vertebra-bundler/src/lib.rs",
+  "crates/vertebra-storage/src/lib.rs",
+  "python/vertebra/_vertebra.pyi",
+  "python/vertebra/_testing.py*",
+  "python/vertebra/build/_native.pyi",
+  "python/vertebra/storage/_native.pyi",
+  "python/vertebra/db/adapters/mysql/_native.pyi",
+  "python/vertebra/db/adapters/bigquery/_native.pyi",
+  "python/vertebra/db/adapters/databricks/_native.pyi",
+  "python/vertebra/db/adapters/db2/_native.pyi",
+  "python/vertebra/db/adapters/mongodb/_native.pyi",
+  "python/vertebra/db/adapters/mssql/_native.pyi",
+  "python/vertebra/db/adapters/postgres/_native.pyi",
+  "python/vertebra/db/adapters/spanner/_native.pyi",
+  "python/vertebra/db/adapters/duckdb/_native.pyi",
+  "python/vertebra/db/adapters/oracle/_native.pyi",
+  "python/vertebra/db/adapters/sqlite/_native.pyi",
+  "python/vertebra/db/adapters/sybase/_native.pyi",
+  "python/vertebra/db/adapters/redis/_native.pyi",
+  "python/vertebra/db/adapters/valkey/_native.pyi"
 ]
 knowledge = [
   ".agents/bundles/knowledge/architecture/worker/pyo3-ffi-and-batch-dispatch.md",
@@ -226,15 +226,15 @@ knowledge = [
   ".agents/bundles/knowledge/domains/data/postgres-limitations.md"
 ]
 focused_commands = [
-  "cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py",
-  "cargo test --manifest-path src/rs/Cargo.toml -p vertebra-postgres"
+  "cargo test --manifest-path Cargo.toml -p vertebra-py",
+  "cargo test --manifest-path Cargo.toml -p vertebra-postgres"
 ]
 
 [areas.python-framework]
 prefix = "PY"
 title = "Python framework and server"
 paths = [
-  "src/py/vertebra/**"
+  "python/vertebra/**"
 ]
 knowledge = [
   ".agents/bundles/knowledge/patterns/python/module-and-class-layout.md",
@@ -247,45 +247,45 @@ knowledge = [
   ".agents/bundles/knowledge/domains/data/postgres-limitations.md",
   ".agents/bundles/knowledge/domains/extensions/sqlspec-alchemy-and-dialects.md"
 ]
-focused_commands = ["uv run pytest src/py/tests/unit"]
+focused_commands = ["uv run pytest tests/unit"]
 
 [[areas.python-framework.shards]]
 name = "server-and-core"
 paths = [
-  "src/py/vertebra/server/**",
-  "src/py/vertebra/supervisor/**",
-  "src/py/vertebra/utils/**",
-  "src/py/vertebra/telemetry/**",
-  "src/py/vertebra/wasm/**",
-  "src/py/vertebra/__init__.py",
-  "src/py/vertebra/__main__.py",
-  "src/py/vertebra/typing.py",
-  "src/py/vertebra/_typing.py",
-  "src/py/vertebra/py.typed"
+  "python/vertebra/server/**",
+  "python/vertebra/supervisor/**",
+  "python/vertebra/utils/**",
+  "python/vertebra/telemetry/**",
+  "python/vertebra/wasm/**",
+  "python/vertebra/__init__.py",
+  "python/vertebra/__main__.py",
+  "python/vertebra/typing.py",
+  "python/vertebra/_typing.py",
+  "python/vertebra/py.typed"
 ]
 
 [[areas.python-framework.shards]]
 name = "framework-and-extensions"
 paths = [
-  "src/py/vertebra/framework/**",
-  "src/py/vertebra/extensions/**",
-  "src/py/vertebra/agent/**",
-  "src/py/vertebra/cache/**",
-  "src/py/vertebra/embeddings/**",
-  "src/py/vertebra/storage/**",
-  "src/py/vertebra/db/**",
-  "src/py/vertebra/build/**",
-  "src/py/vertebra/cli/**",
-  "src/py/vertebra/testing/**"
+  "python/vertebra/framework/**",
+  "python/vertebra/extensions/**",
+  "python/vertebra/agent/**",
+  "python/vertebra/cache/**",
+  "python/vertebra/embeddings/**",
+  "python/vertebra/storage/**",
+  "python/vertebra/db/**",
+  "python/vertebra/build/**",
+  "python/vertebra/cli/**",
+  "python/vertebra/testing/**"
 ]
 
 [areas.typescript-client]
 prefix = "TS"
 title = "TypeScript client SDK and bundler"
 paths = [
-  "src/ts/*",
-  "src/ts/vertebra-client/**",
-  "src/rs/vertebra-bundler/**"
+  "js/*",
+  "js/vertebra-client/**",
+  "crates/vertebra-bundler/**"
 ]
 knowledge = [
   ".agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md",
@@ -299,10 +299,10 @@ focused_commands = ["bun run test"]
 prefix = "PERF"
 title = "Performance and benchmarks"
 paths = [
-  "src/rs/*/benches/**",
+  "crates/*/benches/**",
   "tools/benchmarks/**",
   "tools/pgo/**",
-  "src/rs/Cargo.toml"
+  "Cargo.toml"
 ]
 cross_cutting = true
 knowledge = [
@@ -316,10 +316,10 @@ prefix = "TEST"
 title = "Test suites and harnesses"
 paths = [
   "conftest.py",
-  "src/py/tests/**",
-  "src/rs/*/tests/**",
-  "src/rs/vertebra-test-support/**",
-  "src/ts/vertebra-client/tests/**"
+  "tests/**",
+  "crates/*/tests/**",
+  "crates/vertebra-test-support/**",
+  "js/vertebra-client/tests/**"
 ]
 cross_cutting = true
 knowledge = [

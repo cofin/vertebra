@@ -44,5 +44,5 @@ Captured directly from a live SAP Adaptive Server Enterprise container via `tool
 ## Regenerating Fixtures
 
 ```bash
-uv run python tools/scripts/capture_sybase_fixtures.py --out src/rs/vertebra-sybase/tests/fixtures
+uv run python tools/scripts/capture_sybase_fixtures.py --out crates/vertebra-sybase/tests/fixtures
 ```

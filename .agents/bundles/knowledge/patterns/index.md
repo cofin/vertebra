@@ -1,6 +1,6 @@
 # Implementation Patterns Index
 
-Every pattern chapter contains code-truth blocks anchored directly to `src/py/vertebra/`, `src/rs/`, and `src/ts/vertebra-client/`.
+Every pattern chapter contains code-truth blocks anchored directly to `python/vertebra/`, `crates/`, and `js/vertebra-client/`.
 
 ## Python (`python/`)
 

@@ -943,7 +943,7 @@ def _resolve_trusted_forwarding(
 
     The caller has already checked that the peer is trusted and that ``trusted_proxy_hops`` is
     not ``0``. Selection mirrors the trusted branch of ``CompiledProxyHeaders::apply`` in
-    ``src/rs/vertebra-http/src/tls.rs``: walk ``X-Forwarded-For`` (or the RFC 7239 ``for``
+    ``crates/vertebra-http/src/tls.rs``: walk ``X-Forwarded-For`` (or the RFC 7239 ``for``
     parameters when it is absent) right to left past trusted hops, then take
     ``X-Forwarded-Proto`` and ``X-Forwarded-Host`` at the entry that many hops from the right,
     falling back to the matching ``Forwarded`` element.
