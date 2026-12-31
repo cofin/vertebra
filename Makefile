@@ -108,7 +108,7 @@ install: destroy clean setup-env                    ## Install everything (Pytho
 	fi
 	@uv python pin 3.12 >/dev/null 2>&1
 	@uv venv --clear >/dev/null 2>&1
-	@uv sync --all-extras --dev --group doc --group polars
+	@uv sync --no-install-local --all-extras --dev --group doc --group polars
 	@$(MAKE) ts-install
 	@$(MAKE) ts-build
 	@$(MAKE) dev
@@ -136,12 +136,13 @@ destroy:                                            ## Destroy virtual environme
 .PHONY: upgrade
 upgrade: setup-env                                  ## Upgrade all dependencies (Python, Rust, TS)
 	@echo "${INFO} Upgrading Python dependencies (uv)..."
-	@uv lock --upgrade && uv sync --all-extras --dev --group doc --group polars
+	@uv lock --upgrade && uv sync --no-install-local --all-extras --dev --group doc --group polars
 	@echo "${INFO} Upgrading Rust dependencies (cargo)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
-	@(cargo update)
+	@cargo update
 	@echo "${INFO} Upgrading TS dependencies (bun)..."
 	@(cd js/vertebra-client && bun update)
+	@$(MAKE) dev
 	@echo "${OK} All dependencies upgraded"
 
 

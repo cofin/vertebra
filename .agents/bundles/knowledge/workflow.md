@@ -96,7 +96,7 @@ sources:
 <!-- truth: start -->
 - Specifications (`specs/<flow_id>/spec.md`), chapter specs (`chapters/<ch_id>/spec.md`), and task worksheets (`tasks/<id>-<slug>.md`) are the sole authority for Flow state and commits.
 - Batch edits across the active chapter (`1..4` tasks) in one pass, then validate once with the **Fast Chapter Gate** (`< 60s`, scoped to touched languages: Ruff and Mypy on touched Python files, `cargo clippy -p <crate>` on touched crates, `make lint-ts` when `js/` changed, plus targeted unit tests); reserve the **Full Release Gate** (tier 4 below, anything over 60 seconds, and Docker-backed suites) for `/flow:finish` or CI.
-- Rebuild touched PyO3 extensions via `make dev` (or `uv run --no-sync maturin develop --uv -m crates/<crate>/Cargo.toml`) after any Rust edit before running `pytest` or `stubtest`.
+- Rebuild touched PyO3 extensions via `make dev` (or `uv run --no-sync maturin develop --uv -m crates/<crate>/Cargo.toml`) after any Rust edit before running `pytest` or `stubtest`. `uv sync` does not detect Rust edits, and `uv sync --no-install-local` uninstalls the local packages, so follow either with `make dev`.
 - Test through public seams in canonical module test files; never mock the system under test, write tautological assertions, or create standalone `test_*remediation*.py` / `test_*audit*.py` files.
 - In linked `git worktree` checkouts, reuse the symlinked `.venv` via `uv run --no-sync` without running `make install`; edit worktree `.agents/` directly when `ignore_policy` is `shared`.
 - Subdirectory `index.md` files and `log.md` never carry YAML frontmatter, bundle bodies never use standalone `---` rules, chapters/tasks are never marked `deferred` without `deferred_by: "user"`, Git tags are never created or mutated, and all work lands on dedicated branches with signed conventional commits (`commit.gpgsign=true`).
@@ -110,7 +110,7 @@ sources:
 # 1. Bootstrap & Native PyO3 Extension Rebuild (primary checkout; symlinked in linked worktrees)
 # Configure public registries where needed; no-op elsewhere
 make setup-env
-# destroy + clean + setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, ts-install/build, dev
+# destroy + clean + setup-env, pin Python 3.12, uv sync --no-install-local --all-extras --dev --group doc --group polars, ts-install/build, dev
 make install
 # cargo build non-extension crates + maturin develop across vertebra-core, vertebra-server, and all 16 companion PyO3 extensions
 make dev

@@ -32,7 +32,7 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 
 ```bash
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
-make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --all-extras --dev --group doc --group polars, bun install/build, make dev
+make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --no-install-local --all-extras --dev --group doc --group polars, bun install/build, make dev
 make dev         # Build non-extension Rust crates and install debug vertebra-server + 17 PyO3 extensions (vertebra._vertebra, vertebra.build._native, vertebra.storage._native, and 14 vertebra.db.adapters.<engine>._native)
 make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (conftest.py, python/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
 make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (conftest.py, python/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
@@ -70,5 +70,5 @@ make bench-check # Run rs-bench and compare against baseline (BASELINE=pre-refac
 make bench-pg-ablation # Run PostgreSQL SHM ablation benchmarks (pg-ablation targets, http_arena_db scenarios; BENCH_ARGS= to customize)
 make bench-external-check # Run per-entry mypy over tools/benchmarks/external/
 make release     # On a non-main branch: check package metadata, bump versions (bump=patch|minor|major, or no bump to finalize a pre-release), relock uv/cargo, build docs, print next steps (make pre-release version=X.Y.Z-alpha.N for pre-releases; release.yaml blocks git pins and tag/version mismatches)
-make upgrade     # Upgrade uv, cargo, and bun dependencies
+make upgrade     # Upgrade uv, cargo, and bun dependencies, then rebuild local packages (make dev)
 ```
