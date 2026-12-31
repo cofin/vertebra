@@ -105,7 +105,7 @@ Release loop baselines on 2026-12-28 (Python 3.12.16 and 3.15.3t at concurrency 
 - Revisit a custom loop only if:
   1. Post-Chapter-2 profiling on an isolated, pinned host (run-to-run spread at or below 3%) shows loop-scheduling CPU alone at or above 15% of worker-thread CPU on SQLite, Redis, or PostgreSQL under the best of `uvloop` and `zuvloop`, or
   2. `uvloop` drops free-threaded CPython or platform support.
-- If revisited and approved, ship the loop inside `vertebra-core` (`vertebra._vertebra`) by default so it shares `BatchBridge` with zero extra PyPI package. Split out `vertebra-loop` only if wheel size, platform build constraints, or standalone installs require it, using the `0.0.1a0` token bootstrap from `packaging-and-pgo.md` before attaching the shared `release.yaml` `pypi` Trusted Publisher [^packaging-pgo].
+- If revisited and approved, ship the loop inside `vertebra-core` (`vertebra._vertebra`) by default so it shares `BatchBridge` with zero extra PyPI package. Split out `vertebra-loop` only if wheel size, platform build constraints, or standalone installs require it, registering a pending Trusted Publisher for its own `pypi-loop` environment first [^packaging-pgo].
 
 [^research-dossier]: `.agents/bundles/research/custom_event_loop_20261223.md` — Custom Rust Event Loop vs Runtime Bridge Unification.
 [^concurrency-loops]: `python/vertebra/utils/concurrency/_loops.py::create_event_loop` — Event loop backend discovery and selection.

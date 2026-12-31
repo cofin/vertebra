@@ -34,6 +34,8 @@ Core database configuration contracts ship in `vertebra-core`. Install only the 
 
 Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`mssql`), Oracle (`oracle`), SQLite (`sqlite`), DuckDB (`duckdb`), BigQuery (`bigquery`), Spanner (`spanner`), Databricks (`databricks`), MongoDB (`mongodb`), IBM Db2 (`db2`), Sybase (`sybase`), Redis (`redis`), and Valkey (`valkey`).
 
+Each driver is also its own package, named `vertebra-` plus the extra name. For example, `uv add vertebra-postgres` installs the driver, `vertebra-core`, and `msgspec`, with no web server.
+
 All native drivers work on standard and free-threaded Python without external C client libraries like libpq or Oracle Instant Client. SQLite bundles SQLite 3.45+. Requesting a driver whose extra is not installed raises `MissingDependencyError`.
 
 ## Driver interface
@@ -162,7 +164,7 @@ A driver constructed directly, such as `AsyncPostgreSQLDriver(config)`, keeps it
 
 DB-API exception names alias the driver exception classes directly, so specific errors such as `QueryCancelledError` propagate unchanged. Note one PEP 249 difference: `InterfaceError` subclasses `DatabaseError`.
 
-BigQuery, Spanner, and Spangres manage transactions at statement or RPC boundaries. Passing `autocommit=False` to a DB-API connection for those engines raises `NotSupportedError`.
+BigQuery, Spanner, and Spangres connections accept `autocommit=True` and `autocommit=False`. With `autocommit=False`, which is the default, end each transaction with `commit()` or `rollback()`. Databricks SQL warehouses use stateless REST calls without transactions, so pass `autocommit=True` for them. Otherwise the first statement raises `NotSupportedError`.
 
 ## Native `DatabasePlugin` & SQLSpec Integration
 
@@ -278,10 +280,10 @@ With multiple configurations, use `TypeDependency` for a unique driver type or t
 | Engine | Extra | Native Config | Key Capabilities |
 | --- | --- | --- | --- |
 | **PostgreSQL** | `postgres` | `PostgreSQLConfig` | Pipelining, binary COPY, pgvector, JSONB, logical replication CDC, embedding pushdown, PgBouncer modes, IAM and Cloud SQL / AlloyDB dialers |
-| **MySQL / MariaDB** | `mysql` | `MySQLConfig` | Binary prepared statements, pipelining, Arrow streaming, out-of-band query cancellation, IAM and Cloud SQL mTLS dialers |
+| **MySQL / MariaDB** | `mysql` | `MySQLConfig` | Binary prepared statements, statement batches in a transaction, Arrow streaming, out-of-band query cancellation, IAM and Cloud SQL mTLS dialers |
 | **SQLite / libSQL** | `sqlite` | `SQLiteConfig` | Bundled SQLite 3.45+, WAL reader pool, binary JSONB, delayed-commit pipelines, online backup/restore, Arrow streaming |
 | **Oracle 26ai** | `oracle` | `OracleConfig` | Thin driver (no Instant Client), native pooling with DRCP, Cloud Wallet mTLS and IAM auth, 26ai VECTOR and OSON, VPD tenancy, TxEventQ notifications, Arrow streaming |
-| **SQL Server** | `mssql` | `MSSQLConfig` | TDS 7.4, automatic parameter rewriting, bulk load, query cancellation, pipelining, Arrow streaming, Cloud SQL mTLS |
+| **SQL Server** | `mssql` | `MSSQLConfig` | TDS 7.4, automatic parameter rewriting, bulk load, query cancellation, statement batches in a transaction, Arrow streaming, Cloud SQL mTLS |
 | **DuckDB** | `duckdb` | `DuckDBConfig` | Single-writer/multi-reader OLAP, savepoints, pipelining, rotating GCS httpfs secrets, Arrow streaming and Appender |
 | **Google BigQuery** | `bigquery` | `BigQueryConfig` | Storage Read/Write API with Arrow streaming, Object Tables, dry-run cost ceilings, Events and Litestar stores |
 | **Spanner** | `spanner` | `SpannerConfig` | GoogleSQL and Spangres, multiplexed sessions, automatic Aborted retry, BatchWrite, Data Boost partitioned Arrow reads, change streams |
@@ -564,5 +566,7 @@ with driver.pipeline() as pipe:
 ```
 
 Async drivers use an async context manager and await `pipe.results()`. Results come back in queue order, one entry per statement.
+
+MySQL, MariaDB, and SQL Server do not pipeline on the wire. Their `pipeline()` sends the queued statements one at a time, in order, inside one transaction.
 
 SQLSpec `execute_stack` automatically uses native pipelining when a stack has multiple execute operations and `continue_on_error=False`. Other stacks run sequentially inside a transaction. When `continue_on_error=True`, each operation commits or rolls back independently so later operations still run. Spanner keeps native batch DML for all-DML stacks, and BigQuery keeps its session transaction behavior.

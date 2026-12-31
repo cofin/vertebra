@@ -19,7 +19,10 @@ print(store.verify_presigned_url(download_url, method="GET"))
 
 Output: True. HMAC URLs are verified by your own application before serving an object.
 
-`presign_get`, `presign_put`, and the general `sign` method all default to one-hour expiry and have awaitable equivalents on async stores. `verify_presigned_url` verifies HMAC and S3 SigV4 locally; calling it on GCS, Azure, or OCI raises `NotImplementedError`.
+`presign_get`, `presign_put`, and the general `sign` method all default to one-hour expiry and have awaitable equivalents on async stores. `verify_presigned_url` checks HMAC, S3 and R2 SigV4, GCS V4, Azure SAS, and OCI PAR URLs locally, without a network call:
+
+- **GCS**: Needs a local key. Pass `verify_key_pem` (to the method or to `SigningConfig`), or configure `private_key_pem` or HMAC access keys. A store that signs only through IAM `signBlob` has no local key, so verification raises `ValueError`.
+- **OCI**: Checks that the URL matches the configured PAR. Pass `object_path` to also check the object key, and `expires_at` to check the expiry.
 
 ## Google Cloud credentials and token caches
 
