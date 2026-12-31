@@ -104,7 +104,7 @@ Select a logo to open its guide.
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/extensions/#grpc-services"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/grpc.svg" alt="" width="40" height="40"><br><sub>gRPC</sub></a></td>
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/mcp.svg" alt="" width="40" height="40"><br><sub>MCP</sub></a></td>
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/a2a-and-workflows/#agent-to-agent-protocol"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/a2a.svg" alt="" width="40" height="40"><br><sub>A2A</sub></a></td>
-<td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/#acp-a2ui-v10-ai-studio-build-export-gemini-live"><img src="docs/assets/logos/protocols/acp.svg" alt="" width="40" height="40"><br><sub>ACP</sub></a></td>
+<td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/#acp-a2ui-v10-ai-studio-build-export-gemini-live"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/acp.svg" alt="" width="40" height="40"><br><sub>ACP</sub></a></td>
 </tr>
 </table>
 <!-- /logos:protocols -->
