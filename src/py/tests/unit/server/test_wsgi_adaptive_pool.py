@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib.metadata
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -10,7 +11,6 @@ from typing import Any
 import pytest
 
 from vertebra._vertebra import (
-    FREE_THREADED,
     Request,
     drive_wsgi_batch,
     init_transport,
@@ -107,10 +107,15 @@ def test_wsgi_pool_barrier_proves_simultaneous_execution(
 def test_auto_mode_zero_io_fastpath_and_shared_server_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify default auto mode runs fast zero-I/O batches inline on GIL builds and preserves WsgiServerConfig."""
+    """Verify fast zero-I/O batches run inline while the GIL is enabled and preserve WsgiServerConfig.
+
+    The executor picks its default mode from the runtime GIL state, which an extension such as
+    ``grpc`` can turn back on inside a free-threaded build.
+    """
     monkeypatch.delenv("VERTEBRA_WSGI_MODE", raising=False)
     monkeypatch.setenv("VERTEBRA_WSGI_STALL_US", "500000")
 
+    gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
     caller_tid = threading.get_ident()
     seen_tids: list[int] = []
     seen_meta: list[tuple[str, str, str, str, str]] = []
@@ -148,7 +153,7 @@ def test_auto_mode_zero_io_fastpath_and_shared_server_config(
     assert len(seen_meta) == total
     for idx in range(total):
         assert ("/api", f"/item/{idx}", "edge.local", "8443", "https") in seen_meta
-    if not FREE_THREADED:
+    if gil_enabled:
         assert all(tid == caller_tid for tid in seen_tids)
     else:
         assert any(tid != caller_tid for tid in seen_tids)
