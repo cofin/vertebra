@@ -54,6 +54,7 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
   - [ADR-010: Direct DB-to-HTTP Data Plane](knowledge/decisions/adr-010-direct-db-to-http-data-plane.md)
   - [ADR-011: Route-Scoped SQLSpec Session Teardown](knowledge/decisions/adr-011-route-scoped-sqlspec-plugin.md)
   - [ADR-012: Keep External Asyncio Event Loops and Defer a Custom Loop](knowledge/decisions/adr-012-custom-event-loop-decision.md)
+  - [ADR-013: Flat Repository Layout with One Shared Python Tree](knowledge/decisions/adr-013-flat-repository-layout.md)
 
 ## 3. Research & Activity Log
 

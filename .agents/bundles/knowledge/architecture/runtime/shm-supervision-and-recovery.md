@@ -23,29 +23,29 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-workers-factory-rs
-    resource: repo:src/rs/vertebra-http/src/workers/factory.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs)"
+    resource: repo:crates/vertebra-http/src/workers/factory.rs
+    title: "Rust implementation module (crates/vertebra-http/src/workers/factory.rs)"
   - id: src-vertebra-http-src-workers-supervisor-rs
-    resource: repo:src/rs/vertebra-http/src/workers/supervisor.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/workers/supervisor.rs)"
+    resource: repo:crates/vertebra-http/src/workers/supervisor.rs
+    title: "Rust implementation module (crates/vertebra-http/src/workers/supervisor.rs)"
   - id: src-vertebra-http-src-main-rs
-    resource: repo:src/rs/vertebra-http/src/main.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
+    resource: repo:crates/vertebra-http/src/main.rs
+    title: "Rust implementation module (crates/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-dispatcher-shm-rs
-    resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs)"
+    resource: repo:crates/vertebra-http/src/dispatcher/shm.rs
+    title: "Rust implementation module (crates/vertebra-http/src/dispatcher/shm.rs)"
   - id: src-vertebra-core-src-process-rs
-    resource: repo:src/rs/vertebra-core/src/process.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/process.rs)"
+    resource: repo:crates/vertebra-core/src/process.rs
+    title: "Rust implementation module (crates/vertebra-core/src/process.rs)"
   - id: src-vertebra-core-src-cleanup-rs
-    resource: repo:src/rs/vertebra-core/src/cleanup.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/cleanup.rs)"
+    resource: repo:crates/vertebra-core/src/cleanup.rs
+    title: "Rust implementation module (crates/vertebra-core/src/cleanup.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
+    resource: repo:crates/vertebra-core/src/transport/ring_pair.rs
+    title: "Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-vertebra-core-src-channel-rs
-    resource: repo:src/rs/vertebra-core/src/channel/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs)"
+    resource: repo:crates/vertebra-core/src/channel/mod.rs
+    title: "Rust implementation module (crates/vertebra-core/src/channel/mod.rs)"
 ---
 
 # SHM Worker Spawn, Shutdown & Recovery Hooks
@@ -55,11 +55,11 @@ sources:
 - Shutdown drains active worker subprocesses within the configured timeout and reclaims shared-memory segments and broker slot leases on worker exit.
 <!-- truth: end -->
 
-In `Topology::Shm` the Rust binary creates every ring before any worker exists, spawns each Python worker once, and stops them at shutdown. [`RingFactory`](../../../../../src/rs/vertebra-http/src/workers/factory.rs)[^src-vertebra-http-src-workers-factory-rs] owns that path.
+In `Topology::Shm` the Rust binary creates every ring before any worker exists, spawns each Python worker once, and stops them at shutdown. [`RingFactory`](../../../../../crates/vertebra-http/src/workers/factory.rs)[^src-vertebra-http-src-workers-factory-rs] owns that path.
 
 ## Ring Allocation & FD Inheritance
 
-`RingFactory::new(worker_count, config)` calls `RingPair::create(config)` per worker, then clears `FD_CLOEXEC` on every descriptor with `vertebra_core::process::make_inheritable(&pair.all_fds())` ([`process.rs`](../../../../../src/rs/vertebra-core/src/process.rs)[^src-vertebra-core-src-process-rs]).
+`RingFactory::new(worker_count, config)` calls `RingPair::create(config)` per worker, then clears `FD_CLOEXEC` on every descriptor with `vertebra_core::process::make_inheritable(&pair.all_fds())` ([`process.rs`](../../../../../crates/vertebra-core/src/process.rs)[^src-vertebra-core-src-process-rs]).
 
 `RingFactory::spawn_worker` builds `python -m vertebra.supervisor._worker` with `config.workers.python_bin`, passes the variables from `RingPairFds::to_env_vars(worker_id)`, sets `VERTEBRA_APP`, propagates `VERTEBRA_THREADS`, and on Linux calls `process::set_parent_death_signal` (`PR_SET_PDEATHSIG = SIGKILL`). The child otherwise inherits the parent environment.
 
@@ -84,27 +84,27 @@ In `Topology::Shm` the Rust binary creates every ring before any worker exists, 
 
 ## Correlation Expiry
 
-`ShmDispatcher::spawn_sweeper` ([`dispatcher/shm.rs`](../../../../../src/rs/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs]) runs every second and expires in-flight correlations older than 30 s, so a dead worker's requests eventually complete instead of hanging forever.
+`ShmDispatcher::spawn_sweeper` ([`dispatcher/shm.rs`](../../../../../crates/vertebra-http/src/dispatcher/shm.rs)[^src-vertebra-http-src-dispatcher-shm-rs]) runs every second and expires in-flight correlations older than 30 s, so a dead worker's requests eventually complete instead of hanging forever.
 
 ## Recovery & Supervision (`workers/supervisor.rs`, `workers/factory.rs`)
 
-- **`Supervisor`** ([`workers/supervisor.rs`](../../../../../src/rs/vertebra-http/src/workers/supervisor.rs)[^src-vertebra-http-src-workers-supervisor-rs]): wired into `main.rs` via `Supervisor::spawn_with_readers`, polling worker liveness every `100 ms`. When a worker exits (`prepare_worker_exit`), `Supervisor` immediately marks the worker unhealthy (`set_worker_healthy(worker_id, false)` so `worker_ring_has_capacity` routes new batches away), reclaims leaked broker leases (`broker_table.reclaim_worker(lifecycle.last_pid)`), fails in-flight correlations with `502 Bad Gateway` (`shm.sweep_worker(worker_id as u32)`), stops and joins that worker's response reader (`readers.stop_and_join_worker(worker_id).await`), and then calls `finish_worker_exit` to reclaim its `RingPair` cursors (`RingPair::reclaim`). If the exit code is `EXIT_STARTUP_FAILURE` (`78`), the worker is marked `WorkerHealth::Dead` and server shutdown is triggered instead of respawning; otherwise it schedules exponential-backoff respawn, restarting the worker reader (`readers.spawn_worker_reader`) before `set_worker_healthy(worker_id, true)`.
-- **`RingPair::reclaim`** (`unsafe`, [`ring_pair.rs`](../../../../../src/rs/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs]): calls `reset()` on the request ring and each response tier, then clears both notifiers. `SpscRing::reset` zeroes `read_head`, `write_head`, `wait_read`, `wait_write`, `send_waiters`, `recv_waiters`, clears the borrow flag, and bumps `ShmHeader::generation` (`Release`). `MpmcRing::reset` zeroes the cursors, re-seeds the slot sequence array, and bumps `generation`.
+- **`Supervisor`** ([`workers/supervisor.rs`](../../../../../crates/vertebra-http/src/workers/supervisor.rs)[^src-vertebra-http-src-workers-supervisor-rs]): wired into `main.rs` via `Supervisor::spawn_with_readers`, polling worker liveness every `100 ms`. When a worker exits (`prepare_worker_exit`), `Supervisor` immediately marks the worker unhealthy (`set_worker_healthy(worker_id, false)` so `worker_ring_has_capacity` routes new batches away), reclaims leaked broker leases (`broker_table.reclaim_worker(lifecycle.last_pid)`), fails in-flight correlations with `502 Bad Gateway` (`shm.sweep_worker(worker_id as u32)`), stops and joins that worker's response reader (`readers.stop_and_join_worker(worker_id).await`), and then calls `finish_worker_exit` to reclaim its `RingPair` cursors (`RingPair::reclaim`). If the exit code is `EXIT_STARTUP_FAILURE` (`78`), the worker is marked `WorkerHealth::Dead` and server shutdown is triggered instead of respawning; otherwise it schedules exponential-backoff respawn, restarting the worker reader (`readers.spawn_worker_reader`) before `set_worker_healthy(worker_id, true)`.
+- **`RingPair::reclaim`** (`unsafe`, [`ring_pair.rs`](../../../../../crates/vertebra-core/src/transport/ring_pair.rs)[^src-vertebra-core-src-transport-ring-pair-rs]): calls `reset()` on the request ring and each response tier, then clears both notifiers. `SpscRing::reset` zeroes `read_head`, `write_head`, `wait_read`, `wait_write`, `send_waiters`, `recv_waiters`, clears the borrow flag, and bumps `ShmHeader::generation` (`Release`). `MpmcRing::reset` zeroes the cursors, re-seeds the slot sequence array, and bumps `generation`.
 - **`WorkerLifecycle`** (`workers/factory.rs`): tracks a `Child`, opens a Linux pidfd via `platform::linux::pidfd_open` (flags `0`), and checks liveness with `check_alive()` / `check_alive_and_reclaim(&broker_table)` (plus `reclaim_worker_leases()` when a `lease_table` is attached). `respawn_delay()` is `1 s << min(crash_count - 1, 5)` (1 s to 32 s). `record_crash` resets the count after 60 s of uptime. `circuit_breaker_tripped()` is true after more than 10 crashes within 300 s.
 - **`cleanup_stale_shm`** (`workers/factory.rs`): calls `vertebra_core::cleanup::reap_dead_owner_segments(&["/vertebra-", "/vertebra_", "/vtb-"])` to unlink only segments whose owning PID is dead.
 - **`install_panic_cleanup_hook`** (`workers/factory.rs`): installs `SIGINT`/`SIGTERM` handlers via `vertebra_core::cleanup::install_signal_cleanup()` and chains a panic hook calling `cleanup::cleanup_all()`. Until the server listens for signals, a signal unlinks owned segments and re-raises with `SIG_DFL`.
 - **`wait_for_shutdown_signal`** (`main.rs`): registers Tokio `SIGTERM` and `SIGINT` streams, which chain to the earlier cleanup handler, then calls `cleanup::defer_signal_cleanup()` so that handler returns without unlinking or re-raising. The first signal drains connections and workers (owned segments unlink when their `ShmRegion`s drop), repeated `SIGTERM`s are ignored, and a second `SIGINT` calls `cleanup_all()` and exits `130`.
-- **`cleanup.rs` registry** ([`cleanup.rs`](../../../../../src/rs/vertebra-core/src/cleanup.rs)[^src-vertebra-core-src-cleanup-rs]): async-signal-safe fixed-size static table (`MAX_OWNED_SEGMENTS = 256`) exposing `register_owned`, `unregister_owned`, `cleanup_all`, `install_signal_cleanup`, `defer_signal_cleanup`, and `reap_dead_owner_segments`.
+- **`cleanup.rs` registry** ([`cleanup.rs`](../../../../../crates/vertebra-core/src/cleanup.rs)[^src-vertebra-core-src-cleanup-rs]): async-signal-safe fixed-size static table (`MAX_OWNED_SEGMENTS = 256`) exposing `register_owned`, `unregister_owned`, `cleanup_all`, `install_signal_cleanup`, `defer_signal_cleanup`, and `reap_dead_owner_segments`.
 
 See [SHM gotchas](../../gotchas/shm-and-cross-platform-ipc.md) for leftover-segment cleanup in tests.
 
 Provenance sources: [^src-vertebra-http-src-main-rs], [^src-vertebra-core-src-channel-rs].
 
-[^src-vertebra-http-src-workers-factory-rs]: `src/rs/vertebra-http/src/workers/factory.rs` — Rust implementation module (src/rs/vertebra-http/src/workers/factory.rs).
-[^src-vertebra-http-src-workers-supervisor-rs]: `src/rs/vertebra-http/src/workers/supervisor.rs` — Rust implementation module (src/rs/vertebra-http/src/workers/supervisor.rs).
-[^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
-[^src-vertebra-http-src-dispatcher-shm-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs` — Rust implementation module (src/rs/vertebra-http/src/dispatcher/shm.rs).
-[^src-vertebra-core-src-process-rs]: `src/rs/vertebra-core/src/process.rs` — Rust implementation module (src/rs/vertebra-core/src/process.rs).
-[^src-vertebra-core-src-cleanup-rs]: `src/rs/vertebra-core/src/cleanup.rs` — Rust implementation module (src/rs/vertebra-core/src/cleanup.rs).
-[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-vertebra-core-src-channel-rs]: `src/rs/vertebra-core/src/channel/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/channel/mod.rs).
+[^src-vertebra-http-src-workers-factory-rs]: `crates/vertebra-http/src/workers/factory.rs` — Rust implementation module (crates/vertebra-http/src/workers/factory.rs).
+[^src-vertebra-http-src-workers-supervisor-rs]: `crates/vertebra-http/src/workers/supervisor.rs` — Rust implementation module (crates/vertebra-http/src/workers/supervisor.rs).
+[^src-vertebra-http-src-main-rs]: `crates/vertebra-http/src/main.rs` — Rust implementation module (crates/vertebra-http/src/main.rs).
+[^src-vertebra-http-src-dispatcher-shm-rs]: `crates/vertebra-http/src/dispatcher/shm.rs` — Rust implementation module (crates/vertebra-http/src/dispatcher/shm.rs).
+[^src-vertebra-core-src-process-rs]: `crates/vertebra-core/src/process.rs` — Rust implementation module (crates/vertebra-core/src/process.rs).
+[^src-vertebra-core-src-cleanup-rs]: `crates/vertebra-core/src/cleanup.rs` — Rust implementation module (crates/vertebra-core/src/cleanup.rs).
+[^src-vertebra-core-src-transport-ring-pair-rs]: `crates/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs).
+[^src-vertebra-core-src-channel-rs]: `crates/vertebra-core/src/channel/mod.rs` — Rust implementation module (crates/vertebra-core/src/channel/mod.rs).

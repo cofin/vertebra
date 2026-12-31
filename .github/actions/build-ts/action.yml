@@ -25,13 +25,13 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.bun/install/cache
-        key: bun-${{ runner.os }}-${{ hashFiles('src/ts/vertebra-client/bun.lock') }}
+        key: bun-${{ runner.os }}-${{ hashFiles('js/vertebra-client/bun.lock') }}
         restore-keys: |
           bun-${{ runner.os }}-
 
     - name: Install and optionally build TypeScript client
       shell: bash
-      working-directory: src/ts/vertebra-client
+      working-directory: js/vertebra-client
       env:
         RUN_BUILD: ${{ inputs.build }}
       run: |
@@ -46,8 +46,8 @@ runs:
       with:
         name: ${{ inputs.artifact-name }}
         path: |
-          src/py/vertebra/server/_js/bundle/
-          src/ts/vertebra-client/dist/
+          python/vertebra/server/_js/bundle/
+          js/vertebra-client/dist/
         retention-days: ${{ fromJSON(inputs.retention-days) }}
         compression-level: 6
         if-no-files-found: error

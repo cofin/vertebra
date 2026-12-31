@@ -1,6 +1,6 @@
 ---
 name: http-ingress-specialist
-description: Implements and remediates HTTP ingress pipelines, protocol framing, body limits, connection lifecycles, and realtime transports in src/rs/vertebra-http.
+description: Implements and remediates HTTP ingress pipelines, protocol framing, body limits, connection lifecycles, and realtime transports in crates/vertebra-http.
 model: inherit
 mainAgent: false
 subagent: true
@@ -48,8 +48,8 @@ You are a write-enabled specialist executing fixes and implementations in `http-
 
 # Verification
 
-1. Run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression`.
-2. Run `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --no-default-features --features tls,compression`.
+1. Run `cargo test --manifest-path Cargo.toml -p vertebra-http --features tls,http3,compression`.
+2. Run `cargo check --manifest-path Cargo.toml -p vertebra-http --no-default-features --features tls,compression`.
 
 # Output Contract
 

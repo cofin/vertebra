@@ -51,7 +51,7 @@ Shared catalog: [`false-positive-suppressions.md`](../review-core/references/fal
 ## Focused Commands
 
 ```bash
-uv run --no-sync ruff check src/py/vertebra tools
-uv run --no-sync mypy src/py/vertebra tools/scripts tools/pgo tools/docs tools/benchmarks
-uv run --no-sync pytest src/py/tests/unit
+uv run --no-sync ruff check python/vertebra tools
+uv run --no-sync mypy python/vertebra tools/scripts tools/pgo tools/docs tools/benchmarks
+uv run --no-sync pytest tests/unit
 ```

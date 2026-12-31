@@ -4,6 +4,17 @@ All notable changes to Vertebra are documented on this page.
 
 ## Unreleased
 
+### Changed
+
+- Moved the repository to a flat layout: Rust crates in `crates/`, the Python package in `python/vertebra/`, tests in `tests/`, and `@vertebra/client` in `js/vertebra-client/`, with the Cargo workspace at the repository root. Published package names and import paths are unchanged. Builds that install from a Git checkout need the new `crates/vertebra-<name>` paths.
+- Standardized the README for every standalone database, cache, and storage package, covering the `vertebra-core` extras, adding `vertebra-server` later, and the Linux musl and Windows ARM64 wheels.
+- `make install` and `make upgrade` no longer build the native packages twice.
+- Each package now publishes to PyPI from its own `pypi-<package>` GitHub environment.
+
+### Fixed
+
+- Corrected the database guide on `autocommit=False` for BigQuery and Spanner and on MySQL statement batching, and the storage guide on offline verification of GCS, Azure, and OCI signed URLs.
+
 ## 0.14.0 (2026-12-30)
 
 ### Added

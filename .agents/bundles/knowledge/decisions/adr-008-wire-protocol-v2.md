@@ -18,19 +18,19 @@ verified:
   commit: c39a5785
 sources:
 - id: wire-node
-  resource: repo:src/rs/vertebra-core/src/transport/node.rs::TransportNode
+  resource: repo:crates/vertebra-core/src/transport/node.rs::TransportNode
   title: Request descriptor and method tags
 - id: wire-frame
-  resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+  resource: repo:crates/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
   title: Response encoding and overflow handling
 - id: wire-events
-  resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+  resource: repo:crates/vertebra-core/src/bridge/mod.rs::BatchBridge
   title: Embedded sinks and SHM discovery events
 - id: wire-submit
-  resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+  resource: repo:crates/vertebra-py/src/transport/submit.rs::submit_batch_raw
   title: Batch response handoff
 - id: wire-streams
-  resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+  resource: repo:crates/vertebra-py/src/transport/stream.rs::submit_stream_frame
   title: Stream delivery
 ---
 
@@ -71,8 +71,8 @@ Separate 20-byte `VRES` and 22-byte `VRSF` headers made flag handling depend on 
 
 Upgrade ingress and workers together. `init_transport(mode)` attaches to the transport selected at startup. `BatchBridge::init(max_workers)` propagates initialization errors. Embedded requests use owned buffers, avoiding the unused `BatchWriter` slab pool and its roughly 17 MiB startup allocation. The small ring is always polled and needs no `TIER_BIT_SMALL` activity bit [^wire-events][^wire-frame].
 
-[^wire-node]: `src/rs/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
-[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
-[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
-[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
-[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
+[^wire-node]: `crates/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
+[^wire-frame]: `crates/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^wire-events]: `crates/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
+[^wire-submit]: `crates/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^wire-streams]: `crates/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.

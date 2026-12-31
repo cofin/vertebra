@@ -49,91 +49,91 @@ verified:
   commit: 18baadcd
 sources:
 - id: mcp-sessions
-  resource: repo:src/py/vertebra/agent/mcp/sessions.py::MCPSessionStore
+  resource: repo:python/vertebra/agent/mcp/sessions.py::MCPSessionStore
   title: Per-process and CacheMCPSessionStore MCP session stores
 - id: mcp-tasks
-  resource: repo:src/py/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore
+  resource: repo:python/vertebra/agent/mcp/tasks.py::CacheMCPTaskStore
   title: SyncCacheStore-backed distributed MCP task store
 - id: mcp-tasks-handlers
-  resource: repo:src/py/vertebra/agent/mcp/_core/streams.py::TaskHandlers
+  resource: repo:python/vertebra/agent/mcp/_core/streams.py::TaskHandlers
   title: MCP Tasks RPC handlers, flat 2025-11-25 Task mapping, and tasks/result wait
 - id: mcp-lifecycle
-  resource: repo:src/py/vertebra/agent/mcp/_core/lifecycle.py::LifecycleHandlers
+  resource: repo:python/vertebra/agent/mcp/_core/lifecycle.py::LifecycleHandlers
   title: MCP capability negotiation, tasks advertisement, and version gating
 - id: mcp-tools-core
-  resource: repo:src/py/vertebra/agent/mcp/_core/tools.py::ToolHandlers
+  resource: repo:python/vertebra/agent/mcp/_core/tools.py::ToolHandlers
   title: MCP tools/list execution.taskSupport and tools/call params.task handling
 - id: mcp-models
-  resource: repo:src/py/vertebra/agent/mcp/models.py::SESSION_ONLY_METHODS
+  resource: repo:python/vertebra/agent/mcp/models.py::SESSION_ONLY_METHODS
   title: MCPConfig.session_task_dialect and session-only RPC method list
 - id: mcp-client-http
-  resource: repo:src/py/vertebra/agent/mcp/client/http.py::MCPStreamableHttpClient
+  resource: repo:python/vertebra/agent/mcp/client/http.py::MCPStreamableHttpClient
   title: MCP Streamable HTTP client with long-read tasks/result and pollInterval handling
 - id: mcp-stdio-bridge
-  resource: repo:src/py/vertebra/agent/mcp/stdio_bridge.py::PooledBridgeTransport
+  resource: repo:python/vertebra/agent/mcp/stdio_bridge.py::PooledBridgeTransport
   title: MCP stdio-to-HTTP relay with long-read tasks/result client routing
 - id: mcp-sse
-  resource: repo:src/py/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
+  resource: repo:python/vertebra/agent/core/sse_cache.py::CacheSseStreamBroker
   title: SSE replay broker with per-frame SyncCacheStore slots and shared-log polling
 - id: a2a-task-cache
-  resource: repo:src/py/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore
+  resource: repo:python/vertebra/agent/a2a/tasks.py::CacheA2ATaskStore
   title: SyncCacheStore-backed A2A task store
 - id: a2a-push
-  resource: repo:src/py/vertebra/agent/a2a/push.py::PushNotificationDispatcher
+  resource: repo:python/vertebra/agent/a2a/push.py::PushNotificationDispatcher
   title: Background A2A webhook dispatcher
 - id: mcp-ts-client
-  resource: repo:src/ts/vertebra-client/src/agent/mcp.ts::MCPClient
+  resource: repo:js/vertebra-client/src/agent/mcp.ts::MCPClient
   title: TypeScript MCP client and explicit session negotiation
 - id: mcp-identity
-  resource: repo:src/py/vertebra/agent/core/identity.py::MtlsIdentitySource
+  resource: repo:python/vertebra/agent/core/identity.py::MtlsIdentitySource
   title: Immediate peer checks for trusted proxy mTLS identity
 - id: identity-sources
-  resource: repo:src/py/vertebra/agent/core/identity.py::TokenInfoIdentitySource
+  resource: repo:python/vertebra/agent/core/identity.py::TokenInfoIdentitySource
   title: Opaque OAuth 2.0 Bearer identity source backed by TokenInfoVerifier
 - id: composite-identity
-  resource: repo:src/py/vertebra/agent/core/identity.py::CompositeIdentitySource
+  resource: repo:python/vertebra/agent/core/identity.py::CompositeIdentitySource
   title: Ordered multi-source identity resolver returning the first authenticated caller
 - id: request-path-audience
-  resource: repo:src/py/vertebra/framework/security/config.py::RequestPathAudience
+  resource: repo:python/vertebra/framework/security/config.py::RequestPathAudience
   title: Strict HTTPS origin plus raw_path audience resolver
 - id: mcp-routes
-  resource: repo:src/py/vertebra/agent/mcp/routes.py::MCPHttpHandler
+  resource: repo:python/vertebra/agent/mcp/routes.py::MCPHttpHandler
   title: MCP native, ASGI, and WSGI raw_path forwarding
 - id: a2a-routes
-  resource: repo:src/py/vertebra/agent/a2a/routes.py::A2AHttpHandler
+  resource: repo:python/vertebra/agent/a2a/routes.py::A2AHttpHandler
   title: A2A scope raw_path extraction and identity forwarding
 - id: litestar-agent
-  resource: repo:src/py/vertebra/extensions/litestar/agent.py::_scope_with_path
+  resource: repo:python/vertebra/extensions/litestar/agent.py::_scope_with_path
   title: Litestar request scope path fallback for MCP and A2A mounts
 - id: agent-plugin
-  resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin.mount_native
+  resource: repo:python/vertebra/agent/plugin.py::AgentPlugin.mount_native
   title: Header-only native context construction without peer socket address
 - id: mcp-mrtr
-  resource: repo:src/py/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
+  resource: repo:python/vertebra/agent/mcp/mrtr.py::CacheMRTRStore
   title: SyncCacheStore- and AsyncCacheStore-backed MRTR continuation store
 - id: mcp-skills
-  resource: repo:src/py/vertebra/agent/mcp/skills.py::export_skill_zips
+  resource: repo:python/vertebra/agent/mcp/skills.py::export_skill_zips
   title: MCP skill wire metadata, exclude_skills filtering, and bounded zip archive exporter
 - id: a2a-config
-  resource: repo:src/py/vertebra/agent/a2a/config.py::A2AConfig
+  resource: repo:python/vertebra/agent/a2a/config.py::A2AConfig
   title: A2A configuration including enable_rest REST binding toggle
 - id: acp-http-routes
-  resource: repo:src/py/vertebra/agent/acp/routes.py::ACPMount
+  resource: repo:python/vertebra/agent/acp/routes.py::ACPMount
   title: Opt-in ACP Streamable HTTP profile and cache_url-backed shared sessions
 - id: mcp-oauth-proxy
-  resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy
+  resource: repo:python/vertebra/agent/mcp/oauth_proxy/proxy.py::OAuthProxy
   title: OAuthProxy memory or cache persistence and optional oauth extra for PyJWT signing
 - id: gemini-live-bridge
-  resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
+  resource: repo:python/vertebra/agent/live/gemini.py::GeminiLiveBridge
   title: GeminiLiveBridge optional acp websockets extra requirement
 - id: mcp-core-service
-  resource: repo:src/py/vertebra/agent/mcp/service.py::MCPCore
+  resource: repo:python/vertebra/agent/mcp/service.py::MCPCore
   title: MCPCore stream broker selection and continuation wiring
 - id: cache-object-store
-  resource: repo:src/py/vertebra/cache/backends.py
+  resource: repo:python/vertebra/cache/backends.py
   title: Atomic object-store conditional create via if_not_exists and if_match
 - id: mcp-tokeninfo-verifier
-  resource: repo:src/py/vertebra/agent/mcp/oauth_proxy/verifiers.py::TokenInfoVerifier
+  resource: repo:python/vertebra/agent/mcp/oauth_proxy/verifiers.py::TokenInfoVerifier
   title: Opaque OAuth 2.0 /tokeninfo and Bearer /userinfo verifier
 ---
 

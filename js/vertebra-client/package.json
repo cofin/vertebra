@@ -1,0 +1,171 @@
+{
+  "name": "@vertebra/client",
+  "version": "0.14.0",
+  "description": "HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./csrf": {
+      "types": "./dist/csrf.d.ts",
+      "import": "./dist/csrf.js"
+    },
+    "./vite": {
+      "types": "./dist/vite/index.d.ts",
+      "import": "./dist/vite/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react/index.js"
+    },
+    "./vue": {
+      "types": "./dist/vue/index.d.ts",
+      "import": "./dist/vue/index.js"
+    },
+    "./svelte": {
+      "types": "./dist/svelte/index.d.ts",
+      "import": "./dist/svelte/index.js"
+    },
+    "./angular": {
+      "types": "./dist/angular/index.d.ts",
+      "import": "./dist/angular/index.js"
+    },
+    "./htmx": {
+      "types": "./dist/htmx/index.d.ts",
+      "import": "./dist/htmx/index.js"
+    },
+    "./store": {
+      "types": "./dist/store/index.d.ts",
+      "import": "./dist/store/index.js"
+    },
+    "./hmr": {
+      "types": "./dist/hmr/index.d.ts",
+      "import": "./dist/hmr/index.js"
+    },
+    "./sse": {
+      "types": "./dist/sse.d.ts",
+      "import": "./dist/sse.js"
+    },
+    "./websocket": {
+      "types": "./dist/websocket.d.ts",
+      "import": "./dist/websocket.js"
+    },
+    "./wasm": {
+      "types": "./dist/wasm.d.ts",
+      "import": "./dist/wasm.js"
+    },
+    "./arrow": {
+      "types": "./dist/arrow.d.ts",
+      "import": "./dist/arrow.js"
+    },
+    "./live": {
+      "types": "./dist/live/index.d.ts",
+      "import": "./dist/live/index.js"
+    },
+    "./apex": {
+      "types": "./dist/apex/index.d.ts",
+      "import": "./dist/apex/index.js"
+    },
+    "./telemetry": {
+      "types": "./dist/telemetry.d.ts",
+      "import": "./dist/telemetry.js"
+    },
+    "./router": {
+      "types": "./dist/router.d.ts",
+      "import": "./dist/router.js"
+    },
+    "./webmcp": {
+      "types": "./dist/webmcp.d.ts",
+      "import": "./dist/webmcp.js"
+    },
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "import": "./dist/agent/index.js"
+    },
+    "./agent/mcp": {
+      "types": "./dist/agent/mcp.d.ts",
+      "import": "./dist/agent/mcp.js"
+    },
+    "./agent/a2a": {
+      "types": "./dist/agent/a2a.d.ts",
+      "import": "./dist/agent/a2a.js"
+    },
+    "./agent/a2ui": {
+      "types": "./dist/agent/a2ui.d.ts",
+      "import": "./dist/agent/a2ui.js"
+    },
+    "./agent/stream": {
+      "types": "./dist/agent/stream.d.ts",
+      "import": "./dist/agent/stream.js"
+    },
+    "./agent/workflow": {
+      "types": "./dist/agent/workflow.d.ts",
+      "import": "./dist/agent/workflow.js"
+    },
+    "./agent/acp": {
+      "types": "./dist/agent/acp.d.ts",
+      "import": "./dist/agent/acp.js"
+    }
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup && tsc --emitDeclarationOnly --rootDir src && bun scripts/sync-bundle.mjs",
+    "dev": "tsup --watch",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write --unsafe .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "vue": "^3.5.0",
+    "svelte": "^5.0.0",
+    "@angular/core": "^22.0.0",
+    "vite": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    },
+    "svelte": {
+      "optional": true
+    },
+    "@angular/core": {
+      "optional": true
+    },
+    "vite": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@angular/core": "^22.3.4",
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "svelte": "^5.64.0",
+    "tsup": "^9.0.0",
+    "typescript": "^7.1.2",
+    "valibot": "^1.6.0",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2",
+    "vue": "^3.5.48",
+    "zod": "^4.6.7"
+  }
+}

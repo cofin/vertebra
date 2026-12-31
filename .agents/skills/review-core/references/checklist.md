@@ -32,11 +32,11 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **HTTP-09**: Compression skips already-compressed types, tiny bodies, `q=0` encodings, and SSE unless flushed per event. Verify: `compression.rs`.
 - **HTTP-10**: Route normalization and FNV-1a handler ids stay identical between `vertebra-core/src/router.rs` and `vertebra/framework/routing/router.py`; matchit 0.9 `{name}`/`{*rest}` syntax via `normalize_typed_path`. Verify: paired tests on both sides.
 - **HTTP-11**: SSE/WebSocket/pubsub: per-subscriber buffers bounded, slow consumers evicted or dropped by policy, heartbeats configured, graceful shutdown drains. Verify: `sse.rs`, `ws_mount.rs`, and `pubsub.rs`.
-- **HTTP-12**: Feature-gated modules compile alone and together (`tls`, `compression`, `http3`). Verify: `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --no-default-features --features <f>`.
+- **HTTP-12**: Feature-gated modules compile alone and together (`tls`, `compression`, `http3`). Verify: `cargo check --manifest-path Cargo.toml -p vertebra-http --no-default-features --features <f>`.
 
 ## FFI: PyO3 bridge
 
-- **FFI-01**: Every `#[pymodule]` declares `gil_used = false`. Verify: `rg '#\[pymodule' src/rs`.
+- **FFI-01**: Every `#[pymodule]` declares `gil_used = false`. Verify: `rg '#\[pymodule' crates`.
 - **FFI-02**: Blocking waits, bulk copies, file I/O, subprocess waits, Oxc builds, and QuickJS renders run inside `py.detach(...)`. Verify: `get_batch`, `submit_*`, `Bundler::build`, `SsrPool::render`, and RSGI file I/O.
 - **FFI-03**: No `Python<'_>`, `Bound`, or borrowed Python data crosses into a `py.detach` closure; no `unsafe impl Send/Sync` added to bypass that. Verify: closures and `unsafe impl`.
 - **FFI-04**: Zero-copy views (`PyBuffer`, `body_view`, memoryviews over SHM) never outlive the slot or owner; views over released slots are invalidated or copied. Verify: `request.rs`, `transport.rs`, `lib.rs`, and `wsgi/input.rs`.
@@ -44,8 +44,8 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **FFI-06**: No `unwrap`/`expect` on caller-controlled data in `#[pyfunction]`/`#[pymethods]`; errors map to typed `PyErr`. Verify: grep `unwrap()` in `vertebra-py/src`.
 - **FFI-07**: Long-lived `Py<T>` held in Rust structs have a defined drop path; `clone_ref` is deliberate; no reference leak in loops. Verify: `sys.getrefcount` assertions in tests.
 - **FFI-08**: Hot attribute/key names use `intern!`; no per-call `PyString::new` inside per-request loops. Verify: `asgi/scope.rs`, `rsgi/scope.rs`, and `request.rs`.
-- **FFI-09**: Check PyO3 signatures and return types against `src/py/vertebra/{_vertebra,_testing}.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and all 14 `src/py/vertebra/db/adapters/<engine>/_native.pyi` stubs (16 companions declare `#[pymodule(name = "_native", gil_used = false)]` with unique Cargo `[lib] name = "_<pkg>"`). Run `make stubtest` for all 17 modules.
-- **FFI-10**: Embedding registers `_vertebra` via `append_to_inittab!(pymodule_init)` (`use _vertebra::pymodule_init`) before Tokio/Python worker initialization. Verify: `src/rs/vertebra-http/src/main.rs`.
+- **FFI-09**: Check PyO3 signatures and return types against `python/vertebra/{_vertebra,_testing}.pyi`, `python/vertebra/{build,storage}/_native.pyi`, and all 14 `python/vertebra/db/adapters/<engine>/_native.pyi` stubs (16 companions declare `#[pymodule(name = "_native", gil_used = false)]` with unique Cargo `[lib] name = "_<pkg>"`). Run `make stubtest` for all 17 modules.
+- **FFI-10**: Embedding registers `_vertebra` via `append_to_inittab!(pymodule_init)` (`use _vertebra::pymodule_init`) before Tokio/Python worker initialization. Verify: `crates/vertebra-http/src/main.rs`.
 
 ## PY: Python framework and server
 
@@ -53,21 +53,21 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **PY-02**: Zero inline `#` comments in `.py`; intent lives in Google-style docstrings. Verify: `tokenize` COMMENT tokens in changed files (shebang/encoding excluded).
 - **PY-03**: Use PEP 695 generics, PEP 604 unions and PEP 585 containers. Keep `typing_extensions` imports under `TYPE_CHECKING`. Quote `"TypeForm[T]"` for PEP 747 on supported interpreters. Run `uv run --no-sync mypy`.
 - **PY-04**: Use frozen msgspec structs for immutable values. `BaseStruct` and `FrozenBaseStruct` default to `gc=True`. Reserve `gc=False` for audited, immutable records with acyclic primitive fields. Use `array_like=True` only for internal binary frames and `cache_hash=True` only on hashable keys.
-- **PY-05**: JSON encode/decode goes through `vertebra.utils.serializers` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `format_json`, `decode_json`); no direct `msgspec.json.*`, `json.dumps/loads` elsewhere. Verify: `rg 'msgspec\.json\.|json\.(dumps|loads)' src/py/vertebra`.
+- **PY-05**: JSON encode/decode goes through `vertebra.utils.serializers` (`encode_json`, `encode_json_bytes`, `encode_json_into`, `format_json`, `decode_json`); no direct `msgspec.json.*`, `json.dumps/loads` elsewhere. Verify: `rg 'msgspec\.json\.|json\.(dumps|loads)' python/vertebra`.
 - **PY-06**: Package `__init__.py` files use PEP 562 lazy `__getattr__`; no eager submodule imports; `__all__` and `TYPE_CHECKING` imports list every lazy export. Verify: `uv run python -X importtime -c "import vertebra"`.
 - **PY-07**: Canonical domain names; no brand-prefixed or implementation-leaking names, aliases, re-export shims, or compatibility wrappers. Verify: module naming inspection.
-- **PY-08**: Imports at module top level; always import typing, struct bases, sentinels, and exceptions from the public `vertebra.typing` shim (never `vertebra._typing` outside `src/py/vertebra/typing.py`); optional/dynamic module imports must route through cached `vertebra.utils.module_loader` (`import_optional`, `ensure_module`, `import_app`, `import_string`) rather than raw `importlib.import_module`; no function-scoped imports. Verify: `make lint-all` (Ruff `TID251`, `PLC0415`) and AST inspection.
+- **PY-08**: Imports at module top level; always import typing, struct bases, sentinels, and exceptions from the public `vertebra.typing` shim (never `vertebra._typing` outside `python/vertebra/typing.py`); optional/dynamic module imports must route through cached `vertebra.utils.module_loader` (`import_optional`, `ensure_module`, `import_app`, `import_string`) rather than raw `importlib.import_module`; no function-scoped imports. Verify: `make lint-all` (Ruff `TID251`, `PLC0415`) and AST inspection.
 - **PY-09**: Class order: `__slots__`/class attributes -> `__init__` -> properties -> public -> private; single-class helpers are private methods; loose functions that belong to a domain class become static/class methods. Verify: class inspection.
 - **PY-10**: Hot path: no `inspect.signature` per request, one loop wake per batch, no per-request `asyncio.create_task` unless the direct-drive path cannot apply. Verify: `_dispatch.py` and `_asgi/_runner.py`.
 - **PY-11**: Async code never blocks the loop (file/network/subprocess via `vertebra.utils.concurrency.run_sync` or native `asyncio` offload); worker shutdown cancels and awaits tasks. Verify: `server/worker.py` shutdown paths.
 - **PY-12**: Public API changes update `__all__`, `.pyi` stubs, and knowledge `domains/` chapters in the same change. Verify: exports diff.
 - **PY-13**: Boundary-only validation: validate only at untrusted boundaries (public API arguments, wire/protocol decode, FFI, optional imports, host-framework objects); never add redundant `isinstance`, `hasattr`, `getattr`-with-default, `callable`, or `inspect.isawaitable` re-checks on values produced by Vertebra code or declared in its stubs. Verify: `make lint-all` (Pyright `reportUnnecessary*`, Mypy `warn_unreachable` and `redundant-expr`) and diff inspection.
 - **PY-14**: No swallowed errors: avoid blind `except Exception` or `contextlib.suppress(Exception)` around Vertebra code; narrow catches to concrete failure types, and where a boundary or cancellation-safe cleanup must catch broadly, log with traceback context or re-raise. Verify: `make lint-all` (Ruff `BLE001`, `S110`, `S112`) and diff inspection.
-- **PY-15**: Compact CLI surface: new capabilities extend existing top-level `vtb` commands (`run`, `dev`, `build`, `doctor`, `routes`, `schema`, `shell`, `convert`) via flags before adding new commands; no single-command Click subgroups; no framework-named top-level groups (host frameworks integrate via `VertebraEnv` and `VertebraExtensionGroup`); no nesting beyond `vtb <group> <cmd>` unless a cohesive resource requires three or more operations. Verify: structural CLI tree test in `src/py/tests/unit/cli/test_cli.py` and diff inspection.
+- **PY-15**: Compact CLI surface: new capabilities extend existing top-level `vtb` commands (`run`, `dev`, `build`, `doctor`, `routes`, `schema`, `shell`, `convert`) via flags before adding new commands; no single-command Click subgroups; no framework-named top-level groups (host frameworks integrate via `VertebraEnv` and `VertebraExtensionGroup`); no nesting beyond `vtb <group> <cmd>` unless a cohesive resource requires three or more operations. Verify: structural CLI tree test in `tests/unit/cli/test_cli.py` and diff inspection.
 
 ## TS: TypeScript client and bundler
 
-- **TS-01**: Root `index.ts` exports only canonical domain symbols; framework adapters only via `package.json` `exports` subpaths. Verify: `src/ts/vertebra-client/src/index.ts` exports.
+- **TS-01**: Root `index.ts` exports only canonical domain symbols; framework adapters only via `package.json` `exports` subpaths. Verify: `js/vertebra-client/src/index.ts` exports.
 - **TS-02**: Core has zero runtime dependencies; framework libraries are optional `peerDependencies`. Verify: `package.json` dependencies.
 - **TS-03**: `strict` + `noUncheckedIndexedAccess` hold; no `any`, `as unknown as`, or non-null assertions on network data. Verify: `bun run build` and `tsc --noEmit`.
 - **TS-04**: Route contract changes update `RouteResponse`/client types and Python codegen (`_typescript.py`, `zod.py`, `_manifest.py`) together, with tests on both sides. Verify: paired test runs.
@@ -78,7 +78,7 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 
 ## PERF: Performance
 
-- **PERF-01**: A change on a hot path (rings, dispatch, batching, codec, router, `_dispatch.py`, `_fastpath_core.py`, `_asgi/_runner.py`) includes before/after numbers from `cargo bench --manifest-path src/rs/Cargo.toml -- --save-baseline`/`--baseline` or `make bench` + `make bench-diff` on the same machine. Verify: Criterion benchmark logs.
+- **PERF-01**: A change on a hot path (rings, dispatch, batching, codec, router, `_dispatch.py`, `_fastpath_core.py`, `_asgi/_runner.py`) includes before/after numbers from `cargo bench --manifest-path Cargo.toml -- --save-baseline`/`--baseline` or `make bench` + `make bench-diff` on the same machine. Verify: Criterion benchmark logs.
 - **PERF-02**: No new per-request heap allocation (`Vec`, `String`, `Box`, `format!`, Python list/dict churn) where a pool, arena, or reusable buffer exists. Verify: allocations on request loop.
 - **PERF-03**: No added cross-thread wakeup or lock acquisition per request; batch granularity preserved. Verify: futex calls and lock traces.
 - **PERF-04**: No added copy across SHM or FFI (`try_send_with`, `try_recv_with`, `body_view` remain zero-copy). Verify: slice slicing and view lifetimes.
@@ -86,20 +86,20 @@ Shared checklist with stable IDs across all 8 review domains. Every rule require
 - **PERF-06**: Benchmark-only packages stay in `[dependency-groups].bench` (or `[dependency-groups].postgres-bench` for PostgreSQL reference comparators); every `make bench*` passes `--group bench` (and `make postgres-bench*` passes `--group postgres-bench`). Verify: `pyproject.toml` dependency groups.
 - **PERF-07**: Free-threaded mode: changes to dispatch, locks, or shared state are checked with `make bench-ft` or reasoned explicitly for 3.14t contention. Verify: `make bench-ft` execution.
 - **PERF-08**: Benchmarks are valid: warmup, fixed iterations or duration, results recorded with machine/commit metadata under `tools/benchmarks/results/`, no cross-machine comparisons. Verify: benchmark results schema.
-- **PERF-09**: Check `[profile.release]` in `src/rs/Cargo.toml` for `lto = true`, `codegen-units = 1`, `opt-level = 3` and `panic = "unwind"`. Verify PGO tooling when changing release builds.
+- **PERF-09**: Check `[profile.release]` in `Cargo.toml` for `lto = true`, `codegen-units = 1`, `opt-level = 3` and `panic = "unwind"`. Verify PGO tooling when changing release builds.
 
 ## TEST: Tests
 
 - **TEST-01**: New behavior or a defect fix has a test that fails without the change; red/green evidence is recorded in the task notes. Verify: test failure on unpatched baseline.
-- **TEST-02**: Tests live in the canonical module for the unit (`src/py/tests/unit/<pkg>/test_<module>.py`, `src/rs/<crate>/tests/*.rs`, `src/ts/vertebra-client/tests/*.test.ts`, `src/ts/vertebra-client/tests/agent/*.test.ts`); no `test_*_fix.py`, `*remediation*`, `*audit*`, or stage-numbered files. Verify: test file path inspection.
+- **TEST-02**: Tests live in the canonical module for the unit (`tests/unit/<pkg>/test_<module>.py`, `crates/<crate>/tests/*.rs`, `js/vertebra-client/tests/*.test.ts`, `js/vertebra-client/tests/agent/*.test.ts`); no `test_*_fix.py`, `*remediation*`, `*audit*`, or stage-numbered files. Verify: test file path inspection.
 - **TEST-03**: Assertions target observable behavior and named fields; no mock-echo assertions; `is not None`/`hasattr`/import-only assertions are never the sole check. Verify: assertion AST scan.
 - **TEST-04**: Concurrency tests use real threads/processes, cross ring wrap-around and full/empty boundaries, and synchronize with barriers/channels, never sleeps. Verify: grep `sleep` in concurrency tests.
 - **TEST-05**: Negative paths covered: timeouts, full rings, oversized payloads, malformed frames, disconnects, shutdown during work. Verify: error-path unit tests.
 - **TEST-06**: SHM tests use unique names and clean up, and pass under default parallel `cargo test` threads. Verify: `cargo test` parallel execution.
-- **TEST-07**: Async Python tests run directly via the built-in `asyncio.Runner` hook in `src/py/tests/conftest.py` (no `pytest-asyncio` or `anyio` pytest plugin). Verify: `rg 'pytest\.mark\.(asyncio|anyio)' src/py/tests`.
+- **TEST-07**: Async Python tests run directly via the built-in `asyncio.Runner` hook in `tests/conftest.py` (no `pytest-asyncio` or `anyio` pytest plugin). Verify: `rg 'pytest\.mark\.(asyncio|anyio)' tests`.
 - **TEST-08**: `#[cfg]`, `#[ignore]`, and `skipif` gates state a reason and never skip every assertion on a CI platform. Verify: test filter scan.
 - **TEST-09**: No weakened assertions or deleted tests without an affected-coverage comparison. Verify: git diff on test files.
-- **TEST-10**: Free-threaded behavior covered where relevant (`test_freethreaded_gil.py`: `sys._is_gil_enabled()` stays `False` after importing the extensions). Verify: `uv run python -X gil=0 -m pytest src/py/tests/unit/test_freethreaded_gil.py`.
+- **TEST-10**: Free-threaded behavior covered where relevant (`test_freethreaded_gil.py`: `sys._is_gil_enabled()` stays `False` after importing the extensions). Verify: `uv run python -X gil=0 -m pytest tests/unit/test_freethreaded_gil.py`.
 - **TEST-11**: Tests do not pin incidental configuration (ports, private helper names, prompt phrases) without an operational contract. Verify: test inspection.
 
 ## DOC: Docs and OKF

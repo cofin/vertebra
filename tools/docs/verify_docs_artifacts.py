@@ -146,10 +146,8 @@ def verify_site_artifacts(
     if not default_ts_doc.is_dir():
         default_ts_doc = Path("docs/reference/typescript-client.md")
     resolved_ts_doc = ts_doc_path if ts_doc_path is not None else default_ts_doc
-    resolved_pkg_json = (
-        package_json_path if package_json_path is not None else Path("src/ts/vertebra-client/package.json")
-    )
-    resolved_index_ts = index_ts_path if index_ts_path is not None else Path("src/ts/vertebra-client/src/index.ts")
+    resolved_pkg_json = package_json_path if package_json_path is not None else Path("js/vertebra-client/package.json")
+    resolved_index_ts = index_ts_path if index_ts_path is not None else Path("js/vertebra-client/src/index.ts")
     if resolved_ts_doc.exists() and resolved_pkg_json.is_file() and resolved_index_ts.is_file():
         violations.extend(
             verify_typescript_exports(
@@ -301,7 +299,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _extract_typescript_exports(index_ts_path: Path) -> list[str]:
-    """Extract exported symbol names from src/ts/vertebra-client/src/index.ts and star-reexported siblings."""
+    """Extract exported symbol names from js/vertebra-client/src/index.ts and star-reexported siblings."""
     source = index_ts_path.read_text(encoding="utf-8")
     symbols: set[str] = set()
 

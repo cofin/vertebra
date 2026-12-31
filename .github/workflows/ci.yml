@@ -43,24 +43,25 @@ jobs:
           filters: |
             python:
               - 'conftest.py'
-              - 'src/py/**'
+              - 'python/**'
               - 'tools/**'
               - 'pyproject.toml'
               - 'uv.lock'
             rust:
-              - 'src/rs/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
             typescript:
-              - 'src/ts/**'
-              - 'biome.json'
+              - 'js/**'
             packaging:
-              - 'src/rs/Cargo.toml'
-              - 'src/rs/Cargo.lock'
-              - 'src/rs/vertebra-*/Cargo.toml'
-              - 'src/rs/vertebra-*/pyproject.toml'
-              - 'src/rs/vertebra-*/**'
-              - '!src/rs/vertebra-test-support/**'
-              - 'src/py/vertebra/build/packaging/**'
-              - 'src/py/vertebra/cli/build.py'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/vertebra-*/Cargo.toml'
+              - 'crates/vertebra-*/pyproject.toml'
+              - 'crates/vertebra-*/**'
+              - '!crates/vertebra-test-support/**'
+              - 'python/vertebra/build/packaging/**'
+              - 'python/vertebra/cli/build.py'
               - 'tools/scripts/*wheel*.py'
               - 'tools/scripts/build_server_binary.py'
               - 'tools/scripts/build_ci_wheels.py'
@@ -69,83 +70,82 @@ jobs:
               - 'Makefile'
             metadata:
               - 'README.md'
-              - 'src/rs/vertebra-*/README.md'
+              - 'crates/vertebra-*/README.md'
               - 'pyproject.toml'
-              - 'src/rs/vertebra-*/pyproject.toml'
+              - 'crates/vertebra-*/pyproject.toml'
               - 'tools/scripts/check_package_metadata.py'
             docs:
               - 'docs/**'
               - 'zensical.toml'
               - 'tools/docs/**'
               - '.github/workflows/docs.yml'
-              - 'src/py/vertebra/**'
-              - 'src/ts/vertebra-client/src/**'
+              - 'python/vertebra/**'
+              - 'js/vertebra-client/src/**'
               - 'pyproject.toml'
               - 'uv.lock'
             ci:
               - 'Makefile'
-              - 'biome.json'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
             db_core:
-              - 'src/py/vertebra/db/*.py'
-              - 'src/py/vertebra/db/cloud/**'
-              - 'src/py/vertebra/db/driver/**'
-              - 'src/py/vertebra/db/dbapi/**'
-              - 'src/py/vertebra/extensions/sqlspec/**'
-              - 'src/py/vertebra/extensions/alchemy/**'
-              - 'src/py/vertebra/extensions/sqlalchemy/**'
-              - 'src/py/vertebra/extensions/django/db/**'
+              - 'python/vertebra/db/*.py'
+              - 'python/vertebra/db/cloud/**'
+              - 'python/vertebra/db/driver/**'
+              - 'python/vertebra/db/dbapi/**'
+              - 'python/vertebra/extensions/sqlspec/**'
+              - 'python/vertebra/extensions/alchemy/**'
+              - 'python/vertebra/extensions/sqlalchemy/**'
+              - 'python/vertebra/extensions/django/db/**'
               - 'conftest.py'
-              - 'src/py/tests/_identifiers.py'
-              - 'src/py/tests/_support/**'
-              - 'src/py/tests/integration/conftest.py'
-              - 'src/py/tests/integration/conformance_gate.py'
-              - 'src/py/tests/integration/conformance_plugin.py'
-              - 'src/py/tests/integration/db/test_driver_conformance.py'
-              - 'src/rs/Cargo.toml'
-              - 'src/rs/Cargo.lock'
-              - 'src/rs/vertebra-core/**'
-              - 'src/rs/vertebra-db/**'
+              - 'tests/_identifiers.py'
+              - 'tests/_support/**'
+              - 'tests/integration/conftest.py'
+              - 'tests/integration/conformance_gate.py'
+              - 'tests/integration/conformance_plugin.py'
+              - 'tests/integration/db/test_driver_conformance.py'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/vertebra-core/**'
+              - 'crates/vertebra-db/**'
               - 'uv.lock'
             db_postgres:
-              - 'src/py/vertebra/db/adapters/postgres/**'
-              - 'src/rs/vertebra-postgres/**'
-              - 'src/py/vertebra/extensions/broker/**'
-              - 'src/py/tests/integration/db/test_postgres_*'
-              - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
+              - 'python/vertebra/db/adapters/postgres/**'
+              - 'crates/vertebra-postgres/**'
+              - 'python/vertebra/extensions/broker/**'
+              - 'tests/integration/db/test_postgres_*'
+              - 'tests/integration/extensions/test_multiprocess_pool_sharing.py'
             db_mysql:
-              - 'src/py/vertebra/db/adapters/mysql/**'
-              - 'src/rs/vertebra-mysql/**'
-              - 'src/py/vertebra/extensions/broker/**'
-              - 'src/py/tests/integration/db/test_mysql_native.py'
-              - 'src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py'
+              - 'python/vertebra/db/adapters/mysql/**'
+              - 'crates/vertebra-mysql/**'
+              - 'python/vertebra/extensions/broker/**'
+              - 'tests/integration/db/test_mysql_native.py'
+              - 'tests/integration/extensions/test_multiprocess_pool_sharing.py'
             db_mssql:
-              - 'src/py/vertebra/db/adapters/mssql/**'
-              - 'src/rs/vertebra-mssql/**'
-              - 'src/py/tests/integration/db/test_mssql_native.py'
-              - 'src/py/tests/integration/extensions/test_django_mssql_live.py'
+              - 'python/vertebra/db/adapters/mssql/**'
+              - 'crates/vertebra-mssql/**'
+              - 'tests/integration/db/test_mssql_native.py'
+              - 'tests/integration/extensions/test_django_mssql_live.py'
             db_oracle:
-              - 'src/py/vertebra/db/adapters/oracle/**'
-              - 'src/rs/vertebra-oracle/**'
-              - 'src/py/tests/integration/db/test_oracle_native.py'
+              - 'python/vertebra/db/adapters/oracle/**'
+              - 'crates/vertebra-oracle/**'
+              - 'tests/integration/db/test_oracle_native.py'
             db_redis_valkey:
-              - 'src/py/vertebra/db/adapters/redis/**'
-              - 'src/py/vertebra/db/adapters/valkey/**'
-              - 'src/py/vertebra/db/driver/resp*'
-              - 'src/rs/vertebra-resp/**'
-              - 'src/rs/vertebra-redis/**'
-              - 'src/rs/vertebra-valkey/**'
-              - 'src/py/tests/integration/agent/test_sse_hub_shared.py'
+              - 'python/vertebra/db/adapters/redis/**'
+              - 'python/vertebra/db/adapters/valkey/**'
+              - 'python/vertebra/db/driver/resp*'
+              - 'crates/vertebra-resp/**'
+              - 'crates/vertebra-redis/**'
+              - 'crates/vertebra-valkey/**'
+              - 'tests/integration/agent/test_sse_hub_shared.py'
             db_mongodb:
-              - 'src/py/vertebra/db/adapters/mongodb/**'
-              - 'src/rs/vertebra-mongodb/**'
+              - 'python/vertebra/db/adapters/mongodb/**'
+              - 'crates/vertebra-mongodb/**'
             db_duckdb_sqlite:
-              - 'src/py/vertebra/db/adapters/duckdb/**'
-              - 'src/py/vertebra/db/adapters/sqlite/**'
-              - 'src/rs/vertebra-duckdb/**'
-              - 'src/rs/vertebra-sqlite/**'
-              - 'src/py/tests/integration/db/test_duckdb_native.py'
+              - 'python/vertebra/db/adapters/duckdb/**'
+              - 'python/vertebra/db/adapters/sqlite/**'
+              - 'crates/vertebra-duckdb/**'
+              - 'crates/vertebra-sqlite/**'
+              - 'tests/integration/db/test_duckdb_native.py'
       - id: scope
         name: Resolve CI scope and per-engine shards
         env:
@@ -224,24 +224,6 @@ jobs:
         if: steps.filter.outputs.metadata == 'true' || steps.scope.outputs.run_full == 'true' || steps.filter.outputs.ci == 'true'
         run: python3 tools/scripts/check_package_metadata.py
 
-  lint-ts:
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    needs: [changes]
-    if: >-
-      needs.changes.outputs.run_full == 'true' ||
-      needs.changes.outputs.typescript == 'true' ||
-      needs.changes.outputs.ci == 'true'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/build-ts
-        with:
-          build: "false"
-      - name: Check TypeScript package
-        run: make lint-ts
-
   build-ts:
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -261,6 +243,12 @@ jobs:
         with:
           artifact-name: ts-bundle
           retention-days: "1"
+      - name: Check TypeScript package
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.ci == 'true'
+        run: make lint-ts
+      - name: Run TypeScript tests with coverage thresholds
+        if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.ci == 'true'
+        run: make ts-coverage
 
   lint-python:
     runs-on: ubuntu-latest
@@ -325,30 +313,6 @@ jobs:
       - name: Check Rust formatting and Clippy lints
         run: make lint-rs
 
-  test-typescript:
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    needs: [changes, lint-ts, build-ts]
-    if: >-
-      !cancelled() &&
-      needs.changes.result == 'success' &&
-      (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
-      needs.build-ts.result == 'success' &&
-      (needs.changes.outputs.run_full == 'true' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.ci == 'true')
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/build-ts
-        with:
-          build: "false"
-      - uses: actions/download-artifact@v8
-        with:
-          name: ts-bundle
-          path: src
-      - name: Run TypeScript tests with coverage thresholds
-        run: make ts-coverage
-
   build-docs:
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -383,12 +347,11 @@ jobs:
   build-native-canary:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [changes, build-ts, lint-ts]
+    needs: [changes, build-ts]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
       needs.build-ts.result == 'success' &&
-      (needs.lint-ts.result == 'success' || needs.lint-ts.result == 'skipped') &&
       (
         needs.changes.outputs.run_full == 'true' ||
         needs.changes.outputs.python == 'true' ||
@@ -410,7 +373,7 @@ jobs:
           path: |
             dist/wheels
             dist/sdist
-          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'src/py/vertebra/build/packaging/**', 'src/py/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
+          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'python/vertebra/build/packaging/**', 'python/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
@@ -433,14 +396,14 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
             --wheel-dir dist/wheels \
             --sdist-dir dist/sdist \
             --profile dev \
             --with-server
       - name: Verify native extension stubs (stubtest)
         run: |
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           make stubtest
       - name: Report sccache stats
         if: steps.wheels-cache.outputs.cache-hit != 'true' && vars.SCCACHE_BACKEND != ''
@@ -496,9 +459,9 @@ jobs:
       - name: Run Python 3.14 canary tests with sys.monitoring branch coverage
         run: |
           rm -f .coverage .coverage.* coverage.xml coverage.json
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit --cov --cov-report= --cov-fail-under=0 -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/unit --cov --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/server tests/integration/agent tests/integration/framework --cov --cov-append --cov-report= --cov-fail-under=0 -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/db tests/integration/extensions tests/integration/embeddings --cov --cov-append --cov-report= --cov-fail-under=0 -q
           for f in .coverage.*; do if [ -e "$f" ]; then uv run --no-sync coverage combine --append; break; fi; done
           uv run --no-sync coverage xml -i
           uv run --no-sync coverage json -i -o coverage.json
@@ -507,10 +470,10 @@ jobs:
             --python-json coverage.json \
             --min-line 85 \
             --min-branch 71 \
-            --strict-path src/py/vertebra/extensions/sqlspec/driver:90 \
-            --strict-path src/py/vertebra/extensions/sqlspec/native.py:90
+            --strict-path python/vertebra/extensions/sqlspec/driver:90 \
+            --strict-path python/vertebra/extensions/sqlspec/native.py:90
       - name: Run SQLSpec microbenchmark regression gate
-        run: PYTHONPATH="src/py:." uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
+        run: PYTHONPATH="python:." uv run --no-sync python -m tools.benchmarks.sqlspec_micro --check
       - name: Upload coverage
         uses: actions/upload-artifact@v7
         with:
@@ -552,7 +515,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist/wheels
-          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'src/rs/**/*.rs', 'src/rs/**/Cargo.toml', 'src/rs/**/pyproject.toml', 'src/rs/Cargo.lock', '!src/rs/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*', 'src/rs/rust-toolchain*') }}
+          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
@@ -575,13 +538,13 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
         run: |
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py build \
             --wheel-dir dist/wheels \
             --profile dev \
             --with-server
       - name: Verify native extension stubs (stubtest)
         run: |
-          PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
+          PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
           make stubtest
       - name: Upload built wheels
         uses: actions/upload-artifact@v7
@@ -629,9 +592,9 @@ jobs:
           package-manager-cache: false
       - name: Run Python tests
         run: |
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/unit -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/server src/py/tests/integration/agent src/py/tests/integration/framework -q
-          uv run --no-sync pytest -n auto --dist loadscope src/py/tests/integration/db src/py/tests/integration/extensions src/py/tests/integration/embeddings -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/unit -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/server tests/integration/agent tests/integration/framework -q
+          uv run --no-sync pytest -n auto --dist loadscope tests/integration/db tests/integration/extensions tests/integration/embeddings -q
 
   verify-wheels:
     runs-on: ubuntu-latest
@@ -661,7 +624,7 @@ jobs:
           wheel-artifact: "ci-wheels-3.14"
           sdist-artifact: "ci-sdists-3.14"
       - name: Verify prebuilt wheels, sdists, linkage, isolation, and vtb smoke
-        run: PYTHONPATH="src/py:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
+        run: PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py verify --wheel-dir dist/wheels --sdist-dir dist/sdist
       - name: Smoke test onefile executable with bundled bun and node
         run: |
           set -euo pipefail
@@ -669,7 +632,7 @@ jobs:
           uv venv --managed-python --python 3.14 "$RUNNER_TEMP/onefile-smoke-venv"
           smoke_py="$RUNNER_TEMP/onefile-smoke-venv/bin/python"
           smoke_vtb="$RUNNER_TEMP/onefile-smoke-venv/bin/vtb"
-          uv pip install --python "$smoke_py" --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist/wheels" vertebra-core vertebra-server
+          uv pip install --python "$smoke_py" --no-cache --no-index --no-deps --find-links "$GITHUB_WORKSPACE/dist/wheels" vertebra-core vertebra-server
           uv pip install --python "$smoke_py" --find-links "$GITHUB_WORKSPACE/dist/wheels" "vertebra-server[pack]==$version"
           app_dir="$RUNNER_TEMP/onefile-smoke-app"
           rm -rf "$app_dir"
@@ -748,7 +711,7 @@ jobs:
       - name: Restore and cache Rust llvm-cov target
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "src/rs -> target/llvm-cov-target"
+          workspaces: ". -> target/llvm-cov-target"
           shared-key: "vertebra-llvm-cov"
           cache-targets: true
           cache-bin: false
@@ -756,8 +719,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Drop incomplete bundled DuckDB source trees from llvm-cov cache
         run: |
-          if [ -d src/rs/target/llvm-cov-target ]; then
-            find src/rs/target/llvm-cov-target -maxdepth 3 -type d -name duckdb-sources -print0 | while IFS= read -r -d '' sources; do
+          if [ -d target/llvm-cov-target ]; then
+            find target/llvm-cov-target -maxdepth 3 -type d -name duckdb-sources -print0 | while IFS= read -r -d '' sources; do
               for tree in "$sources"/*/; do
                 [ -d "$tree" ] || continue
                 [ -f "$tree/.complete" ] || rm -rf "$tree"
@@ -774,7 +737,6 @@ jobs:
           save-venv: "false"
           sync-mode: "rust"
       - name: Check Windows target portability
-        working-directory: src/rs
         run: cargo check -p vertebra-core --target x86_64-pc-windows-msvc --no-default-features
       - name: Run Rust workspace tests with coverage and enforce crate thresholds
         run: make rs-coverage
@@ -787,11 +749,10 @@ jobs:
           PY_SITE="$("$PWD/.venv/bin/python" -c 'import os, site; print(os.pathsep.join(site.getsitepackages()))')"
           PY_LIB="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
           export PYTHONHOME="$PY_HOME"
-          export PYTHONPATH="$PWD/src/py:$PY_SITE"
+          export PYTHONPATH="$PWD/python:$PY_SITE"
           export LD_LIBRARY_PATH="${PY_LIB}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export PYO3_PYTHON="$PY_BIN"
-          export CARGO_TARGET_DIR="$PWD/src/rs/target/llvm-cov-target"
-          cd src/rs
+          export CARGO_TARGET_DIR="$PWD/target/llvm-cov-target"
           llvm_cov_env="$(cargo llvm-cov show-env --sh)"
           eval "$llvm_cov_env"
           export LLVM_PROFILE_FILE=/dev/null
@@ -840,7 +801,7 @@ jobs:
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: ${{ matrix.pg_version }}
-        run: uv run --no-sync pytest src/py/tests/integration/db/test_driver_conformance.py -v
+        run: uv run --no-sync pytest tests/integration/db/test_driver_conformance.py -v
       - name: Run live replication, feature, deadline, queue, and pool-sharing suites (PG19)
         if: matrix.pg_version == '19'
         env:
@@ -848,7 +809,7 @@ jobs:
           VERTEBRA_CONFORMANCE_POSTGRES_REQUIRE_ZERO_SKIPS: "1"
           VERTEBRA_CONFORMANCE_ENGINES: postgres
           VERTEBRA_CONFORMANCE_POSTGRES_VERSION: "19"
-        run: uv run --no-sync pytest src/py/tests/integration/db/test_postgres_replication_live.py src/py/tests/integration/db/test_postgres_native_features_live.py src/py/tests/integration/db/test_postgres_command_deadlines.py src/py/tests/integration/db/test_postgres_queue_live.py src/py/tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
+        run: uv run --no-sync pytest tests/integration/db/test_postgres_replication_live.py tests/integration/db/test_postgres_native_features_live.py tests/integration/db/test_postgres_command_deadlines.py tests/integration/db/test_postgres_queue_live.py tests/integration/extensions/test_multiprocess_pool_sharing.py -k "postgres or not docker" -v
       - name: Dump Docker diagnostics on failure
         if: failure()
         uses: $/.github/actions/dump-docker-diagnostics
@@ -934,11 +895,9 @@ jobs:
     if: always()
     needs:
       - changes
-      - lint-ts
       - build-ts
       - lint-python
       - lint-rust
-      - test-typescript
       - build-docs
       - build-native-canary
       - canary-python
@@ -981,7 +940,6 @@ jobs:
       - build-ts
       - build-native-canary
       - build-native-matrix
-      - test-typescript
       - canary-python
       - test-python-matrix
       - verify-wheels

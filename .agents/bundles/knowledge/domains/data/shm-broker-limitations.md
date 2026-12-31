@@ -36,67 +36,67 @@ verified:
   commit: 1b191388
 sources:
 - id: broker-engines
-  resource: repo:src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery
+  resource: repo:python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery
   title: Native engine capsule module discovery list
 - id: broker-host
-  resource: repo:src/py/vertebra/extensions/broker/host.py::BrokerHost
+  resource: repo:python/vertebra/extensions/broker/host.py::BrokerHost
   title: Owning-thread broker host and multi-URL primary/replica pool opening
 - id: broker-config
-  resource: repo:src/py/vertebra/extensions/broker/_config.py::BrokerConfig
+  resource: repo:python/vertebra/extensions/broker/_config.py::BrokerConfig
   title: BrokerConfig validation for max_partitions and max_tracked_segments
 - id: broker-transport
-  resource: repo:src/py/vertebra/extensions/broker/transport.py::AsyncBrokerTransport
+  resource: repo:python/vertebra/extensions/broker/transport.py::AsyncBrokerTransport
   title: Async SHM broker transport and multi-URL route resolution contract
 - id: broker-lease
-  resource: repo:src/py/vertebra/extensions/broker/_lease.py::AsyncConnectionLease
+  resource: repo:python/vertebra/extensions/broker/_lease.py::AsyncConnectionLease
   title: Sync and async broker lease protocols and connection lease wrappers
 - id: broker-stream
-  resource: repo:src/py/vertebra/extensions/broker/_stream.py::AsyncBrokerStream
+  resource: repo:python/vertebra/extensions/broker/_stream.py::AsyncBrokerStream
   title: Sync and async DBRPC broker stream iterators
 - id: broker-capsule
-  resource: repo:src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule
+  resource: repo:crates/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule
   title: Versioned C-ABI vtable and ABI version constant for native engine capsules
 - id: core-broker
-  resource: repo:src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS
+  resource: repo:crates/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS
   title: Compile-time SHM lease partition table limit and dialect tags
 - id: core-cache
-  resource: repo:src/rs/vertebra-core/src/broker/cache/mod.rs::SharedCache
+  resource: repo:crates/vertebra-core/src/broker/cache/mod.rs::SharedCache
   title: TTL-aware SharedCache overflow arena and CLOCK eviction
 - id: core-shm
-  resource: repo:src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader
+  resource: repo:crates/vertebra-core/src/shm.rs::ShmOwnerHeader
   title: Cross-platform named SHM owner header and macOS PSHMNAMLEN length limit
 - id: core-cleanup
-  resource: repo:src/rs/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS
+  resource: repo:crates/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS
   title: Async-signal-safe owned SHM segment tracking limit
 - id: core-attach
-  resource: repo:src/rs/vertebra-core/src/broker_attach.rs::AttachError
+  resource: repo:crates/vertebra-core/src/broker_attach.rs::AttachError
   title: Unix UDS SCM_RIGHTS and Windows Named Pipe attachment errors
 - id: dbapi-sync
-  resource: repo:src/py/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection
+  resource: repo:python/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection
   title: Standalone sync DB-API connection and dialect transaction routing
 - id: dbapi-async
-  resource: repo:src/py/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection
+  resource: repo:python/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection
   title: Standalone async DB-API connection and deferred-begin cursor routing
 - id: broker-dbrpc
-  resource: repo:src/py/vertebra/extensions/broker/dbrpc.py::DBRPCRequest
+  resource: repo:python/vertebra/extensions/broker/dbrpc.py::DBRPCRequest
   title: DBRPC v2 23-byte binary header, ops 1..=11, mutually exclusive params/named_params, and PEP 249 error decoding
 - id: core-dbrpc
-  resource: repo:src/rs/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader
+  resource: repo:crates/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader
   title: Rust DBRPC v2 header codec rejecting non-v2 versions and out-of-range op discriminants
 - id: py-broker-registry
-  resource: repo:src/rs/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry
+  resource: repo:crates/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry
   title: Zero-copy 32-slot ForeignEngineCapsule registry keyed by dialect tag
 - id: core-stmt-cache
-  resource: repo:src/rs/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache
+  resource: repo:crates/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache
   title: ShmStatementCache monotonic seq ABA fix and selective dialect/SQL invalidation
 - id: pg-broker
-  resource: repo:src/rs/vertebra-postgres/src/lib.rs::PostgresBrokerBackend
+  resource: repo:crates/vertebra-postgres/src/lib.rs::PostgresBrokerBackend
   title: PostgreSQL DBRPC v2 row paging and savepoint backend
 - id: sqlite-broker
-  resource: repo:src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend
+  resource: repo:crates/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend
   title: SQLite DBRPC v2 Arrow paging, savepoints, and SQLite-only named_params backend
 - id: duckdb-broker
-  resource: repo:src/rs/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend
+  resource: repo:crates/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend
   title: DuckDB DBRPC v2 pinned TxJournal savepoint replay backend
 ---
 
@@ -121,11 +121,11 @@ sources:
 
 ## Residual Protocol & Recovery Boundaries
 
-- **No Mixed-Version DBRPC Deployment**: [`DBRPCHeader`](../../../../../src/py/vertebra/extensions/broker/dbrpc.py)[^broker-dbrpc] and [`DbRpcHeader`](../../../../../src/rs/vertebra-core/src/dbrpc/mod.rs)[^core-dbrpc] enforce `DBRPC_VERSION == 2` (`23`-byte `<HBQIQ` header, 10-element request array, 12-element response array) and reject v1 frames with `ValueError` / `DbRpcError::UnsupportedVersion`; broker hosts and workers must run matching v2 builds.
-- **SQLite-Only DBRPC Named Binds**: Only [`SqliteBrokerBackend`](../../../../../src/rs/vertebra-sqlite/src/broker.rs)[^sqlite-broker] returns `supports_named_params() == true`; [`broker_capsule.rs`](../../../../../src/rs/vertebra-db/src/broker_capsule.rs)[^broker-capsule] rejects `named_params` for PostgreSQL, MySQL, Oracle, MSSQL, DuckDB, Db2, and Sybase, and `DBRPCRequest` rejects setting both `params` and `named_params`.
-- **Dialect-Scoped Statement Eviction Without SQL Parsing**: [`ShmStatementCache::invalidate`](../../../../../src/rs/vertebra-core/src/broker/statement_cache.rs)[^core-stmt-cache] and `SyncBrokerTransport.invalidate_statements` evict either all statements (`invalidate_all()`), all entries for one `dialect`, or one exact `(dialect, raw_sql)` entry; Vertebra does not parse SQL tables for automatic schema-triggered eviction.
-- **Recovery Accounting & Host Startup Timeout**: [`BrokerHost`](../../../../../src/py/vertebra/extensions/broker/host.py)[^broker-host] fails closed with `BrokerAttachError` if its executor thread does not signal ready within `5.0 s`, matches reclaimed lease sessions at `(slot, g)` or `(slot, g - 1)` for `g + 1` quarantine transitions, increments `_rolled_back_leases` only after a rollback succeeds, and records failed rollbacks in `_rollback_errors`.
-- **Statement cache metrics and capacity bounds**: `BrokerMetrics.statement_cache_hits` counts shared-memory hits only, while `statement_cache_l1_hits` (default 0) counts transport-local L1 hits [^broker-config] [^broker-transport]. `BrokerPlugin` zpages exposes `statement_cache_l1_hits` and a combined `statement_cache_hit_ratio`, while `snapshot_metrics` (`DbPoolMetricSample`) keeps `statement_cache_hits` as shared-memory-only. `BrokerConfig.__post_init__` requires `statement_cache_capacity` of at least 1 because named segments in `src/rs/vertebra-core/src/broker/lease/mod.rs` clamp 0 up to 4.
+- **No Mixed-Version DBRPC Deployment**: [`DBRPCHeader`](../../../../../python/vertebra/extensions/broker/dbrpc.py)[^broker-dbrpc] and [`DbRpcHeader`](../../../../../crates/vertebra-core/src/dbrpc/mod.rs)[^core-dbrpc] enforce `DBRPC_VERSION == 2` (`23`-byte `<HBQIQ` header, 10-element request array, 12-element response array) and reject v1 frames with `ValueError` / `DbRpcError::UnsupportedVersion`; broker hosts and workers must run matching v2 builds.
+- **SQLite-Only DBRPC Named Binds**: Only [`SqliteBrokerBackend`](../../../../../crates/vertebra-sqlite/src/broker.rs)[^sqlite-broker] returns `supports_named_params() == true`; [`broker_capsule.rs`](../../../../../crates/vertebra-db/src/broker_capsule.rs)[^broker-capsule] rejects `named_params` for PostgreSQL, MySQL, Oracle, MSSQL, DuckDB, Db2, and Sybase, and `DBRPCRequest` rejects setting both `params` and `named_params`.
+- **Dialect-Scoped Statement Eviction Without SQL Parsing**: [`ShmStatementCache::invalidate`](../../../../../crates/vertebra-core/src/broker/statement_cache.rs)[^core-stmt-cache] and `SyncBrokerTransport.invalidate_statements` evict either all statements (`invalidate_all()`), all entries for one `dialect`, or one exact `(dialect, raw_sql)` entry; Vertebra does not parse SQL tables for automatic schema-triggered eviction.
+- **Recovery Accounting & Host Startup Timeout**: [`BrokerHost`](../../../../../python/vertebra/extensions/broker/host.py)[^broker-host] fails closed with `BrokerAttachError` if its executor thread does not signal ready within `5.0 s`, matches reclaimed lease sessions at `(slot, g)` or `(slot, g - 1)` for `g + 1` quarantine transitions, increments `_rolled_back_leases` only after a rollback succeeds, and records failed rollbacks in `_rollback_errors`.
+- **Statement cache metrics and capacity bounds**: `BrokerMetrics.statement_cache_hits` counts shared-memory hits only, while `statement_cache_l1_hits` (default 0) counts transport-local L1 hits [^broker-config] [^broker-transport]. `BrokerPlugin` zpages exposes `statement_cache_l1_hits` and a combined `statement_cache_hit_ratio`, while `snapshot_metrics` (`DbPoolMetricSample`) keeps `statement_cache_hits` as shared-memory-only. `BrokerConfig.__post_init__` requires `statement_cache_capacity` of at least 1 because named segments in `crates/vertebra-core/src/broker/lease/mod.rs` clamp 0 up to 4.
 - **Sanitized host error tracebacks**: `BrokerHost` logs sanitized error messages without `__cause__`, `__context__`, or `exc_info` [^broker-host]. It formats stack frames as plain text through `_format_traceback` (`traceback.format_tb`), so log handlers do not receive live traceback frames or local variables.
 - **Cancel scope and cached SHM override**: Pinned `trigger_cancel` on PostgreSQL, Oracle, MSSQL, MySQL, Sybase, and DuckDB remains lease-scoped rather than gated on an exact `request_id` [^broker-capsule]. Shared broker pinning tests in `vertebra-test-support` and the MSSQL, MySQL, and Db2 suites send a fresh `request_id` to cancel a pinned `Execute`. For unpinned `DbRpcOp::Cancel`, only PostgreSQL, Oracle, and SQLite match an exact `request_id` (SQLite keys both pool and dedicated operations by `(lease_slot, lease_generation, request_id)`). MSSQL, Sybase, Db2, MySQL, and DuckDB ignore `request_id` and cancel all active queries in the matching scope: unleased queries when `lease_generation` is 0 (regardless of `lease_slot`, without cancelling leased or pinned queries), or the exact `(lease_slot, lease_generation)` when `lease_generation` is greater than 0. DuckDB interrupts matching unpinned queries through `DuckDBInner::interrupt_matching`, and `begin_close_pool` sets all flags and calls `interrupt_all()`. MySQL sends `KILL QUERY` only for tracked active unpinned connection IDs (never idle connections), and `MySQLBrokerDialect` has no `begin_close_pool`. In `GenericBrokerEngine`, `cancel_cursors` runs its scope-wide fallback only when `request_id` is 0, so a missing non-zero `request_id` preserves sibling cursors. `VERTEBRA_SHM_FORCE_EPERM` is cached once per process in `OnceLock<bool>` to avoid environment-variable races on free-threaded Python, so set it before process start.
 
@@ -135,24 +135,24 @@ sources:
 - PostgreSQL-specific runtime limits: [PostgreSQL Native Driver Limitations](postgres-limitations.md).
 - Driver wheel and GCS secret caveats: [Database Driver Limitations](database-driver-limitations.md).
 
-[^broker-engines]: `src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` — Native engine capsule module discovery list (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`).
-[^broker-host]: `src/py/vertebra/extensions/broker/host.py::BrokerHost` — Owning-thread broker host and multi-URL primary/replica pool opening.
-[^broker-config]: `src/py/vertebra/extensions/broker/_config.py::BrokerConfig` — `BrokerConfig` validation for `max_partitions` (`1..=4096`) and `max_tracked_segments` (`>= 1`).
-[^broker-transport]: `src/py/vertebra/extensions/broker/transport.py::AsyncBrokerTransport` — Async SHM broker transport and multi-URL route resolution contract.
-[^broker-lease]: `src/py/vertebra/extensions/broker/_lease.py::AsyncConnectionLease` — Sync and async broker lease protocols and connection lease wrappers.
-[^broker-stream]: `src/py/vertebra/extensions/broker/_stream.py::AsyncBrokerStream` — Sync and async DBRPC broker stream iterators.
-[^broker-capsule]: `src/rs/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule` — Versioned C-ABI vtable (`BROKER_ENGINE_ABI_VERSION = 1`).
-[^core-broker]: `src/rs/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS` — Default SHM lease partition limit (`64`) and configurable bound (`MAX_CONFIGURABLE_PARTITIONS = 4096`).
-[^core-cache]: `src/rs/vertebra-core/src/broker/cache/mod.rs::SharedCache` — TTL-aware `SharedCache` overflow arena, CLOCK eviction, and `(alloc_seq << 32) | byte_off` ABA tickets.
-[^core-shm]: `src/rs/vertebra-core/src/shm.rs::ShmOwnerHeader` — Cross-platform named SHM owner header, Windows `CreateFileMappingW`/`OpenFileMappingW` mappings, and macOS `31`-byte `PSHMNAMLEN` limit.
-[^core-cleanup]: `src/rs/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS` — Async-signal-safe owned SHM segment limit (`256`) and configurable tracking cap (`MAX_CONFIGURABLE_TRACKED_SEGMENTS = 4096`).
-[^core-attach]: `src/rs/vertebra-core/src/broker_attach.rs::AttachError` — Unix UDS `SCM_RIGHTS` and Windows Named Pipe (`\\.\pipe\vtb-attach-*`) permission and secret authentication errors.
-[^dbapi-sync]: `src/py/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection` — Standalone sync DB-API connection and dialect transaction routing.
-[^dbapi-async]: `src/py/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection` — Standalone async DB-API connection and deferred-begin cursor routing.
-[^broker-dbrpc]: `src/py/vertebra/extensions/broker/dbrpc.py::DBRPCRequest` — DBRPC v2 23-byte `<HBQIQ` binary header, ops `1..=11`, mutually exclusive `params`/`named_params`, and PEP 249 error decoding.
-[^core-dbrpc]: `src/rs/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader` — Rust DBRPC v2 header codec rejecting non-v2 versions and out-of-range op discriminants.
-[^py-broker-registry]: `src/rs/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry` — Zero-copy 32-slot `[Option<Arc<ForeignEngineCapsule>>; 32]` registry keyed by dialect tag.
-[^core-stmt-cache]: `src/rs/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache` — Monotonic `seq` ABA fix (`publish_slot_seq` wrapping `0 -> 2`) and selective dialect/SQL invalidation.
-[^pg-broker]: `src/rs/vertebra-postgres/src/lib.rs::PostgresBrokerBackend` — PostgreSQL DBRPC v2 row paging (`handle_fetch_chunk` / `has_more`) and savepoint ops.
-[^sqlite-broker]: `src/rs/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend` — SQLite DBRPC v2 Arrow SHM batch paging (`handle_fetch_chunk` / `has_more`), savepoints, and SQLite-only `named_params`.
-[^duckdb-broker]: `src/rs/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend` — DuckDB DBRPC v2 pinned `TxJournal` savepoint replay backend.
+[^broker-engines]: `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` — Native engine capsule module discovery list (`_postgres`, `_mysql`, `_oracle`, `_mssql`, `_duckdb`, `_sqlite`, `_db2`, `_sybase`).
+[^broker-host]: `python/vertebra/extensions/broker/host.py::BrokerHost` — Owning-thread broker host and multi-URL primary/replica pool opening.
+[^broker-config]: `python/vertebra/extensions/broker/_config.py::BrokerConfig` — `BrokerConfig` validation for `max_partitions` (`1..=4096`) and `max_tracked_segments` (`>= 1`).
+[^broker-transport]: `python/vertebra/extensions/broker/transport.py::AsyncBrokerTransport` — Async SHM broker transport and multi-URL route resolution contract.
+[^broker-lease]: `python/vertebra/extensions/broker/_lease.py::AsyncConnectionLease` — Sync and async broker lease protocols and connection lease wrappers.
+[^broker-stream]: `python/vertebra/extensions/broker/_stream.py::AsyncBrokerStream` — Sync and async DBRPC broker stream iterators.
+[^broker-capsule]: `crates/vertebra-db/src/broker_capsule.rs::BrokerEngineCapsule` — Versioned C-ABI vtable (`BROKER_ENGINE_ABI_VERSION = 1`).
+[^core-broker]: `crates/vertebra-core/src/broker/mod.rs::MAX_POOL_PARTITIONS` — Default SHM lease partition limit (`64`) and configurable bound (`MAX_CONFIGURABLE_PARTITIONS = 4096`).
+[^core-cache]: `crates/vertebra-core/src/broker/cache/mod.rs::SharedCache` — TTL-aware `SharedCache` overflow arena, CLOCK eviction, and `(alloc_seq << 32) | byte_off` ABA tickets.
+[^core-shm]: `crates/vertebra-core/src/shm.rs::ShmOwnerHeader` — Cross-platform named SHM owner header, Windows `CreateFileMappingW`/`OpenFileMappingW` mappings, and macOS `31`-byte `PSHMNAMLEN` limit.
+[^core-cleanup]: `crates/vertebra-core/src/cleanup.rs::MAX_OWNED_SEGMENTS` — Async-signal-safe owned SHM segment limit (`256`) and configurable tracking cap (`MAX_CONFIGURABLE_TRACKED_SEGMENTS = 4096`).
+[^core-attach]: `crates/vertebra-core/src/broker_attach.rs::AttachError` — Unix UDS `SCM_RIGHTS` and Windows Named Pipe (`\\.\pipe\vtb-attach-*`) permission and secret authentication errors.
+[^dbapi-sync]: `python/vertebra/db/dbapi/_sync.py::SyncDBAPIConnection` — Standalone sync DB-API connection and dialect transaction routing.
+[^dbapi-async]: `python/vertebra/db/dbapi/_async.py::AsyncDBAPIConnection` — Standalone async DB-API connection and deferred-begin cursor routing.
+[^broker-dbrpc]: `python/vertebra/extensions/broker/dbrpc.py::DBRPCRequest` — DBRPC v2 23-byte `<HBQIQ` binary header, ops `1..=11`, mutually exclusive `params`/`named_params`, and PEP 249 error decoding.
+[^core-dbrpc]: `crates/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader` — Rust DBRPC v2 header codec rejecting non-v2 versions and out-of-range op discriminants.
+[^py-broker-registry]: `crates/vertebra-py/src/broker/registry.rs::BrokerEngineRegistry` — Zero-copy 32-slot `[Option<Arc<ForeignEngineCapsule>>; 32]` registry keyed by dialect tag.
+[^core-stmt-cache]: `crates/vertebra-core/src/broker/statement_cache.rs::ShmStatementCache` — Monotonic `seq` ABA fix (`publish_slot_seq` wrapping `0 -> 2`) and selective dialect/SQL invalidation.
+[^pg-broker]: `crates/vertebra-postgres/src/lib.rs::PostgresBrokerBackend` — PostgreSQL DBRPC v2 row paging (`handle_fetch_chunk` / `has_more`) and savepoint ops.
+[^sqlite-broker]: `crates/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend` — SQLite DBRPC v2 Arrow SHM batch paging (`handle_fetch_chunk` / `has_more`), savepoints, and SQLite-only `named_params`.
+[^duckdb-broker]: `crates/vertebra-duckdb/src/broker.rs::DuckDBBrokerBackend` — DuckDB DBRPC v2 pinned `TxJournal` savepoint replay backend.

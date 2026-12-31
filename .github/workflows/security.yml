@@ -6,21 +6,21 @@ on:
     paths:
       - '.github/**'
       - 'uv.lock'
-      - 'src/rs/Cargo.lock'
-      - 'src/ts/vertebra-client/bun.lock'
+      - 'Cargo.lock'
+      - 'js/vertebra-client/bun.lock'
       - 'pyproject.toml'
-      - 'src/rs/**/Cargo.toml'
-      - 'src/ts/vertebra-client/package.json'
+      - 'crates/**/Cargo.toml'
+      - 'js/vertebra-client/package.json'
   pull_request:
     branches: ["**"]
     paths:
       - '.github/**'
       - 'uv.lock'
-      - 'src/rs/Cargo.lock'
-      - 'src/ts/vertebra-client/bun.lock'
+      - 'Cargo.lock'
+      - 'js/vertebra-client/bun.lock'
       - 'pyproject.toml'
-      - 'src/rs/**/Cargo.toml'
-      - 'src/ts/vertebra-client/package.json'
+      - 'crates/**/Cargo.toml'
+      - 'js/vertebra-client/package.json'
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
@@ -63,5 +63,5 @@ jobs:
       scan-args: |-
         --config=.github/osv-scanner.toml
         --lockfile=uv.lock
-        --lockfile=src/rs/Cargo.lock
-        --lockfile=src/ts/vertebra-client/bun.lock
+        --lockfile=Cargo.lock
+        --lockfile=js/vertebra-client/bun.lock

@@ -14,16 +14,16 @@ generated:
   at: '2026-11-21T01:16:00Z'
 sources:
 - id: sqlite-cursor
-  resource: repo:src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
+  resource: repo:crates/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor
   title: Reference native cursor implementation
 - id: dbapi-module
-  resource: repo:src/py/vertebra/db/dbapi/_sync.py
+  resource: repo:python/vertebra/db/dbapi/_sync.py
   title: DB-API exception classes, module globals, and connection
 - id: sqlspec-base
-  resource: repo:src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
+  resource: repo:python/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver
   title: SQLSpec adapter base yielding the native cursor
 - id: driver-common
-  resource: repo:src/py/vertebra/db/driver/_common.py::CommonDriverMixin
+  resource: repo:python/vertebra/db/driver/_common.py::CommonDriverMixin
   title: Lease acquisition at connection checkout
 verified:
 - by: agent:flow-executor
@@ -82,7 +82,7 @@ Vertebra keeps a single exception hierarchy rooted in the `DatabaseError` tree f
 - The Oracle relay stays on by default and keeps a configuration switch.
 - `except dbapi.DatabaseError` also catches interface errors, and `dbapi.Error` cannot be distinguished from `dbapi.DatabaseError`. Callers that need to separate them catch `InterfaceError` first [^dbapi-module].
 
-[^sqlite-cursor]: `src/rs/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Reference native cursor implementation.
-[^dbapi-module]: `src/py/vertebra/db/dbapi/_sync.py` — DB-API exception classes, module globals, and connection.
-[^sqlspec-base]: `src/py/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — SQLSpec adapter base yielding the native cursor.
-[^driver-common]: `src/py/vertebra/db/driver/_common.py::CommonDriverMixin` — Lease acquisition at connection checkout.
+[^sqlite-cursor]: `crates/vertebra-sqlite/src/cursor.rs::SyncSQLiteCursor` — Reference native cursor implementation.
+[^dbapi-module]: `python/vertebra/db/dbapi/_sync.py` — DB-API exception classes, module globals, and connection.
+[^sqlspec-base]: `python/vertebra/extensions/sqlspec/driver/base.py::BaseSyncDriver` — SQLSpec adapter base yielding the native cursor.
+[^driver-common]: `python/vertebra/db/driver/_common.py::CommonDriverMixin` — Lease acquisition at connection checkout.

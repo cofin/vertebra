@@ -4,7 +4,7 @@ description: Use when implementing or debugging PyO3 native extension modules, G
 ---
 
 <!-- truth: start -->
-- **Crates & Stubs**: `src/rs/{vertebra-py,vertebra-bundler,vertebra-storage,vertebra-mysql,vertebra-bigquery,vertebra-databricks,vertebra-db2,vertebra-mongodb,vertebra-mssql,vertebra-spanner,vertebra-duckdb,vertebra-oracle,vertebra-postgres,vertebra-sqlite,vertebra-sybase,vertebra-redis,vertebra-valkey}` exporting `src/py/vertebra/{_vertebra,_testing}.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and `src/py/vertebra/db/adapters/{mysql,bigquery,databricks,db2,mongodb,mssql,spanner,duckdb,oracle,postgres,sqlite,sybase,redis,valkey}/_native.pyi`.
+- **Crates & Stubs**: `crates/{vertebra-py,vertebra-bundler,vertebra-storage,vertebra-mysql,vertebra-bigquery,vertebra-databricks,vertebra-db2,vertebra-mongodb,vertebra-mssql,vertebra-spanner,vertebra-duckdb,vertebra-oracle,vertebra-postgres,vertebra-sqlite,vertebra-sybase,vertebra-redis,vertebra-valkey}` exporting `python/vertebra/{_vertebra,_testing}.pyi`, `python/vertebra/{build,storage}/_native.pyi`, and `python/vertebra/db/adapters/{mysql,bigquery,databricks,db2,mongodb,mssql,spanner,duckdb,oracle,postgres,sqlite,sybase,redis,valkey}/_native.pyi`.
 - **Free-Threaded & Module Layout**: Every `#[pymodule]` declares `gil_used = false` (16 companions declare `#[pymodule(name = "_native", gil_used = false)]` while keeping unique Cargo `[lib] name = "_<pkg>"`), and `#[pyclass]` types set `immutable_type` with `#[cfg_attr(not(Py_GIL_DISABLED), pyclass(freelist = 128))]` (`FFI-01`).
 - **GIL Detachment**: Release the GIL via `py.detach(|| ...)` around all blocking I/O, SHM futex/ulock waits, compression, and bundler builds (`FFI-02`, `FFI-03`).
 - **View Lifetimes**: Zero-copy views (`Request.__getbuffer__`, `body_view`, `decode_msgspec`) anchor or borrow within the active `Arc<BatchSnapshot>` lease and never outlive their backing SHM slot (`FFI-04`).
@@ -44,7 +44,7 @@ Implementation guide for all 17 PyO3 native extensions (`vertebra._vertebra`, `v
 4. **Rebuild, Cross-Wheel Capsules, Rust PyO3 Tests & Type-Stub Synchronization (`FFI-09`)**:
    - Pass primitive scalar/bytes kwargs across companion `cdylib` boundaries, use producer-owned `vertebra.ShmCapsule` for `VTBARROW` zero-copy result transfer, and protect async stream `next()` futures with drop-restoring delivery guards (`PendingDeliveryGuard`).
    - Pure-Rust PyO3 integration tests (`cargo nextest`) run without compiled `vertebra._vertebra`: synthesize `PyModule::new(py, "vertebra.<subpkg>")` in `sys.modules` instead of `py.import("vertebra.<subpkg>")` whenever `<subpkg>/__init__.py` imports `vertebra._vertebra`.
-   - After modifying any Rust crate under `src/rs/`, run `make dev` so `.venv` loads the updated native `.so`/`.abi3.so` binaries before running `pytest` or `stubtest`.
+   - After modifying any Rust crate under `crates/`, run `make dev` so `.venv` loads the updated native `.so`/`.abi3.so` binaries before running `pytest` or `stubtest`.
 
 ## Verification
 

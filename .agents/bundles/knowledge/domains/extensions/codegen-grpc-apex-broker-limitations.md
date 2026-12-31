@@ -29,122 +29,122 @@ verified:
     commit: 0e7787446
 sources:
   - id: codegen-asyncapi
-    resource: repo:src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate
+    resource: repo:python/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate
     title: AsyncAPI 3.0.0 generator, components.schemas, explicit directions, and channels runtime template
   - id: codegen-inertia
-    resource: repo:src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages
+    resource: repo:python/vertebra/build/codegen/inertia.py::extract_inertia_pages
     title: Multi-route Inertia page extraction, hoisted named types, and shared prop inference
   - id: codegen-openapi
-    resource: repo:src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints
+    resource: repo:python/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints
     title: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission
   - id: codegen-emitter
-    resource: repo:src/py/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate
+    resource: repo:python/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate
     title: Shared validator emitter, recursive ref hoisting, and dependency ordering
   - id: codegen-procedures
-    resource: repo:src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry
+    resource: repo:python/vertebra/build/codegen/procedures.py::ProcedureRegistry
     title: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator
   - id: codegen-protobuf
-    resource: repo:src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse
+    resource: repo:python/vertebra/build/codegen/protobuf.py::ProtobufParser.parse
     title: Balanced-brace proto3 parser (imports, reserved, map, oneof, streams), IR conversion, and stub generator
   - id: codegen-zod
-    resource: repo:src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints
+    resource: repo:python/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints
     title: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs
   - id: codegen-valibot
-    resource: repo:src/py/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints
+    resource: repo:python/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints
     title: Valibot 1 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs
   - id: codegen-ts
-    resource: repo:src/py/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE
+    resource: repo:python/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE
     title: TypeScript route generator, visible parameters, conflict checks, and runtime matcher preamble
   - id: codegen-watch
-    resource: repo:src/py/vertebra/build/codegen/watch.py::CodegenWatcher
+    resource: repo:python/vertebra/build/codegen/watch.py::CodegenWatcher
     title: Codegen file watcher (.py, .pyi, pyproject.toml) and ordered HmrEventRouter
   - id: frontend-dev-hmr
-    resource: repo:src/py/vertebra/framework/frontend/dev.py::HmrNotifier
+    resource: repo:python/vertebra/framework/frontend/dev.py::HmrNotifier
     title: HmrNotifier HTTP signal sender (moved from build/codegen/watch.py)
   - id: codegen-extractor
-    resource: repo:src/py/vertebra/build/codegen/_extractor.py::TypeExtractor.from_hint
+    resource: repo:python/vertebra/build/codegen/_extractor.py::TypeExtractor.from_hint
     title: Python type hint extractor and IR fallback rules
   - id: codegen-json-schema
-    resource: repo:src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node
+    resource: repo:python/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node
     title: JSON Schema to IR converter with local $ref, allOf, and strict keyword checks
   - id: codegen-metadata
-    resource: repo:src/py/vertebra/build/codegen/metadata.py::RouteCollector.collect
+    resource: repo:python/vertebra/build/codegen/metadata.py::RouteCollector.collect
     title: Multi-framework route collector (including Django URLResolver) and DI parameter exclusion
   - id: codegen-manifest
-    resource: repo:src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate
+    resource: repo:python/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate
     title: Codegen Manifest v2 generator
   - id: codegen-plugin
-    resource: repo:src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load
+    resource: repo:python/vertebra/build/codegen/plugin.py::CodegenConfig.load
     title: CodegenConfig loading from BuildConfig and explicit procedure binding
   - id: grpc-framing
-    resource: repo:src/py/vertebra/utils/grpc.py::decode_lpm_frames
+    resource: repo:python/vertebra/utils/grpc.py::decode_lpm_frames
     title: Incremental LpmDecoder, 4 MiB default cap, chunked gzip inflation cap, and metadata/timeout codecs
   - id: grpc-status
-    resource: repo:src/py/vertebra/extensions/grpc/status.py::GrpcContext
+    resource: repo:python/vertebra/extensions/grpc/status.py::GrpcContext
     title: gRPC status codes, errors, repeated/-bin/initial/trailing metadata context, and GrpcInterceptor
   - id: grpc-web-wire
-    resource: repo:src/py/vertebra/extensions/grpc/framing.py::WebTextDecoder
+    resource: repo:python/vertebra/extensions/grpc/framing.py::WebTextDecoder
     title: gRPC-Web media type parsing, streaming Base64 WebTextDecoder, and 0x80 trailer frame encoder
   - id: grpc-discovery
-    resource: repo:src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService
+    resource: repo:python/vertebra/extensions/grpc/discovery.py::GrpcHealthService
     title: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic Struct descriptors
   - id: grpc-plugin
-    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__
+    resource: repo:python/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__
     title: GrpcPlugin configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check
   - id: grpc-proto
-    resource: repo:src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type
+    resource: repo:python/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type
     title: ProtoSpec-backed proto3 schema generation with IntEnum, oneof, imports, and stable tags
   - id: grpc-registry
-    resource: repo:src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi
+    resource: repo:python/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi
     title: GrpcServiceRegistry unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation
   - id: grpc-routes
-    resource: repo:src/py/vertebra/framework/routing/grpc.py::_CloseWatch
+    resource: repo:python/vertebra/framework/routing/grpc.py::_CloseWatch
     title: Native gRPC unary and server-streaming route helpers with max_message_bytes and pre-first-yield _CloseWatch
   - id: apex-bridge
-    resource: repo:src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch
+    resource: repo:python/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch
     title: APEX island registry, atomic tracked ETag/watermark offline sync, and DataFusion federation
   - id: apex-gateway
-    resource: repo:src/py/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process
+    resource: repo:python/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process
     title: APEX policy evaluator, complete/dry-run page bindings, PL/SQL process runner, and ORDS REST runner
   - id: apex-openapi
-    resource: repo:src/py/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document
+    resource: repo:python/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document
     title: Duality View handler, ORDS MCP synthesizer, shallow local $ref OpenAPI loader, and W3C trace propagation
   - id: apex-session
-    resource: repo:src/py/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql
+    resource: repo:python/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql
     title: APEX handoff auth (iss/aud/nbf) and shielded Oracle session attach/detach cleanup
   - id: broker-config
-    resource: repo:src/py/vertebra/extensions/broker/_config.py::BrokerConfig
+    resource: repo:python/vertebra/extensions/broker/_config.py::BrokerConfig
     title: BrokerConfig positive-bound validation, partition/segment bounds, and missing transport options
   - id: broker-errors
-    resource: repo:src/py/vertebra/extensions/broker/errors.py::BrokerAttachError
+    resource: repo:python/vertebra/extensions/broker/errors.py::BrokerAttachError
     title: Broker exception hierarchy
   - id: broker-dbrpc
-    resource: repo:src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request
+    resource: repo:python/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request
     title: DBRPC v2 header layout (<HBQIQ), ops 1..=11, named params, and PEP 249 error/sqlstate decoding
   - id: broker-engines
-    resource: repo:src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES
+    resource: repo:python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES
     title: Native broker engine discovery module list (8 capsules)
   - id: broker-lease
-    resource: repo:src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease
+    resource: repo:python/vertebra/extensions/broker/_lease.py::SyncConnectionLease
     title: Connection lease lifecycle, renew() fencing, and quarantine behavior
   - id: broker-stream
-    resource: repo:src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._claim_response
+    resource: repo:python/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._claim_response
     title: Broker stream has_more pagination, cancel handling, and DBRPCOp.CLOSE
   - id: broker-host
-    resource: repo:src/py/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease
+    resource: repo:python/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease
     title: BrokerHost single-thread executor, UDS attach, and g+1 lease recovery with unconditional disposal
   - id: broker-plugin
-    resource: repo:src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init
+    resource: repo:python/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init
     title: BrokerPlugin state keys, partition-scoped metrics, and shutdown hook
   - id: broker-transport
-    resource: repo:src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close
+    resource: repo:python/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close
     title: Broker transport dialect tags, selective StatementCache invalidation, savepoints, and partition wake handling
 ---
 
 # Codegen, gRPC, APEX, and Broker Limitations
 
 <!-- truth: start -->
-- This chapter records verified capabilities and residual limits across Python modules in `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`, plus `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust (`src/rs/**`), TypeScript (`src/ts/**`), and test suites are audited in sibling chapters.
+- This chapter records verified capabilities and residual limits across Python modules in `python/vertebra/build/codegen/`, `python/vertebra/extensions/grpc/`, `python/vertebra/extensions/apex/`, and `python/vertebra/extensions/broker/`, plus `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust (`crates/**`), TypeScript (`js/**`), and test suites are audited in sibling chapters.
 - `build/codegen` loads full `CodegenConfig` output flags, route filters, OpenAPI/Protobuf metadata, and CSRF names from `BuildConfig` across initial builds and watch reloads (watching `.py`, `.pyi`, and `pyproject.toml`), collects Django (`URLResolver`) alongside Vertebra, Litestar, FastAPI/Starlette, and Flask with cross-framework DI exclusion and component disambiguation, emits Manifest `version: 2`, strict-compiling Zod 4 and Valibot 1 validators (with defaults, constraints, decimal regex, recursive `lazy()` refs, and `_emit_input_type_ref`), AsyncAPI `components.schemas` with explicit channel directions, multi-route Inertia pages, signature-versioned `@procedure` contracts with explicit MCP/gRPC binding on `CodegenPlugin`, and `protoc`-verified Protobuf (`imports`, `reserved`, `map`, `oneof`, `0`-first `IntEnum`, client/server streams) [^codegen-plugin] [^codegen-metadata] [^codegen-manifest] [^codegen-zod] [^codegen-valibot] [^codegen-asyncapi] [^codegen-inertia] [^codegen-procedures] [^codegen-protobuf] [^codegen-watch].
 - Residual `build/codegen` limits: `TypeExtractor` maps `NamedTuple`, `NewType`, `Final`, `ClassVar`, `Self`, and Pydantic models to `UnknownType`; `json_schema_to_type_node` rejects external `$ref` and conditional keywords (`if`/`then`/`else`/`not`/`dependent*`); `OpenAPIGenerator` defaults responses to `"200"` `"application/json"` unless overridden via `handler.__openapi__["responses"]`; validators map non-`Set`/non-`Record` generics, `RawType`, `StreamType`, and `UnknownType` to `unknown()`; `ProcedureRegistry` remains a global singleton without namespaces; `ProtobufParser` skips `syntax`/`edition`/`option`/`extensions`, and `ProtobufGenerator.generate` from `RouteMetadata` emits sequential tags and `NotImplementedError` Python stubs [^codegen-extractor] [^codegen-json-schema] [^codegen-openapi] [^codegen-emitter] [^codegen-procedures] [^codegen-protobuf].
 - `extensions/grpc` provides bounded incremental `LpmDecoder` (`4 MiB` default, `None` unbounded, 64 KiB chunked gzip cap), unified native gRPC and gRPC-Web (`application/grpc-web`, `application/grpc-web-text`, `+proto`/`+msgpack`/`+json` for `msgspec.Struct` and lazy `google.protobuf.json_format`), streaming `WebTextDecoder` quartets, single uncompressed `0x80` CRLF trailer frames, repeated/`-bin`/initial/trailing `GrpcContext` metadata, frozen-order async `GrpcInterceptor` chains inside deadlines, `mount_prefix`/`root_path` handling, optional `GrpcHealthService` (`health=True`) and `GrpcReflectionService` (`reflection=True`, including recursive structs), ASGI disconnect cancellation with lazy input-stream pulling (safe for server-speaks-first bidi), and native `grpc_unary_route`/`grpc_stream_route` with `max_message_bytes: int | None`, redacted `INTERNAL`, and pre-first-yield `_CloseWatch` [^grpc-framing] [^grpc-status] [^grpc-web-wire] [^grpc-discovery] [^grpc-plugin] [^grpc-registry] [^grpc-routes].
@@ -276,42 +276,42 @@ This chapter separates verified residual boundaries and open gaps from intention
 
 ## Scope Notes
 
-This audit covers only Python source modules under `src/py/vertebra/build/codegen/`, `src/py/vertebra/extensions/grpc/`, `src/py/vertebra/extensions/apex/`, and `src/py/vertebra/extensions/broker/`, plus the extracted helpers in `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust implementations (`src/rs/**`, including `LeaseBroker`, `BrokerAttachServer`, `BrokerEngineRegistry`, `GrpcResponseStream`, `grpc_timeout_seconds`, and `SourceWatcher`), TypeScript client consumers (`src/ts/**`), and test suites (`tests/**`) are documented in their respective chapters.
+This audit covers only Python source modules under `python/vertebra/build/codegen/`, `python/vertebra/extensions/grpc/`, `python/vertebra/extensions/apex/`, and `python/vertebra/extensions/broker/`, plus the extracted helpers in `utils/grpc.py`, `framework/routing/grpc.py`, and `framework/frontend/dev.py`. Rust implementations (`crates/**`, including `LeaseBroker`, `BrokerAttachServer`, `BrokerEngineRegistry`, `GrpcResponseStream`, `grpc_timeout_seconds`, and `SourceWatcher`), TypeScript client consumers (`js/**`), and test suites (`tests/**`) are documented in their respective chapters.
 
-[^codegen-asyncapi]: `src/py/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate`: AsyncAPI 3.0.0 generator, `components.schemas`, explicit directions, and channels runtime template.
-[^codegen-inertia]: `src/py/vertebra/build/codegen/inertia.py::extract_inertia_pages`: Multi-route Inertia page extraction, hoisted named types, and shared prop inference.
-[^codegen-openapi]: `src/py/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints`: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission.
-[^codegen-emitter]: `src/py/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate`: Shared validator emitter, recursive ref hoisting, and dependency ordering.
-[^codegen-procedures]: `src/py/vertebra/build/codegen/procedures.py::ProcedureRegistry`: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator.
-[^codegen-protobuf]: `src/py/vertebra/build/codegen/protobuf.py::ProtobufParser.parse`: Balanced-brace proto3 parser (`imports`, `reserved`, `map`, `oneof`, streams), IR conversion, and stub generator.
-[^codegen-zod]: `src/py/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints`: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
-[^codegen-valibot]: `src/py/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints`: Valibot 1 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
-[^codegen-ts]: `src/py/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE`: TypeScript route generator, visible parameters, conflict checks, and runtime matcher preamble.
-[^codegen-watch]: `src/py/vertebra/build/codegen/watch.py::CodegenWatcher`: Codegen file watcher (`.py`, `.pyi`, `pyproject.toml`) and ordered `HmrEventRouter`.
-[^frontend-dev-hmr]: `src/py/vertebra/framework/frontend/dev.py::HmrNotifier`: `HmrNotifier` HTTP signal sender.
-[^codegen-extractor]: `src/py/vertebra/build/codegen/_extractor.py::TypeExtractor.from_hint`: Python type hint extractor and IR fallback rules.
-[^codegen-json-schema]: `src/py/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node`: JSON Schema to IR converter with local `$ref`, `allOf`, and strict keyword checks.
-[^codegen-metadata]: `src/py/vertebra/build/codegen/metadata.py::RouteCollector.collect`: Multi-framework route collector (including Django `URLResolver`) and DI parameter exclusion.
-[^codegen-manifest]: `src/py/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate`: Codegen Manifest v2 generator.
-[^codegen-plugin]: `src/py/vertebra/build/codegen/plugin.py::CodegenConfig.load`: `CodegenConfig` loading from `BuildConfig` and explicit procedure binding.
-[^grpc-framing]: `src/py/vertebra/utils/grpc.py::decode_lpm_frames`: Incremental `LpmDecoder`, `4 MiB` default cap, chunked gzip inflation cap, and metadata/timeout codecs.
-[^grpc-status]: `src/py/vertebra/extensions/grpc/status.py::GrpcContext`: gRPC status codes, errors, repeated/`-bin`/initial/trailing metadata context, and `GrpcInterceptor`.
-[^grpc-web-wire]: `src/py/vertebra/extensions/grpc/framing.py::WebTextDecoder`: gRPC-Web media type parsing, streaming Base64 `WebTextDecoder`, and `0x80` trailer frame encoder.
-[^grpc-discovery]: `src/py/vertebra/extensions/grpc/discovery.py::GrpcHealthService`: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic `Struct` descriptors.
-[^grpc-plugin]: `src/py/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check.
-[^grpc-proto]: `src/py/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type`: `ProtoSpec`-backed proto3 schema generation with `IntEnum`, `oneof`, imports, and stable tags.
-[^grpc-registry]: `src/py/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi`: `GrpcServiceRegistry` unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation.
-[^grpc-routes]: `src/py/vertebra/framework/routing/grpc.py::_CloseWatch`: Native gRPC unary and server-streaming route helpers with `max_message_bytes` and pre-first-yield `_CloseWatch`.
-[^apex-bridge]: `src/py/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch`: APEX island registry, atomic tracked ETag/watermark offline sync, and DataFusion federation.
-[^apex-gateway]: `src/py/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process`: APEX policy evaluator, complete/dry-run page bindings, PL/SQL process runner, and ORDS REST runner.
-[^apex-openapi]: `src/py/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document`: Duality View handler, ORDS MCP synthesizer, shallow local `$ref` OpenAPI loader, and W3C trace propagation.
-[^apex-session]: `src/py/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql`: APEX handoff auth (`iss`/`aud`/`nbf`) and shielded Oracle session attach/detach cleanup.
-[^broker-config]: `src/py/vertebra/extensions/broker/_config.py::BrokerConfig`: `BrokerConfig` positive-bound validation, partition/segment bounds, and missing transport options.
-[^broker-errors]: `src/py/vertebra/extensions/broker/errors.py::BrokerAttachError`: Broker exception hierarchy.
-[^broker-dbrpc]: `src/py/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request`: DBRPC v2 header layout (`<HBQIQ`), ops `1..=11`, named params, and PEP 249 error/`sqlstate` decoding.
-[^broker-engines]: `src/py/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES`: Native broker engine discovery module list (8 capsules).
-[^broker-lease]: `src/py/vertebra/extensions/broker/_lease.py::SyncConnectionLease`: Connection lease lifecycle, `renew()` fencing, and quarantine behavior.
-[^broker-stream]: `src/py/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._claim_response`: Broker stream `has_more` pagination, cancel handling, and `DBRPCOp.CLOSE`.
-[^broker-host]: `src/py/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease`: `BrokerHost` single-thread executor, UDS attach, and `g+1` lease recovery with unconditional disposal.
-[^broker-plugin]: `src/py/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init`: `BrokerPlugin` state keys, partition-scoped metrics, and shutdown hook.
-[^broker-transport]: `src/py/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close`: Broker transport dialect tags, selective `StatementCache` invalidation, savepoints, and partition wake handling.
+[^codegen-asyncapi]: `python/vertebra/build/codegen/asyncapi.py::AsyncAPIGenerator.generate`: AsyncAPI 3.0.0 generator, `components.schemas`, explicit directions, and channels runtime template.
+[^codegen-inertia]: `python/vertebra/build/codegen/inertia.py::extract_inertia_pages`: Multi-route Inertia page extraction, hoisted named types, and shared prop inference.
+[^codegen-openapi]: `python/vertebra/build/codegen/openapi.py::OpenAPIGenerator._apply_constraints`: OpenAPI 3.1.0 generator, metadata extras, and JSON Schema 2020-12 bounds emission.
+[^codegen-emitter]: `python/vertebra/build/codegen/_emitter.py::BaseValidatorEmitter.generate`: Shared validator emitter, recursive ref hoisting, and dependency ordering.
+[^codegen-procedures]: `python/vertebra/build/codegen/procedures.py::ProcedureRegistry`: Thread-safe global procedure registry, contract version hashing, and TS runtime client generator.
+[^codegen-protobuf]: `python/vertebra/build/codegen/protobuf.py::ProtobufParser.parse`: Balanced-brace proto3 parser (`imports`, `reserved`, `map`, `oneof`, streams), IR conversion, and stub generator.
+[^codegen-zod]: `python/vertebra/build/codegen/zod.py::ZodGenerator._apply_constraints`: Zod 4 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
+[^codegen-valibot]: `python/vertebra/build/codegen/valibot.py::ValibotGenerator._apply_constraints`: Valibot 1 schema emitter, decimal regex, defaults, constraints, and lazy recursive refs.
+[^codegen-ts]: `python/vertebra/build/codegen/typescript.py::_ROUTES_RUNTIME_PREAMBLE`: TypeScript route generator, visible parameters, conflict checks, and runtime matcher preamble.
+[^codegen-watch]: `python/vertebra/build/codegen/watch.py::CodegenWatcher`: Codegen file watcher (`.py`, `.pyi`, `pyproject.toml`) and ordered `HmrEventRouter`.
+[^frontend-dev-hmr]: `python/vertebra/framework/frontend/dev.py::HmrNotifier`: `HmrNotifier` HTTP signal sender.
+[^codegen-extractor]: `python/vertebra/build/codegen/_extractor.py::TypeExtractor.from_hint`: Python type hint extractor and IR fallback rules.
+[^codegen-json-schema]: `python/vertebra/build/codegen/_json_schema.py::json_schema_to_type_node`: JSON Schema to IR converter with local `$ref`, `allOf`, and strict keyword checks.
+[^codegen-metadata]: `python/vertebra/build/codegen/metadata.py::RouteCollector.collect`: Multi-framework route collector (including Django `URLResolver`) and DI parameter exclusion.
+[^codegen-manifest]: `python/vertebra/build/codegen/_manifest.py::ManifestGenerator.generate`: Codegen Manifest v2 generator.
+[^codegen-plugin]: `python/vertebra/build/codegen/plugin.py::CodegenConfig.load`: `CodegenConfig` loading from `BuildConfig` and explicit procedure binding.
+[^grpc-framing]: `python/vertebra/utils/grpc.py::decode_lpm_frames`: Incremental `LpmDecoder`, `4 MiB` default cap, chunked gzip inflation cap, and metadata/timeout codecs.
+[^grpc-status]: `python/vertebra/extensions/grpc/status.py::GrpcContext`: gRPC status codes, errors, repeated/`-bin`/initial/trailing metadata context, and `GrpcInterceptor`.
+[^grpc-web-wire]: `python/vertebra/extensions/grpc/framing.py::WebTextDecoder`: gRPC-Web media type parsing, streaming Base64 `WebTextDecoder`, and `0x80` trailer frame encoder.
+[^grpc-discovery]: `python/vertebra/extensions/grpc/discovery.py::GrpcHealthService`: Optional gRPC Health (v1) and Server Reflection (v1) services with synthetic `Struct` descriptors.
+[^grpc-plugin]: `python/vertebra/extensions/grpc/registry.py::GrpcPlugin.__init__`: `GrpcPlugin` configuration, compression, interceptors, health/reflection wiring, and mutual-exclusion check.
+[^grpc-proto]: `python/vertebra/extensions/grpc/proto.py::ProtobufSchemaGenerator._scalar_or_message_type`: `ProtoSpec`-backed proto3 schema generation with `IntEnum`, `oneof`, imports, and stable tags.
+[^grpc-registry]: `python/vertebra/extensions/grpc/registry.py::GrpcServiceRegistry.handle_asgi`: `GrpcServiceRegistry` unified native gRPC and gRPC-Web ASGI dispatch, interceptors, metadata, and disconnect cancellation.
+[^grpc-routes]: `python/vertebra/framework/routing/grpc.py::_CloseWatch`: Native gRPC unary and server-streaming route helpers with `max_message_bytes` and pre-first-yield `_CloseWatch`.
+[^apex-bridge]: `python/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine.sync_batch`: APEX island registry, atomic tracked ETag/watermark offline sync, and DataFusion federation.
+[^apex-gateway]: `python/vertebra/extensions/apex/gateway.py::ApexGateway.execute_plsql_process`: APEX policy evaluator, complete/dry-run page bindings, PL/SQL process runner, and ORDS REST runner.
+[^apex-openapi]: `python/vertebra/extensions/apex/openapi.py::DualityViewMCPHandler.put_document`: Duality View handler, ORDS MCP synthesizer, shallow local `$ref` OpenAPI loader, and W3C trace propagation.
+[^apex-session]: `python/vertebra/extensions/apex/session.py::OracleSessionManager.build_detach_plsql`: APEX handoff auth (`iss`/`aud`/`nbf`) and shielded Oracle session attach/detach cleanup.
+[^broker-config]: `python/vertebra/extensions/broker/_config.py::BrokerConfig`: `BrokerConfig` positive-bound validation, partition/segment bounds, and missing transport options.
+[^broker-errors]: `python/vertebra/extensions/broker/errors.py::BrokerAttachError`: Broker exception hierarchy.
+[^broker-dbrpc]: `python/vertebra/extensions/broker/dbrpc.py::decode_dbrpc_request`: DBRPC v2 header layout (`<HBQIQ`), ops `1..=11`, named params, and PEP 249 error/`sqlstate` decoding.
+[^broker-engines]: `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery.ENGINE_MODULES`: Native broker engine discovery module list (8 capsules).
+[^broker-lease]: `python/vertebra/extensions/broker/_lease.py::SyncConnectionLease`: Connection lease lifecycle, `renew()` fencing, and quarantine behavior.
+[^broker-stream]: `python/vertebra/extensions/broker/_stream.py::_BaseBrokerStream._claim_response`: Broker stream `has_more` pagination, cancel handling, and `DBRPCOp.CLOSE`.
+[^broker-host]: `python/vertebra/extensions/broker/host.py::BrokerHost._recover_single_lease`: `BrokerHost` single-thread executor, UDS attach, and `g+1` lease recovery with unconditional disposal.
+[^broker-plugin]: `python/vertebra/extensions/broker/plugin.py::BrokerPlugin.on_app_init`: `BrokerPlugin` state keys, partition-scoped metrics, and shutdown hook.
+[^broker-transport]: `python/vertebra/extensions/broker/transport.py::SyncBrokerTransport.close`: Broker transport dialect tags, selective `StatementCache` invalidation, savepoints, and partition wake handling.

@@ -188,8 +188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "paths",
         nargs="*",
         type=Path,
-        default=[Path("src/py/vertebra")],
-        help="Target files or directories to scan (defaults to src/py/vertebra).",
+        default=[Path("python/vertebra")],
+        help="Target files or directories to scan (defaults to python/vertebra).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 

@@ -1,0 +1,76 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vertebra-sqlite"
+version = "0.14.0"
+description = "Standalone SQLite driver for Python: bundled SQLite with WAL, FTS5, JSONB, sync/async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Vertebra Contributors" }]
+keywords = [
+    "sqlite",
+    "driver",
+    "rust",
+    "async",
+    "wal",
+    "fts5",
+    "jsonb",
+    "dbapi",
+    "sqlalchemy",
+    "sqlspec",
+    "arrow",
+    "free-threaded",
+    "vertebra",
+]
+dependencies = ["vertebra-core==0.14.0"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://cofin.github.io/vertebra/"
+Documentation = "https://cofin.github.io/vertebra/"
+Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-sqlite"
+Issues = "https://github.com/cofin/vertebra/issues"
+Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[tool.maturin]
+python-source = "../../python"
+python-packages = []
+module-name = "vertebra.db.adapters.sqlite._native"
+features = ["extension-module"]
+include = [
+    { path = "vertebra/db/adapters/sqlite/_native.pyi", format = ["sdist", "wheel"] },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/python/vertebra/**/*.py",
+    "**/python/vertebra/**/*.so",
+    "**/python/vertebra/**/*.pyd",
+    "**/python/vertebra/**/*.dylib",
+    "**/python/vertebra/py.typed",
+    "**/python/vertebra/_vertebra.pyi",
+    "**/python/vertebra/_testing.py*",
+    "**/python/vertebra/framework/**",
+    "**/python/vertebra/server/**",
+    "**/python/vertebra/build/**",
+    "**/python/vertebra/storage/**",
+    "**/python/vertebra/db/adapters/{bigquery,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sybase,valkey}/**",
+]

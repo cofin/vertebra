@@ -57,8 +57,8 @@ You are a read-only reviewer for `tests`. You report findings; you never edit fi
 # Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
-- `uv run --no-sync pytest src/py/tests/unit`
-- `cargo test --manifest-path src/rs/Cargo.toml --workspace --no-run`
+- `uv run --no-sync pytest tests/unit`
+- `cargo test --manifest-path Cargo.toml --workspace --no-run`
 - `uv run --no-sync python -m tools.scripts.review_setup route`
 - `uv run --no-sync python -m tools.scripts.review_setup ledger`
 

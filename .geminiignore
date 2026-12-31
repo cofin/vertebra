@@ -21,7 +21,8 @@
 # Build Artifacts & Dependencies - General
 /dist/
 /build/
-!src/py/vertebra/build/
+!python/vertebra/build/
+!tests/**/build/
 **/*/node_modules/
 
 # Python
@@ -42,8 +43,7 @@ env/
 # Rust
 .cargo/
 target/
-src/rs/target/
-src/rs/target-ft/
+target-ft/
 **/*.so
 
 # JavaScript/TypeScript

@@ -8,7 +8,7 @@ node_modules/
 
 # Biome cache
 .biome/
-!src/py/vertebra/build
+!python/vertebra/build
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -42,15 +42,16 @@ todo/
 # Distribution / packaging
 .Python
 build/
-!src/py/vertebra/build/
-!src/py/**/*/build/
+!python/vertebra/build/
+!python/**/*/build/
+!tests/**/build/
 dist/
 downloads/
 .python-version
 .mypy-cache
 .mypy-cache**
 **/*/.mypy-cache
-src/py/vertebra/bin/
+python/vertebra/bin/
 docs/requirements/inputs/*
 .cursor/
 .zed/
@@ -60,14 +61,12 @@ docs/requirements/inputs/*
 .codex/agents/
 .cache/
 .geminiignore
-src/rs/target
+/target/
 .cargo/
-src/rs/.cargo/
 .npmrc
-src/ts/vertebra-client/.npmrc
+js/vertebra-client/.npmrc
 **/*/bun.lockb
 tools/scripts/detect_mcp_tools.py
-src/rs/tools/scripts/detect_mcp_tools.py
 .mypy_cache
 uv.toml
 .agents/*
@@ -86,7 +85,7 @@ tools/benchmarks/results/*.duckdb.wal
 
 # Free-threaded benchmark venv and build artifacts
 .venv-ft/
-src/rs/target-ft/
+target-ft/
 
 # PGO raw and merged profile artifacts
 .profiles/
@@ -96,7 +95,7 @@ tools/pgo/.profiles/
 
 # POC archive — local reference only
 scratch/
-src/py/vertebra/server/_js/bundle/
+python/vertebra/server/_js/bundle/
 .litestar.json
 
 .vscode/

@@ -50,133 +50,133 @@ verified:
   commit: 05d88d00
 sources:
 - id: wire-submit
-  resource: repo:src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw
+  resource: repo:crates/vertebra-py/src/transport/submit.rs::submit_batch_raw
   title: Batch response handoff
 - id: wire-streams
-  resource: repo:src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame
+  resource: repo:crates/vertebra-py/src/transport/stream.rs::submit_stream_frame
   title: Stream delivery
 - id: wire-frame
-  resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
+  resource: repo:crates/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC
   title: Response encoding and overflow handling
 - id: asgi-protocol-rs
-  resource: repo:src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
+  resource: repo:crates/vertebra-py/src/asgi/protocol.rs::AsgiProtocol
   title: Rust ASGI progressive stream flush and mid-stream FLAG_ERROR emission
 - id: rsgi-http-rs
-  resource: repo:src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol
+  resource: repo:crates/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol
   title: Rust RSGI HTTP progressive response_stream flush
 - id: bridge-http-rs
-  resource: repo:src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation
+  resource: repo:crates/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation
   title: Embedded bridge correlation completion and pre-first-frame stream probe
 - id: correlation-http-rs
-  resource: repo:src/rs/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests
+  resource: repo:crates/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests
   title: InFlightRequests pre-first-frame probe_pending and take_closed_with_worker reclamation
 - id: shm-http-rs
-  resource: repo:src/rs/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher
+  resource: repo:crates/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher
   title: ShmDispatcher periodic sweep_closed_pending reclamation and ClosedStreamRing notification
 - id: grpc-http-rs
-  resource: repo:src/rs/vertebra-http/src/grpc.rs::is_native_grpc_content_type
+  resource: repo:crates/vertebra-http/src/grpc.rs::is_native_grpc_content_type
   title: Native gRPC vs gRPC-Web media type classification
 - id: grpc-py-rs
-  resource: repo:src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream
+  resource: repo:crates/vertebra-py/src/grpc.rs::GrpcResponseStream
   title: Native gRPC response stream pre-first-frame closed checks and max_message_bytes validation
 - id: ring-pair-rs
-  resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair
+  resource: repo:crates/vertebra-core/src/transport/ring_pair.rs::RingPair
   title: Unified VRE2 SHM unary and streaming frames
 - id: shm-reader-rs
-  resource: repo:src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker
+  resource: repo:crates/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker
   title: Per-worker reader StreamPumpTable isolation and shutdown cancellation
 - id: streams-http-rs
-  resource: repo:src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
+  resource: repo:crates/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry
   title: Stream frame receiver Infallible contract and disconnect notification
 - id: core-id-rs
-  resource: repo:src/rs/vertebra-core/src/id.rs
+  resource: repo:crates/vertebra-core/src/id.rs
   title: Fail-loud OS entropy pool and Unix fork reseed hook
 - id: supervisor-py
-  resource: repo:src/py/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime
+  resource: repo:python/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime
   title: Shared libpython runtime verification for packaged vertebra-server
 - id: queue-base-py
-  resource: repo:src/py/vertebra/framework/queues/base.py::QueueBackendSettings
+  resource: repo:python/vertebra/framework/queues/base.py::QueueBackendSettings
   title: Platform-aware queue backend default (memory on win32, shm on POSIX)
 - id: shm-queue-py
-  resource: repo:src/py/vertebra/framework/queues/backends/core.py::SharedQueueBackend
+  resource: repo:python/vertebra/framework/queues/backends/core.py::SharedQueueBackend
   title: Multi-process POSIX SharedQueue queue backend
 - id: queue-ring-rs
-  resource: repo:src/rs/vertebra-py/src/queue_ring.rs::SharedQueue
+  resource: repo:crates/vertebra-py/src/queue_ring.rs::SharedQueue
   title: Rust SharedQueue configurable POSIX SHM ring with payload spill and CAS store
 - id: transport-py-rs
-  resource: repo:src/rs/vertebra-py/src/transport/mod.rs::init_transport
+  resource: repo:crates/vertebra-py/src/transport/mod.rs::init_transport
   title: Unix-only SHM transport and Windows notify-FD fallback
 - id: channel-bus-py
-  resource: repo:src/py/vertebra/server/channels.py::ChannelBus
+  resource: repo:python/vertebra/server/channels.py::ChannelBus
   title: Bounded subscriber backpressure and notification bridge
 - id: pg-notify-py
-  resource: repo:src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource
+  resource: repo:python/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource
   title: PostgreSQL NOTIFY 8000-byte frame limit and spill envelopes
 - id: ora-notify-py
-  resource: repo:src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource
+  resource: repo:python/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource
   title: Oracle TxEventQ and DBMS_AQ notification transport
 - id: wt-bridge-py
-  resource: repo:src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler
+  resource: repo:crates/vertebra-py/src/webtransport.rs::register_webtransport_handler
   title: Embedded BatchBridge and SHM worker WebTransport session and unidirectional stream dispatch
 - id: broker-py
-  resource: repo:src/rs/vertebra-py/src/broker.rs::pubsub_publish
+  resource: repo:crates/vertebra-py/src/broker.rs::pubsub_publish
   title: Worker pubsub_publish Embedded and SHM bridge routing
 - id: core-bridge-rs
-  resource: repo:src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message
+  resource: repo:crates/vertebra-core/src/ipc.rs::encode_pubsub_message
   title: Pub/sub inline and one-shot SHM overflow message encoding up to MAX_PUBSUB_MESSAGE_BYTES (16 MiB)
 - id: http-profile-rs
-  resource: repo:src/rs/vertebra-http/src/profile.rs::ProfileEndpoint
+  resource: repo:crates/vertebra-http/src/profile.rs::ProfileEndpoint
   title: Diagnostic /debug/pprof/heap snapshot and /debug/pprof/profile authorization and feature guards
 - id: server-loops-py
-  resource: repo:src/py/vertebra/server/loops.py::EventLoopPool
+  resource: repo:python/vertebra/server/loops.py::EventLoopPool
   title: Inline EventLoopPool exit hook and fast-loop eager task factory
 - id: server-platform-py
-  resource: repo:src/py/vertebra/server/platform.py::ZPagesRegistry
+  resource: repo:python/vertebra/server/platform.py::ZPagesRegistry
   title: Diagnostic /taskz call-graph and /debug/pprof/heap tracemalloc snapshot boundaries
 - id: rsgi-websocket-py
-  resource: repo:src/py/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol
+  resource: repo:python/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol
   title: RSGI 2.0 WebSocket protocol without subprotocol negotiation
 - id: http-zpages-rs
-  resource: repo:src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint
+  resource: repo:crates/vertebra-http/src/zpages.rs::ZPagesEndpoint
   title: Opt-in HTTP Z-Pages authorization, timeout, and SHM fan-out aggregation
 - id: server-worker-py
-  resource: repo:src/py/vertebra/server/worker/runner.py::Worker
+  resource: repo:python/vertebra/server/worker/runner.py::Worker
   title: WebSocket registry construction, mount middleware wrapping, and root WebSocket targets
 - id: vertebra-mount-py
-  resource: repo:src/py/vertebra/server/mounts/runners.py::MountedAppRunner
+  resource: repo:python/vertebra/server/mounts/runners.py::MountedAppRunner
   title: Nested Vertebra mount progressive streaming, state inheritance, and before_send propagation
 - id: openapi-py
-  resource: repo:src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder
+  resource: repo:python/vertebra/framework/openapi.py::OpenAPISpecBuilder
   title: OpenAPI schema assembly across root and mounted Vertebra sub-apps
 - id: app-discovery-py
-  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra
+  resource: repo:python/vertebra/framework/app/core.py::Vertebra
   title: Discovery publication and worker fallback
 - id: discovery-publish-rs
-  resource: repo:src/rs/vertebra-py/src/discovery.rs::discovery_publish
+  resource: repo:crates/vertebra-py/src/discovery.rs::discovery_publish
   title: Shared-memory publication of inline and overflow documents
 - id: discovery-cache-rs
-  resource: repo:src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
+  resource: repo:crates/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
   title: Ingress discovery cache and conditional withdrawal
 - id: dispatch-mw-py
-  resource: repo:src/py/vertebra/server/dispatch/batch.py::run_worker_middleware_request
+  resource: repo:python/vertebra/server/dispatch/batch.py::run_worker_middleware_request
   title: Middleware stream sentinel continuation and abandoned stream cleanup
 - id: server-offload-py
-  resource: repo:src/py/vertebra/server/offload.py::register_middleware_stream_response
+  resource: repo:python/vertebra/server/offload.py::register_middleware_stream_response
   title: Worker middleware stream response registration and inline fallback
 - id: app-ingress-table-py
-  resource: repo:src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table
+  resource: repo:python/vertebra/framework/app/core.py::Vertebra.ingress_route_table
   title: Flattened mounted Vertebra route table emission
 - id: server-main-rs
-  resource: repo:src/rs/vertebra-http/src/main.rs
+  resource: repo:crates/vertebra-http/src/main.rs
   title: Ingress router registration of flattened routes and fallback mounts
 - id: dispatch-partition-py
-  resource: repo:src/py/vertebra/server/dispatch/batch.py::partition_batch
+  resource: repo:python/vertebra/server/dispatch/batch.py::partition_batch
   title: Root discovery documents answered ahead of mounts
 - id: http3-rs
-  resource: repo:src/rs/vertebra-http/src/http3.rs
+  resource: repo:crates/vertebra-http/src/http3.rs
   title: HTTP/3 response trailers sent with send_trailers
 - id: plain-server-rs
-  resource: repo:src/rs/vertebra-http/src/server.rs
+  resource: repo:crates/vertebra-http/src/server.rs
   title: Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled
 - id: server-guide
   resource: repo:docs/usage/server-and-workers.md
@@ -222,54 +222,54 @@ sources:
 ## Operational Context
 
 - **Event-loop close hooks and tracked coroutines**: `uvloop` 0.24.0 and `rloop` 0.5.0 both accept `setattr("close")` in `vertebra-core` `py_async/`. `rloop` 0.5.0 lacks `start_tls` and `create_connection(ssl=...)` TLS transport support. It raises `NotImplementedError: TCPTransport protocol cannot be changed` when the server declines SSL under `asyncpg`'s default `ssl=prefer`, and bare `NotImplementedError` when TLS is attempted. Use DSN `sslmode=disable` (or `ssl=False`, `ssl="disable"`, or `PGSSLMODE=disable`) with `asyncpg` on `rloop` [^event-loop-research]. `zuvloop` supports Python 3.14 and newer only, so `setattr` rejection is tested on older interpreters with a `ReadOnlyCloseLoop` subclass. In CI, the `py_async/` `zuvloop` check runs only in `ci.yml` `test-rust` on Python 3.14 when the cached virtual environment includes `zuvloop`. `_TrackedCoroutine` from `LameDuckController.track_coro` satisfies `asyncio.iscoroutine` and `inspect.isawaitable`, while `inspect.iscoroutine` returns `False` because it requires `types.CoroutineType`.
-- **SSE recycling and ingress JWT `sub` claims**: In `src/rs/vertebra-http/src/sse.rs`, `PublishState.recycled` keeps one uniquely owned evicted `Arc<ScopedEntry>` per topic. It skips recycling on terminal events or closed topics, clears the cached slot on `TopicOpKind::End`, and resets `slot.frame` to empty when `slot.frame.len()` exceeds 256 KiB. Lagging subscribers past `replay_capacity` still cause fresh allocations until they catch up. In `vertebra-http` JWKS verification, `jsonwebtoken` 11.1 `ClaimsForValidation` rejects container-valued `sub` claims with a JSON error.
+- **SSE recycling and ingress JWT `sub` claims**: In `crates/vertebra-http/src/sse.rs`, `PublishState.recycled` keeps one uniquely owned evicted `Arc<ScopedEntry>` per topic. It skips recycling on terminal events or closed topics, clears the cached slot on `TopicOpKind::End`, and resets `slot.frame` to empty when `slot.frame.len()` exceeds 256 KiB. Lagging subscribers past `replay_capacity` still cause fresh allocations until they catch up. In `vertebra-http` JWKS verification, `jsonwebtoken` 11.1 `ClaimsForValidation` rejects container-valued `sub` claims with a JSON error.
 - **PyO3 cyclic GC and freelists**: `AsgiScope`, `AsgiProtocol`, `RsgiHttpProtocol`, and `WsgiEnviron` gate `freelist = 128` on `not(Py_GIL_DISABLED)` and track recycled instances with `ensure_gc_tracked` [^asgi-protocol-rs] [^rsgi-http-rs]. `RsgiTransport` defines no `__traverse__`, so a cycle anchored solely through `transport -> stream -> disconnect_future -> transport` after `RsgiHttpProtocol` drops is not collected.
 - **Platform-gated Rust compilation**: Windows-only branches in `shm.rs` (`ERROR_ACCESS_DENIED`) and `shm_reader.rs` (`run_worker_reader_windows`) compile in Windows CI [^shm-reader-rs]. The `ci.yml` `x86_64-pc-windows-msvc` check covers `vertebra-core` only, while `ci-full.yml` `test-windows` compiles and tests `vertebra-core`, `vertebra-http`, and `vertebra-py`. `#[cfg(Py_GIL_DISABLED)]` and `#[cfg(windows)]` branches in `vertebra-py` run in 3.14t, 3.15t, and Windows CI. `#[cfg(target_endian = "big")]` is not compiled on x86_64 or arm64 CI.
 
 Current server architecture and streaming transport details live in [ASGI, RSGI & WSGI Runners](../../architecture/worker/asgi-and-wsgi-runners.md), [Python Server, Worker Loop & Protocol Adapters Domain](worker-and-protocols.md), [Mounted Vertebra Apps in the Worker](mounted-vertebra-apps.md), and [Multi-Lane Worker Runner](worker-lanes.md).
 
-[^asgi-protocol-rs]: `src/rs/vertebra-py/src/asgi/protocol.rs::AsgiProtocol` — Rust ASGI progressive stream flush and mid-stream `FLAG_ERROR` emission.
-[^rsgi-http-rs]: `src/rs/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol` — Rust RSGI HTTP progressive `response_stream` flush.
-[^bridge-http-rs]: `src/rs/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation` — Embedded bridge correlation completion and pre-first-frame stream probe.
-[^correlation-http-rs]: `src/rs/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests` — `InFlightRequests` pre-first-frame `probe_pending` and `take_closed_with_worker` reclamation.
-[^shm-http-rs]: `src/rs/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher` — `ShmDispatcher` periodic `sweep_closed_pending` reclamation and `ClosedStreamRing` notification.
-[^grpc-http-rs]: `src/rs/vertebra-http/src/grpc.rs::is_native_grpc_content_type` — Native gRPC vs gRPC-Web media type classification.
-[^grpc-py-rs]: `src/rs/vertebra-py/src/grpc.rs::GrpcResponseStream` — Native gRPC response stream pre-first-frame `closed` checks and `max_message_bytes` validation.
-[^ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RingPair` — Unified `VRE2` unary and streaming frames.
-[^shm-reader-rs]: `src/rs/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker` — Per-worker reader `StreamPumpTable` isolation and shutdown cancellation.
-[^streams-http-rs]: `src/rs/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry` — `FrameReceiver` `Infallible` contract and `notify_disconnect`.
-[^core-id-rs]: `src/rs/vertebra-core/src/id.rs` — Fail-loud OS entropy pool and Unix `pthread_atfork` reseed hook.
-[^supervisor-py]: `src/py/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime` — Shared `libpython` validation for packaged `vertebra-server`.
-[^queue-base-py]: `src/py/vertebra/framework/queues/base.py::QueueBackendSettings` — Platform-aware queue backend default (`memory` on `win32`, `shm` on POSIX).
-[^shm-queue-py]: `src/py/vertebra/framework/queues/backends/core.py::SharedQueueBackend` — Multi-process POSIX `SharedQueue` queue backend.
-[^queue-ring-rs]: `src/rs/vertebra-py/src/queue_ring.rs::SharedQueue` — Rust `SharedQueue` configurable POSIX SHM ring with payload spill and CAS store.
-[^transport-py-rs]: `src/rs/vertebra-py/src/transport/mod.rs::init_transport` — Unix-only SHM transport and Windows notify-FD fallback.
-[^channel-bus-py]: `src/py/vertebra/server/channels.py::ChannelBus` — Bounded subscriber backpressure and notification bridge.
-[^pg-notify-py]: `src/py/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource` — PostgreSQL `NOTIFY` 8000-byte frame limit and spill envelopes.
-[^ora-notify-py]: `src/py/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource` — Oracle `TxEventQ` and `DBMS_AQ` notification transport.
-[^wt-bridge-py]: `src/rs/vertebra-py/src/webtransport.rs::register_webtransport_handler` — Embedded `BatchBridge` and SHM worker WebTransport session/stream dispatch (`501` when disabled or unattached).
-[^broker-py]: `src/rs/vertebra-py/src/broker.rs::pubsub_publish` — Worker `pubsub_publish` Embedded and SHM bridge routing.
-[^core-bridge-rs]: `src/rs/vertebra-core/src/ipc.rs::encode_pubsub_message` — Pub/sub inline and one-shot SHM overflow message encoding up to `MAX_PUBSUB_MESSAGE_BYTES` (`16 MiB`).
-[^http-profile-rs]: `src/rs/vertebra-http/src/profile.rs::ProfileEndpoint` — Diagnostic `/debug/pprof/heap` snapshot and `/debug/pprof/profile` authorization and feature guards.
-[^server-loops-py]: `src/py/vertebra/server/loops.py::EventLoopPool` — Inline `EventLoopPool` exit hook and fast-loop eager task factory.
-[^server-platform-py]: `src/py/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` call-graph and `/debug/pprof/heap` `tracemalloc` snapshot boundaries.
-[^rsgi-websocket-py]: `src/py/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol` — RSGI 2.0 WebSocket protocol without subprotocol negotiation.
-[^http-zpages-rs]: `src/rs/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
-[^server-worker-py]: `src/py/vertebra/server/worker/runner.py::Worker` — WebSocket registry construction, mount middleware wrapping, and root WebSocket targets.
-[^vertebra-mount-py]: `src/py/vertebra/server/mounts/runners.py::MountedAppRunner` — Nested `Vertebra` mount progressive streaming, state inheritance, and `before_send` propagation.
-[^openapi-py]: `src/py/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI schema assembly across root and mounted `Vertebra` sub-apps.
-[^app-discovery-py]: `src/py/vertebra/framework/app/core.py::Vertebra` — Discovery publication and worker fallback.
-[^discovery-publish-rs]: `src/rs/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.
-[^discovery-cache-rs]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and conditional withdrawal.
-[^dispatch-mw-py]: `src/py/vertebra/server/dispatch/batch.py::run_worker_middleware_request` — Middleware stream sentinel continuation and abandoned stream cleanup.
-[^server-offload-py]: `src/py/vertebra/server/offload.py::register_middleware_stream_response` — Worker middleware stream response registration and inline fallback.
-[^dispatch-partition-py]: `src/py/vertebra/server/dispatch/batch.py::partition_batch` — Root discovery documents answered ahead of mounts.
-[^http3-rs]: `src/rs/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.
-[^plain-server-rs]: `src/rs/vertebra-http/src/server.rs` — Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled.
+[^asgi-protocol-rs]: `crates/vertebra-py/src/asgi/protocol.rs::AsgiProtocol` — Rust ASGI progressive stream flush and mid-stream `FLAG_ERROR` emission.
+[^rsgi-http-rs]: `crates/vertebra-py/src/rsgi/http.rs::RsgiHttpProtocol` — Rust RSGI HTTP progressive `response_stream` flush.
+[^bridge-http-rs]: `crates/vertebra-http/src/dispatcher/bridge.rs::BridgeCorrelation` — Embedded bridge correlation completion and pre-first-frame stream probe.
+[^correlation-http-rs]: `crates/vertebra-http/src/dispatcher/correlation.rs::InFlightRequests` — `InFlightRequests` pre-first-frame `probe_pending` and `take_closed_with_worker` reclamation.
+[^shm-http-rs]: `crates/vertebra-http/src/dispatcher/shm.rs::ShmDispatcher` — `ShmDispatcher` periodic `sweep_closed_pending` reclamation and `ClosedStreamRing` notification.
+[^grpc-http-rs]: `crates/vertebra-http/src/grpc.rs::is_native_grpc_content_type` — Native gRPC vs gRPC-Web media type classification.
+[^grpc-py-rs]: `crates/vertebra-py/src/grpc.rs::GrpcResponseStream` — Native gRPC response stream pre-first-frame `closed` checks and `max_message_bytes` validation.
+[^ring-pair-rs]: `crates/vertebra-core/src/transport/ring_pair.rs::RingPair` — Unified `VRE2` unary and streaming frames.
+[^shm-reader-rs]: `crates/vertebra-http/src/dispatcher/shm_reader.rs::drain_worker` — Per-worker reader `StreamPumpTable` isolation and shutdown cancellation.
+[^streams-http-rs]: `crates/vertebra-http/src/dispatcher/streams.rs::ResponseStreamRegistry` — `FrameReceiver` `Infallible` contract and `notify_disconnect`.
+[^core-id-rs]: `crates/vertebra-core/src/id.rs` — Fail-loud OS entropy pool and Unix `pthread_atfork` reseed hook.
+[^supervisor-py]: `python/vertebra/supervisor/_supervisor.py::EmbeddedPythonRuntime` — Shared `libpython` validation for packaged `vertebra-server`.
+[^queue-base-py]: `python/vertebra/framework/queues/base.py::QueueBackendSettings` — Platform-aware queue backend default (`memory` on `win32`, `shm` on POSIX).
+[^shm-queue-py]: `python/vertebra/framework/queues/backends/core.py::SharedQueueBackend` — Multi-process POSIX `SharedQueue` queue backend.
+[^queue-ring-rs]: `crates/vertebra-py/src/queue_ring.rs::SharedQueue` — Rust `SharedQueue` configurable POSIX SHM ring with payload spill and CAS store.
+[^transport-py-rs]: `crates/vertebra-py/src/transport/mod.rs::init_transport` — Unix-only SHM transport and Windows notify-FD fallback.
+[^channel-bus-py]: `python/vertebra/server/channels.py::ChannelBus` — Bounded subscriber backpressure and notification bridge.
+[^pg-notify-py]: `python/vertebra/db/adapters/postgres/notify.py::AsyncPostgresNotificationSource` — PostgreSQL `NOTIFY` 8000-byte frame limit and spill envelopes.
+[^ora-notify-py]: `python/vertebra/db/adapters/oracle/notify.py::AsyncOracleNotificationSource` — Oracle `TxEventQ` and `DBMS_AQ` notification transport.
+[^wt-bridge-py]: `crates/vertebra-py/src/webtransport.rs::register_webtransport_handler` — Embedded `BatchBridge` and SHM worker WebTransport session/stream dispatch (`501` when disabled or unattached).
+[^broker-py]: `crates/vertebra-py/src/broker.rs::pubsub_publish` — Worker `pubsub_publish` Embedded and SHM bridge routing.
+[^core-bridge-rs]: `crates/vertebra-core/src/ipc.rs::encode_pubsub_message` — Pub/sub inline and one-shot SHM overflow message encoding up to `MAX_PUBSUB_MESSAGE_BYTES` (`16 MiB`).
+[^http-profile-rs]: `crates/vertebra-http/src/profile.rs::ProfileEndpoint` — Diagnostic `/debug/pprof/heap` snapshot and `/debug/pprof/profile` authorization and feature guards.
+[^server-loops-py]: `python/vertebra/server/loops.py::EventLoopPool` — Inline `EventLoopPool` exit hook and fast-loop eager task factory.
+[^server-platform-py]: `python/vertebra/server/platform.py::ZPagesRegistry` — Diagnostic `/taskz` call-graph and `/debug/pprof/heap` `tracemalloc` snapshot boundaries.
+[^rsgi-websocket-py]: `python/vertebra/server/protocols/rsgi/websocket.py::RsgiWebSocketProtocol` — RSGI 2.0 WebSocket protocol without subprotocol negotiation.
+[^http-zpages-rs]: `crates/vertebra-http/src/zpages.rs::ZPagesEndpoint` — Opt-in HTTP Z-Pages authorization, `2.0 s` diagnostic timeout, and SHM fan-out aggregation.
+[^server-worker-py]: `python/vertebra/server/worker/runner.py::Worker` — WebSocket registry construction, mount middleware wrapping, and root WebSocket targets.
+[^vertebra-mount-py]: `python/vertebra/server/mounts/runners.py::MountedAppRunner` — Nested `Vertebra` mount progressive streaming, state inheritance, and `before_send` propagation.
+[^openapi-py]: `python/vertebra/framework/openapi.py::OpenAPISpecBuilder` — OpenAPI schema assembly across root and mounted `Vertebra` sub-apps.
+[^app-discovery-py]: `python/vertebra/framework/app/core.py::Vertebra` — Discovery publication and worker fallback.
+[^discovery-publish-rs]: `crates/vertebra-py/src/discovery.rs::discovery_publish` — Shared-memory publication of inline and overflow documents.
+[^discovery-cache-rs]: `crates/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache and conditional withdrawal.
+[^dispatch-mw-py]: `python/vertebra/server/dispatch/batch.py::run_worker_middleware_request` — Middleware stream sentinel continuation and abandoned stream cleanup.
+[^server-offload-py]: `python/vertebra/server/offload.py::register_middleware_stream_response` — Worker middleware stream response registration and inline fallback.
+[^dispatch-partition-py]: `python/vertebra/server/dispatch/batch.py::partition_batch` — Root discovery documents answered ahead of mounts.
+[^http3-rs]: `crates/vertebra-http/src/http3.rs` — HTTP/3 response trailers sent with `send_trailers`.
+[^plain-server-rs]: `crates/vertebra-http/src/server.rs` — Cleartext connections served as HTTP/1.1 unless h2c prior knowledge is enabled.
 [^server-guide]: `docs/usage/server-and-workers.md` — Trailer delivery by protocol and streamed compression.
-[^app-ingress-table-py]: `src/py/vertebra/framework/app/core.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
-[^server-main-rs]: `src/rs/vertebra-http/src/main.rs` — Ingress router registration of flattened routes and fallback mounts.
-[^wire-submit]: `src/rs/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
-[^wire-streams]: `src/rs/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
-[^wire-frame]: `src/rs/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
+[^app-ingress-table-py]: `python/vertebra/framework/app/core.py::Vertebra.ingress_route_table` — Flattened mounted `Vertebra` route table emission.
+[^server-main-rs]: `crates/vertebra-http/src/main.rs` — Ingress router registration of flattened routes and fallback mounts.
+[^wire-submit]: `crates/vertebra-py/src/transport/submit.rs::submit_batch_raw` — Batch response handoff.
+[^wire-streams]: `crates/vertebra-py/src/transport/stream.rs::submit_stream_frame` — Stream delivery.
+[^wire-frame]: `crates/vertebra-core/src/transport/ring_pair.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
 [^event-loop-research]: `.agents/bundles/research/custom_event_loop_20261223.md` — Release event-loop matrix and `rloop` 0.5.0 `asyncpg` compatibility findings.

@@ -40,56 +40,56 @@ sources:
   resource: repo:Makefile
   title: Companion extension inventory, build commands and wheel checks
 - id: src-db-contracts
-  resource: repo:src/py/vertebra/db/driver/_common.py
+  resource: repo:python/vertebra/db/driver/_common.py
   title: Generic configuration contract and broker dialect identifiers
 - id: src-db-registry
-  resource: repo:src/py/vertebra/db/registry.py
+  resource: repo:python/vertebra/db/registry.py
   title: Declarative adapter configuration registration and lazy driver resolution
 - id: src-db-contracts-tests
-  resource: repo:src/py/tests/unit/db/driver/test_contracts.py
+  resource: repo:tests/unit/db/driver/test_contracts.py
   title: Unified SQL driver contracts and engine-neutral DB-API semantics
 - id: src-db-capabilities-tests
-  resource: repo:src/py/tests/unit/db/driver/test_capabilities.py
+  resource: repo:tests/unit/db/driver/test_capabilities.py
   title: Driver capability protocols and record struct contracts
 - id: src-db-registry-tests
-  resource: repo:src/py/tests/unit/db/test_registry.py
+  resource: repo:tests/unit/db/test_registry.py
   title: DatabaseRegistry URL parsing, pool_key isolation, and provide_driver resolution
 - id: src-agent-tools
-  resource: repo:src/py/vertebra/agent/tools/__init__.py
+  resource: repo:python/vertebra/agent/tools/__init__.py
   title: Generic typed ToolProvider adaptation and caller-bound confirmation
 - id: src-tool-contracts
-  resource: repo:src/py/vertebra/_typing.py
+  resource: repo:python/vertebra/_typing.py
   title: Neutral ToolProvider and ToolPolicyError contracts exported through vertebra.typing
 - id: src-tool-typing-facade
-  resource: repo:src/py/vertebra/typing.py
+  resource: repo:python/vertebra/typing.py
   title: Public neutral provider contract exports
 - id: src-bigquery-provider
-  resource: repo:src/py/vertebra/db/adapters/bigquery/tools.py
+  resource: repo:python/vertebra/db/adapters/bigquery/tools.py
   title: Adapter-owned BigQuery operations and execution policy
 - id: src-spanner-provider
-  resource: repo:src/py/vertebra/db/adapters/spanner/tools.py
+  resource: repo:python/vertebra/db/adapters/spanner/tools.py
   title: Adapter-owned Spanner operations and execution policy
 - id: src-channel-bus
-  resource: repo:src/py/vertebra/server/channels.py
+  resource: repo:python/vertebra/server/channels.py
   title: Engine-neutral channel fan-out and capability bridges
 - id: src-vertebra-core-src-broker-rs
-  resource: repo:src/rs/vertebra-core/src/broker/mod.rs
-  title: Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs)
+  resource: repo:crates/vertebra-core/src/broker/mod.rs
+  title: Rust implementation module (crates/vertebra-core/src/broker/mod.rs)
 - id: src-vertebra-db-src-lib-rs
-  resource: repo:src/rs/vertebra-db/src/lib.rs
-  title: Rust implementation module (src/rs/vertebra-db/src/lib.rs)
+  resource: repo:crates/vertebra-db/src/lib.rs
+  title: Rust implementation module (crates/vertebra-db/src/lib.rs)
 - id: src-db-init-py
-  resource: repo:src/py/vertebra/db/__init__.py
-  title: Python implementation module (src/py/vertebra/db/__init__.py)
+  resource: repo:python/vertebra/db/__init__.py
+  title: Python implementation module (python/vertebra/db/__init__.py)
 - id: src-extensions-sqlspec-init-py
-  resource: repo:src/py/vertebra/extensions/sqlspec/__init__.py
-  title: Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py)
+  resource: repo:python/vertebra/extensions/sqlspec/__init__.py
+  title: Python implementation module (python/vertebra/extensions/sqlspec/__init__.py)
 - id: src-extensions-alchemy-init-py
-  resource: repo:src/py/vertebra/extensions/alchemy/__init__.py
-  title: Python implementation module (src/py/vertebra/extensions/alchemy/__init__.py)
+  resource: repo:python/vertebra/extensions/alchemy/__init__.py
+  title: Python implementation module (python/vertebra/extensions/alchemy/__init__.py)
 - id: src-extensions-sqlalchemy-dialects-py
-  resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py
-  title: Python implementation module (src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py)
+  resource: repo:python/vertebra/extensions/sqlalchemy/dialects/__init__.py
+  title: Python implementation module (python/vertebra/extensions/sqlalchemy/dialects/__init__.py)
 ---
 
 # ADR-002: Shared-Memory Database Broker and Arrow IPC Data Plane
@@ -127,22 +127,22 @@ The registry's declarative config registration and annotation-only driver import
 
 Provenance sources: [^src-vertebra-core-src-broker-rs], [^src-vertebra-db-src-lib-rs], [^src-db-init-py], [^src-extensions-sqlspec-init-py], [^src-extensions-alchemy-init-py], [^src-extensions-sqlalchemy-dialects-py].
 
-[^src-vertebra-core-src-broker-rs]: `src/rs/vertebra-core/src/broker/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/broker/mod.rs).
-[^src-vertebra-db-src-lib-rs]: `src/rs/vertebra-db/src/lib.rs` — Rust implementation module (src/rs/vertebra-db/src/lib.rs).
-[^src-db-init-py]: `src/py/vertebra/db/__init__.py` — Python implementation module (src/py/vertebra/db/__init__.py).
-[^src-extensions-sqlspec-init-py]: `src/py/vertebra/extensions/sqlspec/__init__.py` — Python implementation module (src/py/vertebra/extensions/sqlspec/__init__.py).
-[^src-extensions-alchemy-init-py]: `src/py/vertebra/extensions/alchemy/__init__.py` — Python implementation module (src/py/vertebra/extensions/alchemy/__init__.py).
-[^src-extensions-sqlalchemy-dialects-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/__init__.py` — Per-engine SQLAlchemy 2.1 sync and async dialects.
+[^src-vertebra-core-src-broker-rs]: `crates/vertebra-core/src/broker/mod.rs` — Rust implementation module (crates/vertebra-core/src/broker/mod.rs).
+[^src-vertebra-db-src-lib-rs]: `crates/vertebra-db/src/lib.rs` — Rust implementation module (crates/vertebra-db/src/lib.rs).
+[^src-db-init-py]: `python/vertebra/db/__init__.py` — Python implementation module (python/vertebra/db/__init__.py).
+[^src-extensions-sqlspec-init-py]: `python/vertebra/extensions/sqlspec/__init__.py` — Python implementation module (python/vertebra/extensions/sqlspec/__init__.py).
+[^src-extensions-alchemy-init-py]: `python/vertebra/extensions/alchemy/__init__.py` — Python implementation module (python/vertebra/extensions/alchemy/__init__.py).
+[^src-extensions-sqlalchemy-dialects-py]: `python/vertebra/extensions/sqlalchemy/dialects/__init__.py` — Per-engine SQLAlchemy 2.1 sync and async dialects.
 
-[^src-db-contracts]: `src/py/vertebra/db/driver/_common.py` — Generic configuration contract and broker dialect identifiers.
-[^src-db-registry]: `src/py/vertebra/db/registry.py` — Declarative adapter configuration registration and lazy driver resolution.
-[^src-db-contracts-tests]: `src/py/tests/unit/db/driver/test_contracts.py` — Unified SQL driver contracts and engine-neutral DB-API semantics.
-[^src-db-capabilities-tests]: `src/py/tests/unit/db/driver/test_capabilities.py` — Driver capability protocols and record struct contracts.
-[^src-db-registry-tests]: `src/py/tests/unit/db/test_registry.py` — `DatabaseRegistry` URL parsing, `pool_key` isolation, and `provide_driver` resolution.
-[^src-agent-tools]: `src/py/vertebra/agent/tools/__init__.py` — Generic typed ToolProvider adaptation and caller-bound confirmation.
-[^src-tool-contracts]: `src/py/vertebra/_typing.py` — Neutral ToolProvider and ToolPolicyError contracts exported through vertebra.typing.
-[^src-tool-typing-facade]: `src/py/vertebra/typing.py` — Public neutral provider contract exports.
-[^src-bigquery-provider]: `src/py/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery operations and execution policy.
-[^src-spanner-provider]: `src/py/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner operations and execution policy.
-[^src-channel-bus]: `src/py/vertebra/server/channels.py` — Engine-neutral channel fan-out and capability bridges.
+[^src-db-contracts]: `python/vertebra/db/driver/_common.py` — Generic configuration contract and broker dialect identifiers.
+[^src-db-registry]: `python/vertebra/db/registry.py` — Declarative adapter configuration registration and lazy driver resolution.
+[^src-db-contracts-tests]: `tests/unit/db/driver/test_contracts.py` — Unified SQL driver contracts and engine-neutral DB-API semantics.
+[^src-db-capabilities-tests]: `tests/unit/db/driver/test_capabilities.py` — Driver capability protocols and record struct contracts.
+[^src-db-registry-tests]: `tests/unit/db/test_registry.py` — `DatabaseRegistry` URL parsing, `pool_key` isolation, and `provide_driver` resolution.
+[^src-agent-tools]: `python/vertebra/agent/tools/__init__.py` — Generic typed ToolProvider adaptation and caller-bound confirmation.
+[^src-tool-contracts]: `python/vertebra/_typing.py` — Neutral ToolProvider and ToolPolicyError contracts exported through vertebra.typing.
+[^src-tool-typing-facade]: `python/vertebra/typing.py` — Public neutral provider contract exports.
+[^src-bigquery-provider]: `python/vertebra/db/adapters/bigquery/tools.py` — Adapter-owned BigQuery operations and execution policy.
+[^src-spanner-provider]: `python/vertebra/db/adapters/spanner/tools.py` — Adapter-owned Spanner operations and execution policy.
+[^src-channel-bus]: `python/vertebra/server/channels.py` — Engine-neutral channel fan-out and capability bridges.
 [^extension-builds]: `Makefile` — Companion extension inventory, build commands and wheel checks.

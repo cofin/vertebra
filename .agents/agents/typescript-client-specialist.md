@@ -1,6 +1,6 @@
 ---
 name: typescript-client-specialist
-description: Implements and remediates TypeScript client SDK, Biome linting, tsup builds, framework adapters, and bundler integration in src/ts/vertebra-client.
+description: Implements and remediates TypeScript client SDK, Biome linting, tsup builds, framework adapters, and bundler integration in js/vertebra-client.
 model: inherit
 mainAgent: false
 subagent: true
@@ -48,10 +48,10 @@ You are a write-enabled specialist executing fixes and implementations in `types
 
 # Verification
 
-1. Run `cd src/ts/vertebra-client && bunx biome check .`.
-2. Run `cd src/ts/vertebra-client && bun run test`.
-3. Run `cd src/ts/vertebra-client && bun run build`.
-4. When touching `src/rs/vertebra-bundler`, run `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-bundler`.
+1. Run `cd js/vertebra-client && bunx biome check .`.
+2. Run `cd js/vertebra-client && bun run test`.
+3. Run `cd js/vertebra-client && bun run build`.
+4. When touching `crates/vertebra-bundler`, run `cargo test --manifest-path Cargo.toml -p vertebra-bundler`.
 
 # Output Contract
 

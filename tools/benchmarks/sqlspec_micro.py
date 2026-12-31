@@ -100,13 +100,13 @@ def verify_runtime_provenance(
 ) -> None:
     """Verify ``vertebra`` and ``vertebra._vertebra`` resolve inside this checkout or its virtualenv.
 
-    Accepts checkout sources under ``src/py/vertebra``, repo-local ``.venv`` and ``.venv-ft``
+    Accepts checkout sources under ``python/vertebra``, repo-local ``.venv`` and ``.venv-ft``
     directories (including symlinked worktree virtualenvs and CI wheels installed into ``.venv``),
     and an active virtualenv located inside ``repo_root``.
     """
     resolved_root = repo_root.resolve()
     allowed_roots: list[Path] = [
-        (resolved_root / "src" / "py" / "vertebra").resolve(),
+        (resolved_root / "python" / "vertebra").resolve(),
         (resolved_root / ".venv").resolve(),
         (resolved_root / ".venv-ft").resolve(),
     ]

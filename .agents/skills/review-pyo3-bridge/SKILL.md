@@ -4,7 +4,7 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 ---
 
 <!-- truth: start -->
-- **Crates & Stubs**: All 17 PyO3 crates (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`) and matching stubs (`src/py/vertebra/{_vertebra,_testing}.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and `src/py/vertebra/db/adapters/<engine>/_native.pyi`).
+- **Crates & Stubs**: All 17 PyO3 crates (`vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`) and matching stubs (`python/vertebra/{_vertebra,_testing}.pyi`, `python/vertebra/{build,storage}/_native.pyi`, and `python/vertebra/db/adapters/<engine>/_native.pyi`).
 - **GIL**: Every `#[pymodule]` declares `gil_used = false` (`FFI-01`).
 - **Detach**: Blocking I/O, waits, and transforms run inside `py.detach(...)` without Python references (`FFI-02`, `FFI-03`).
 - **Lifetimes**: Zero-copy views (`PyBuffer`, `body_view`) never outlive their backing SHM slot (`FFI-04`).
@@ -35,7 +35,7 @@ description: Use when reviewing PyO3 native extension modules, GIL release disci
 2. **Boundary isolation**: Verify no Python object reference crosses into `py.detach` closures (`FFI-03`).
 3. **Buffer lifetimes**: Audit SHM memoryview exposures to ensure release cannot cause use-after-free (`FFI-04`).
 4. **Thread safety**: Check that `#[pyclass]` instances are safe under concurrent multi-threaded access without the GIL (`FFI-05`).
-5. **Stub parity**: Verify that all 17 extension `.pyi` stub sets (`src/py/vertebra/{_vertebra,_testing}.pyi`, `src/py/vertebra/{build,storage}/_native.pyi`, and `src/py/vertebra/db/adapters/<engine>/_native.pyi`) match Rust implementations across `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey` (`FFI-09`).
+5. **Stub parity**: Verify that all 17 extension `.pyi` stub sets (`python/vertebra/{_vertebra,_testing}.pyi`, `python/vertebra/{build,storage}/_native.pyi`, and `python/vertebra/db/adapters/<engine>/_native.pyi`) match Rust implementations across `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey` (`FFI-09`).
 6. **Interning**: Verify hot headers and dictionary keys use `intern!` (`FFI-08`).
 
 ## Suppressions Index
@@ -48,7 +48,7 @@ Shared catalog: [`false-positive-suppressions.md`](../review-core/references/fal
 ## Focused Commands
 
 ```bash
-cargo test --manifest-path src/rs/Cargo.toml -p vertebra-py -p vertebra-bundler -p vertebra-storage -p vertebra-mysql -p vertebra-bigquery -p vertebra-databricks -p vertebra-db2 -p vertebra-mongodb -p vertebra-mssql -p vertebra-spanner -p vertebra-duckdb -p vertebra-oracle -p vertebra-postgres -p vertebra-sqlite -p vertebra-sybase -p vertebra-redis -p vertebra-valkey
+cargo test --manifest-path Cargo.toml -p vertebra-py -p vertebra-bundler -p vertebra-storage -p vertebra-mysql -p vertebra-bigquery -p vertebra-databricks -p vertebra-db2 -p vertebra-mongodb -p vertebra-mssql -p vertebra-spanner -p vertebra-duckdb -p vertebra-oracle -p vertebra-postgres -p vertebra-sqlite -p vertebra-sybase -p vertebra-redis -p vertebra-valkey
 make stubtest
-uv run --no-sync mypy src/py/vertebra
+uv run --no-sync mypy python/vertebra
 ```

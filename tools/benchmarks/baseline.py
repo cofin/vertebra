@@ -494,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _resolve_cargo_target_dir(repo_root: Path) -> Path:
     raw_target = os.environ.get("CARGO_TARGET_DIR")
-    target = Path(raw_target) if raw_target else repo_root / "src/rs/target"
+    target = Path(raw_target) if raw_target else repo_root / "target"
     return target if target.is_absolute() else repo_root / target
 
 

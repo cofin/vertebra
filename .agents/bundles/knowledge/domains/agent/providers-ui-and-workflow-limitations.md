@@ -36,158 +36,158 @@ verified:
     commit: 0e7787446
 sources:
   - id: agent-messages
-    resource: repo:src/py/vertebra/agent/agents.py::AgentMessage
+    resource: repo:python/vertebra/agent/agents.py::AgentMessage
     title: Multimodal AgentMessage content model
   - id: agent-runtime
-    resource: repo:src/py/vertebra/agent/runtime/core.py::AgentRuntime
+    resource: repo:python/vertebra/agent/runtime/core.py::AgentRuntime
     title: AgentRuntime retry rules, GenerationOptions, progress tracking, and aclose lifecycle
   - id: agent-plugin
-    resource: repo:src/py/vertebra/agent/plugin.py::AgentPlugin
+    resource: repo:python/vertebra/agent/plugin.py::AgentPlugin
     title: AgentPlugin shutdown hook registration for AgentRuntime
   - id: provider-http
-    resource: repo:src/py/vertebra/agent/providers/_http.py::ProviderTransport
+    resource: repo:python/vertebra/agent/providers/_http.py::ProviderTransport
     title: Provider HTTP streaming transport, per-adapter limits, tool call ID checks, and continuation accounting
   - id: provider-history
-    resource: repo:src/py/vertebra/agent/providers/_http.py::WireHistoryMemo
+    resource: repo:python/vertebra/agent/providers/_http.py::WireHistoryMemo
     title: Bounded wire history memoization cache
   - id: provider-stream
-    resource: repo:src/py/vertebra/agent/providers/_http.py::BatchStreamMixin
+    resource: repo:python/vertebra/agent/providers/_http.py::BatchStreamMixin
     title: BatchStreamMixin stream flattening adapter
   - id: provider-anthropic
-    resource: repo:src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider
+    resource: repo:python/vertebra/agent/providers/anthropic.py::AnthropicProvider
     title: Anthropic Messages streaming provider adapter
   - id: provider-bedrock
-    resource: repo:src/py/vertebra/agent/providers/bedrock.py::BedrockProvider
+    resource: repo:python/vertebra/agent/providers/bedrock.py::BedrockProvider
     title: AWS Bedrock ConverseStream provider adapter
   - id: provider-chat
-    resource: repo:src/py/vertebra/agent/providers/chat.py::OpenAICompatibleProvider
+    resource: repo:python/vertebra/agent/providers/chat.py::OpenAICompatibleProvider
     title: OpenAI-compatible and OpenRouter provider adapters
   - id: provider-google
-    resource: repo:src/py/vertebra/agent/providers/google.py::GoogleGenAIProvider
+    resource: repo:python/vertebra/agent/providers/google.py::GoogleGenAIProvider
     title: Google GenAI Developer and Vertex AI provider adapter
   - id: provider-ollama
-    resource: repo:src/py/vertebra/agent/providers/ollama.py::OllamaProvider
+    resource: repo:python/vertebra/agent/providers/ollama.py::OllamaProvider
     title: Ollama native /api/chat NDJSON provider adapter
   - id: provider-responses
-    resource: repo:src/py/vertebra/agent/providers/responses.py::OpenAIProvider
+    resource: repo:python/vertebra/agent/providers/responses.py::OpenAIProvider
     title: OpenAI and Azure OpenAI Responses API adapters
   - id: rs-http-client
-    resource: repo:src/rs/vertebra-py/src/http_client.rs::provider_stream
+    resource: repo:crates/vertebra-py/src/http_client.rs::provider_stream
     title: Native provider_stream signature and framing defaults
   - id: rs-py-errors
-    resource: repo:src/rs/vertebra-py/src/errors.rs::ProviderHttpError
+    resource: repo:crates/vertebra-py/src/errors.rs::ProviderHttpError
     title: Redacted ProviderHttpError and ProviderStreamError Python types
   - id: rs-outbound-client
-    resource: repo:src/rs/vertebra-core/src/outbound/client.rs::OutboundClientConfig
+    resource: repo:crates/vertebra-core/src/outbound/client.rs::OutboundClientConfig
     title: Outbound HTTP client timeout and response size defaults
   - id: rs-stream-drive
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/stream.rs::drive
+    resource: repo:crates/vertebra-core/src/outbound/provider/stream.rs::drive
     title: Rust provider stream driver and error status remapping
   - id: rs-anthropic
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/anthropic.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/anthropic.rs
     title: Rust Anthropic SSE wire decoder
   - id: rs-bedrock
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/bedrock.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/bedrock.rs
     title: Rust Bedrock EventStream wire decoder
   - id: rs-openai-chat
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/openai_chat.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/openai_chat.rs
     title: Rust OpenAI chat completions SSE wire decoder
   - id: rs-gemini
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/gemini.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/gemini.rs
     title: Rust Gemini GenerateContent and Interactions wire decoders
   - id: rs-ollama
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/ollama.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/ollama.rs
     title: Rust Ollama NDJSON wire decoder
   - id: rs-responses
-    resource: repo:src/rs/vertebra-core/src/outbound/provider/responses.rs
+    resource: repo:crates/vertebra-core/src/outbound/provider/responses.rs
     title: Rust OpenAI Responses SSE wire decoder
   - id: core-schema
-    resource: repo:src/py/vertebra/agent/core/schema.py::extract_a2ui_resource_uris
+    resource: repo:python/vertebra/agent/core/schema.py::extract_a2ui_resource_uris
     title: Multi-URI A2UI resource extraction and syntax validation
   - id: ui-a2ui
-    resource: repo:src/py/vertebra/agent/ui/a2ui.py::validate_a2ui_peer_settings
+    resource: repo:python/vertebra/agent/ui/a2ui.py::validate_a2ui_peer_settings
     title: A2UI capability validation, catalog constants, reserved tool checks, and A2A helpers
   - id: ui-builder
-    resource: repo:src/py/vertebra/agent/ui/builder.py::UIComponent
+    resource: repo:python/vertebra/agent/ui/builder.py::UIComponent
     title: Closed nine-component A2UI Surface builder
   - id: ui-html-fallback
-    resource: repo:src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html
+    resource: repo:python/vertebra/agent/ui/html_fallback.py::render_sep1865_html
     title: Static SEP-1865 HTML fallback renderer and URL sanitizer
   - id: mcp-models
-    resource: repo:src/py/vertebra/agent/mcp/models.py::A2UI_DEFAULT_CATALOG_ID
+    resource: repo:python/vertebra/agent/mcp/models.py::A2UI_DEFAULT_CATALOG_ID
     title: Shared A2UI default catalog identifier constant
   - id: mcp-server
-    resource: repo:src/py/vertebra/agent/mcp/server.py::MCPServer
+    resource: repo:python/vertebra/agent/mcp/server.py::MCPServer
     title: MCP server static A2UI and SEP-1865 resource registration
   - id: mcp-service
-    resource: repo:src/py/vertebra/agent/mcp/service.py
+    resource: repo:python/vertebra/agent/mcp/service.py
     title: MCP exact reserved A2UI tool gating
   - id: mcp-catalog
-    resource: repo:src/py/vertebra/agent/mcp/registry/catalog.py::validate_ui_links_for
+    resource: repo:python/vertebra/agent/mcp/registry/catalog.py::validate_ui_links_for
     title: MCP catalog A2UI link validation
   - id: mcp-validator
-    resource: repo:src/py/vertebra/agent/mcp/validator.py::validate_mcp_readiness
+    resource: repo:python/vertebra/agent/mcp/validator.py::validate_mcp_readiness
     title: MCP readiness checks for A2UI UI resource links
   - id: provider-types
-    resource: repo:src/py/vertebra/agent/providers/types.py::ModelCapabilities
+    resource: repo:python/vertebra/agent/providers/types.py::ModelCapabilities
     title: Model provider capabilities, ServiceTier, and multimodal ContentPart types
   - id: provider-fallback
-    resource: repo:src/py/vertebra/agent/providers/fallback.py::FallbackModelProvider
+    resource: repo:python/vertebra/agent/providers/fallback.py::FallbackModelProvider
     title: Pre-delta failover model provider wrapper
   - id: workflow-engine
-    resource: repo:src/py/vertebra/agent/workflow/engine.py::WorkflowEngine
+    resource: repo:python/vertebra/agent/workflow/engine.py::WorkflowEngine
     title: Event-driven graph WorkflowEngine with durable checkpoints, run deadlines, and HITL resume
   - id: workflow-graph
-    resource: repo:src/py/vertebra/agent/workflow/graph.py::Workflow
+    resource: repo:python/vertebra/agent/workflow/graph.py::Workflow
     title: Clean-break edges-first Workflow graph definition and RequestInput interrupts
   - id: workflow-plan
-    resource: repo:src/py/vertebra/agent/workflow/plan.py::WorkflowPlan
+    resource: repo:python/vertebra/agent/workflow/plan.py::WorkflowPlan
     title: Model-authored WorkflowPlan validation, step timeouts, execution, and reservation lease tracking
   - id: workflow-schema
-    resource: repo:src/py/vertebra/agent/workflow/_schema.py::validate_json_schema
+    resource: repo:python/vertebra/agent/workflow/_schema.py::validate_json_schema
     title: JSON Schema validator for workflow plan literal and resolved arguments
   - id: workflow-store
-    resource: repo:src/py/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore
+    resource: repo:python/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore
     title: Multi-host CacheWorkflowCheckpointStore and single-host SQLiteWorkflowCheckpointStore
   - id: confirmation-gate
-    resource: repo:src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate
+    resource: repo:python/vertebra/agent/confirmation.py::AsyncConfirmationGate
     title: Tool confirmation gates with memory default and CacheConfirmationStore
   - id: agent-sessions
-    resource: repo:src/py/vertebra/agent/sessions/protocol.py::AgentSessionStore
+    resource: repo:python/vertebra/agent/sessions/protocol.py::AgentSessionStore
     title: Agent session stores and process-local locking
   - id: agent-sessions-sql
-    resource: repo:src/py/vertebra/agent/sessions/sql.py::SQLSpecSessionStore
+    resource: repo:python/vertebra/agent/sessions/sql.py::SQLSpecSessionStore
     title: SQL session stores with owner validation and compare-and-swap persistence
   - id: agent-controller
-    resource: repo:src/py/vertebra/agent/controller.py::AgentChatController
+    resource: repo:python/vertebra/agent/controller.py::AgentChatController
     title: Chat controller queued turns with optional queue_service and shared owner checks
   - id: agent-planning
-    resource: repo:src/py/vertebra/agent/planning.py::WorkflowPlanner
+    resource: repo:python/vertebra/agent/planning.py::WorkflowPlanner
     title: PlanTree conversion and raw JSON workflow planner
   - id: agent-environments
-    resource: repo:src/py/vertebra/agent/environments.py::LocalEnvironment
+    resource: repo:python/vertebra/agent/environments.py::LocalEnvironment
     title: Workspace-confined LocalEnvironment sandbox implementation
   - id: bots-router
-    resource: repo:src/py/vertebra/agent/bots/router.py::BotRouter
+    resource: repo:python/vertebra/agent/bots/router.py::BotRouter
     title: Native chat bot router for Slack, Discord, and Google Chat adapters
   - id: a2a-v03-compat
-    resource: repo:src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher
+    resource: repo:python/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher
     title: A2A 0.3 compatibility dispatcher without ListTasks
   - id: a2a-routes
-    resource: repo:src/py/vertebra/agent/a2a/routes.py::A2AHttpHandler
+    resource: repo:python/vertebra/agent/a2a/routes.py::A2AHttpHandler
     title: Native A2A route handler reserving /v1 for A2A 0.3 REST
   - id: a2a-sdk
-    resource: repo:src/py/vertebra/agent/a2a/sdk.py::A2ABindingsConfig
+    resource: repo:python/vertebra/agent/a2a/sdk.py::A2ABindingsConfig
     title: A2ABindingsConfig with opt-in OpenTelemetryPlugin toggle
   - id: a2a-client
-    resource: repo:src/py/vertebra/agent/bridges/a2a.py::A2AClient
+    resource: repo:python/vertebra/agent/bridges/a2a.py::A2AClient
     title: Outbound A2A client requiring AsyncHttpClient.stream for SSE
 ---
 
 # Agent Providers, A2UI Surfaces, and Workflow Durability Limitations
 
 <!-- truth: start -->
-- Model providers under `src/py/vertebra/agent/providers/` support streaming POST calls with multimodal `AgentMessage.content`, `output_schema`, `tool_choice`, `prompt_cache_key`, `ServiceTier`, HTTP `529` retry/failover (`FallbackModelProvider`), local `tool_call_id` validation (`require_tool_call_id`), per-adapter stream limits (`max_frame_bytes`, `max_buffered_bytes`, `timeout_s`), and bounded continuation hops (`max_hops=16`) with cumulative `cost_usd`; live cloud suites remain opt-in and skipped offline by default [^agent-messages] [^provider-types] [^provider-http] [^provider-fallback] [^agent-runtime] [^agent-plugin].
+- Model providers under `python/vertebra/agent/providers/` support streaming POST calls with multimodal `AgentMessage.content`, `output_schema`, `tool_choice`, `prompt_cache_key`, `ServiceTier`, HTTP `529` retry/failover (`FallbackModelProvider`), local `tool_call_id` validation (`require_tool_call_id`), per-adapter stream limits (`max_frame_bytes`, `max_buffered_bytes`, `timeout_s`), and bounded continuation hops (`max_hops=16`) with cumulative `cost_usd`; live cloud suites remain opt-in and skipped offline by default [^agent-messages] [^provider-types] [^provider-http] [^provider-fallback] [^agent-runtime] [^agent-plugin].
 - Provider-specific omissions remain: `BedrockProvider` omits `guardrailConfig`, `additionalModelRequestFields`, and media blocks inside `toolResult`; `GoogleGenAIProvider` omits server tools and a `v1` endpoint toggle; `OllamaProvider` targets `/api/chat` NDJSON only; `OpenAIProvider`/`AzureOpenAIProvider` ignore `top_k` and `stop_sequences` and omit `metadata`, `truncation`, and built-in server tools [^provider-bedrock] [^provider-google] [^provider-ollama] [^provider-responses].
 - A2UI remains `v1.0` only (no `v0.8` or `v0.9` dialects). A2UI helpers restrict reserved tool gating (`is_reserved_a2ui_tool`) to the four exact `A2UI_RESERVED_TOOLS` names, extract and validate multiple A2UI URIs across `Mapping` and `msgspec.Struct` payloads, and support `Form.action_context` and `Surface.template` overrides; `to_a2ui_messages` remains snapshot-only, `MCPServer` pre-renders static surface resources once at registration, and `html_fallback.py` emits static zero-JS HTML with plain-string `FormField.options` and `px`/`rem`/`em`/`%` `gap` values only [^ui-a2ui] [^core-schema] [^ui-builder] [^ui-html-fallback] [^mcp-server] [^mcp-service].
 - A2A `0.3.0` compatibility omits `ListTasks` in both REST and JSON-RPC, reserves `/v1` on HTTP+JSON prefixes (preventing `1.0` tenant slugs named `"v1"`), requires `opentelemetry-api` when `enable_otel_plugin=True`, and requires an `AsyncHttpClient` implementing `stream()` for `A2AClient.stream_message` [^a2a-v03-compat] [^a2a-routes] [^a2a-sdk] [^a2a-client].
@@ -203,13 +203,13 @@ This chapter documents verified remaining capability boundaries, intentional des
 
 ### Model Providers
 
-Cross-provider boundaries across `src/py/vertebra/agent/providers/`:
+Cross-provider boundaries across `python/vertebra/agent/providers/`:
 
 - **Per-adapter transport controls and continuation accounting**: `ProviderTransport` and all six provider families accept `max_frame_bytes` (default `16_777_216`), `max_buffered_bytes` (default `1_048_576`), `timeout_s` (default `None`), and `max_hops` (default `16`). `stream_batches` stops with `ValueError` before exceeding `max_hops`, sums `usage` and `cost_usd` across hops, returns `None` for `usage` (or `cache_write_input_tokens`) if any hop omits it, returns `None` for `cost_usd` if any hop omits cost, keeps `response_model` and `finish_reason` from the terminal hop, and withholds tool calls until the final hop completes [^provider-http] [^rs-http-client].
 - **Stream error retry and HTTP 401 scope**: `ProviderStreamError` subclasses `(HttpClientError, ValueError)` without a `status_code`, and `stream_batches` raises `ValueError` on incomplete summaries. `AgentRuntime._is_retryable` retries `(ConnectionError, TimeoutError)` and HTTP statuses `408`, `429`, `500`–`599` (neither stream errors nor HTTP 401; only `GoogleGenAIProvider` performs a single pre-yield 401 retry after invalidating `_token_cache`) [^rs-py-errors] [^provider-http] [^agent-runtime] [^provider-google].
 - **Wire history cache behavior**: `WireHistoryMemo` defaults to `capacity=256`, raises `ValueError` below 1, and holds strong references to `AgentMessage` objects keyed by `(id(message), variant)` until eviction. It releases its lock while building, so concurrent misses compute the same history more than once [^provider-history].
 
-Adapter-specific boundaries (`GenerationOptions` covers `temperature`, `max_tokens`, `top_p`, `top_k`, `stop_sequences`, `output_schema`, `prompt_cache_key`, `service_tier`, and `tool_choice` across providers with wire-specific omissions below; live cloud tests in `src/py/tests/integration/agent/test_providers_live.py`, `src/py/tests/integration/agent/test_decisions_live.py`, and preview Google Cloud endpoints stay skipped offline unless credentials and `VERTEBRA_LIVE_*` variables are set):
+Adapter-specific boundaries (`GenerationOptions` covers `temperature`, `max_tokens`, `top_p`, `top_k`, `stop_sequences`, `output_schema`, `prompt_cache_key`, `service_tier`, and `tool_choice` across providers with wire-specific omissions below; live cloud tests in `tests/integration/agent/test_providers_live.py`, `tests/integration/agent/test_decisions_live.py`, and preview Google Cloud endpoints stay skipped offline unless credentials and `VERTEBRA_LIVE_*` variables are set):
 
 - **Anthropic (`anthropic.py`)**: Defaults `max_tokens=4096` and `anthropic_version="2023-06-01"`. Supports `tool_choice`, `output_config.format`, system `cache_control`, `service_tier` (`standard`, `priority`), `anthropic_beta` headers, and validated `extra_headers` (rejecting reserved header overrides, duplicates, and control characters), and validates missing `api_key` locally when targeting the default endpoint without an injected `client` [^provider-anthropic].
 - **Bedrock (`bedrock.py`)**: Supports `toolChoice`, `BinaryPart`, `s3://` `FileUriPart`, prompt caching (`cache_system=True` and `TextPart(cache_control="ephemeral")` emitting `{"cachePoint": {"type": "default"}}`), and structured `toolResult` blocks (`status: "error"` with text for errors, `[{"text": ...}]` for string outputs, `[{"json": ...}]` for non-string outputs). Omits `guardrailConfig`, `additionalModelRequestFields`, and media blocks inside `toolResult` [^provider-bedrock].
@@ -264,54 +264,54 @@ Adapter-specific boundaries (`GenerationOptions` covers `temperature`, `max_toke
 
 ## Audit Scope
 
-This chapter covers `src/py/vertebra/agent/providers/`, `src/py/vertebra/agent/ui/`, `src/py/vertebra/agent/workflow/`, `src/py/vertebra/agent/workflow_store.py`, `src/py/vertebra/agent/confirmation.py`, `src/py/vertebra/agent/sessions/`, `src/py/vertebra/agent/controller.py`, `src/py/vertebra/agent/planning.py`, `src/py/vertebra/agent/environments.py`, `src/py/vertebra/agent/bots/router.py`, A2A `0.3.0` compatibility boundaries in `src/py/vertebra/agent/a2a/{_v03_compat.py,routes.py,sdk.py}` and `src/py/vertebra/agent/bridges/a2a.py`, and paired Rust wire decoders under `src/rs/vertebra-core/src/outbound/provider/`. Protocol transport boundaries for MCP, A2A, ACP, OAuth proxy, and Gemini Live live in [MCP Implementation Limitations](mcp-limitations.md).
+This chapter covers `python/vertebra/agent/providers/`, `python/vertebra/agent/ui/`, `python/vertebra/agent/workflow/`, `python/vertebra/agent/workflow_store.py`, `python/vertebra/agent/confirmation.py`, `python/vertebra/agent/sessions/`, `python/vertebra/agent/controller.py`, `python/vertebra/agent/planning.py`, `python/vertebra/agent/environments.py`, `python/vertebra/agent/bots/router.py`, A2A `0.3.0` compatibility boundaries in `python/vertebra/agent/a2a/{_v03_compat.py,routes.py,sdk.py}` and `python/vertebra/agent/bridges/a2a.py`, and paired Rust wire decoders under `crates/vertebra-core/src/outbound/provider/`. Protocol transport boundaries for MCP, A2A, ACP, OAuth proxy, and Gemini Live live in [MCP Implementation Limitations](mcp-limitations.md).
 
-[^agent-messages]: `src/py/vertebra/agent/agents.py::AgentMessage`: Multimodal `AgentMessage` content model (`str | Sequence[ContentPart]`).
-[^agent-runtime]: `src/py/vertebra/agent/runtime/core.py::AgentRuntime`: `AgentRuntime` retry rules, `GenerationOptions`, progress tracking, and `aclose()` lifecycle.
-[^agent-plugin]: `src/py/vertebra/agent/plugin.py::AgentPlugin`: `AgentPlugin` shutdown hook registration for `AgentRuntime`.
-[^provider-types]: `src/py/vertebra/agent/providers/types.py::ModelCapabilities`: Provider capability declarations, `ServiceTier`, and multimodal `ContentPart` types.
-[^provider-fallback]: `src/py/vertebra/agent/providers/fallback.py::FallbackModelProvider`: Pre-delta failover wrapper over ordered providers.
-[^provider-http]: `src/py/vertebra/agent/providers/_http.py::ProviderTransport`: Provider HTTP streaming transport, per-adapter limits, `require_tool_call_id`, and continuation accounting.
-[^provider-history]: `src/py/vertebra/agent/providers/_http.py::WireHistoryMemo`: Bounded wire history memoization cache.
-[^provider-stream]: `src/py/vertebra/agent/providers/_http.py::BatchStreamMixin`: `BatchStreamMixin` stream flattening adapter.
-[^provider-anthropic]: `src/py/vertebra/agent/providers/anthropic.py::AnthropicProvider`: Anthropic Messages streaming provider adapter.
-[^provider-bedrock]: `src/py/vertebra/agent/providers/bedrock.py::BedrockProvider`: AWS Bedrock ConverseStream provider adapter.
-[^provider-chat]: `src/py/vertebra/agent/providers/chat.py::OpenAICompatibleProvider`: OpenAI-compatible and OpenRouter provider adapters.
-[^provider-google]: `src/py/vertebra/agent/providers/google.py::GoogleGenAIProvider`: Google GenAI Developer and Vertex AI provider adapter.
-[^provider-ollama]: `src/py/vertebra/agent/providers/ollama.py::OllamaProvider`: Ollama native `/api/chat` NDJSON provider adapter.
-[^provider-responses]: `src/py/vertebra/agent/providers/responses.py::OpenAIProvider`: OpenAI and Azure OpenAI Responses API adapters.
-[^rs-http-client]: `src/rs/vertebra-py/src/http_client.rs::provider_stream`: Native `provider_stream` signature and framing defaults.
-[^rs-py-errors]: `src/rs/vertebra-py/src/errors.rs::ProviderHttpError`: Redacted `ProviderHttpError` and `ProviderStreamError` Python types.
-[^rs-outbound-client]: `src/rs/vertebra-core/src/outbound/client.rs::OutboundClientConfig`: Outbound HTTP client timeout and response size defaults.
-[^rs-stream-drive]: `src/rs/vertebra-core/src/outbound/provider/stream.rs::drive`: Rust provider stream driver and error status remapping.
-[^rs-anthropic]: `src/rs/vertebra-core/src/outbound/provider/anthropic.rs`: Rust Anthropic SSE wire decoder.
-[^rs-bedrock]: `src/rs/vertebra-core/src/outbound/provider/bedrock.rs`: Rust Bedrock EventStream wire decoder.
-[^rs-openai-chat]: `src/rs/vertebra-core/src/outbound/provider/openai_chat.rs`: Rust OpenAI chat completions SSE wire decoder.
-[^rs-gemini]: `src/rs/vertebra-core/src/outbound/provider/gemini.rs`: Rust Gemini GenerateContent and Interactions wire decoders.
-[^rs-ollama]: `src/rs/vertebra-core/src/outbound/provider/ollama.rs`: Rust Ollama NDJSON wire decoder.
-[^rs-responses]: `src/rs/vertebra-core/src/outbound/provider/responses.rs`: Rust OpenAI Responses SSE wire decoder.
-[^core-schema]: `src/py/vertebra/agent/core/schema.py::extract_a2ui_resource_uris`: Multi-URI A2UI resource extraction and syntax validation.
-[^ui-a2ui]: `src/py/vertebra/agent/ui/a2ui.py::validate_a2ui_peer_settings`: A2UI capability validation, catalog constants, reserved tool checks, and A2A helpers.
-[^ui-builder]: `src/py/vertebra/agent/ui/builder.py::UIComponent`: Closed nine-component A2UI `Surface` builder.
-[^ui-html-fallback]: `src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html`: Static SEP-1865 HTML fallback renderer and URL sanitizer.
-[^mcp-models]: `src/py/vertebra/agent/mcp/models.py::A2UI_DEFAULT_CATALOG_ID`: Shared A2UI default catalog identifier constant.
-[^mcp-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer`: MCP server static A2UI and SEP-1865 resource registration.
-[^mcp-service]: `src/py/vertebra/agent/mcp/service.py`: MCP exact reserved A2UI tool gating.
-[^mcp-catalog]: `src/py/vertebra/agent/mcp/registry/catalog.py::validate_ui_links_for`: MCP catalog A2UI link validation.
-[^mcp-validator]: `src/py/vertebra/agent/mcp/validator.py::validate_mcp_readiness`: MCP readiness checks for A2UI UI resource links.
-[^workflow-engine]: `src/py/vertebra/agent/workflow/engine.py::WorkflowEngine`: Event-driven graph `WorkflowEngine` with durable checkpoints, run deadlines, and HITL resume.
-[^workflow-graph]: `src/py/vertebra/agent/workflow/graph.py::Workflow`: Clean-break edges-first `Workflow` graph definition and `RequestInput` interrupts.
-[^workflow-plan]: `src/py/vertebra/agent/workflow/plan.py::WorkflowPlan`: Model-authored `WorkflowPlan` validation, step timeouts, execution, and reservation lease tracking.
-[^workflow-schema]: `src/py/vertebra/agent/workflow/_schema.py::validate_json_schema`: JSON Schema validator for workflow plan literal and resolved arguments.
-[^workflow-store]: `src/py/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore`: Multi-host `CacheWorkflowCheckpointStore` and single-host `SQLiteWorkflowCheckpointStore`.
-[^confirmation-gate]: `src/py/vertebra/agent/confirmation.py::AsyncConfirmationGate`: Tool confirmation gates with memory default and `CacheConfirmationStore`.
-[^agent-sessions]: `src/py/vertebra/agent/sessions/protocol.py::AgentSessionStore`: Agent session stores and process-local locking.
-[^agent-sessions-sql]: `src/py/vertebra/agent/sessions/sql.py::SQLSpecSessionStore`: SQL session stores with owner validation and compare-and-swap persistence.
-[^agent-controller]: `src/py/vertebra/agent/controller.py::AgentChatController`: Chat controller queued turns with optional `queue_service` and shared owner checks.
-[^agent-planning]: `src/py/vertebra/agent/planning.py::WorkflowPlanner`: `PlanTree` conversion and raw JSON workflow planner.
-[^agent-environments]: `src/py/vertebra/agent/environments.py::LocalEnvironment`: Workspace-confined `LocalEnvironment` sandbox implementation (remote adapters `E2B`, `Daytona`, `OpenSandbox`, and `k8s-agent-sandbox` remain unshipped).
-[^bots-router]: `src/py/vertebra/agent/bots/router.py::BotRouter`: Native chat bot router for Slack, Discord, and Google Chat adapters (`TeamsRunner` and `LiveKitRunner` remain unshipped).
-[^a2a-v03-compat]: `src/py/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher`: A2A `0.3.0` compatibility dispatcher omitting `ListTasks`.
-[^a2a-routes]: `src/py/vertebra/agent/a2a/routes.py::A2AHttpHandler`: Native A2A route handler reserving `/v1` on HTTP+JSON prefixes for A2A `0.3.0`.
-[^a2a-sdk]: `src/py/vertebra/agent/a2a/sdk.py::A2ABindingsConfig`: `A2ABindingsConfig` with opt-in `enable_otel_plugin` requiring `opentelemetry-api` (`a2a-sdk[telemetry]`).
-[^a2a-client]: `src/py/vertebra/agent/bridges/a2a.py::A2AClient`: Outbound A2A client requiring an `AsyncHttpClient` supporting `stream()` for SSE streaming.
+[^agent-messages]: `python/vertebra/agent/agents.py::AgentMessage`: Multimodal `AgentMessage` content model (`str | Sequence[ContentPart]`).
+[^agent-runtime]: `python/vertebra/agent/runtime/core.py::AgentRuntime`: `AgentRuntime` retry rules, `GenerationOptions`, progress tracking, and `aclose()` lifecycle.
+[^agent-plugin]: `python/vertebra/agent/plugin.py::AgentPlugin`: `AgentPlugin` shutdown hook registration for `AgentRuntime`.
+[^provider-types]: `python/vertebra/agent/providers/types.py::ModelCapabilities`: Provider capability declarations, `ServiceTier`, and multimodal `ContentPart` types.
+[^provider-fallback]: `python/vertebra/agent/providers/fallback.py::FallbackModelProvider`: Pre-delta failover wrapper over ordered providers.
+[^provider-http]: `python/vertebra/agent/providers/_http.py::ProviderTransport`: Provider HTTP streaming transport, per-adapter limits, `require_tool_call_id`, and continuation accounting.
+[^provider-history]: `python/vertebra/agent/providers/_http.py::WireHistoryMemo`: Bounded wire history memoization cache.
+[^provider-stream]: `python/vertebra/agent/providers/_http.py::BatchStreamMixin`: `BatchStreamMixin` stream flattening adapter.
+[^provider-anthropic]: `python/vertebra/agent/providers/anthropic.py::AnthropicProvider`: Anthropic Messages streaming provider adapter.
+[^provider-bedrock]: `python/vertebra/agent/providers/bedrock.py::BedrockProvider`: AWS Bedrock ConverseStream provider adapter.
+[^provider-chat]: `python/vertebra/agent/providers/chat.py::OpenAICompatibleProvider`: OpenAI-compatible and OpenRouter provider adapters.
+[^provider-google]: `python/vertebra/agent/providers/google.py::GoogleGenAIProvider`: Google GenAI Developer and Vertex AI provider adapter.
+[^provider-ollama]: `python/vertebra/agent/providers/ollama.py::OllamaProvider`: Ollama native `/api/chat` NDJSON provider adapter.
+[^provider-responses]: `python/vertebra/agent/providers/responses.py::OpenAIProvider`: OpenAI and Azure OpenAI Responses API adapters.
+[^rs-http-client]: `crates/vertebra-py/src/http_client.rs::provider_stream`: Native `provider_stream` signature and framing defaults.
+[^rs-py-errors]: `crates/vertebra-py/src/errors.rs::ProviderHttpError`: Redacted `ProviderHttpError` and `ProviderStreamError` Python types.
+[^rs-outbound-client]: `crates/vertebra-core/src/outbound/client.rs::OutboundClientConfig`: Outbound HTTP client timeout and response size defaults.
+[^rs-stream-drive]: `crates/vertebra-core/src/outbound/provider/stream.rs::drive`: Rust provider stream driver and error status remapping.
+[^rs-anthropic]: `crates/vertebra-core/src/outbound/provider/anthropic.rs`: Rust Anthropic SSE wire decoder.
+[^rs-bedrock]: `crates/vertebra-core/src/outbound/provider/bedrock.rs`: Rust Bedrock EventStream wire decoder.
+[^rs-openai-chat]: `crates/vertebra-core/src/outbound/provider/openai_chat.rs`: Rust OpenAI chat completions SSE wire decoder.
+[^rs-gemini]: `crates/vertebra-core/src/outbound/provider/gemini.rs`: Rust Gemini GenerateContent and Interactions wire decoders.
+[^rs-ollama]: `crates/vertebra-core/src/outbound/provider/ollama.rs`: Rust Ollama NDJSON wire decoder.
+[^rs-responses]: `crates/vertebra-core/src/outbound/provider/responses.rs`: Rust OpenAI Responses SSE wire decoder.
+[^core-schema]: `python/vertebra/agent/core/schema.py::extract_a2ui_resource_uris`: Multi-URI A2UI resource extraction and syntax validation.
+[^ui-a2ui]: `python/vertebra/agent/ui/a2ui.py::validate_a2ui_peer_settings`: A2UI capability validation, catalog constants, reserved tool checks, and A2A helpers.
+[^ui-builder]: `python/vertebra/agent/ui/builder.py::UIComponent`: Closed nine-component A2UI `Surface` builder.
+[^ui-html-fallback]: `python/vertebra/agent/ui/html_fallback.py::render_sep1865_html`: Static SEP-1865 HTML fallback renderer and URL sanitizer.
+[^mcp-models]: `python/vertebra/agent/mcp/models.py::A2UI_DEFAULT_CATALOG_ID`: Shared A2UI default catalog identifier constant.
+[^mcp-server]: `python/vertebra/agent/mcp/server.py::MCPServer`: MCP server static A2UI and SEP-1865 resource registration.
+[^mcp-service]: `python/vertebra/agent/mcp/service.py`: MCP exact reserved A2UI tool gating.
+[^mcp-catalog]: `python/vertebra/agent/mcp/registry/catalog.py::validate_ui_links_for`: MCP catalog A2UI link validation.
+[^mcp-validator]: `python/vertebra/agent/mcp/validator.py::validate_mcp_readiness`: MCP readiness checks for A2UI UI resource links.
+[^workflow-engine]: `python/vertebra/agent/workflow/engine.py::WorkflowEngine`: Event-driven graph `WorkflowEngine` with durable checkpoints, run deadlines, and HITL resume.
+[^workflow-graph]: `python/vertebra/agent/workflow/graph.py::Workflow`: Clean-break edges-first `Workflow` graph definition and `RequestInput` interrupts.
+[^workflow-plan]: `python/vertebra/agent/workflow/plan.py::WorkflowPlan`: Model-authored `WorkflowPlan` validation, step timeouts, execution, and reservation lease tracking.
+[^workflow-schema]: `python/vertebra/agent/workflow/_schema.py::validate_json_schema`: JSON Schema validator for workflow plan literal and resolved arguments.
+[^workflow-store]: `python/vertebra/agent/workflow_store.py::CacheWorkflowCheckpointStore`: Multi-host `CacheWorkflowCheckpointStore` and single-host `SQLiteWorkflowCheckpointStore`.
+[^confirmation-gate]: `python/vertebra/agent/confirmation.py::AsyncConfirmationGate`: Tool confirmation gates with memory default and `CacheConfirmationStore`.
+[^agent-sessions]: `python/vertebra/agent/sessions/protocol.py::AgentSessionStore`: Agent session stores and process-local locking.
+[^agent-sessions-sql]: `python/vertebra/agent/sessions/sql.py::SQLSpecSessionStore`: SQL session stores with owner validation and compare-and-swap persistence.
+[^agent-controller]: `python/vertebra/agent/controller.py::AgentChatController`: Chat controller queued turns with optional `queue_service` and shared owner checks.
+[^agent-planning]: `python/vertebra/agent/planning.py::WorkflowPlanner`: `PlanTree` conversion and raw JSON workflow planner.
+[^agent-environments]: `python/vertebra/agent/environments.py::LocalEnvironment`: Workspace-confined `LocalEnvironment` sandbox implementation (remote adapters `E2B`, `Daytona`, `OpenSandbox`, and `k8s-agent-sandbox` remain unshipped).
+[^bots-router]: `python/vertebra/agent/bots/router.py::BotRouter`: Native chat bot router for Slack, Discord, and Google Chat adapters (`TeamsRunner` and `LiveKitRunner` remain unshipped).
+[^a2a-v03-compat]: `python/vertebra/agent/a2a/_v03_compat.py::V03CompatDispatcher`: A2A `0.3.0` compatibility dispatcher omitting `ListTasks`.
+[^a2a-routes]: `python/vertebra/agent/a2a/routes.py::A2AHttpHandler`: Native A2A route handler reserving `/v1` on HTTP+JSON prefixes for A2A `0.3.0`.
+[^a2a-sdk]: `python/vertebra/agent/a2a/sdk.py::A2ABindingsConfig`: `A2ABindingsConfig` with opt-in `enable_otel_plugin` requiring `opentelemetry-api` (`a2a-sdk[telemetry]`).
+[^a2a-client]: `python/vertebra/agent/bridges/a2a.py::A2AClient`: Outbound A2A client requiring an `AsyncHttpClient` supporting `stream()` for SSE streaming.

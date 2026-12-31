@@ -4964,7 +4964,7 @@ wheels = [
 [[package]]
 name = "vertebra-bigquery"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-bigquery" }
+source = { editable = "crates/vertebra-bigquery" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -4975,7 +4975,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-bundler"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-bundler" }
+source = { editable = "crates/vertebra-bundler" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5312,23 +5312,23 @@ test-protocols = [
 requires-dist = [
     { name = "msgspec", specifier = ">=0.23.0" },
     { name = "vacpack", marker = "extra == 'pack'", specifier = ">=0.3.0" },
-    { name = "vertebra-bigquery", marker = "extra == 'bigquery'", editable = "src/rs/vertebra-bigquery" },
-    { name = "vertebra-bundler", marker = "extra == 'bundler'", editable = "src/rs/vertebra-bundler" },
-    { name = "vertebra-databricks", marker = "extra == 'databricks'", editable = "src/rs/vertebra-databricks" },
-    { name = "vertebra-db2", marker = "extra == 'db2'", editable = "src/rs/vertebra-db2" },
-    { name = "vertebra-duckdb", marker = "extra == 'duckdb'", editable = "src/rs/vertebra-duckdb" },
-    { name = "vertebra-mongodb", marker = "extra == 'mongodb'", editable = "src/rs/vertebra-mongodb" },
-    { name = "vertebra-mssql", marker = "extra == 'mssql'", editable = "src/rs/vertebra-mssql" },
-    { name = "vertebra-mysql", marker = "extra == 'mysql'", editable = "src/rs/vertebra-mysql" },
-    { name = "vertebra-oracle", marker = "extra == 'oracle'", editable = "src/rs/vertebra-oracle" },
-    { name = "vertebra-postgres", marker = "extra == 'postgres'", editable = "src/rs/vertebra-postgres" },
-    { name = "vertebra-redis", marker = "extra == 'redis'", editable = "src/rs/vertebra-redis" },
-    { name = "vertebra-server", marker = "extra == 'server'", editable = "src/rs/vertebra-http" },
-    { name = "vertebra-spanner", marker = "extra == 'spanner'", editable = "src/rs/vertebra-spanner" },
-    { name = "vertebra-sqlite", marker = "extra == 'sqlite'", editable = "src/rs/vertebra-sqlite" },
-    { name = "vertebra-storage", marker = "extra == 'storage'", editable = "src/rs/vertebra-storage" },
-    { name = "vertebra-sybase", marker = "extra == 'sybase'", editable = "src/rs/vertebra-sybase" },
-    { name = "vertebra-valkey", marker = "extra == 'valkey'", editable = "src/rs/vertebra-valkey" },
+    { name = "vertebra-bigquery", marker = "extra == 'bigquery'", editable = "crates/vertebra-bigquery" },
+    { name = "vertebra-bundler", marker = "extra == 'bundler'", editable = "crates/vertebra-bundler" },
+    { name = "vertebra-databricks", marker = "extra == 'databricks'", editable = "crates/vertebra-databricks" },
+    { name = "vertebra-db2", marker = "extra == 'db2'", editable = "crates/vertebra-db2" },
+    { name = "vertebra-duckdb", marker = "extra == 'duckdb'", editable = "crates/vertebra-duckdb" },
+    { name = "vertebra-mongodb", marker = "extra == 'mongodb'", editable = "crates/vertebra-mongodb" },
+    { name = "vertebra-mssql", marker = "extra == 'mssql'", editable = "crates/vertebra-mssql" },
+    { name = "vertebra-mysql", marker = "extra == 'mysql'", editable = "crates/vertebra-mysql" },
+    { name = "vertebra-oracle", marker = "extra == 'oracle'", editable = "crates/vertebra-oracle" },
+    { name = "vertebra-postgres", marker = "extra == 'postgres'", editable = "crates/vertebra-postgres" },
+    { name = "vertebra-redis", marker = "extra == 'redis'", editable = "crates/vertebra-redis" },
+    { name = "vertebra-server", marker = "extra == 'server'", editable = "crates/vertebra-http" },
+    { name = "vertebra-spanner", marker = "extra == 'spanner'", editable = "crates/vertebra-spanner" },
+    { name = "vertebra-sqlite", marker = "extra == 'sqlite'", editable = "crates/vertebra-sqlite" },
+    { name = "vertebra-storage", marker = "extra == 'storage'", editable = "crates/vertebra-storage" },
+    { name = "vertebra-sybase", marker = "extra == 'sybase'", editable = "crates/vertebra-sybase" },
+    { name = "vertebra-valkey", marker = "extra == 'valkey'", editable = "crates/vertebra-valkey" },
 ]
 provides-extras = ["bigquery", "bundler", "databricks", "db2", "duckdb", "mongodb", "mssql", "mysql", "oracle", "pack", "postgres", "redis", "server", "spanner", "sqlite", "storage", "sybase", "valkey"]
 
@@ -5590,7 +5590,7 @@ test-protocols = [
 [[package]]
 name = "vertebra-databricks"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-databricks" }
+source = { editable = "crates/vertebra-databricks" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5601,7 +5601,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-db2"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-db2" }
+source = { editable = "crates/vertebra-db2" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5612,7 +5612,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-duckdb"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-duckdb" }
+source = { editable = "crates/vertebra-duckdb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5623,7 +5623,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-mongodb"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-mongodb" }
+source = { editable = "crates/vertebra-mongodb" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5634,7 +5634,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-mssql"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-mssql" }
+source = { editable = "crates/vertebra-mssql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5645,7 +5645,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-mysql"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-mysql" }
+source = { editable = "crates/vertebra-mysql" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5656,7 +5656,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-oracle"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-oracle" }
+source = { editable = "crates/vertebra-oracle" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5667,7 +5667,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-postgres"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-postgres" }
+source = { editable = "crates/vertebra-postgres" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5678,7 +5678,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-redis"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-redis" }
+source = { editable = "crates/vertebra-redis" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5689,7 +5689,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-server"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-http" }
+source = { editable = "crates/vertebra-http" }
 dependencies = [
     { name = "click" },
     { name = "vertebra-core" },
@@ -5722,7 +5722,7 @@ provides-extras = ["bigquery", "bundler", "databricks", "db2", "duckdb", "mongod
 [[package]]
 name = "vertebra-spanner"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-spanner" }
+source = { editable = "crates/vertebra-spanner" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5733,7 +5733,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-sqlite"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-sqlite" }
+source = { editable = "crates/vertebra-sqlite" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5744,7 +5744,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-storage"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-storage" }
+source = { editable = "crates/vertebra-storage" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5755,7 +5755,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-sybase"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-sybase" }
+source = { editable = "crates/vertebra-sybase" }
 dependencies = [
     { name = "vertebra-core" },
 ]
@@ -5766,7 +5766,7 @@ requires-dist = [{ name = "vertebra-core", specifier = "==0.14.0" }]
 [[package]]
 name = "vertebra-valkey"
 version = "0.14.0"
-source = { editable = "src/rs/vertebra-valkey" }
+source = { editable = "crates/vertebra-valkey" }
 dependencies = [
     { name = "vertebra-core" },
 ]

@@ -13,7 +13,7 @@ updates:
       default-days: 7
 
   - package-ecosystem: "cargo"
-    directory: "/src/rs"
+    directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 1
@@ -32,7 +32,7 @@ updates:
       default-days: 7
 
   - package-ecosystem: "bun"
-    directory: "/src/ts/vertebra-client"
+    directory: "/js/vertebra-client"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 1

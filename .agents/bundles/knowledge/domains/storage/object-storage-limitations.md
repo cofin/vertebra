@@ -34,40 +34,40 @@ verified:
   commit: 067fa901
 sources:
 - id: py-store
-  resource: repo:src/py/vertebra/storage/_sync.py::SyncObjectStore
+  resource: repo:python/vertebra/storage/_sync.py::SyncObjectStore
   title: Python SyncObjectStore and AsyncObjectStore facades
 - id: py-signing
-  resource: repo:src/py/vertebra/storage/signing.py::SigningConfig
+  resource: repo:python/vertebra/storage/signing.py::SigningConfig
   title: Python SigningConfig and multicloud URL presigning/verification bridge
 - id: storage-lib-rs
-  resource: repo:src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes
+  resource: repo:crates/vertebra-storage/src/lib.rs::extract_buffer_bytes
   title: PyO3 buffer extraction for vertebra.storage._native
 - id: storage-store-rs
-  resource: repo:src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
+  resource: repo:crates/vertebra-storage/src/store/engine.rs::ObjectStoreEngine
   title: Rust ObjectStoreEngine file I/O, fsync, copy, rename, and compose
 - id: storage-multipart-rs
-  resource: repo:src/rs/vertebra-storage/src/store/multipart.rs::MultipartUploadSession
+  resource: repo:crates/vertebra-storage/src/store/multipart.rs::MultipartUploadSession
   title: Rust MultipartUploadSession, LocalCreateOnlyUpload, and MemoryCreateOnlyUpload
 - id: storage-config-rs
-  resource: repo:src/rs/vertebra-storage/src/store/config.rs::HttpTimeoutConfig
+  resource: repo:crates/vertebra-storage/src/store/config.rs::HttpTimeoutConfig
   title: Rust HttpTimeoutConfig, atomic rename capability, and GCS KMS validation
 - id: storage-oci-rs
-  resource: repo:src/rs/vertebra-storage/src/oci.rs::OciObjectStore
+  resource: repo:crates/vertebra-storage/src/oci.rs::OciObjectStore
   title: Native OCI Object Storage REST backend and PAR verification
 - id: storage-signing-rs
-  resource: repo:src/rs/vertebra-storage/src/signing.rs::verify_gcs_v4_url
+  resource: repo:crates/vertebra-storage/src/signing.rs::verify_gcs_v4_url
   title: Native S3/R2 SigV4, GCS V4, Azure SAS, and HMAC URL verification
 - id: storage-cargo
-  resource: repo:src/rs/vertebra-storage/Cargo.toml
+  resource: repo:crates/vertebra-storage/Cargo.toml
   title: object_store dependency pin and enabled backends
 - id: ext-django-storage
-  resource: repo:src/py/vertebra/extensions/django/storage.py::DjangoStorage
+  resource: repo:python/vertebra/extensions/django/storage.py::DjangoStorage
   title: Django storage backend integration
 - id: ext-sqlspec-storage
-  resource: repo:src/py/vertebra/extensions/sqlspec/storage.py::SQLSpecObjectStoreBackend
+  resource: repo:python/vertebra/extensions/sqlspec/storage.py::SQLSpecObjectStoreBackend
   title: SQLSpec storage backend and direct Arrow write support
 - id: py-arrow-codec
-  resource: repo:src/py/vertebra/storage/arrow.py
+  resource: repo:python/vertebra/storage/arrow.py
   title: Demand-driven Parquet, Arrow IPC, and CSV storage codecs
 - id: bench-micro
   resource: repo:tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline
@@ -113,16 +113,16 @@ Open limitations include non-Unix parent-directory `fsync` omission in `get_file
 
 `RSA_SIGNING_KEY_CACHE` and `RSA_VERIFYING_KEY_CACHE` in `vertebra_storage::signing` expire entries after a 15-minute TTL [^storage-signing-rs]. `clear_rsa_key_cache()` is a Rust `pub fn` only and is not exposed on Python `vertebra.storage._native`.
 
-[^py-store]: `src/py/vertebra/storage/_sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
-[^py-signing]: `src/py/vertebra/storage/signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
-[^storage-lib-rs]: `src/rs/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra.storage._native`.
-[^storage-store-rs]: `src/rs/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
-[^storage-multipart-rs]: `src/rs/vertebra-storage/src/store/multipart.rs::MultipartUploadSession` — Rust `MultipartUploadSession`, `LocalCreateOnlyUpload`, and `MemoryCreateOnlyUpload`.
-[^storage-config-rs]: `src/rs/vertebra-storage/src/store/config.rs::HttpTimeoutConfig` — Rust `HttpTimeoutConfig`, atomic rename capability, and GCS KMS validation.
-[^storage-oci-rs]: `src/rs/vertebra-storage/src/oci.rs::OciObjectStore` — Native OCI Object Storage REST backend and PAR verification.
-[^storage-signing-rs]: `src/rs/vertebra-storage/src/signing.rs::verify_gcs_v4_url` — Native S3/R2 SigV4, GCS V4, Azure SAS, and HMAC URL verification.
-[^storage-cargo]: `src/rs/vertebra-storage/Cargo.toml` — `object_store = "0.13.2"` dependency with the `aws`, `gcp`, `azure`, and `http` features.
-[^ext-django-storage]: `src/py/vertebra/extensions/django/storage.py::DjangoStorage` — Django storage backend integration.
-[^ext-sqlspec-storage]: `src/py/vertebra/extensions/sqlspec/storage.py::SQLSpecObjectStoreBackend` — SQLSpec storage backend and direct Arrow write support.
-[^py-arrow-codec]: `src/py/vertebra/storage/arrow.py` — Demand-driven Parquet, Arrow IPC, and CSV storage codecs.
+[^py-store]: `python/vertebra/storage/_sync.py::SyncObjectStore` — Python `SyncObjectStore` and `AsyncObjectStore` facades.
+[^py-signing]: `python/vertebra/storage/signing.py::SigningConfig` — Python `SigningConfig` and multicloud URL presigning/verification bridge.
+[^storage-lib-rs]: `crates/vertebra-storage/src/lib.rs::extract_buffer_bytes` — PyO3 buffer extraction for `vertebra.storage._native`.
+[^storage-store-rs]: `crates/vertebra-storage/src/store/engine.rs::ObjectStoreEngine` — Rust `ObjectStoreEngine` file I/O, `fsync`, rename, and compose.
+[^storage-multipart-rs]: `crates/vertebra-storage/src/store/multipart.rs::MultipartUploadSession` — Rust `MultipartUploadSession`, `LocalCreateOnlyUpload`, and `MemoryCreateOnlyUpload`.
+[^storage-config-rs]: `crates/vertebra-storage/src/store/config.rs::HttpTimeoutConfig` — Rust `HttpTimeoutConfig`, atomic rename capability, and GCS KMS validation.
+[^storage-oci-rs]: `crates/vertebra-storage/src/oci.rs::OciObjectStore` — Native OCI Object Storage REST backend and PAR verification.
+[^storage-signing-rs]: `crates/vertebra-storage/src/signing.rs::verify_gcs_v4_url` — Native S3/R2 SigV4, GCS V4, Azure SAS, and HMAC URL verification.
+[^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `object_store = "0.13.2"` dependency with the `aws`, `gcp`, `azure`, and `http` features.
+[^ext-django-storage]: `python/vertebra/extensions/django/storage.py::DjangoStorage` — Django storage backend integration.
+[^ext-sqlspec-storage]: `python/vertebra/extensions/sqlspec/storage.py::SQLSpecObjectStoreBackend` — SQLSpec storage backend and direct Arrow write support.
+[^py-arrow-codec]: `python/vertebra/storage/arrow.py` — Demand-driven Parquet, Arrow IPC, and CSV storage codecs.
 [^bench-micro]: `tools/benchmarks/micro.py::benchmark_arrow_storage_pipeline` — Direct streaming vs buffered Arrow storage microbenchmark.

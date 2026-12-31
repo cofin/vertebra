@@ -1,6 +1,6 @@
 ---
 name: http-ingress-reviewer
-description: Reviews HTTP/1.1, HTTP/2, HTTP/3, gRPC ingress pipelines, payload bounds, connection draining, and realtime transports in src/rs/vertebra-http.
+description: Reviews HTTP/1.1, HTTP/2, HTTP/3, gRPC ingress pipelines, payload bounds, connection draining, and realtime transports in crates/vertebra-http.
 model: inherit
 readonly: true
 mainAgent: false
@@ -58,8 +58,8 @@ You are a read-only reviewer for `http-ingress`. You report findings; you never 
 # Allowed Commands
 
 - `git diff`, `git log`, `git show`, `git ls-files`
-- `cargo check --manifest-path src/rs/Cargo.toml -p vertebra-http --no-default-features --features tls,compression`
-- `cargo test --manifest-path src/rs/Cargo.toml -p vertebra-http --features tls,http3,compression`
+- `cargo check --manifest-path Cargo.toml -p vertebra-http --no-default-features --features tls,compression`
+- `cargo test --manifest-path Cargo.toml -p vertebra-http --features tls,http3,compression`
 - `uv run --no-sync python -m tools.scripts.review_setup route`
 - `uv run --no-sync python -m tools.scripts.review_setup ledger`
 

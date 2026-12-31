@@ -2,6 +2,7 @@
 
 ## 2026-12-31
 
+- 2026-12-31 `learn`: Added ADR-013 for the flat repository layout (`crates/`, `python/`, `tests/`, `js/`), updated `repo:` citations and links across the bundle, and documented per-package PyPI environments in `packaging-and-pgo.md`.
 - 2026-12-31 `archive`: pre-release-review-cleanup-and-alignment-plan (Pre-Release Review, Cleanup, and Alignment Plan) — 8 task(s) closed; removed from specs/
 
 ## 2026-12-30

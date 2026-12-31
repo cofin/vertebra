@@ -1,7 +1,7 @@
 ---
 type: Concept
 title: "TypeScript Client SDK Limitations"
-description: "Verified support boundaries, intentional design choices, and browser or runtime constraints across @vertebra/client (src/ts/vertebra-client/)."
+description: "Verified support boundaries, intentional design choices, and browser or runtime constraints across @vertebra/client (js/vertebra-client/)."
 status: stable
 tags:
   - domains
@@ -30,139 +30,139 @@ verified:
     commit: 0e778744
 sources:
   - id: react-suspense-tests
-    resource: repo:src/ts/vertebra-client/tests/react-suspense.test.tsx
+    resource: repo:js/vertebra-client/tests/react-suspense.test.tsx
     title: "Cancellation with shared Suspense and cache subscribers"
   - id: sse-parser-tests
-    resource: repo:src/ts/vertebra-client/tests/sse_events.test.ts
+    resource: repo:js/vertebra-client/tests/sse_events.test.ts
     title: "Response validation and chunk boundaries"
   - id: sse-cursor-tests
-    resource: repo:src/ts/vertebra-client/tests/sse.test.ts
+    resource: repo:js/vertebra-client/tests/sse.test.ts
     title: "EventSource cursor reset and deduplication"
   - id: pkg-json
-    resource: repo:src/ts/vertebra-client/package.json
+    resource: repo:js/vertebra-client/package.json
     title: "Package manifest with 26 exports, peer dependencies, and zero runtime dependencies"
   - id: tsup-config
-    resource: repo:src/ts/vertebra-client/tsup.config.ts
+    resource: repo:js/vertebra-client/tsup.config.ts
     title: "ESM-only tsup build configuration with sourcemap disabled"
   - id: client-ts
-    resource: repo:src/ts/vertebra-client/src/client/client.ts::HttpClient
+    resource: repo:js/vertebra-client/src/client/client.ts::HttpClient
     title: "Core HttpClient replayable retry rules, CSRF wiring, timeout, Retry-After, and WebSocket lifecycle"
   - id: lru-set-ts
-    resource: repo:src/ts/vertebra-client/src/internal/lru_set.ts::BoundedKeySet
+    resource: repo:js/vertebra-client/src/internal/lru_set.ts::BoundedKeySet
     title: "True LRU bounded string set shared by SSE and WebSocket clients"
   - id: sse-events-ts
-    resource: repo:src/ts/vertebra-client/src/internal/sse_events.ts::readSseEvents
+    resource: repo:js/vertebra-client/src/internal/sse_events.ts::readSseEvents
     title: "Fetch SSE parser validating response status and content-type"
   - id: router-ts
-    resource: repo:src/ts/vertebra-client/src/router.ts::createRoutes
+    resource: repo:js/vertebra-client/src/router.ts::createRoutes
     title: "URL builder, path-traversal guards, array query serializer, and explicit SSR wsUrl baseUrl check"
   - id: sse-ts
-    resource: repo:src/ts/vertebra-client/src/sse.ts::SseClient
+    resource: repo:js/vertebra-client/src/sse.ts::SseClient
     title: "EventSource SSE client with AbortSignal, parseJson, pause, resetReconnect, and idempotency handling"
   - id: ws-ts
-    resource: repo:src/ts/vertebra-client/src/websocket.ts::WebSocketClient
+    resource: repo:js/vertebra-client/src/websocket.ts::WebSocketClient
     title: "Managed WebSocket pub/sub client, connect timeout, ack/error frames, and binary mode limits"
   - id: hmr-ts
-    resource: repo:src/ts/vertebra-client/src/hmr/index.ts::HotReloadClient
+    resource: repo:js/vertebra-client/src/hmr/index.ts::HotReloadClient
     title: "CSS-only hot reload client, exact pathname stylesheet swap, and hardcoded reconnect constants"
   - id: hmr-rs
-    resource: repo:src/rs/vertebra-http/src/hmr.rs::HmrEventKind
+    resource: repo:crates/vertebra-http/src/hmr.rs::HmrEventKind
     title: "Server HMR event enum omitting an error event variant"
   - id: acp-client-ts
-    resource: repo:src/ts/vertebra-client/src/acp/client.ts::ACPClient
+    resource: repo:js/vertebra-client/src/acp/client.ts::ACPClient
     title: "ACP client supporting WebSocket and Streamable HTTP transports, protocol/capability checks, and client RPCs"
   - id: acp-reverse-rpc-ts
-    resource: repo:src/ts/vertebra-client/src/acp/reverse_rpc.ts::ACPReverseRpcDispatcher
+    resource: repo:js/vertebra-client/src/acp/reverse_rpc.ts::ACPReverseRpcDispatcher
     title: "Bounded ACP session/update notification queue with 5s drain timeout"
   - id: acp-parsers-ts
-    resource: repo:src/ts/vertebra-client/src/acp/parsers.ts::buildClientCapabilities
+    resource: repo:js/vertebra-client/src/acp/parsers.ts::buildClientCapabilities
     title: "ACP capability builder, connectToken origin validation, and socket frame decoder"
   - id: acp-types-ts
-    resource: repo:src/ts/vertebra-client/src/acp/types.ts::ACP_PROTOCOL_VERSION
+    resource: repo:js/vertebra-client/src/acp/types.ts::ACP_PROTOCOL_VERSION
     title: "ACP protocol version and default request/connect timeout constants"
   - id: mcp-ts
-    resource: repo:src/ts/vertebra-client/src/agent/mcp.ts::MCPClient
+    resource: repo:js/vertebra-client/src/agent/mcp.ts::MCPClient
     title: "MCP client transport negotiation, isolated prepare signal, credentials forwarding, and tool filtering"
   - id: mcp-protocol-ts
-    resource: repo:src/ts/vertebra-client/src/agent/mcp_protocol.ts
+    resource: repo:js/vertebra-client/src/agent/mcp_protocol.ts
     title: "MCP session protocol versions and x-mcp-header validation"
   - id: agent-json-ts
-    resource: repo:src/ts/vertebra-client/src/agent/json.ts::consumeRpcSse
+    resource: repo:js/vertebra-client/src/agent/json.ts::consumeRpcSse
     title: "RPC SSE frame reader throwing on zero-event streams"
   - id: a2a-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2a.ts::A2AClient
+    resource: repo:js/vertebra-client/src/agent/a2a.ts::A2AClient
     title: "JSONRPC and HTTP+JSON A2A client, same-origin Agent Card discovery, and typed A2AClientError"
   - id: agent-stream-ts
-    resource: repo:src/ts/vertebra-client/src/agent/stream.ts::AgentStreamClient
+    resource: repo:js/vertebra-client/src/agent/stream.ts::AgentStreamClient
     title: "Agent chat stream client with headers, CSRF, credentials, timeout, SSE metadata, and AbortSignal support"
   - id: agent-workflow-ts
-    resource: repo:src/ts/vertebra-client/src/agent/workflow.ts::WorkflowLiveSubscriber
+    resource: repo:js/vertebra-client/src/agent/workflow.ts::WorkflowLiveSubscriber
     title: "Workflow live-state subscriber binding roomName topic and read-only LiveState snapshots"
   - id: a2ui-types-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2ui/types.ts::A2UI_STANDARD_CATALOG_IDS
+    resource: repo:js/vertebra-client/src/agent/a2ui/types.ts::A2UI_STANDARD_CATALOG_IDS
     title: "A2UI catalog IDs and structural component keys"
   - id: a2ui-pointer-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2ui/pointer.ts::applyPointerUpdate
+    resource: repo:js/vertebra-client/src/agent/a2ui/pointer.ts::applyPointerUpdate
     title: "Validated JSON Pointer mutator and A2UI action payload builder"
   - id: a2ui-render-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2ui/render.ts::projectA2UISurface
+    resource: repo:js/vertebra-client/src/agent/a2ui/render.ts::projectA2UISurface
     title: "A2UI URL sanitizer, bounded projection walker, and 9-component static HTML renderer"
   - id: a2ui-store-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2ui/store.ts::A2UISurfaceStore
+    resource: repo:js/vertebra-client/src/agent/a2ui/store.ts::A2UISurfaceStore
     title: "Bounded A2UI v1.0 surface state store with version and surface existence checks"
   - id: apex-ts
-    resource: repo:src/ts/vertebra-client/src/apex/index.ts::ApexOfflineOutbox
+    resource: repo:js/vertebra-client/src/apex/index.ts::ApexOfflineOutbox
     title: "APEX offline outbox BigInt HLC calculation, serialized flush with ApexConflictError, and regex island parser"
   - id: arrow-ts
-    resource: repo:src/ts/vertebra-client/src/arrow.ts::ArrowStreamClient
+    resource: repo:js/vertebra-client/src/arrow.ts::ArrowStreamClient
     title: "Arrow IPC byte fetcher and streaming chunk iterator with 6-byte ARROW1 magic check"
   - id: csrf-ts
-    resource: repo:src/ts/vertebra-client/src/csrf.ts::csrfFetch
+    resource: repo:js/vertebra-client/src/csrf.ts::csrfFetch
     title: "CSRF fetch helper, currentOrigin override, and foreign Request normalization"
   - id: live-ts
-    resource: repo:src/ts/vertebra-client/src/live/index.ts::LiveStateClient
+    resource: repo:js/vertebra-client/src/live/index.ts::LiveStateClient
     title: "Binary delta LiveState client with collision detection, syncMark tracking, and bounded offline queue"
   - id: store-ts
-    resource: repo:src/ts/vertebra-client/src/store/index.ts::SessionStore
+    resource: repo:js/vertebra-client/src/store/index.ts::SessionStore
     title: "User-prefixed localStorage session store and createSessionStore factory"
   - id: webmcp-ts
-    resource: repo:src/ts/vertebra-client/src/webmcp.ts::registerWebMCPTools
+    resource: repo:js/vertebra-client/src/webmcp.ts::registerWebMCPTools
     title: "Validated WebMCP manifest loader, origin-checked header trust, CSRF tool dispatch, and confirmation gate"
   - id: wasm-ts
-    resource: repo:src/ts/vertebra-client/src/wasm.ts::WASMClient
+    resource: repo:js/vertebra-client/src/wasm.ts::WASMClient
     title: "Browser WebAssembly execution bridge with borrowed and owned-v1 memory ABIs"
   - id: telemetry-ts
-    resource: repo:src/ts/vertebra-client/src/telemetry.ts::TraceContext
+    resource: repo:js/vertebra-client/src/telemetry.ts::TraceContext
     title: "W3C traceparent and tracestate parser, CSPRNG generator, and case-insensitive header injector"
   - id: react-ts
-    resource: repo:src/ts/vertebra-client/src/react/index.tsx::useQuery
+    resource: repo:js/vertebra-client/src/react/index.tsx::useQuery
     title: "React 19 Suspense query, mutation, ClientProvider identity reset, and realtime hooks"
   - id: react-cache-ts
-    resource: repo:src/ts/vertebra-client/src/internal/query_cache.ts::QueryCache
+    resource: repo:js/vertebra-client/src/internal/query_cache.ts::QueryCache
     title: "Scoped QueryCache with LRU eviction, private key isolation, and prefix/glob/predicate invalidation"
   - id: query-transfer-ts
-    resource: repo:src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate
+    resource: repo:js/vertebra-client/src/internal/query_transfer.ts::dehydrate
     title: "Allowlisted public GET query transfer dehydrate and hydrate helpers"
   - id: realtime-binding-ts
-    resource: repo:src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime
+    resource: repo:js/vertebra-client/src/internal/realtime_binding.ts::bindRealtime
     title: "Browser-guarded realtime binding lifecycle helpers shared across framework adapters"
   - id: vue-ts
-    resource: repo:src/ts/vertebra-client/src/vue/index.ts::provideClient
+    resource: repo:js/vertebra-client/src/vue/index.ts::provideClient
     title: "Vue 3 scoped query cache, query/mutation composables, transfer helpers, and realtime composables"
   - id: svelte-ts
-    resource: repo:src/ts/vertebra-client/src/svelte/index.ts::createQuery
+    resource: repo:js/vertebra-client/src/svelte/index.ts::createQuery
     title: "Svelte scoped query cache, store-based query/mutation helpers, transfer helpers, and realtime bindings"
   - id: angular-ts
-    resource: repo:src/ts/vertebra-client/src/angular/index.ts::injectQuery
+    resource: repo:js/vertebra-client/src/angular/index.ts::injectQuery
     title: "Angular provideVertebra, provideQueryCache, ClientService, signal query/mutation, and realtime helpers"
   - id: htmx-ts
-    resource: repo:src/ts/vertebra-client/src/htmx/index.ts::initHtmx
+    resource: repo:js/vertebra-client/src/htmx/index.ts::initHtmx
     title: "HTMX 2 document event integration with standalone HtmxConfig and CSRF header helper"
   - id: vite-ts
-    resource: repo:src/ts/vertebra-client/src/vite/index.ts::buildManifestModule
+    resource: repo:js/vertebra-client/src/vite/index.ts::buildManifestModule
     title: "Vite virtual manifest plugin with abortable polling, route maps, and generateManifestTypes"
   - id: frontend-assets-py
-    resource: repo:src/py/vertebra/framework/frontend/assets.py::FALLBACK_CLIENT_SUBPATHS
+    resource: repo:python/vertebra/framework/frontend/assets.py::FALLBACK_CLIENT_SUBPATHS
     title: "Authoritative 24-entry @vertebra/client subpath export fallback table"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
@@ -184,7 +184,7 @@ sources:
 - Browser APIs constrain `EventSource` (GET-only, no custom headers, no `retry:` read access), `WebSocket` (no custom `Authorization` header), `CSRF` (cannot read `HttpOnly` cookies), `WebMCP` (experimental `modelContext`), and `WebAssembly` (no fuel preemption or `memory.grow()` cap hook) [^sse-ts] [^ws-ts] [^csrf-ts] [^webmcp-ts] [^wasm-ts].
 <!-- truth: end -->
 
-This chapter documents verified remaining support boundaries, intentional design choices, and external browser or runtime constraints across `@vertebra/client` (`src/ts/vertebra-client/`). Related chapters cover [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Client, Bundler, WASM, and Packaging Limitations](client-and-packaging-limitations.md), [WASM Plugin Host & Browser Bridge](wasm.md), [LiveState](../framework/live-state.md), and [MCP Limitations](../agent/mcp-limitations.md).
+This chapter documents verified remaining support boundaries, intentional design choices, and external browser or runtime constraints across `@vertebra/client` (`js/vertebra-client/`). Related chapters cover [Frontend Bundler, Codegen & Client SDK Domain](bundler-and-client-sdk.md), [Client, Bundler, WASM, and Packaging Limitations](client-and-packaging-limitations.md), [WASM Plugin Host & Browser Bridge](wasm.md), [LiveState](../framework/live-state.md), and [MCP Limitations](../agent/mcp-limitations.md).
 
 ## Remaining Support Boundaries and Gaps
 
@@ -316,51 +316,51 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ## Audit Scope
 
-This chapter covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
+This chapter covers source modules under `js/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
 
-[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with 26 exports, peer dependencies, and zero runtime dependencies.
-[^tsup-config]: `src/ts/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
-[^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
-[^lru-set-ts]: `src/ts/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.
-[^sse-events-ts]: `src/ts/vertebra-client/src/internal/sse_events.ts`: Fetch SSE parser validating response status and `content-type`.
-[^router-ts]: `src/ts/vertebra-client/src/router.ts`: URL builder, path-traversal guards, array query serializer, and explicit SSR `wsUrl` `baseUrl` check.
-[^sse-ts]: `src/ts/vertebra-client/src/sse.ts`: `EventSource` SSE client with `AbortSignal`, `parseJson`, `pause()`, `resetReconnect()`, and idempotency handling.
-[^ws-ts]: `src/ts/vertebra-client/src/websocket.ts`: Managed WebSocket pub/sub client, connect timeout, `ack`/`error` frames, and binary mode limits.
-[^hmr-ts]: `src/ts/vertebra-client/src/hmr/index.ts`: CSS-only hot reload client, exact pathname stylesheet swap, and hardcoded reconnect constants.
-[^hmr-rs]: `src/rs/vertebra-http/src/hmr.rs`: Server `HmrEventKind` enum omitting an error event variant.
-[^acp-client-ts]: `src/ts/vertebra-client/src/acp/client.ts`: `ACPClient` supporting WebSocket and Streamable HTTP transports, protocol/capability checks, and client RPCs.
-[^acp-reverse-rpc-ts]: `src/ts/vertebra-client/src/acp/reverse_rpc.ts`: Bounded ACP `session/update` notification queue with 5s drain timeout.
-[^acp-parsers-ts]: `src/ts/vertebra-client/src/acp/parsers.ts`: ACP capability builder, `connectToken` origin validation, and socket frame decoder.
-[^acp-types-ts]: `src/ts/vertebra-client/src/acp/types.ts`: ACP protocol version and default request/connect timeout constants.
-[^mcp-ts]: `src/ts/vertebra-client/src/agent/mcp.ts`: `MCPClient` transport negotiation, isolated `prepare` signal, credentials forwarding, and tool filtering.
-[^mcp-protocol-ts]: `src/ts/vertebra-client/src/agent/mcp_protocol.ts`: MCP session protocol versions and `x-mcp-header` validation.
-[^agent-json-ts]: `src/ts/vertebra-client/src/agent/json.ts`: RPC SSE frame reader throwing on zero-event streams.
-[^a2a-ts]: `src/ts/vertebra-client/src/agent/a2a.ts`: `JSONRPC` and `HTTP+JSON` A2A client, same-origin Agent Card discovery, and typed `A2AClientError`.
-[^agent-stream-ts]: `src/ts/vertebra-client/src/agent/stream.ts`: `AgentStreamClient` with headers, CSRF, credentials, timeout, SSE metadata, and `AbortSignal` support.
-[^agent-workflow-ts]: `src/ts/vertebra-client/src/agent/workflow.ts`: `WorkflowLiveSubscriber` binding `roomName` topic and read-only `LiveState` snapshots.
-[^a2ui-types-ts]: `src/ts/vertebra-client/src/agent/a2ui/types.ts`: A2UI catalog IDs and structural component keys.
-[^a2ui-pointer-ts]: `src/ts/vertebra-client/src/agent/a2ui/pointer.ts`: Validated JSON Pointer mutator and A2UI action payload builder.
-[^a2ui-render-ts]: `src/ts/vertebra-client/src/agent/a2ui/render.ts`: A2UI URL sanitizer, bounded projection walker, and 9-component static HTML renderer.
-[^a2ui-store-ts]: `src/ts/vertebra-client/src/agent/a2ui/store.ts`: Bounded A2UI v1.0 surface state store with version and surface existence checks.
-[^apex-ts]: `src/ts/vertebra-client/src/apex/index.ts`: `ApexOfflineOutbox` BigInt HLC calculation, serialized `flush` with `ApexConflictError`, and regex island parser.
-[^arrow-ts]: `src/ts/vertebra-client/src/arrow.ts`: `ArrowStreamClient` byte fetcher and streaming chunk iterator with 6-byte `ARROW1` magic check.
-[^csrf-ts]: `src/ts/vertebra-client/src/csrf.ts`: CSRF fetch helper, `currentOrigin` override, and foreign `Request` normalization.
-[^live-ts]: `src/ts/vertebra-client/src/live/index.ts`: Binary delta `LiveStateClient` with collision detection, `syncMark` tracking, and bounded offline queue.
-[^store-ts]: `src/ts/vertebra-client/src/store/index.ts`: User-prefixed `localStorage` session store and `createSessionStore` factory.
-[^webmcp-ts]: `src/ts/vertebra-client/src/webmcp.ts`: Validated WebMCP manifest loader, origin-checked header trust, CSRF tool dispatch, and confirmation gate.
-[^wasm-ts]: `src/ts/vertebra-client/src/wasm.ts`: Browser WebAssembly execution bridge with `borrowed` and `owned-v1` memory ABIs.
-[^telemetry-ts]: `src/ts/vertebra-client/src/telemetry.ts`: W3C `traceparent` and `tracestate` parser, CSPRNG generator, and case-insensitive header injector.
-[^react-ts]: `src/ts/vertebra-client/src/react/index.tsx`: React 19 Suspense query, mutation, `ClientProvider` identity reset, and realtime hooks.
-[^react-cache-ts]: `src/ts/vertebra-client/src/internal/query_cache.ts`: Scoped `QueryCache` with LRU eviction, private key isolation, and prefix/glob/predicate invalidation.
-[^query-transfer-ts]: `src/ts/vertebra-client/src/internal/query_transfer.ts`: Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
-[^realtime-binding-ts]: `src/ts/vertebra-client/src/internal/realtime_binding.ts`: Browser-guarded realtime binding lifecycle helpers shared across framework adapters.
-[^vue-ts]: `src/ts/vertebra-client/src/vue/index.ts`: Vue 3 scoped query cache, query/mutation composables, transfer helpers, and realtime composables.
-[^svelte-ts]: `src/ts/vertebra-client/src/svelte/index.ts`: Svelte scoped query cache, store-based query/mutation helpers, transfer helpers, and realtime bindings.
-[^angular-ts]: `src/ts/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `provideQueryCache`, `ClientService`, signal query/mutation, and realtime helpers.
-[^htmx-ts]: `src/ts/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
-[^vite-ts]: `src/ts/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
-[^frontend-assets-py]: `src/py/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
+[^pkg-json]: `js/vertebra-client/package.json`: Package manifest with 26 exports, peer dependencies, and zero runtime dependencies.
+[^tsup-config]: `js/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
+[^client-ts]: `js/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
+[^lru-set-ts]: `js/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.
+[^sse-events-ts]: `js/vertebra-client/src/internal/sse_events.ts`: Fetch SSE parser validating response status and `content-type`.
+[^router-ts]: `js/vertebra-client/src/router.ts`: URL builder, path-traversal guards, array query serializer, and explicit SSR `wsUrl` `baseUrl` check.
+[^sse-ts]: `js/vertebra-client/src/sse.ts`: `EventSource` SSE client with `AbortSignal`, `parseJson`, `pause()`, `resetReconnect()`, and idempotency handling.
+[^ws-ts]: `js/vertebra-client/src/websocket.ts`: Managed WebSocket pub/sub client, connect timeout, `ack`/`error` frames, and binary mode limits.
+[^hmr-ts]: `js/vertebra-client/src/hmr/index.ts`: CSS-only hot reload client, exact pathname stylesheet swap, and hardcoded reconnect constants.
+[^hmr-rs]: `crates/vertebra-http/src/hmr.rs`: Server `HmrEventKind` enum omitting an error event variant.
+[^acp-client-ts]: `js/vertebra-client/src/acp/client.ts`: `ACPClient` supporting WebSocket and Streamable HTTP transports, protocol/capability checks, and client RPCs.
+[^acp-reverse-rpc-ts]: `js/vertebra-client/src/acp/reverse_rpc.ts`: Bounded ACP `session/update` notification queue with 5s drain timeout.
+[^acp-parsers-ts]: `js/vertebra-client/src/acp/parsers.ts`: ACP capability builder, `connectToken` origin validation, and socket frame decoder.
+[^acp-types-ts]: `js/vertebra-client/src/acp/types.ts`: ACP protocol version and default request/connect timeout constants.
+[^mcp-ts]: `js/vertebra-client/src/agent/mcp.ts`: `MCPClient` transport negotiation, isolated `prepare` signal, credentials forwarding, and tool filtering.
+[^mcp-protocol-ts]: `js/vertebra-client/src/agent/mcp_protocol.ts`: MCP session protocol versions and `x-mcp-header` validation.
+[^agent-json-ts]: `js/vertebra-client/src/agent/json.ts`: RPC SSE frame reader throwing on zero-event streams.
+[^a2a-ts]: `js/vertebra-client/src/agent/a2a.ts`: `JSONRPC` and `HTTP+JSON` A2A client, same-origin Agent Card discovery, and typed `A2AClientError`.
+[^agent-stream-ts]: `js/vertebra-client/src/agent/stream.ts`: `AgentStreamClient` with headers, CSRF, credentials, timeout, SSE metadata, and `AbortSignal` support.
+[^agent-workflow-ts]: `js/vertebra-client/src/agent/workflow.ts`: `WorkflowLiveSubscriber` binding `roomName` topic and read-only `LiveState` snapshots.
+[^a2ui-types-ts]: `js/vertebra-client/src/agent/a2ui/types.ts`: A2UI catalog IDs and structural component keys.
+[^a2ui-pointer-ts]: `js/vertebra-client/src/agent/a2ui/pointer.ts`: Validated JSON Pointer mutator and A2UI action payload builder.
+[^a2ui-render-ts]: `js/vertebra-client/src/agent/a2ui/render.ts`: A2UI URL sanitizer, bounded projection walker, and 9-component static HTML renderer.
+[^a2ui-store-ts]: `js/vertebra-client/src/agent/a2ui/store.ts`: Bounded A2UI v1.0 surface state store with version and surface existence checks.
+[^apex-ts]: `js/vertebra-client/src/apex/index.ts`: `ApexOfflineOutbox` BigInt HLC calculation, serialized `flush` with `ApexConflictError`, and regex island parser.
+[^arrow-ts]: `js/vertebra-client/src/arrow.ts`: `ArrowStreamClient` byte fetcher and streaming chunk iterator with 6-byte `ARROW1` magic check.
+[^csrf-ts]: `js/vertebra-client/src/csrf.ts`: CSRF fetch helper, `currentOrigin` override, and foreign `Request` normalization.
+[^live-ts]: `js/vertebra-client/src/live/index.ts`: Binary delta `LiveStateClient` with collision detection, `syncMark` tracking, and bounded offline queue.
+[^store-ts]: `js/vertebra-client/src/store/index.ts`: User-prefixed `localStorage` session store and `createSessionStore` factory.
+[^webmcp-ts]: `js/vertebra-client/src/webmcp.ts`: Validated WebMCP manifest loader, origin-checked header trust, CSRF tool dispatch, and confirmation gate.
+[^wasm-ts]: `js/vertebra-client/src/wasm.ts`: Browser WebAssembly execution bridge with `borrowed` and `owned-v1` memory ABIs.
+[^telemetry-ts]: `js/vertebra-client/src/telemetry.ts`: W3C `traceparent` and `tracestate` parser, CSPRNG generator, and case-insensitive header injector.
+[^react-ts]: `js/vertebra-client/src/react/index.tsx`: React 19 Suspense query, mutation, `ClientProvider` identity reset, and realtime hooks.
+[^react-cache-ts]: `js/vertebra-client/src/internal/query_cache.ts`: Scoped `QueryCache` with LRU eviction, private key isolation, and prefix/glob/predicate invalidation.
+[^query-transfer-ts]: `js/vertebra-client/src/internal/query_transfer.ts`: Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
+[^realtime-binding-ts]: `js/vertebra-client/src/internal/realtime_binding.ts`: Browser-guarded realtime binding lifecycle helpers shared across framework adapters.
+[^vue-ts]: `js/vertebra-client/src/vue/index.ts`: Vue 3 scoped query cache, query/mutation composables, transfer helpers, and realtime composables.
+[^svelte-ts]: `js/vertebra-client/src/svelte/index.ts`: Svelte scoped query cache, store-based query/mutation helpers, transfer helpers, and realtime bindings.
+[^angular-ts]: `js/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `provideQueryCache`, `ClientService`, signal query/mutation, and realtime helpers.
+[^htmx-ts]: `js/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
+[^vite-ts]: `js/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
+[^frontend-assets-py]: `python/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
 [^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 26 `@vertebra/client` exports.
-[^sse-cursor-tests]: `src/ts/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
-[^sse-parser-tests]: `src/ts/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
-[^react-suspense-tests]: `src/ts/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.
+[^sse-cursor-tests]: `js/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
+[^sse-parser-tests]: `js/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
+[^react-suspense-tests]: `js/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.

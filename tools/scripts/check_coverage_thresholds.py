@@ -292,8 +292,8 @@ def evaluate_python_coverage(
 def _extract_crate_name(source_file: str) -> str | None:
     """Return the measurable Rust workspace crate name for an LCOV ``SF:`` path, or ``None`` to skip.
 
-    Only production source files under ``src/rs/vertebra-<name>/src/...`` are included.
-    Build outputs under ``src/rs/target/...``, ``vertebra-test-support``, integration
+    Only production source files under ``crates/vertebra-<name>/src/...`` are included.
+    Build outputs under ``target/...``, ``vertebra-test-support``, integration
     ``tests/`` trees, nested ``tests/`` subdirectories, benches, and ``build.rs`` are skipped.
     """
     normalized = _normalize_path(source_file)
@@ -301,17 +301,17 @@ def _extract_crate_name(source_file: str) -> str | None:
     if not parts:
         msg = f"Cannot infer Rust crate name from empty LCOV SF path: {source_file!r}"
         raise ValueError(msg)
-    for idx in range(len(parts) - 2):
-        if parts[idx] != "src" or parts[idx + 1] != "rs":
-            continue
-        crate = parts[idx + 2]
-        if crate == "target":
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "target":
             return None
+        if parts[idx] != "crates":
+            continue
+        crate = parts[idx + 1]
         if not crate.startswith("vertebra-"):
             continue
-        if crate in _EXCLUDED_RUST_CRATES or idx + 4 >= len(parts) or parts[idx + 3] != "src":
+        if crate in _EXCLUDED_RUST_CRATES or idx + 3 >= len(parts) or parts[idx + 2] != "src":
             return None
-        if "tests" in parts[idx + 4 : -1]:
+        if "tests" in parts[idx + 3 : -1]:
             return None
         return crate
     return None

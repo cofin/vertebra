@@ -75,7 +75,7 @@ jobs:
           expected = os.environ["RELEASE_TAG"].removeprefix("v") or root_pyproject["project"]["version"]
           mismatched: dict[str, str] = {}
 
-          for path in [Path("pyproject.toml"), *sorted(Path("src/rs").glob("vertebra-*/pyproject.toml"))]:
+          for path in [Path("pyproject.toml"), *sorted(Path("crates").glob("vertebra-*/pyproject.toml"))]:
               data = tomllib.loads(path.read_text(encoding="utf-8"))
               version = data["project"]["version"]
               if version != expected:
@@ -88,20 +88,20 @@ jobs:
 
           init_match = re.search(
               r'^__version__\s*=\s*"([^"]+)"',
-              Path("src/py/vertebra/__init__.py").read_text(encoding="utf-8"),
+              Path("python/vertebra/__init__.py").read_text(encoding="utf-8"),
               re.MULTILINE,
           )
           init_version = init_match.group(1) if init_match else "<missing>"
           if init_version != expected:
-              mismatched["src/py/vertebra/__init__.py"] = init_version
+              mismatched["python/vertebra/__init__.py"] = init_version
 
-          cargo_version = tomllib.loads(Path("src/rs/Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          cargo_version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           if cargo_version != expected:
-              mismatched["src/rs/Cargo.toml"] = cargo_version
+              mismatched["Cargo.toml"] = cargo_version
 
-          ts_version = json.loads(Path("src/ts/vertebra-client/package.json").read_text(encoding="utf-8"))["version"]
+          ts_version = json.loads(Path("js/vertebra-client/package.json").read_text(encoding="utf-8"))["version"]
           if ts_version != expected:
-              mismatched["src/ts/vertebra-client/package.json"] = ts_version
+              mismatched["js/vertebra-client/package.json"] = ts_version
 
           if mismatched:
               print(f"Release blocked: expected version {expected!r}, found mismatches {mismatched}", file=sys.stderr)
@@ -190,7 +190,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: release-ts-bundle
-          path: src
+          path: .
 
       - name: Cache Cargo registry across cibuildwheel containers (Linux)
         if: runner.os == 'Linux'
@@ -200,7 +200,7 @@ jobs:
             ${{ runner.temp }}/cibw-cargo/registry/cache
             ${{ runner.temp }}/cibw-cargo/registry/index
             ${{ runner.temp }}/cibw-cargo/git/db
-          key: cibw-cargo-${{ matrix.platform.arch }}-${{ hashFiles('src/rs/Cargo.lock') }}
+          key: cibw-cargo-${{ matrix.platform.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cibw-cargo-${{ matrix.platform.arch }}-
 
@@ -249,7 +249,7 @@ jobs:
       - name: Build server wheels
         uses: pypa/cibuildwheel@v4.4.0
         with:
-          package-dir: src/rs/vertebra-http
+          package-dir: crates/vertebra-http
           output-dir: wheelhouse
         env:
           CIBW_BEFORE_ALL_LINUX: >-
@@ -308,7 +308,7 @@ jobs:
           - name: duckdb
             check_windows_postgres: false
             p1_name: duckdb
-            p1_path: src/rs/vertebra-duckdb
+            p1_path: crates/vertebra-duckdb
             p1_module: vertebra.db.adapters.duckdb._native
             p1_exports: SyncDuckDBClient AsyncDuckDBClient
             p2_name: ""
@@ -326,33 +326,33 @@ jobs:
           - name: sql-core
             check_windows_postgres: true
             p1_name: postgres
-            p1_path: src/rs/vertebra-postgres
+            p1_path: crates/vertebra-postgres
             p1_module: vertebra.db.adapters.postgres._native
             p1_exports: SyncPostgresClient AsyncPostgresClient SyncPostgresPool AsyncPostgresPool SyncPostgresPortal AsyncPostgresPortal SyncPostgresArrowStream AsyncPostgresArrowStream SyncPostgresCopyOut SyncPostgresCopyIn AsyncPostgresCopyOut AsyncPostgresCopyIn AsyncPostgresListener AsyncPostgresReplication
             p2_name: mysql
-            p2_path: src/rs/vertebra-mysql
+            p2_path: crates/vertebra-mysql
             p2_module: vertebra.db.adapters.mysql._native
             p2_exports: SyncMySQLClient AsyncMySQLClient
             p3_name: mssql
-            p3_path: src/rs/vertebra-mssql
+            p3_path: crates/vertebra-mssql
             p3_module: vertebra.db.adapters.mssql._native
             p3_exports: SyncMSSQLClient AsyncMSSQLClient
             p4_name: sqlite
-            p4_path: src/rs/vertebra-sqlite
+            p4_path: crates/vertebra-sqlite
             p4_module: vertebra.db.adapters.sqlite._native
             p4_exports: SyncSQLiteClient AsyncSQLiteClient
           - name: sql-enterprise
             check_windows_postgres: false
             p1_name: oracle
-            p1_path: src/rs/vertebra-oracle
+            p1_path: crates/vertebra-oracle
             p1_module: vertebra.db.adapters.oracle._native
             p1_exports: SyncOracleClient AsyncOracleClient SyncOraclePool AsyncOraclePool
             p2_name: db2
-            p2_path: src/rs/vertebra-db2
+            p2_path: crates/vertebra-db2
             p2_module: vertebra.db.adapters.db2._native
             p2_exports: SyncDB2Client AsyncDB2Client SyncDB2Pool AsyncDB2Pool
             p3_name: sybase
-            p3_path: src/rs/vertebra-sybase
+            p3_path: crates/vertebra-sybase
             p3_module: vertebra.db.adapters.sybase._native
             p3_exports: SyncSybaseClient AsyncSybaseClient
             p4_name: ""
@@ -362,37 +362,37 @@ jobs:
           - name: cloud-nosql
             check_windows_postgres: false
             p1_name: bigquery
-            p1_path: src/rs/vertebra-bigquery
+            p1_path: crates/vertebra-bigquery
             p1_module: vertebra.db.adapters.bigquery._native
             p1_exports: SyncBigQueryClient AsyncBigQueryClient
             p2_name: spanner
-            p2_path: src/rs/vertebra-spanner
+            p2_path: crates/vertebra-spanner
             p2_module: vertebra.db.adapters.spanner._native
             p2_exports: SyncSpannerClient AsyncSpannerClient
             p3_name: databricks
-            p3_path: src/rs/vertebra-databricks
+            p3_path: crates/vertebra-databricks
             p3_module: vertebra.db.adapters.databricks._native
             p3_exports: SyncDatabricksClient AsyncDatabricksClient SyncDatabricksCursor AsyncDatabricksCursor
             p4_name: mongodb
-            p4_path: src/rs/vertebra-mongodb
+            p4_path: crates/vertebra-mongodb
             p4_module: vertebra.db.adapters.mongodb._native
             p4_exports: SyncMongoDBClient AsyncMongoDBClient SyncMongoDBCursor AsyncMongoDBCursor
           - name: cache-runtime
             check_windows_postgres: false
             p1_name: redis
-            p1_path: src/rs/vertebra-redis
+            p1_path: crates/vertebra-redis
             p1_module: vertebra.db.adapters.redis._native
             p1_exports: SyncRedisClient AsyncRedisClient SyncRedisPipeline AsyncRedisPipeline SyncRedisListener AsyncRedisListener
             p2_name: valkey
-            p2_path: src/rs/vertebra-valkey
+            p2_path: crates/vertebra-valkey
             p2_module: vertebra.db.adapters.valkey._native
             p2_exports: SyncValkeyClient AsyncValkeyClient SyncValkeyPipeline AsyncValkeyPipeline SyncValkeyListener AsyncValkeyListener
             p3_name: bundler
-            p3_path: src/rs/vertebra-bundler
+            p3_path: crates/vertebra-bundler
             p3_module: vertebra.build._native
             p3_exports: Bundler BundleConfig minify_css
             p4_name: storage
-            p4_path: src/rs/vertebra-storage
+            p4_path: crates/vertebra-storage
             p4_module: vertebra.storage._native
             p4_exports: SyncObjectStore AsyncObjectStore
         exclude:
@@ -477,7 +477,7 @@ jobs:
             ${{ runner.temp }}/cibw-cargo/registry/cache
             ${{ runner.temp }}/cibw-cargo/registry/index
             ${{ runner.temp }}/cibw-cargo/git/db
-          key: cibw-cargo-${{ matrix.platform.arch }}-${{ hashFiles('src/rs/Cargo.lock') }}
+          key: cibw-cargo-${{ matrix.platform.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cibw-cargo-${{ matrix.platform.arch }}-
 
@@ -512,7 +512,7 @@ jobs:
 
       - name: Check Windows MSVC targets for postgres
         if: runner.os == 'Windows' && matrix.group.check_windows_postgres
-        run: cargo check --manifest-path src/rs/Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
+        run: cargo check --manifest-path Cargo.toml -p vertebra-db -p vertebra-postgres --all-targets
 
       - name: Build ${{ matrix.group.p1_name }} wheels
         uses: pypa/cibuildwheel@v4.4.0
@@ -580,7 +580,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: release-ts-bundle
-          path: src
+          path: .
       - uses: $/.github/actions/setup-python-env
         with:
           python-version: "3.12"
@@ -589,9 +589,9 @@ jobs:
       - name: Build source distributions
         run: |
           uv build --sdist --out-dir dist
-          uv build "src/rs/vertebra-http" --sdist --out-dir dist
+          uv build "crates/vertebra-http" --sdist --out-dir dist
           for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage sybase valkey; do
-            uv build "src/rs/vertebra-$package" --sdist --out-dir dist
+            uv build "crates/vertebra-$package" --sdist --out-dir dist
           done
       - uses: actions/upload-artifact@v7
         with:
@@ -700,7 +700,7 @@ jobs:
               )
           extras = [n.removeprefix("vertebra-") for n in names if n != "vertebra-core"]
           subprocess.run(
-              [uv_bin, "pip", "install", "--python", str(py_bin), "--no-index", "--no-deps", "--find-links", str(dist_dir), *names],
+              [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", "--no-index", "--no-deps", "--find-links", str(dist_dir), *names],
               check=True,
           )
           subprocess.run(
@@ -723,7 +723,7 @@ jobs:
         shell: bash
         run: |
           vtb_bin="$RUNNER_TEMP/wheel-smoke/${{ runner.os == 'Windows' && 'Scripts/vtb.exe' || 'bin/vtb' }}"
-          PYTHONPATH="src/py:." uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/verify_wheels.py --package server --wheel-dir dist
+          PYTHONPATH="." uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/verify_wheels.py --package server --wheel-dir dist
           uv run --no-project --python 3.12 --with "msgspec>=0.23.0" python tools/scripts/smoke_vtb_run.py --vtb "$vtb_bin" --workdir "$RUNNER_TEMP/vtb-smoke-app"
       - name: Check installed namespace and native exports
         if: matrix.os == 'ubuntu-latest'
@@ -1129,7 +1129,7 @@ jobs:
           - sybase
           - valkey
     environment:
-      name: pypi
+      name: pypi-${{ matrix.package }}
       url: https://pypi.org/p/vertebra-${{ matrix.package }}
     permissions:
       contents: read
@@ -1278,7 +1278,7 @@ jobs:
           cp "${sdist_matches[@]}" dist/
 
       - name: Publish vertebra-${{ matrix.package }} to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist/
           skip-existing: true

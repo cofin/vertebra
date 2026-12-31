@@ -16,34 +16,34 @@ verified:
     commit: 5a833832
 sources:
   - id: valkey-config-py
-    resource: repo:src/py/vertebra/db/adapters/valkey/config.py::ValkeyConfig
+    resource: repo:python/vertebra/db/adapters/valkey/config.py::ValkeyConfig
     title: Valkey URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies
   - id: valkey-sync-py
-    resource: repo:src/py/vertebra/db/adapters/valkey/driver.py::SyncValkeyDriver
+    resource: repo:python/vertebra/db/adapters/valkey/driver.py::SyncValkeyDriver
     title: Sync/async Valkey driver layout, slot_map, and Sentinel rediscovery
   - id: resp-driver-py
-    resource: repo:src/py/vertebra/db/driver/resp.py::BaseRESPConfig
+    resource: repo:python/vertebra/db/driver/resp.py::BaseRESPConfig
     title: Shared BaseRESPConfig, Sentinel credential forwarding, and discover_sentinel_master
   - id: resp-py
-    resource: repo:src/py/vertebra/db/driver/resp.py::ClusterRedirect
+    resource: repo:python/vertebra/db/driver/resp.py::ClusterRedirect
     title: Shared RESP3 cluster redirect, CRC16-XMODEM slot, and RESP3Error primitives
   - id: resp-config-rs
-    resource: repo:src/rs/vertebra-resp/src/config.rs::RespConfig
+    resource: repo:crates/vertebra-resp/src/config.rs::RespConfig
     title: Shared RespConfig validation, TLS profiles, Sentinel options, and shared_pubsub_socket
   - id: resp-client-rs
-    resource: repo:src/rs/vertebra-resp/src/client/engine.rs::RespEngine
+    resource: repo:crates/vertebra-resp/src/client/engine.rs::RespEngine
     title: RespEngine checkout semaphore, Sentinel probing, and RESP2 CLIENT TRACKING redirect
   - id: valkey-client-rs
-    resource: repo:src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient
+    resource: repo:crates/vertebra-valkey/src/client.rs::AsyncValkeyClient
     title: Pure-Rust RESP3 client engine, cluster slot_map, Valkey 9.0 hash expiration, and CLIENT CAPA
   - id: valkey-config-rs
-    resource: repo:src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig
+    resource: repo:crates/vertebra-valkey/src/config.rs::ValkeyClientConfig
     title: ValkeyClientConfig PyO3 forwarding into RespConfig
   - id: valkey-pubsub-rs
-    resource: repo:src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener
+    resource: repo:crates/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener
     title: Dedicated or shared-socket pub/sub listener and multiplexed push streaming
   - id: valkey-queue-py
-    resource: repo:src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend
+    resource: repo:python/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend
     title: Valkey Streams consumer groups and sorted-set delayed task scheduling
 ---
 
@@ -64,18 +64,18 @@ sources:
 
 ## Operational Boundaries
 
-- **Pub/Sub Channel Isolation vs. Shared RESP3 Multiplexing**: [`SyncValkeyListener`](../../../../../src/rs/vertebra-valkey/src/pubsub.rs)[^valkey-pubsub-rs] and `AsyncValkeyListener` allocate dedicated persistent sockets by default (`shared_pubsub_socket=False`) and under Cluster mode; enabling `shared_pubsub_socket=True` with non-clustered RESP3 (`protocol=3`) allows `client.listener()` (`from_engine`) to multiplex `SUBSCRIBE`, `PSUBSCRIBE`, and `SSUBSCRIBE` push frames alongside ordinary commands on one socket.
-- **Cluster Shard Redirection**: [`AsyncValkeyClient`](../../../../../src/rs/vertebra-valkey/src/client.rs)[^valkey-client-rs] automatically follows `MOVED` and `ASK` redirects up to `max_redirections`, negotiates `CLIENT CAPA redirect` for cluster routing, and exposes the active slot table via `slot_map()`.
+- **Pub/Sub Channel Isolation vs. Shared RESP3 Multiplexing**: [`SyncValkeyListener`](../../../../../crates/vertebra-valkey/src/pubsub.rs)[^valkey-pubsub-rs] and `AsyncValkeyListener` allocate dedicated persistent sockets by default (`shared_pubsub_socket=False`) and under Cluster mode; enabling `shared_pubsub_socket=True` with non-clustered RESP3 (`protocol=3`) allows `client.listener()` (`from_engine`) to multiplex `SUBSCRIBE`, `PSUBSCRIBE`, and `SSUBSCRIBE` push frames alongside ordinary commands on one socket.
+- **Cluster Shard Redirection**: [`AsyncValkeyClient`](../../../../../crates/vertebra-valkey/src/client.rs)[^valkey-client-rs] automatically follows `MOVED` and `ASK` redirects up to `max_redirections`, negotiates `CLIENT CAPA redirect` for cluster routing, and exposes the active slot table via `slot_map()`.
 - **Script Caching Discipline**: Lua scripts execute via `EVALSHA` and fall back to `EVAL` upon encountering `NOSCRIPT`; ephemeral servers or flushed script caches incur a one-round-trip script upload penalty.
 - **`NOLOOP` and L1 tracking scope**: Both RESP3 and RESP2 `REDIRECT` handshakes enable `NOLOOP` on `CLIENT TRACKING ON` [^resp-client-rs]. When a caller shares one Valkey driver with a cache store and writes directly through the driver, the server suppresses self-invalidation pushes on that connection. Writes from other connections still push, and driver-level writes silently evict the driver's own L1 cache. Running `SELECT` on a pooled connection silently flushes L1 once because `TrackingCache` is not scoped by database index. `RespEngine::evalsha_with_optional_fallback` also calls `evict_local_all()` after every execution (except `NOSCRIPT` without a fallback script), even on runtime errors, because Lua scripts do not roll back writes and can mutate undeclared keys under `NOLOOP`.
 
-[^valkey-config-py]: `src/py/vertebra/db/adapters/valkey/config.py::ValkeyConfig` — Valkey URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
-[^valkey-sync-py]: `src/py/vertebra/db/adapters/valkey/driver.py::SyncValkeyDriver` — Sync/async Valkey driver layout, `slot_map`, and Sentinel rediscovery.
-[^resp-driver-py]: `src/py/vertebra/db/driver/resp.py::BaseRESPConfig` — Shared `BaseRESPConfig`, Sentinel credential forwarding, and `discover_sentinel_master`.
-[^resp-py]: `src/py/vertebra/db/driver/resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
-[^resp-config-rs]: `src/rs/vertebra-resp/src/config.rs::RespConfig` — Shared `RespConfig` validation, TLS profiles, Sentinel options, and `shared_pubsub_socket`.
-[^resp-client-rs]: `src/rs/vertebra-resp/src/client/engine.rs::RespEngine` — `RespEngine` checkout semaphore, Sentinel probing, and RESP2 `CLIENT TRACKING` redirect.
-[^valkey-client-rs]: `src/rs/vertebra-valkey/src/client.rs::AsyncValkeyClient` — Pure-Rust RESP3 client engine, cluster `slot_map`, Valkey 9.0 hash expiration, and CLIENT CAPA.
-[^valkey-config-rs]: `src/rs/vertebra-valkey/src/config.rs::ValkeyClientConfig` — `ValkeyClientConfig` PyO3 forwarding into `RespConfig`.
-[^valkey-pubsub-rs]: `src/rs/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener` — Dedicated or shared-socket pub/sub listener and multiplexed push streaming.
-[^valkey-queue-py]: `src/py/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend` — Valkey Streams consumer groups (`XAUTOCLAIM`/`XREADGROUP`) and sorted-set delayed task scheduling.
+[^valkey-config-py]: `python/vertebra/db/adapters/valkey/config.py::ValkeyConfig` — Valkey URL validation, memory rejection, Azure Entra scope, and cluster/sentinel topologies.
+[^valkey-sync-py]: `python/vertebra/db/adapters/valkey/driver.py::SyncValkeyDriver` — Sync/async Valkey driver layout, `slot_map`, and Sentinel rediscovery.
+[^resp-driver-py]: `python/vertebra/db/driver/resp.py::BaseRESPConfig` — Shared `BaseRESPConfig`, Sentinel credential forwarding, and `discover_sentinel_master`.
+[^resp-py]: `python/vertebra/db/driver/resp.py::ClusterRedirect` — Shared RESP3 cluster redirect, CRC16-XMODEM slot, and `RESP3Error` primitives.
+[^resp-config-rs]: `crates/vertebra-resp/src/config.rs::RespConfig` — Shared `RespConfig` validation, TLS profiles, Sentinel options, and `shared_pubsub_socket`.
+[^resp-client-rs]: `crates/vertebra-resp/src/client/engine.rs::RespEngine` — `RespEngine` checkout semaphore, Sentinel probing, and RESP2 `CLIENT TRACKING` redirect.
+[^valkey-client-rs]: `crates/vertebra-valkey/src/client.rs::AsyncValkeyClient` — Pure-Rust RESP3 client engine, cluster `slot_map`, Valkey 9.0 hash expiration, and CLIENT CAPA.
+[^valkey-config-rs]: `crates/vertebra-valkey/src/config.rs::ValkeyClientConfig` — `ValkeyClientConfig` PyO3 forwarding into `RespConfig`.
+[^valkey-pubsub-rs]: `crates/vertebra-valkey/src/pubsub.rs::AsyncValkeyListener` — Dedicated or shared-socket pub/sub listener and multiplexed push streaming.
+[^valkey-queue-py]: `python/vertebra/framework/queues/backends/valkey.py::ValkeyQueueBackend` — Valkey Streams consumer groups (`XAUTOCLAIM`/`XREADGROUP`) and sorted-set delayed task scheduling.

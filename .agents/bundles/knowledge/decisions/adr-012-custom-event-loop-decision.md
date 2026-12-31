@@ -25,16 +25,16 @@ sources:
   resource: repo:.agents/bundles/research/custom_event_loop_20261223.md
   title: Custom Rust Event Loop vs Runtime Bridge Unification
 - id: concurrency-loops
-  resource: repo:src/py/vertebra/utils/concurrency/_loops.py::create_event_loop
+  resource: repo:python/vertebra/utils/concurrency/_loops.py::create_event_loop
   title: Event loop backend discovery and selection
 - id: py-async-bridge
-  resource: repo:src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable
+  resource: repo:crates/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable
   title: Future-free Rust TaskAwaitable and asyncio completion bridge
 - id: blocking-lane
-  resource: repo:src/rs/vertebra-core/src/blocking_lane.rs::submit
+  resource: repo:crates/vertebra-core/src/blocking_lane.rs::submit
   title: Shared spin-then-park blocking worker lane for SQLite, DuckDB, and Oracle
 - id: request-task
-  resource: repo:src/rs/vertebra-py/src/asgi/request_task.rs::RequestTask
+  resource: repo:crates/vertebra-py/src/asgi/request_task.rs::RequestTask
   title: Native Rust request task driving batched HTTP requests from step one
 - id: adr-004
   resource: repo:.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md
@@ -105,13 +105,13 @@ Release loop baselines on 2026-12-28 (Python 3.12.16 and 3.15.3t at concurrency 
 - Revisit a custom loop only if:
   1. Post-Chapter-2 profiling on an isolated, pinned host (run-to-run spread at or below 3%) shows loop-scheduling CPU alone at or above 15% of worker-thread CPU on SQLite, Redis, or PostgreSQL under the best of `uvloop` and `zuvloop`, or
   2. `uvloop` drops free-threaded CPython or platform support.
-- If revisited and approved, ship the loop inside `vertebra-core` (`vertebra._vertebra`) by default so it shares `BatchBridge` with zero extra PyPI package. Split out `vertebra-loop` only if wheel size, platform build constraints, or standalone installs require it, using the `0.0.1a0` token bootstrap from `packaging-and-pgo.md` before attaching the shared `release.yaml` `pypi` Trusted Publisher [^packaging-pgo].
+- If revisited and approved, ship the loop inside `vertebra-core` (`vertebra._vertebra`) by default so it shares `BatchBridge` with zero extra PyPI package. Split out `vertebra-loop` only if wheel size, platform build constraints, or standalone installs require it, registering a pending Trusted Publisher for its own `pypi-loop` environment first [^packaging-pgo].
 
 [^research-dossier]: `.agents/bundles/research/custom_event_loop_20261223.md` — Custom Rust Event Loop vs Runtime Bridge Unification.
-[^concurrency-loops]: `src/py/vertebra/utils/concurrency/_loops.py::create_event_loop` — Event loop backend discovery and selection.
-[^py-async-bridge]: `src/rs/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable` — Future-free Rust `TaskAwaitable` and asyncio completion bridge.
-[^blocking-lane]: `src/rs/vertebra-core/src/blocking_lane.rs::submit` — Shared spin-then-park blocking worker lane for SQLite, DuckDB, and Oracle.
-[^request-task]: `src/rs/vertebra-py/src/asgi/request_task.rs::RequestTask` — Native Rust request task driving batched HTTP requests from step one.
+[^concurrency-loops]: `python/vertebra/utils/concurrency/_loops.py::create_event_loop` — Event loop backend discovery and selection.
+[^py-async-bridge]: `crates/vertebra-core/src/py_async/awaitable.rs::TaskAwaitable` — Future-free Rust `TaskAwaitable` and asyncio completion bridge.
+[^blocking-lane]: `crates/vertebra-core/src/blocking_lane.rs::submit` — Shared spin-then-park blocking worker lane for SQLite, DuckDB, and Oracle.
+[^request-task]: `crates/vertebra-py/src/asgi/request_task.rs::RequestTask` — Native Rust request task driving batched HTTP requests from step one.
 [^adr-004]: `.agents/bundles/knowledge/decisions/adr-004-optional-driver-wheels-and-shm-ownership.md` — Optional Driver Wheels and Shared-Memory Ownership.
 [^packaging-pgo]: `.agents/bundles/knowledge/domains/frontend/packaging-and-pgo.md` — Packaging, release workflow, and PyPI Trusted Publisher bootstrap.
 [^data-native-bench]: `tools/benchmarks/apps/data_native.py::create_native_data_app` — Native data benchmark application with loop verification.

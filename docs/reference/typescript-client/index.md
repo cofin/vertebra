@@ -10,7 +10,7 @@ The `@vertebra/client` SDK provides HTTP, SSE, WebSocket, LiveState, Arrow, Wasm
 
 ## Distribution and wheel packaging
 
-The `vertebra-server` wheel bundles the ESM client under `src/py/vertebra/server/_js/bundle/`. Vertebra serves it at `/__vertebra/client/*` with cache headers and MIME types.
+The `vertebra-server` wheel bundles the ESM client under `python/vertebra/server/_js/bundle/`. Vertebra serves it at `/__vertebra/client/*` with cache headers and MIME types.
 
 Run `vtb js install` to link declarations into `.vertebra/client` and write `.vertebra/importmap.json`. External bundlers can resolve package exports directly.
 

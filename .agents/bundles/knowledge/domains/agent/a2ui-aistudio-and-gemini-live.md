@@ -32,40 +32,40 @@ verified:
     commit: 045964f1
 sources:
   - id: export-child
-    resource: repo:src/py/tests/unit/agent/test_aistudio_export.py::_node_command
+    resource: repo:tests/unit/agent/test_aistudio_export.py::_node_command
     title: Node executable selection and server teardown
   - id: a2ui-protocol
-    resource: repo:src/py/vertebra/agent/ui/a2ui.py
+    resource: repo:python/vertebra/agent/ui/a2ui.py
     title: "A2UI v1.0 constants, MCP capability negotiation, and A2A extension helpers"
   - id: a2ui-builder
-    resource: repo:src/py/vertebra/agent/ui/builder.py::Surface
+    resource: repo:python/vertebra/agent/ui/builder.py::Surface
     title: "Surface and SurfaceTemplate dual-protocol builder"
   - id: a2ui-html
-    resource: repo:src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html
+    resource: repo:python/vertebra/agent/ui/html_fallback.py::render_sep1865_html
     title: "Escaped SEP-1865 HTML fallback renderer"
   - id: a2ui-models
-    resource: repo:src/py/vertebra/agent/mcp/models.py
+    resource: repo:python/vertebra/agent/mcp/models.py
     title: "A2UI protocol constants shared with the MCP models"
   - id: a2ui-registry
-    resource: repo:src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible
+    resource: repo:python/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible
     title: "SEP-1865 and A2UI tool visibility and capability projection"
   - id: a2ui-service
-    resource: repo:src/py/vertebra/agent/mcp/service.py::MCPCore
+    resource: repo:python/vertebra/agent/mcp/service.py::MCPCore
     title: "Reserved a2ui_* tool gate and rendererDataModel extraction"
   - id: a2ui-server
-    resource: repo:src/py/vertebra/agent/mcp/server.py::MCPServer
+    resource: repo:python/vertebra/agent/mcp/server.py::MCPServer
     title: "MCPServer.tool ui= surface registration and metadata merge"
   - id: a2ui-ts
-    resource: repo:src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore
+    resource: repo:js/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore
     title: "TypeScript A2UI surface store and renderer"
   - id: aistudio-exporter
-    resource: repo:src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app
+    resource: repo:python/vertebra/agent/aistudio/exporter.py::export_aistudio_app
     title: "Google AI Studio Build exporter"
   - id: aistudio-cli
-    resource: repo:src/py/vertebra/cli/ai/__init__.py::export
+    resource: repo:python/vertebra/cli/ai/__init__.py::export
     title: "vtb ai export command"
   - id: gemini-live
-    resource: repo:src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge
+    resource: repo:python/vertebra/agent/live/gemini.py::GeminiLiveBridge
     title: "Gemini Live API ASGI WebSocket bridge"
   - id: a2ui-spec
     resource: https://a2ui.org/
@@ -85,7 +85,7 @@ sources:
 
 ## 1. A2UI v1.0 over MCP and A2A
 
-The protocol constants live in [`agent/mcp/models.py`](../../../../../src/py/vertebra/agent/mcp/models.py)[^a2ui-models]: `A2UI_PROTOCOL_VERSION = "1.0"`, `A2UI_MCP_EXTENSION = "org.a2ui/ui"`, `A2UI_MIME_TYPE = "application/a2ui+json"`, `A2UI_URI_PREFIX = "a2ui://"`, and `A2UI_DEFAULT_CATALOG_ID = "https://a2ui.org/catalogs/standard/v1.0"`. [`agent/ui/a2ui.py`](../../../../../src/py/vertebra/agent/ui/a2ui.py)[^a2ui-protocol] holds the negotiation and wire helpers.
+The protocol constants live in [`agent/mcp/models.py`](../../../../../python/vertebra/agent/mcp/models.py)[^a2ui-models]: `A2UI_PROTOCOL_VERSION = "1.0"`, `A2UI_MCP_EXTENSION = "org.a2ui/ui"`, `A2UI_MIME_TYPE = "application/a2ui+json"`, `A2UI_URI_PREFIX = "a2ui://"`, and `A2UI_DEFAULT_CATALOG_ID = "https://a2ui.org/catalogs/standard/v1.0"`. [`agent/ui/a2ui.py`](../../../../../python/vertebra/agent/ui/a2ui.py)[^a2ui-protocol] holds the negotiation and wire helpers.
 
 **MCP capability.** `ToolRegistry.a2ui_binding` advertises the `org.a2ui/ui` extension (`version`, `mimeTypes`, `supportedCatalogIds`, optional `acceptInlineCatalogs`) when it is enabled explicitly or when the catalog holds an A2UI surface: an `a2ui://` resource or template, a tool carrying `_meta["org.a2ui/ui"]`, or an `a2ui_*` tool [^a2ui-registry]. `validate_a2ui_peer_settings` accepts a peer only if any declared `mimeTypes` include `application/a2ui+json`, any declared `version` is `1.x`, and any `supportedCatalogIds` list is non-empty unless inline catalogs are accepted [^a2ui-protocol].
 
@@ -99,19 +99,19 @@ The protocol constants live in [`agent/mcp/models.py`](../../../../../src/py/ver
 
 ## 2. `Surface` builder and HTML fallback
 
-[`Surface`](../../../../../src/py/vertebra/agent/ui/builder.py)[^a2ui-builder] holds a component tree built from `Card`, `Row`, `Column`, `Text`, `Metric`, `Table`, `Form` / `FormField`, `Button`, and `Tabs` / `TabItem`, plus `catalog_id`, `data_model`, `send_data_model`, `theme`, `title`, and `description`. Data bindings use `path_ref("/json/pointer")`, which serializes as `{"@path": ...}`. Construction validates the surface ID, the catalog ID, and that component IDs are unique.
+[`Surface`](../../../../../python/vertebra/agent/ui/builder.py)[^a2ui-builder] holds a component tree built from `Card`, `Row`, `Column`, `Text`, `Metric`, `Table`, `Form` / `FormField`, `Button`, and `Tabs` / `TabItem`, plus `catalog_id`, `data_model`, `send_data_model`, `theme`, `title`, and `description`. Data bindings use `path_ref("/json/pointer")`, which serializes as `{"@path": ...}`. Construction validates the surface ID, the catalog ID, and that component IDs are unique.
 
 - `to_a2ui_messages()` emits `createSurface` (`surfaceId`, `catalogId`, `rootId`, optional `sendDataModel` and `theme`), then `updateComponents` with the flattened component list, then `updateDataModel` when the data model is non-empty. `update_data_model_message` and `delete_surface_message` build the follow-up envelopes. JSON goes through `vertebra.utils.serializers`.
 - `Surface.template(uri, root, ...)` requires an `a2ui://` URI with a path and derives the fallback as `ui://<same path>` unless `fallback_uri` is given. `SurfaceTemplate` validates both prefixes and the visibility values (`"model"`, `"app"`).
-- [`render_sep1865_html`](../../../../../src/py/vertebra/agent/ui/html_fallback.py)[^a2ui-html] produces a standalone HTML5 document with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`. All text and attributes are HTML-escaped, URLs pass only as relative paths or `http`/`https`/`mailto` (rejecting `//`, `javascript:`, `data:`, and control characters), JSON Pointer resolution refuses `__proto__`, `constructor`, and `prototype`, and CSS gaps must match a numeric length.
+- [`render_sep1865_html`](../../../../../python/vertebra/agent/ui/html_fallback.py)[^a2ui-html] produces a standalone HTML5 document with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`. All text and attributes are HTML-escaped, URLs pass only as relative paths or `http`/`https`/`mailto` (rejecting `//`, `javascript:`, `data:`, and control characters), JSON Pointer resolution refuses `__proto__`, `constructor`, and `prototype`, and CSS gaps must match a numeric length.
 
-The TypeScript client mirrors the receiving side: [`A2UISurfaceStore`](../../../../../src/ts/vertebra-client/src/agent/a2ui.ts)[^a2ui-ts] applies v1.0 messages per surface, accepts only standard catalog IDs plus `allowedCatalogIds`, and reports `INVALID_MESSAGE`, `UNKNOWN_CATALOG`, `UNKNOWN_SURFACE`, `INVALID_COMPONENT`, or `INVALID_PATH` errors; `projectA2UISurface` and `renderA2UISurfaceToHtml` render a stored surface, and `createA2UIActionPayload` builds action payloads.
+The TypeScript client mirrors the receiving side: [`A2UISurfaceStore`](../../../../../js/vertebra-client/src/agent/a2ui.ts)[^a2ui-ts] applies v1.0 messages per surface, accepts only standard catalog IDs plus `allowedCatalogIds`, and reports `INVALID_MESSAGE`, `UNKNOWN_CATALOG`, `UNKNOWN_SURFACE`, `INVALID_COMPONENT`, or `INVALID_PATH` errors; `projectA2UISurface` and `renderA2UISurfaceToHtml` render a stored surface, and `createA2UIActionPayload` builds action payloads.
 
 ## 3. Google AI Studio Build export
 
 For local export tests, resolve `process.execPath` through the selected Node command and launch that executable directly. A version manager such as Volta can leave the server running when the wrapper receives `terminate()`. Wait for process exit and drain captured output to EOF so the reader also exits [^export-child].
 
-AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0:3000`, reads `metadata.json`, and supplies secrets declared in `.env.example`; the app never asks the user for an API key. [`export_aistudio_app(app, output_path, *, runtime="web", include_mocks=True, force=False, app_name=None, description=None)`](../../../../../src/py/vertebra/agent/aistudio/exporter.py)[^aistudio-exporter] follows those rules.
+AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0:3000`, reads `metadata.json`, and supplies secrets declared in `.env.example`; the app never asks the user for an API key. [`export_aistudio_app(app, output_path, *, runtime="web", include_mocks=True, force=False, app_name=None, description=None)`](../../../../../python/vertebra/agent/aistudio/exporter.py)[^aistudio-exporter] follows those rules.
 
 - **Source introspection**: accepts an `MCPServer`, `MCPCore`, `ToolRegistry`, a Vertebra or host application with `AgentServices` (MCP, A2A card, ACP path), or a `litestar-mcp` app, and collects tools with `exposure="mcp"`. Name and description come from the arguments, then the MCP config or A2A card, then defaults.
 - **`metadata.json`**: `name`, `description`, `requestFramePermissions`, and `majorCapabilities` (default `["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]`).
@@ -133,7 +133,7 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 
 ## 4. Gemini Live bridge
 
-[`GeminiLiveBridge(config, tool_registry=..., runtime=..., confirmation_gate=..., approval_handler=..., upstream_factory=...)`](../../../../../src/py/vertebra/agent/live/gemini.py)[^gemini-live] relays a browser WebSocket to the Gemini Live `BidiGenerateContent` endpoint.
+[`GeminiLiveBridge(config, tool_registry=..., runtime=..., confirmation_gate=..., approval_handler=..., upstream_factory=...)`](../../../../../python/vertebra/agent/live/gemini.py)[^gemini-live] relays a browser WebSocket to the Gemini Live `BidiGenerateContent` endpoint.
 
 - **Configuration**: `GeminiLiveConfig` sets `path` (`/agent/live`), `model`, `response_modalities` (`("AUDIO",)`), `system_instruction`, `allowed_hosts`, `allowed_origins`, `ws_security`, `identity_source`, `require_authentication`, `max_message_bytes` (4 MiB), `open_timeout_s`, `enable_live_context_updates` (`True`), `max_concurrent_tool_calls` (`8`), `session_resumption_handle`, and an optional `upstream_url`. `__repr__` redacts the API key.
 - **Upstream and credentials**: the Gemini Developer API endpoint authenticates with `x-goog-api-key` from `api_key`, the `api_key_env` variable (`GEMINI_API_KEY`), or `GOOGLE_API_KEY`. With `vertexai=True`, the regional (or `global`) `aiplatform.googleapis.com` endpoint authenticates with an ADC bearer token from `AsyncGcpTokenCache`, adding `x-goog-user-project` when the token carries a quota project. Outbound sockets need the `vertebra-core[acp]` extra; tests inject `upstream_factory`.
@@ -141,16 +141,16 @@ AI Studio Build runs the project behind a proxy that expects the app on `0.0.0.0
 - **Relay & live context updates**: the bridge sends its own `setup` frame (including `sessionResumption` when `session_resumption_handle` or `context.metadata["live_resumption_handle"]` is set, model resource name, response modalities, system instruction, and `functionDeclarations` from the `AgentRuntime` agent, or the default member of an `AgentGroup`, merged with `ToolRegistry` tools) and drops any client `setup` frame. Frames above `max_message_bytes` close the socket with `1009`. When `enable_live_context_updates` is `True`, `GeminiLiveBridge.send_context_update` and `GeminiLiveSession.send_context_update` (plus optional `context_update_provider` callbacks after tool runs) send deduplicated `clientContent` and tool-declaration updates upstream. Upstream `sessionResumptionUpdate` frames refresh `GeminiLiveSession.resumption_handle` and `resumable`, and `goAway` frames update `go_away_time_left`.
 - **Background tool calls & barge-in cancellation**: upstream `toolCall` frames dispatch concurrently inside `vertebra.utils.concurrency.TaskGroup` bounded by `max_concurrent_tool_calls`, answering each call with a `toolResponse` frame. Each call runs `Tool.authorize`, then, if `should_confirm` is true, creates an `AsyncConfirmationGate` ticket owned by the caller. Without an `approval_handler` the response is an error carrying `confirmationRequired` and `confirmationToken`; a handler returning anything but `"approve"` rejects the ticket. Approved tickets are consumed once and bound to the tool name and arguments before `Tool.call` runs under a telemetry span. Upstream `toolCallCancellation` frames cancel matching in-flight tool scopes immediately on barge-in before their `toolResponse` is sent.
 
-[^a2ui-protocol]: `src/py/vertebra/agent/ui/a2ui.py` — A2UI v1.0 capability negotiation, renderer data model accessors, and A2A extension helpers.
-[^a2ui-builder]: `src/py/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.
-[^a2ui-html]: `src/py/vertebra/agent/ui/html_fallback.py::render_sep1865_html` — Escaped SEP-1865 HTML fallback with a restrictive CSP.
-[^a2ui-models]: `src/py/vertebra/agent/mcp/models.py` — `A2UI_*` protocol constants.
-[^a2ui-registry]: `src/py/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
-[^a2ui-service]: `src/py/vertebra/agent/mcp/service.py::MCPCore` — `_prepare_a2ui_tool_call` reserved-tool gate and renderer data model scoping.
-[^a2ui-server]: `src/py/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
-[^a2ui-ts]: `src/ts/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
-[^aistudio-exporter]: `src/py/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — AI Studio Build project generation for Python and Node 22 runtimes.
-[^aistudio-cli]: `src/py/vertebra/cli/ai/__init__.py::export` — `vtb ai export` options.
-[^gemini-live]: `src/py/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
+[^a2ui-protocol]: `python/vertebra/agent/ui/a2ui.py` — A2UI v1.0 capability negotiation, renderer data model accessors, and A2A extension helpers.
+[^a2ui-builder]: `python/vertebra/agent/ui/builder.py::Surface` — `Surface`, `SurfaceTemplate`, component structs, and A2UI message projection.
+[^a2ui-html]: `python/vertebra/agent/ui/html_fallback.py::render_sep1865_html` — Escaped SEP-1865 HTML fallback with a restrictive CSP.
+[^a2ui-models]: `python/vertebra/agent/mcp/models.py` — `A2UI_*` protocol constants.
+[^a2ui-registry]: `python/vertebra/agent/mcp/registry/core.py::ToolRegistry.mcp_tool_visible` — SEP-1865 and A2UI visibility, `a2ui_binding`, and `has_a2ui_surface`.
+[^a2ui-service]: `python/vertebra/agent/mcp/service.py::MCPCore` — `_prepare_a2ui_tool_call` reserved-tool gate and renderer data model scoping.
+[^a2ui-server]: `python/vertebra/agent/mcp/server.py::MCPServer` — `tool(ui=...)` resource registration and `_merge_ui_meta`.
+[^a2ui-ts]: `js/vertebra-client/src/agent/a2ui.ts::A2UISurfaceStore` — TypeScript A2UI surface store, projection, and HTML rendering.
+[^aistudio-exporter]: `python/vertebra/agent/aistudio/exporter.py::export_aistudio_app` — AI Studio Build project generation for Python and Node 22 runtimes.
+[^aistudio-cli]: `python/vertebra/cli/ai/__init__.py::export` — `vtb ai export` options.
+[^gemini-live]: `python/vertebra/agent/live/gemini.py::GeminiLiveBridge` — Gemini Live WebSocket relay, server-side credentials, and confirmed tool dispatch.
 [^a2ui-spec]: A2UI v1.0 specification — protocol messages, MCP extension, and A2A extension.
-[^export-child]: `src/py/tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.
+[^export-child]: `tests/unit/agent/test_aistudio_export.py::_node_command` — Node executable selection and server teardown.

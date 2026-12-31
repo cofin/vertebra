@@ -32,7 +32,7 @@ This reference outlines criteria for strong versus weak tests across Rust, Pytho
    - Tokio time pausing in async test fixtures.
 
 6. **Canonical layout**:
-   - Tests live in the unit's canonical test module (`src/py/tests/unit/<pkg>/test_<module>.py`, `src/rs/<crate>/tests/*.rs`, `src/ts/vertebra-client/tests/unit/*.test.ts`).
+   - Tests live in the unit's canonical test module (`tests/unit/<pkg>/test_<module>.py`, `crates/<crate>/tests/*.rs`, `js/vertebra-client/tests/unit/*.test.ts`).
 
 ---
 

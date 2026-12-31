@@ -25,20 +25,20 @@ verified:
     commit: f741701
 sources:
   - id: src-vertebra-http-src-main-rs
-    resource: repo:src/rs/vertebra-http/src/main.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/main.rs)"
+    resource: repo:crates/vertebra-http/src/main.rs
+    title: "Rust implementation module (crates/vertebra-http/src/main.rs)"
   - id: src-vertebra-http-src-config-rs
-    resource: repo:src/rs/vertebra-http/src/config/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-http/src/config/mod.rs)"
+    resource: repo:crates/vertebra-http/src/config/mod.rs
+    title: "Rust implementation module (crates/vertebra-http/src/config/mod.rs)"
   - id: src-vertebra-core-src-bridge-rs
-    resource: repo:src/rs/vertebra-core/src/bridge/mod.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs)"
+    resource: repo:crates/vertebra-core/src/bridge/mod.rs
+    title: "Rust implementation module (crates/vertebra-core/src/bridge/mod.rs)"
   - id: src-vertebra-core-src-transport-ring-pair-rs
-    resource: repo:src/rs/vertebra-core/src/transport/ring_pair.rs
-    title: "Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs)"
+    resource: repo:crates/vertebra-core/src/transport/ring_pair.rs
+    title: "Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs)"
   - id: src-cli-launch-py
-    resource: repo:src/py/vertebra/cli/launch.py
-    title: "Python implementation module (src/py/vertebra/cli/launch.py)"
+    resource: repo:python/vertebra/cli/launch.py
+    title: "Python implementation module (python/vertebra/cli/launch.py)"
 ---
 
 # ADR-001: Dual-Topology Embedded and Shared-Memory Runtime
@@ -66,12 +66,12 @@ Python web servers face distinct concurrency constraints across single-worker de
 ## Consequences
 
 - `vertebra-py` exposes identical `Request`, `Response`, `RequestBatch`, and `drive_{asgi,rsgi,wsgi}_batch` primitives regardless of whether batches arrive from `BatchBridge` (`Embedded`) or `RingPair` (`Shm`).
-- `ServerLaunchEnv.to_environ()` (`src/py/vertebra/cli/launch.py`) and `ServerConfig::from_env()` (`src/rs/vertebra-http/src/config/mod.rs`) resolve `"auto"` deterministically into `Topology::Embedded` or `Topology::Shm` and honor explicit `--topology embedded|shm` overrides.
+- `ServerLaunchEnv.to_environ()` (`python/vertebra/cli/launch.py`) and `ServerConfig::from_env()` (`crates/vertebra-http/src/config/mod.rs`) resolve `"auto"` deterministically into `Topology::Embedded` or `Topology::Shm` and honor explicit `--topology embedded|shm` overrides.
 
 Provenance sources: [^src-vertebra-http-src-main-rs], [^src-vertebra-http-src-config-rs], [^src-vertebra-core-src-bridge-rs], [^src-vertebra-core-src-transport-ring-pair-rs], [^src-cli-launch-py].
 
-[^src-vertebra-http-src-main-rs]: `src/rs/vertebra-http/src/main.rs` — Rust implementation module (src/rs/vertebra-http/src/main.rs).
-[^src-vertebra-http-src-config-rs]: `src/rs/vertebra-http/src/config/mod.rs` — Rust implementation module (src/rs/vertebra-http/src/config/mod.rs).
-[^src-vertebra-core-src-bridge-rs]: `src/rs/vertebra-core/src/bridge/mod.rs` — Rust implementation module (src/rs/vertebra-core/src/bridge/mod.rs).
-[^src-vertebra-core-src-transport-ring-pair-rs]: `src/rs/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (src/rs/vertebra-core/src/transport/ring_pair.rs).
-[^src-cli-launch-py]: `src/py/vertebra/cli/launch.py` — Python implementation module (src/py/vertebra/cli/launch.py).
+[^src-vertebra-http-src-main-rs]: `crates/vertebra-http/src/main.rs` — Rust implementation module (crates/vertebra-http/src/main.rs).
+[^src-vertebra-http-src-config-rs]: `crates/vertebra-http/src/config/mod.rs` — Rust implementation module (crates/vertebra-http/src/config/mod.rs).
+[^src-vertebra-core-src-bridge-rs]: `crates/vertebra-core/src/bridge/mod.rs` — Rust implementation module (crates/vertebra-core/src/bridge/mod.rs).
+[^src-vertebra-core-src-transport-ring-pair-rs]: `crates/vertebra-core/src/transport/ring_pair.rs` — Rust implementation module (crates/vertebra-core/src/transport/ring_pair.rs).
+[^src-cli-launch-py]: `python/vertebra/cli/launch.py` — Python implementation module (python/vertebra/cli/launch.py).

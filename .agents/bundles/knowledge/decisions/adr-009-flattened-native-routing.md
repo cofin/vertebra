@@ -18,34 +18,34 @@ verified:
   commit: 7db01c75
 sources:
 - id: router-core
-  resource: repo:src/rs/vertebra-core/src/router.rs::Router
+  resource: repo:crates/vertebra-core/src/router.rs::Router
   title: Request path and mount matching
 - id: router-ffi
-  resource: repo:src/rs/vertebra-py/src/router.rs::PyRouter
+  resource: repo:crates/vertebra-py/src/router.rs::PyRouter
   title: Python binding to the native router
 - id: flat-routing
-  resource: repo:src/py/vertebra/framework/app/routing.py::build_ingress_route_table
+  resource: repo:python/vertebra/framework/app/routing.py::build_ingress_route_table
   title: Flattened routes and fallback mounts
 - id: cache-discovery
-  resource: repo:src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
+  resource: repo:crates/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache
   title: Ingress discovery cache
 - id: fallback-discovery
-  resource: repo:src/rs/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID
+  resource: repo:crates/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID
   title: Discovery fallback to workers
 - id: publish-documents
-  resource: repo:src/py/vertebra/framework/app/discovery.py::publish_discovery_document
+  resource: repo:python/vertebra/framework/app/discovery.py::publish_discovery_document
   title: Per-app discovery ownership
 - id: wire-events
-  resource: repo:src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge
+  resource: repo:crates/vertebra-core/src/bridge/mod.rs::BatchBridge
   title: Embedded sinks and SHM discovery events
 - id: client-cert
-  resource: repo:src/rs/vertebra-http/src/tls.rs
+  resource: repo:crates/vertebra-http/src/tls.rs
   title: Peer certificates and trusted forwarding
 - id: ws-state
-  resource: repo:src/rs/vertebra-http/src/server.rs::ServerState
+  resource: repo:crates/vertebra-http/src/server.rs::ServerState
   title: Native WebSocket mount table
 - id: ws-owner
-  resource: repo:src/py/vertebra/server/protocols/asgi/ws_bridge.py
+  resource: repo:python/vertebra/server/protocols/asgi/ws_bridge.py
   title: Ownership of ASGI WebSocket sessions
 ---
 
@@ -77,13 +77,13 @@ Maintaining a Python route matcher would require two implementations of preceden
 
 Workers and test clients can resolve routes with the same native router. Withdrawing a document can retain worker fallback or remove the app's copy by setting `keep_worker_fallback=False` [^router-ffi][^publish-documents].
 
-[^router-core]: `src/rs/vertebra-core/src/router.rs::Router` — Request path and mount matching.
-[^router-ffi]: `src/rs/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.
-[^flat-routing]: `src/py/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
-[^cache-discovery]: `src/rs/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache.
-[^fallback-discovery]: `src/rs/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID` — Discovery fallback to workers.
-[^publish-documents]: `src/py/vertebra/framework/app/discovery.py::publish_discovery_document` — Per-app discovery ownership.
-[^wire-events]: `src/rs/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
-[^client-cert]: `src/rs/vertebra-http/src/tls.rs` — Peer certificates and trusted forwarding.
-[^ws-state]: `src/rs/vertebra-http/src/server.rs::ServerState` — Native WebSocket mount table.
-[^ws-owner]: `src/py/vertebra/server/protocols/asgi/ws_bridge.py` — Ownership of ASGI WebSocket sessions.
+[^router-core]: `crates/vertebra-core/src/router.rs::Router` — Request path and mount matching.
+[^router-ffi]: `crates/vertebra-py/src/router.rs::PyRouter` — Python binding to the native router.
+[^flat-routing]: `python/vertebra/framework/app/routing.py::build_ingress_route_table` — Flattened routes and fallback mounts.
+[^cache-discovery]: `crates/vertebra-http/src/discovery.rs::WellKnownDiscoveryCache` — Ingress discovery cache.
+[^fallback-discovery]: `crates/vertebra-http/src/response/mod.rs::DISCOVERY_HANDLER_ID` — Discovery fallback to workers.
+[^publish-documents]: `python/vertebra/framework/app/discovery.py::publish_discovery_document` — Per-app discovery ownership.
+[^wire-events]: `crates/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
+[^client-cert]: `crates/vertebra-http/src/tls.rs` — Peer certificates and trusted forwarding.
+[^ws-state]: `crates/vertebra-http/src/server.rs::ServerState` — Native WebSocket mount table.
+[^ws-owner]: `python/vertebra/server/protocols/asgi/ws_bridge.py` — Ownership of ASGI WebSocket sessions.

@@ -287,73 +287,73 @@ bench-comparators = [
 ]
 
 [tool.uv.sources]
-vertebra-bigquery = { path = "src/rs/vertebra-bigquery", editable = true }
-vertebra-bundler = { path = "src/rs/vertebra-bundler", editable = true }
-vertebra-databricks = { path = "src/rs/vertebra-databricks", editable = true }
-vertebra-db2 = { path = "src/rs/vertebra-db2", editable = true }
-vertebra-duckdb = { path = "src/rs/vertebra-duckdb", editable = true }
-vertebra-mongodb = { path = "src/rs/vertebra-mongodb", editable = true }
-vertebra-mssql = { path = "src/rs/vertebra-mssql", editable = true }
-vertebra-mysql = { path = "src/rs/vertebra-mysql", editable = true }
-vertebra-oracle = { path = "src/rs/vertebra-oracle", editable = true }
-vertebra-postgres = { path = "src/rs/vertebra-postgres", editable = true }
-vertebra-redis = { path = "src/rs/vertebra-redis", editable = true }
-vertebra-server = { path = "src/rs/vertebra-http", editable = true }
-vertebra-spanner = { path = "src/rs/vertebra-spanner", editable = true }
-vertebra-sqlite = { path = "src/rs/vertebra-sqlite", editable = true }
-vertebra-storage = { path = "src/rs/vertebra-storage", editable = true }
-vertebra-sybase = { path = "src/rs/vertebra-sybase", editable = true }
-vertebra-valkey = { path = "src/rs/vertebra-valkey", editable = true }
+vertebra-bigquery = { path = "crates/vertebra-bigquery", editable = true }
+vertebra-bundler = { path = "crates/vertebra-bundler", editable = true }
+vertebra-databricks = { path = "crates/vertebra-databricks", editable = true }
+vertebra-db2 = { path = "crates/vertebra-db2", editable = true }
+vertebra-duckdb = { path = "crates/vertebra-duckdb", editable = true }
+vertebra-mongodb = { path = "crates/vertebra-mongodb", editable = true }
+vertebra-mssql = { path = "crates/vertebra-mssql", editable = true }
+vertebra-mysql = { path = "crates/vertebra-mysql", editable = true }
+vertebra-oracle = { path = "crates/vertebra-oracle", editable = true }
+vertebra-postgres = { path = "crates/vertebra-postgres", editable = true }
+vertebra-redis = { path = "crates/vertebra-redis", editable = true }
+vertebra-server = { path = "crates/vertebra-http", editable = true }
+vertebra-spanner = { path = "crates/vertebra-spanner", editable = true }
+vertebra-sqlite = { path = "crates/vertebra-sqlite", editable = true }
+vertebra-storage = { path = "crates/vertebra-storage", editable = true }
+vertebra-sybase = { path = "crates/vertebra-sybase", editable = true }
+vertebra-valkey = { path = "crates/vertebra-valkey", editable = true }
 
 [tool.maturin]
-python-source = "src/py"
+python-source = "python"
 python-packages = ["vertebra"]
 module-name = "vertebra._vertebra"
-manifest-path = "src/rs/vertebra-py/Cargo.toml"
+manifest-path = "crates/vertebra-py/Cargo.toml"
 features = ["extension-module"]
 include = [
-    { path = "src/rs/Cargo.toml", format = "sdist" },
-    { path = "src/rs/Cargo.lock", format = "sdist" },
-    { path = "src/rs/vertebra-*/**/*", format = "sdist" },
-    { path = "src/py/vertebra/server/_js/bundle/**/*", format = "sdist" },
-    { path = "src/py/vertebra/framework/assets/*", format = "sdist" },
+    { path = "Cargo.toml", format = "sdist" },
+    { path = "Cargo.lock", format = "sdist" },
+    { path = "crates/vertebra-*/**/*", format = "sdist" },
+    { path = "python/vertebra/server/_js/bundle/**/*", format = "sdist" },
+    { path = "python/vertebra/framework/assets/*", format = "sdist" },
 ]
 exclude = [
-    { path = "src/py/vertebra/**/*.so", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/**/*.pyd", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/**/*.dylib", format = ["sdist", "wheel"] },
-    { path = "src/py/vertebra/**/_native.pyi", format = "wheel" },
-    { path = "src/py/vertebra/__main__.py", format = "wheel" },
-    { path = "src/py/vertebra/framework/**/*", format = "wheel" },
-    { path = "src/py/vertebra/server/**/*", format = "wheel" },
-    { path = "src/py/vertebra/cli/**/*", format = "wheel" },
-    { path = "src/py/vertebra/supervisor/**/*", format = "wheel" },
-    { path = "src/py/vertebra/agent/**/*", format = "wheel" },
-    { path = "src/py/vertebra/build/**/*", format = "wheel" },
-    { path = "src/py/vertebra/testing/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/apex/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/django/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/fastapi/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/flask/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/grpc/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/litestar/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/starlette/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/web/**/*", format = "wheel" },
-    { path = "src/py/vertebra/extensions/session_helpers.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/alchemy/native.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/alchemy/providers.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/alchemy/exceptions.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/sqlspec/native.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/sqlspec/store.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/sqlalchemy/store.py", format = "wheel" },
-    { path = "src/py/vertebra/extensions/broker/plugin.py", format = "wheel" },
-    { path = "src/py/vertebra/bin/**/*", format = "wheel" },
+    { path = "python/vertebra/**/*.so", format = ["sdist", "wheel"] },
+    { path = "python/vertebra/**/*.pyd", format = ["sdist", "wheel"] },
+    { path = "python/vertebra/**/*.dylib", format = ["sdist", "wheel"] },
+    { path = "python/vertebra/**/_native.pyi", format = "wheel" },
+    { path = "python/vertebra/__main__.py", format = "wheel" },
+    { path = "python/vertebra/framework/**/*", format = "wheel" },
+    { path = "python/vertebra/server/**/*", format = "wheel" },
+    { path = "python/vertebra/cli/**/*", format = "wheel" },
+    { path = "python/vertebra/supervisor/**/*", format = "wheel" },
+    { path = "python/vertebra/agent/**/*", format = "wheel" },
+    { path = "python/vertebra/build/**/*", format = "wheel" },
+    { path = "python/vertebra/testing/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/apex/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/django/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/fastapi/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/flask/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/grpc/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/litestar/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/starlette/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/web/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/session_helpers.py", format = "wheel" },
+    { path = "python/vertebra/extensions/alchemy/native.py", format = "wheel" },
+    { path = "python/vertebra/extensions/alchemy/providers.py", format = "wheel" },
+    { path = "python/vertebra/extensions/alchemy/exceptions.py", format = "wheel" },
+    { path = "python/vertebra/extensions/sqlspec/native.py", format = "wheel" },
+    { path = "python/vertebra/extensions/sqlspec/store.py", format = "wheel" },
+    { path = "python/vertebra/extensions/sqlalchemy/store.py", format = "wheel" },
+    { path = "python/vertebra/extensions/broker/plugin.py", format = "wheel" },
+    { path = "python/vertebra/bin/**/*", format = "wheel" },
 ]
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["src/py", "docs/examples", "tools"]
+src = ["python", "docs/examples", "tools"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -468,16 +468,16 @@ max-returns = 28
 "anyio".msg = "Use Python 3.12+ stdlib `asyncio` and `vertebra.utils.concurrency` instead of `anyio`."
 
 [tool.ruff.lint.per-file-ignores]
-"src/py/vertebra/__init__.py" = ["PLC0415"]
-"src/py/vertebra/_typing.py" = ["PLC0415"]
-"src/py/vertebra/typing.py" = ["TID251", "PLC0415"]
-"src/py/vertebra/utils/module_loader.py" = ["TID251"]
-"src/py/vertebra/utils/serializers/_schema.py" = ["TID251"]
-"src/py/vertebra/extensions/broker/host.py" = ["BLE001"]
-"src/py/vertebra/server/dispatch/batch.py" = ["BLE001"]
-"src/py/vertebra/server/responses/*.py" = ["BLE001"]
-"src/py/vertebra/server/mounts/runners.py" = ["BLE001"]
-"src/py/tests/**" = [
+"python/vertebra/__init__.py" = ["PLC0415"]
+"python/vertebra/_typing.py" = ["PLC0415"]
+"python/vertebra/typing.py" = ["TID251", "PLC0415"]
+"python/vertebra/utils/module_loader.py" = ["TID251"]
+"python/vertebra/utils/serializers/_schema.py" = ["TID251"]
+"python/vertebra/extensions/broker/host.py" = ["BLE001"]
+"python/vertebra/server/dispatch/batch.py" = ["BLE001"]
+"python/vertebra/server/responses/*.py" = ["BLE001"]
+"python/vertebra/server/mounts/runners.py" = ["BLE001"]
+"tests/**" = [
     "TID251",
     "S",
     "PTH",
@@ -518,8 +518,8 @@ known-first-party = ["vertebra"]
 
 [tool.pytest.ini_options]
 addopts = ["-p", "no:anyio"]
-testpaths = ["src/py/tests"]
-pythonpath = [".", "src/py"]
+testpaths = ["tests"]
+pythonpath = [".", "python"]
 markers = [
     "conformance(engine): mark integration test with its target conformance database engine",
     "driver_engine(engine): mark integration test with its target database driver engine",
@@ -535,12 +535,12 @@ filterwarnings = [
 ]
 
 [tool.coverage.run]
-source = ["src/py/vertebra"]
+source = ["python/vertebra"]
 branch = true
 parallel = true
 omit = [
-    "src/py/vertebra/server/_js/**",
-    "src/py/tests/**",
+    "python/vertebra/server/_js/**",
+    "tests/**",
 ]
 
 [tool.coverage.report]
@@ -548,15 +548,15 @@ fail_under = 80
 show_missing = true
 skip_covered = true
 omit = [
-    "src/py/vertebra/server/_js/**",
-    "src/py/tests/**",
+    "python/vertebra/server/_js/**",
+    "tests/**",
 ]
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["conftest.py", "src/py/vertebra", "tools"]
-exclude = ["**/__pycache__", "src/py/vertebra/server/_js/bundle"]
-extraPaths = ["src/py"]
+include = ["conftest.py", "python/vertebra", "tools"]
+exclude = ["**/__pycache__", "python/vertebra/server/_js/bundle"]
+extraPaths = ["python"]
 typeCheckingMode = "standard"
 reportMissingImports = "error"
 reportMissingTypeStubs = "none"
@@ -576,14 +576,14 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
-mypy_path = ["src/py"]
+mypy_path = ["python"]
 exclude = ["^tools/benchmarks/external/"]
 files = [
     "conftest.py",
-    "src/py/vertebra",
-    "src/py/tests/_support",
-    "src/py/tests/unit",
-    "src/py/tests/integration",
+    "python/vertebra",
+    "tests/_support",
+    "tests/unit",
+    "tests/integration",
     "tools/scripts",
     "tools/pgo",
     "tools/docs",

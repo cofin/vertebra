@@ -181,7 +181,7 @@ runs:
       if: inputs.enable-cache == 'true'
       uses: Swatinem/rust-cache@v2
       with:
-        workspaces: "src/rs"
+        workspaces: "."
         shared-key: ${{ inputs.shared-key }}
         key: ${{ inputs.cache-key }}
         cache-targets: ${{ inputs.cache-targets }}
@@ -192,7 +192,7 @@ runs:
     - name: Drop incomplete bundled DuckDB source trees from the restored cache
       shell: bash
       run: |
-        for root in src/rs/target "${CARGO_TARGET_DIR:-}"; do
+        for root in target "${CARGO_TARGET_DIR:-}"; do
           [ -n "$root" ] && [ -d "$root" ] || continue
           find "$root" -maxdepth 3 -type d -name duckdb-sources -print0 | while IFS= read -r -d '' sources; do
             for tree in "$sources"/*/; do

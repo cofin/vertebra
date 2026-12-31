@@ -129,7 +129,7 @@ def check_manifest(
         orphan_source_files: list[str] = []
         non_cross_cutting_areas = [a for a in manifest.areas.values() if not a.cross_cutting]
         for tf in tracked_files:
-            if tf.startswith(("src/rs/", "src/py/vertebra/", "src/ts/vertebra-client/src/")):
+            if tf.startswith(("crates/", "python/vertebra/", "js/vertebra-client/src/")):
                 owned = any(_matches_any(tf, area.paths) for area in non_cross_cutting_areas)
                 if not owned:
                     orphan_source_files.append(tf)

@@ -143,12 +143,12 @@ class ServerBinaryBuilder:
     @property
     def cargo_manifest_path(self) -> Path:
         """Return the workspace Cargo.toml path."""
-        return self.repo_root / "src" / "rs" / "Cargo.toml"
+        return self.repo_root / "Cargo.toml"
 
     @property
     def staged_binary_path(self) -> Path:
-        """Return the destination path under ``src/py/vertebra/bin/``."""
-        return self.repo_root / "src" / "py" / "vertebra" / "bin" / self.target.binary_name
+        """Return the destination path under ``python/vertebra/bin/``."""
+        return self.repo_root / "python" / "vertebra" / "bin" / self.target.binary_name
 
     def select_build_python(self, candidate: str | Path | None = None) -> Path:
         """Select a shared-library CPython build, falling back to ``uv python find``.
@@ -417,7 +417,7 @@ class ServerBinaryBuilder:
         extra_env: "Mapping[str, str] | None" = None,
         profile: str = "release",
     ) -> Path:
-        """Compile ``vertebra-server`` against a shared CPython build and stage it under ``src/py/vertebra/bin/``."""
+        """Compile ``vertebra-server`` against a shared CPython build and stage it under ``python/vertebra/bin/``."""
         selected_python = self.select_build_python(build_python).resolve()
         env = dict(os.environ)
         if extra_env:
@@ -548,7 +548,7 @@ class ServerBinaryBuilder:
         """Resolve the Cargo target directory honoring ``CARGO_TARGET_DIR``."""
         if raw := env.get("CARGO_TARGET_DIR"):
             return Path(raw).resolve()
-        return (self.repo_root / "src" / "rs" / "target").resolve()
+        return (self.repo_root / "target").resolve()
 
     def _patch_macos_wheel_server_binaries(self, wheel_path: Path, work_dir: Path) -> Path:
         """Rewrite macOS ``libpython`` load paths on packaged ``vertebra-server`` binaries."""

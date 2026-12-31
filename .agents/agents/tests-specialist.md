@@ -46,8 +46,8 @@ You are a write-enabled specialist executing fixes and implementations in `tests
 
 # Verification
 
-1. Run `uv run --no-sync pytest src/py/tests/unit`.
-2. Run `cargo test --manifest-path src/rs/Cargo.toml --workspace --no-run`.
+1. Run `uv run --no-sync pytest tests/unit`.
+2. Run `cargo test --manifest-path Cargo.toml --workspace --no-run`.
 
 # Output Contract
 
