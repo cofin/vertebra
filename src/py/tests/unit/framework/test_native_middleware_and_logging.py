@@ -14,8 +14,8 @@ import vertebra.framework as framework_mod
 import vertebra.framework.middleware as middleware_mod
 import vertebra.telemetry.logger as logger_mod
 from vertebra import Controller, HTTPException, Router, Vertebra, get, post
+from vertebra._testing import TestResponseSink as NativeSink
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import (
     AllowedHostsConfig,

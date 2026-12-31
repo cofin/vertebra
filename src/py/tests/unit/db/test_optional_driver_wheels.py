@@ -192,7 +192,8 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
 
     excludes = maturin_cfg["exclude"]
     assert "**/py/vertebra/**/*.py" in excludes
-    assert "**/py/vertebra/_vertebra/**" in excludes
+    assert "**/py/vertebra/_vertebra.pyi" in excludes
+    assert "**/py/vertebra/_testing.py*" in excludes
     assert "**/py/vertebra/build/**" in excludes
     assert "**/py/vertebra/storage/**" in excludes
     assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
@@ -477,7 +478,8 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     assert "**/py/vertebra/**/*.pyd" in excludes
     assert "**/py/vertebra/**/*.dylib" in excludes
     assert "**/py/vertebra/py.typed" in excludes
-    assert "**/py/vertebra/_vertebra/**" in excludes
+    assert "**/py/vertebra/_vertebra.pyi" in excludes
+    assert "**/py/vertebra/_testing.py*" in excludes
     stub_file = _REPO_ROOT / "src" / "py" / "vertebra" / own_stub
     assert stub_file.is_file()
 
@@ -850,8 +852,9 @@ def _base_core_wheel_entries(
 ) -> dict[str, bytes]:
     entries: dict[str, bytes] = {
         "vertebra/__init__.py": b"",
-        "vertebra/_vertebra/__init__.pyi": b"",
-        "vertebra/_vertebra/_testing.pyi": b"",
+        "vertebra/_vertebra.pyi": b"",
+        "vertebra/_testing.py": b"",
+        "vertebra/_testing.pyi": b"",
         "vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so": b"\x7fELF",
         "vertebra/di/__init__.py": b"",
         "vertebra_core-0.12.0.dist-info/METADATA": metadata,
@@ -1032,7 +1035,7 @@ def _base_server_wheel_entries(
     ),
     [
         (
-            {"vertebra/_vertebra/_testing.pyi": b""},
+            {"vertebra/_testing.pyi": b""},
             (),
             ("vertebra-core==0.12.0", "click>=8.1"),
             True,

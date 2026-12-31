@@ -575,7 +575,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Register internal SSE capture helpers on the `_testing` submodule.
+/// Register internal SSE capture helpers for `vertebra._testing`.
 pub fn register_testing(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sse_capture, m)?)?;
     m.add_function(wrap_pyfunction!(sse_captured, m)?)?;

@@ -3,7 +3,7 @@ import threading
 import pytest
 
 from vertebra import _vertebra as native
-from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
+from vertebra._testing import TestResponseSink as _ResponseSink
 
 
 def test_batch_and_stream_capture() -> None:

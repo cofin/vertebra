@@ -1,19 +1,19 @@
-"""Type stubs for internal native test and benchmark helpers in vertebra._vertebra._testing."""
+"""Type stubs for internal native test and benchmark helpers in vertebra._testing."""
 
 from collections.abc import Buffer, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self, final
 
-from . import Response, WebTransportSession
+from vertebra._vertebra import Response, WebTransportSession
 
-__all__ = [
+__all__ = (
     "SyntheticWebTransportPeer",
     "SyntheticWebTransportStreamPeer",
     "TestResponseSink",
     "sse_capture",
     "sse_captured",
     "synthetic_webtransport_pair",
-]
+)
 
 @final
 class TestResponseSink:

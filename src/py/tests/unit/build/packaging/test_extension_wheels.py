@@ -123,7 +123,8 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
         "**/py/vertebra/**/*.pyd",
         "**/py/vertebra/**/*.dylib",
         "**/py/vertebra/py.typed",
-        "**/py/vertebra/_vertebra/**",
+        "**/py/vertebra/_vertebra.pyi",
+        "**/py/vertebra/_testing.py*",
     ):
         assert required_exclude in excludes
     assert all(not pattern.startswith("!") for pattern in excludes)

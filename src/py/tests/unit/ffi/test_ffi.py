@@ -19,6 +19,8 @@ import msgspec
 import pytest
 
 import vertebra._vertebra as _native
+from vertebra._testing import TestResponseSink as _ResponseSink
+from vertebra._testing import sse_capture, sse_captured
 from vertebra._vertebra import (
     DISCOVERY_HANDLER_ID,
     MOUNT_HANDLER_BASE,
@@ -75,8 +77,6 @@ from vertebra._vertebra import (
     submit_stream_frame,
     submit_topic_subscription,
 )
-from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
-from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig
 from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
@@ -120,12 +120,12 @@ def test_native_bridge_exports() -> None:
         "synthetic_webtransport_pair",
     ],
 )
-def test_native_testing_submodule_exports(symbol_name: str) -> None:
-    testing_module = importlib.import_module("vertebra._vertebra._testing")
-    assert testing_module is _native._testing
-    testing_exports = vars(_native._testing)
-    assert symbol_name in testing_exports
-    assert testing_exports[symbol_name].__module__ == "vertebra._vertebra._testing"
+def test_native_testing_helper_exports(symbol_name: str) -> None:
+    testing_module = importlib.import_module("vertebra._testing")
+    assert symbol_name in testing_module.__all__
+    symbol = getattr(testing_module, symbol_name)
+    assert symbol is getattr(vars(_native)["_testing"], symbol_name)
+    assert symbol.__module__ == "vertebra._testing"
 
 
 def test_vertebra_response_construct_basic() -> None:
@@ -494,6 +494,7 @@ async def test_request_task_full_asyncio_contract() -> None:
         await asyncio.wait_for(started.wait(), timeout=2.0)
         inspect_task = captured[1]
         assert active_request_tasks() >= 1
+        assert inspect_task._get_snapshot() == (False, False, None, None)
         assert inspect_task in asyncio.all_tasks(loop) - before
         stack = inspect_task.get_stack()
         assert len(stack) >= 1
@@ -506,7 +507,9 @@ async def test_request_task_full_asyncio_contract() -> None:
         assert isinstance(gathered[0], asyncio.CancelledError)
         assert cancel_task.cancelled() is True
         assert cancel_task._cancel_message == "before-first-yield"
-        assert await inspect_task == b"ok"
+        assert cancel_task._get_snapshot() == (True, True, None, None)
+        assert await asyncio.wait_for(inspect_task, timeout=2.0) == b"ok"
+        assert inspect_task._get_snapshot() == (True, False, b"ok", None)
         assert inspect_task.done() is True
         assert inspect_task.exception() is None
     await asyncio.sleep(0)

@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn test_use_aws_rds_ca_populates_tls_ca_pem() {
         Python::attach(|py| {
-            if !crate::tls_ca::native_core_is_built(py) {
+            if py.import("vertebra._vertebra").is_err() {
                 return;
             }
             let mut args = default_args("mongodb://127.0.0.1:1/app");

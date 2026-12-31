@@ -9,8 +9,8 @@ from typing import Annotated, Any, ClassVar
 import msgspec
 import pytest
 
+from vertebra._testing import TestResponseSink as NativeSink
 from vertebra._vertebra import Request
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.di import Dependency, DIContext, DIRegistrationError, NamedDependency, Provider, TypeDependency
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import NotAuthorizedException

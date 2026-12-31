@@ -1053,3 +1053,517 @@ pub fn drive_rsgi_sync_batch(
     ));
     global_wsgi_executor(py).dispatch_rsgi_sync_batch(py, &target_callable, items, shared_meta)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::time::Duration;
+
+    use pyo3::types::{PyDict, PyList};
+    use vertebra_core::bridge::{BatchBridge, BridgeResponse, ResponseStreamFrame, StreamDelivery};
+
+    use crate::request::SyntheticRequest;
+    use crate::transport::lock_test_bridge;
+
+    const FIRST_CHUNK: u16 = FLAG_STREAMING | FLAG_HEADERS_SENT;
+
+    type Captured<T> = Arc<Mutex<Vec<T>>>;
+
+    fn capture_responses(bridge: &BatchBridge) -> Captured<BridgeResponse> {
+        let captured: Captured<BridgeResponse> = Arc::default();
+        let sink = Arc::clone(&captured);
+        bridge.set_response_sink(Arc::new(move |resp| sink.lock().unwrap().push(resp)));
+        captured
+    }
+
+    fn capture_frames(bridge: &BatchBridge) -> Captured<ResponseStreamFrame> {
+        let captured: Captured<ResponseStreamFrame> = Arc::default();
+        let sink = Arc::clone(&captured);
+        bridge.set_stream_sink(Arc::new(move |frame| {
+            sink.lock().unwrap().push(frame);
+            StreamDelivery::Accepted
+        }));
+        captured
+    }
+
+    fn direct(py: Python<'_>, request_id: u64) -> RsgiSyncHttpProtocol {
+        RsgiSyncHttpProtocol::py_new(py, None, request_id, true).expect("direct protocol")
+    }
+
+    fn text_headers(py: Python<'_>) -> Bound<'_, PyAny> {
+        PyList::new(py, [("content-type", "text/plain")])
+            .expect("header list")
+            .into_any()
+    }
+
+    fn frame_parts(frames: &Captured<ResponseStreamFrame>) -> Vec<(u16, Vec<u8>)> {
+        frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frame| (frame.flags, frame.body.to_vec()))
+            .collect()
+    }
+
+    fn define_app<'py>(py: Python<'py>, source: &str) -> Bound<'py, PyAny> {
+        let namespace = PyDict::new(py);
+        let code = CString::new(source).unwrap();
+        py.run(code.as_c_str(), Some(&namespace), None)
+            .expect("define rsgi app");
+        namespace
+            .get_item("app")
+            .unwrap()
+            .expect("app is defined by the test source")
+    }
+
+    #[test]
+    fn request_body_is_consumed_once_across_read_reader_and_iteration() {
+        Python::attach(|py| {
+            let payload = PyBytes::new(py, b"payload");
+            let build = || {
+                RsgiSyncHttpProtocol::py_new(py, Some(payload.as_any()), 1, false)
+                    .expect("protocol with body")
+            };
+
+            let read_first = build();
+            assert_eq!(read_first.read(py).unwrap().as_bytes(), b"payload");
+            let err = read_first.read(py).expect_err("second read");
+            assert!(err.is_instance_of::<RSGIProtocolError>(py));
+            let err = read_first.reader().err().expect("reader after read");
+            assert!(err.is_instance_of::<RSGIProtocolError>(py));
+
+            let reader = build().reader().expect("reader");
+            let (chunk, eof) = reader.read(py).expect("only chunk");
+            assert_eq!((chunk.as_bytes(), eof), (b"payload".as_slice(), true));
+            let err = reader.read(py).expect_err("read past the end");
+            assert!(err.is_instance_of::<RSGIReadError>(py));
+            let err = reader.__next__(py).expect_err("iterate after read");
+            assert!(err.is_instance_of::<RSGIReadError>(py));
+
+            let iterated = Bound::new(py, build().reader().expect("reader")).unwrap();
+            let chunks: Vec<Vec<u8>> = iterated
+                .try_iter()
+                .expect("reader is iterable")
+                .map(|chunk| chunk.unwrap().extract().unwrap())
+                .collect();
+            assert_eq!(chunks, [b"payload".to_vec()]);
+
+            let none_body = RsgiSyncHttpProtocol::py_new(py, Some(py.None().bind(py)), 2, false)
+                .expect("None body");
+            assert!(none_body.read(py).unwrap().as_bytes().is_empty());
+        });
+    }
+
+    #[test]
+    fn buffered_writes_keep_the_first_response() {
+        Python::attach(|py| {
+            let headers = text_headers(py);
+
+            let empty = RsgiSyncHttpProtocol::new(Bytes::new(), 10);
+            empty.write(py, 204, &headers).expect("write");
+            empty.write(py, 500, &headers).expect("ignored write");
+            empty.write_str(py, 500, &headers, "late").expect("ignored");
+            let late = PyBytes::new(py, b"late");
+            empty
+                .write_bytes(py, 500, &headers, late.as_any())
+                .expect("ignored write_bytes");
+            empty
+                .write_file(py, 500, &headers, "/does/not/exist".to_string())
+                .expect("ignored write_file never opens the path");
+            empty
+                .write_file_range(py, 500, &headers, "/does/not/exist".to_string(), 9, 1)
+                .expect("ignored write_file_range never checks the range");
+            let err = empty.writer(py, 200, &headers).err().expect("late writer");
+            assert!(err.is_instance_of::<RSGIProtocolError>(py));
+            let resp = empty.take_response(py).unwrap();
+            assert_eq!((resp.status, resp.request_id), (204, 10));
+            assert!(resp.body.is_empty());
+            assert_eq!(resp.headers.len(), 1);
+
+            let text = RsgiSyncHttpProtocol::new(Bytes::new(), 11);
+            text.write_str(py, 201, &headers, "text")
+                .expect("write_str");
+            let resp = text.take_response(py).unwrap();
+            assert_eq!((resp.status, resp.body.as_ref()), (201, b"text".as_slice()));
+
+            let exact = PyBytes::new(py, b"exact").into_any();
+            let buffer = pyo3::types::PyByteArray::new(py, b"buffer").into_any();
+            for (body, expected) in [(exact, b"exact".as_slice()), (buffer, b"buffer")] {
+                let proto = RsgiSyncHttpProtocol::new(Bytes::new(), 12);
+                proto
+                    .write_bytes(py, 200, &headers, &body)
+                    .expect("write_bytes");
+                assert_eq!(proto.take_response(py).unwrap().body.as_ref(), expected);
+            }
+
+            let unanswered = RsgiSyncHttpProtocol::new(Bytes::new(), 13);
+            assert_eq!(unanswered.take_response(py).unwrap().status, 500);
+
+            let closed = RsgiSyncHttpProtocol::new(Bytes::new(), 14);
+            closed.close(py).expect("close without a response");
+            closed
+                .write_str(py, 200, &headers, "late")
+                .expect("ignored");
+            let resp = closed.take_response(py).unwrap();
+            assert_eq!((resp.status, resp.body.len()), (500, 0));
+        });
+    }
+
+    #[test]
+    fn file_writes_read_the_requested_range_and_report_errors() {
+        let path = std::env::temp_dir().join(format!("vtb-rsgi-sync-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").expect("write fixture");
+        let file = path.to_str().expect("utf-8 temp path").to_string();
+        Python::attach(|py| {
+            let headers = text_headers(py);
+
+            let whole = RsgiSyncHttpProtocol::new(Bytes::new(), 20);
+            whole
+                .write_file(py, 200, &headers, file.clone())
+                .expect("write_file");
+            assert_eq!(whole.file_path().as_deref(), Some(file.as_str()));
+            assert_eq!(whole.file_range(), None);
+            let resp = whole.take_response(py).unwrap();
+            assert_eq!(resp.body.as_ref(), b"0123456789");
+
+            let partial = RsgiSyncHttpProtocol::new(Bytes::new(), 21);
+            let err = partial
+                .write_file_range(py, 206, &headers, file.clone(), 5, 5)
+                .expect_err("empty range");
+            assert!(err.is_instance_of::<PyValueError>(py));
+            let err = partial
+                .write_file(py, 200, &headers, format!("{file}.missing"))
+                .expect_err("missing file");
+            assert!(err.is_instance_of::<PyIOError>(py));
+            partial
+                .write_file_range(py, 206, &headers, file.clone(), 2, 5)
+                .expect("a rejected write leaves the response open");
+            assert_eq!(partial.file_range(), Some((2, 5)));
+            let resp = partial.take_response(py).unwrap();
+            assert_eq!((resp.status, resp.body.as_ref()), (206, b"234".as_slice()));
+        });
+        std::fs::remove_file(&path).expect("remove fixture");
+    }
+
+    #[test]
+    fn buffered_stream_collects_chunks_until_aborted_or_closed() {
+        Python::attach(|py| {
+            let headers = text_headers(py);
+
+            let proto = RsgiSyncHttpProtocol::new(Bytes::new(), 30);
+            let writer = proto.writer(py, 202, &headers).expect("writer");
+            writer.write_str(py, "one-").expect("text chunk");
+            writer
+                .write_bytes(py, PyBytes::new(py, b"two").as_any())
+                .expect("bytes chunk");
+            assert!(writer.abort(py).expect("first abort"));
+            assert!(!writer.abort(py).expect("second abort"));
+            let err = writer.write_str(py, "late").expect_err("write after abort");
+            assert!(err.is_instance_of::<RSGIProtocolClosed>(py));
+            let resp = proto.take_response(py).unwrap();
+            assert_eq!(
+                (resp.status, resp.body.as_ref()),
+                (202, b"one-two".as_slice())
+            );
+            assert_eq!(resp.headers.len(), 1);
+
+            let proto = RsgiSyncHttpProtocol::new(Bytes::new(), 31);
+            let writer = proto.writer(py, 200, &headers).expect("writer");
+            proto.close(py).expect("close");
+            let err = writer.write_str(py, "late").expect_err("write after close");
+            assert!(err.is_instance_of::<RSGIProtocolClosed>(py));
+
+            let proto = RsgiSyncHttpProtocol::new(Bytes::new(), 32);
+            let writer = proto.writer(py, 203, &headers).expect("writer");
+            writer.write_str(py, "batched").expect("chunk");
+            let flushed = proto
+                .take_completed_for_batch(py)
+                .unwrap()
+                .expect("buffered stream flushes as one response");
+            assert_eq!(flushed.status, 203);
+            assert!(matches!(flushed.body, PreparedRawBody::Owned(ref b) if b == b"batched"));
+            assert!(!flushed.headers_raw.is_empty());
+            assert!(proto.take_completed_for_batch(py).unwrap().is_none());
+            assert!(proto.take_error_for_batch(py).is_none());
+        });
+    }
+
+    #[test]
+    fn direct_unary_writes_submit_once() {
+        let guard = lock_test_bridge();
+        let responses = capture_responses(guard.bridge);
+        let path = std::env::temp_dir().join(format!("vtb-rsgi-direct-{}", std::process::id()));
+        std::fs::write(&path, b"file-body").expect("write fixture");
+        Python::attach(|py| {
+            let headers = text_headers(py);
+            let bytes_body = PyBytes::new(py, b"bytes-body");
+
+            let write = direct(py, 40);
+            write.write(py, 204, &headers).expect("write");
+            write.close(py).expect("close after write");
+            let write_str = direct(py, 41);
+            write_str
+                .write_str(py, 200, &headers, "str-body")
+                .expect("write_str");
+            write_str.close(py).expect("close after write_str");
+            direct(py, 42)
+                .write_bytes(py, 200, &headers, bytes_body.as_any())
+                .expect("write_bytes");
+            direct(py, 43)
+                .write_file(py, 200, &headers, path.to_str().unwrap().to_string())
+                .expect("write_file");
+            direct(py, 44).close(py).expect("close without a response");
+        });
+        std::fs::remove_file(&path).expect("remove fixture");
+
+        let seen: Vec<(u64, u16, Vec<u8>)> = responses
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|resp| (resp.request_id, resp.status, resp.body.to_vec()))
+            .collect();
+        assert_eq!(seen.len(), 5, "each request is answered once: {seen:?}");
+        assert_eq!(seen[0], (40, 204, Vec::new()));
+        assert_eq!(seen[1], (41, 200, b"str-body".to_vec()));
+        assert_eq!(seen[2], (42, 200, b"bytes-body".to_vec()));
+        assert_eq!(seen[3], (43, 200, b"file-body".to_vec()));
+        assert_eq!((seen[4].0, seen[4].1), (44, 500));
+    }
+
+    #[test]
+    fn direct_stream_sends_headers_once_and_one_terminal_frame() {
+        let guard = lock_test_bridge();
+        let frames = capture_frames(guard.bridge);
+        Python::attach(|py| {
+            let headers = text_headers(py);
+
+            let proto = direct(py, 50);
+            let writer = proto.writer(py, 200, &headers).expect("writer");
+            writer.write_str(py, "a").expect("first chunk");
+            writer.write_str(py, "").expect("empty chunk is skipped");
+            writer.write_str(py, "b").expect("second chunk");
+            proto.close(py).expect("close");
+            proto.close(py).expect("second close");
+            assert_eq!(
+                frame_parts(&frames),
+                [
+                    (FIRST_CHUNK, b"a".to_vec()),
+                    (FLAG_STREAMING, b"b".to_vec()),
+                    (FLAG_STREAMING | FLAG_FINAL, Vec::new()),
+                ]
+            );
+            {
+                let seen = frames.lock().unwrap();
+                assert!(!seen[0].headers_raw.is_empty());
+                assert!(seen[1..].iter().all(|frame| frame.headers_raw.is_empty()));
+            }
+
+            frames.lock().unwrap().clear();
+            let unwritten = direct(py, 51);
+            unwritten.writer(py, 200, &headers).expect("writer");
+            unwritten.close(py).expect("close");
+            assert_eq!(
+                frame_parts(&frames),
+                [(FIRST_CHUNK | FLAG_FINAL, Vec::new())]
+            );
+
+            frames.lock().unwrap().clear();
+            let aborted = direct(py, 52);
+            let writer = aborted.writer(py, 200, &headers).expect("writer");
+            writer.write_str(py, "partial").expect("chunk");
+            assert!(writer.abort(py).expect("abort"));
+            assert!(!writer.abort(py).expect("second abort"));
+            aborted.close(py).expect("close after abort");
+            assert_eq!(
+                frame_parts(&frames),
+                [
+                    (FIRST_CHUNK, b"partial".to_vec()),
+                    (FLAG_STREAMING | FLAG_ERROR, Vec::new()),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn closed_peer_raises_and_wakes_watch() {
+        let guard = lock_test_bridge();
+        guard
+            .bridge
+            .set_stream_sink(Arc::new(|_| StreamDelivery::Closed));
+        Python::attach(|py| {
+            let headers = text_headers(py);
+
+            let proto = direct(py, 60);
+            let writer = proto.writer(py, 200, &headers).expect("writer");
+            for _ in 0..2 {
+                let err = writer.write_str(py, "x").expect_err("peer is gone");
+                assert!(err.is_instance_of::<RSGIProtocolClosed>(py));
+            }
+            proto.watch(py).expect("watch returns after a disconnect");
+            assert!(!writer.abort(py).expect("already closed"));
+            assert!(proto.take_error_for_batch(py).is_none());
+
+            let closing = direct(py, 61);
+            closing.writer(py, 200, &headers).expect("writer");
+            closing.close(py).expect("a closed peer is not an error");
+            closing.watch(py).expect("watch returns after close");
+
+            let aborting = direct(py, 62);
+            let writer = aborting.writer(py, 200, &headers).expect("writer");
+            assert!(writer.abort(py).expect("a closed peer is not an error"));
+        });
+    }
+
+    #[test]
+    fn watch_blocks_until_disconnect_is_notified() {
+        let proto = Arc::new(RsgiSyncHttpProtocol::new(Bytes::new(), 70));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let watched = Arc::clone(&proto);
+        let watcher = std::thread::spawn(move || {
+            Python::attach(|py| watched.watch(py).expect("watch"));
+            done_tx.send(()).expect("report wakeup");
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "watch must block while the peer is connected"
+        );
+        proto.notify_disconnect();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("watch wakes after notify_disconnect");
+        watcher.join().expect("watcher thread");
+    }
+
+    #[test]
+    fn batch_errors_replace_unsent_responses_and_terminate_started_streams() {
+        let guard = lock_test_bridge();
+        let frames = capture_frames(guard.bridge);
+        Python::attach(|py| {
+            let headers = text_headers(py);
+            let from_batch = |request_id| {
+                let snapshot =
+                    SyntheticRequest::build("GET", "/", None, b"", b"", request_id, 0, "1.1");
+                RsgiSyncHttpProtocol::from_batch(snapshot, 0, true, false)
+            };
+
+            let unanswered = from_batch(80);
+            let flushed = unanswered.take_completed_for_batch(py).unwrap().unwrap();
+            assert_eq!((flushed.request_id, flushed.status), (80, 500));
+            assert!(unanswered.take_error_for_batch(py).is_none());
+
+            let buffered = from_batch(81);
+            buffered.write_str(py, 200, &headers, "ok").expect("write");
+            let flushed = buffered.take_error_for_batch(py).expect("replaced by 500");
+            assert_eq!((flushed.request_id, flushed.status), (81, 500));
+
+            let unstarted = from_batch(82);
+            unstarted.writer(py, 200, &headers).expect("writer");
+            let flushed = unstarted
+                .take_error_for_batch(py)
+                .expect("500 before headers");
+            assert_eq!((flushed.request_id, flushed.status), (82, 500));
+            assert!(frames.lock().unwrap().is_empty());
+
+            let started = from_batch(83);
+            let writer = started.writer(py, 200, &headers).expect("writer");
+            writer.write_str(py, "partial").expect("chunk");
+            assert!(started.take_error_for_batch(py).is_none());
+            assert_eq!(
+                frame_parts(&frames),
+                [
+                    (FIRST_CHUNK, b"partial".to_vec()),
+                    (FLAG_STREAMING | FLAG_ERROR, Vec::new()),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn drive_batch_answers_every_request_through_the_rsgi_entry_point() {
+        let guard = lock_test_bridge();
+        let responses = capture_responses(guard.bridge);
+        let frames = capture_frames(guard.bridge);
+        Python::attach(|py| {
+            let app = define_app(
+                py,
+                r#"
+class App:
+    def __rsgi__(self, scope, proto):
+        if scope.path == "/boom":
+            raise RuntimeError("boom")
+        if scope.path == "/stream":
+            writer = proto.writer(200, [])
+            writer.write_str("chunk")
+            return
+        if scope.path != "/silent":
+            proto.write_bytes(200, [("x-path", scope.path)], proto.read())
+
+app = App()
+"#,
+            );
+            let requests = ["/echo", "/boom", "/silent", "/stream"]
+                .into_iter()
+                .zip(90_u64..)
+                .map(|(path, request_id)| {
+                    let body = PyBytes::new(py, path.as_bytes());
+                    crate::request::Request::from_parts(
+                        py,
+                        "POST",
+                        path,
+                        Some(body.as_any()),
+                        Some(request_id),
+                        0,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        "1.1",
+                    )
+                    .expect("request")
+                });
+            let batch = PyList::new(py, requests.collect::<Vec<_>>()).unwrap();
+            let drive = |indices| {
+                drive_rsgi_sync_batch(
+                    py,
+                    &app,
+                    batch.as_any(),
+                    "/root/",
+                    "http",
+                    "127.0.0.1:8000",
+                    "127.0.0.1:0",
+                    indices,
+                )
+            };
+
+            assert_eq!(drive(Some(Vec::new())).expect("no targets"), 0);
+            assert!(drive(Some(vec![9])).is_err(), "index out of range");
+            assert_eq!(drive(None).expect("whole batch"), 4);
+            crate::wsgi::pool::shutdown_wsgi_executor(py).expect("drain worker threads");
+        });
+
+        let mut seen: Vec<(u64, u16, Vec<u8>)> = responses
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|resp| (resp.request_id, resp.status, resp.body.to_vec()))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen.len(),
+            3,
+            "the stream sends no unary response: {seen:?}"
+        );
+        assert_eq!(seen[0], (90, 200, b"/echo".to_vec()));
+        assert_eq!((seen[1].0, seen[1].1), (91, 500));
+        assert_eq!((seen[2].0, seen[2].1), (92, 500));
+        assert_eq!(
+            frame_parts(&frames),
+            [
+                (FIRST_CHUNK, b"chunk".to_vec()),
+                (FLAG_STREAMING | FLAG_FINAL, Vec::new()),
+            ]
+        );
+    }
+}

@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from click.testing import CliRunner
 
+from vertebra._testing import TestResponseSink as NativeSink
 from vertebra._vertebra import (
     STREAM_FLAG_ERROR,
     STREAM_FLAG_FINAL,
@@ -34,7 +35,6 @@ from vertebra._vertebra import (
     set_stream_sink,
     shutdown_wsgi_executor,
 )
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.cli import cli
 from vertebra.server.dispatch.batch import _MOUNT_HANDLER_MASK, BatchDispatchPlan, dispatch_batch
 from vertebra.server.loops import EventLoopPool
