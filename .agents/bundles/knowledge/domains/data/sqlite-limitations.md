@@ -84,7 +84,7 @@ sources:
     title: SQLite DBRPC v2 Arrow SHM paging, savepoints, and SQLite-only named_params backend
   - id: sqlite-lib
     resource: repo:crates/vertebra-sqlite/src/lib.rs
-    title: SQLite PyO3 module runtime configuration and blocking thread clamp
+    title: SQLite PyO3 module runtime configuration, blocking thread clamp, and SQLITE_VERSION
 ---
 
 # SQLite Native Driver Limitations
@@ -123,6 +123,7 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 
 - **Single-Call Slot Binding**: `SyncSQLiteDriver` and `AsyncSQLiteDriver` bind `fetch_dicts`, `fetch_rows`, `fetch_value`, and `execute_dml` directly in `_bind_client` and swap them to `_raise_closed` on `close()`. Custom `_client=` test doubles must expose those four methods plus `last_statement_rowid`. `lastrowid` reads `client.last_statement_rowid` (untouched by `execute_many`, `cursor()`, or failed statements) [^sqlite-py-cursor].
 - **SQLAlchemy `AUTOCOMMIT` Isolation**: [`sqlite.py`](../../../../../python/vertebra/extensions/sqlalchemy/dialects/sqlite.py)[^sqlite-sa] (`_SQLiteDialectMixin`) supports `"SERIALIZABLE"`, `"READ UNCOMMITTED"`, and `"AUTOCOMMIT"` via `get_isolation_level_values`, `detect_autocommit_setting`, `get_isolation_level`, and `set_isolation_level` (toggling `dbapi_connection.autocommit`), raising `ArgumentError` for other isolation levels.
+- **DB-API version attributes**: `sqlite_version` and `sqlite_version_info` on the SQLite DB-API modules report the bundled engine through `SQLITE_VERSION` in the native module. Without `vertebra-sqlite` installed they report the standard library version, because the SQLAlchemy dialect reads them at import [^sqlite-lib].
 - **Queue identities**. The SQLite store qualifies the schema on the index name and retries contended reservations [^sqlite-queue]. The service releases the reservation when enqueue fails. Terminal cleanup can recover the key from the envelope and preserves forever reservations [^queue-service][^terminal].
 
 - **DBRPC v2 Broker Arrow Paging & Named Parameters**: [`SqliteBrokerBackend`](../../../../../crates/vertebra-sqlite/src/broker.rs)[^sqlite-broker] accepts `named_params` over DBRPC v2 (`supports_named_params() == true`, mutually exclusive with positional `params`), pages Arrow SHM batches through `handle_fetch_chunk` (`has_more`), and executes `SAVEPOINT`, `RELEASE_SAVEPOINT`, and `ROLLBACK_TO_SAVEPOINT` on pinned lease transactions; plain `:memory:` databases still pin to a single connection and require file-backed or shared-cache URIs for concurrent pinned broker transactions. Dedicated `BrokerPinnedOp::Rollback` executes raw `ROLLBACK` without checking `is_autocommit()`. When `sqlite3_interrupt` stops an `INSERT`, SQLite rolls back automatically, so the first `DbRpcOp::Rollback` returns `cannot rollback - no transaction is active` and discards the pinned entry.
@@ -139,3 +140,4 @@ SQLite can store a number in a declared JSON column as `INTEGER` or `REAL`. A ra
 [^queue-service]: `python/vertebra/framework/queues/service/core.py` — `QueueService` reservation rollback, cross-process dedup lookup, and DI arg binding.
 [^terminal]: `python/vertebra/framework/queues/service/identity.py::release_terminal_identity` — Terminal identity release policy.
 [^sqlite-broker]: `crates/vertebra-sqlite/src/broker.rs::SqliteBrokerBackend` — SQLite DBRPC v2 Arrow SHM paging, savepoints, and SQLite-only `named_params` backend.
+[^sqlite-lib]: `crates/vertebra-sqlite/src/lib.rs` — SQLite PyO3 module runtime configuration, blocking thread clamp, and `SQLITE_VERSION`.

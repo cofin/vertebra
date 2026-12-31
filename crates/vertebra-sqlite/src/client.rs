@@ -66,7 +66,6 @@ fn parse_config(
     busy_timeout_ms: u32,
     max_readers: usize,
     foreign_keys: bool,
-    enable_jsonb: bool,
 ) -> Result<SqliteClientConfig, SqliteClientError> {
     let sync_parsed: SqliteSynchronous = synchronous.parse()?;
     Ok(SqliteClientConfig {
@@ -77,7 +76,6 @@ fn parse_config(
         busy_timeout_ms,
         max_readers,
         foreign_keys,
-        enable_jsonb,
     })
 }
 
@@ -563,8 +561,7 @@ macro_rules! impl_sqlite_client_pymethods {
                 mmap_size = 268435456,
                 busy_timeout_ms = 5000,
                 max_readers = 8,
-                foreign_keys = true,
-                enable_jsonb = true
+                foreign_keys = true
             ))]
             pub fn new(
                 py: Python<'_>,
@@ -575,7 +572,6 @@ macro_rules! impl_sqlite_client_pymethods {
                 busy_timeout_ms: u32,
                 max_readers: usize,
                 foreign_keys: bool,
-                enable_jsonb: bool,
             ) -> PyResult<Self> {
                 let config = parse_config(
                     path,
@@ -585,7 +581,6 @@ macro_rules! impl_sqlite_client_pymethods {
                     busy_timeout_ms,
                     max_readers,
                     foreign_keys,
-                    enable_jsonb,
                 )
                 .map_err(|e| e.into_py_err(py))?;
 

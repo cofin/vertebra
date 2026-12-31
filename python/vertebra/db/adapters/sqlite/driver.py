@@ -113,7 +113,6 @@ class _SQLiteDriverBase[ClientT: _SQLiteClientShape](CommonDriverMixin[SQLiteCon
             "busy_timeout_ms": int(self.config.busy_timeout_ms),
             "max_readers": int(self.config.max_readers),
             "foreign_keys": bool(self.config.foreign_keys),
-            "enable_jsonb": bool(self.config.enable_jsonb),
         }
 
     def _create_client(self) -> ClientT:

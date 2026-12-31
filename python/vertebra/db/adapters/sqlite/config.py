@@ -72,8 +72,6 @@ class SQLiteConfig(BaseDatabaseConfig, frozen=True):
     """Optional shared-memory `DatabaseBroker` coordinating single-writer/multi-reader leases."""
     database: str | Path | None = None
     """Optional alias for `path` accepting a `pathlib.Path` or string."""
-    enable_jsonb: bool = True
-    """When True, use SQLite 3.45+ binary `JSONB` functions when available."""
 
     def __post_init__(self) -> None:
         if unquote(self.path) == ":memory:":

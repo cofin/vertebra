@@ -6,6 +6,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
@@ -53,6 +54,7 @@ from vertebra.typing import (
     MissingDependencyError,
     UnsupportedBackendError,
     VertebraError,
+    reset_dependency_cache,
 )
 
 
@@ -911,10 +913,16 @@ def test_dbapi_pep249_constructors_version_scope_and_oracle_var() -> None:
 
     sync_sqlite_mod = SyncDBAPIModule(paramstyle="qmark", dialect="sqlite")
     async_sqlite_mod = AsyncDBAPIModule(paramstyle="qmark", dialect="sqlite")
-    assert sync_sqlite_mod.sqlite_version == sqlite3.sqlite_version
-    assert sync_sqlite_mod.sqlite_version_info == sqlite3.sqlite_version_info
-    assert async_sqlite_mod.sqlite_version == sqlite3.sqlite_version
-    assert async_sqlite_mod.sqlite_version_info == sqlite3.sqlite_version_info
+    driver = SyncSQLiteDriver(SQLiteConfig())
+    try:
+        bundled_version = driver.select_value("SELECT sqlite_version()", value_type=str)
+    finally:
+        driver.close()
+    bundled_info = tuple(int(part) for part in bundled_version.split("."))
+    assert sync_sqlite_mod.sqlite_version == bundled_version
+    assert sync_sqlite_mod.sqlite_version_info == bundled_info
+    assert async_sqlite_mod.sqlite_version == bundled_version
+    assert async_sqlite_mod.sqlite_version_info == bundled_info
     assert not hasattr(sync_sqlite_mod, "Var")
     assert not hasattr(async_sqlite_mod, "Var")
 
@@ -1290,3 +1298,24 @@ def test_dbapi_ca_pem_ssl_ca_rejects_conflicts_and_invalid_values() -> None:
             driver_broker=None,
             connect_kwargs={"ssl_ca": 12345},
         )
+
+
+@pytest.mark.parametrize("module_cls", [SyncDBAPIModule, AsyncDBAPIModule])
+@pytest.mark.parametrize("native_installed", [True, False], ids=["bundled", "stdlib-fallback"])
+def test_sqlite_version_metadata_source(
+    monkeypatch: pytest.MonkeyPatch, module_cls: type[Any], native_installed: bool
+) -> None:
+    """The bundled SQLite version wins, and the standard library version is used without the extension."""
+    monkeypatch.setattr(sqlite3, "sqlite_version", "3.1.2")
+    monkeypatch.setitem(
+        sys.modules,
+        "vertebra.db.adapters.sqlite._native",
+        cast("Any", SimpleNamespace(SQLITE_VERSION="3.99.1") if native_installed else None),
+    )
+    reset_dependency_cache("vertebra.db.adapters.sqlite._native")
+    try:
+        module = module_cls(paramstyle="qmark", dialect="sqlite")
+    finally:
+        reset_dependency_cache("vertebra.db.adapters.sqlite._native")
+    assert module.sqlite_version == ("3.99.1" if native_installed else "3.1.2")
+    assert module.sqlite_version_info == ((3, 99, 1) if native_installed else (3, 1, 2))

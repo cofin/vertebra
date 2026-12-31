@@ -29,6 +29,7 @@ fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
+    m.add("SQLITE_VERSION", rusqlite::version())?;
     m.add_function(wrap_pyfunction!(broker_engine_capsule, m)?)?;
     m.add_class::<SyncSQLiteClient>()?;
     m.add_class::<AsyncSQLiteClient>()?;
@@ -41,6 +42,7 @@ fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
             "AsyncSQLiteCursor",
             "FREE_THREADED",
             "GIL_USED",
+            "SQLITE_VERSION",
             "SyncSQLiteClient",
             "SyncSQLiteCursor",
             "__version__",
