@@ -16,19 +16,28 @@ pip install vertebra-redis
 
 Installing `vertebra-redis` pulls in only three packages: `vertebra-redis`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, C client libraries, or `redis-py`.
 
-When pairing Redis with the Vertebra HTTP/gRPC server runtime, task queues, or WebSocket channel backends, install:
+`uv add "vertebra-core[redis]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
 
 ```bash
-uv add "vertebra-server[redis]"
+uv add vertebra-server
 ```
+
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `RedisQueueBackend` from `vertebra.framework.queues` and `ChannelsBackend` from `vertebra.framework.realtime`. `SyncRedisQueueStore`, `AsyncRedisQueueStore`, and the cache stores work without it.
 
 ## Features
 
 - **Native RESP3 client and connection pool**: Speaks `HELLO 3` with GIL-free I/O on both standard and free-threaded CPython, supporting `redis://` and TLS `rediss://` (including `tls_profile="strict"` for TLS 1.3).
 - **Standalone, Sentinel, and Cluster topologies**: Supports `topology="standalone"`, `topology="sentinel"` (`discover_sentinel_master()`, Sentinel ACL auth), and `topology="cluster"` with CRC16-XMODEM `hash_slot()` routing and automatic `MOVED` / `ASK` redirection handling.
 - **Opt-in replica reads and redirect capabilities**: Enables read-only Cluster replica routing via `read_from_replicas=True` and `CLIENT CAPA redirect` negotiation via `enable_capa_redirect=True`.
-- **Pipelining, Lua scripting, and client-side caching**: Supports batched and atomic (`MULTI` / `EXEC`) pipelines (`pipeline(atomic=...)`, `execute_pipeline()`), `eval_script()` (`EVALSHA` with automatic `EVAL` fallback), and `CLIENT TRACKING` local L1 caching with invalidation push callbacks.
-- **Pub/Sub and Streams**: Provides `publish()`, `spublish()`, `subscribe()`, `psubscribe()`, `ssubscribe()`, `shared_pubsub_socket=True`, notification sources (`notification_source()`), and Redis Streams (`XADD`, `XGROUP`, `XREADGROUP`, `XACK`, `XAUTOCLAIM`, `XRANGE`, `XDEL`).
+- **Pipelining, Lua scripting, and client-side caching**: Supports batched pipelines (`execute_pipeline()`, which is never atomic), atomic `MULTI` / `EXEC` pipelines (`pipeline(atomic=True)`), `eval_script()` (`EVALSHA` with automatic `EVAL` fallback), and `CLIENT TRACKING` local L1 caching with invalidation push callbacks.
+- **Pub/Sub and Streams**: Provides `publish()`, `spublish()`, `shared_pubsub_socket=True`, and notification sources (`notification_source()`). `SyncRedisDriver` also has `subscribe()`, `psubscribe()`, and `ssubscribe()`; `AsyncRedisDriver` subscribes through `notification_source()`. Run Redis Streams commands (`XADD`, `XGROUP`, `XREADGROUP`, `XACK`, `XAUTOCLAIM`, `XRANGE`, `XDEL`) with `execute_command()`.
+- **Cloud IAM authentication**: Signs in to Google Cloud Memorystore with `enable_gcp_iam_auth=True`, or to Azure with `token_provider=AzureEntraTokenProvider(...)` from `vertebra.db.cloud`.
 - **Distributed cache and queue/channel backends**: Backs standalone `SyncCacheStore("redis://...")` and `AsyncCacheStore("redis://...")` (including L1 memory/SHM tiering via `l1_url`), standalone `SyncRedisQueueStore` / `AsyncRedisQueueStore`, and Vertebra server queue and channel backends.
 
 ## Quickstart
@@ -78,8 +87,8 @@ async def main() -> None:
         stream_id = await driver.execute_command(
             "XADD", "orders:stream", "*", "order_id", "101", "status", "paid"
         )
-        notifications = driver.notification_source()
-        await notifications.publish("events:users", b'{"id":42}')
+        async with driver.notification_source() as notifications:
+            await notifications.publish("events:users", b'{"id":42}')
     finally:
         await driver.close()
 
@@ -121,7 +130,7 @@ asyncio.run(run_async_cache())
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 

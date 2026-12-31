@@ -4,6 +4,8 @@ Standalone MySQL 8.4/9 and MariaDB driver for Python with GIL-free sync and asyn
 
 ## Installation
 
+Install `vertebra-mysql` directly for standalone database access:
+
 ```bash
 uv add vertebra-mysql
 ```
@@ -14,24 +16,39 @@ Or with pip:
 pip install vertebra-mysql
 ```
 
-`vertebra-mysql` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or `libmysqlclient` system library).
+Installing `vertebra-mysql` pulls only `vertebra-mysql`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or `libmysqlclient` system library.
 
-If you also use the Vertebra HTTP server, install the paired extra:
+`uv add "vertebra-core[mysql]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
 
 ```bash
-uv add "vertebra-server[mysql]"
+uv add vertebra-server
 ```
 
-Install optional third-party integrations directly as needed (`uv add sqlalchemy`, `uv add sqlspec`, `uv add pyarrow`, or `uv add advanced-alchemy`).
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
+For optional integrations, install the packages you use directly alongside `vertebra-mysql`:
+
+- Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-mysql sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
 - Native MySQL 8.4/9 and MariaDB binary wire protocol client with server-side prepared statements and zero `libmysqlclient` dependency.
 - GIL-free synchronous (`SyncMySQLDriver`) and asynchronous (`AsyncMySQLDriver`) drivers safe on free-threaded Python 3.14t/3.15t.
-- Statement pipelining (`driver.pipeline()`), out-of-band `KILL QUERY` cancellation, and change stream support (`SyncMySQLChangeStreamSource`, `AsyncMySQLChangeStreamSource`).
+- Batched statements (`driver.pipeline()`) that run in order inside one transaction, out-of-band `KILL QUERY` cancellation, and change stream support (`SyncMySQLChangeStreamSource`, `AsyncMySQLChangeStreamSource`).
 - Cloud IAM token authentication via `AWSRDSIAMTokenProvider`, `AzureEntraTokenProvider`, and Google Cloud SQL (IAM on `:3306` or zero-sidecar `:3307` mTLS dialer), with lazy `effective_ssl_ca` resolution (auto-supplying the AWS RDS root CA bundle for remote AWS RDS IAM targets) and custom root CA support via `ssl_ca` on `MySQLConfig` or `ca_pem`/`ssl_ca` in DB-API `connect_args`.
 - Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker connection leasing across worker processes.
 - Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`mysql+vertebra://` and `mysql+vertebra_async://`), and SQLSpec configs (`MySQLSyncConfig`, `MySQLAsyncConfig`).
+- TLS uses `tls_profile="compatible"`. The config rejects `tls_profile="strict"`.
+- `mariadb://` URLs work with the native drivers, DB-API, and SQLSpec. SQLAlchemy has only the `mysql+vertebra://` and `mysql+vertebra_async://` names.
 
 ## Quickstart
 
@@ -63,6 +80,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too.
 
 Sync:
 
@@ -139,6 +158,7 @@ from vertebra.extensions.sqlspec import MySQLSyncConfig
 config = MySQLSyncConfig(dsn="mysql://user:password@localhost:3306/app")
 with config.provide_session() as session:
     rows = session.select("SELECT 1 AS ok")
+config.close()
 ```
 
 Async:
@@ -153,6 +173,7 @@ async def main() -> None:
     config = MySQLAsyncConfig(dsn="mysql://user:password@localhost:3306/app")
     async with config.provide_session() as session:
         rows = await session.select("SELECT 1 AS ok")
+    await config.close()
 
 
 asyncio.run(main())
@@ -161,7 +182,7 @@ asyncio.run(main())
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
-- Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 

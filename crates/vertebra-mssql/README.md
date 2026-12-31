@@ -8,24 +8,49 @@ Install `vertebra-mssql` directly for standalone database access:
 
 ```bash
 uv add vertebra-mssql
+```
+
+Or with pip:
+
+```bash
 pip install vertebra-mssql
 ```
 
 Installing `vertebra-mssql` pulls only `vertebra-mssql`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or ODBC / FreeTDS C libraries.
 
+`uv add "vertebra-core[mssql]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
+
+```bash
+uv add vertebra-server
+```
+
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
 For optional integrations, install the packages you use directly alongside `vertebra-mssql`:
 
-- Vertebra web server and CLI: `uv add "vertebra-server[mssql]"` or `pip install "vertebra-server[mssql]"`
 - Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-mssql sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
 - Native TDS 7.4 wire protocol for SQL Server 2012+ and Azure SQL with zero ODBC Driver Manager or FreeTDS dependency.
 - Synchronous (`SyncMSSQLDriver`) and asynchronous (`AsyncMSSQLDriver`) drivers with `?` and `$1` placeholder rewriting to `sp_executesql` `@P1` parameters, SQL Server Browser named-instance resolution, and Always On `read_only_intent` / `ENVCHANGE` routing.
-- Azure SQL and Microsoft Entra ID (`FEDAUTH`) token authentication (`AzureEntraTokenProvider`, `aad_token`), Google Cloud SQL for SQL Server `:3307` mTLS dialer, TLS-in-TDS or TLS-first `encryption="strict"` (`tls_profile="strict"`), custom CA verification via `ca_pem` / `ssl_ca`, and mTLS client certificates.
+- Azure SQL and Microsoft Entra ID (`FEDAUTH`) token authentication (`AzureEntraTokenProvider`, `aad_token`), Google Cloud SQL for SQL Server `:3307` mTLS dialer, TLS-in-TDS or TLS-first `encryption="strict"`, `tls_profile="strict"`, custom CA verification via `ca_pem` / `ssl_ca`, and mTLS client certificates.
 - Zero-copy `VTBARROW` shared-memory Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`), TDS `BulkLoad` Arrow ingestion (`load_from_arrow`), out-of-band `ATTENTION` query cancellation, transactional pipelines, Change Tracking streams, and `DBRPC v2` cross-worker shared-memory broker leasing.
+- `MSSQLConfig` takes `ca_pem`. `ssl_ca` is a DB-API option.
+- `stream_arrow_batches` reads the full result into memory before it yields the first batch.
 
 ## Quickstart
+
+The driver verifies the server certificate by default. For a local server with a self-signed certificate, add `?trust_server_certificate=true` to the URL.
 
 ### Native Sync and Async Drivers
 
@@ -56,6 +81,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too.
 
 ```python
 from vertebra.db.dbapi import connect
@@ -135,6 +162,7 @@ config = MSSQLSyncConfig("mssql://sa:StrongPass1!@localhost:1433/master")
 with config.provide_session() as session:
     row = session.select_one("SELECT ? AS id", (1,))
     print(row)
+config.close()
 ```
 
 ```python
@@ -148,6 +176,7 @@ async def main() -> None:
     async with config.provide_session() as session:
         row = await session.select_one("SELECT ? AS id", (1,))
         print(row)
+    await config.close()
 
 
 asyncio.run(main())
@@ -155,9 +184,9 @@ asyncio.run(main())
 
 ## Compatibility
 
-- Python 3.12 to 3.15, including free-threaded CPython (`3.14t` and `3.15t`, `GIL_USED = False`).
+- Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
 - Microsoft SQL Server 2012+ and Azure SQL Database.
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 

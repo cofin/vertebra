@@ -8,22 +8,46 @@ Install `vertebra-sybase` directly for standalone database access:
 
 ```bash
 uv add vertebra-sybase
+```
+
+Or with pip:
+
+```bash
 pip install vertebra-sybase
 ```
 
 Installing `vertebra-sybase` pulls only `vertebra-sybase`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or Open Client / FreeTDS / ODBC C libraries.
 
+`uv add "vertebra-core[sybase]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
+
+```bash
+uv add vertebra-server
+```
+
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
 For optional integrations, install the packages you use directly alongside `vertebra-sybase`:
 
-- Vertebra web server and CLI: `uv add "vertebra-server[sybase]"` or `pip install "vertebra-server[sybase]"`
 - Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-sybase sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
 - Native TDS 5.0 wire protocol for SAP ASE / Sybase with zero Open Client, FreeTDS, or ODBC native library dependency.
 - Synchronous (`SyncSybaseDriver`) and asynchronous (`AsyncSybaseDriver`) drivers with `?`, `:name`, and `@name` placeholder rewriting for `TDS_DYNAMIC` execution while preserving `@@` system globals, `use_database` catalog switching, and transactional pipelines.
-- Lossless exact decimal scaling (`Decimal128(p, s)`, including `MONEY` and `SMALLMONEY`) in zero-row schema-preserving `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`).
+- Lossless exact decimal scaling (`Decimal128(p, s)`, including `MONEY` and `SMALLMONEY`) in zero-row schema-preserving `VTBARROW` shared-memory Arrow IPC export (`select_to_arrow`, `stream_arrow_batches`).
 - Direct TLS (`sybases://`, `tls_mode`, `tls_profile="compatible"` or `"strict"`), custom CA bundles via `ca_pem` / `ssl_ca`, mTLS client certificates (`client_cert_pem`, `client_key_pem`), `ENCRYPT4` RSA-OAEP-SHA1 password encryption, out-of-band `ATTENTION` cancellation, and `DBRPC v2` cross-worker shared-memory broker leasing.
+- `load_from_arrow` loads Arrow data with parameterized `INSERT` statements.
+- `tls_profile="strict"` needs `tls_mode` set to `"verify-ca"`, `"verify-full"`, or `"require"` with `ca_pem`. `sybases://` URLs use `"verify-full"`.
+- `SybaseConfig` takes `ca_pem`. `ssl_ca` is a DB-API option.
 
 ## Quickstart
 
@@ -56,6 +80,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too.
 
 ```python
 from vertebra.db.dbapi import connect
@@ -135,6 +161,7 @@ config = SybaseSyncConfig("sybase://sa:secret@localhost:5000/master")
 with config.provide_session() as session:
     row = session.select_one("SELECT ? AS id", (1,))
     print(row)
+config.close()
 ```
 
 ```python
@@ -148,6 +175,7 @@ async def main() -> None:
     async with config.provide_session() as session:
         row = await session.select_one("SELECT ? AS id", (1,))
         print(row)
+    await config.close()
 
 
 asyncio.run(main())
@@ -155,9 +183,10 @@ asyncio.run(main())
 
 ## Compatibility
 
-- Python 3.12 to 3.15, including free-threaded CPython (`3.14t` and `3.15t`, `GIL_USED = False`).
+- Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
 - SAP Adaptive Server Enterprise (ASE) / Sybase over TDS 5.0.
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+), macOS x86_64 and arm64, and Windows x64.
+- Alpine Linux and Windows ARM64 have no prebuilt wheels. Installing there builds from source and needs a Rust toolchain.
 
 ## Links
 

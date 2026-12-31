@@ -8,15 +8,36 @@ Install `vertebra-oracle` directly for standalone database access:
 
 ```bash
 uv add vertebra-oracle
+```
+
+Or with pip:
+
+```bash
 pip install vertebra-oracle
 ```
 
 Installing `vertebra-oracle` pulls only `vertebra-oracle`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or `libclntsh` / Oracle Instant Client C libraries.
 
+`uv add "vertebra-core[oracle]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
+
+```bash
+uv add vertebra-server
+```
+
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
 For optional integrations, install the packages you use directly alongside `vertebra-oracle`:
 
-- Vertebra web server and CLI: `uv add "vertebra-server[oracle]"` or `pip install "vertebra-server[oracle]"`
 - Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-oracle sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
@@ -24,7 +45,10 @@ For optional integrations, install the packages you use directly alongside `vert
 - Synchronous (`SyncOracleDriver`, `SyncOraclePool`) and asynchronous (`AsyncOracleDriver`, `AsyncOraclePool`) drivers with DRCP (`cclass`, `purity`, `connection_tag`), RAC/Data Guard `(ADDRESS_LIST=...)` topology (`OracleTopologyConfig`), and zero-RTT TTC session tracing (`client_identifier`, `module`, `action`, `ecid`).
 - Autonomous Database Cloud Wallet mTLS (`.zip` bytes or directory via `wallet_zip` / `wallet_path`), Secure External Password Store (SEPS `cwallet.sso` / `ewallet.p12` with `externalauth=True`), and IAM/OAuth2 bearer token authentication (`auth_mode="token"`).
 - Oracle 26ai `VECTOR` embeddings (`FLOAT32`, `FLOAT64`, `INT8`, `BINARY`), binary `OSON` JSON, `TxEventQ` and Advanced Queuing (AQ) notifications (`OracleNotifyConfig`), and zero-copy Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow`).
-- PL/SQL and DML `RETURNING ... INTO` OUT binds (`cursor.var()`, `out_binds`, `exec_returning`), delayed-commit pipelines, out-of-band cancellation, and `DBRPC v2` cross-worker shared-memory broker leasing.
+- PL/SQL and DML `RETURNING ... INTO` OUT binds (`cursor.var()`, `out_binds`, async-only `exec_returning`), delayed-commit pipelines, out-of-band cancellation, and `DBRPC v2` cross-worker shared-memory broker leasing.
+- DRCP options go in `OracleConfig(drcp=OracleDRCPConfig(...))`. Import `OracleDRCPConfig` from `vertebra.db.adapters.oracle.config`.
+- `stream_arrow_batches` loads all rows before it yields the first batch.
+- TLS uses `tls_profile="compatible"`. The config rejects `tls_profile="strict"`.
 
 ## Quickstart
 
@@ -57,6 +81,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too.
 
 ```python
 from vertebra.db.dbapi import connect
@@ -136,6 +162,7 @@ config = OracleSyncConfig("oracle://app:secret@localhost:1521/FREEPDB1")
 with config.provide_session() as session:
     row = session.select_one("SELECT :id AS id FROM DUAL", {"id": 1})
     print(row)
+config.close()
 ```
 
 ```python
@@ -149,6 +176,7 @@ async def main() -> None:
     async with config.provide_session() as session:
         row = await session.select_one("SELECT :id AS id FROM DUAL", {"id": 1})
         print(row)
+    await config.close()
 
 
 asyncio.run(main())
@@ -156,9 +184,10 @@ asyncio.run(main())
 
 ## Compatibility
 
-- Python 3.12 to 3.15, including free-threaded CPython (`3.14t` and `3.15t`, `GIL_USED = False`).
+- Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
 - Oracle Database (including Oracle 26ai and Oracle Autonomous Database).
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+), macOS x86_64 and arm64, and Windows x64.
+- Alpine Linux and Windows ARM64 have no prebuilt wheels. Installing there builds from source and needs a Rust toolchain.
 
 ## Links
 

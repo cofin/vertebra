@@ -1,8 +1,10 @@
 # vertebra-duckdb
 
-Standalone DuckDB 2.0 driver for Python with GIL-free sync and async execution, zero-copy Arrow IPC and Parquet streaming, PEP 249 DB-API 2.0, built-in SQLAlchemy dialects, and SQLSpec adapters, with no external `duckdb` package, `duckdb_engine`, or web server required.
+Standalone DuckDB 2.0 driver for Python with GIL-free sync and async execution, zero-copy Arrow IPC streaming, PEP 249 DB-API 2.0, built-in SQLAlchemy dialects, and SQLSpec adapters, with no external `duckdb` package, `duckdb_engine`, or web server required.
 
 ## Installation
+
+Install `vertebra-duckdb` directly for standalone database access:
 
 ```bash
 uv add vertebra-duckdb
@@ -14,24 +16,40 @@ Or with pip:
 pip install vertebra-duckdb
 ```
 
-`vertebra-duckdb` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or separate `duckdb` or `duckdb_engine` packages).
+Installing `vertebra-duckdb` pulls only `vertebra-duckdb`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or separate `duckdb` or `duckdb_engine` packages.
 
-If you also use the Vertebra HTTP server, install the paired extra:
+`uv add "vertebra-core[duckdb]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
 
 ```bash
-uv add "vertebra-server[duckdb]"
+uv add vertebra-server
 ```
 
-Install optional third-party integrations directly as needed (`uv add sqlalchemy`, `uv add sqlspec`, `uv add pyarrow`, or `uv add advanced-alchemy`).
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
+For optional integrations, install the packages you use directly alongside `vertebra-duckdb`:
+
+- Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-duckdb sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
 - Bundled embedded DuckDB 2.0 analytical engine compiled into the wheel with single-writer / multi-reader pooling and query `pipeline()` support.
 - GIL-free synchronous (`SyncDuckDBDriver`) and asynchronous (`AsyncDuckDBDriver`) drivers safe on free-threaded Python 3.14t/3.15t.
 - Process-local named in-memory databases (`:memory:<name>`) shared across connections in the same process without creating temporary files.
-- Full nested type decoding including nested `TIMESTAMPTZ` values inside structs and lists, plus `DuckDBSecretConfig` with rotating credentials for S3, GCS, Azure, and `httpfs`.
-- Zero-copy Arrow IPC and Parquet streaming (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow` via DuckDB's `Appender`), plus DBRPC v2 shared-memory broker support with journal-replay savepoints (`savepoint`, `rollback_to_savepoint`, `release_savepoint`).
+- Full nested type decoding including nested `TIMESTAMPTZ` values inside structs and lists, plus `DuckDBSecretConfig` with rotating credentials for S3, GCS, Azure, and HTTP.
+- Zero-copy Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`, `load_from_arrow` via DuckDB's `Appender`), plus DBRPC v2 shared-memory broker support with journal-replay savepoints (`savepoint`, `rollback_to_savepoint`, `release_savepoint`).
 - Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), self-contained SQLAlchemy 2.1 sync/async dialects (`duckdb+vertebra://` and `duckdb+vertebra_async://`) without `duckdb_engine`, and SQLSpec configs (`DuckDBSyncConfig`, `DuckDBAsyncConfig`).
+- For rotating GCS credentials, pass `SyncGcsBearerSecretProvider` or `AsyncGcsBearerSecretProvider` from `vertebra.storage` as `value_provider`.
+- The wheel does not include `httpfs` or `parquet`. `DuckDBConfig(extensions=("httpfs", "parquet"))` loads them and downloads them if needed.
+- Queue stores: `SyncDuckDBQueueStore` and `AsyncDuckDBQueueStore`.
 
 ## Quickstart
 
@@ -67,6 +85,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too. Each `:memory:` connection has its own database.
 
 Sync:
 
@@ -143,6 +163,7 @@ from vertebra.extensions.sqlspec import DuckDBSyncConfig
 config = DuckDBSyncConfig(path=":memory:")
 with config.provide_session() as session:
     rows = session.select("SELECT 42 AS answer")
+config.close()
 ```
 
 Async:
@@ -157,6 +178,7 @@ async def main() -> None:
     config = DuckDBAsyncConfig(path=":memory:")
     async with config.provide_session() as session:
         rows = await session.select("SELECT 42 AS answer")
+    await config.close()
 
 
 asyncio.run(main())
@@ -165,7 +187,8 @@ asyncio.run(main())
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
-- Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+), macOS x86_64 and arm64, and Windows x64.
+- Alpine Linux and Windows ARM64 have no prebuilt wheels. Installing there builds from source and needs a Rust toolchain and a C++ compiler.
 
 ## Links
 

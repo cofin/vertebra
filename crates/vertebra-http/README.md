@@ -8,6 +8,11 @@ HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server binary, Python web framework 
 
 ```bash
 uv add vertebra-server
+```
+
+Or with pip:
+
+```bash
 pip install vertebra-server
 ```
 
@@ -15,6 +20,11 @@ Add any of the 16 mirrored native companion packages as extras:
 
 ```bash
 uv add "vertebra-server[postgres,storage]"
+```
+
+Or with pip:
+
+```bash
 pip install "vertebra-server[postgres,storage]"
 ```
 
@@ -99,7 +109,7 @@ For zero-copy Protobuf routes over native ingress framing, register `grpc_unary_
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded builds (`3.14t`, `3.15t`).
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 - On Linux and macOS, the packaged `vertebra-server` binary requires a shared `libpython` build (provided by `uv python install` and most system Python distributions).
 
 ## Links

@@ -4,6 +4,8 @@ Standalone SQLite driver for Python with bundled SQLite 3.45+, GIL-free sync and
 
 ## Installation
 
+Install `vertebra-sqlite` directly for standalone database access:
+
 ```bash
 uv add vertebra-sqlite
 ```
@@ -14,23 +16,39 @@ Or with pip:
 pip install vertebra-sqlite
 ```
 
-`vertebra-sqlite` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or system SQLite shared library).
+Installing `vertebra-sqlite` pulls only `vertebra-sqlite`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or system SQLite shared library.
 
-If you also use the Vertebra HTTP server, install the paired extra:
+`uv add "vertebra-core[sqlite]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
 
 ```bash
-uv add "vertebra-server[sqlite]"
+uv add vertebra-server
 ```
 
-Install optional third-party integrations directly as needed (`uv add sqlalchemy`, `uv add sqlspec`, `uv add pyarrow`, or `uv add advanced-alchemy`).
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
+For optional integrations, install the packages you use directly alongside `vertebra-sqlite`:
+
+- Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-sqlite sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
 - Bundled SQLite 3.45+ compiled directly into the wheel with WAL mode, FTS5 full-text search, JSON1, binary `JSONB`, and configurable `mmap_size`.
 - GIL-free synchronous (`SyncSQLiteDriver`) and asynchronous (`AsyncSQLiteDriver`) drivers with a dedicated writer and configurable concurrent WAL reader pool (`wal_mode=True`, `max_readers`).
-- Positional (`?`) and named (`:name`) parameter binding, batched `driver.pipeline()` execution, and online `backup_to` / `restore_from` without blocking readers.
+- Positional (`?`) and named (`:name`) parameter binding, batched `driver.pipeline()` execution, and online `backup_to` / `restore_from`.
 - Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker with cross-process Arrow page streaming.
 - Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`sqlite+vertebra://` and `sqlite+vertebra_async://`), and SQLSpec configs (`SQLiteSyncConfig`, `SQLiteAsyncConfig`).
+- A plain `:memory:` database uses one connection, with no WAL mode or reader pool.
+- `max_readers` defaults to `8` in `SQLiteConfig` and `0` in the SQLAlchemy dialects. To change it there, add `?max_readers=4` to the URL.
+- Queue stores `SyncSQLiteQueueStore` and `AsyncSQLiteQueueStore`, imported from `vertebra.db.adapters.sqlite.queue`.
 
 ## Quickstart
 
@@ -66,6 +84,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too. Each `:memory:` connection has its own database.
 
 Sync:
 
@@ -142,6 +162,7 @@ from vertebra.extensions.sqlspec import SQLiteSyncConfig
 config = SQLiteSyncConfig(path=":memory:")
 with config.provide_session() as session:
     rows = session.select("SELECT 1 AS ok")
+config.close()
 ```
 
 Async:
@@ -156,6 +177,7 @@ async def main() -> None:
     config = SQLiteAsyncConfig(path=":memory:")
     async with config.provide_session() as session:
         rows = await session.select("SELECT 1 AS ok")
+    await config.close()
 
 
 asyncio.run(main())
@@ -164,7 +186,7 @@ asyncio.run(main())
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
-- Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 

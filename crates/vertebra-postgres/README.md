@@ -4,6 +4,8 @@ Standalone PostgreSQL Protocol 3.0 driver for Python with GIL-free sync and asyn
 
 ## Installation
 
+Install `vertebra-postgres` directly for standalone database access:
+
 ```bash
 uv add vertebra-postgres
 ```
@@ -14,15 +16,28 @@ Or with pip:
 pip install vertebra-postgres
 ```
 
-`vertebra-postgres` works completely standalone and pulls only its matching `vertebra-core` and `msgspec` packages (3 packages total, with no web framework, HTTP server, `click`, or `libpq` system library).
+Installing `vertebra-postgres` pulls only `vertebra-postgres`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or `libpq` system library.
 
-If you also use the Vertebra HTTP server, install the paired extra:
+`uv add "vertebra-core[postgres]"` installs the same three packages.
+
+### Add the server later
+
+To add the Vertebra web server to the same project, run:
 
 ```bash
-uv add "vertebra-server[postgres]"
+uv add vertebra-server
 ```
 
-Install optional third-party integrations directly as needed (`uv add sqlalchemy`, `uv add sqlspec`, `uv add pyarrow`, or `uv add advanced-alchemy`).
+`uv add "vertebra-core[server]"` does the same.
+
+The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
+
+### Optional libraries
+
+For optional integrations, install the packages you use directly alongside `vertebra-postgres`:
+
+- Third-party libraries: install `sqlalchemy`, `sqlspec`, `advanced-alchemy`, or `pyarrow` directly (for example, `uv add vertebra-postgres sqlalchemy pyarrow`)
+- Async SQLAlchemy engines: `uv add "sqlalchemy[asyncio]"`
 
 ## Features
 
@@ -31,7 +46,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 - Single round-trip statement `pipeline()`, binary `COPY` streaming, `pgvector`, `JSONB`, and `LISTEN/NOTIFY`.
 - Logical replication change streams via `AsyncPostgresChangeStreamSource`.
 - PgBouncer, PgCat, and pgdog pooler support (`pooler_mode="transaction"` / `"statement"`), zero-sidecar Google Cloud SQL (`:3307`) and AlloyDB (`:5433`) mTLS dialers, GCP/AWS RDS/Aurora DSQL/Azure Entra IAM token authentication, and `tls_profile="strict"`.
-- Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker leasing with cross-process paged row cursors.
+- Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker leasing with cross-process paged Arrow IPC cursors.
 - Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`postgresql+vertebra://` and `postgresql+vertebra_async://`), and SQLSpec configs (`PostgresSyncConfig`, `PostgresAsyncConfig`).
 
 ## Quickstart
@@ -64,6 +79,8 @@ asyncio.run(main())
 ```
 
 ### PEP 249 DB-API 2.0
+
+By default, `conn.close()` keeps the shared driver pool open (`share_pool=True`). Pass `share_pool=False` to close the driver too. PostgreSQL statements take `$1`, `%s`, or `%(name)s` placeholders, not `?`, although `vertebra.db.dbapi.paramstyle` is `"qmark"`.
 
 Sync:
 
@@ -140,6 +157,7 @@ from vertebra.extensions.sqlspec import PostgresSyncConfig
 config = PostgresSyncConfig(dsn="postgresql://user:password@localhost:5432/app")
 with config.provide_session() as session:
     rows = session.select("SELECT 1 AS ok")
+config.close()
 ```
 
 Async:
@@ -154,6 +172,7 @@ async def main() -> None:
     config = PostgresAsyncConfig(dsn="postgresql://user:password@localhost:5432/app")
     async with config.provide_session() as session:
         rows = await session.select("SELECT 1 AS ok")
+    await config.close()
 
 
 asyncio.run(main())
@@ -162,7 +181,7 @@ asyncio.run(main())
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded 3.14t and 3.15t builds.
-- Prebuilt wheels for Linux (x86_64, aarch64; glibc 2.28+), macOS (x86_64, arm64), and Windows (x64).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 

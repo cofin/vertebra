@@ -8,6 +8,11 @@ Optional frontend asset bundler, CSS minifier, asset precompressor, `.d.ts` decl
 
 ```bash
 uv add vertebra-bundler
+```
+
+Or with pip:
+
+```bash
 pip install vertebra-bundler
 ```
 
@@ -15,6 +20,11 @@ When pairing the bundler with the Vertebra HTTP server, `vertebra.build` orchest
 
 ```bash
 uv add "vertebra-server[bundler]"
+```
+
+Or with pip:
+
+```bash
 pip install "vertebra-server[bundler]"
 ```
 
@@ -100,7 +110,7 @@ vtb js test
 ## Compatibility
 
 - Python 3.12 to 3.15, including free-threaded builds (`3.14t`, `3.15t`).
-- Prebuilt wheels for Linux (`x86_64`, `aarch64`; glibc 2.28+), macOS (`x86_64`, `arm64`), and Windows (`x64`).
+- Prebuilt wheels for Linux x86_64 and aarch64 (glibc 2.28+ or musl 1.2+), macOS x86_64 and arm64, and Windows x64 and ARM64.
 
 ## Links
 
