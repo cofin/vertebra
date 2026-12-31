@@ -1768,6 +1768,16 @@ mod tests {
         });
     }
 
+    /// Return whether the compiled `vertebra._vertebra` extension is importable.
+    ///
+    /// Without a compiled extension, the `vertebra/_vertebra/` stub directory imports as an empty
+    /// namespace package with no `__file__`, so a successful import alone proves nothing.
+    fn native_core_is_built(py: Python<'_>) -> bool {
+        py.import("vertebra._vertebra")
+            .and_then(|core| core.getattr("__file__"))
+            .is_ok_and(|file| !file.is_none())
+    }
+
     #[test]
     fn test_coerce_bind_from_py_uuid_and_dict() {
         Python::attach(|py| {
@@ -1827,7 +1837,7 @@ mod tests {
 
             // Vector decoding returns `vertebra._vertebra.VectorView`, which only exists once the
             // core extension is built; plain `cargo test` runs without it.
-            if py.import("vertebra._vertebra").is_ok() {
+            if native_core_is_built(py) {
                 let vec_bytes = OracleVectorData::Float32(vec![1.5, -2.25]).encode_wire_bytes();
                 let decoded_vec = coerce_cell_to_py(
                     py,

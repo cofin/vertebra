@@ -277,6 +277,16 @@ mod tests {
         }
     }
 
+    /// Import the compiled `vertebra._vertebra` extension, or `None` when it is not built.
+    ///
+    /// Without a compiled extension, the `vertebra/_vertebra/` stub directory imports as an empty
+    /// namespace package with no `__file__`, so a successful import alone proves nothing.
+    fn built_native_core(py: Python<'_>) -> Option<Bound<'_, PyModule>> {
+        let core = py.import("vertebra._vertebra").ok()?;
+        let file = core.getattr("__file__").ok()?;
+        (!file.is_none()).then_some(core)
+    }
+
     #[test]
     fn batch_guard_reports_first_failing_index_and_empty_python_outcomes() {
         let err = validate_pipeline_commands([
@@ -313,7 +323,7 @@ mod tests {
         Python::attach(|py| {
             let py_err = postgres_error_to_py(py, err);
             let val = py_err.value(py);
-            if let Ok(core_mod) = py.import("vertebra._vertebra") {
+            if let Some(core_mod) = built_native_core(py) {
                 let iface_ty = core_mod.getattr("InterfaceError").unwrap();
                 assert!(val.is_instance(&iface_ty).unwrap());
             } else {
@@ -332,7 +342,7 @@ mod tests {
 
             let py_copy = postgres_error_to_py(py, copy_batch_err);
             let copy_val = py_copy.value(py);
-            if let Ok(core_mod) = py.import("vertebra._vertebra") {
+            if let Some(core_mod) = built_native_core(py) {
                 let not_sup_ty = core_mod.getattr("NotSupportedError").unwrap();
                 assert!(copy_val.is_instance(&not_sup_ty).unwrap());
             } else {

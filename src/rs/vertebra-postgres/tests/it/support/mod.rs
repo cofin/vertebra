@@ -149,24 +149,32 @@ fn is_missing_module(py: Python<'_>, err: &PyErr, module_name: &str) -> bool {
 
 /// Import `vertebra._vertebra` and `pyarrow` for embedded Arrow integration tests.
 ///
-/// Returns `false` only when `vertebra._vertebra` itself raises `ModuleNotFoundError` and
+/// Returns `false` only when the `vertebra._vertebra` extension is not built and
 /// `VERTEBRA_REQUIRE_NATIVE_EXT` is not `"1"` (CI `test-rust` runs without staging the
-/// `vertebra._vertebra` extension). Any other import error—or missing `vertebra._vertebra` when
+/// `vertebra._vertebra` extension). An unbuilt extension either raises `ModuleNotFoundError` or
+/// imports as the empty `vertebra/_vertebra/` stub namespace, which has no `__file__`. Any other
+/// import error—or missing `vertebra._vertebra` when
 /// `VERTEBRA_REQUIRE_NATIVE_EXT=1`—panics with the formatted Python traceback.
 pub fn require_embedded_arrow_runtime(py: Python<'_>, test_name: &str) -> bool {
     let require_native = std::env::var("VERTEBRA_REQUIRE_NATIVE_EXT").as_deref() == Ok("1");
-    if let Err(err) = py.import("vertebra._vertebra") {
-        if is_missing_module(py, &err, "vertebra._vertebra") && !require_native {
-            eprintln!(
-                "skipping {test_name}: vertebra._vertebra is not staged \
-                 (set VERTEBRA_REQUIRE_NATIVE_EXT=1 to require it)"
-            );
-            return false;
-        }
-        panic!(
+    let staged = match py.import("vertebra._vertebra") {
+        Ok(core) => core.getattr("__file__").is_ok_and(|file| !file.is_none()),
+        Err(err) if is_missing_module(py, &err, "vertebra._vertebra") => false,
+        Err(err) => panic!(
             "{test_name}: failed to import vertebra._vertebra: {}",
             format_py_err(py, &err)
+        ),
+    };
+    if !staged {
+        assert!(
+            !require_native,
+            "{test_name}: vertebra._vertebra is not built but VERTEBRA_REQUIRE_NATIVE_EXT=1"
         );
+        eprintln!(
+            "skipping {test_name}: vertebra._vertebra is not staged \
+             (set VERTEBRA_REQUIRE_NATIVE_EXT=1 to require it)"
+        );
+        return false;
     }
     if let Err(err) = py.import("pyarrow") {
         panic!(
