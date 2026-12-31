@@ -1473,4 +1473,103 @@ mod tests {
         exec.shutdown();
         assert_eq!(seen.load(Ordering::Acquire), 1);
     }
+
+    #[test]
+    fn every_mode_answers_each_wsgi_and_rsgi_sync_request_once() {
+        let guard = crate::transport::lock_test_bridge();
+        let answered: Arc<Mutex<Vec<(u64, u16)>>> = Arc::default();
+        let sink = Arc::clone(&answered);
+        guard.bridge.set_response_sink(Arc::new(move |resp| {
+            sink.lock().unwrap().push((resp.request_id, resp.status));
+        }));
+
+        Python::attach(|py| {
+            let namespace = pyo3::types::PyDict::new(py);
+            py.run(
+                c"
+import time
+
+def wsgi(environ, start_response):
+    if environ['PATH_INFO'] == '/slow':
+        time.sleep(0.02)
+    start_response('200 OK', [])
+    return [b'ok']
+
+def rsgi(scope, proto):
+    if scope.path == '/slow':
+        time.sleep(0.02)
+    proto.write_str(200, [], 'ok')
+",
+                Some(&namespace),
+                None,
+            )
+            .expect("define apps");
+            let wsgi = namespace.get_item("wsgi").unwrap().unwrap();
+            let rsgi = namespace.get_item("rsgi").unwrap().unwrap();
+            let wsgi_config = Arc::new(WsgiServerConfig::new("", "localhost", 8000, "http"));
+            let rsgi_meta = Arc::new(RsgiServerMeta::new(
+                "http",
+                "http",
+                "127.0.0.1:8000",
+                "127.0.0.1:0",
+                "",
+            ));
+
+            for (mode, first_path, count) in [
+                (WsgiExecutionMode::Inline, "/", 3),
+                (WsgiExecutionMode::Concurrent, "/", 3),
+                (WsgiExecutionMode::Auto, "/", 1),
+                (WsgiExecutionMode::Auto, "/", 3),
+                (WsgiExecutionMode::Auto, "/slow", 1),
+                (WsgiExecutionMode::Auto, "/slow", 3),
+            ] {
+                for use_rsgi in [false, true] {
+                    let exec = Arc::new(WsgiExecutor::new(WsgiPoolConfig {
+                        mode,
+                        threads: 2,
+                        stall_threshold_us: 5_000,
+                        hysteresis_us: 60_000_000,
+                    }));
+                    let dispatch = |ids: Range<u64>| {
+                        let items = WsgiBatchItems::Indexed(
+                            ids.enumerate()
+                                .map(|(position, id)| {
+                                    let path = if position == 0 { first_path } else { "/" };
+                                    let snapshot = crate::request::SyntheticRequest::build(
+                                        "GET", path, None, b"", b"", id, 0, "1.1",
+                                    );
+                                    (snapshot, 0)
+                                })
+                                .collect(),
+                        );
+                        if use_rsgi {
+                            exec.dispatch_rsgi_sync_batch(py, &rsgi, items, Arc::clone(&rsgi_meta))
+                        } else {
+                            exec.dispatch_batch(py, &wsgi, items, Arc::clone(&wsgi_config))
+                        }
+                        .expect("dispatch batch")
+                    };
+
+                    let context = format!("{mode:?} {first_path} count={count} rsgi={use_rsgi}");
+                    answered.lock().unwrap().clear();
+                    assert_eq!(dispatch(0..0), 0, "{context}");
+                    assert_eq!(dispatch(1..1 + count), count as usize, "{context}");
+                    if first_path == "/slow" {
+                        assert!(
+                            exec.is_in_concurrent_window(now_ns()),
+                            "a stalled request switches to worker threads: {context}"
+                        );
+                    }
+                    assert_eq!(dispatch(100..102), 2, "{context}");
+                    exec.shutdown_with_py(py);
+
+                    let mut seen = answered.lock().unwrap().clone();
+                    seen.sort_unstable();
+                    let expected: Vec<(u64, u16)> =
+                        (1..1 + count).chain(100..102).map(|id| (id, 200)).collect();
+                    assert_eq!(seen, expected, "{context}");
+                }
+            }
+        });
+    }
 }
