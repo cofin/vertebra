@@ -171,9 +171,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def ensure_native_stub_module() -> None:
-    """Install lightweight native extension placeholders in sys.modules when compiled extensions are absent."""
+    """Install lightweight native extension placeholders in sys.modules when compiled extensions are absent.
+
+    Checks ``spec.has_location`` in addition to ``spec is None`` because the
+    PEP 561 stub directory ``vertebra/_vertebra/`` resolves as a namespace
+    package when the compiled extension is not installed.
+    """
     for mod_name in ("vertebra._vertebra", "vertebra.build._native"):
-        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
+        if mod_name in sys.modules:
+            continue
+        spec = importlib.util.find_spec(mod_name)
+        if spec is None or not spec.has_location:
             stub_mod = types.ModuleType(mod_name)
             object.__setattr__(stub_mod, "__getattr__", _make_stub_getattr())
             sys.modules[mod_name] = stub_mod
