@@ -183,7 +183,8 @@ fn test_link_external_specifier_passthrough() {
 #[test]
 fn test_link_combined_sourcemap_unminified_and_minified() {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
+    let canonical_root = tmp.path().canonicalize().unwrap();
+    let root = canonical_root.as_path();
     fs::create_dir_all(root.join("src")).unwrap();
 
     fs::write(

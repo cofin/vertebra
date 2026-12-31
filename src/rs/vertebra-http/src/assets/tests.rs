@@ -1128,7 +1128,7 @@ async fn indexed_select_borrows_cow_paths_and_serves_all_response_paths() {
 async fn wasm_mime_and_precompressed_sidecars_negotiate_for_live_and_indexed_assets() {
     let dir = tempdir().unwrap();
     let wasm = b"\0asm\x01\x00\x00\x00";
-    std::fs::write(dir.path().join("mod.WASM"), wasm).unwrap();
+    std::fs::write(dir.path().join("upper.WASM"), wasm).unwrap();
     std::fs::write(dir.path().join("mod.wasm"), wasm).unwrap();
     std::fs::write(dir.path().join("mod.wasm.gz"), b"gz").unwrap();
     std::fs::write(dir.path().join("mod.wasm.br"), b"br").unwrap();
@@ -1145,7 +1145,7 @@ async fn wasm_mime_and_precompressed_sidecars_negotiate_for_live_and_indexed_ass
                 ..StaticAssetServeConfig::default()
             },
         );
-        let upper = request(&mgr, "/mod.WASM", &[], false).await.unwrap();
+        let upper = request(&mgr, "/upper.WASM", &[], false).await.unwrap();
         assert_eq!(upper.mime, "application/wasm");
         assert_eq!(body_bytes(&upper).as_ref(), wasm);
 
