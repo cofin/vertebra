@@ -7,7 +7,8 @@ from typing import Any, Self, cast
 
 import pytest
 
-from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured, sse_drain_detached
+from vertebra._vertebra import TopicSubscription, init_transport, sse_drain_detached
+from vertebra._vertebra._testing import sse_capture, sse_captured
 
 __all__ = ("FakeSharedStore", "HubCapture", "generator_stream", "python_stream", "reset_shared_relay")
 

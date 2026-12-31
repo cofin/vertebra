@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 from vertebra import Provider, Vertebra, get, post
 from vertebra._vertebra import GrpcResponseStream, Request, Response, TopicSubscription
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.di import TypeDependency
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
 from vertebra.framework.middleware import ProxyHeadersConfig

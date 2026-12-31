@@ -116,12 +116,14 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
     assert maturin_cfg["include"] == [{"path": expected_stub, "format": ["sdist", "wheel"]}]
     excludes = maturin_cfg["exclude"]
     for required_exclude in (
+        "**/__pycache__/**",
+        "**/*.pyc",
         "**/py/vertebra/**/*.py",
         "**/py/vertebra/**/*.so",
         "**/py/vertebra/**/*.pyd",
         "**/py/vertebra/**/*.dylib",
         "**/py/vertebra/py.typed",
-        "**/py/vertebra/_vertebra.pyi",
+        "**/py/vertebra/_vertebra/**",
     ):
         assert required_exclude in excludes
     assert all(not pattern.startswith("!") for pattern in excludes)

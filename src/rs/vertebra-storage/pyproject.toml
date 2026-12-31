@@ -58,12 +58,14 @@ include = [
     { path = "vertebra/storage/_native.pyi", format = ["sdist", "wheel"] },
 ]
 exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
     "**/py/vertebra/**/*.py",
     "**/py/vertebra/**/*.so",
     "**/py/vertebra/**/*.pyd",
     "**/py/vertebra/**/*.dylib",
     "**/py/vertebra/py.typed",
-    "**/py/vertebra/_vertebra.pyi",
+    "**/py/vertebra/_vertebra/**",
     "**/py/vertebra/framework/**",
     "**/py/vertebra/server/**",
     "**/py/vertebra/build/**",

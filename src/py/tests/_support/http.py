@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import Request, Response
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.agent import AgentContext, AgentMessage, ModelDelta, Tool
 from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill, Message, TextPart
 from vertebra.agent.core.context import CallerIdentity

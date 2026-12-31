@@ -291,7 +291,7 @@ def verify_server_wheel(server_wheel: Path, core_wheel: Path) -> None:
         name
         for name in server_names
         if name.startswith("vertebra/")
-        and (name.endswith(NATIVE_SUFFIXES) or name.endswith("/_native.pyi") or name == "vertebra/_vertebra.pyi")
+        and (name.endswith(NATIVE_SUFFIXES) or name.endswith("/_native.pyi") or name.startswith("vertebra/_vertebra/"))
     )
     if leaked_server_native:
         msg = f"Server wheel {server_wheel.name} leaked native extension artifacts: {leaked_server_native}"

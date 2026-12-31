@@ -14,7 +14,7 @@ import vertebra.framework.telemetry as telemetry_plugin_module
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_FINAL, STREAM_FLAG_HEADERS_SENT, STREAM_FLAG_STREAMING
 from vertebra._vertebra import Request as NativeRequest
 from vertebra._vertebra import Response as NativeResponse
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.db.arrow import ArrowCursor
 from vertebra.di import Dependency, TypeDependency
 from vertebra.framework import HTTPException, Vertebra

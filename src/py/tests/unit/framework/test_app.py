@@ -17,7 +17,7 @@ import vertebra
 import vertebra.framework as vtb_framework
 from vertebra import AppConfig, Vertebra
 from vertebra._vertebra import Request, Response
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.di import (
     NamedDependency,

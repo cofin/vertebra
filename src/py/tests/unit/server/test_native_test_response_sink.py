@@ -3,12 +3,13 @@ import threading
 import pytest
 
 from vertebra import _vertebra as native
+from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
 
 
 def test_batch_and_stream_capture() -> None:
     flags = native.STREAM_FLAG_STREAMING | native.STREAM_FLAG_FINAL
     headers = [("x-hello", "a"), ("x-hello", "b")]
-    with native.TestResponseSink() as sink:
+    with _ResponseSink() as sink:
         native.submit_batch_raw([native.Response(201, b"a", headers, request_id=1), (2, 204, b"")])
         native.submit_stream_frame(3, 200, flags, headers, b"chunk")
         with pytest.raises(ValueError, match="STREAM_FLAG_STREAMING"):
@@ -24,8 +25,8 @@ def test_batch_and_stream_capture() -> None:
 
 
 def test_nested_capture_and_exception_unwind() -> None:
-    with native.TestResponseSink() as outer:
-        with pytest.raises(LookupError), native.TestResponseSink() as inner:
+    with _ResponseSink() as outer:
+        with pytest.raises(LookupError), _ResponseSink() as inner:
             native.submit_batch_raw([(1, 200, b"inner")])
             raise LookupError
         native.submit_batch_raw([(2, 200, b"outer")])
@@ -34,7 +35,7 @@ def test_nested_capture_and_exception_unwind() -> None:
 
 
 def test_out_of_order_and_duplicate_exit() -> None:
-    with native.TestResponseSink() as outer, native.TestResponseSink() as inner:
+    with _ResponseSink() as outer, _ResponseSink() as inner:
         outer.__exit__(None, None, None)
         outer.__exit__(None, None, None)
         native.submit_batch_raw([(1, 200, b"inner")])
@@ -51,7 +52,7 @@ def test_worker_thread_capture() -> None:
 
     thread = threading.Thread(target=worker)
     thread.start()
-    with native.TestResponseSink() as sink:
+    with _ResponseSink() as sink:
         barrier.wait()
         assert sink.wait_for(1)[0].body == b"worker"
         with pytest.raises(TimeoutError):

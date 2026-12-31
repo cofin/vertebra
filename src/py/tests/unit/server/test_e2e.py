@@ -4,7 +4,7 @@ import asyncio
 from typing import Any
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.server.dispatch.batch import (
     _MOUNT_HANDLER_MASK,
     dispatch_batch,

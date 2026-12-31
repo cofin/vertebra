@@ -94,7 +94,7 @@ sources:
 - `Worker.run` pre-merges route exception contexts onto each `HandlerSpec.exception_context` via `compile_handler_table(..., exception_context=self._exception_context)` (`contexts_premerged=True`), so `Worker._process_native_batch` reads the merged context directly without per-request cache lookups or `merge_route` calls [^vtb-handler-spec] [^vtb-worker].
 - `Worker._process_native_batch` flushes pending raw items before submitting an error response, so one batch with errors produces several `submit_batch_raw` calls.
 - `before_send` hooks in `Worker._process_native_batch` follow the same `_runs_before_send` split as `dispatch_batch`: buffered results run `_submit_with_before_send`, while streaming, tuple, Arrow cursor, and storage results use direct submission with post-completion `before_send` notification [^vtb-worker] [^vtb-responses].
-- Guard and exception tests exercise native response submission with `TestResponseSink` [^vtb-dispatch-tests].
+- Guard and exception tests exercise native response submission with `vertebra._vertebra._testing.TestResponseSink` [^vtb-dispatch-tests].
 - `Vertebra.register(plugin)` after startup rebinds app guards on every bound route and procedure, but a handler table already built by `compile_handler_table` keeps the guards it read at compile time. Register guard-contributing plugins before the server compiles its handler table, or recompile it [^vtb-handler-spec].
 <!-- truth: end -->
 

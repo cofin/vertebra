@@ -2,11 +2,12 @@
 
 import asyncio
 from collections.abc import Callable
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 import pytest
 
 import vertebra._vertebra as _native
+from vertebra._vertebra._testing import SyntheticWebTransportPeer, synthetic_webtransport_pair
 from vertebra.server import (
     WebTransportDispatcher,
     WebTransportRecvStream,
@@ -23,53 +24,14 @@ from vertebra.server.realtime.webtransport import (
 from vertebra.server.worker import runner as worker_runner
 
 
-class _SyntheticStreamPeer(Protocol):
-    @property
-    def stream_id(self) -> int: ...
-
-    def push_data(self, data: bytes | bytearray | memoryview) -> None: ...
-
-    def finish_input(self) -> None: ...
-
-    def take_written(self) -> bytes: ...
-
-    def is_finished(self) -> bool: ...
-
-    def stop_error(self) -> int | None: ...
-
-    def reset_error(self) -> int | None: ...
-
-
-class _SyntheticSessionPeer(Protocol):
-    def push_client_stream(self, stream_id: int = 8) -> _SyntheticStreamPeer: ...
-
-    def pop_server_stream(self) -> _SyntheticStreamPeer | None: ...
-
-    def push_client_uni_stream(self, stream_id: int = 10) -> _SyntheticStreamPeer: ...
-
-    def pop_server_uni_stream(self) -> _SyntheticStreamPeer | None: ...
-
-    def push_datagram(self, data: bytes | bytearray | memoryview) -> None: ...
-
-    def pop_sent_datagram(self) -> bytes | None: ...
-
-    def closed_info(self) -> tuple[bool, int | None, str | None]: ...
-
-    def close_from_peer(self) -> None: ...
-
-
 def _make_synthetic_pair(
     *,
     session_id: int = 4,
     path: str = "/wt?room=1",
     headers: list[tuple[bytes, bytes]] | None = None,
     submit_to_bridge: bool = False,
-) -> tuple[Any, _SyntheticSessionPeer]:
-    fn = cast(
-        "Callable[[int, str, list[tuple[bytes, bytes]] | None, bool], tuple[Any, _SyntheticSessionPeer]]",
-        vars(_native)["synthetic_webtransport_pair"],
-    )
-    return fn(session_id, path, headers, submit_to_bridge)
+) -> tuple[WebTransportSession | bool, SyntheticWebTransportPeer]:
+    return synthetic_webtransport_pair(session_id, path, headers, submit_to_bridge)
 
 
 def _init_inprocess_transport() -> None:

@@ -22,7 +22,8 @@ from typing import Annotated, Any, Final, Protocol, cast
 import msgspec
 
 from tools.benchmarks.provider_stream import benchmark_provider_stream
-from vertebra._vertebra import LeaseBroker, Request, Response, TestResponseSink, init_transport
+from vertebra._vertebra import LeaseBroker, Request, Response, init_transport
+from vertebra._vertebra._testing import TestResponseSink
 from vertebra.cache import SyncCacheStore
 from vertebra.di import Dependency, Provider
 from vertebra.extensions.starlette.fastpath import DirectRouteDispatcher as StarletteDirectRouteDispatcher

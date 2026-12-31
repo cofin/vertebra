@@ -48,10 +48,9 @@ from vertebra._vertebra import (
     drive_native_batch,
     drive_rsgi_batch,
     init_transport,
-    sse_capture,
-    sse_captured,
 )
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.di import (
     CaptiveDependencyError,
     Dependency,

@@ -11,6 +11,8 @@ import pytest
 from tests._support.http import DummyMockModel
 from tests.async_helpers import wait_all_tasks_blocked
 from tests.unit.agent._sse import python_stream
+from vertebra._vertebra import TopicSubscription, init_transport
+from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.agent import (
     Agent,
     AgentChatController,
@@ -537,7 +539,6 @@ async def test_turn_stream_reconnect_replays_after_cursor_and_ends_at_terminal()
 
 async def test_turn_stream_on_hub_returns_marker_and_publishes_terminal_last(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under a native mount with the hub ready, the route returns a marker and the turn ends with a terminal op."""
-    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured
     from vertebra.framework.realtime import streams as sse_hub
 
     init_transport()
@@ -793,7 +794,6 @@ async def test_turns_async_cleans_up_turn_owner_on_enqueue_failure_and_supports_
 
 async def test_turns_async_hub_broker_verifies_shared_turn_owner_on_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Peer controller with HubStreamBroker and shared cache_store enforces turn_owner before attach."""
-    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture
     from vertebra.framework.realtime import streams as sse_hub
 
     init_transport()

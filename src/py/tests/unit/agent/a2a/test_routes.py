@@ -14,8 +14,9 @@ from google.protobuf.json_format import ParseDict
 from jwt.algorithms import ECAlgorithm
 
 from tests.unit.agent._sse import generator_stream
-from vertebra._vertebra import TestResponseSink as _ResponseSink
-from vertebra._vertebra import drive_native_batch, init_transport
+from vertebra._vertebra import TopicSubscription, drive_native_batch, init_transport
+from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
+from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.a2a.service import streaming, v03
@@ -1627,7 +1628,6 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On a native mount with the hub ready, v1.0 streams return a marker and each event is one hub publish."""
-    from vertebra._vertebra import TopicSubscription, init_transport, sse_capture, sse_captured
     from vertebra.agent.a2a.models import Artifact
 
     init_transport()
@@ -1680,8 +1680,6 @@ async def test_v1_streams_attach_to_the_hub_with_snapshot_prelude_and_rpc_envelo
 
 async def test_v1_hub_streams_never_leak_topics_on_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """A subscribe to a finished task opens no hub stream, and a failure after opening one closes it."""
-    from vertebra._vertebra import init_transport, sse_capture, sse_captured
-
     init_transport()
     sse_capture()
     monkeypatch.setattr(streaming, "hub_transport_ready", lambda: True)

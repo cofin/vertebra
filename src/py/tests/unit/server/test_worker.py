@@ -25,7 +25,7 @@ import pytest
 
 from tests._support.http import make_request
 from vertebra._vertebra import Request, Response, drive_native_batch, init_transport
-from vertebra._vertebra import TestResponseSink as _ResponseSink
+from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
 from vertebra.di import Provider
 from vertebra.framework.app import Vertebra
 from vertebra.framework.exceptions import HTTPException, NotFoundException

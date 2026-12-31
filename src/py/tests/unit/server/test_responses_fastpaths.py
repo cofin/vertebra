@@ -13,6 +13,7 @@ import pytest
 
 from vertebra import _vertebra as native
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
+from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
 from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import Vertebra
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
@@ -348,7 +349,7 @@ async def test_sync_streaming_iterable_with_async_before_send_invokes_on_direct_
 def test_response_ownership(size: int) -> None:
     body = b"x" * size
     mutable = bytearray(body)
-    with native.TestResponseSink() as sink:
+    with _ResponseSink() as sink:
         bodies: tuple[Buffer, ...] = (
             body,
             mutable,

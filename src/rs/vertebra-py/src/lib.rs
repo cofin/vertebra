@@ -158,7 +158,6 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;
-    m.add_class::<transport::TestResponseSink>()?;
     m.add_class::<response::RawJsonResponse>()?;
     m.add_class::<response::RawMsgPackResponse>()?;
     m.add_class::<request::RequestBatch>()?;
@@ -298,7 +297,27 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vector::register_vector_bindings(m)?;
     text::register(m)?;
     webtransport::register(m)?;
+    register_testing_submodule(m)?;
 
+    Ok(())
+}
+
+fn register_testing_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let testing = PyModule::new(py, "vertebra._vertebra._testing")?;
+    testing.setattr(
+        "__doc__",
+        "Internal native test and benchmark helpers for vertebra._vertebra.",
+    )?;
+    testing.add_class::<transport::TestResponseSink>()?;
+    sse::register_testing(&testing)?;
+    webtransport::register_testing(&testing)?;
+    // Attach via setattr rather than add_submodule so `_testing` stays out of `__all__`.
+    m.setattr("_testing", &testing)?;
+    m.setattr("__path__", pyo3::types::PyList::empty(py))?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("vertebra._vertebra._testing", &testing)?;
     Ok(())
 }
 
