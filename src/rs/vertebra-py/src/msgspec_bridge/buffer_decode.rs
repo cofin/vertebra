@@ -48,17 +48,36 @@ fn get_msgspec_decode_fn<'py>(
     }
 }
 
-/// Return a read-only `PyMemoryView`, snapshotting writable buffers (`bytearray` or mutable
-/// views) under `with_critical_section` into an immutable `PyBytes` copy.
+fn is_verified_immutable_exporter(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let owner;
+    let exporter = if obj.is_instance_of::<PyMemoryView>() {
+        owner = obj.getattr(intern!(py, "obj"))?;
+        &owner
+    } else {
+        obj
+    };
+    Ok(exporter.is_exact_instance_of::<PyBytes>()
+        || exporter.is_instance_of::<crate::request::Request>()
+        || exporter.is_instance_of::<crate::wsgi::input::WsgiInput>()
+        || crate::response::RawResponse::extract(exporter).is_some()
+        || exporter.is_exact_instance_of::<crate::vector::VectorView>())
+}
+
+/// Return a read-only buffer object (`PyBytes` or `PyMemoryView`), snapshotting writable
+/// or unverified exporters under `with_critical_section` into an immutable `PyBytes` copy.
 pub(super) fn snapshot_readonly_view<'py>(
     owner: &Bound<'py, PyAny>,
-) -> PyResult<(Bound<'py, PyMemoryView>, Option<Py<PyBytes>>)> {
+) -> PyResult<(Bound<'py, PyAny>, Option<Py<PyBytes>>)> {
     let py = owner.py();
-    if owner.is_exact_instance_of::<PyBytes>()
-        || owner.is_instance_of::<crate::request::Request>()
+    if owner.is_exact_instance_of::<PyBytes>() {
+        return Ok((owner.clone(), None));
+    }
+    if owner.is_instance_of::<crate::request::Request>()
         || owner.is_instance_of::<crate::wsgi::input::WsgiInput>()
+        || crate::response::RawResponse::extract(owner).is_some()
+        || owner.is_exact_instance_of::<crate::vector::VectorView>()
     {
-        return Ok((PyMemoryView::from(owner)?, None));
+        return Ok((PyMemoryView::from(owner)?.into_any(), None));
     }
     if owner.is_exact_instance_of::<PyByteArray>() {
         let copied = pyo3::sync::critical_section::with_critical_section(owner, || {
@@ -69,17 +88,18 @@ pub(super) fn snapshot_readonly_view<'py>(
                 PyBytes::new(py, ba.as_bytes())
             }
         });
-        let mv = PyMemoryView::from(copied.as_any())?;
-        return Ok((mv, Some(copied.unbind())));
+        return Ok((copied.clone().into_any(), Some(copied.unbind())));
     }
     let py_buf = PyBuffer::<u8>::get(owner)?;
-    if py_buf.readonly() {
-        return Ok((PyMemoryView::from(owner)?, None));
+    if py_buf.readonly() && is_verified_immutable_exporter(py, owner)? {
+        if owner.is_instance_of::<PyMemoryView>() {
+            return Ok((owner.clone(), None));
+        }
+        return Ok((PyMemoryView::from(owner)?.into_any(), None));
     }
     let bytes = crate::response::copy_pybuffer_to_vec(py, owner, &py_buf)?;
     let copied = PyBytes::new(py, &bytes);
-    let ro_mv = PyMemoryView::from(copied.as_any())?;
-    Ok((ro_mv, Some(copied.unbind())))
+    Ok((copied.clone().into_any(), Some(copied.unbind())))
 }
 
 /// Every view passed to Python must retain its exporter. A decoder can return
@@ -144,12 +164,14 @@ pub fn decode_pydantic_from_buffer<'py>(
     let validator = entry
         .get_or_init_pydantic_validate_json(py, validator_or_type)?
         .bind(py);
-    if owner.is_instance_of::<PyBytes>() || owner.is_instance_of::<PyByteArray>() {
+    if owner.is_exact_instance_of::<PyBytes>() {
         return validator.call1((owner,));
     }
     let (mv, snapshot) = snapshot_readonly_view(owner)?;
-    let safe_raw = snapshot.as_ref().map_or(raw, |s| s.bind(py).as_bytes());
-    decode_pydantic_with_entry(&entry, validator, safe_raw, || Ok(mv.into_any()))
+    if snapshot.is_some() {
+        return validator.call1((mv,));
+    }
+    decode_pydantic_with_entry(&entry, validator, raw, || Ok(mv))
 }
 
 /// Strip a 5-byte gRPC Length-Prefixed Message (LPM) header from `raw` without copying.
@@ -175,7 +197,7 @@ pub fn strip_grpc_lpm_header(raw: &[u8]) -> PyResult<(bool, &[u8], usize)> {
 
 /// Slice the exported body so a decoder retaining any frame pins its backing storage.
 pub(super) fn decode_grpc_payload<'py>(
-    body: &Bound<'py, PyMemoryView>,
+    body: &Bound<'py, PyAny>,
     start: usize,
     payload: &[u8],
     target_type: Option<&Bound<'py, PyAny>>,
@@ -183,6 +205,12 @@ pub(super) fn decode_grpc_payload<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let py = body.py();
     let view = || {
+        if start == 0
+            && let Ok(py_bytes) = body.cast_exact::<PyBytes>()
+            && py_bytes.as_bytes().len() == payload.len()
+        {
+            return Ok(body.clone());
+        }
         body.get_item(PySlice::new(
             py,
             start as isize,
@@ -226,13 +254,15 @@ pub fn decode_grpc_unary_from_buffer<'py>(
     let (body, snapshot) = snapshot_readonly_view(owner)?;
     let safe_raw = snapshot.as_ref().map_or(raw, |s| s.bind(py).as_bytes());
     let (_, payload, consumed) = strip_grpc_lpm_header(safe_raw)?;
-    decode_grpc_payload(
-        &body,
-        consumed - payload.len(),
-        payload,
-        target_type,
-        format,
-    )
+    let start = consumed - payload.len();
+    let sliceable = if (start == 0 && payload.len() == safe_raw.len())
+        || body.is_instance_of::<PyMemoryView>()
+    {
+        body
+    } else {
+        PyMemoryView::from(&body)?.into_any()
+    };
+    decode_grpc_payload(&sliceable, start, payload, target_type, format)
 }
 
 pub fn decode_grpc_frames_from_buffer<'py>(
@@ -247,6 +277,11 @@ pub fn decode_grpc_frames_from_buffer<'py>(
     if safe_raw.is_empty() {
         return Ok(PyList::empty(py));
     }
+    let sliceable = if body.is_instance_of::<PyMemoryView>() {
+        body
+    } else {
+        PyMemoryView::from(&body)?.into_any()
+    };
 
     let mut slices = Vec::with_capacity(4);
     let mut offset = 0usize;
@@ -287,7 +322,13 @@ pub fn decode_grpc_frames_from_buffer<'py>(
             return Err(PyErr::fetch(py));
         }
         for (i, range) in slices.into_iter().enumerate() {
-            match decode_grpc_payload(&body, range.start, &safe_raw[range], target_type, format) {
+            match decode_grpc_payload(
+                &sliceable,
+                range.start,
+                &safe_raw[range],
+                target_type,
+                format,
+            ) {
                 Ok(item) => {
                     ffi::PyList_SET_ITEM(out_list, i as ffi::Py_ssize_t, item.into_ptr());
                 }

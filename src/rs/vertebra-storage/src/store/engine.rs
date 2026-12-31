@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3Builder, S3CopyIfNotExists};
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
@@ -24,16 +24,16 @@ use url::Url;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
-use vertebra_core::util::percent_decode_strict;
+use vertebra_core::util::{percent_decode_strict, url_is_local_endpoint};
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
 
 use super::config::{
     BackendConfig, GcsKmsHttpConnector, GcsKmsKeyOverride, PutConditionalOptions, StoredObjectMeta,
     TlsProfileConnector, build_http_client_options, build_retry_config, build_store_attributes,
-    parse_azure_sas_query_pairs, parse_http_headers_from_options, parse_timeout_options,
-    resolve_s3_endpoint, validate_kms_key_name, validate_object_path, validate_optional_prefix,
-    validate_tls_profile_endpoint,
+    is_http_endpoint, parse_azure_sas_query_pairs, parse_http_headers_from_options,
+    parse_timeout_options, redact_url_for_error, resolve_s3_endpoint, validate_kms_key_name,
+    validate_object_path, validate_optional_prefix, validate_tls_profile_endpoint,
 };
 use super::digest::{DigestAccumulator, VerifyingStream, validate_expected_hex};
 use super::gcs_compose::{DEFAULT_GCS_BASE_URL, GcsComposeContext};
@@ -592,7 +592,7 @@ impl ObjectStoreEngine {
             return Self::new(BackendConfig::Memory);
         }
         let parsed = Url::parse(url_str)
-            .map_err(|e| StorageError::InvalidUrl(url_str.to_string(), e.to_string()))?;
+            .map_err(|e| StorageError::InvalidUrl(redact_url_for_error(url_str), e.to_string()))?;
         let opts = options.unwrap_or_default();
         if opts.contains_key("kms_key_name") && !matches!(parsed.scheme(), "gs" | "gcs") {
             return Err(StorageError::InvalidInput(format!(
@@ -613,14 +613,15 @@ impl ObjectStoreEngine {
             "file" | "local" => {
                 let file_url = if parsed.scheme() == "local" {
                     let rest = &url_str[parsed.scheme().len()..];
-                    Url::parse(&format!("file{rest}"))
-                        .map_err(|e| StorageError::InvalidUrl(url_str.to_string(), e.to_string()))?
+                    Url::parse(&format!("file{rest}")).map_err(|e| {
+                        StorageError::InvalidUrl(redact_url_for_error(url_str), e.to_string())
+                    })?
                 } else {
                     parsed
                 };
                 let path = file_url.to_file_path().map_err(|()| {
                     StorageError::InvalidUrl(
-                        url_str.to_string(),
+                        redact_url_for_error(url_str),
                         "cannot convert file:// URL to local path".to_string(),
                     )
                 })?;
@@ -751,15 +752,18 @@ impl ObjectStoreEngine {
                         ));
                     }
                 };
-                Self::new(BackendConfig::Oci {
-                    bucket,
+                let explicit_allow_http = opts.get("allow_http").is_some_and(|v| v == "true");
+                let store = OciObjectStore::new_with_allow_http(
                     namespace,
+                    bucket,
                     region,
-                    endpoint: opts.get("endpoint").cloned(),
+                    opts.get("endpoint").cloned(),
                     credentials,
+                    explicit_allow_http,
                     tls_profile,
                     timeouts,
-                })
+                )?;
+                Ok(Self::from_store(Arc::new(store), "oci", true, false))
             }
             "gs" | "gcs" => {
                 let bucket = parsed.host_str().unwrap_or_default().to_string();
@@ -820,7 +824,7 @@ impl ObjectStoreEngine {
                             .find(|seg| !seg.is_empty())
                             .ok_or_else(|| {
                                 StorageError::InvalidUrl(
-                                    url_str.to_string(),
+                                    redact_url_for_error(url_str),
                                     "adl:// URL must include a container as the first path segment"
                                         .to_string(),
                                 )
@@ -844,10 +848,16 @@ impl ObjectStoreEngine {
                     (raw_host.to_string(), None)
                 };
                 let endpoint = opts.get("endpoint").cloned();
-                let allow_http = opts.get("allow_http").is_some_and(|v| v == "true")
-                    || endpoint
-                        .as_deref()
-                        .is_some_and(|ep| ep.starts_with("http://"));
+                let explicit_allow_http = opts.get("allow_http").is_some_and(|v| v == "true");
+                let is_http = endpoint.as_deref().is_some_and(is_http_endpoint);
+                let allow_http = explicit_allow_http
+                    || (is_http && endpoint.as_deref().is_some_and(url_is_local_endpoint));
+                if is_http && !allow_http {
+                    return Err(StorageError::InvalidInput(format!(
+                        "cleartext http:// Azure endpoint `{}` requires allow_http='true'",
+                        redact_url_for_error(endpoint.as_deref().unwrap_or_default())
+                    )));
+                }
                 Self::new(BackendConfig::Azure {
                     container,
                     account: opts.get("account").cloned().or(host_account),
@@ -862,16 +872,26 @@ impl ObjectStoreEngine {
                     timeouts,
                 })
             }
-            "http" | "https" => Self::new(BackendConfig::Http {
-                url: url_str.to_string(),
-                allow_http: parsed.scheme() == "http"
-                    || opts.get("allow_http").is_some_and(|v| v == "true"),
-                headers: parse_http_headers_from_options(&opts)?,
-                tls_profile,
-                timeouts,
-            }),
+            "http" | "https" => {
+                let explicit_allow_http = opts.get("allow_http").is_some_and(|v| v == "true");
+                let allow_http = explicit_allow_http
+                    || (parsed.scheme() == "http" && url_is_local_endpoint(url_str));
+                if parsed.scheme() == "http" && !allow_http {
+                    return Err(StorageError::InvalidInput(format!(
+                        "cleartext http:// storage URL `{}` requires allow_http='true'",
+                        redact_url_for_error(url_str)
+                    )));
+                }
+                Self::new(BackendConfig::Http {
+                    url: url_str.to_string(),
+                    allow_http,
+                    headers: parse_http_headers_from_options(&opts)?,
+                    tls_profile,
+                    timeouts,
+                })
+            }
             other => Err(StorageError::InvalidUrl(
-                url_str.to_string(),
+                redact_url_for_error(url_str),
                 format!("unsupported storage URL scheme '{other}'"),
             )),
         }
@@ -1351,7 +1371,7 @@ impl ObjectStoreEngine {
             ));
         }
         let destinations: Vec<String> = pairs.iter().map(|pair| pair.1.clone()).collect();
-        let fresh: std::collections::HashSet<String> = futures::stream::iter(destinations)
+        let fresh: std::collections::HashSet<String> = futures_util::stream::iter(destinations)
             .map(|file_path| async move {
                 let existed = tokio::fs::try_exists(&file_path).await.unwrap_or(true);
                 (!existed).then_some(file_path)
@@ -1693,7 +1713,7 @@ impl ObjectStoreEngine {
             let mut chunk_failures = 0usize;
             let owned_chunk: Vec<StorePath> = chunk.to_vec();
             let locations_stream: BoxStream<'static, object_store::Result<StorePath>> =
-                futures::stream::iter(owned_chunk.into_iter().map(Ok)).boxed();
+                futures_util::stream::iter(owned_chunk.into_iter().map(Ok)).boxed();
             let mut results = self.inner.delete_stream(locations_stream);
             while let Some(res) = results.next().await {
                 match res {
@@ -2106,7 +2126,7 @@ impl ObjectStoreEngine {
         let failed_ref = &failed;
         let op_ref = &op;
         let mut outcomes: Vec<(usize, BatchOutcome)> =
-            futures::stream::iter(pairs.into_iter().enumerate())
+            futures_util::stream::iter(pairs.into_iter().enumerate())
                 .map(|(idx, (key, file_path))| async move {
                     if failed_ref.load(Ordering::Acquire) {
                         return (idx, (file_path, None));
@@ -2566,5 +2586,64 @@ mod tests {
         let r2 = ObjectStoreEngine::from_url("r2://my-bucket@my-acct-id/prefix", Some(&s3_opts))
             .expect("r2://bucket@account_id");
         assert_eq!(r2.scheme(), "r2");
+    }
+
+    #[test]
+    fn from_url_cleartext_http_policy_for_azure_and_oci() {
+        let mut az_opts = HashMap::from([
+            ("account".to_string(), "acct".to_string()),
+            (
+                "sas_token".to_string(),
+                "sv=2024-01-01&sig=test".to_string(),
+            ),
+            (
+                "endpoint".to_string(),
+                "  HTTP://remote.example.com/acct ".to_string(),
+            ),
+        ]);
+        let az_err = ObjectStoreEngine::from_url("az://lake", Some(&az_opts))
+            .err()
+            .expect("untrimmed uppercase HTTP Azure remote endpoint must require allow_http");
+        assert!(matches!(az_err, StorageError::InvalidInput(_)));
+
+        az_opts.insert("allow_http".to_string(), "true".to_string());
+        assert!(ObjectStoreEngine::from_url("az://lake", Some(&az_opts)).is_ok());
+
+        let az_local_opts = HashMap::from([
+            ("account".to_string(), "acct".to_string()),
+            (
+                "sas_token".to_string(),
+                "sv=2024-01-01&sig=test".to_string(),
+            ),
+            (
+                "endpoint".to_string(),
+                "  HTTP://127.0.0.1:4577/acct ".to_string(),
+            ),
+        ]);
+        assert!(ObjectStoreEngine::from_url("az://lake", Some(&az_local_opts)).is_ok());
+
+        let mut oci_opts = HashMap::from([(
+            "endpoint".to_string(),
+            "  HTTP://objectstorage.example.com ".to_string(),
+        )]);
+        let oci_err = ObjectStoreEngine::from_url("oci://models@mytenancy", Some(&oci_opts))
+            .err()
+            .expect("non-loopback HTTP OCI endpoint must require allow_http");
+        assert!(matches!(oci_err, StorageError::InvalidInput(_)));
+
+        oci_opts.insert("allow_http".to_string(), "true".to_string());
+        assert!(ObjectStoreEngine::from_url("oci://models@mytenancy", Some(&oci_opts)).is_ok());
+
+        oci_opts.insert("tls_profile".to_string(), "strict".to_string());
+        let oci_strict_err = ObjectStoreEngine::from_url("oci://models@mytenancy", Some(&oci_opts))
+            .err()
+            .expect("strict OCI must reject allow_http=true");
+        assert!(matches!(oci_strict_err, StorageError::InvalidInput(_)));
+
+        let oci_local_opts =
+            HashMap::from([("endpoint".to_string(), "http://127.0.0.1:9".to_string())]);
+        assert!(
+            ObjectStoreEngine::from_url("oci://models@mytenancy", Some(&oci_local_opts)).is_ok()
+        );
     }
 }

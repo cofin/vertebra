@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use futures::future::try_join_all;
+use futures_util::future::try_join_all;
 use google_cloud_longrunning::model::operation::Result as OperationResult;
 use google_cloud_spanner::batch::BatchDml;
 use google_cloud_spanner::channel_pool::StaticChannelPoolConfig;

@@ -29,7 +29,7 @@ mongodb = { version = "=3.11.0", default-features = false, features = ["rustls-t
 pyo3 = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
 uuid = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider", "arrow-shm"] }
@@ -39,7 +39,7 @@ pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

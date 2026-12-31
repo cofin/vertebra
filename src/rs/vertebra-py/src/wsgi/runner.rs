@@ -5,7 +5,7 @@ pub(crate) mod mount;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError};
+use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString, PyTraceback, PyTuple};
@@ -73,13 +73,15 @@ fn encode_wsgi_headers_into(
         extract_wsgi_header_component_bytes(py, k, |kb| {
             let is_cl = kb.eq_ignore_ascii_case(b"content-length");
             extract_wsgi_header_component_bytes(py, v, |vb| {
+                if !push_compact_pair(buf, kb, vb) {
+                    return Err(PyValueError::new_err("header exceeds compact wire limits"));
+                }
                 if is_cl {
                     *has_content_length = true;
                     *content_length = std::str::from_utf8(vb)
                         .ok()
                         .and_then(|s| s.trim().parse::<usize>().ok());
                 }
-                push_compact_pair(buf, kb, vb);
                 Ok(())
             })
         })
@@ -601,8 +603,9 @@ fn execute_wsgi_into_raw(
         }
         if is_file_path && !st.has_content_length {
             let len_str = body_buf.len().to_string();
-            push_compact_pair(&mut st.headers_raw, b"content-length", len_str.as_bytes());
-            st.has_content_length = true;
+            if push_compact_pair(&mut st.headers_raw, b"content-length", len_str.as_bytes()) {
+                st.has_content_length = true;
+            }
         }
         return Ok(WsgiRunOutcome::Unary(FlushedProtocolResponse {
             request_id,
@@ -913,7 +916,7 @@ pub(super) fn execute_single_wsgi_item(
     }
 }
 
-fn targets_to_wsgi_items(targets: BatchTargets) -> WsgiBatchItems {
+pub(crate) fn targets_to_wsgi_items(targets: BatchTargets) -> WsgiBatchItems {
     match targets {
         BatchTargets::Contiguous(snapshot) => {
             let len = snapshot.len();
@@ -982,7 +985,7 @@ pub fn drive_wsgi_batch(
         server_port,
         url_scheme,
     ));
-    global_wsgi_executor().dispatch_batch(py, app, items, server_config)
+    global_wsgi_executor(py).dispatch_batch(py, app, items, server_config)
 }
 
 #[cfg(test)]

@@ -247,6 +247,8 @@ impl BlockingLane {
     pub fn submit(self: &Arc<Self>, job: BlockingJob) {
         let mut should_spawn = false;
         let mut should_spawn_watchdog = false;
+        let mut should_notify_worker = false;
+        let mut should_notify_watchdog = false;
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.queue.push_back(job);
@@ -257,10 +259,8 @@ impl BlockingLane {
             }
             if st.parked > st.notified {
                 st.notified += 1;
-                self.cvar.notify_one();
-                return;
-            }
-            if st.threads < self.max_threads {
+                should_notify_worker = true;
+            } else if st.threads < self.max_threads {
                 st.threads += 1;
                 should_spawn = true;
             } else if self.burst_max_threads > self.max_threads
@@ -273,14 +273,18 @@ impl BlockingLane {
                     should_spawn_watchdog = true;
                 } else if !st.watchdog_armed {
                     st.watchdog_armed = true;
-                    self.watchdog_cvar.notify_one();
+                    should_notify_watchdog = true;
                 }
             }
         }
-        if should_spawn {
+        if should_notify_worker {
+            self.cvar.notify_one();
+        } else if should_spawn {
             self.spawn_worker();
         } else if should_spawn_watchdog {
             self.spawn_watchdog();
+        } else if should_notify_watchdog {
+            self.watchdog_cvar.notify_one();
         }
     }
 
@@ -288,8 +292,10 @@ impl BlockingLane {
     #[cfg(test)]
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.shutdown = true;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+        }
         self.cvar.notify_all();
         self.watchdog_cvar.notify_all();
     }

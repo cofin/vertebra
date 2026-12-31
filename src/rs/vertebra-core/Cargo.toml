@@ -22,13 +22,14 @@ matchit = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, default-features = false, features = ["sync"] }
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true, optional = true }
-futures = { workspace = true }
+futures = { workspace = true, optional = true }
 http = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 multer = { workspace = true, optional = true }
@@ -39,7 +40,6 @@ memchr = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webpki-root-certs = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
@@ -48,10 +48,10 @@ zstd = { workspace = true, optional = true }
 default = ["compression", "gcp-auth"]
 compression = ["dep:lz4_flex", "dep:zstd"]
 gcp-auth = ["dep:http-body-util", "dep:jsonwebtoken", "dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time"]
-multipart = ["dep:multer"]
+multipart = ["dep:multer", "dep:futures"]
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
 rustls-provider = ["dep:rustls"]
-tls-client = ["rustls-provider", "dep:rustls-pemfile", "dep:webpki-root-certs"]
+tls-client = ["rustls-provider", "dep:webpki-root-certs"]
 outbound-http = [
     "tls-client",
     "dep:reqwest",
@@ -84,7 +84,7 @@ rcgen = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "macros", "time", "sync"] }
 tokio-rustls = { workspace = true }
 
 [[bench]]

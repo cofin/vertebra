@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -98,6 +98,16 @@ impl FlushedProtocolResponse {
     }
 
     #[inline]
+    pub(crate) fn empty_500(request_id: u64) -> Self {
+        Self {
+            request_id,
+            status: 500,
+            headers_raw: Bytes::new(),
+            body: PreparedRawBody::Empty,
+        }
+    }
+
+    #[inline]
     pub(crate) fn from_response(resp: &Response, fallback_request_id: u64) -> Self {
         Self {
             request_id: if resp.request_id == 0 {
@@ -113,13 +123,7 @@ impl FlushedProtocolResponse {
 
     #[inline]
     pub(crate) fn submit_raw(self, py: Python<'_>) -> PyResult<()> {
-        ResponseSubmitter::submit_raw_inner(
-            py,
-            self.request_id,
-            self.status,
-            &self.headers_raw,
-            self.body.as_slice(py),
-        )
+        ResponseSubmitter::submit_flushed(py, self)
     }
 }
 
@@ -601,11 +605,13 @@ pub(super) fn prepare_native_flushed_response(
             .any(|(key, _)| key.eq_ignore_ascii_case(b"content-type"))
         {
             headers_raw.reserve_exact(3 + b"content-type".len() + response.media_type.len());
-            push_compact_pair(
+            if !push_compact_pair(
                 &mut headers_raw,
                 b"content-type",
                 response.media_type.as_bytes(),
-            );
+            ) {
+                return Err(PyValueError::new_err("header exceeds compact wire limits"));
+            }
         }
         return Ok(FlushedProtocolResponse {
             request_id,

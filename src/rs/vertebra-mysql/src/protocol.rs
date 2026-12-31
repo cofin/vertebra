@@ -259,13 +259,28 @@ pub fn compute_mysql_native_scramble_bytes(
 }
 
 /// Verifies a client's 20-byte `mysql_native_password` scramble against a known password and 20-byte nonce.
-pub fn verify_mysql_native_scramble(scramble: &[u8], password: &[u8], nonce: &[u8]) -> bool {
+#[cfg(test)]
+pub(crate) fn verify_mysql_native_scramble(scramble: &[u8], password: &[u8], nonce: &[u8]) -> bool {
     if scramble.len() != 20 || nonce.len() < 20 {
         return false;
     }
     match compute_mysql_native_scramble_bytes(password, nonce) {
-        Ok(expected) => expected == scramble,
+        Ok(expected) => vertebra_core::util::constant_time_eq(&expected, scramble),
         Err(_) => false,
+    }
+}
+
+struct ZeroizeBytes(Vec<u8>);
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: `byte` is a valid, aligned mutable reference to initialized `u8` storage.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -287,10 +302,10 @@ pub fn encrypt_caching_sha2_rsa(
     } else {
         nonce
     };
-    let mut plain = Vec::with_capacity(password.len() + 1);
-    plain.extend_from_slice(password);
-    plain.push(0);
-    for (idx, byte) in plain.iter_mut().enumerate() {
+    let mut plain = ZeroizeBytes(Vec::with_capacity(password.len() + 1));
+    plain.0.extend_from_slice(password);
+    plain.0.push(0);
+    for (idx, byte) in plain.0.iter_mut().enumerate() {
         *byte ^= nonce_slice[idx % nonce_slice.len()];
     }
 
@@ -298,7 +313,7 @@ pub fn encrypt_caching_sha2_rsa(
         MySQLError::connection(format!("Invalid MySQL server RSA public key PEM: {e}"))
     })?;
     pub_key
-        .oaep_encrypt::<Sha1>(&plain)
+        .oaep_encrypt::<Sha1>(&plain.0)
         .map_err(|e| MySQLError::connection(format!("RSA-OAEP-SHA1 encryption failed: {e}")))
 }
 

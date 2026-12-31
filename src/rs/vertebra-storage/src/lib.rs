@@ -10,8 +10,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use futures::StreamExt;
-use futures::stream::BoxStream;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{
@@ -391,11 +391,17 @@ async fn pull_next_from_stream(
     }
 }
 
+const PYBYTES_INLINE_COPY_THRESHOLD: usize = 64 * 1024;
+
 fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(storage_buf) = data.cast::<StorageBuffer>() {
         return Ok(storage_buf.borrow().data.clone());
     }
     if let Ok(py_bytes) = data.cast::<PyBytes>() {
+        let slice = py_bytes.as_bytes();
+        if slice.len() <= PYBYTES_INLINE_COPY_THRESHOLD {
+            return Ok(Bytes::copy_from_slice(slice));
+        }
         return Ok(Bytes::from_owner(PyBackedBytes::from(py_bytes.clone())));
     }
     let buf = PyBuffer::<u8>::get(data)?;
@@ -404,7 +410,7 @@ fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Byt
             "storage input buffer must be C-contiguous",
         ));
     }
-    let copied = buf.to_vec(py)?;
+    let copied = vertebra_core::py_buffer::copy_pybuffer_to_vec(py, data, &buf)?;
     drop(buf);
     Ok(Bytes::from(copied))
 }
@@ -1841,7 +1847,6 @@ fn sign_oci_cavage_headers(
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, blob_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
 fn sign_azure_sas_url(
-    py: Python<'_>,
     account: &str,
     container: &str,
     access_key: &str,
@@ -1858,7 +1863,7 @@ fn sign_azure_sas_url(
         access_key_b64: access_key.to_string(),
         endpoint,
     };
-    py.detach(|| cfg.sign_sas_url(method, blob_path, expires_in_secs, timestamp))
+    cfg.sign_sas_url(method, blob_path, expires_in_secs, timestamp)
         .map_err(PyErr::from)
 }
 
@@ -1894,7 +1899,6 @@ fn verify_gcs_v4_url(
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, signed_url, timestamp=None, endpoint=None))]
 fn verify_azure_sas_url(
-    py: Python<'_>,
     account: &str,
     container: &str,
     access_key: &str,
@@ -1910,14 +1914,12 @@ fn verify_azure_sas_url(
         access_key_b64: access_key.to_string(),
         endpoint,
     };
-    py.detach(|| crate::signing::verify_azure_sas_url(&cfg, method, signed_url, now_ts))
-        .map_err(PyErr::from)
+    crate::signing::verify_azure_sas_url(&cfg, method, signed_url, now_ts).map_err(PyErr::from)
 }
 
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, signed_url, object_path=None, expires_at=None, timestamp=None, endpoint=None))]
 fn verify_oci_par_url(
-    py: Python<'_>,
     bucket: &str,
     namespace: &str,
     region: &str,
@@ -1936,17 +1938,15 @@ fn verify_oci_par_url(
         par_token: par_token.to_string(),
         endpoint,
     };
-    py.detach(|| {
-        let resolved_key = match object_path {
-            Some(key) => key.to_string(),
-            None => match extract_oci_par_object_key(signed_url, &cfg)? {
-                Some(extracted) => extracted,
-                None => return Ok(false),
-            },
-        };
-        crate::oci::verify_oci_par_url(signed_url, &cfg, &resolved_key, expires_at, now_ts)
-    })
-    .map_err(PyErr::from)
+    let resolved_key = match object_path {
+        Some(key) => key.to_string(),
+        None => match extract_oci_par_object_key(signed_url, &cfg).map_err(PyErr::from)? {
+            Some(extracted) => extracted,
+            None => return Ok(false),
+        },
+    };
+    crate::oci::verify_oci_par_url(signed_url, &cfg, &resolved_key, expires_at, now_ts)
+        .map_err(PyErr::from)
 }
 
 #[pyfunction]
@@ -1957,7 +1957,7 @@ fn chunk_r2_uniform_parts(
     part_size: usize,
 ) -> PyResult<Vec<StorageBuffer>> {
     let payload = extract_buffer_bytes(py, data)?;
-    let parts = py.detach(|| chunk_uniform_parts(payload, part_size));
+    let parts = chunk_uniform_parts(payload, part_size);
     Ok(parts
         .into_iter()
         .map(|d| StorageBuffer { data: d })
@@ -2046,7 +2046,6 @@ fn sign_gcs_v4_iam_url_async(
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, object_path, expires_in_secs=3600, endpoint=None))]
 fn sign_oci_par_url(
-    py: Python<'_>,
     bucket: &str,
     namespace: &str,
     region: &str,
@@ -2062,14 +2061,12 @@ fn sign_oci_par_url(
         par_token: par_token.to_string(),
         endpoint,
     };
-    py.detach(|| build_oci_par_url(&cfg, object_path, expires_in_secs))
-        .map_err(PyErr::from)
+    build_oci_par_url(&cfg, object_path, expires_in_secs).map_err(PyErr::from)
 }
 
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, kms_key_name=None))]
 fn build_gcs_v4_canonical_request(
-    py: Python<'_>,
     bucket: &str,
     service_account_email: &str,
     method: &str,
@@ -2080,20 +2077,17 @@ fn build_gcs_v4_canonical_request(
     kms_key_name: Option<&str>,
 ) -> PyResult<(String, String, String, String)> {
     let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
-    let req = py
-        .detach(|| {
-            crate::signing::build_gcs_v4_canonical_request_with_headers(
-                bucket,
-                service_account_email,
-                method,
-                object_path,
-                expires_in_secs,
-                now_unix,
-                endpoint,
-                kms_key_name,
-            )
-        })
-        .map_err(PyErr::from)?;
+    let req = crate::signing::build_gcs_v4_canonical_request_with_headers(
+        bucket,
+        service_account_email,
+        method,
+        object_path,
+        expires_in_secs,
+        now_unix,
+        endpoint,
+        kms_key_name,
+    )
+    .map_err(PyErr::from)?;
     Ok((
         req.canonical_uri,
         req.canonical_querystring,
@@ -2105,7 +2099,6 @@ fn build_gcs_v4_canonical_request(
 #[pyfunction]
 #[pyo3(signature = (canonical_uri, canonical_querystring, signature_hex, endpoint=None))]
 fn assemble_gcs_iam_v4_url(
-    py: Python<'_>,
     canonical_uri: &str,
     canonical_querystring: &str,
     signature_hex: &str,
@@ -2127,8 +2120,7 @@ fn assemble_gcs_iam_v4_url(
         string_to_sign: String::new(),
         base_url,
     };
-    py.detach(|| crate::signing::assemble_gcs_iam_v4_url(&canonical, signature_hex))
-        .map_err(PyErr::from)
+    crate::signing::assemble_gcs_iam_v4_url(&canonical, signature_hex).map_err(PyErr::from)
 }
 
 #[pymodule(name = "_native", gil_used = false)]
@@ -2177,7 +2169,7 @@ mod tests {
 
     use async_trait::async_trait;
     use bytes::Bytes;
-    use futures::stream::BoxStream;
+    use futures_util::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path as StorePath;
     use object_store::{

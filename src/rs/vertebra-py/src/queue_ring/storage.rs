@@ -174,6 +174,14 @@ pub(super) fn validate_record_key(task_id: &str) -> PyResult<&[u8]> {
 pub(super) struct ShmMutex<'a>(pub(super) &'a AtomicU32);
 
 impl<'a> ShmMutex<'a> {
+    #[inline]
+    pub(super) fn try_lock(&self) -> Option<ShmMutexGuard<'a>> {
+        self.0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| ShmMutexGuard(self.0))
+    }
+
     pub(super) fn lock(&self) -> ShmMutexGuard<'a> {
         if self
             .0

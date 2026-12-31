@@ -1,4 +1,3 @@
-use std::io::BufReader;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -42,13 +41,10 @@ fn generate_ca_and_leaf(san_names: &[&str]) -> CertBundle {
 fn make_tls_acceptor(server_cert_pem: &[u8], server_key_pem: &[u8]) -> TlsAcceptor {
     install_rustls_provider();
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("server certs");
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
-            .expect("server key read")
-            .expect("server key present");
+        vertebra_core::tls::parse_pem_certs(server_cert_pem).expect("server certs");
+    let key: PrivateKeyDer<'static> = vertebra_core::tls::parse_pem_private_key(server_key_pem)
+        .expect("server key read")
+        .expect("server key present");
     let cfg = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -68,9 +64,7 @@ fn make_mtls_acceptor(
     install_rustls_provider();
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(client_ca_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("client ca");
+        vertebra_core::tls::parse_pem_certs(client_ca_pem).expect("client ca");
     roots.add_parsable_certificates(ca_certs);
     let client_verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
@@ -80,13 +74,10 @@ fn make_mtls_acceptor(
     .expect("client verifier");
 
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("server certs");
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
-            .expect("server key read")
-            .expect("server key present");
+        vertebra_core::tls::parse_pem_certs(server_cert_pem).expect("server certs");
+    let key: PrivateKeyDer<'static> = vertebra_core::tls::parse_pem_private_key(server_key_pem)
+        .expect("server key read")
+        .expect("server key present");
     let cfg = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -586,13 +577,10 @@ fn make_tls_acceptor_for_versions_and_kx_groups(
     kx_groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
 ) -> TlsAcceptor {
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(server_cert_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("server certs");
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut BufReader::new(server_key_pem))
-            .expect("server key read")
-            .expect("server key present");
+        vertebra_core::tls::parse_pem_certs(server_cert_pem).expect("server certs");
+    let key: PrivateKeyDer<'static> = vertebra_core::tls::parse_pem_private_key(server_key_pem)
+        .expect("server key read")
+        .expect("server key present");
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     if let Some(groups) = kx_groups {
         provider.kx_groups = groups;
@@ -779,9 +767,7 @@ async fn scram_plus_over_tls_verify_full_and_ed25519_prefer_vs_require() {
 
     let bundle = generate_ca_and_leaf(&["127.0.0.1"]);
     let leaf_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(bundle.server_cert_pem.as_slice()))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(&bundle.server_cert_pem).unwrap();
     let expected_cbind = tls_server_end_point(leaf_certs[0].as_ref()).unwrap();
     let salt = b"0123456789abcdef";
 

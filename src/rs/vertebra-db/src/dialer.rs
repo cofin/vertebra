@@ -1482,10 +1482,7 @@ mod tests {
     fn test_aws_rds_root_ca_pem_loads_cleanly_into_rustls_root_store() {
         let pem = aws_rds_root_ca_pem();
         assert!(pem.contains("-----BEGIN CERTIFICATE-----"));
-        let mut reader = std::io::BufReader::new(pem.as_bytes());
-        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let certs = vertebra_core::tls::parse_pem_certs(pem.as_bytes()).unwrap();
         assert!(certs.len() >= 3);
         assert_eq!(certs.len(), 114);
 

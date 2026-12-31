@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, Response, StatusCode};
+use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::Full;
 use vertebra_core::util::constant_time_eq;
 
@@ -64,6 +64,7 @@ impl ProfileEndpoint {
     /// Match, authorize, and classify `/debug/pprof/*` requests before sampling.
     pub fn preflight(
         &self,
+        method: &Method,
         uri_str: &str,
         headers: &HeaderMap,
     ) -> Option<Result<ProfileKind, Response<Full<Bytes>>>> {
@@ -74,7 +75,8 @@ impl ProfileEndpoint {
             Some((p, q)) => (p, Some(q)),
             None => (uri_str, None),
         };
-        let is_heap = match path {
+        let norm_path = vertebra_core::router::collapse_repeated_slashes(path);
+        let is_heap = match norm_path.as_ref() {
             "/debug/pprof/profile" => false,
             "/debug/pprof/heap" => true,
             _ => return None,
@@ -84,6 +86,15 @@ impl ProfileEndpoint {
                 StatusCode::UNAUTHORIZED,
                 b"{\"error\":\"unauthorized\"}",
                 Some("Bearer realm=\"vertebra-pprof\""),
+                None,
+            )));
+        }
+        if *method != Method::GET {
+            return Some(Err(json_error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                b"{\"error\":\"method_not_allowed\"}",
+                None,
+                Some("GET"),
             )));
         }
         if is_heap {
@@ -100,7 +111,7 @@ impl ProfileEndpoint {
         uri_str: &str,
         headers: &HeaderMap,
     ) -> Option<Response<Full<Bytes>>> {
-        let kind = match self.preflight(uri_str, headers)? {
+        let kind = match self.preflight(&Method::GET, uri_str, headers)? {
             Ok(kind) => kind,
             Err(resp) => return Some(resp),
         };
@@ -115,6 +126,7 @@ fn json_error_response(
     status: StatusCode,
     body: &'static [u8],
     www_authenticate: Option<&'static str>,
+    allow: Option<&'static str>,
 ) -> Response<Full<Bytes>> {
     let mut builder = Response::builder()
         .status(status)
@@ -122,6 +134,9 @@ fn json_error_response(
         .header("cache-control", "no-store");
     if let Some(auth_header) = www_authenticate {
         builder = builder.header("www-authenticate", auth_header);
+    }
+    if let Some(allow_header) = allow {
+        builder = builder.header("allow", allow_header);
     }
     builder
         .body(Full::new(Bytes::from_static(body)))
@@ -283,6 +298,7 @@ pub(crate) fn heap_json_response(payload: &serde_json::Value) -> Response<Full<B
             StatusCode::INTERNAL_SERVER_ERROR,
             b"{\"error\":\"heap profile serialization failed\"}",
             None,
+            None,
         );
     };
     Response::builder()
@@ -301,6 +317,7 @@ pub(crate) async fn handle_heap_profile_async() -> Response<Full<Bytes>> {
             StatusCode::INTERNAL_SERVER_ERROR,
             b"{\"error\":\"heap profile capture failed\"}",
             None,
+            None,
         ),
     }
 }
@@ -311,7 +328,14 @@ pub(crate) async fn handle_cpu_profile_async(_duration: Duration) -> Response<Fu
         StatusCode::NOT_FOUND,
         b"{\"error\":\"profiling feature disabled\"}",
         None,
+        None,
     )
+}
+
+#[cfg(all(unix, feature = "profiling"))]
+enum CpuProfileError {
+    Busy,
+    Failed,
 }
 
 #[cfg(all(unix, feature = "profiling"))]
@@ -324,23 +348,32 @@ pub(crate) async fn handle_cpu_profile_async(duration: Duration) -> Response<Ful
             .header("cache-control", "no-store")
             .body(Full::new(Bytes::from(bytes)))
             .expect("build pprof 200 response"),
-        Ok(Err(_)) | Err(_) => json_error_response(
+        Ok(Err(CpuProfileError::Busy)) => json_error_response(
+            StatusCode::CONFLICT,
+            b"{\"error\":\"profile_already_in_progress\"}",
+            None,
+            None,
+        ),
+        Ok(Err(CpuProfileError::Failed)) | Err(_) => json_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             b"{\"error\":\"cpu profile capture failed\"}",
+            None,
             None,
         ),
     }
 }
 
 #[cfg(all(unix, feature = "profiling"))]
-fn collect_cpu_profile(duration: Duration) -> Result<Vec<u8>, String> {
+fn collect_cpu_profile(duration: Duration) -> Result<Vec<u8>, CpuProfileError> {
     use pprof::protos::Message;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, TryLockError};
 
     static PROFILE_LOCK: Mutex<()> = Mutex::new(());
-    let _lock = PROFILE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = match PROFILE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err(CpuProfileError::Busy),
+    };
 
     let builder = pprof::ProfilerGuardBuilder::default().frequency(99);
     #[cfg(any(
@@ -351,14 +384,17 @@ fn collect_cpu_profile(duration: Duration) -> Result<Vec<u8>, String> {
     ))]
     let builder = builder.blocklist(&["libc", "libgcc", "pthread", "vdso"]);
 
-    let guard = builder.build().map_err(|e| e.to_string())?;
+    let guard = builder.build().map_err(|_| CpuProfileError::Failed)?;
     std::thread::sleep(duration);
-    let report = guard.report().build().map_err(|e| e.to_string())?;
-    let profile = report.pprof().map_err(|e| e.to_string())?;
+    let report = guard
+        .report()
+        .build()
+        .map_err(|_| CpuProfileError::Failed)?;
+    let profile = report.pprof().map_err(|_| CpuProfileError::Failed)?;
     let mut encoded = Vec::new();
     profile
         .write_to_vec(&mut encoded)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| CpuProfileError::Failed)?;
     Ok(encoded)
 }
 
@@ -451,17 +487,33 @@ mod tests {
         let headers = auth_headers("secret-token");
         assert_eq!(
             endpoint
-                .preflight("/debug/pprof/heap", &headers)
+                .preflight(&Method::GET, "/debug/pprof/heap", &headers)
                 .expect("heap matched")
                 .expect("heap authorized"),
             ProfileKind::Heap
         );
         assert_eq!(
             endpoint
-                .preflight("/debug/pprof/profile?duration_ms=75", &headers)
+                .preflight(
+                    &Method::GET,
+                    "/debug/pprof/profile?duration_ms=75",
+                    &headers
+                )
                 .expect("cpu matched")
                 .expect("cpu authorized"),
             ProfileKind::Cpu(Duration::from_millis(75))
+        );
+        let method_err = endpoint
+            .preflight(&Method::POST, "/debug/pprof/profile", &headers)
+            .expect("matched")
+            .expect_err("POST must be rejected");
+        assert_eq!(method_err.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            method_err
+                .headers()
+                .get("allow")
+                .and_then(|v| v.to_str().ok()),
+            Some("GET")
         );
     }
 

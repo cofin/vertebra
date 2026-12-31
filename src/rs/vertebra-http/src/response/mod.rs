@@ -9,6 +9,7 @@ mod ws_upgrade;
 mod zpages;
 
 pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stream_body};
+pub(crate) use encode::etag_matches_if_none_match;
 pub use encode::{
     McpObservabilityHeaders, build_response, encode_header_map_compact, encode_response_headers,
     extract_mcp_observability_headers,
@@ -27,7 +28,8 @@ use crate::ws_mount::is_h2_websocket_connect_parts;
 use bytes::Bytes;
 use encode::{
     build_response_with_offloads, capture_request_log_state, collect_request_body, emit_access_log,
-    has_multipart_content_type, validate_multipart_request, validate_non_multipart_body,
+    has_multipart_content_type, validate_content_type_headers, validate_empty_body_headers,
+    validate_multipart_request, validate_non_multipart_body,
 };
 use http::header::HeaderName;
 use http::uri::PathAndQuery;
@@ -91,10 +93,16 @@ async fn handle_with_peer_inner(
     peer_identity: Option<Arc<ClientIdentity>>,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
-    if state.config.dev_mode && state.hmr.handles_path(req.uri().path()) {
-        let hmr_resp = hmr::handle(req, state).await;
-        let (parts, body) = hmr_resp.into_parts();
-        return Ok(Response::from_parts(parts, Either::Left(body)));
+    if state.config.dev_mode {
+        let is_hmr = {
+            let norm = vertebra_core::router::collapse_repeated_slashes(req.uri().path());
+            state.hmr.handles_path(norm.as_ref())
+        };
+        if is_hmr {
+            let hmr_resp = hmr::handle(req, state).await;
+            let (parts, body) = hmr_resp.into_parts();
+            return Ok(Response::from_parts(parts, Either::Left(body)));
+        }
     }
     let on_upgrade = (req.headers().contains_key(header::UPGRADE)
         || is_h2_websocket_connect_parts(
@@ -141,6 +149,17 @@ pub async fn handle_buffered_with_peer(
     peer: SocketAddr,
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
+    handle_buffered_with_peer_identity(req, peer, None, state).await
+}
+
+/// Shared ingress request handler for protocols supplying pre-buffered request bodies with an
+/// explicit peer address and optional verified mTLS client identity (HTTP/3 QUIC).
+pub async fn handle_buffered_with_peer_identity(
+    req: Request<Bytes>,
+    peer: SocketAddr,
+    peer_identity: Option<Arc<ClientIdentity>>,
+    state: Arc<ServerState>,
+) -> Result<HttpResponse, Infallible> {
     let (parts, body) = req.into_parts();
     dispatch_request(
         parts,
@@ -149,7 +168,7 @@ pub async fn handle_buffered_with_peer(
         peer,
         None,
         true,
-        None,
+        peer_identity,
         state,
     )
     .await
@@ -212,6 +231,7 @@ async fn dispatch_request(
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
     let inbound_host_valid = has_valid_inbound_host(&parts.headers, parts.uri.authority());
+    let had_forwarded_header = crate::zpages::has_forwarded_header(&parts.headers);
     if inbound_host_valid {
         let outcome = crate::tls::apply_ingress_proxy_headers(
             &mut parts.headers,
@@ -229,7 +249,8 @@ async fn dispatch_request(
     }
 
     let log_capture = state.access_logger.as_ref().and_then(|logger| {
-        if logger.is_path_excluded(parts.uri.path()) {
+        let norm_path = vertebra_core::router::collapse_repeated_slashes(parts.uri.path());
+        if logger.is_path_excluded(norm_path.as_ref()) {
             return None;
         }
         Some(capture_request_log_state(logger, &parts, peer_addr, secure))
@@ -250,6 +271,7 @@ async fn dispatch_request(
             peer_addr,
             collector_shard,
             secure,
+            had_forwarded_header,
             &state,
         )
         .await
@@ -309,7 +331,12 @@ async fn dispatch_routed_request(
     state: &ServerState,
 ) -> HttpResponse {
     let body_bytes = match body {
-        RequestBodySource::Incoming(inc) if inc.size_hint().exact() == Some(0) => Bytes::new(),
+        RequestBodySource::Incoming(inc) if inc.size_hint().exact() == Some(0) => {
+            if let Some(resp) = validate_empty_body_headers(&parts.headers) {
+                return resp;
+            }
+            Bytes::new()
+        }
         other => match collect_request_body(other, &mut parts.headers, state).await {
             Ok(bytes) => bytes,
             Err(resp) => return resp,
@@ -372,7 +399,11 @@ async fn dispatch_routed_request(
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
     let req_path = state.compression.as_ref().map(|_| {
         let path = parts.uri.path();
-        if path.is_empty() { "/" } else { path }
+        if path.is_empty() {
+            std::borrow::Cow::Borrowed("/")
+        } else {
+            vertebra_core::router::collapse_repeated_slashes(path)
+        }
     });
 
     let peer_addr = routed.peer_addr;
@@ -402,15 +433,18 @@ async fn dispatch_routed_request(
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down");
     }
     let hyper_resp = match reply_rx.await {
-        Ok(resp) => build_response_with_offloads(
-            resp,
-            is_head,
-            state.cors.as_ref(),
-            cors_origin.as_ref(),
-            state.compression.as_ref(),
-            req_path,
-            accept_encoding.as_ref(),
-        ),
+        Ok(resp) => {
+            build_response_with_offloads(
+                resp,
+                is_head,
+                state.cors.as_ref(),
+                cors_origin.as_ref(),
+                state.compression.as_ref(),
+                req_path.as_deref(),
+                accept_encoding.as_ref(),
+            )
+            .await
+        }
         Err(_) => {
             warn!(
                 handler_id = routed.handler_id,
@@ -429,6 +463,10 @@ async fn dispatch_routed_request(
     hyper_resp
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal ingress dispatch forwards per-request flags without heap allocation"
+)]
 async fn dispatch_request_inner(
     parts: &mut http::request::Parts,
     body: RequestBodySource,
@@ -436,12 +474,14 @@ async fn dispatch_request_inner(
     peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
+    had_forwarded_header: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
     if let Some(ref jwks) = state.jwks {
         jwks.strip_identity_headers(&mut parts.headers);
     }
-    let req_path = parts.uri.path();
+    let norm_path_cow = vertebra_core::router::collapse_repeated_slashes(parts.uri.path());
+    let req_path = norm_path_cow.as_ref();
     if let Some(ref allowed_hosts) = state.allowed_hosts {
         let raw_host = match parts.headers.get(header::HOST) {
             Some(v) => v.to_str().ok(),
@@ -498,13 +538,13 @@ async fn dispatch_request_inner(
     {
         return resp;
     }
-    if let Some(decision) = try_preflight_zpages(parts, state) {
+    if let Some(decision) = try_preflight_zpages(parts, had_forwarded_header, state) {
         return match decision {
             Ok(zreq) => Box::pin(handle_zpages_request(zreq, state)).await,
             Err(resp) => resp,
         };
     }
-    match try_intercept_discovery(parts, state) {
+    match try_intercept_discovery(parts, req_path, state) {
         DiscoveryOutcome::Served(disc) => {
             let mut resp = Response::new(full_body(disc.body));
             *resp.status_mut() = disc.status;
@@ -512,14 +552,18 @@ async fn dispatch_request_inner(
             return resp;
         }
         DiscoveryOutcome::FallbackToWorker => {
+            if let Some(resp) = validate_content_type_headers(&parts.headers) {
+                return resp;
+            }
             let permit = if let Some(controller) = bp {
                 match controller.try_acquire_for_path(req_path).await {
                     Ok(permit) => Some(permit),
-                    Err(reason) => return rejection_response(reason),
+                    Err(reason) => return rejection_response(reason, bp),
                 }
             } else {
                 None
             };
+            drop(norm_path_cow);
             let routed = RoutedMeta {
                 handler_id: DISCOVERY_HANDLER_ID,
                 path_params: Bytes::new(),
@@ -538,7 +582,7 @@ async fn dispatch_request_inner(
     }
     if needs_upgrade_interceptor(parts, req_path, state)
         && let Some(mut resp) = Box::pin(try_intercept_upgrade(
-            parts, on_upgrade, peer_addr, secure, bp, state,
+            parts, req_path, on_upgrade, peer_addr, secure, bp, state,
         ))
         .await
     {
@@ -567,10 +611,14 @@ async fn dispatch_request_inner(
         return resp;
     }
 
+    if let Some(resp) = validate_content_type_headers(&parts.headers) {
+        return resp;
+    }
+
     let permit = if let Some(controller) = bp {
         match controller.try_acquire_for_path(req_path).await {
             Ok(permit) => Some(permit),
-            Err(reason) => return rejection_response(reason),
+            Err(reason) => return rejection_response(reason, bp),
         }
     } else {
         None
@@ -592,8 +640,9 @@ async fn dispatch_request_inner(
         }
         RouteResolution::MethodNotAllowed(allowed) => return method_not_allowed_response(&allowed),
     };
-    let is_mcp = req_path.starts_with("/mcp");
+    let is_mcp = req_path == "/mcp" || req_path.starts_with("/mcp/");
     debug!(handler_id, method = %parts.method, path = req_path, "routed request");
+    drop(norm_path_cow);
 
     let routed = RoutedMeta {
         handler_id,

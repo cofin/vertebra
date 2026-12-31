@@ -55,7 +55,8 @@ fn seconds(name: &str, value: f64) -> PyResult<Duration> {
             "{name} must be a positive finite number"
         )));
     }
-    Ok(Duration::from_secs_f64(value))
+    Duration::try_from_secs_f64(value)
+        .map_err(|_| PyValueError::new_err(format!("{name} is out of range for a duration")))
 }
 
 fn optional_seconds(name: &str, value: Option<f64>) -> PyResult<Option<Duration>> {
@@ -97,11 +98,13 @@ fn extract_body(py: Python<'_>, body: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
     let Some(body) = body.filter(|b| !b.is_none()) else {
         return Ok(None);
     };
-    if let Ok(bytes) = body.cast::<PyBytes>() {
-        return Ok(Some(Bytes::copy_from_slice(bytes.as_bytes())));
+    if let Ok(bytes) = body.cast_exact::<PyBytes>() {
+        return Ok(Some(crate::transport::extract_pybytes_into_bytes(bytes)));
     }
     let buffer = PyBuffer::<u8>::get(body)?;
-    Ok(Some(Bytes::from(buffer.to_vec(py)?)))
+    Ok(Some(Bytes::from(crate::response::copy_pybuffer_to_vec(
+        py, body, &buffer,
+    )?)))
 }
 
 fn parse_method(method: &str) -> PyResult<http::Method> {
@@ -534,7 +537,11 @@ impl PyHttpResponseStream {
                         return Ok(std::mem::take(&mut *body));
                     }
                     for chunk in chunks {
-                        if body.len() + chunk.len() > shared.max_response_bytes {
+                        if body
+                            .len()
+                            .checked_add(chunk.len())
+                            .is_none_or(|total| total > shared.max_response_bytes)
+                        {
                             return Err(OutboundError::TooLarge {
                                 limit: shared.max_response_bytes,
                             });

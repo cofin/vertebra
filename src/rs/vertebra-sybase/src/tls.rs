@@ -72,13 +72,14 @@ pub fn build_rustls_client_config(
         }
     };
 
-    let client_config = match config.tls_mode {
-        SybaseTlsMode::Disable => return Ok(None),
-        SybaseTlsMode::VerifyFull => {
+    let has_ca_pem = config.ca_pem.as_deref().is_some_and(|pem| !pem.is_empty());
+    let client_config = match (config.tls_mode, has_ca_pem) {
+        (SybaseTlsMode::Disable, _) => return Ok(None),
+        (SybaseTlsMode::VerifyFull, _) => {
             let roots = load_root_store(config.ca_pem.as_deref())?;
             apply_client_identity(builder.with_root_certificates(roots), client_identity)?
         }
-        SybaseTlsMode::VerifyCa => {
+        (SybaseTlsMode::VerifyCa, _) | (SybaseTlsMode::Require, true) => {
             let roots = Arc::new(load_root_store(config.ca_pem.as_deref())?);
             let inner = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
                 .build()
@@ -93,7 +94,7 @@ pub fn build_rustls_client_config(
                 client_identity,
             )?
         }
-        SybaseTlsMode::Prefer | SybaseTlsMode::Require => {
+        (SybaseTlsMode::Prefer, _) | (SybaseTlsMode::Require, false) => {
             let verifier = Arc::new(EncryptOnlyVerifier { provider });
             apply_client_identity(
                 builder

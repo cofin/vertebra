@@ -55,6 +55,7 @@ fn apply_cors_if_present(
 fn static_asset_response(
     asset: StaticAssetResponse,
     request: &http::request::Parts,
+    req_path: &str,
     mount: Option<&StaticAssetMount>,
     is_frontend: bool,
     state: &ServerState,
@@ -74,7 +75,7 @@ fn static_asset_response(
     apply_cors_if_present(state, &request.headers, &mut parts.headers);
     if is_frontend {
         state.config.cross_origin_isolation.apply(
-            request.uri.path(),
+            req_path,
             asset.mime,
             &request.headers,
             parts.status,
@@ -85,7 +86,7 @@ fn static_asset_response(
         _ if request.method == Method::HEAD => full_body(Bytes::new()),
         AssetBody::Empty => full_body(Bytes::new()),
         AssetBody::Bytes(bytes) => full_body(bytes),
-        AssetBody::File { path, start, len } => stream_file(path, start, len),
+        AssetBody::File { file, start, len } => stream_file(file, start, len),
     };
     Response::from_parts(parts, body)
 }
@@ -380,7 +381,7 @@ pub(super) async fn try_intercept_pprof(
         .map_or(req_path, PathAndQuery::as_str);
     let kind = match state
         .profile_endpoint
-        .preflight(pprof_uri, &parts.headers)?
+        .preflight(&parts.method, pprof_uri, &parts.headers)?
     {
         Ok(kind) => kind,
         Err(resp) => return Some(resp.map(Either::Left)),
@@ -397,23 +398,27 @@ pub(super) async fn try_intercept_pprof(
 
 pub(super) fn try_preflight_zpages(
     parts: &http::request::Parts,
+    had_forwarded_header: bool,
     state: &ServerState,
 ) -> Option<Result<ZPagesRequest, HttpResponse>> {
     if !state.zpages_endpoint.is_enabled() {
         return None;
     }
-    let decision = state
-        .zpages_endpoint
-        .preflight(&parts.method, &parts.uri, &parts.headers)?;
+    let decision = state.zpages_endpoint.preflight_with_forwarded(
+        &parts.method,
+        &parts.uri,
+        &parts.headers,
+        had_forwarded_header,
+    )?;
     Some(decision.map_err(|resp| resp.map(Either::Left)))
 }
 
 pub(super) fn try_intercept_discovery(
     parts: &http::request::Parts,
+    req_path: &str,
     state: &ServerState,
 ) -> DiscoveryOutcome {
-    let path = parts.uri.path();
-    if !state.discovery_cache.may_serve(path)
+    if !state.discovery_cache.may_serve(req_path)
         || !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
     {
         return DiscoveryOutcome::Miss;
@@ -424,7 +429,7 @@ pub(super) fn try_intercept_discovery(
         .and_then(|v| v.to_str().ok());
     state
         .discovery_cache
-        .resolve_outcome(&parts.method, path, if_none_match)
+        .resolve_outcome(&parts.method, req_path, if_none_match)
 }
 
 pub(super) fn match_sse_topic<'a>(
@@ -453,7 +458,7 @@ pub(super) async fn handle_sse_subscribe(
     let _handshake_permit = if let Some(controller) = bp {
         match controller.try_acquire_for_path(req_path).await {
             Ok(permit) => Some(permit),
-            Err(reason) => return rejection_response(reason),
+            Err(reason) => return rejection_response(reason, bp),
         }
     } else {
         None
@@ -461,7 +466,7 @@ pub(super) async fn handle_sse_subscribe(
     let stream_guard = if let Some(controller) = bp {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(reason) => return rejection_response(reason),
+            Err(reason) => return rejection_response(reason, bp),
         }
     } else {
         None
@@ -502,16 +507,26 @@ pub(super) fn needs_upgrade_interceptor(
                 .is_some_and(|topic| !topic.is_empty()))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal upgrade interceptor forwards request metadata without allocation"
+)]
 pub(super) async fn try_intercept_upgrade(
     parts: &http::request::Parts,
+    req_path: &str,
     on_upgrade: Option<OnUpgrade>,
     peer_addr: SocketAddr,
     secure: bool,
     bp: Option<&Arc<BackpressureController>>,
     state: &Arc<ServerState>,
 ) -> Option<HttpResponse> {
-    let req_path = parts.uri.path();
-    if parts.headers.contains_key(header::UPGRADE) {
+    let is_h2_connect = is_h2_websocket_connect_parts(
+        &parts.method,
+        parts.version,
+        &parts.headers,
+        &parts.extensions,
+    );
+    if parts.headers.contains_key(header::UPGRADE) || is_h2_connect {
         if let Some(realtime) = state.realtime.as_ref()
             && let Some((mount, topic)) = realtime.match_mount(req_path)
         {
@@ -529,8 +544,12 @@ pub(super) async fn try_intercept_upgrade(
             );
         }
         if let Some(ws_mount) = match_ws_mount(req_path, state) {
-            if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
-                return Some(handle_ws_upgrade(parts, on_upgrade, ws_mount, bp, state).await);
+            if is_h2_connect
+                || is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers)
+            {
+                return Some(
+                    handle_ws_upgrade(parts, on_upgrade, ws_mount, is_h2_connect, bp, state).await,
+                );
             }
             return Some(error_response(
                 StatusCode::BAD_REQUEST,
@@ -540,26 +559,21 @@ pub(super) async fn try_intercept_upgrade(
         if is_blocked_ws_mount_path(req_path, state) {
             return Some(error_response(StatusCode::NOT_FOUND, "Not Found"));
         }
-        if is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers) {
+        if is_h2_connect || is_websocket_upgrade_parts(&parts.method, parts.version, &parts.headers)
+        {
             return Some(
-                handle_asgi_websocket_upgrade(parts, on_upgrade, peer_addr, secure, false, state)
-                    .await,
+                handle_asgi_websocket_upgrade(
+                    parts,
+                    on_upgrade,
+                    peer_addr,
+                    secure,
+                    is_h2_connect,
+                    state,
+                )
+                .await,
             );
         }
         return None;
-    }
-    if is_h2_websocket_connect_parts(
-        &parts.method,
-        parts.version,
-        &parts.headers,
-        &parts.extensions,
-    ) {
-        if is_blocked_ws_mount_path(req_path, state) {
-            return Some(error_response(StatusCode::NOT_FOUND, "Not Found"));
-        }
-        return Some(
-            handle_asgi_websocket_upgrade(parts, on_upgrade, peer_addr, secure, true, state).await,
-        );
     }
     if state.config.enable_public_realtime
         && req_path
@@ -684,6 +698,7 @@ pub(super) async fn try_intercept_static_mounts<'r>(
                     return Some(static_asset_response(
                         asset,
                         parts,
+                        req_path,
                         Some(mount),
                         is_frontend,
                         state,
@@ -737,7 +752,7 @@ pub(super) async fn handle_not_found_fallback(
             )
             .await
     {
-        return static_asset_response(asset, parts, None, false, state);
+        return static_asset_response(asset, parts, path, None, false, state);
     }
     if matches!(parts.method, Method::GET | Method::HEAD)
         && let Some(manager) = state.frontend_assets.as_ref()
@@ -754,7 +769,7 @@ pub(super) async fn handle_not_found_fallback(
             )
             .await
     {
-        return static_asset_response(asset, parts, None, true, state);
+        return static_asset_response(asset, parts, path, None, true, state);
     }
     error_response(StatusCode::NOT_FOUND, "Not Found")
 }
@@ -792,8 +807,11 @@ pub(super) fn www_redirect_response(
         .unwrap_or_else(|_| error_response(StatusCode::BAD_REQUEST, "Invalid host header"))
 }
 
-pub(super) fn rejection_response(reason: RejectionReason) -> HttpResponse {
-    let (status, msg) = match reason {
+pub(super) fn rejection_response(
+    reason: RejectionReason,
+    bp: Option<&Arc<BackpressureController>>,
+) -> HttpResponse {
+    let (default_status, msg) = match reason {
         RejectionReason::Saturated => (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable"),
         RejectionReason::QueueTimeout => (StatusCode::SERVICE_UNAVAILABLE, "Server Busy"),
         RejectionReason::StreamLimitExceeded => {
@@ -801,6 +819,10 @@ pub(super) fn rejection_response(reason: RejectionReason) -> HttpResponse {
         }
         RejectionReason::CircuitOpen => (StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"),
     };
+    let status = bp
+        .and_then(|controller| controller.overload_status())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(default_status);
     Response::builder()
         .status(status)
         .header("content-type", "text/plain; charset=utf-8")

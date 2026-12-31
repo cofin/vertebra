@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use arrow_array::ffi_stream::RecordBatchStreamReader;
@@ -116,6 +117,322 @@ impl RecordBatchReader for ArrowFfiInput {
     }
 }
 
+const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF; 4];
+
+/// Extract a readable message from an arbitrary panic payload caught around `arrow-ipc`.
+pub fn ipc_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+/// Read the next Arrow IPC message continuation/length header starting at `pos`.
+///
+/// Returns `(metadata_start, metadata_len)` where `metadata_len == 0` marks end-of-stream.
+#[inline]
+pub fn read_ipc_meta_header(payload: &[u8], mut pos: usize) -> Result<(usize, usize), String> {
+    if payload.len().saturating_sub(pos) < 4 {
+        return Err("corrupt Arrow IPC stream: truncated message length".to_string());
+    }
+    let mut word = [0u8; 4];
+    word.copy_from_slice(&payload[pos..pos + 4]);
+    pos += 4;
+    if word == IPC_CONTINUATION_MARKER {
+        if payload.len() - pos < 4 {
+            return Err("corrupt Arrow IPC stream: truncated continuation length".to_string());
+        }
+        word.copy_from_slice(&payload[pos..pos + 4]);
+        pos += 4;
+    }
+    let raw_meta_len = i32::from_le_bytes(word);
+    if raw_meta_len == 0 {
+        return Ok((pos, 0));
+    }
+    let meta_len = usize::try_from(raw_meta_len).map_err(|_| {
+        format!("invalid Arrow IPC stream: negative metadata length {raw_meta_len}")
+    })?;
+    if payload.len() - pos < meta_len {
+        return Err("corrupt Arrow IPC stream: truncated message metadata".to_string());
+    }
+    Ok((pos, meta_len))
+}
+
+#[inline]
+fn ipc_range_within_body(offset: i64, length: i64, body_len: usize) -> bool {
+    match (usize::try_from(offset), usize::try_from(length)) {
+        (Ok(offset), Ok(length)) => offset
+            .checked_add(length)
+            .is_some_and(|end| end <= body_len),
+        _ => false,
+    }
+}
+
+/// Validate an Arrow IPC `RecordBatch` header against `body_len`, rejecting compressed bodies,
+/// negative lengths, out-of-range buffer slices, and invalid field node counts.
+pub fn validate_ipc_record_batch(
+    batch: &arrow_ipc::RecordBatch<'_>,
+    body_len: usize,
+) -> Result<(), String> {
+    if batch.compression().is_some() {
+        return Err(
+            "invalid Arrow IPC stream: compressed BodyCompression frames are not supported"
+                .to_string(),
+        );
+    }
+    if usize::try_from(batch.length()).is_err() {
+        return Err(format!(
+            "corrupt Arrow IPC stream: invalid record batch length {}",
+            batch.length()
+        ));
+    }
+    if let Some(buffers) = batch.buffers() {
+        for (index, buffer) in buffers.iter().enumerate() {
+            if !ipc_range_within_body(buffer.offset(), buffer.length(), body_len) {
+                return Err(format!(
+                    "corrupt Arrow IPC stream: buffer {index} (offset {}, length {}) exceeds message body length {body_len}",
+                    buffer.offset(),
+                    buffer.length()
+                ));
+            }
+        }
+    }
+    if let Some(nodes) = batch.nodes() {
+        for (index, node) in nodes.iter().enumerate() {
+            let valid = match (
+                usize::try_from(node.length()),
+                usize::try_from(node.null_count()),
+            ) {
+                (Ok(node_len), Ok(null_count)) => null_count <= node_len,
+                _ => false,
+            };
+            if !valid {
+                return Err(format!(
+                    "corrupt Arrow IPC stream: field node {index} has invalid length {} or null count {}",
+                    node.length(),
+                    node.null_count()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate frame bounds, FlatBuffer headers, buffer ranges, and reject compressed IPC bodies
+/// across an Arrow IPC stream before passing it to `arrow-ipc`.
+///
+/// Returns the byte offset consumed up through the end-of-stream marker (or end of buffer).
+pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.is_empty() {
+        return Err("invalid Arrow IPC stream: empty stream".to_string());
+    }
+    let mut pos = 0usize;
+    let mut saw_schema = false;
+    while pos < bytes.len() {
+        let (meta_start, meta_len) = read_ipc_meta_header(bytes, pos)?;
+        if meta_len == 0 {
+            pos = meta_start;
+            break;
+        }
+        let meta_end = meta_start + meta_len;
+        let message = arrow_ipc::root_as_message(&bytes[meta_start..meta_end])
+            .map_err(|e| format!("invalid Arrow IPC stream: {e:?}"))?;
+        let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
+            format!(
+                "corrupt Arrow IPC stream: negative message body length {}",
+                message.bodyLength()
+            )
+        })?;
+        if bytes.len() - meta_end < body_len {
+            return Err("corrupt Arrow IPC stream: truncated message body".to_string());
+        }
+        match message.header_type() {
+            arrow_ipc::MessageHeader::Schema => {
+                if saw_schema {
+                    return Err(
+                        "invalid Arrow IPC stream: unexpected Schema message after stream header"
+                            .to_string(),
+                    );
+                }
+                saw_schema = true;
+            }
+            arrow_ipc::MessageHeader::RecordBatch => {
+                if !saw_schema {
+                    return Err(
+                        "invalid Arrow IPC stream: RecordBatch encountered before Schema"
+                            .to_string(),
+                    );
+                }
+                let batch = message.header_as_record_batch().ok_or_else(|| {
+                    "invalid Arrow IPC stream: missing record batch header".to_string()
+                })?;
+                validate_ipc_record_batch(&batch, body_len)?;
+            }
+            arrow_ipc::MessageHeader::DictionaryBatch => {
+                if !saw_schema {
+                    return Err(
+                        "invalid Arrow IPC stream: DictionaryBatch encountered before Schema"
+                            .to_string(),
+                    );
+                }
+                let dict = message.header_as_dictionary_batch().ok_or_else(|| {
+                    "invalid Arrow IPC stream: missing dictionary batch header".to_string()
+                })?;
+                if let Some(batch) = dict.data() {
+                    validate_ipc_record_batch(&batch, body_len)?;
+                }
+            }
+            other => {
+                return Err(format!("unsupported Arrow IPC message header: {other:?}"));
+            }
+        }
+        pos = meta_end + body_len;
+    }
+    if !saw_schema {
+        return Err("invalid Arrow IPC stream: missing schema message".to_string());
+    }
+    Ok(pos)
+}
+
+/// Validate an Arrow IPC file (`ARROW1`) footer and every referenced record-batch and dictionary
+/// block before passing it to `FileReader`, rejecting out-of-bounds blocks and compressed bodies.
+pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 18 || !bytes.starts_with(b"ARROW1") || !bytes.ends_with(b"ARROW1") {
+        return Err("invalid Arrow IPC file: malformed header or trailer".to_string());
+    }
+    let trailer_start = bytes.len() - 10;
+    let footer_len_raw = i32::from_le_bytes([
+        bytes[trailer_start],
+        bytes[trailer_start + 1],
+        bytes[trailer_start + 2],
+        bytes[trailer_start + 3],
+    ]);
+    let footer_len = usize::try_from(footer_len_raw)
+        .map_err(|_| format!("invalid Arrow IPC file: negative footer length {footer_len_raw}"))?;
+    let footer_start = trailer_start
+        .checked_sub(footer_len)
+        .filter(|&start| start >= 8)
+        .ok_or_else(|| "invalid Arrow IPC file: footer length out of bounds".to_string())?;
+    let footer = arrow_ipc::root_as_footer(&bytes[footer_start..trailer_start])
+        .map_err(|e| format!("invalid Arrow IPC file footer: {e:?}"))?;
+
+    let validate_block = |block: &arrow_ipc::Block| -> Result<(), String> {
+        let offset = usize::try_from(block.offset()).map_err(|_| {
+            format!(
+                "invalid Arrow IPC file: negative block offset {}",
+                block.offset()
+            )
+        })?;
+        let meta_len = usize::try_from(block.metaDataLength()).map_err(|_| {
+            format!(
+                "invalid Arrow IPC file: negative block metadata length {}",
+                block.metaDataLength()
+            )
+        })?;
+        let body_len = usize::try_from(block.bodyLength()).map_err(|_| {
+            format!(
+                "invalid Arrow IPC file: negative block body length {}",
+                block.bodyLength()
+            )
+        })?;
+        let meta_end = offset
+            .checked_add(meta_len)
+            .ok_or_else(|| "invalid Arrow IPC file: block metadata offset overflow".to_string())?;
+        let block_end = meta_end
+            .checked_add(body_len)
+            .filter(|&end| end <= footer_start)
+            .ok_or_else(|| "invalid Arrow IPC file: block exceeds file bounds".to_string())?;
+        let _ = block_end;
+        let meta_slice = &bytes[offset..meta_end];
+        let (fb_start, fb_len) = read_ipc_meta_header(meta_slice, 0)?;
+        if fb_len == 0 {
+            return Err("invalid Arrow IPC file: empty block message metadata".to_string());
+        }
+        let message = arrow_ipc::root_as_message(&meta_slice[fb_start..fb_start + fb_len])
+            .map_err(|e| format!("invalid Arrow IPC file block message: {e:?}"))?;
+        let msg_body_len = usize::try_from(message.bodyLength()).map_err(|_| {
+            format!(
+                "invalid Arrow IPC file: negative message body length {}",
+                message.bodyLength()
+            )
+        })?;
+        if msg_body_len > body_len {
+            return Err(
+                "invalid Arrow IPC file: message body length exceeds block body length".to_string(),
+            );
+        }
+        match message.header_type() {
+            arrow_ipc::MessageHeader::RecordBatch => {
+                let batch = message.header_as_record_batch().ok_or_else(|| {
+                    "invalid Arrow IPC file: missing record batch header".to_string()
+                })?;
+                validate_ipc_record_batch(&batch, body_len)?;
+            }
+            arrow_ipc::MessageHeader::DictionaryBatch => {
+                let dict = message.header_as_dictionary_batch().ok_or_else(|| {
+                    "invalid Arrow IPC file: missing dictionary batch header".to_string()
+                })?;
+                if let Some(batch) = dict.data() {
+                    validate_ipc_record_batch(&batch, body_len)?;
+                }
+            }
+            other => {
+                return Err(format!(
+                    "invalid Arrow IPC file: unexpected block message header {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    for block in footer.dictionaries().into_iter().flatten() {
+        validate_block(block)?;
+    }
+    for block in footer.recordBatches().into_iter().flatten() {
+        validate_block(block)?;
+    }
+    Ok(())
+}
+
+/// Validate and decode an Arrow IPC stream with frame-bound checks, `BodyCompression` rejection,
+/// optional per-batch logical memory limits, and a `catch_unwind` guard around `arrow-ipc`.
+///
+/// Returns `(schema, batches, consumed_bytes)`.
+pub fn decode_arrow_ipc_stream_guarded(
+    bytes: &[u8],
+    max_batch_bytes: Option<usize>,
+) -> Result<(SchemaRef, Vec<RecordBatch>, usize), String> {
+    let scanned_end = scan_arrow_ipc_stream(bytes)?;
+    match catch_unwind(AssertUnwindSafe(|| {
+        let mut cursor = Cursor::new(bytes);
+        let mut reader = StreamReader::try_new(&mut cursor, None)
+            .map_err(|e| format!("invalid Arrow IPC stream: {e}"))?;
+        let schema = reader.schema();
+        let mut batches = Vec::new();
+        for batch_res in &mut reader {
+            let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
+            if let Some(limit) = max_batch_bytes {
+                let mem = record_batch_logical_memory_size(&batch)?;
+                if mem > limit {
+                    return Err(format!(
+                        "Arrow RecordBatch memory size {mem} bytes exceeds limit ({limit})"
+                    ));
+                }
+            }
+            batches.push(batch);
+        }
+        let consumed = (cursor.position() as usize).max(scanned_end);
+        Ok((schema, batches, consumed))
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(format!(
+            "invalid Arrow IPC stream: decoder panicked: {}",
+            ipc_panic_message(payload.as_ref())
+        )),
+    }
+}
+
 /// Decode raw Arrow IPC stream or file bytes into an [`ArrowFfiInput`].
 ///
 /// Empty input yields an empty [`ArrowFfiInput`] with an empty schema and zero batches.
@@ -127,24 +444,29 @@ pub fn decode_arrow_ipc(bytes: &[u8]) -> Result<ArrowFfiInput, String> {
         ));
     }
     if bytes.starts_with(b"ARROW1") {
-        let reader = FileReader::try_new(Cursor::new(bytes), None)
-            .map_err(|e| format!("invalid Arrow IPC file: {e}"))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
-            batches.push(batch);
-        }
+        validate_arrow_ipc_file(bytes)?;
+        let (schema, batches) = match catch_unwind(AssertUnwindSafe(|| {
+            let reader = FileReader::try_new(Cursor::new(bytes), None)
+                .map_err(|e| format!("invalid Arrow IPC file: {e}"))?;
+            let schema = reader.schema();
+            let mut batches = Vec::new();
+            for batch_res in reader {
+                let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
+                batches.push(batch);
+            }
+            Ok::<_, String>((schema, batches))
+        })) {
+            Ok(res) => res?,
+            Err(payload) => {
+                return Err(format!(
+                    "invalid Arrow IPC file: decoder panicked: {}",
+                    ipc_panic_message(payload.as_ref())
+                ));
+            }
+        };
         Ok(ArrowFfiInput::from_batches(schema, batches))
     } else {
-        let reader = StreamReader::try_new(Cursor::new(bytes), None)
-            .map_err(|e| format!("invalid Arrow IPC stream: {e}"))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| format!("invalid Arrow IPC batch: {e}"))?;
-            batches.push(batch);
-        }
+        let (schema, batches, _) = decode_arrow_ipc_stream_guarded(bytes, None)?;
         Ok(ArrowFfiInput::from_batches(schema, batches))
     }
 }

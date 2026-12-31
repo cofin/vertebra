@@ -199,6 +199,11 @@ fn intern_or_wire_path<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyS
     }
 }
 
+#[cfg(all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED, unix))]
+unsafe extern "C" {
+    fn PyUnstable_Object_EnableDeferredRefcount(op: *mut pyo3::ffi::PyObject) -> std::ffi::c_int;
+}
+
 #[inline]
 pub(crate) fn mark_immortal_if_supported(obj: &Bound<'_, PyAny>) {
     #[cfg(Py_3_15)]
@@ -207,7 +212,13 @@ pub(crate) fn mark_immortal_if_supported(obj: &Bound<'_, PyAny>) {
     unsafe {
         let _ = pyo3::ffi::PyUnstable_SetImmortal(obj.as_ptr());
     }
-    #[cfg(not(Py_3_15))]
+    #[cfg(all(Py_3_14, not(Py_3_15), Py_GIL_DISABLED, unix))]
+    // SAFETY: `PyUnstable_Object_EnableDeferredRefcount` is exported by CPython 3.14t and
+    // `obj.as_ptr()` is a valid non-null `PyObject*` attached to Python.
+    unsafe {
+        let _ = PyUnstable_Object_EnableDeferredRefcount(obj.as_ptr());
+    }
+    #[cfg(not(any(Py_3_15, all(Py_3_14, Py_GIL_DISABLED, unix))))]
     let _ = obj;
 }
 

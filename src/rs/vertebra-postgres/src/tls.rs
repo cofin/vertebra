@@ -82,8 +82,10 @@ pub async fn connect(
                 .with_tls_mode(config.sslmode)
                 .with_tls_profile(config.tls_profile)
                 .with_connect_timeout(rem);
-            if matches!(config.sslmode, TlsMode::VerifyCa | TlsMode::VerifyFull)
-                && let Some(ref ca) = config.ca_pem
+            if matches!(
+                config.sslmode,
+                TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull
+            ) && let Some(ref ca) = config.ca_pem
             {
                 tls_opts = tls_opts.with_ca_pem(ca.clone());
             }

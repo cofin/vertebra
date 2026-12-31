@@ -21,10 +21,10 @@ use crate::sse::{SseEvent, SseHub};
 pub const MAX_IDEMPOTENCY_KEYS: usize = 1024;
 
 /// Default per-topic `tokio::sync::broadcast` channel capacity.
-pub const DEFAULT_BROADCAST_CAPACITY: usize = 1024;
+pub const DEFAULT_BROADCAST_CAPACITY: usize = 256;
 
 /// Default maximum number of raw/metadata topics retained in `PubSubBroker`.
-pub const DEFAULT_MAX_TOPICS: usize = 100_000;
+pub const DEFAULT_MAX_TOPICS: usize = 16_384;
 
 /// Default maximum number of wildcard pattern channels retained in `PubSubBroker`.
 pub const DEFAULT_MAX_PATTERNS: usize = 4_096;
@@ -52,29 +52,44 @@ pub struct PubSubEnvelope {
 }
 
 impl PubSubEnvelope {
-    /// Encode this envelope into a compact binary frame for SHM cross-worker ring slots.
+    /// Encode this envelope into a compact binary frame for SHM cross-worker ring slots,
+    /// returning `None` if `topic`, `idempotency_key`, or `payload` exceeds wire length bounds.
     ///
     /// Layout:
     /// `[event_id: u64 LE][origin_worker_id: u32 LE][topic_len: u16 LE][idem_len: u16 LE][payload_len: u32 LE][topic][idem][payload]`
-    pub fn encode_shm_frame(&self) -> Bytes {
+    pub fn try_encode_shm_frame(&self) -> Option<Bytes> {
         let topic_bytes = self.topic.as_bytes();
         let idem_bytes = self
             .idempotency_key
             .as_deref()
             .map(str::as_bytes)
             .unwrap_or(&[]);
-        let total_len =
-            8 + 4 + 2 + 2 + 4 + topic_bytes.len() + idem_bytes.len() + self.payload.len();
+        let topic_len = u16::try_from(topic_bytes.len()).ok()?;
+        let idem_len = u16::try_from(idem_bytes.len()).ok()?;
+        let payload_len = u32::try_from(self.payload.len()).ok()?;
+        let total_len = 20usize
+            .checked_add(topic_bytes.len())?
+            .checked_add(idem_bytes.len())?
+            .checked_add(self.payload.len())?;
         let mut buf = BytesMut::with_capacity(total_len);
         buf.extend_from_slice(&self.event_id.to_le_bytes());
         buf.extend_from_slice(&self.origin_worker_id.to_le_bytes());
-        buf.extend_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&(idem_bytes.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&topic_len.to_le_bytes());
+        buf.extend_from_slice(&idem_len.to_le_bytes());
+        buf.extend_from_slice(&payload_len.to_le_bytes());
         buf.extend_from_slice(topic_bytes);
         buf.extend_from_slice(idem_bytes);
         buf.extend_from_slice(&self.payload);
-        buf.freeze()
+        Some(buf.freeze())
+    }
+
+    /// Encode this envelope into a compact binary frame for SHM cross-worker ring slots.
+    ///
+    /// Panics if `topic` or `idempotency_key` exceeds `u16::MAX` bytes or `payload` exceeds
+    /// `u32::MAX` bytes. Use [`Self::try_encode_shm_frame`] for untrusted inputs.
+    pub fn encode_shm_frame(&self) -> Bytes {
+        self.try_encode_shm_frame()
+            .expect("PubSubEnvelope topic, idempotency_key, or payload exceeds SHM frame bounds")
     }
 
     /// Decode a `PubSubEnvelope` from a raw SHM slot byte slice.
@@ -88,7 +103,10 @@ impl PubSubEnvelope {
         let idem_len = u16::from_le_bytes(raw[14..16].try_into().ok()?) as usize;
         let payload_len = u32::from_le_bytes(raw[16..20].try_into().ok()?) as usize;
 
-        let expected_len = 20 + topic_len + idem_len + payload_len;
+        let expected_len = 20usize
+            .checked_add(topic_len)?
+            .checked_add(idem_len)?
+            .checked_add(payload_len)?;
         if raw.len() < expected_len {
             return None;
         }
@@ -207,8 +225,8 @@ struct IdempotencyWindow {
 impl IdempotencyWindow {
     fn new() -> Self {
         Self {
-            order: VecDeque::with_capacity(MAX_IDEMPOTENCY_KEYS),
-            set: HashSet::with_capacity(MAX_IDEMPOTENCY_KEYS),
+            order: VecDeque::new(),
+            set: HashSet::new(),
         }
     }
 
@@ -233,7 +251,7 @@ pub struct TopicSubscribers {
     pub next_event_id: AtomicU64,
     pub envelope_tx: broadcast::Sender<PubSubEnvelope>,
     pub history: RwLock<VecDeque<(u64, PubSubEnvelope)>>,
-    idempotency: Mutex<IdempotencyWindow>,
+    idempotency: Mutex<Option<IdempotencyWindow>>,
     pub max_history: usize,
     last_access: AtomicU64,
 }
@@ -244,8 +262,8 @@ impl TopicSubscribers {
         Self {
             next_event_id: AtomicU64::new(1),
             envelope_tx,
-            history: RwLock::new(VecDeque::with_capacity(max_history.max(1))),
-            idempotency: Mutex::new(IdempotencyWindow::new()),
+            history: RwLock::new(VecDeque::new()),
+            idempotency: Mutex::new(None),
             max_history: max_history.max(1),
             last_access: AtomicU64::new(access_seq),
         }
@@ -301,6 +319,7 @@ pub struct PubSubBroker {
     pattern_buckets: DashMap<String, Vec<(String, ChannelEntry)>>,
     long_pattern_channels: DashMap<String, ChannelEntry>,
     pattern_len_mask: AtomicU64,
+    pattern_mask_lock: Mutex<()>,
     pattern_count: AtomicUsize,
     topic_meta: DashMap<String, Arc<TopicSubscribers>>,
     sse_hub: Option<Arc<SseHub>>,
@@ -344,6 +363,7 @@ impl PubSubBroker {
             pattern_buckets: DashMap::new(),
             long_pattern_channels: DashMap::new(),
             pattern_len_mask: AtomicU64::new(0),
+            pattern_mask_lock: Mutex::new(()),
             pattern_count: AtomicUsize::new(0),
             topic_meta: DashMap::new(),
             sse_hub,
@@ -403,8 +423,28 @@ impl PubSubBroker {
         removed
     }
 
+    fn recompute_pattern_len_mask_locked(&self) {
+        let mut mask = 0u64;
+        for bucket in self.pattern_buckets.iter() {
+            if !bucket.value().is_empty() {
+                let len = bucket.key().len();
+                if len < PATTERN_PREFIX_MASK_BITS {
+                    mask |= 1u64 << len;
+                }
+            }
+        }
+        if !self.long_pattern_channels.is_empty() {
+            mask |= 1u64 << PATTERN_PREFIX_MASK_BITS;
+        }
+        self.pattern_len_mask.store(mask, Ordering::Release);
+    }
+
     /// Remove wildcard pattern channels that currently have no active subscribers.
     pub fn prune_empty_patterns(&self) -> usize {
+        let _mask_guard = self
+            .pattern_mask_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut removed = 0usize;
         let mut empty_buckets = Vec::new();
         for mut bucket in self.pattern_buckets.iter_mut() {
@@ -439,6 +479,7 @@ impl PubSubBroker {
         }
         if removed > 0 {
             self.pattern_count.fetch_sub(removed, Ordering::Relaxed);
+            self.recompute_pattern_len_mask_locked();
         }
         removed
     }
@@ -478,6 +519,10 @@ impl PubSubBroker {
             {
                 return None;
             }
+            let _mask_guard = self
+                .pattern_mask_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut bucket = self.pattern_buckets.entry(prefix.to_owned()).or_default();
             if let Some((_, entry)) = bucket.iter().find(|(p, _)| p == pattern) {
                 entry.last_access.store(seq, Ordering::Relaxed);
@@ -501,6 +546,10 @@ impl PubSubBroker {
         {
             return None;
         }
+        let _mask_guard = self
+            .pattern_mask_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match self.long_pattern_channels.entry(pattern.to_owned()) {
             dashmap::Entry::Occupied(existing) => {
                 existing.get().last_access.store(seq, Ordering::Relaxed);
@@ -578,6 +627,22 @@ impl PubSubBroker {
         Some((replayed, rx))
     }
 
+    /// Publish a raw payload directly to active subscribers of `topic` without allocating
+    /// topic history, replay metadata, idempotency windows, or `PubSubEnvelope` values.
+    ///
+    /// Returns the number of local subscribers that received the frame (`0` when no channel
+    /// or subscriber is active for `topic`).
+    pub fn publish_raw_only(&self, topic: &str, payload: Bytes) -> usize {
+        let Some(entry) = self.raw_channels.get(topic) else {
+            return 0;
+        };
+        entry
+            .value()
+            .last_access
+            .store(self.next_access(), Ordering::Relaxed);
+        entry.value().tx.send(payload).unwrap_or(0)
+    }
+
     /// Publish `payload` to `topic`, returning `Some(event_id)` on delivery or `None` if
     /// suppressed by the `1024`-entry `idempotency_key` deduplication window.
     ///
@@ -609,7 +674,8 @@ impl PubSubBroker {
                 .idempotency
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !guard.check_and_insert(key) {
+            let window = guard.get_or_insert_with(IdempotencyWindow::new);
+            if !window.check_and_insert(key) {
                 return None;
             }
         }
@@ -700,6 +766,11 @@ impl PubSubBroker {
             }
             if removed > 0 {
                 self.pattern_count.fetch_sub(removed, Ordering::Relaxed);
+                let _mask_guard = self
+                    .pattern_mask_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.recompute_pattern_len_mask_locked();
             }
         }
 
@@ -714,8 +785,11 @@ impl PubSubBroker {
             sse_hub.publish(topic, sse_event);
         }
 
-        if forward_to_shm && let Some(ref shm) = self.shm_ring {
-            shm.write_frame_bytes(envelope.encode_shm_frame());
+        if forward_to_shm
+            && let Some(ref shm) = self.shm_ring
+            && let Some(frame) = envelope.try_encode_shm_frame()
+        {
+            shm.write_frame_bytes(frame);
         }
 
         Some(event_id)
@@ -934,5 +1008,50 @@ mod tests {
         assert!(window.check_and_insert("k-0"));
         assert!(!window.check_and_insert("k-2"));
         assert!(window.check_and_insert("k-1"));
+    }
+
+    #[test]
+    fn topic_subscribers_lazy_allocation_raw_only_publish_mask_clearing_and_frame_bounds() {
+        let broker = PubSubBroker::new(1, 128, None, None);
+
+        // `publish_raw_only` delivers directly to raw subscribers without creating topic_meta.
+        assert_eq!(
+            broker.publish_raw_only("\u{0}rt:room-1", Bytes::from_static(b"nobody")),
+            0
+        );
+        assert!(!broker.topic_meta.contains_key("\u{0}rt:room-1"));
+
+        let mut raw_rx = broker.subscribe_raw("\u{0}rt:room-1");
+        assert_eq!(
+            broker.publish_raw_only("\u{0}rt:room-1", Bytes::from_static(b"hello")),
+            1
+        );
+        assert_eq!(raw_rx.try_recv().unwrap(), Bytes::from_static(b"hello"));
+        assert!(
+            !broker.topic_meta.contains_key("\u{0}rt:room-1"),
+            "publish_raw_only must not allocate TopicSubscribers metadata"
+        );
+
+        // TopicSubscribers allocates history and idempotency window lazily on demand.
+        let sub = TopicSubscribers::new(256, 1);
+        assert_eq!(sub.history.read().unwrap().capacity(), 0);
+        assert!(sub.idempotency.lock().unwrap().is_none());
+
+        // Pruning dropped pattern subscribers clears pattern_len_mask bits.
+        let pat_rx = broker.try_subscribe_pattern("orders.*").unwrap();
+        assert_ne!(broker.pattern_len_mask.load(Ordering::Acquire), 0);
+        drop(pat_rx);
+        assert_eq!(broker.prune_empty_patterns(), 1);
+        assert_eq!(broker.pattern_len_mask.load(Ordering::Acquire), 0);
+
+        // Oversized SHM frame metadata returns None instead of silently truncating u16 lengths.
+        let oversized = PubSubEnvelope {
+            event_id: 1,
+            origin_worker_id: 0,
+            topic: "a".repeat(usize::from(u16::MAX) + 1),
+            payload: Bytes::from_static(b"x"),
+            idempotency_key: None,
+        };
+        assert!(oversized.try_encode_shm_frame().is_none());
     }
 }

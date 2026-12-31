@@ -617,7 +617,7 @@ fn inject_verified_client_identity_headers_overwrites_spoofed_and_filters_uri_sa
         Some(identity.sha256_fingerprint.as_str())
     );
 
-    // Pre-formatted CN containing '=' is preserved without double CN= prefix; dNSName-only SANs
+    // CN containing '=' or ',' is always CN=-prefixed and RFC 4514 escaped; dNSName-only SANs
     // and control-character values are ignored safely without leaving stale headers behind.
     let raw_dn_and_ctrl = ClientIdentity {
         subject_cn: Some("CN=already-dn,O=Vertebra".to_string()),
@@ -632,7 +632,7 @@ fn inject_verified_client_identity_headers_overwrites_spoofed_and_filters_uri_sa
         headers
             .get("x-vertebra-mtls-subject")
             .and_then(|v| v.to_str().ok()),
-        Some("CN=already-dn,O=Vertebra")
+        Some(r"CN=CN\=already-dn\,O\=Vertebra")
     );
     assert!(headers.get("x-client-ssl-san-uri").is_none());
     assert!(headers.get("x-vertebra-mtls-sha256").is_none());

@@ -1638,3 +1638,61 @@ fn test_shm_cache_incr_existing_semantics_and_concurrency() {
     );
     assert_eq!(cache.get(b"race:absent"), None);
 }
+
+#[test]
+fn test_shm_cache_try_inline_ops_never_block_on_arena_or_busy_slot() {
+    let req_size = SharedCache::required_size(32, 65_536);
+    let region = Arc::new(ShmRegion::create(req_size).unwrap());
+    let cache =
+        SharedCache::from_region_at_offset(Arc::clone(&region), 0, 32, 4096, 65_536, true).unwrap();
+
+    let backoff_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backoff_flag = Arc::clone(&backoff_called);
+    let _hook = BusyBackoffHookGuard::install(move |_| {
+        backoff_flag.store(true, Ordering::Release);
+    });
+
+    // Overflow values above `SHM_CACHE_MAX_VALUE_BYTES` must return `None` immediately.
+    let overflow = vec![b'x'; SHM_CACHE_MAX_VALUE_BYTES + 1];
+    assert_eq!(cache.try_set_inline(b"big", &overflow, None), None);
+    assert_eq!(cache.try_add_inline(b"big", &overflow, None, true), None);
+
+    // Uncontended inline operations succeed in one non-blocking attempt.
+    let max_inline = vec![b'i'; SHM_CACHE_MAX_VALUE_BYTES];
+    assert_eq!(cache.try_set_inline(b"k", &max_inline, None), Some(true));
+    assert_eq!(
+        cache.try_add_inline(b"k", b"other", None, true),
+        Some(false)
+    );
+    assert_eq!(
+        cache.try_touch_inline(b"k", Some(60_000_000_000)),
+        Some(true)
+    );
+    assert_eq!(cache.try_delete_inline(b"k"), Some(true));
+    assert_eq!(cache.try_add_inline(b"cnt", b"10", None, true), Some(true));
+    assert_eq!(cache.try_incr_inline(b"cnt", 5), Some(Ok(15)));
+    assert_eq!(cache.try_decr_inline(b"cnt", 3), Some(Ok(12)));
+    assert_eq!(
+        cache.try_incr_existing_inline(b"cnt", 8),
+        Some(Ok(Some(20)))
+    );
+
+    // Lock the slot with an odd sequence number and verify every `try_*_inline` yields `None`.
+    let bucket = (SharedCache::compute_key_hash(b"cnt") as usize) & 31;
+    let slot = cache.slot(bucket);
+    let even_seq = slot.seq.load(Ordering::Acquire);
+    assert_eq!(even_seq & 1, 0);
+    slot.seq.store(even_seq + 1, Ordering::Release);
+
+    assert_eq!(cache.try_set_inline(b"cnt", b"1", None), None);
+    assert_eq!(cache.try_add_inline(b"cnt", b"1", None, true), None);
+    assert_eq!(cache.try_delete_inline(b"cnt"), None);
+    assert_eq!(cache.try_touch_inline(b"cnt", None), None);
+    assert_eq!(cache.try_incr_inline(b"cnt", 1), None);
+    assert_eq!(cache.try_decr_inline(b"cnt", 1), None);
+    assert_eq!(cache.try_incr_existing_inline(b"cnt", 1), None);
+    assert!(!backoff_called.load(Ordering::Acquire));
+
+    slot.seq.store(even_seq + 2, Ordering::Release);
+    assert_eq!(cache.get(b"cnt").as_deref(), Some(&b"20"[..]));
+}

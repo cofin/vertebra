@@ -20,26 +20,26 @@ arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
 fallible-iterator = "=0.2.0"
 half = { workspace = true }
-jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-platform", "tz-system", "tzdb-zoneinfo"] }
 postgres-protocol = "=0.6.13"
 pyo3 = { workspace = true }
 reqwest = { workspace = true }
-rsa = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "pyo3", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-pg", "dialer", "pyo3", "transport"] }
 x509-parser = { version = "=0.18.1", default-features = false }
 
@@ -47,7 +47,6 @@ x509-parser = { version = "=0.18.1", default-features = false }
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
 criterion = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }

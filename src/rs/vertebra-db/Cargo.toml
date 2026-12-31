@@ -22,6 +22,7 @@ base64 = { workspace = true }
 bytes = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-rpc = { workspace = true, optional = true }
@@ -35,14 +36,13 @@ pyo3 = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
-ryu = "1"
+ryu = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 tokio-rustls = { workspace = true, optional = true }
 uuid = { workspace = true }
 webpki-root-certs = { workspace = true, optional = true }
@@ -54,12 +54,12 @@ pyo3-build-config = { workspace = true }
 arrow-ipc = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 
 [features]
 default = []
 arrow-ffi = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-data", "dep:arrow-ipc", "dep:arrow-schema"]
-arrow-shm = ["dep:dashmap"]
+arrow-shm = ["dep:dashmap", "dep:getrandom"]
 broker = ["arrow-shm"]
 codecs-duckdb = ["arrow-shm"]
 codecs-mssql = []
@@ -72,9 +72,9 @@ dialer = [
     "dep:hmac",
     "dep:rcgen",
     "dep:rustls",
-    "dep:rustls-pemfile",
     "dep:sha2",
     "dep:tokio",
+    "vertebra-core/rustls-provider",
 ]
 gcp = [
     "rustls-provider",
@@ -84,7 +84,6 @@ gcp = [
     "dep:google-cloud-rpc",
     "dep:google-cloud-wkt",
     "dep:http",
-    "dep:rustls-pemfile",
     "dep:webpki-root-certs",
     "vertebra-core/gcp-auth",
 ]
@@ -96,7 +95,6 @@ transport = [
     "dep:bytes",
     "dep:rcgen",
     "dep:rustls",
-    "dep:rustls-pemfile",
     "dep:socket2",
     "dep:thiserror",
     "dep:tokio",

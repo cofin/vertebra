@@ -627,6 +627,7 @@ fn drive_asgi_targets_inline<'py>(
         Ok(())
     })?;
 
+    drop(tasks);
     if !ready_responses.is_empty() {
         ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
     }
@@ -1054,6 +1055,7 @@ fn drive_native_items_inline<'py>(
         }
     }
 
+    drop(tasks);
     if !ready_responses.is_empty() {
         ResponseSubmitter::submit_batch_flushed(py, ready_responses)?;
     }

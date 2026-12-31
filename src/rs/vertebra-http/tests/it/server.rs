@@ -2185,3 +2185,92 @@ async fn test_parameterized_mount_delivers_path_params_to_worker() {
     server_handle.await.unwrap();
     collector_handle.abort();
 }
+
+#[tokio::test]
+async fn test_empty_incoming_body_validates_duplicate_content_encoding_and_content_type() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut table = RouteTable::new();
+    table.insert("POST", "/empty");
+    let router = Arc::new(Router::from_table(table).unwrap());
+    let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
+    let dispatcher = Arc::new(dispatcher);
+    let (collector_tx, mut collector_rx) =
+        tokio::sync::mpsc::channel::<vertebra_http::batcher::PendingRequest>(16);
+
+    let worker_handle = tokio::spawn(async move {
+        while let Some(pending) = collector_rx.recv().await {
+            let _ = pending.reply.send(PendingResponse::unary(
+                200,
+                bytes::Bytes::new(),
+                bytes::Bytes::from_static(b"ok"),
+            ));
+        }
+    });
+
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        ..ServerConfig::default()
+    });
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener(
+            listener,
+            config,
+            router,
+            dispatcher,
+            vec![collector_tx],
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    async fn send_raw(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let dup_ce = send_raw(
+        addr,
+        b"POST /empty HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        dup_ce.starts_with("HTTP/1.1 415 "),
+        "duplicate Content-Encoding on empty Incoming body must return 415: {dup_ce}"
+    );
+
+    let dup_ct = send_raw(
+        addr,
+        b"POST /empty HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        dup_ct.starts_with("HTTP/1.1 400 "),
+        "conflicting Content-Type on empty Incoming body must return 400: {dup_ct}"
+    );
+
+    let ok_empty = send_raw(
+        addr,
+        b"POST /empty HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ok_empty.starts_with("HTTP/1.1 200 "),
+        "valid empty Incoming body must still succeed: {ok_empty}"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
+    worker_handle.abort();
+}

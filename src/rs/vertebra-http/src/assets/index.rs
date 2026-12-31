@@ -1,3 +1,4 @@
+use super::streaming::{OpenedFile, read_opened_file};
 use super::{AssetManager, Manifest, StaticAssetServeConfig};
 use crate::compression::{ResponseCodec, negotiate_accept_encoding, rank_accepted_encodings};
 use http::HeaderValue;
@@ -139,7 +140,7 @@ impl AssetIndex {
         config: &StaticAssetServeConfig,
         max_files: usize,
     ) -> Option<Self> {
-        let files = walk_regular_files(root, max_files)?;
+        let files = walk_regular_files(root, config.allow_dotfiles, max_files)?;
         let by_key: HashMap<&str, &(String, PathBuf, std::fs::Metadata)> =
             files.iter().map(|file| (file.0.as_str(), file)).collect();
         let mut entries = HashMap::with_capacity(files.len());
@@ -208,9 +209,11 @@ impl AssetIndex {
 /// Every regular file under `root` keyed by its `/`-separated relative path.
 ///
 /// Symlinked files are kept only when they resolve inside `root`; symlinked directories are
-/// not followed. Protected build metadata is skipped.
+/// not followed. Protected build metadata and (when `!allow_dotfiles`) dotfile segments other
+/// than root `.well-known` are skipped.
 fn walk_regular_files(
     root: &Path,
+    allow_dotfiles: bool,
     max_files: usize,
 ) -> Option<Vec<(String, PathBuf, std::fs::Metadata)>> {
     let mut files = Vec::new();
@@ -225,6 +228,12 @@ fn walk_regular_files(
             };
             let path = entry.path();
             let (resolved, metadata) = if file_type.is_dir() {
+                if !allow_dotfiles
+                    && let Some(key) = relative_key(root, &path)
+                    && has_blocked_dotfile_segment(&key)
+                {
+                    continue;
+                }
                 directories.push(path);
                 continue;
             } else if file_type.is_symlink() {
@@ -248,11 +257,14 @@ fn walk_regular_files(
             let Some(key) = relative_key(root, &path) else {
                 continue;
             };
-            if is_protected_build_metadata(&key) {
+            if is_protected_build_metadata(&key)
+                || (!allow_dotfiles && has_blocked_dotfile_segment(&key))
+            {
                 continue;
             }
             if let Some(resolved_key) = relative_key(root, &resolved)
-                && is_protected_build_metadata(&resolved_key)
+                && (is_protected_build_metadata(&resolved_key)
+                    || (!allow_dotfiles && has_blocked_dotfile_segment(&resolved_key)))
             {
                 continue;
             }
@@ -292,14 +304,29 @@ pub(super) fn weak_etag(len: u64, mtime_secs: u64, encoding: Option<&str>) -> Op
     .ok()
 }
 
-/// A live request resolved against the filesystem in one blocking hop.
+/// Request parameters passed into the single blocking live-asset resolve and open hop.
+pub(super) struct LiveResolveRequest {
+    pub(super) clean: String,
+    pub(super) allow_spa_fallback: bool,
+    pub(super) confine: bool,
+    pub(super) allow_dotfiles: bool,
+    pub(super) accept_encoding: String,
+    pub(super) want_sidecar: bool,
+    pub(super) if_none_match: Vec<String>,
+    pub(super) range: Option<String>,
+    pub(super) head_only: bool,
+    pub(super) inline_limit: u64,
+}
+
+/// A live request resolved and opened against the filesystem in one blocking hop.
 struct ResolvedAsset {
     effective: PathBuf,
-    read_path: PathBuf,
     len: u64,
-    mtime_secs: u64,
-    sidecar: Option<(PathBuf, &'static str, u64)>,
+    representation_len: u64,
+    encoding: Option<&'static str>,
+    etag: HeaderValue,
     spa_fallback: bool,
+    opened: Option<OpenedFile>,
 }
 
 /// The representation chosen for one request, from the index or the live filesystem.
@@ -313,6 +340,7 @@ pub(super) struct Target<'a> {
     pub(super) encoding: Option<&'static str>,
     pub(super) is_index: bool,
     pub(super) indexed: Option<(&'a AssetIndex, &'a IndexedAsset, Option<usize>)>,
+    pub(super) opened: Option<OpenedFile>,
 }
 
 impl AssetManager {
@@ -388,65 +416,36 @@ impl AssetManager {
             encoding,
             is_index: asset.is_index,
             indexed: Some((index, asset.as_ref(), sidecar)),
+            opened: None,
         })
     }
 
-    /// Resolve a request against the live filesystem in one blocking hop.
-    pub(super) async fn select_live(
-        &self,
-        clean: &str,
-        allow_spa_fallback: bool,
-        confine: bool,
-        accept_encoding: &str,
-        want_sidecar: bool,
-    ) -> Option<Target<'static>> {
-        let resolved = self
-            .resolve(
-                clean,
-                allow_spa_fallback,
-                confine,
-                accept_encoding,
-                want_sidecar,
-            )
-            .await?;
-        let encoding = resolved.sidecar.as_ref().map(|(_, encoding, _)| *encoding);
+    /// Resolve and open a request against the live filesystem in one blocking hop.
+    pub(super) async fn select_live(&self, req: LiveResolveRequest) -> Option<Target<'static>> {
+        let clean = req.clean.clone();
+        let resolved = self.resolve(req).await?;
         let fingerprinted =
-            !resolved.spa_fallback && self.policy.is_fingerprinted(clean, &resolved.effective);
-        let (read_path, representation_len) = match resolved.sidecar {
-            Some((path, _, len)) => (path, len),
-            None => (resolved.read_path, resolved.len),
-        };
+            !resolved.spa_fallback && self.policy.is_fingerprinted(&clean, &resolved.effective);
         Some(Target {
             mime: mime_for_path(&resolved.effective),
-            read_path: Cow::Owned(read_path),
+            read_path: Cow::Borrowed(Path::new("")),
             len: resolved.len,
-            representation_len,
-            etag: weak_etag(resolved.len, resolved.mtime_secs, encoding)?,
+            representation_len: resolved.representation_len,
+            etag: resolved.etag,
             cache_control: self.policy.cache_control(fingerprinted).clone(),
-            encoding,
+            encoding: resolved.encoding,
             is_index: resolved.effective.ends_with("index.html"),
             indexed: None,
+            opened: resolved.opened,
         })
     }
 
-    /// Resolve one live request on the blocking pool, canonicalizing the root on first use.
-    async fn resolve(
-        &self,
-        clean: &str,
-        allow_spa_fallback: bool,
-        confine: bool,
-        accept_encoding: &str,
-        want_sidecar: bool,
-    ) -> Option<ResolvedAsset> {
+    /// Resolve and open one live request on the blocking pool, canonicalizing the root on first use.
+    async fn resolve(&self, mut req: LiveResolveRequest) -> Option<ResolvedAsset> {
         let root = self.static_dir.clone();
-        let known_root = if confine {
-            self.canonical_root.get().cloned()
-        } else {
-            Some(None)
-        };
-        let clean = clean.to_owned();
-        let accept_encoding = accept_encoding.to_owned();
-        let allow_spa_fallback = self.config.spa_fallback && allow_spa_fallback;
+        let known_root = self.canonical_root.get().cloned();
+        let etag_enabled = self.config.etag;
+        req.allow_spa_fallback = self.config.spa_fallback && req.allow_spa_fallback;
         let (resolved, found_root) = tokio::task::spawn_blocking(move || {
             let found_root = if known_root.is_none() {
                 canonicalize_existing(&root)
@@ -457,15 +456,7 @@ impl AssetManager {
                 .as_ref()
                 .or(found_root.as_ref())
                 .and_then(Option::as_deref);
-            let resolved = resolve_live(
-                &root,
-                canonical_root,
-                &clean,
-                allow_spa_fallback,
-                confine,
-                &accept_encoding,
-                want_sidecar,
-            );
+            let resolved = resolve_live(&root, canonical_root, &req, etag_enabled);
             (resolved, found_root)
         })
         .await
@@ -487,6 +478,82 @@ pub(super) fn has_parent_segment(clean: &str) -> bool {
     clean.split(['/', '\\']).any(|segment| segment == "..")
 }
 
+/// True when any segment starts with `.`, exempting `.well-known` only at segment index `0`.
+pub(super) fn has_blocked_dotfile_segment(clean: &str) -> bool {
+    let clean = clean.trim_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    clean.split(['/', '\\']).enumerate().any(|(idx, segment)| {
+        segment.starts_with('.') && !(idx == 0 && segment.eq_ignore_ascii_case(".well-known"))
+    })
+}
+
+fn divergent_normal_components<'a>(
+    resolved: &'a Path,
+    canonical_root: Option<&Path>,
+) -> Vec<&'a std::ffi::OsStr> {
+    let mut resolved_comps = resolved.components();
+    if let Some(root_canon) = canonical_root {
+        let mut root_comps = root_canon.components();
+        let mut remaining = Vec::new();
+        loop {
+            match (root_comps.next(), resolved_comps.next()) {
+                (Some(r), Some(t)) if r == t => continue,
+                (_, Some(t)) => {
+                    if let std::path::Component::Normal(part) = t {
+                        remaining.push(part);
+                    }
+                    break;
+                }
+                (_, None) => return remaining,
+            }
+        }
+        for comp in resolved_comps {
+            if let std::path::Component::Normal(part) = comp {
+                remaining.push(part);
+            }
+        }
+        remaining
+    } else {
+        resolved_comps
+            .filter_map(|comp| match comp {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Check whether a canonicalized target path traverses a dot-prefixed segment when dotfiles are
+/// disabled. Inside `canonical_root`, `.well-known` is exempted only at segment index `0`.
+/// Outside `canonical_root` (`follow_symlinks = true`), only segments after the common ancestor
+/// with `canonical_root` are inspected so host ancestors such as `/tmp/.pytest/root/...` do not
+/// cause false positives.
+pub(super) fn is_canonical_path_blocked_dotfile(
+    resolved: &Path,
+    canonical_root: Option<&Path>,
+) -> bool {
+    if let Some(root_canon) = canonical_root
+        && let Ok(rel) = resolved.strip_prefix(root_canon)
+    {
+        return rel
+            .components()
+            .filter_map(|comp| match comp {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .enumerate()
+            .any(|(idx, part)| {
+                let bytes = part.as_encoded_bytes();
+                bytes.starts_with(b".") && !(idx == 0 && bytes.eq_ignore_ascii_case(b".well-known"))
+            });
+    }
+    divergent_normal_components(resolved, canonical_root)
+        .into_iter()
+        .any(|part| part.as_encoded_bytes().starts_with(b"."))
+}
+
 /// Every build output a Vite manifest names as `file`, `css`, or `assets`.
 fn fingerprinted_outputs(manifest: &Manifest) -> HashSet<String> {
     manifest
@@ -500,76 +567,167 @@ fn fingerprinted_outputs(manifest: &Manifest) -> HashSet<String> {
         .collect()
 }
 
-/// Resolve `clean` under `root`: target or SPA index, confinement, metadata, and sidecar.
+/// Check whether a canonicalized target path resolves to protected build metadata,
+/// even when symlinks point outside `canonical_root`.
+pub(super) fn is_canonical_path_protected(resolved: &Path, canonical_root: Option<&Path>) -> bool {
+    if let Some(root_canon) = canonical_root
+        && let Some(rel) = relative_key(root_canon, resolved)
+    {
+        return is_protected_build_metadata(&rel);
+    }
+    let divergent = divergent_normal_components(resolved, canonical_root);
+    if divergent.iter().any(|seg| {
+        seg.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".vertebra"))
+    }) {
+        return true;
+    }
+    let normals: Vec<&str> = resolved
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    if normals.is_empty() {
+        return false;
+    }
+    let tail_start = normals.len().saturating_sub(2);
+    let tail = normals[tail_start..].join("/");
+    matches_protected_metadata_suffix(&tail)
+}
+
+/// Resolve and open `req.clean` under `root`: target or SPA index, confinement,
+/// protected-metadata and dotfile checks on canonical paths, sidecar negotiation, and body read/open.
 fn resolve_live(
     root: &Path,
     canonical_root: Option<&Path>,
-    clean: &str,
-    allow_spa_fallback: bool,
-    confine: bool,
-    accept_encoding: &str,
-    want_sidecar: bool,
+    req: &LiveResolveRequest,
+    etag_enabled: bool,
 ) -> Option<ResolvedAsset> {
-    let canonical_root = if confine { Some(canonical_root?) } else { None };
-    let confined = |path: &Path| -> Option<PathBuf> {
+    if req.confine && canonical_root.is_none() {
+        return None;
+    }
+    let check_resolved = |path: &Path| -> Option<PathBuf> {
         let resolved = std::fs::canonicalize(path).ok()?;
-        resolved.starts_with(canonical_root?).then_some(resolved)
+        if req.confine && !resolved.starts_with(canonical_root?) {
+            return None;
+        }
+        if is_canonical_path_protected(&resolved, canonical_root) {
+            return None;
+        }
+        if !req.allow_dotfiles && is_canonical_path_blocked_dotfile(&resolved, canonical_root) {
+            return None;
+        }
+        Some(resolved)
     };
-    let requested = if clean.is_empty() {
-        if !allow_spa_fallback {
+    let requested = if req.clean.is_empty() {
+        if !req.allow_spa_fallback {
             return None;
         }
         root.join("index.html")
     } else {
-        root.join(clean)
+        root.join(&req.clean)
     };
-    let (effective, meta, spa_fallback) = match std::fs::metadata(&requested) {
-        Ok(meta) if meta.is_file() => (requested, meta, false),
-        _ if allow_spa_fallback => {
+    let (effective, spa_fallback) = match std::fs::metadata(&requested) {
+        Ok(meta) if meta.is_file() => (requested, false),
+        _ if req.allow_spa_fallback => {
             let index = root.join("index.html");
-            let meta = std::fs::metadata(&index)
-                .ok()
-                .filter(|meta| meta.is_file())?;
-            (index, meta, true)
+            let meta = std::fs::metadata(&index).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            (index, true)
         }
         _ => return None,
     };
-    let read_path = if confine {
-        let resolved = confined(&effective)?;
-        if let Some(root_canon) = canonical_root
-            && let Some(rel) = relative_key(root_canon, &resolved)
-            && is_protected_build_metadata(&rel)
-        {
-            return None;
-        }
-        resolved
-    } else {
-        effective.clone()
-    };
-    let sidecar = if want_sidecar {
-        match resolve_precompressed_sidecar(&effective, accept_encoding) {
-            Some((path, encoding, len)) if confine => {
-                let resolved_sidecar = confined(&path)?;
-                if let Some(root_canon) = canonical_root
-                    && let Some(rel) = relative_key(root_canon, &resolved_sidecar)
-                    && is_protected_build_metadata(&rel)
-                {
-                    return None;
-                }
-                Some((resolved_sidecar, encoding, len))
-            }
-            other => other,
+    let read_path = check_resolved(&effective)?;
+    let sidecar = if req.want_sidecar {
+        match resolve_precompressed_sidecar(&effective, &req.accept_encoding) {
+            Some((path, encoding, _)) => Some((check_resolved(&path)?, encoding)),
+            None => None,
         }
     } else {
         None
     };
+
+    if let Some((sidecar_path, encoding)) = sidecar {
+        let base_meta = std::fs::metadata(&read_path).ok()?;
+        if !base_meta.is_file() {
+            return None;
+        }
+        let base_len = base_meta.len();
+        let etag = weak_etag(base_len, mtime_secs(&base_meta), Some(encoding))?;
+        let etag_matched = etag_enabled
+            && etag.to_str().is_ok_and(|et| {
+                req.if_none_match
+                    .iter()
+                    .any(|inm| crate::response::etag_matches_if_none_match(inm, et))
+            });
+        if etag_matched || req.head_only {
+            let smeta = std::fs::metadata(&sidecar_path).ok()?;
+            if !smeta.is_file() {
+                return None;
+            }
+            return Some(ResolvedAsset {
+                effective,
+                len: base_len,
+                representation_len: smeta.len(),
+                encoding: Some(encoding),
+                etag,
+                spa_fallback,
+                opened: None,
+            });
+        }
+        let file = std::fs::File::open(&sidecar_path).ok()?;
+        let smeta = file.metadata().ok()?;
+        if !smeta.is_file() {
+            return None;
+        }
+        let rep_len = smeta.len();
+        let opened = read_opened_file(file, smeta, req.range.as_deref(), req.inline_limit)?;
+        return Some(ResolvedAsset {
+            effective,
+            len: base_len,
+            representation_len: rep_len,
+            encoding: Some(encoding),
+            etag,
+            spa_fallback,
+            opened: Some(opened),
+        });
+    }
+
+    let file = std::fs::File::open(&read_path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() {
+        return None;
+    }
+    let len = fmeta.len();
+    let etag = weak_etag(len, mtime_secs(&fmeta), None)?;
+    let etag_matched = etag_enabled
+        && etag.to_str().is_ok_and(|et| {
+            req.if_none_match
+                .iter()
+                .any(|inm| crate::response::etag_matches_if_none_match(inm, et))
+        });
+    let opened = if etag_matched || req.head_only {
+        None
+    } else {
+        Some(read_opened_file(
+            file,
+            fmeta,
+            req.range.as_deref(),
+            req.inline_limit,
+        )?)
+    };
     Some(ResolvedAsset {
         effective,
-        read_path,
-        len: meta.len(),
-        mtime_secs: mtime_secs(&meta),
-        sidecar,
+        len,
+        representation_len: len,
+        encoding: None,
+        etag,
         spa_fallback,
+        opened,
     })
 }
 
@@ -609,17 +767,34 @@ fn strip_compression_suffixes_ascii_ci(mut path: &str) -> &str {
     }
 }
 
+const PROTECTED_BUILD_METADATA: &[&str] = &[
+    "manifest.json",
+    ".vite/manifest.json",
+    "ssr-manifest.json",
+    ".vite/ssr-manifest.json",
+    "hot",
+    ".vertebra/importmap.json",
+    ".litestar.json",
+    "tauri.conf.json",
+];
+
+fn matches_protected_metadata_suffix(path: &str) -> bool {
+    let stripped = strip_compression_suffixes_ascii_ci(path).as_bytes();
+    for protected in PROTECTED_BUILD_METADATA {
+        let pb = protected.as_bytes();
+        if stripped.len() >= pb.len()
+            && stripped[stripped.len() - pb.len()..].eq_ignore_ascii_case(pb)
+        {
+            let prefix_len = stripped.len() - pb.len();
+            if prefix_len == 0 || stripped[prefix_len - 1] == b'/' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
-    const PROTECTED: &[&str] = &[
-        "manifest.json",
-        ".vite/manifest.json",
-        "ssr-manifest.json",
-        ".vite/ssr-manifest.json",
-        "hot",
-        ".vertebra/importmap.json",
-        ".litestar.json",
-        "tauri.conf.json",
-    ];
     let clean_path = clean_path.trim_matches('/');
     if clean_path.is_empty() {
         return false;
@@ -642,19 +817,7 @@ pub(crate) fn is_protected_build_metadata(clean_path: &str) -> bool {
             return true;
         }
     }
-    let stripped = strip_compression_suffixes_ascii_ci(clean_path).as_bytes();
-    for p in PROTECTED {
-        let pb = p.as_bytes();
-        if stripped.len() >= pb.len()
-            && stripped[stripped.len() - pb.len()..].eq_ignore_ascii_case(pb)
-        {
-            let prefix_len = stripped.len() - pb.len();
-            if prefix_len == 0 || stripped[prefix_len - 1] == b'/' {
-                return true;
-            }
-        }
-    }
-    false
+    matches_protected_metadata_suffix(clean_path)
 }
 
 fn resolve_precompressed_sidecar(

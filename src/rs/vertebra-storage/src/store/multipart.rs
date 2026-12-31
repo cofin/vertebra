@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::{Bytes, BytesMut};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use object_store::path::Path as StorePath;
 use object_store::{
     Attributes, MultipartUpload, ObjectStore, PutMode, PutOptions, PutPayload, PutResult,
@@ -156,7 +156,7 @@ impl MultipartUploadSession {
         async fn await_part(len: usize, fut: UploadPart) -> object_store::Result<usize> {
             fut.await.map(|()| len)
         }
-        let mut stream = futures::stream::iter(std::iter::once(first).chain(parts_iter))
+        let mut stream = futures_util::stream::iter(std::iter::once(first).chain(parts_iter))
             .map(|part| {
                 let len = part.len();
                 await_part(len, upload.put_part(PutPayload::from(part)))
@@ -582,14 +582,16 @@ impl MemoryConditionalUpload {
 impl MultipartUpload for MemoryConditionalUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         if self.closed {
-            return Box::pin(futures::future::ready(Err(object_store::Error::Generic {
-                store: "InMemory",
-                source: format!("multipart upload for '{}' is already closed", self.location)
-                    .into(),
-            })));
+            return Box::pin(futures_util::future::ready(Err(
+                object_store::Error::Generic {
+                    store: "InMemory",
+                    source: format!("multipart upload for '{}' is already closed", self.location)
+                        .into(),
+                },
+            )));
         }
         self.parts.push(data);
-        Box::pin(futures::future::ready(Ok(())))
+        Box::pin(futures_util::future::ready(Ok(())))
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {

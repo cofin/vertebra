@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
-use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery};
+use vertebra_core::bridge::{BatchBridge, BridgeResponse, StreamDelivery, TryStreamDelivery};
 #[cfg(test)]
 use vertebra_core::buffer::CacheLine;
 use vertebra_core::protocol::flags;
@@ -143,22 +143,30 @@ impl BridgeCorrelation {
                 Some(corr) => corr.deliver_stream_frame(frame),
                 None => StreamDelivery::Closed,
             }));
+            let weak_try = Arc::downgrade(self);
+            bridge.set_try_stream_sink(Arc::new(move |frame| match weak_try.upgrade() {
+                Some(corr) => corr.try_deliver_stream_frame(frame),
+                None => TryStreamDelivery::Closed,
+            }));
         }
     }
 
-    fn deliver_stream_frame(
-        &self,
-        frame: vertebra_core::bridge::ResponseStreamFrame,
-    ) -> StreamDelivery {
-        let is_probe = !frame.is_first()
+    fn is_liveness_probe(frame: &vertebra_core::bridge::ResponseStreamFrame) -> bool {
+        !frame.is_first()
             && !frame.is_terminal()
             && !frame.is_error()
             && !frame.has_trailers()
             && !frame.is_sse_publish()
             && !frame.is_sse_attach()
             && frame.body.is_empty()
-            && frame.headers_raw.is_empty();
-        if is_probe && !self.streams.is_active(frame.request_id) {
+            && frame.headers_raw.is_empty()
+    }
+
+    fn deliver_stream_frame(
+        &self,
+        frame: vertebra_core::bridge::ResponseStreamFrame,
+    ) -> StreamDelivery {
+        if Self::is_liveness_probe(&frame) && !self.streams.is_active(frame.request_id) {
             match self.probe_pending_open(frame.request_id) {
                 PendingProbe::Open => return StreamDelivery::Accepted,
                 PendingProbe::Closed => return StreamDelivery::Closed,
@@ -167,6 +175,21 @@ impl BridgeCorrelation {
         }
         self.streams
             .deliver_blocking(frame, |id, response| self.complete(id, response))
+    }
+
+    fn try_deliver_stream_frame(
+        &self,
+        frame: vertebra_core::bridge::ResponseStreamFrame,
+    ) -> TryStreamDelivery {
+        if Self::is_liveness_probe(&frame) && !self.streams.is_active(frame.request_id) {
+            match self.probe_pending_open(frame.request_id) {
+                PendingProbe::Open => return TryStreamDelivery::Accepted,
+                PendingProbe::Closed => return TryStreamDelivery::Closed,
+                PendingProbe::Missing => {}
+            }
+        }
+        self.streams
+            .try_deliver(frame, |id, response| self.complete(id, response))
     }
 
     fn probe_pending_open(&self, correlation_id: u64) -> PendingProbe {
@@ -851,6 +874,61 @@ pub(super) mod tests {
         assert_eq!(
             corr.deliver_stream_frame(probe_frame(unknown_id)),
             StreamDelivery::Closed
+        );
+    }
+
+    #[test]
+    fn try_deliver_stream_frame_returns_would_block_when_channel_is_full() {
+        use vertebra_core::bridge::ResponseStreamFrame;
+        use vertebra_core::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
+
+        let corr = Arc::new(BridgeCorrelation::with_capacity_and_queue_depth(64, 1));
+        let (tx, mut rx) = oneshot::channel();
+        let req_id = corr.register_pending(tx).expect("register stream");
+
+        // First frame fills the depth-1 channel.
+        let first = ResponseStreamFrame {
+            request_id: req_id,
+            status: 200,
+            flags: FLAG_STREAMING | FLAG_HEADERS_SENT,
+            headers_raw: Bytes::new(),
+            body: Bytes::from_static(b"first"),
+        };
+        assert_eq!(
+            corr.try_deliver_stream_frame(first),
+            TryStreamDelivery::Accepted
+        );
+        let pending = rx.try_recv().expect("stream opened");
+        let stream_rx = pending.stream_rx.expect("stream receiver");
+
+        // Second frame cannot fit immediately and must return WouldBlock with the frame intact.
+        let second = ResponseStreamFrame {
+            request_id: req_id,
+            status: 200,
+            flags: FLAG_STREAMING | FLAG_FINAL,
+            headers_raw: Bytes::new(),
+            body: Bytes::from_static(b"second"),
+        };
+        match corr.try_deliver_stream_frame(second) {
+            TryStreamDelivery::WouldBlock(returned) => {
+                assert_eq!(returned.request_id, req_id);
+                assert_eq!(returned.body, Bytes::from_static(b"second"));
+            }
+            other => panic!("expected WouldBlock, got {other:?}"),
+        }
+
+        // Dropping the client receiver transitions try_deliver to Closed.
+        drop(stream_rx);
+        let after_drop = ResponseStreamFrame {
+            request_id: req_id,
+            status: 200,
+            flags: FLAG_STREAMING | FLAG_FINAL,
+            headers_raw: Bytes::new(),
+            body: Bytes::from_static(b"late"),
+        };
+        assert_eq!(
+            corr.try_deliver_stream_frame(after_drop),
+            TryStreamDelivery::Closed
         );
     }
 }

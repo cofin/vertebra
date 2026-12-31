@@ -37,12 +37,17 @@ impl CompiledPathMatcher {
                 if prefix.is_empty() {
                     match_all = true;
                 } else {
-                    prefixes.push(prefix.to_owned());
+                    prefixes.push(
+                        vertebra_core::router::collapse_repeated_slashes(prefix).into_owned(),
+                    );
                 }
-            } else if trimmed.ends_with('/') && trimmed.len() > 1 {
-                prefixes.push(trimmed.to_owned());
             } else {
-                exact.push(trimmed.to_owned());
+                let norm = vertebra_core::router::collapse_repeated_slashes(trimmed);
+                if norm.ends_with('/') && norm.len() > 1 {
+                    prefixes.push(norm.into_owned());
+                } else {
+                    exact.push(norm.into_owned());
+                }
             }
         }
         Self {
@@ -58,16 +63,18 @@ impl CompiledPathMatcher {
         !self.match_all && self.exact.is_empty() && self.prefixes.is_empty()
     }
 
-    /// Return `true` when `path` matches any compiled pattern without heap allocation.
+    /// Return `true` when `path` matches any compiled pattern after collapsing repeated slashes.
     #[inline]
     pub fn matches(&self, path: &str) -> bool {
         if self.match_all {
             return true;
         }
-        if self.exact.iter().any(|p| p == path) {
+        let norm = vertebra_core::router::collapse_repeated_slashes(path);
+        let p = norm.as_ref();
+        if self.exact.iter().any(|e| e == p) {
             return true;
         }
-        self.prefixes.iter().any(|prefix| path.starts_with(prefix))
+        self.prefixes.iter().any(|prefix| p.starts_with(prefix))
     }
 }
 

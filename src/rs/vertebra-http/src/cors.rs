@@ -67,10 +67,19 @@ pub struct CompiledCorsOffload {
 
 impl CompiledCorsOffload {
     pub fn new(config: CorsOffloadConfig) -> Self {
-        let origin_regex = config
-            .allow_origin_regex
-            .as_deref()
-            .and_then(|pat| Regex::new(&format!("^(?:{pat})$")).ok());
+        let origin_regex = config.allow_origin_regex.as_deref().and_then(|pat| {
+            match Regex::new(&format!("^(?:{pat})$")) {
+                Ok(re) => Some(re),
+                Err(error) => {
+                    tracing::warn!(
+                        pattern = pat,
+                        error = %error,
+                        "ignoring invalid CORS allow_origin_regex pattern"
+                    );
+                    None
+                }
+            }
+        });
         let has_wildcard_origin = config.allow_origins.iter().any(|o| o == "*");
         let is_wildcard_with_credentials = config.allow_credentials && has_wildcard_origin;
         let needs_vary_origin = config.allow_credentials || !has_wildcard_origin;
@@ -104,6 +113,11 @@ impl CompiledCorsOffload {
             expose_headers_header,
             max_age_header,
         }
+    }
+
+    /// Return `true` when CORS allows wildcard `"*"` origins without credentials.
+    pub fn allows_wildcard_origin(&self) -> bool {
+        self.has_wildcard_origin && !self.is_wildcard_with_credentials
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
@@ -395,5 +409,43 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("*")
         );
+    }
+
+    #[test]
+    fn allow_origin_regex_anchors_valid_patterns_and_ignores_invalid_regex() {
+        let valid = CorsOffloadConfig {
+            allow_origin_regex: Some(r"https://[a-z0-9-]+\.example\.com".to_string()),
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(valid.is_origin_allowed("https://app-1.example.com"));
+        assert!(!valid.is_origin_allowed("https://app-1.example.com.evil.test"));
+        assert!(!valid.allows_wildcard_origin());
+
+        let invalid = CorsOffloadConfig {
+            allow_origins: vec!["https://explicit.example.com".to_string()],
+            allow_origin_regex: Some("[unclosed".to_string()),
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(invalid.origin_regex.is_none());
+        assert!(invalid.is_origin_allowed("https://explicit.example.com"));
+        assert!(!invalid.is_origin_allowed("https://other.example.com"));
+
+        let wildcard = CorsOffloadConfig {
+            allow_origins: vec!["*".to_string()],
+            allow_credentials: false,
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(wildcard.allows_wildcard_origin());
+
+        let wildcard_creds = CorsOffloadConfig {
+            allow_origins: vec!["*".to_string()],
+            allow_credentials: true,
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(!wildcard_creds.allows_wildcard_origin());
     }
 }

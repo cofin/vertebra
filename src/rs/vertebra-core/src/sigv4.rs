@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use crate::util::{hmac_sha256, sha256_hex};
+use crate::util::{hmac_sha256, percent_decode_bytes_lossy, sha256_hex};
 
 /// Credentials and scope for one SigV4 signature.
 #[derive(Clone, PartialEq, Eq)]
@@ -44,28 +44,6 @@ pub fn encode_rfc3986(input: &[u8], out: &mut String) {
     }
 }
 
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push((hi * 16 + lo) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
 /// Build the SigV4 canonical URI path, encoding each path segment once (S3) or twice (other AWS services).
 pub fn canonical_uri(path: &str, double_encode: bool) -> String {
     if path.is_empty() || path == "/" {
@@ -77,7 +55,7 @@ pub fn canonical_uri(path: &str, double_encode: bool) -> String {
             out.push('/');
         }
         let mut once = String::with_capacity(segment.len());
-        encode_rfc3986(&percent_decode(segment), &mut once);
+        encode_rfc3986(&percent_decode_bytes_lossy(segment.as_bytes()), &mut once);
         if double_encode {
             encode_rfc3986(once.as_bytes(), &mut out);
         } else {
@@ -99,9 +77,14 @@ pub fn canonical_query(query: Option<&str>) -> String {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             let mut encoded_name = String::new();
             let mut encoded_value = String::new();
-            encode_rfc3986(&percent_decode(&name.replace('+', " ")), &mut encoded_name);
+            let name_spaces = name.replace('+', " ");
+            let value_spaces = value.replace('+', " ");
             encode_rfc3986(
-                &percent_decode(&value.replace('+', " ")),
+                &percent_decode_bytes_lossy(name_spaces.as_bytes()),
+                &mut encoded_name,
+            );
+            encode_rfc3986(
+                &percent_decode_bytes_lossy(value_spaces.as_bytes()),
                 &mut encoded_value,
             );
             (encoded_name, encoded_value)

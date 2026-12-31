@@ -375,9 +375,19 @@ impl SybaseClientConfig {
         if self.tls_profile == TlsProfile::Strict && !self.tls_mode.requires_immediate_tls() {
             return Err(SybaseError::config(format!(
                 "tls_profile `strict` cannot be combined with TLS mode `{}` because it permits a \
-                 plaintext connection; use require, verify-ca, or verify-full",
+                 plaintext connection; use `require` with `ca_pem`, `verify-ca`, or `verify-full`",
                 self.tls_mode.as_str()
             )));
+        }
+        if self.tls_profile == TlsProfile::Strict
+            && self.tls_mode == SybaseTlsMode::Require
+            && self.ca_pem.is_none()
+        {
+            return Err(SybaseError::config(
+                "tls_profile `strict` cannot be combined with TLS mode `require` without `ca_pem` \
+                 because it skips server certificate verification; provide `ca_pem` or use \
+                 `verify-ca` or `verify-full`",
+            ));
         }
         Ok(())
     }
@@ -440,7 +450,7 @@ mod tests {
         assert_eq!(err.kind, SybaseErrorKind::Interface);
         assert!(
             err.message
-                .contains("use require, verify-ca, or verify-full")
+                .contains("use `require` with `ca_pem`, `verify-ca`, or `verify-full`")
         );
 
         let err_prefer = SybaseClientConfig::from_dsn(
@@ -448,6 +458,20 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_prefer.kind, SybaseErrorKind::Interface);
+
+        let err_require_no_ca = SybaseClientConfig::from_dsn(
+            "sybase://db.local/appdb?tls_mode=require&tls_profile=strict",
+        )
+        .unwrap_err();
+        assert_eq!(err_require_no_ca.kind, SybaseErrorKind::Interface);
+        assert!(err_require_no_ca.message.contains("without `ca_pem`"));
+
+        let mut require_with_ca =
+            SybaseClientConfig::from_dsn("sybase://db.local/appdb?tls_mode=require").unwrap();
+        require_with_ca.tls_profile = TlsProfile::Strict;
+        require_with_ca.ca_pem =
+            Some(b"-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n".to_vec());
+        assert!(require_with_ca.validate().is_ok());
     }
 
     #[test]

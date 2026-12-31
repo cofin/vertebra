@@ -21,6 +21,7 @@ pub(crate) enum RelativePathError {
     AbsoluteOrBackslash,
     Traversal,
     CurDir,
+    InvalidSegment,
 }
 
 /// Validate a relative POSIX path and return its normal path components.
@@ -30,6 +31,9 @@ pub(crate) fn parse_relative_posix_components(
 ) -> std::result::Result<Vec<&std::ffi::OsStr>, RelativePathError> {
     if raw.is_empty() {
         return Err(RelativePathError::Empty);
+    }
+    if raw.contains('\0') {
+        return Err(RelativePathError::InvalidSegment);
     }
     if !allow_curdir && raw.split('/').any(|part| part == ".") {
         return Err(RelativePathError::CurDir);
@@ -49,7 +53,16 @@ pub(crate) fn parse_relative_posix_components(
                     return Err(RelativePathError::CurDir);
                 }
             }
-            Component::Normal(seg) => segments.push(seg),
+            Component::Normal(seg) => {
+                if seg
+                    .as_encoded_bytes()
+                    .last()
+                    .is_some_and(|&b| b == b'.' || b == b' ')
+                {
+                    return Err(RelativePathError::InvalidSegment);
+                }
+                segments.push(seg);
+            }
         }
     }
     Ok(segments)
@@ -67,6 +80,9 @@ pub(crate) fn validate_output_name(name: &str) -> std::result::Result<(), String
         )),
         Err(RelativePathError::AbsoluteOrBackslash) => Err(format!(
             "Bundle output_name '{name}' must be a relative POSIX path"
+        )),
+        Err(RelativePathError::InvalidSegment) => Err(format!(
+            "Bundle output_name '{name}' contains an invalid path segment"
         )),
         Err(RelativePathError::Traversal | RelativePathError::CurDir) => Err(format!(
             "Bundle output_name '{name}' must not escape the output directory"

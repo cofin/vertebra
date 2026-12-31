@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures_util::stream::BoxStream;
 use md5::Md5;
 use sha2::{Digest, Sha256};
 
@@ -219,7 +219,7 @@ pub(super) struct VerifyingStream {
     pub(super) hasher: Option<Sha256>,
 }
 
-impl futures::Stream for VerifyingStream {
+impl futures_util::Stream for VerifyingStream {
     type Item = Result<Bytes, StorageError>;
 
     fn poll_next(

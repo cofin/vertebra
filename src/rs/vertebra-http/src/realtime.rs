@@ -36,14 +36,19 @@ use crate::response::CorrelationCancelGuard;
 use crate::routing::REALTIME_HANDLER_ID;
 use crate::server::ServerState;
 use crate::ws_mount::{
-    WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
-    is_websocket_upgrade_parts, run_ws_connection,
+    WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_h2_handshake_response,
+    build_handshake_response, is_h2_websocket_connect_parts, is_websocket_upgrade_parts,
+    run_ws_connection,
 };
 
-/// Prefix of the `Sec-WebSocket-Protocol` item that carries a ticket.
-pub const TICKET_PREFIX: &str = "vertebra.ticket.";
-/// Length of a ticket after [`TICKET_PREFIX`]: 32 random bytes as unpadded URL-safe base64.
-pub const TICKET_CHARS: usize = 43;
+/// Prefix of the `Sec-WebSocket-Protocol` item that carries a connect token.
+pub const TICKET_PREFIX: &str = "wsct.";
+/// Length of the unpadded URL-safe base64 token identifier (16 random bytes).
+pub const TICKET_ID_CHARS: usize = 22;
+/// Length of the unpadded URL-safe base64 token secret (32 random bytes).
+pub const TICKET_SECRET_CHARS: usize = 43;
+/// Total ASCII length of a canonical connect token (`wsct.<22-char-id>.<43-char-secret>`).
+pub const TICKET_CHARS: usize = TICKET_PREFIX.len() + TICKET_ID_CHARS + 1 + TICKET_SECRET_CHARS;
 
 const TOPIC_MAX_BYTES: usize = 128;
 
@@ -249,14 +254,14 @@ pub fn origin_allowed(origins: &[String], origin: &str) -> bool {
         .any(|allowed| allowed.as_bytes() == origin.as_bytes())
 }
 
-/// The ticket a client offered in `Sec-WebSocket-Protocol`.
+/// The connect token a client offered in `Sec-WebSocket-Protocol`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketOffer<'a> {
-    /// No ticket item.
+    /// No connect token item.
     None,
-    /// Exactly one well-formed ticket, without [`TICKET_PREFIX`].
+    /// Exactly one well-formed canonical connect token (`wsct.<22-char-id>.<43-char-secret>`).
     One(&'a str),
-    /// A malformed ticket, more than one ticket, or an unreadable header value.
+    /// A malformed connect token, more than one token, or an unreadable header value.
     Invalid,
 }
 
@@ -270,11 +275,33 @@ fn offered_items(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .filter(|item| !item.is_empty())
 }
 
+fn b64url_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn is_canonical_b64url(segment: &[u8], trailing_mask: u8) -> bool {
+    let Some((&last, prefix)) = segment.split_last() else {
+        return false;
+    };
+    prefix.iter().all(|&byte| b64url_value(byte).is_some())
+        && b64url_value(last).is_some_and(|value| (value & trailing_mask) == 0)
+}
+
 fn well_formed_ticket(ticket: &str) -> bool {
-    ticket.len() == TICKET_CHARS
-        && ticket
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    let bytes = ticket.as_bytes();
+    let dot_index = TICKET_PREFIX.len() + TICKET_ID_CHARS;
+    bytes.len() == TICKET_CHARS
+        && bytes.starts_with(TICKET_PREFIX.as_bytes())
+        && bytes[dot_index] == b'.'
+        && is_canonical_b64url(&bytes[TICKET_PREFIX.len()..dot_index], 0x0f)
+        && is_canonical_b64url(&bytes[dot_index + 1..], 0x03)
 }
 
 /// Parse every `Sec-WebSocket-Protocol` value into a ticket offer and the selected protocol.
@@ -294,7 +321,7 @@ pub fn parse_offer<'a>(
     } else {
         TicketOffer::None
     };
-    for ticket in offered_items(headers).filter_map(|item| item.strip_prefix(TICKET_PREFIX)) {
+    for ticket in offered_items(headers).filter(|item| item.starts_with(TICKET_PREFIX)) {
         offer = match offer {
             TicketOffer::None if well_formed_ticket(ticket) => TicketOffer::One(ticket),
             _ => TicketOffer::Invalid,
@@ -309,7 +336,7 @@ pub fn parse_offer<'a>(
     (offer, selected)
 }
 
-/// SHA-256 of the ASCII ticket, the key of its grant.
+/// SHA-256 of the full ASCII connect token (`wsct.<id>.<secret>`), the key of its grant.
 pub fn ticket_digest(ticket: &str) -> [u8; GRANT_DIGEST_BYTES] {
     Sha256::digest(ticket.as_bytes()).into()
 }
@@ -538,8 +565,12 @@ pub(crate) async fn dispatch_op(
     }
 }
 
-fn backpressure_rejection(reason: crate::backpressure::RejectionReason) -> HttpResponse {
-    let status = StatusCode::from_u16(reason.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+fn backpressure_rejection(
+    reason: crate::backpressure::RejectionReason,
+    overload_status: Option<u16>,
+) -> HttpResponse {
+    let status = StatusCode::from_u16(reason.status_with_override(overload_status))
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     Response::builder()
         .status(status)
         .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
@@ -752,15 +783,22 @@ pub async fn handle_realtime_upgrade(
     };
     let config = &mount.config;
     let headers = &parts.headers;
-    if !is_websocket_upgrade_parts(&parts.method, parts.version, headers) {
+    let is_h2_connect =
+        is_h2_websocket_connect_parts(&parts.method, parts.version, headers, &parts.extensions);
+    if !is_h2_connect && !is_websocket_upgrade_parts(&parts.method, parts.version, headers) {
         return rejection(StatusCode::BAD_REQUEST);
     }
-    let Some(sec_key) = headers
-        .get(header::SEC_WEBSOCKET_KEY)
-        .and_then(|value| value.to_str().ok())
-        .filter(|key| !key.is_empty())
-    else {
-        return rejection(StatusCode::BAD_REQUEST);
+    let sec_key = if is_h2_connect {
+        ""
+    } else {
+        match headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .and_then(|value| value.to_str().ok())
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) => key,
+            None => return rejection(StatusCode::BAD_REQUEST),
+        }
     };
     let Some(on_upgrade) = on_upgrade else {
         return rejection(StatusCode::UPGRADE_REQUIRED);
@@ -783,10 +821,11 @@ pub async fn handle_realtime_upgrade(
         Err(status) => return rejection(status),
     };
 
+    let req_path = vertebra_core::router::collapse_repeated_slashes(parts.uri.path());
     let handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
-        match controller.try_acquire_for_path(parts.uri.path()).await {
+        match controller.try_acquire_for_path(req_path.as_ref()).await {
             Ok(permit) => Some(permit),
-            Err(reason) => return backpressure_rejection(reason),
+            Err(reason) => return backpressure_rejection(reason, controller.overload_status()),
         }
     } else {
         None
@@ -794,7 +833,7 @@ pub async fn handle_realtime_upgrade(
     let stream_guard = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(reason) => return backpressure_rejection(reason),
+            Err(reason) => return backpressure_rejection(reason, controller.overload_status()),
         }
     } else {
         None
@@ -869,14 +908,15 @@ pub async fn handle_realtime_upgrade(
 
     let room_rx = state.pubsub_broker.subscribe_raw(&accepted.room_topic);
     let subprotocol = selected.map(str::to_owned);
-    let response = build_handshake_response(
-        sec_key,
-        false,
-        WebSocketHandshakeDecision::Accept {
-            subprotocol: subprotocol.clone(),
-            headers: Vec::new(),
-        },
-    )
+    let accept = WebSocketHandshakeDecision::Accept {
+        subprotocol: subprotocol.clone(),
+        headers: Vec::new(),
+    };
+    let response = if is_h2_connect {
+        build_h2_handshake_response(accept)
+    } else {
+        build_handshake_response(sec_key, false, accept)
+    }
     .map(Either::Left);
 
     let recheck = mount.recheck;
@@ -1011,7 +1051,10 @@ async fn run_realtime_connection(
                                 }
                             }
                             ReplyRecord::Publish(bytes) => {
-                                channel.state.pubsub_broker.pubsub_publish(&room_topic, bytes, None);
+                                channel
+                                    .state
+                                    .pubsub_broker
+                                    .publish_raw_only(&room_topic, bytes);
                             }
                             ReplyRecord::Topic(_) | ReplyRecord::Expiry(_) => {}
                         }
@@ -1032,7 +1075,9 @@ mod tests {
 
     use super::*;
 
-    const TICKET: &str = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde";
+    const TICKET: &str = "wsct.AAECAwQFBgcICQoLDA0ODw.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const OTHER_TICKET: &str =
+        "wsct.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const LIVE_STATE: &str = "vertebra.livestate.v1";
 
     fn grant(seed: u32, expires_at_ms: u64) -> GrantRecord {
@@ -1212,11 +1257,25 @@ mod tests {
 
     #[test]
     fn parse_offer_cases() {
-        let ticket_item = format!("{TICKET_PREFIX}{TICKET}");
-        let other_ticket = format!("{TICKET_PREFIX}{}", "z".repeat(TICKET_CHARS));
-        let short_ticket = format!("{TICKET_PREFIX}{}", &TICKET[..TICKET_CHARS - 1]);
-        let long_ticket = format!("{TICKET_PREFIX}{TICKET}A");
-        let padded_ticket = format!("{TICKET_PREFIX}{}=", &TICKET[..TICKET_CHARS - 1]);
+        let ticket_item = TICKET.to_owned();
+        let other_ticket = OTHER_TICKET.to_owned();
+        let short_ticket = TICKET[..TICKET_CHARS - 1].to_owned();
+        let long_ticket = format!("{TICKET}A");
+        let padded_ticket = format!("{}=", &TICKET[..TICKET_CHARS - 1]);
+        let double_prefixed = format!("{TICKET_PREFIX}{TICKET}");
+        let wrong_dot = format!(
+            "{}{}.{}{}",
+            TICKET_PREFIX,
+            &TICKET[5..26],
+            &TICKET[26..27],
+            &TICKET[28..]
+        );
+        let missing_dot = format!("{}{}{}A", TICKET_PREFIX, &TICKET[5..27], &TICKET[28..]);
+        let bad_char = format!("{}+", &TICKET[..TICKET_CHARS - 1]);
+        let non_canonical_id = format!("{}z.{}", &TICKET[..26], &TICKET[28..]);
+        let non_canonical_secret = format!("{}z", &TICKET[..TICKET_CHARS - 1]);
+        let uppercase_prefix = format!("WSCT.{}", &TICKET[TICKET_PREFIX.len()..]);
+        let non_wsct_ticket = format!("legacy.ticket.{}", &TICKET[28..]);
         let server = protocols(&["app.v2", LIVE_STATE]);
 
         let cases: Vec<(&str, Vec<String>, TicketOffer<'_>, Option<&str>)> = vec![
@@ -1245,13 +1304,13 @@ mod tests {
                 None,
             ),
             (
-                "42 characters",
+                "70 characters",
                 vec![format!("{LIVE_STATE}, {short_ticket}")],
                 TicketOffer::Invalid,
                 Some(LIVE_STATE),
             ),
             (
-                "44 characters",
+                "72 characters",
                 vec![long_ticket],
                 TicketOffer::Invalid,
                 None,
@@ -1261,6 +1320,42 @@ mod tests {
                 vec![padded_ticket],
                 TicketOffer::Invalid,
                 None,
+            ),
+            (
+                "double prefix",
+                vec![format!("{LIVE_STATE}, {double_prefixed}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
+            ),
+            (
+                "wrong dot placement",
+                vec![format!("{LIVE_STATE}, {wrong_dot}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
+            ),
+            (
+                "missing inner dot",
+                vec![format!("{LIVE_STATE}, {missing_dot}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
+            ),
+            (
+                "non-base64url character",
+                vec![format!("{LIVE_STATE}, {bad_char}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
+            ),
+            (
+                "non-canonical id trailing bits",
+                vec![format!("{LIVE_STATE}, {non_canonical_id}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
+            ),
+            (
+                "non-canonical secret trailing bits",
+                vec![format!("{LIVE_STATE}, {non_canonical_secret}")],
+                TicketOffer::Invalid,
+                Some(LIVE_STATE),
             ),
             (
                 "bare prefix",
@@ -1300,9 +1395,15 @@ mod tests {
             ),
             (
                 "ticket prefix case differs",
-                vec![format!("Vertebra.Ticket.{TICKET}")],
+                vec![uppercase_prefix],
                 TicketOffer::None,
                 None,
+            ),
+            (
+                "non-wsct prefix ignored as non-ticket",
+                vec![format!("{LIVE_STATE}, {non_wsct_ticket}")],
+                TicketOffer::None,
+                Some(LIVE_STATE),
             ),
             (
                 "empty items",
@@ -1320,6 +1421,10 @@ mod tests {
 
         let headers = offer_headers(&[&format!("{LIVE_STATE}, {ticket_item}")]);
         assert_eq!(parse_offer(&headers, &[]), (TicketOffer::One(TICKET), None));
+        assert_eq!(
+            parse_offer(&headers, std::slice::from_ref(&ticket_item)),
+            (TicketOffer::One(TICKET), None)
+        );
         assert_eq!(
             parse_offer(&headers, &[ticket_item, LIVE_STATE.to_owned()]),
             (TicketOffer::One(TICKET), Some(LIVE_STATE))
@@ -1386,7 +1491,7 @@ mod tests {
         assert_eq!(TICKET.len(), TICKET_CHARS);
         assert_eq!(
             hex,
-            "66d27e314791655cbe60778c7fed321adb0361c32020049d17bcfd25e5934922"
+            "955fa21afc663685f161e89a1c22c6fea68e3f3ee6f93188aada2fdba0973993"
         );
     }
 
@@ -1468,7 +1573,7 @@ mod tests {
     }
 
     fn ticket_offer() -> String {
-        format!("{LIVE_STATE}, {TICKET_PREFIX}{TICKET}")
+        format!("{LIVE_STATE}, {TICKET}")
     }
 
     #[test]

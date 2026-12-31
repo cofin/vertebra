@@ -24,6 +24,7 @@ use crate::asgi::AsgiScope;
 use crate::headers::{Headers, compact_pairs_dict, path_params_dict, wire_str};
 use crate::rsgi::http::RsgiHttpProtocol;
 use crate::rsgi::scope::RsgiScope;
+use crate::rsgi::sync::RsgiSyncHttpProtocol;
 use crate::wsgi::environ::WsgiEnviron;
 
 #[inline]
@@ -228,7 +229,7 @@ impl SyntheticRequest {
     #[inline]
     pub fn http_version_tag(http_version: &str) -> u8 {
         match http_version {
-            "1.0" => 0,
+            "1" | "1.0" => 0,
             "1.1" => 1,
             "2" | "2.0" => 2,
             "3" | "3.0" => 3,
@@ -803,7 +804,7 @@ impl Request {
         )
     }
 
-    /// Return an RSGI v1.6 scope backed by this request's snapshot slot.
+    /// Return an RSGI 2.0 scope backed by this request's snapshot slot.
     #[pyo3(signature = (scheme="http", server="127.0.0.1:8000", client="127.0.0.1:0", root_path=""))]
     fn rsgi_scope(&self, scheme: &str, server: &str, client: &str, root_path: &str) -> RsgiScope {
         RsgiScope::from_batch(
@@ -848,11 +849,22 @@ impl Request {
         Ok(pyo3::intern!(py, "").clone())
     }
 
-    /// Return a native RSGI v1.6 HTTP protocol handler for this request.
+    /// Return a native RSGI 2.0 HTTP protocol handler for this request.
     fn rsgi_protocol<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, RsgiHttpProtocol>> {
         new_gc_tracked(
             py,
             RsgiHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false, None),
+        )
+    }
+
+    /// Return a native synchronous RSGI 2.0 HTTP protocol handler for this request.
+    fn rsgi_sync_protocol<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, RsgiSyncHttpProtocol>> {
+        Bound::new(
+            py,
+            RsgiSyncHttpProtocol::from_batch(Arc::clone(&self.batch), self.index, false, false),
         )
     }
 

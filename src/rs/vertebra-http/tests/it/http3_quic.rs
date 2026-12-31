@@ -967,6 +967,19 @@ async fn test_webtransport_connect_bidi_streams_datagrams_and_concurrent_h3() {
                     .iter()
                     .any(|(k, v)| k == b"x-wt-client" && v == b"yes")
             );
+            for forged in [
+                b"x-vertebra-mtls-subject".as_slice(),
+                b"x-vertebra-mtls-sha256".as_slice(),
+                b"x-client-ssl-san-uri".as_slice(),
+            ] {
+                assert!(
+                    !session
+                        .headers()
+                        .iter()
+                        .any(|(k, _)| k.as_slice() == forged),
+                    "unverified identity header must be stripped when ingress_state is None"
+                );
+            }
             let session = Arc::new(session);
 
             let push_stream = session.open_bi().await.unwrap();
@@ -1020,6 +1033,9 @@ async fn test_webtransport_connect_bidi_streams_datagrams_and_concurrent_h3() {
         .method(http::Method::CONNECT)
         .uri("https://localhost/wt?room=1")
         .header("x-wt-client", "yes")
+        .header("x-vertebra-mtls-subject", "CN=spoofed")
+        .header("x-vertebra-mtls-sha256", "deadbeef")
+        .header("x-client-ssl-san-uri", "spiffe://spoof/evil")
         .body(())
         .unwrap();
     connect_req
@@ -2108,4 +2124,254 @@ async fn test_server_webtransport_shm_multiworker_streams_and_datagrams() {
     readers.stop_and_join_all().await;
     let _ = w0.await;
     let _ = w1.await;
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "test holds the global BatchBridge mutex across awaits to serialize singleton access"
+)]
+async fn test_shared_max_connections_does_not_starve_tcp_or_http3() {
+    use bytes::Buf as _;
+
+    let _guard = crate::lock_bridge();
+    let (cert_file, key_file, cert_der) = generate_test_tls_files();
+
+    // max_connections == 1 with HTTP/3 enabled must not starve either HTTP/3 or TCP.
+    {
+        let mut table = RouteTable::new();
+        table.insert("POST", "/echo");
+        let router = Arc::new(Router::from_table(table).unwrap());
+        let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
+        let collector_tx = spawn_echo_and_stream_worker();
+
+        let listener = bind_tcp_with_free_udp_twin().await;
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(ServerConfig {
+            bind: addr,
+            max_connections: 1,
+            tls: Some(TlsConfig {
+                cert_path: cert_file.path().to_path_buf(),
+                key_path: key_file.path().to_path_buf(),
+                ..Default::default()
+            }),
+            http3: Http3Config {
+                enabled: true,
+                alt_svc_max_age: 3600,
+                max_concurrent_bidi_streams: 16,
+                keep_alive_interval_ms: 0,
+                ..Default::default()
+            },
+            ..ServerConfig::default()
+        });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_handle = tokio::spawn(async move {
+            server::run_with_listener(
+                listener,
+                config,
+                router,
+                dispatcher,
+                vec![collector_tx],
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let (h3_ep, mut send_req, driver_task) =
+            tokio::time::timeout(Duration::from_secs(5), connect_h3_client(addr, &cert_der))
+                .await
+                .expect("HTTP/3 client must connect when max_connections=1");
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://localhost/echo")
+            .body(())
+            .unwrap();
+        let mut stream = send_req.send_request(req).await.unwrap();
+        stream.send_data(Bytes::from_static(b"h3-1")).await.unwrap();
+        stream.finish().await.unwrap();
+        let resp = stream.recv_response().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(body, b"h3-worker:h3-1");
+        drop(send_req);
+        h3_ep.close(0u32.into(), b"done");
+        let _ = driver_task.await;
+
+        let reqwest_cert = reqwest::Certificate::from_der(&cert_der).unwrap();
+        let https_client = reqwest::Client::builder()
+            .add_root_certificate(reqwest_cert)
+            .resolve("localhost", addr)
+            .http1_only()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let tcp_resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            https_client
+                .post(format!("https://localhost:{}/echo", addr.port()))
+                .header("connection", "close")
+                .body("tcp-1")
+                .send(),
+        )
+        .await
+        .expect("TCP HTTPS client must connect when max_connections=1")
+        .unwrap();
+        assert_eq!(tcp_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(tcp_resp.bytes().await.unwrap().as_ref(), b"h3-worker:tcp-1");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("server must shut down cleanly")
+            .unwrap();
+    }
+
+    // max_connections == 2 with HTTP/3 enabled allows 2 concurrent connections on either listener.
+    {
+        let mut table = RouteTable::new();
+        table.insert("POST", "/echo");
+        table.insert("GET", "/hold");
+        let router = Arc::new(Router::from_table(table).unwrap());
+        let dispatcher = Arc::new(Dispatcher::new(DEFAULT_STREAM_QUEUE_DEPTH));
+        let (collector_tx, mut collector_rx) = mpsc::channel::<PendingRequest>(16);
+        let worker_handle = tokio::spawn(async move {
+            let mut held: Vec<PendingRequest> = Vec::new();
+            while let Some(pending) = collector_rx.recv().await {
+                if pending.path_and_query.path() == "/hold" {
+                    held.push(pending);
+                    if held.len() == 2 {
+                        for req in held.drain(..) {
+                            let _ = req.reply.send(PendingResponse::unary(
+                                200,
+                                Bytes::new(),
+                                Bytes::from_static(b"held-ok"),
+                            ));
+                        }
+                    }
+                } else {
+                    let _ = pending.reply.send(PendingResponse::unary(
+                        200,
+                        Bytes::new(),
+                        Bytes::from_static(b"ok"),
+                    ));
+                }
+            }
+        });
+
+        let listener = bind_tcp_with_free_udp_twin().await;
+        let addr = listener.local_addr().unwrap();
+        let config = Arc::new(ServerConfig {
+            bind: addr,
+            max_connections: 2,
+            tls: Some(TlsConfig {
+                cert_path: cert_file.path().to_path_buf(),
+                key_path: key_file.path().to_path_buf(),
+                ..Default::default()
+            }),
+            http3: Http3Config {
+                enabled: true,
+                alt_svc_max_age: 3600,
+                max_concurrent_bidi_streams: 16,
+                keep_alive_interval_ms: 0,
+                ..Default::default()
+            },
+            ..ServerConfig::default()
+        });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_handle = tokio::spawn(async move {
+            server::run_with_listener(
+                listener,
+                config,
+                router,
+                dispatcher,
+                vec![collector_tx],
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let (h3_ep1, mut send_req1, driver1) =
+            tokio::time::timeout(Duration::from_secs(5), connect_h3_client(addr, &cert_der))
+                .await
+                .expect("1st H3 connection must succeed");
+        let (h3_ep2, mut send_req2, driver2) =
+            tokio::time::timeout(Duration::from_secs(5), connect_h3_client(addr, &cert_der))
+                .await
+                .expect("2nd concurrent H3 connection must succeed");
+
+        for send_req in [&mut send_req1, &mut send_req2] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("https://localhost/echo")
+                .body(())
+                .unwrap();
+            let mut stream = send_req.send_request(req).await.unwrap();
+            stream.finish().await.unwrap();
+            let resp = stream.recv_response().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                let _ = chunk.copy_to_bytes(chunk.remaining());
+            }
+        }
+
+        let h3_ep3 = quic_client_endpoint(&cert_der, rustls::crypto::aws_lc_rs::default_provider());
+        let refused = tokio::time::timeout(
+            Duration::from_secs(3),
+            h3_ep3.connect(addr, "localhost").unwrap(),
+        )
+        .await
+        .expect("3rd QUIC connect must resolve with refusal, not hang");
+        assert!(
+            refused.is_err(),
+            "3rd concurrent QUIC connection must be refused when max_connections=2"
+        );
+        h3_ep3.close(0u32.into(), b"done");
+
+        drop(send_req1);
+        drop(send_req2);
+        h3_ep1.close(0u32.into(), b"done");
+        h3_ep2.close(0u32.into(), b"done");
+        let _ = driver1.await;
+        let _ = driver2.await;
+
+        let make_tcp_client = || {
+            let cert = reqwest::Certificate::from_der(&cert_der).unwrap();
+            reqwest::Client::builder()
+                .add_root_certificate(cert)
+                .resolve("localhost", addr)
+                .http1_only()
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+        let c1 = make_tcp_client();
+        let c2 = make_tcp_client();
+        let url = format!("https://localhost:{}/hold", addr.port());
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                c1.get(&url).header("connection", "close").send(),
+                c2.get(&url).header("connection", "close").send(),
+            )
+        })
+        .await
+        .expect("2 concurrent TCP connections must both be admitted while HTTP/3 is idle");
+        assert_eq!(r1.unwrap().bytes().await.unwrap().as_ref(), b"held-ok");
+        assert_eq!(r2.unwrap().bytes().await.unwrap().as_ref(), b"held-ok");
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("server must shut down cleanly")
+            .unwrap();
+        worker_handle.abort();
+    }
 }

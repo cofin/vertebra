@@ -1,6 +1,9 @@
+use std::ffi::c_char;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, RwLock};
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule};
 use vertebra_db::{BROKER_ENGINE_CAPSULE_NAME, BrokerEngineCapsule, ForeignEngineCapsule};
@@ -23,6 +26,34 @@ fn lookup_engine_handle(dialect_tag: u16) -> PyResult<Arc<ForeignEngineCapsule>>
     Err(PyRuntimeError::new_err(format!(
         "no broker engine registered for dialect_tag {dialect_tag}"
     )))
+}
+
+const SMALL_EXECUTE_PAYLOAD_BYTES: usize = 65_536;
+
+enum ExecutePayload {
+    Inline(Vec<u8>),
+    Py(Py<PyBytes>),
+    AllocFailed(Option<PyErr>),
+    Panicked(String),
+}
+
+fn copy_slice_to_pybytes_fallible(py: Python<'_>, slice: &[u8]) -> PyResult<Py<PyBytes>> {
+    let len = ffi::Py_ssize_t::try_from(slice.len())
+        .map_err(|_| PyMemoryError::new_err("broker execute response exceeds Py_ssize_t::MAX"))?;
+    let ptr = if slice.is_empty() {
+        b"".as_ptr().cast::<c_char>()
+    } else {
+        slice.as_ptr().cast::<c_char>()
+    };
+    // SAFETY: `py` witnesses an attached interpreter, `ptr` is valid for `len` bytes
+    // (non-null even when `len == 0`), and `PyBytes_FromStringAndSize` returns either an
+    // owned `PyBytesObject*` or NULL with an exception set (such as `MemoryError`).
+    let raw = unsafe { ffi::PyBytes_FromStringAndSize(ptr, len) };
+    if raw.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // SAFETY: `raw` is a non-null owned `PyBytes*` returned by `PyBytes_FromStringAndSize`.
+    Ok(unsafe { Bound::from_owned_ptr(py, raw).cast_into_unchecked::<PyBytes>() }.unbind())
 }
 
 /// Process-wide registry of imported `BrokerEngineCapsule` vtables keyed by dialect tag.
@@ -109,18 +140,66 @@ impl BrokerEngineRegistry {
                 handle.execute_with(
                     pool_id,
                     frame,
-                    |slice| Python::attach(|py| PyBytes::new(py, slice).unbind()),
-                    |err_bytes| {
-                        Python::attach(move |py| {
+                    |slice| match catch_unwind(AssertUnwindSafe(|| {
+                        if slice.len() <= SMALL_EXECUTE_PAYLOAD_BYTES {
+                            let mut buf = Vec::new();
+                            if buf.try_reserve_exact(slice.len()).is_err() {
+                                return ExecutePayload::AllocFailed(None);
+                            }
+                            buf.extend_from_slice(slice);
+                            ExecutePayload::Inline(buf)
+                        } else {
+                            Python::attach(|py| match copy_slice_to_pybytes_fallible(py, slice) {
+                                Ok(py_bytes) => ExecutePayload::Py(py_bytes),
+                                Err(err) => ExecutePayload::AllocFailed(Some(err)),
+                            })
+                        }
+                    })) {
+                        Ok(payload) => payload,
+                        Err(panic_payload) => {
+                            let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                                (*s).to_owned()
+                            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "panic inside broker execute response visitor".to_owned()
+                            };
+                            ExecutePayload::Panicked(msg)
+                        }
+                    },
+                    |payload| match payload {
+                        ExecutePayload::Inline(bytes) => {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        }
+                        ExecutePayload::Py(err_bytes) => Python::attach(move |py| {
                             let msg = String::from_utf8_lossy(err_bytes.as_bytes(py)).into_owned();
                             drop(err_bytes);
                             msg
-                        })
+                        }),
+                        ExecutePayload::AllocFailed(err) => match err {
+                            Some(err) => Python::attach(move |_py| {
+                                let msg = err.to_string();
+                                drop(err);
+                                msg
+                            }),
+                            None => "out of memory allocating broker error response".to_owned(),
+                        },
+                        ExecutePayload::Panicked(msg) => msg,
                     },
                 )
             })
             .map_err(PyRuntimeError::new_err)?;
-        Ok(response.into_bound(py))
+        match response {
+            ExecutePayload::Inline(bytes) => {
+                Ok(copy_slice_to_pybytes_fallible(py, &bytes)?.into_bound(py))
+            }
+            ExecutePayload::Py(py_bytes) => Ok(py_bytes.into_bound(py)),
+            ExecutePayload::AllocFailed(Some(err)) => Err(err),
+            ExecutePayload::AllocFailed(None) => Err(PyMemoryError::new_err(
+                "out of memory allocating broker execute response",
+            )),
+            ExecutePayload::Panicked(msg) => Err(PyRuntimeError::new_err(msg)),
+        }
     }
 
     #[staticmethod]

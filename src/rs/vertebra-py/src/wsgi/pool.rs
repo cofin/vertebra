@@ -12,6 +12,8 @@ use pyo3::prelude::*;
 use vertebra_core::transport::BatchSnapshot;
 
 use crate::asgi::{AppExceptionContext, log_app_exception};
+use crate::rsgi::scope::RsgiServerMeta;
+use crate::rsgi::sync::execute_single_rsgi_sync_item;
 use crate::transport::ResponseSubmitter;
 use crate::wsgi::environ::WsgiServerConfig;
 use crate::wsgi::runner::execute_single_wsgi_item;
@@ -47,10 +49,34 @@ pub(crate) struct WsgiPoolConfig {
     pub hysteresis_us: u64,
 }
 
+fn is_runtime_free_threaded(py: Option<Python<'_>>) -> bool {
+    #[cfg(not(Py_GIL_DISABLED))]
+    {
+        let _ = py;
+        false
+    }
+    #[cfg(Py_GIL_DISABLED)]
+    {
+        let check = |py: Python<'_>| -> bool {
+            py.import(pyo3::intern!(py, "sys"))
+                .and_then(|sys| sys.getattr(pyo3::intern!(py, "_is_gil_enabled")))
+                .and_then(|fn_obj| fn_obj.call0())
+                .and_then(|val| val.extract::<bool>())
+                .map_or(true, |gil_enabled| !gil_enabled)
+        };
+        match py {
+            Some(py) => check(py),
+            None => Python::try_attach(check).unwrap_or(true),
+        }
+    }
+}
+
 impl WsgiPoolConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env_with_py(py: Option<Python<'_>>) -> Self {
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
-        Self::from_lookup(cfg!(Py_GIL_DISABLED), cpus, |key| std::env::var(key).ok())
+        Self::from_lookup(is_runtime_free_threaded(py), cpus, |key| {
+            std::env::var(key).ok()
+        })
     }
 
     pub(crate) fn from_lookup<F>(free_threaded: bool, cpus: usize, get_env: F) -> Self
@@ -194,6 +220,11 @@ enum HandoffPayload {
         items: WsgiBatchItems,
         server_config: Arc<WsgiServerConfig>,
     },
+    RsgiSync {
+        app: Arc<Py<PyAny>>,
+        items: WsgiBatchItems,
+        meta: Arc<RsgiServerMeta>,
+    },
     #[cfg(test)]
     Test(Arc<dyn Fn(usize) + Send + Sync>),
 }
@@ -204,6 +235,13 @@ enum PoolTask {
         snapshot: Arc<BatchSnapshot>,
         index: usize,
         server_config: Arc<WsgiServerConfig>,
+        request_id: u64,
+    },
+    RsgiSync {
+        app: Arc<Py<PyAny>>,
+        snapshot: Arc<BatchSnapshot>,
+        index: usize,
+        meta: Arc<RsgiServerMeta>,
         request_id: u64,
     },
     #[cfg(test)]
@@ -294,6 +332,8 @@ impl WsgiExecutor {
         if is_shutdown {
             return;
         }
+        #[cfg(test)]
+        Python::initialize();
         let count = self.config.threads.max(1);
         guard.reserve(count);
         for idx in 0..count {
@@ -338,32 +378,45 @@ impl WsgiExecutor {
     }
 
     fn worker_loop(self: Arc<Self>) {
-        loop {
-            let task = {
-                let mut guard = self
-                    .queue_mu
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                while guard.tasks.is_empty() && !guard.shutdown {
-                    guard = self
-                        .queue_cv
-                        .wait(guard)
+        Python::attach(|py| {
+            loop {
+                let task = {
+                    let mut guard = self
+                        .queue_mu
+                        .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                match guard.tasks.pop_front() {
-                    Some(t) => t,
-                    None => return,
-                }
-            };
-            match task {
-                PoolTask::Wsgi {
-                    app,
-                    snapshot,
-                    index,
-                    server_config,
-                    request_id,
-                } => {
-                    Python::attach(|py| {
+                    if let Some(t) = guard.tasks.pop_front() {
+                        Some(t)
+                    } else if guard.shutdown {
+                        None
+                    } else {
+                        drop(guard);
+                        py.detach(|| {
+                            let mut guard = self
+                                .queue_mu
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            while guard.tasks.is_empty() && !guard.shutdown {
+                                guard = self
+                                    .queue_cv
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                            guard.tasks.pop_front()
+                        })
+                    }
+                };
+                let Some(task) = task else {
+                    return;
+                };
+                match task {
+                    PoolTask::Wsgi {
+                        app,
+                        snapshot,
+                        index,
+                        server_config,
+                        request_id,
+                    } => {
                         let error_snapshot = Arc::clone(&snapshot);
                         if let Some(flushed) = execute_single_wsgi_item(
                             py,
@@ -388,12 +441,44 @@ impl WsgiExecutor {
                             }
                         }
                         drop(app);
-                    });
+                    }
+                    PoolTask::RsgiSync {
+                        app,
+                        snapshot,
+                        index,
+                        meta,
+                        request_id,
+                    } => {
+                        let error_snapshot = Arc::clone(&snapshot);
+                        if let Some(flushed) = execute_single_rsgi_sync_item(
+                            py,
+                            app.bind(py),
+                            snapshot,
+                            index,
+                            meta,
+                            request_id,
+                        ) {
+                            let flushed_id = flushed.request_id;
+                            if let Err(err) = flushed.submit_raw(py) {
+                                log_app_exception(
+                                    py,
+                                    "RSGI",
+                                    &err,
+                                    AppExceptionContext {
+                                        method: Some(error_snapshot.method(index)),
+                                        path: Some(error_snapshot.path(index)),
+                                        request_id: Some(flushed_id),
+                                    },
+                                );
+                            }
+                        }
+                        drop(app);
+                    }
+                    #[cfg(test)]
+                    PoolTask::Test(func) => py.detach(func),
                 }
-                #[cfg(test)]
-                PoolTask::Test(func) => func(),
             }
-        }
+        });
     }
 
     fn enqueue_handoff_range(
@@ -422,6 +507,18 @@ impl WsgiExecutor {
                         request_id,
                     }
                 }),
+                HandoffPayload::RsgiSync { app, items, meta } => {
+                    items.get(idx).map(|(snapshot, snap_idx)| {
+                        let request_id = snapshot.node(snap_idx).correlation_id;
+                        PoolTask::RsgiSync {
+                            app: Arc::clone(app),
+                            snapshot,
+                            index: snap_idx,
+                            meta: Arc::clone(meta),
+                            request_id,
+                        }
+                    })
+                }
                 #[cfg(test)]
                 HandoffPayload::Test(func) => {
                     let f = Arc::clone(func);
@@ -448,6 +545,20 @@ impl WsgiExecutor {
                             snapshot,
                             index: snap_idx,
                             server_config: Arc::clone(server_config),
+                            request_id,
+                        });
+                    }
+                }
+            }
+            HandoffPayload::RsgiSync { app, items, meta } => {
+                for idx in range {
+                    if let Some((snapshot, snap_idx)) = items.get(idx) {
+                        let request_id = snapshot.node(snap_idx).correlation_id;
+                        batch_tasks.push(PoolTask::RsgiSync {
+                            app: Arc::clone(app),
+                            snapshot,
+                            index: snap_idx,
+                            meta: Arc::clone(meta),
                             request_id,
                         });
                     }
@@ -633,12 +744,15 @@ impl WsgiExecutor {
 
     fn publish_active_handoff(self: &Arc<Self>, handoff: Arc<InlineBatchHandoff>) {
         self.ensure_watchdog_spawned();
-        let mut guard = self
-            .watchdog_mu
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.active.push(handoff);
-        if !guard.awake {
+        let should_notify = {
+            let mut guard = self
+                .watchdog_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active.push(handoff);
+            !guard.awake
+        };
+        if should_notify {
             self.watchdog_cv.notify_one();
         }
     }
@@ -784,6 +898,7 @@ impl WsgiExecutor {
                     };
                     (s, si, Arc::clone(server_config))
                 }
+                HandoffPayload::RsgiSync { .. } => unreachable!(),
                 #[cfg(test)]
                 HandoffPayload::Test(_) => unreachable!(),
             };
@@ -820,7 +935,242 @@ impl WsgiExecutor {
         Ok(total)
     }
 
-    pub fn shutdown(&self) {
+    fn dispatch_concurrent_rsgi_sync(
+        self: &Arc<Self>,
+        app: &Bound<'_, PyAny>,
+        items: WsgiBatchItems,
+        meta: Arc<RsgiServerMeta>,
+    ) -> usize {
+        let total = items.len();
+        let shared_app = Arc::new(app.clone().unbind());
+        let mut tasks = Vec::with_capacity(total);
+        for idx in 0..total {
+            if let Some((snapshot, snap_idx)) = items.get(idx) {
+                let request_id = snapshot.node(snap_idx).correlation_id;
+                tasks.push(PoolTask::RsgiSync {
+                    app: Arc::clone(&shared_app),
+                    snapshot,
+                    index: snap_idx,
+                    meta: Arc::clone(&meta),
+                    request_id,
+                });
+            }
+        }
+        let _ = self.enqueue_tasks(tasks);
+        total
+    }
+
+    fn dispatch_inline_all_rsgi_sync(
+        py: Python<'_>,
+        app: &Bound<'_, PyAny>,
+        items: &WsgiBatchItems,
+        meta: &Arc<RsgiServerMeta>,
+    ) -> PyResult<usize> {
+        let total = items.len();
+        let mut dispatched = 0usize;
+        let mut completed = Vec::with_capacity(total);
+        for idx in 0..total {
+            if let Some((snapshot, snap_idx)) = items.get(idx) {
+                let request_id = snapshot.node(snap_idx).correlation_id;
+                dispatched += 1;
+                if let Some(flushed) = execute_single_rsgi_sync_item(
+                    py,
+                    app,
+                    snapshot,
+                    snap_idx,
+                    Arc::clone(meta),
+                    request_id,
+                ) {
+                    completed.push(flushed);
+                }
+            }
+        }
+        if !completed.is_empty() {
+            ResponseSubmitter::submit_batch_flushed(py, completed)?;
+        }
+        Ok(dispatched)
+    }
+
+    pub(crate) fn dispatch_rsgi_sync_batch(
+        self: &Arc<Self>,
+        py: Python<'_>,
+        app: &Bound<'_, PyAny>,
+        items: WsgiBatchItems,
+        meta: Arc<RsgiServerMeta>,
+    ) -> PyResult<usize> {
+        let total = items.len();
+        if total == 0 {
+            return Ok(0);
+        }
+
+        match self.config.mode {
+            WsgiExecutionMode::Inline => {
+                return Self::dispatch_inline_all_rsgi_sync(py, app, &items, &meta);
+            }
+            WsgiExecutionMode::Concurrent => {
+                return Ok(self.dispatch_concurrent_rsgi_sync(app, items, meta));
+            }
+            WsgiExecutionMode::Auto => {}
+        }
+
+        let now = now_ns();
+        if self.is_in_concurrent_window(now) {
+            return Ok(self.dispatch_concurrent_rsgi_sync(app, items, meta));
+        }
+
+        if total == 1 {
+            let Some((snapshot, snap_idx)) = items.get(0) else {
+                return Ok(0);
+            };
+            let request_id = snapshot.node(snap_idx).correlation_id;
+            let start = now;
+            let flushed =
+                execute_single_rsgi_sync_item(py, app, snapshot, snap_idx, meta, request_id);
+            let end = now_ns();
+            if end.saturating_sub(start) >= self.stall_threshold_ns {
+                self.mark_concurrent_window(end);
+            }
+            if let Some(flushed) = flushed {
+                ResponseSubmitter::submit_batch_flushed(py, vec![flushed])?;
+            }
+            return Ok(1);
+        }
+
+        let shared_app = Arc::new(app.clone().unbind());
+        let handoff = Arc::new(InlineBatchHandoff {
+            state: InlineHandoffState::new(total),
+            payload: HandoffPayload::RsgiSync {
+                app: shared_app,
+                items,
+                meta,
+            },
+        });
+        self.publish_active_handoff(Arc::clone(&handoff));
+
+        let mut completed = Vec::with_capacity(total);
+        let mut item_start = now;
+        while let Some(idx) = handoff.state.claim_next_inline() {
+            let (snapshot, snap_idx, item_meta) = match &handoff.payload {
+                HandoffPayload::RsgiSync { items, meta, .. } => {
+                    let Some((s, si)) = items.get(idx) else {
+                        continue;
+                    };
+                    (s, si, Arc::clone(meta))
+                }
+                HandoffPayload::Wsgi { .. } => unreachable!(),
+                #[cfg(test)]
+                HandoffPayload::Test(_) => unreachable!(),
+            };
+            let request_id = snapshot.node(snap_idx).correlation_id;
+            handoff.state.mark_item_start(item_start);
+            let flushed =
+                execute_single_rsgi_sync_item(py, app, snapshot, snap_idx, item_meta, request_id);
+            let item_end = now_ns();
+            handoff.state.clear_item_start();
+            if let Some(flushed) = flushed {
+                completed.push(flushed);
+            }
+
+            let elapsed = item_end.saturating_sub(item_start);
+            item_start = item_end;
+            if handoff.state.handed_off.load(Ordering::Acquire)
+                || elapsed >= self.stall_threshold_ns
+            {
+                if elapsed >= self.stall_threshold_ns {
+                    self.mark_concurrent_window(item_end);
+                }
+                if let Some(range) = handoff.state.try_handoff() {
+                    self.unpublish_active_handoff(&handoff);
+                    self.enqueue_handoff_range(&handoff, range);
+                }
+                break;
+            }
+        }
+
+        self.unpublish_active_handoff(&handoff);
+        drop(handoff);
+        if !completed.is_empty() {
+            ResponseSubmitter::submit_batch_flushed(py, completed)?;
+        }
+        Ok(total)
+    }
+
+    pub fn shutdown_with_py(&self, py: Python<'_>) {
+        let drained_active = {
+            let mut guard = self
+                .watchdog_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.shutdown = true;
+            std::mem::take(&mut guard.active)
+        };
+        self.watchdog_cv.notify_all();
+        drop(drained_active);
+
+        let watchdog_handle = self
+            .watchdog_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = watchdog_handle {
+            py.detach(move || {
+                let _ = handle.join();
+            });
+        }
+
+        {
+            let mut guard = self
+                .queue_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.shutdown = true;
+        }
+        self.queue_cv.notify_all();
+
+        let handles = {
+            let mut guard = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if handles.is_empty() {
+            let drained_tasks = {
+                let mut guard = self
+                    .queue_mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut guard.tasks)
+            };
+            drop(drained_tasks);
+        } else {
+            self.queue_cv.notify_all();
+            py.detach(move || {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            });
+        }
+
+        let remaining_tasks = {
+            let mut guard = self
+                .queue_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut guard.tasks)
+        };
+        let remaining_active = {
+            let mut guard = self
+                .watchdog_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut guard.active)
+        };
+        drop((remaining_tasks, remaining_active));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown(&self) {
         {
             let mut guard = self
                 .watchdog_mu
@@ -828,8 +1178,8 @@ impl WsgiExecutor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.shutdown = true;
             let drained = std::mem::take(&mut guard.active);
-            self.watchdog_cv.notify_all();
             drop(guard);
+            self.watchdog_cv.notify_all();
             drop(drained);
         }
         if let Some(handle) = self
@@ -846,8 +1196,8 @@ impl WsgiExecutor {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.shutdown = true;
-            self.queue_cv.notify_all();
         }
+        self.queue_cv.notify_all();
         let handles = {
             let mut guard = self
                 .workers
@@ -862,7 +1212,7 @@ impl WsgiExecutor {
 }
 
 /// Return the process-global `WsgiExecutor`, initializing it lazily from environment variables.
-pub(crate) fn global_wsgi_executor() -> Arc<WsgiExecutor> {
+pub(crate) fn global_wsgi_executor(py: Python<'_>) -> Arc<WsgiExecutor> {
     {
         let guard = GLOBAL_WSGI_EXECUTOR
             .read()
@@ -877,7 +1227,9 @@ pub(crate) fn global_wsgi_executor() -> Arc<WsgiExecutor> {
     if let Some(ref exec) = *guard {
         return Arc::clone(exec);
     }
-    let exec = Arc::new(WsgiExecutor::new(WsgiPoolConfig::from_env()));
+    let exec = Arc::new(WsgiExecutor::new(WsgiPoolConfig::from_env_with_py(Some(
+        py,
+    ))));
     *guard = Some(Arc::clone(&exec));
     exec
 }
@@ -893,7 +1245,7 @@ pub fn shutdown_wsgi_executor(py: Python<'_>) -> PyResult<()> {
         guard.take()
     };
     if let Some(exec) = existing {
-        py.detach(|| exec.shutdown());
+        exec.shutdown_with_py(py);
     }
     Ok(())
 }

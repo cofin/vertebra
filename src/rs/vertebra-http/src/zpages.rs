@@ -53,6 +53,14 @@ pub struct ZPagesEndpoint {
     bind_is_loopback: bool,
 }
 
+/// Return `true` when any reverse-proxy forwarding header is present on the request.
+#[inline]
+pub fn has_forwarded_header(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for")
+        || headers.contains_key(http::header::FORWARDED)
+        || headers.contains_key("x-real-ip")
+}
+
 /// Map an exact z-page path to its `'static` canonical slice.
 #[inline]
 pub fn canonical_zpages_path(path: &str) -> Option<&'static str> {
@@ -114,6 +122,16 @@ impl ZPagesEndpoint {
 
     /// Verify whether the request is authorized via constant-time Bearer token or loopback bind.
     pub fn is_authorized(&self, headers: &HeaderMap) -> bool {
+        self.is_authorized_with_forwarded(headers, false)
+    }
+
+    /// Verify authorization, also denying unauthenticated loopback access when forwarding
+    /// headers were present before ingress proxy stripping ran.
+    pub fn is_authorized_with_forwarded(
+        &self,
+        headers: &HeaderMap,
+        had_forwarded_header: bool,
+    ) -> bool {
         if let Some(ref expected) = self.config.bearer_token {
             if expected.is_empty() {
                 return false;
@@ -125,8 +143,7 @@ impl ZPagesEndpoint {
                 constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
             });
         }
-        if headers.contains_key("x-forwarded-for") || headers.contains_key(http::header::FORWARDED)
-        {
+        if had_forwarded_header || has_forwarded_header(headers) {
             return false;
         }
         self.bind_is_loopback
@@ -139,11 +156,23 @@ impl ZPagesEndpoint {
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Option<Result<ZPagesRequest, Response<Full<Bytes>>>> {
+        self.preflight_with_forwarded(method, uri, headers, false)
+    }
+
+    /// Match, authorize, and validate a z-page HTTP request with pre-strip forwarding state.
+    pub fn preflight_with_forwarded(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        had_forwarded_header: bool,
+    ) -> Option<Result<ZPagesRequest, Response<Full<Bytes>>>> {
         if !self.config.enabled {
             return None;
         }
-        let path = canonical_zpages_path(uri.path())?;
-        if !self.is_authorized(headers) {
+        let norm_path = vertebra_core::router::collapse_repeated_slashes(uri.path());
+        let path = canonical_zpages_path(norm_path.as_ref())?;
+        if !self.is_authorized_with_forwarded(headers, had_forwarded_header) {
             return Some(Err(json_error_response(
                 StatusCode::UNAUTHORIZED,
                 b"{\"error\":\"unauthorized\"}",
@@ -655,5 +684,30 @@ mod tests {
         assert_eq!(json["error"], "zpages_unavailable");
         assert_eq!(json["workers"][0]["status"], "error");
         assert_eq!(json["workers"][0]["error"], "boom");
+    }
+
+    #[test]
+    fn forwarded_header_detection_and_pre_strip_flag_deny_loopback_zpages() {
+        let cfg = ZPagesConfig {
+            enabled: true,
+            bearer_token: None,
+        };
+        let ep = ZPagesEndpoint::new(cfg, true);
+
+        let mut x_real_ip = HeaderMap::new();
+        x_real_ip.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
+        assert!(has_forwarded_header(&x_real_ip));
+        assert!(!ep.is_authorized(&x_real_ip));
+
+        // Even when headers were already stripped by proxy header handling, the captured
+        // `had_forwarded_header = true` flag must keep unauthenticated loopback access denied.
+        let empty = HeaderMap::new();
+        assert!(!ep.is_authorized_with_forwarded(&empty, true));
+        let uri: Uri = "//taskz".parse().unwrap();
+        let denied = ep
+            .preflight_with_forwarded(&Method::GET, &uri, &empty, true)
+            .expect("double-slash zpages path must match")
+            .expect_err("must deny when forwarded header was present before strip");
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     }
 }

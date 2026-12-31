@@ -376,15 +376,23 @@ impl PostgresConfig {
             .map_err(|e| PostgresError::Config(e.to_string()))?;
         let uses_cloud_connector =
             raw.cloud_sql_instance.is_some() || raw.alloydb_instance_uri.is_some();
-        if tls_profile == TlsProfile::Strict
-            && !uses_cloud_connector
-            && !sslmode.requires_immediate_tls()
-        {
-            return Err(PostgresError::Config(format!(
-                "tls_profile='strict' cannot be combined with sslmode='{}' because it permits a \
-                 plaintext connection; use sslmode 'require', 'verify-ca', or 'verify-full'",
-                sslmode.as_str()
-            )));
+        if tls_profile == TlsProfile::Strict && !uses_cloud_connector {
+            if !sslmode.requires_immediate_tls() {
+                return Err(PostgresError::Config(format!(
+                    "tls_profile='strict' cannot be combined with sslmode='{}' because it permits a \
+                     plaintext connection; use sslmode 'require' with ca_pem, 'verify-ca', or \
+                     'verify-full'",
+                    sslmode.as_str()
+                )));
+            }
+            if sslmode == TlsMode::Require && raw.ca_pem.is_none() {
+                return Err(PostgresError::Config(
+                    "tls_profile='strict' cannot be combined with sslmode='require' without ca_pem \
+                     because it skips server certificate verification; provide ca_pem or use \
+                     sslmode 'verify-ca' or 'verify-full'"
+                        .to_string(),
+                ));
+            }
         }
 
         if raw.unix_socket.is_some() {
@@ -641,13 +649,38 @@ mod tests {
                 .unwrap();
         assert_eq!(default_cfg.tls_profile, TlsProfile::Compatible);
 
-        for sslmode in ["require", "verify-ca", "verify-full"] {
+        for sslmode in ["verify-ca", "verify-full"] {
             let mut raw = RawPostgresOptions::new("localhost", "postgres", "appdb");
             raw.sslmode = sslmode.to_string();
             raw.tls_profile = "Strict".to_string();
             let cfg = PostgresConfig::validate(raw).unwrap();
             assert_eq!(cfg.tls_profile, TlsProfile::Strict, "sslmode {sslmode}");
         }
+
+        let mut require_strict_no_ca = RawPostgresOptions::new("localhost", "postgres", "appdb");
+        require_strict_no_ca.sslmode = "require".to_string();
+        require_strict_no_ca.tls_profile = "strict".to_string();
+        let Err(PostgresError::Config(message)) = PostgresConfig::validate(require_strict_no_ca)
+        else {
+            panic!("strict with sslmode='require' without ca_pem must be a configuration error");
+        };
+        assert!(message.contains("ca_pem"), "{message}");
+
+        let mut require_strict_with_ca = RawPostgresOptions::new("localhost", "postgres", "appdb");
+        require_strict_with_ca.sslmode = "require".to_string();
+        require_strict_with_ca.tls_profile = "Strict".to_string();
+        require_strict_with_ca.ca_pem = Some(b"-----BEGIN CERTIFICATE-----\n".to_vec());
+        assert_eq!(
+            PostgresConfig::validate(require_strict_with_ca)
+                .unwrap()
+                .tls_profile,
+            TlsProfile::Strict
+        );
+
+        let mut require_compatible_no_ca =
+            RawPostgresOptions::new("localhost", "postgres", "appdb");
+        require_compatible_no_ca.sslmode = "require".to_string();
+        PostgresConfig::validate(require_compatible_no_ca).unwrap();
 
         for sslmode in ["disable", "prefer"] {
             let mut raw = RawPostgresOptions::new("localhost", "postgres", "appdb");

@@ -5,7 +5,7 @@ use http_body_util::Full;
 use hyper::body::{Bytes, Frame};
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -15,7 +15,11 @@ use tokio::sync::mpsc::error::TrySendError;
 pub(crate) enum AssetBody {
     Empty,
     Bytes(Bytes),
-    File { path: PathBuf, start: u64, len: u64 },
+    File {
+        file: std::fs::File,
+        start: u64,
+        len: u64,
+    },
 }
 
 pub(crate) struct StaticAssetResponse {
@@ -42,9 +46,11 @@ impl StaticAssetResponse {
         let bytes = match body {
             AssetBody::Empty => Bytes::new(),
             AssetBody::Bytes(bytes) => bytes,
-            AssetBody::File { path, start, len } => {
-                let mut file = tokio::fs::File::open(&path).await.ok()?;
-                file.seek(SeekFrom::Start(start)).await.ok()?;
+            AssetBody::File { file, start, len } => {
+                let mut file = tokio::fs::File::from_std(file);
+                if start > 0 {
+                    file.seek(SeekFrom::Start(start)).await.ok()?;
+                }
                 let mut buf = vec![0u8; usize::try_from(len).ok()?];
                 file.read_exact(&mut buf).await.ok()?;
                 Bytes::from(buf)
@@ -75,7 +81,7 @@ const STREAM_POOL_BUFFERS: usize = 32;
 
 type FrameSender = tokio::sync::mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
 
-/// Stream `len` bytes of `path` from `start` in frames of at most [`STREAM_FRAME_BYTES`].
+/// Stream `len` bytes of an open `file` from `start` in frames of at most [`STREAM_FRAME_BYTES`].
 ///
 /// A blocking thread reads one frame per queue slot and keeps reading while the connection
 /// drains the queue, so a fast client needs few blocking hops. When the queue stays full for
@@ -84,14 +90,14 @@ type FrameSender = tokio::sync::mpsc::Sender<Result<Frame<Bytes>, Infallible>>;
 /// at once and each queues at most [`STREAM_QUEUE_FRAMES`] frames, which bounds the memory a
 /// burst of downloads holds. A read error or a file that shrinks ends the stream early, so the
 /// connection closes short of `Content-Length`. The task exits when the client stops reading.
-pub(crate) fn stream_file(path: PathBuf, start: u64, len: u64) -> ResponseBody {
+pub(crate) fn stream_file(file: std::fs::File, start: u64, len: u64) -> ResponseBody {
     let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_FRAMES);
     tokio::spawn(async move {
         let mut stream = FileStream {
             cursor: FileCursor {
-                path,
-                file: None,
+                file,
                 offset: start,
+                seeked: start == 0,
                 remaining: len,
             },
             tx,
@@ -144,23 +150,19 @@ impl Drop for PooledFrame {
 /// Frames are read into buffers recycled through [`FRAME_POOL`], so concurrent streams allocate
 /// only the buffers in flight at once and freed buffers do not pile up in allocator caches.
 struct FileCursor {
-    path: PathBuf,
-    file: Option<std::fs::File>,
+    file: std::fs::File,
     offset: u64,
+    seeked: bool,
     remaining: u64,
 }
 
 impl FileCursor {
-    /// Read the next frame, opening the file on first use. An empty frame means end of file.
+    /// Read the next frame from the open file. An empty frame means end of file.
     fn read_frame(&mut self) -> std::io::Result<Bytes> {
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => {
-                let mut file = std::fs::File::open(&self.path)?;
-                file.seek(SeekFrom::Start(self.offset))?;
-                self.file.insert(file)
-            }
-        };
+        if !self.seeked {
+            self.file.seek(SeekFrom::Start(self.offset))?;
+            self.seeked = true;
+        }
         let recycled = FRAME_POOL
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -168,10 +170,14 @@ impl FileCursor {
         let mut buf = recycled.unwrap_or_else(|| Vec::with_capacity(STREAM_FRAME_BYTES));
         buf.clear();
         let want = self.remaining.min(STREAM_FRAME_BYTES as u64);
-        let read = file.take(want).read_to_end(&mut buf)? as u64;
+        let read = (&mut self.file).take(want).read_to_end(&mut buf)? as u64;
         self.offset += read;
         self.remaining -= read;
         Ok(if read == 0 {
+            let mut pool = FRAME_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < STREAM_POOL_BUFFERS {
+                pool.push(buf);
+            }
             Bytes::new()
         } else {
             Bytes::from_owner(PooledFrame(buf))
@@ -228,12 +234,53 @@ pub(super) enum RangePlan {
     Unsatisfiable,
 }
 
-/// One file opened on the blocking pool: its live metadata and, when small enough, its body.
+/// One file opened on the blocking pool: its live metadata and either its inline body
+/// or the already-open file handle for streaming.
 pub(super) struct OpenedFile {
     pub(super) len: u64,
     pub(super) mtime_secs: u64,
     pub(super) plan: RangePlan,
     pub(super) body: Option<Bytes>,
+    pub(super) file: Option<std::fs::File>,
+}
+
+/// Read the requested bytes from an already-open file when they fit `inline_limit`,
+/// or retain the open handle for streaming.
+pub(super) fn read_opened_file(
+    mut file: std::fs::File,
+    metadata: std::fs::Metadata,
+    range: Option<&str>,
+    inline_limit: u64,
+) -> Option<OpenedFile> {
+    let len = metadata.len();
+    let plan = match range {
+        None => RangePlan::Full,
+        Some(raw) => parse_byte_range(raw, len).map_or(RangePlan::Unsatisfiable, |(start, end)| {
+            RangePlan::Partial(start, end)
+        }),
+    };
+    let (body, file_opt) = match plan {
+        RangePlan::Unsatisfiable => (None, None),
+        RangePlan::Full if len <= inline_limit => {
+            let mut buf = Vec::with_capacity(usize::try_from(len).ok()?);
+            file.read_to_end(&mut buf).ok()?;
+            (Some(Bytes::from(buf)), None)
+        }
+        RangePlan::Partial(start, end) if end - start < inline_limit => {
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let mut buf = vec![0u8; usize::try_from(end - start + 1).ok()?];
+            file.read_exact(&mut buf).ok()?;
+            (Some(Bytes::from(buf)), None)
+        }
+        _ => (None, Some(file)),
+    };
+    Some(OpenedFile {
+        len,
+        mtime_secs: mtime_secs(&metadata),
+        plan,
+        body,
+        file: file_opt,
+    })
 }
 
 /// Open `path`, read its metadata, and read the requested bytes when they fit `inline_limit`.
@@ -242,38 +289,12 @@ pub(super) fn open_and_read(
     range: Option<&str>,
     inline_limit: u64,
 ) -> Option<OpenedFile> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
-    let len = metadata.len();
-    let plan = match range {
-        None => RangePlan::Full,
-        Some(raw) => parse_byte_range(raw, len).map_or(RangePlan::Unsatisfiable, |(start, end)| {
-            RangePlan::Partial(start, end)
-        }),
-    };
-    let body = match plan {
-        RangePlan::Full if len <= inline_limit => {
-            let mut buf = Vec::with_capacity(usize::try_from(len).ok()?);
-            file.read_to_end(&mut buf).ok()?;
-            Some(Bytes::from(buf))
-        }
-        RangePlan::Partial(start, end) if end - start < inline_limit => {
-            file.seek(SeekFrom::Start(start)).ok()?;
-            let mut buf = vec![0u8; usize::try_from(end - start + 1).ok()?];
-            file.read_exact(&mut buf).ok()?;
-            Some(Bytes::from(buf))
-        }
-        _ => None,
-    };
-    Some(OpenedFile {
-        len,
-        mtime_secs: mtime_secs(&metadata),
-        plan,
-        body,
-    })
+    read_opened_file(file, metadata, range, inline_limit)
 }
 
 pub(super) fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {

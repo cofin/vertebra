@@ -615,6 +615,12 @@ impl TieredRingSet {
         self.small.notify_if_sleeping(notifier)
     }
 
+    /// Notify `notifier` directly after a response publish, avoiding a duplicate `SeqCst` fence.
+    #[inline]
+    pub fn notify_if_sleeping_after_publish(&self, notifier: &Notifier) -> std::io::Result<bool> {
+        self.small.notify_if_sleeping_after_publish(notifier)
+    }
+
     /// Try to receive a zero-copy [`SlotView`] from any active tier.
     pub fn try_recv_view(&self) -> Result<Option<SlotView>, RingPairError> {
         let mask = self.active_tier_mask();

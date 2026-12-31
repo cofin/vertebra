@@ -207,9 +207,24 @@ fn log_embedded_worker_failure(py: Python<'_>, idx: usize, err: &PyErr) -> PyRes
 }
 
 #[cfg(feature = "python")]
+fn is_runtime_free_threaded(py: Python<'_>) -> bool {
+    let Ok(sys) = py.import("sys") else {
+        return false;
+    };
+    let Ok(check) = sys.getattr("_is_gil_enabled") else {
+        return false;
+    };
+    match check.call0().and_then(|v| v.extract::<bool>()) {
+        Ok(gil_enabled) => !gil_enabled,
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "python")]
 struct EmbeddedPythonWorkers {
     stop_event: Py<PyAny>,
     handles: Vec<JoinHandle<()>>,
+    drain_timeout: std::time::Duration,
 }
 
 #[cfg(feature = "python")]
@@ -229,8 +244,46 @@ impl EmbeddedPythonWorkers {
         if let Some(bridge) = BatchBridge::get() {
             bridge.notify_all_sleeping();
         }
-        for handle in handles {
-            let _ = handle.join();
+        if self.drain_timeout.is_zero() {
+            for handle in handles {
+                let _ = handle.join();
+            }
+            return;
+        }
+        let expected = handles.len();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let tx = done_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("vtb-py-join-{idx}"))
+                .spawn(move || {
+                    let _ = handle.join();
+                    let _ = tx.send(idx);
+                });
+        }
+        drop(done_tx);
+        let deadline = std::time::Instant::now() + self.drain_timeout;
+        let mut joined = 0usize;
+        while joined < expected {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match done_rx.recv_timeout(remaining) {
+                Ok(_) => joined += 1,
+                Err(
+                    std::sync::mpsc::RecvTimeoutError::Timeout
+                    | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                ) => break,
+            }
+        }
+        if joined < expected {
+            tracing::warn!(
+                joined,
+                total = expected,
+                drain_timeout_ms = self.drain_timeout.as_millis() as u64,
+                "embedded Python worker threads did not exit within drain_timeout; abandoning stuck threads"
+            );
         }
     }
 }
@@ -505,6 +558,7 @@ fn ensure_embedded_python_path(py: Python<'_>) -> PyResult<()> {
 fn spawn_python_workers(
     preloaded_app: Py<PyAny>,
     thread_count: usize,
+    drain_timeout: std::time::Duration,
     shutdown_token: tokio_util::sync::CancellationToken,
     worker_failed: Arc<std::sync::atomic::AtomicBool>,
 ) -> PyResult<EmbeddedPythonWorkers> {
@@ -554,10 +608,7 @@ fn spawn_python_workers(
             .call1(("vertebra-server",))?
             .unbind();
 
-        let free_threaded = native_mod
-            .getattr("FREE_THREADED")
-            .and_then(|v| v.extract::<bool>())
-            .unwrap_or(false);
+        let free_threaded = is_runtime_free_threaded(py);
         let available_cpus = vertebra_http::config::num_cpus();
         let worker_threads = if free_threaded {
             thread_count.min(available_cpus).max(1)
@@ -575,13 +626,23 @@ fn spawn_python_workers(
         })
     })?;
 
+    let worker_refs: Vec<_> = Python::attach(|py| {
+        (0..prepared.worker_threads)
+            .map(|_| {
+                (
+                    prepared.app.clone_ref(py),
+                    prepared.handlers.clone_ref(py),
+                    prepared.mounts.clone_ref(py),
+                    prepared.stop_event.clone_ref(py),
+                    prepared.zpages.clone_ref(py),
+                )
+            })
+            .collect()
+    });
     let mut handles: Vec<JoinHandle<()>> = Vec::with_capacity(prepared.worker_threads);
-    for idx in 0..prepared.worker_threads {
-        let app_ref = Python::attach(|py| prepared.app.clone_ref(py));
-        let handlers_ref = Python::attach(|py| prepared.handlers.clone_ref(py));
-        let mounts_ref = Python::attach(|py| prepared.mounts.clone_ref(py));
-        let stop_ref = Python::attach(|py| prepared.stop_event.clone_ref(py));
-        let zpages_ref = Python::attach(|py| prepared.zpages.clone_ref(py));
+    for (idx, (app_ref, handlers_ref, mounts_ref, stop_ref, zpages_ref)) in
+        worker_refs.into_iter().enumerate()
+    {
         let worker_threads = prepared.worker_threads;
         let shutdown_token = shutdown_token.clone();
         let worker_failed = Arc::clone(&worker_failed);
@@ -678,11 +739,12 @@ fn spawn_python_workers(
     Ok(EmbeddedPythonWorkers {
         stop_event: prepared.stop_event,
         handles,
+        drain_timeout,
     })
 }
 
-fn embedded_bridge_consumers(thread_count: usize) -> usize {
-    if cfg!(Py_GIL_DISABLED) {
+fn embedded_bridge_consumers(thread_count: usize, free_threaded: bool) -> usize {
+    if free_threaded {
         thread_count.min(vertebra_http::config::num_cpus()).max(1)
     } else {
         1
@@ -903,51 +965,85 @@ async fn run_server(
     let embedded_worker_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shm_startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    if config.topology == Topology::Embedded {
-        BatchBridge::init(embedded_bridge_consumers(config.thread_count))
-            .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
-    }
-
     #[cfg(feature = "python")]
-    let (table, app_path, preloaded_app) = {
-        let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
-        let (table, offload_json, discovery_documents, preloaded_app) = Python::attach(
-            |py| -> Result<(RouteTable, Option<String>, _, Py<PyAny>), BoxError> {
-                ensure_embedded_python_path(py)?;
-                let native_mod = py.import("_vertebra")?;
-                let sys = py.import("sys")?;
-                sys.getattr("modules")?
-                    .set_item("vertebra._vertebra", &native_mod)?;
-                let os_mod = py.import("os")?;
-                os_mod
-                    .getattr("environ")?
-                    .call_method1("setdefault", ("VERTEBRA_SERVER_ACTIVE", "1"))?;
+    let (table, app_path, preloaded_app, runtime_free_threaded) = {
+        struct LoadedPythonApp {
+            table: RouteTable,
+            offload_json: Option<String>,
+            discovery_documents: Vec<vertebra_http::discovery::DiscoveryDocumentConfig>,
+            app: Py<PyAny>,
+            runtime_free_threaded: bool,
+        }
 
-                let imported = py
-                    .import("vertebra.utils.module_loader")
-                    .and_then(|loader| loader.call_method1("import_app", (app_path.as_str(),)));
-                let app_obj = match imported {
-                    Ok(app_obj) => app_obj,
-                    Err(err) => {
-                        configure_embedded_python_logging(py);
-                        if let Err(log_err) = log_app_import_failure(py, &app_path, &err) {
-                            error!(
-                                app_path = %app_path,
-                                error = %err,
-                                log_error = %log_err,
-                                "worker startup failed during import"
-                            );
-                        }
-                        return Err(StartupFailure.into());
+        let app_path = std::env::var("VERTEBRA_APP").unwrap_or_else(|_| "app:app".to_string());
+        let loaded = Python::attach(|py| -> Result<LoadedPythonApp, BoxError> {
+            ensure_embedded_python_path(py)?;
+            let native_mod = py.import("_vertebra")?;
+            let sys = py.import("sys")?;
+            sys.getattr("modules")?
+                .set_item("vertebra._vertebra", &native_mod)?;
+            let os_mod = py.import("os")?;
+            os_mod
+                .getattr("environ")?
+                .call_method1("setdefault", ("VERTEBRA_SERVER_ACTIVE", "1"))?;
+
+            let imported = py
+                .import("vertebra.utils.module_loader")
+                .and_then(|loader| loader.call_method1("import_app", (app_path.as_str(),)));
+            let app_obj = match imported {
+                Ok(app_obj) => app_obj,
+                Err(err) => {
+                    configure_embedded_python_logging(py);
+                    if let Err(log_err) = log_app_import_failure(py, &app_path, &err) {
+                        error!(
+                            app_path = %app_path,
+                            error = %err,
+                            log_error = %log_err,
+                            "worker startup failed during import"
+                        );
                     }
-                };
-                configure_embedded_python_logging(py);
-                let extracted_offload = extract_offload_json_from_app(&app_obj);
-                let route_table = build_route_table_from_app(py, &app_obj)?;
-                let documents = collect_discovery_documents(&app_obj);
-                Ok((route_table, extracted_offload, documents, app_obj.unbind()))
-            },
-        )?;
+                    return Err(StartupFailure.into());
+                }
+            };
+            configure_embedded_python_logging(py);
+            let offload_json = extract_offload_json_from_app(&app_obj);
+            let table = build_route_table_from_app(py, &app_obj)?;
+            let discovery_documents = collect_discovery_documents(&app_obj);
+            let runtime_free_threaded = is_runtime_free_threaded(py);
+            Ok(LoadedPythonApp {
+                table,
+                offload_json,
+                discovery_documents,
+                app: app_obj.unbind(),
+                runtime_free_threaded,
+            })
+        })?;
+        let LoadedPythonApp {
+            table,
+            offload_json,
+            discovery_documents,
+            app: preloaded_app,
+            runtime_free_threaded,
+        } = loaded;
+        let strict_ft = matches!(
+            std::env::var("VERTEBRA_STRICT_FREE_THREADING").as_deref(),
+            Ok("1" | "true" | "TRUE" | "True")
+        );
+        if !runtime_free_threaded {
+            if strict_ft {
+                return Err(
+                    "VERTEBRA_STRICT_FREE_THREADING is set, but Python GIL is enabled at runtime"
+                        .into(),
+                );
+            }
+            if config.thread_count > 1 {
+                tracing::warn!(
+                    configured_threads = config.thread_count,
+                    "Python GIL is enabled at runtime after app import; clamping embedded worker threads to 1"
+                );
+                config.thread_count = 1;
+            }
+        }
         if std::env::var_os("VERTEBRA_OFFLOAD_CONFIG").is_none()
             && let Some(raw_json) = offload_json
             && let Err(e) = config.apply_offload_json(&raw_json)
@@ -955,8 +1051,19 @@ async fn run_server(
             error!("failed to apply extracted Litestar offload config: {e}");
         }
         config.discovery.extend(discovery_documents);
-        (table, app_path, preloaded_app)
+        (table, app_path, preloaded_app, runtime_free_threaded)
     };
+
+    #[cfg(not(feature = "python"))]
+    let runtime_free_threaded = false;
+
+    if config.topology == Topology::Embedded {
+        BatchBridge::init(embedded_bridge_consumers(
+            config.thread_count,
+            runtime_free_threaded,
+        ))
+        .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
+    }
 
     if realtime_needs_single_ingress(&config) {
         error!("{REALTIME_SINGLE_INGRESS_ERROR}");
@@ -1033,8 +1140,20 @@ async fn run_server(
                 );
 
                 if !config.realtime_mounts.is_empty() {
+                    let mut nonce = [0u8; 6];
+                    vertebra_core::id::fill_random(&mut nonce);
+                    let shm_name = format!(
+                        "vtb-rtg-{:x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        std::process::id(),
+                        nonce[0],
+                        nonce[1],
+                        nonce[2],
+                        nonce[3],
+                        nonce[4],
+                        nonce[5],
+                    );
                     let table = vertebra_core::realtime::SharedGrantTable::create(
-                        &format!("vertebra-rtg-{}", std::process::id()),
+                        &shm_name,
                         realtime_capacity,
                     )
                     .map_err(|err| format!("failed to create realtime grant region: {err}"))?;
@@ -1067,8 +1186,11 @@ async fn run_server(
 
             #[cfg(not(any(unix, windows)))]
             {
-                BatchBridge::init(embedded_bridge_consumers(config.thread_count))
-                    .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
+                BatchBridge::init(embedded_bridge_consumers(
+                    config.thread_count,
+                    runtime_free_threaded,
+                ))
+                .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
                 dispatcher = Arc::new(
                     Dispatcher::new(config.stream_queue_depth)
                         .with_backpressure(config.backpressure.clone()),
@@ -1077,6 +1199,7 @@ async fn run_server(
                 embedded_workers = Some(spawn_python_workers(
                     preloaded_app,
                     config.thread_count.max(1),
+                    config.drain_timeout,
                     server_shutdown_token.clone(),
                     Arc::clone(&embedded_worker_failed),
                 )?);
@@ -1090,6 +1213,7 @@ async fn run_server(
             embedded_workers = Some(spawn_python_workers(
                 preloaded_app,
                 config.thread_count.max(1),
+                config.drain_timeout,
                 server_shutdown_token.clone(),
                 Arc::clone(&embedded_worker_failed),
             )?);
@@ -1107,8 +1231,11 @@ async fn run_server(
     #[cfg(not(feature = "python"))]
     {
         if config.topology != Topology::Embedded {
-            BatchBridge::init(embedded_bridge_consumers(config.thread_count))
-                .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
+            BatchBridge::init(embedded_bridge_consumers(
+                config.thread_count,
+                runtime_free_threaded,
+            ))
+            .map_err(|err| format!("failed to initialize batch bridge: {err}"))?;
         }
         dispatcher = Arc::new(
             Dispatcher::new(config.stream_queue_depth)
@@ -1283,7 +1410,7 @@ async fn run_server(
             .iter_mut()
             .filter_map(|l| l.child.take())
             .collect();
-        RingFactory::shutdown_workers(&mut children, std::time::Duration::from_secs(5));
+        RingFactory::shutdown_workers(&mut children, config.drain_timeout);
     }
 
     if embedded_worker_failed.load(std::sync::atomic::Ordering::Acquire) {
@@ -1337,7 +1464,8 @@ fn run() -> Result<(), BoxError> {
                 config.workers.broker_pool_size,
                 config.workers.broker_max_overflow,
                 config.workers.broker_stmt_capacity,
-            )?;
+            )?
+            .with_drain_timeout(config.drain_timeout);
             supervisor.spawn_all()?;
             supervisor.run(wait_for_shutdown_signal()).await;
             Ok(())
@@ -1639,6 +1767,7 @@ mod tests {
                 super::EmbeddedPythonWorkers {
                     stop_event: Python::attach(|py| stop_event.clone_ref(py)),
                     handles: vec![handle],
+                    drain_timeout: std::time::Duration::from_secs(5),
                 },
                 stop_event,
             )

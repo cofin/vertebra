@@ -407,36 +407,50 @@ impl SharedCache {
         value: &Bound<'_, PyAny>,
         ttl: Option<f64>,
     ) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let val_bytes = extract_bytes_or_str(value)?;
         let parsed_ttl = parse_py_ttl(ttl)?;
-        let ok = match parsed_ttl {
-            ParsedTtl::Immortal => py.detach(|| self.cache.set(&key_bytes, &val_bytes, None)),
-            ParsedTtl::DurationNs(ns) => {
-                py.detach(|| self.cache.set(&key_bytes, &val_bytes, Some(ns)))
-            }
-            ParsedTtl::ExpireNow => {
-                if key_bytes.is_empty()
-                    || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
-                    || val_bytes.len() > self.cache.max_value_bytes()
-                {
-                    false
-                } else {
-                    py.detach(|| {
-                        self.cache.delete(&key_bytes);
-                        true
-                    })
-                }
-            }
-        };
-        Ok(ok)
+        with_key_bytes(key, |key_bytes| {
+            with_key_bytes(value, |val_bytes| {
+                let ok = match parsed_ttl {
+                    ParsedTtl::Immortal => self
+                        .cache
+                        .try_set_inline(key_bytes, val_bytes, None)
+                        .unwrap_or_else(|| {
+                            py.detach(|| self.cache.set(key_bytes, val_bytes, None))
+                        }),
+                    ParsedTtl::DurationNs(ns) => self
+                        .cache
+                        .try_set_inline(key_bytes, val_bytes, Some(ns))
+                        .unwrap_or_else(|| {
+                            py.detach(|| self.cache.set(key_bytes, val_bytes, Some(ns)))
+                        }),
+                    ParsedTtl::ExpireNow => {
+                        if key_bytes.is_empty()
+                            || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
+                            || val_bytes.len() > self.cache.max_value_bytes()
+                        {
+                            false
+                        } else {
+                            let _ = self
+                                .cache
+                                .try_delete_inline(key_bytes)
+                                .unwrap_or_else(|| py.detach(|| self.cache.delete(key_bytes)));
+                            true
+                        }
+                    }
+                };
+                Ok(ok)
+            })
+        })
     }
 
     #[pyo3(signature = (key))]
     pub fn delete(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let ok = py.detach(|| self.cache.delete(&key_bytes));
-        Ok(ok)
+        with_key_bytes(key, |key_bytes| {
+            Ok(self
+                .cache
+                .try_delete_inline(key_bytes)
+                .unwrap_or_else(|| py.detach(|| self.cache.delete(key_bytes))))
+        })
     }
 
     #[pyo3(signature = (key, value, ttl=None))]
@@ -447,33 +461,48 @@ impl SharedCache {
         value: &Bound<'_, PyAny>,
         ttl: Option<f64>,
     ) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        let val_bytes = extract_bytes_or_str(value)?;
         let parsed_ttl = parse_py_ttl(ttl)?;
-        let ok = match parsed_ttl {
-            ParsedTtl::Immortal => py.detach(|| self.cache.add(&key_bytes, &val_bytes, None, true)),
-            ParsedTtl::DurationNs(ns) => {
-                py.detach(|| self.cache.add(&key_bytes, &val_bytes, Some(ns), true))
-            }
-            ParsedTtl::ExpireNow => {
-                if key_bytes.is_empty()
-                    || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
-                    || val_bytes.len() > self.cache.max_value_bytes()
-                {
-                    false
-                } else {
-                    py.detach(|| !self.cache.has_key(&key_bytes))
-                }
-            }
-        };
-        Ok(ok)
+        with_key_bytes(key, |key_bytes| {
+            with_key_bytes(value, |val_bytes| {
+                let ok = match parsed_ttl {
+                    ParsedTtl::Immortal => self
+                        .cache
+                        .try_add_inline(key_bytes, val_bytes, None, true)
+                        .unwrap_or_else(|| {
+                            py.detach(|| self.cache.add(key_bytes, val_bytes, None, true))
+                        }),
+                    ParsedTtl::DurationNs(ns) => self
+                        .cache
+                        .try_add_inline(key_bytes, val_bytes, Some(ns), true)
+                        .unwrap_or_else(|| {
+                            py.detach(|| self.cache.add(key_bytes, val_bytes, Some(ns), true))
+                        }),
+                    ParsedTtl::ExpireNow => {
+                        if key_bytes.is_empty()
+                            || key_bytes.len() > SHM_CACHE_MAX_KEY_BYTES
+                            || val_bytes.len() > self.cache.max_value_bytes()
+                        {
+                            false
+                        } else if let Some(found) = self.cache.try_has_key(key_bytes) {
+                            !found
+                        } else {
+                            py.detach(|| !self.cache.has_key(key_bytes))
+                        }
+                    }
+                };
+                Ok(ok)
+            })
+        })
     }
 
     #[pyo3(signature = (key, delta=1))]
     pub fn incr(&self, py: Python<'_>, key: &Bound<'_, PyAny>, delta: i64) -> PyResult<i64> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        py.detach(|| self.cache.incr(&key_bytes, delta))
-            .map_err(broker_err_to_py)
+        with_key_bytes(key, |key_bytes| {
+            self.cache
+                .try_incr_inline(key_bytes, delta)
+                .unwrap_or_else(|| py.detach(|| self.cache.incr(key_bytes, delta)))
+                .map_err(broker_err_to_py)
+        })
     }
 
     #[pyo3(signature = (key, delta=1))]
@@ -483,16 +512,22 @@ impl SharedCache {
         key: &Bound<'_, PyAny>,
         delta: i64,
     ) -> PyResult<Option<i64>> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        py.detach(|| self.cache.incr_existing(&key_bytes, delta))
-            .map_err(broker_err_to_py)
+        with_key_bytes(key, |key_bytes| {
+            self.cache
+                .try_incr_existing_inline(key_bytes, delta)
+                .unwrap_or_else(|| py.detach(|| self.cache.incr_existing(key_bytes, delta)))
+                .map_err(broker_err_to_py)
+        })
     }
 
     #[pyo3(signature = (key, delta=1))]
     pub fn decr(&self, py: Python<'_>, key: &Bound<'_, PyAny>, delta: i64) -> PyResult<i64> {
-        let key_bytes = extract_bytes_or_str(key)?;
-        py.detach(|| self.cache.decr(&key_bytes, delta))
-            .map_err(broker_err_to_py)
+        with_key_bytes(key, |key_bytes| {
+            self.cache
+                .try_decr_inline(key_bytes, delta)
+                .unwrap_or_else(|| py.detach(|| self.cache.decr(key_bytes, delta)))
+                .map_err(broker_err_to_py)
+        })
     }
 
     #[pyo3(signature = (key, ttl=None))]
@@ -502,14 +537,24 @@ impl SharedCache {
         key: &Bound<'_, PyAny>,
         ttl: Option<f64>,
     ) -> PyResult<bool> {
-        let key_bytes = extract_bytes_or_str(key)?;
         let parsed_ttl = parse_py_ttl(ttl)?;
-        let ok = match parsed_ttl {
-            ParsedTtl::Immortal => py.detach(|| self.cache.touch(&key_bytes, None)),
-            ParsedTtl::DurationNs(ns) => py.detach(|| self.cache.touch(&key_bytes, Some(ns))),
-            ParsedTtl::ExpireNow => py.detach(|| self.cache.delete(&key_bytes)),
-        };
-        Ok(ok)
+        with_key_bytes(key, |key_bytes| {
+            let ok = match parsed_ttl {
+                ParsedTtl::Immortal => self
+                    .cache
+                    .try_touch_inline(key_bytes, None)
+                    .unwrap_or_else(|| py.detach(|| self.cache.touch(key_bytes, None))),
+                ParsedTtl::DurationNs(ns) => self
+                    .cache
+                    .try_touch_inline(key_bytes, Some(ns))
+                    .unwrap_or_else(|| py.detach(|| self.cache.touch(key_bytes, Some(ns)))),
+                ParsedTtl::ExpireNow => self
+                    .cache
+                    .try_delete_inline(key_bytes)
+                    .unwrap_or_else(|| py.detach(|| self.cache.delete(key_bytes))),
+            };
+            Ok(ok)
+        })
     }
 
     #[pyo3(signature = (key))]
@@ -534,9 +579,8 @@ impl SharedCache {
         Ok(())
     }
 
-    pub fn stats(&self, py: Python<'_>) -> PyResult<SharedCacheStats> {
-        let s = py.detach(|| self.cache.stats());
-        Ok(s.into())
+    pub fn stats(&self) -> PyResult<SharedCacheStats> {
+        Ok(self.cache.stats().into())
     }
 
     pub fn close(&self) -> PyResult<()> {

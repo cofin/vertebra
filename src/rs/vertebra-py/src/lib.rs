@@ -93,7 +93,11 @@ pub use queue_ring::SharedQueue;
 pub use request::{Request, RequestBatch, RequestBatchIterator, parse_multipart_body};
 pub use response::Response;
 pub use router::{PyRouteMatchResult, PyRouter, normalize_request_path_py};
-pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
+pub use rsgi::{
+    RSGIProtocolClosed, RSGIProtocolError, RSGIReadError, RsgiHttpProtocol, RsgiHttpReader,
+    RsgiHttpWriter, RsgiScope, RsgiSyncHttpProtocol, RsgiSyncHttpReader, RsgiSyncHttpWriter,
+    drive_rsgi_batch, drive_rsgi_sync_batch,
+};
 pub use telemetry::{
     JWTGuard, LogSink, RateLimiter, format_traceparent, parse_traceparent, sanitize_sql,
 };
@@ -173,11 +177,25 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<wsgi::WsgiFileWrapper>()?;
     m.add_class::<wsgi::WsgiStartResponse>()?;
     m.add_class::<wsgi::runner::mount::WsgiMountCapture>()?;
+    m.add(
+        "RSGIProtocolError",
+        m.py().get_type::<rsgi::RSGIProtocolError>(),
+    )?;
+    m.add(
+        "RSGIProtocolClosed",
+        m.py().get_type::<rsgi::RSGIProtocolClosed>(),
+    )?;
+    m.add("RSGIReadError", m.py().get_type::<rsgi::RSGIReadError>())?;
     m.add_class::<rsgi::RsgiScope>()?;
     m.add_class::<rsgi::RsgiHttpProtocol>()?;
-    m.add_class::<rsgi::RsgiTransport>()?;
+    m.add_class::<rsgi::RsgiHttpReader>()?;
+    m.add_class::<rsgi::RsgiHttpWriter>()?;
+    m.add_class::<rsgi::RsgiSyncHttpProtocol>()?;
+    m.add_class::<rsgi::RsgiSyncHttpReader>()?;
+    m.add_class::<rsgi::RsgiSyncHttpWriter>()?;
     m.add_class::<rsgi::mount::RsgiMountProtocol>()?;
-    m.add_class::<rsgi::mount::RsgiMountTransport>()?;
+    m.add_class::<rsgi::mount::RsgiMountReader>()?;
+    m.add_class::<rsgi::mount::RsgiMountWriter>()?;
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;
@@ -238,6 +256,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(asgi::drive_native_batch, m)?)?;
     m.add_function(wrap_pyfunction!(asgi::active_request_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(rsgi::drive_rsgi_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(rsgi::drive_rsgi_sync_batch, m)?)?;
 
     // Telemetry helpers
     m.add_function(wrap_pyfunction!(telemetry::parse_traceparent, m)?)?;

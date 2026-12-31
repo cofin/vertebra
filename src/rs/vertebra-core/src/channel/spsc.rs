@@ -381,10 +381,10 @@ impl SpscRing {
         self.consumer_sleeping().store(0, Ordering::SeqCst);
     }
 
-    /// Atomically check and clear `consumer_sleeping` after publishing writes (`SeqCst` Dekker).
+    /// Atomically check and clear `consumer_sleeping` assuming the caller just executed a
+    /// `SeqCst` publish barrier (such as [`Self::try_send`] or [`Self::try_send_with`]).
     #[inline]
-    pub fn should_notify_and_clear(&self) -> bool {
-        std::sync::atomic::fence(Ordering::SeqCst);
+    pub fn should_notify_and_clear_after_fence(&self) -> bool {
         let sleeping = self.consumer_sleeping();
         if sleeping.load(Ordering::SeqCst) == 0 {
             return false;
@@ -392,10 +392,29 @@ impl SpscRing {
         sleeping.swap(0, Ordering::SeqCst) != 0
     }
 
+    /// Atomically check and clear `consumer_sleeping` after publishing writes (`SeqCst` Dekker).
+    #[inline]
+    pub fn should_notify_and_clear(&self) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.should_notify_and_clear_after_fence()
+    }
+
     /// Notify `notifier` only if the consumer has armed `consumer_sleeping == 1`.
     #[inline]
     pub fn notify_if_sleeping(&self, notifier: &Notifier) -> std::io::Result<bool> {
         if self.should_notify_and_clear() {
+            notifier.notify()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Notify `notifier` when `consumer_sleeping == 1` directly after a `SeqCst` cursor publish,
+    /// avoiding a duplicate `SeqCst` fence.
+    #[inline]
+    pub fn notify_if_sleeping_after_publish(&self, notifier: &Notifier) -> std::io::Result<bool> {
+        if self.should_notify_and_clear_after_fence() {
             notifier.notify()?;
             Ok(true)
         } else {

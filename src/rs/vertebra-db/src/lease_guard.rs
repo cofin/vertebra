@@ -44,7 +44,7 @@ impl Drop for LeaseGuard {
         if self.release.is_none() {
             return;
         }
-        Python::attach(|py| self.release(py));
+        let _ = Python::try_attach(|py| self.release(py));
     }
 }
 

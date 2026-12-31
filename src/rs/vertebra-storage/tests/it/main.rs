@@ -69,7 +69,7 @@ impl object_store::MultipartUpload for CountingUpload {
     fn put_part(
         &mut self,
         data: object_store::PutPayload,
-    ) -> futures::future::BoxFuture<'static, object_store::Result<()>> {
+    ) -> futures_util::future::BoxFuture<'static, object_store::Result<()>> {
         use std::sync::atomic::Ordering;
         self.probes.parts.fetch_add(1, Ordering::SeqCst);
         self.probes
@@ -191,9 +191,9 @@ impl object_store::ObjectStore for CountingStore {
         if !self.stream_stall.is_zero()
             && let object_store::GetResultPayload::Stream(body) = result.payload
         {
-            use futures::StreamExt;
+            use futures_util::StreamExt;
             let stall = self.stream_stall;
-            let tail = futures::stream::once(async move {
+            let tail = futures_util::stream::once(async move {
                 tokio::time::sleep(stall).await;
                 Ok(Bytes::new())
             });
@@ -204,18 +204,20 @@ impl object_store::ObjectStore for CountingStore {
 
     fn delete_stream(
         &self,
-        locations: futures::stream::BoxStream<
+        locations: futures_util::stream::BoxStream<
             'static,
             object_store::Result<object_store::path::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
         prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
         self.inner.list(prefix)
     }
 

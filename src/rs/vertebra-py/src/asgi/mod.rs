@@ -13,9 +13,11 @@ pub(crate) use batch::{
     BatchTargets, LoopExecutionMode, classify_loop_mode, collect_batch_targets,
 };
 pub use batch::{drive_asgi_batch, drive_native_batch};
+#[cfg(test)]
+pub(crate) use finalize::ERROR_500_BODY;
 pub(crate) use finalize::{
-    AppExceptionContext, ERROR_500_BODY, ERROR_500_HEADERS_RAW, FlushedProtocolResponse,
-    PreparedRawBody, ProtocolFinalizer, log_app_exception,
+    AppExceptionContext, FlushedProtocolResponse, PreparedRawBody, ProtocolFinalizer,
+    log_app_exception,
 };
 pub use protocol::AsgiProtocol;
 pub(crate) use protocol::encode_py_headers_into;

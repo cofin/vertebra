@@ -781,8 +781,7 @@ fn try_extract_owned_bytes(
         return Ok(Some(ba.to_vec()));
     }
     if let Ok(buf) = PyBuffer::<u8>::get(obj) {
-        let vec = buf
-            .to_vec(py)
+        let vec = vertebra_core::py_buffer::copy_pybuffer_to_vec(py, obj, &buf)
             .map_err(|e| PostgresError::Data(format!("failed to copy buffer bytes: {e}")))?;
         return Ok(Some(vec));
     }

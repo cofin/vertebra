@@ -129,7 +129,8 @@ async fn drive_multipart<const COLLECT: bool>(
             None
         };
 
-        let mut buf = BytesMut::new();
+        let mut first_chunk: Option<Bytes> = None;
+        let mut buf: Option<BytesMut> = None;
         let mut field_bytes = 0usize;
         while let Some(chunk) = field
             .chunk()
@@ -148,13 +149,26 @@ async fn drive_multipart<const COLLECT: bool>(
                     limit: limits.max_file_size,
                 });
             }
-            if COLLECT {
-                buf.extend_from_slice(&chunk);
+            if COLLECT && !chunk.is_empty() {
+                match (&mut first_chunk, &mut buf) {
+                    (None, None) => first_chunk = Some(chunk),
+                    (Some(head), None) => {
+                        let mut joined = BytesMut::with_capacity(head.len() + chunk.len());
+                        joined.extend_from_slice(head);
+                        joined.extend_from_slice(&chunk);
+                        buf = Some(joined);
+                        first_chunk = None;
+                    }
+                    (_, Some(joined)) => joined.extend_from_slice(&chunk),
+                }
             }
         }
 
         if let Some((name, filename, content_type)) = meta {
-            let frozen = buf.freeze();
+            let frozen = buf
+                .map(BytesMut::freeze)
+                .or(first_chunk)
+                .unwrap_or_default();
             let value = if filename.is_some() {
                 MultipartPartValue::File(frozen)
             } else {

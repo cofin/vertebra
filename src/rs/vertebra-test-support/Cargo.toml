@@ -18,16 +18,15 @@ bytes = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "net", "sync", "macros", "io-util"] }
 tokio-rustls = { workspace = true, optional = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, optional = true }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["broker"], optional = true }
 
 [features]
 default = []
-tls = ["dep:rcgen", "dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
+tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls"]
 loopback = ["dep:tokio", "dep:bytes", "dep:sha2", "dep:hmac", "dep:base64"]
 broker = ["dep:vertebra-core", "dep:vertebra-db"]
 

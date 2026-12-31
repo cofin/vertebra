@@ -64,6 +64,9 @@ fn validate_region_for_layout(
     let Some(ring_offset) = layout.header_size.checked_add(layout.seq_size) else {
         return Err(ChannelError::CorruptedSegment("ring offset overflow"));
     };
+    if !ring_offset.is_multiple_of(core::mem::align_of::<SlotHeader>()) {
+        return Err(ChannelError::InvalidLayout);
+    }
     if layout.total_size < ring_offset {
         return Err(ChannelError::InvalidLayout);
     }

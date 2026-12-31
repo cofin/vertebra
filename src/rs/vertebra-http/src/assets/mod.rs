@@ -14,8 +14,8 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use index::{
-    AssetIndex, CachePolicy, MAX_INDEXED_FILES, Target, canonicalize_existing, has_parent_segment,
-    weak_etag,
+    AssetIndex, CachePolicy, LiveResolveRequest, MAX_INDEXED_FILES, Target, canonicalize_existing,
+    has_blocked_dotfile_segment, has_parent_segment, weak_etag,
 };
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -61,6 +61,8 @@ pub struct StaticAssetServeConfig {
     pub body_cache_file_bytes: u64,
     /// Allow following symlinks that resolve outside the static root directory (default: false).
     pub follow_symlinks: bool,
+    /// Allow serving dot-prefixed files and directories other than root `.well-known` (default: false).
+    pub allow_dotfiles: bool,
 }
 
 impl Default for StaticAssetServeConfig {
@@ -76,6 +78,7 @@ impl Default for StaticAssetServeConfig {
             body_cache_bytes: 64 * 1024 * 1024,
             body_cache_file_bytes: 1024 * 1024,
             follow_symlinks: false,
+            allow_dotfiles: false,
         }
     }
 }
@@ -241,6 +244,9 @@ impl AssetManager {
                 "text/plain; charset=utf-8",
             ));
         }
+        if !self.config.allow_dotfiles && has_blocked_dotfile_segment(clean) {
+            return None;
+        }
         let range = req_headers
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok())
@@ -250,27 +256,45 @@ impl AssetManager {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let want_sidecar = self.config.precompressed && range.is_none();
-        let target = match &self.index {
+        let mut target = match &self.index {
             Some(index) => {
                 self.select_indexed(index, clean, allow_spa_fallback, accept_enc, want_sidecar)?
             }
             None => {
-                self.select_live(
-                    clean,
+                let if_none_match = if self.config.etag {
+                    req_headers
+                        .get_all(header::IF_NONE_MATCH)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.select_live(LiveResolveRequest {
+                    clean: clean.to_owned(),
                     allow_spa_fallback,
-                    confine_to_root,
-                    accept_enc,
+                    confine: confine_to_root,
+                    allow_dotfiles: self.config.allow_dotfiles,
+                    accept_encoding: accept_enc.to_owned(),
                     want_sidecar,
-                )
+                    if_none_match,
+                    range: range.map(str::to_owned),
+                    head_only,
+                    inline_limit: STREAM_THRESHOLD_BYTES,
+                })
                 .await?
             }
         };
 
         if self.config.etag
-            && let Some(inm) = req_headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
-            && (inm.trim() == "*" || inm.split(',').any(|tag| tag.trim() == target.etag))
+            && target.etag.to_str().is_ok_and(|et| {
+                req_headers
+                    .get_all(header::IF_NONE_MATCH)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|inm| crate::response::etag_matches_if_none_match(inm, et))
+            })
         {
             let mut headers = HeaderMap::with_capacity(4);
             headers.insert(header::ETAG, target.etag);
@@ -340,17 +364,18 @@ impl AssetManager {
         } else {
             STREAM_THRESHOLD_BYTES
         };
-        let mut target = target;
-        let read_path =
-            std::mem::replace(&mut target.read_path, Cow::Borrowed(Path::new(""))).into_owned();
-        let owned_range = range.map(str::to_owned);
-        let (opened, read_path) = tokio::task::spawn_blocking(move || {
-            let opened = open_and_read(&read_path, owned_range.as_deref(), inline_limit);
-            (opened, read_path)
-        })
-        .await
-        .ok()?;
-        let opened = opened?;
+        let opened = if let Some(preopened) = target.opened.take() {
+            preopened
+        } else {
+            let read_path =
+                std::mem::replace(&mut target.read_path, Cow::Borrowed(Path::new(""))).into_owned();
+            let owned_range = range.map(str::to_owned);
+            tokio::task::spawn_blocking(move || {
+                open_and_read(&read_path, owned_range.as_deref(), inline_limit)
+            })
+            .await
+            .ok()??
+        };
 
         let mut etag = target.etag.clone();
         if let Some((_, asset, None)) = target.indexed {
@@ -376,19 +401,20 @@ impl AssetManager {
             (RangePlan::Partial(start, end), None) => end - start + 1,
             _ => opened.len,
         };
-        let body = match (opened.plan, opened.body) {
-            (RangePlan::Unsatisfiable, _) => AssetBody::Empty,
-            (_, Some(body)) => AssetBody::Bytes(body),
-            (RangePlan::Partial(start, end), None) => AssetBody::File {
-                path: read_path,
+        let body = match (opened.plan, opened.body, opened.file) {
+            (RangePlan::Unsatisfiable, _, _) => AssetBody::Empty,
+            (_, Some(body), _) => AssetBody::Bytes(body),
+            (RangePlan::Partial(start, end), None, Some(file)) => AssetBody::File {
+                file,
                 start,
                 len: end - start + 1,
             },
-            (RangePlan::Full, None) => AssetBody::File {
-                path: read_path,
+            (RangePlan::Full, None, Some(file)) => AssetBody::File {
+                file,
                 start: 0,
                 len: opened.len,
             },
+            _ => return None,
         };
         self.respond(target, opened.plan, etag, Some(body_len), body)
     }
@@ -422,6 +448,10 @@ impl AssetManager {
             }
             RangePlan::Partial(start, end) => {
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
                 headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 headers.insert(
                     header::CONTENT_RANGE,
@@ -439,6 +469,10 @@ impl AssetManager {
             }
             RangePlan::Full => {
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
                 headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 headers.insert(header::CACHE_CONTROL, target.cache_control);
                 headers.insert(

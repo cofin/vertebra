@@ -685,11 +685,15 @@ impl VectorBatchView {
                 return Ok(Self::from_slab(Arc::new(slab)));
             }
             // PyO3 rejects unaligned `PyBuffer<f32>`; snapshot native-endian bytes via a `B` view.
-            let byte_mv = pyo3::types::PyMemoryView::from(data)?
-                .call_method1(pyo3::intern!(py, "cast"), ("B",))?;
+            let mv = if let Ok(existing) = data.cast::<pyo3::types::PyMemoryView>() {
+                existing.clone()
+            } else {
+                pyo3::types::PyMemoryView::from(data)?
+            };
+            let byte_mv = mv.call_method1(pyo3::intern!(py, "cast"), ("B",))?;
             let byte_buf = PyBuffer::<u8>::get(&byte_mv)?;
             let raw = crate::response::copy_pybuffer_to_vec(py, &byte_mv, &byte_buf)?;
-            drop((byte_buf, byte_mv));
+            drop((byte_buf, byte_mv, mv));
             let slab = py
                 .detach(|| {
                     build_f32_slab_from_bytes(&raw, count, dimensions, normalize, shm, false)

@@ -86,17 +86,32 @@ impl TlsMode {
     }
 }
 
-/// Reject [`TlsProfile::Strict`] together with a [`TlsMode`] that permits a plaintext session.
+/// Reject [`TlsProfile::Strict`] together with a [`TlsMode`] that permits a plaintext or
+/// unauthenticated session.
 ///
-/// `Compatible` accepts every mode. `Strict` accepts `Require`, `VerifyCa`, and `VerifyFull`;
-/// `Disable` never negotiates TLS and `Prefer` falls back to plaintext when the server declines.
-pub fn validate_tls_profile_mode(profile: TlsProfile, mode: TlsMode) -> Result<(), TransportError> {
+/// `Compatible` accepts every mode. `Strict` accepts `VerifyCa`, `VerifyFull`, and `Require`
+/// only when a custom CA bundle (`has_ca_pem == true`) is configured; `Disable` never negotiates
+/// TLS, `Prefer` falls back to plaintext, and `Require` without `ca_pem` skips certificate
+/// verification.
+pub fn validate_tls_profile_mode(
+    profile: TlsProfile,
+    mode: TlsMode,
+    has_ca_pem: bool,
+) -> Result<(), TransportError> {
     if profile == TlsProfile::Strict && !mode.requires_immediate_tls() {
         return Err(TransportError::InvalidConfig(format!(
             "tls_profile `strict` cannot be combined with TLS mode `{}` because it permits a \
-             plaintext connection; use `require`, `verify-ca`, or `verify-full`",
+             plaintext connection; use `require` with `ca_pem`, `verify-ca`, or `verify-full`",
             mode.as_str()
         )));
+    }
+    if profile == TlsProfile::Strict && mode == TlsMode::Require && !has_ca_pem {
+        return Err(TransportError::InvalidConfig(
+            "tls_profile `strict` cannot be combined with TLS mode `require` without `ca_pem` \
+             because it skips server certificate verification; provide `ca_pem` or use `verify-ca` \
+             or `verify-full`"
+                .to_string(),
+        ));
     }
     Ok(())
 }
@@ -284,7 +299,7 @@ impl ConnectOptions {
         match self.target {
             EndpointTarget::CloudSql { .. } | EndpointTarget::AlloyDb { .. } => Ok(()),
             EndpointTarget::Tcp { .. } | EndpointTarget::Unix { .. } => {
-                validate_tls_profile_mode(self.tls_profile, self.tls_mode)
+                validate_tls_profile_mode(self.tls_profile, self.tls_mode, self.ca_pem.is_some())
             }
         }
     }
@@ -551,7 +566,11 @@ impl TransportStream {
         default_host: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TransportError> {
-        validate_tls_profile_mode(options.tls_profile, options.tls_mode)?;
+        validate_tls_profile_mode(
+            options.tls_profile,
+            options.tls_mode,
+            options.ca_pem.is_some(),
+        )?;
         let effective_mode = match options.tls_mode {
             TlsMode::Disable => {
                 return Err(TransportError::InvalidConfig(
@@ -875,6 +894,13 @@ fn build_standard_tls_config(
                     client_cert_pem,
                     client_key_pem,
                 );
+            }
+            if profile == TlsProfile::Strict {
+                return Err(TransportError::InvalidConfig(
+                    "tls_profile `strict` cannot use `require` without `ca_pem` because it skips \
+                     server certificate verification"
+                        .to_string(),
+                ));
             }
             let verifier = Arc::new(EncryptOnlyServerVerifier { provider });
             apply_client_identity(
@@ -2048,14 +2074,14 @@ mod tests {
     #[tokio::test]
     async fn strict_profile_rejects_tls_modes_that_permit_plaintext() {
         for mode in [TlsMode::Disable, TlsMode::Prefer] {
-            let err = validate_tls_profile_mode(TlsProfile::Strict, mode).unwrap_err();
+            let err = validate_tls_profile_mode(TlsProfile::Strict, mode, false).unwrap_err();
             assert!(matches!(err, TransportError::InvalidConfig(_)), "{err}");
             let message = err.to_string();
             assert!(message.contains(mode.as_str()), "{message}");
             for accepted in ["`require`", "`verify-ca`", "`verify-full`"] {
                 assert!(message.contains(accepted), "{message}");
             }
-            validate_tls_profile_mode(TlsProfile::Compatible, mode).unwrap();
+            validate_tls_profile_mode(TlsProfile::Compatible, mode, false).unwrap();
 
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -2073,8 +2099,27 @@ mod tests {
             assert!(err.to_string().contains("tls_profile"), "{err}");
         }
 
-        for mode in [TlsMode::Require, TlsMode::VerifyCa, TlsMode::VerifyFull] {
-            validate_tls_profile_mode(TlsProfile::Strict, mode).unwrap();
+        let err =
+            validate_tls_profile_mode(TlsProfile::Strict, TlsMode::Require, false).unwrap_err();
+        assert!(matches!(err, TransportError::InvalidConfig(_)), "{err}");
+        assert!(err.to_string().contains("ca_pem"), "{err}");
+        validate_tls_profile_mode(TlsProfile::Compatible, TlsMode::Require, false).unwrap();
+        validate_tls_profile_mode(TlsProfile::Strict, TlsMode::Require, true).unwrap();
+
+        let require_no_ca = ConnectOptions::tcp("127.0.0.1", 5432)
+            .with_tls_mode(TlsMode::Require)
+            .with_tls_profile(TlsProfile::Strict);
+        assert!(matches!(
+            require_no_ca.validate_tls_profile().unwrap_err(),
+            TransportError::InvalidConfig(_)
+        ));
+        require_no_ca
+            .with_ca_pem(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n".to_vec())
+            .validate_tls_profile()
+            .unwrap();
+
+        for mode in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            validate_tls_profile_mode(TlsProfile::Strict, mode, false).unwrap();
         }
 
         let unix = ConnectOptions::unix("/tmp/vertebra-strict-profile.sock")

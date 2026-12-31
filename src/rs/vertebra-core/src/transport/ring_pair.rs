@@ -689,7 +689,7 @@ impl RingPair {
     #[inline]
     pub fn notify_response_if_sleeping(&self) -> std::io::Result<bool> {
         self.response_rings
-            .notify_if_sleeping(&self.response_notifier)
+            .notify_if_sleeping_after_publish(&self.response_notifier)
     }
 }
 

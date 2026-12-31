@@ -9,7 +9,9 @@ use bytes::Bytes;
 use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyTuple};
-use vertebra_core::bridge::{BatchBridge, BridgeResponse, ResponseStreamFrame, StreamDelivery};
+use vertebra_core::bridge::{
+    BatchBridge, BridgeResponse, ResponseStreamFrame, StreamDelivery, TryStreamDelivery,
+};
 use vertebra_core::ipc::FLAG_STREAMING;
 use vertebra_core::transport::{Transport, TransportError, encode_headers_compact};
 
@@ -95,8 +97,67 @@ fn submit_bridge_responses(
     } else {
         py.detach(|| bridge.submit_responses(bridge_responses))
     };
-    res.map_err(|e| PyRuntimeError::new_err(format!("failed to submit responses: {e}")))?;
+    if let Err(err) = res {
+        let msg = format!("failed to submit responses: {err}");
+        drop(err);
+        return Err(PyRuntimeError::new_err(msg));
+    }
     Ok(())
+}
+
+fn send_shm_views_detached(
+    transport: &Transport,
+    views: &[(u64, u16, &[u8], &[u8])],
+    mut pending: bool,
+) -> Result<(), (bool, TransportError)> {
+    for &(request_id, status, headers_raw, body) in views {
+        if let Err(err) = send_shm_response_detached(
+            transport,
+            &mut pending,
+            request_id,
+            status,
+            headers_raw,
+            body,
+        ) {
+            let _ = flush_shm_response_notification(transport, &mut pending);
+            return Err((false, err));
+        }
+    }
+    flush_shm_response_notification(transport, &mut pending).map_err(|e| (true, e))
+}
+
+fn send_shm_batch(
+    py: Python<'_>,
+    transport: &Transport,
+    views: &[(u64, u16, &[u8], &[u8])],
+    total_bytes: usize,
+) -> PyResult<()> {
+    let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
+    if total_bytes > INLINE_SUBMIT_THRESHOLD {
+        return py
+            .detach(|| send_shm_views_detached(transport, views, false))
+            .map_err(map_shm_submit_err);
+    }
+    let mut pending = false;
+    for (idx, &(request_id, status, headers_raw, body)) in views.iter().enumerate() {
+        match transport.send_response(request_id, status, headers_raw, body) {
+            Ok(()) => {
+                pending = true;
+            }
+            Err(TransportError::RingFull) => {
+                let remainder = &views[idx..];
+                return py
+                    .detach(|| send_shm_views_detached(transport, remainder, pending))
+                    .map_err(map_shm_submit_err);
+            }
+            Err(err) => {
+                let _ = flush_shm_response_notification(transport, &mut pending);
+                return Err(map_shm_submit_err((false, err)));
+            }
+        }
+    }
+    flush_shm_response_notification(transport, &mut pending)
+        .map_err(|e| map_shm_submit_err((true, e)))
 }
 
 impl FlushedProtocolResponse {
@@ -195,12 +256,18 @@ impl ResponseSubmitter {
         resp: BridgeResponse,
     ) -> PyResult<()> {
         let payload_len = resp.headers_raw.len().saturating_add(resp.body.len());
-        let res = if payload_len <= INLINE_SUBMIT_THRESHOLD {
-            bridge.submit_response(resp)
-        } else {
-            py.detach(|| bridge.submit_response(resp))
-        };
-        res.map_err(|e| PyRuntimeError::new_err(format!("failed to submit response: {e}")))?;
+        if payload_len <= INLINE_SUBMIT_THRESHOLD {
+            bridge
+                .submit_response(resp)
+                .map_err(|e| PyRuntimeError::new_err(format!("failed to submit response: {e}")))?;
+            return Ok(());
+        }
+        let res = py.detach(|| bridge.submit_responses(vec![resp]));
+        if let Err(err) = res {
+            let msg = format!("failed to submit response: {err}");
+            drop(err);
+            return Err(PyRuntimeError::new_err(msg));
+        }
         Ok(())
     }
 
@@ -222,23 +289,17 @@ impl ResponseSubmitter {
             return Ok(());
         }
         if let Some(transport) = SHM_TRANSPORT.get() {
-            let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
-            let mut pending = false;
+            let mut total_bytes = 0usize;
+            let mut views: Vec<(u64, u16, &[u8], &[u8])> = Vec::with_capacity(items.len());
             for item in &items {
-                send_shm_response_inline_or_detached(
-                    py,
-                    transport,
-                    &mut pending,
-                    item.request_id,
-                    item.status,
-                    item.headers_raw.as_ref(),
-                    item.body.as_slice(py),
-                )
-                .map_err(map_shm_submit_err)?;
+                let hdrs = item.headers_raw.as_ref();
+                let body = item.body.as_slice(py);
+                total_bytes = total_bytes
+                    .saturating_add(hdrs.len())
+                    .saturating_add(body.len());
+                views.push((item.request_id, item.status, hdrs, body));
             }
-            flush_shm_response_notification(transport, &mut pending)
-                .map_err(|e| map_shm_submit_err((true, e)))?;
-            return Ok(());
+            return send_shm_batch(py, transport, &views, total_bytes);
         }
 
         let bridge = BatchBridge::get().ok_or_else(|| {
@@ -319,6 +380,88 @@ impl ResponseSubmitter {
 
         let max_payload = default_max_stream_frame_payload();
         validate_stream_headers(frames, max_payload)?;
+
+        let total_bytes = frames.iter().fold(0usize, |acc, frame| {
+            acc.saturating_add(frame.headers_raw.len())
+                .saturating_add(frame.body.len())
+        });
+        if total_bytes <= INLINE_SUBMIT_THRESHOLD {
+            let mut pending: Vec<ResponseStreamFrame> = Vec::new();
+            let mut hit_would_block = false;
+            let mut closed = false;
+            let inline_res = (|| -> Result<(), TransportError> {
+                for frame in frames {
+                    for_each_stream_chunk(
+                        frame.flags,
+                        frame.headers_raw,
+                        frame.body,
+                        max_payload,
+                        |chunk_flags, chunk_headers, chunk_body| {
+                            if closed {
+                                return Ok(());
+                            }
+                            let chunk_frame = ResponseStreamFrame {
+                                request_id,
+                                status,
+                                flags: chunk_flags,
+                                headers_raw: if chunk_headers.is_empty() {
+                                    Bytes::new()
+                                } else {
+                                    Bytes::copy_from_slice(chunk_headers)
+                                },
+                                body: if chunk_body.is_empty() {
+                                    Bytes::new()
+                                } else {
+                                    Bytes::copy_from_slice(chunk_body)
+                                },
+                            };
+                            if hit_would_block {
+                                pending.push(chunk_frame);
+                                return Ok(());
+                            }
+                            match bridge.try_submit_stream_frame(chunk_frame)? {
+                                TryStreamDelivery::Accepted => Ok(()),
+                                TryStreamDelivery::Closed => {
+                                    closed = true;
+                                    Ok(())
+                                }
+                                TryStreamDelivery::WouldBlock(returned) => {
+                                    hit_would_block = true;
+                                    pending.push(returned);
+                                    Ok(())
+                                }
+                            }
+                        },
+                    )?;
+                }
+                Ok(())
+            })();
+            match inline_res {
+                Err(e) => {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "failed to submit stream frame: {e}"
+                    )));
+                }
+                Ok(()) if closed => return Ok(StreamDelivery::Closed),
+                Ok(()) if !hit_would_block => return Ok(StreamDelivery::Accepted),
+                Ok(()) => {
+                    return py
+                        .detach(|| -> Result<StreamDelivery, TransportError> {
+                            let mut current_delivery = StreamDelivery::Accepted;
+                            for chunk_frame in pending {
+                                if current_delivery == StreamDelivery::Closed {
+                                    break;
+                                }
+                                current_delivery = bridge.submit_stream_frame(chunk_frame)?;
+                            }
+                            Ok(current_delivery)
+                        })
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("failed to submit stream frame: {e}"))
+                        });
+                }
+            }
+        }
 
         py.detach(|| -> Result<StreamDelivery, TransportError> {
             let mut current_delivery = StreamDelivery::Accepted;
@@ -489,26 +632,17 @@ pub(super) fn submit_batch_raw_shm(
         return Ok(());
     }
 
-    let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
-    let mut pending = false;
+    let mut total_bytes = 0usize;
+    let mut views: Vec<(u64, u16, &[u8], &[u8])> = Vec::with_capacity(prepared.len());
     for (req_id, status, body, headers) in &prepared {
-        if let Err(err) = send_shm_response_inline_or_detached(
-            py,
-            transport,
-            &mut pending,
-            *req_id,
-            *status,
-            headers.as_slice(py),
-            body.as_slice(py),
-        ) {
-            let _ = flush_shm_response_notification(transport, &mut pending);
-            return Err(map_shm_submit_err(err));
-        }
+        let hdrs = headers.as_slice(py);
+        let body_slice = body.as_slice(py);
+        total_bytes = total_bytes
+            .saturating_add(hdrs.len())
+            .saturating_add(body_slice.len());
+        views.push((*req_id, *status, hdrs, body_slice));
     }
-
-    flush_shm_response_notification(transport, &mut pending)
-        .map_err(|e| map_shm_submit_err((true, e)))?;
-    Ok(())
+    send_shm_batch(py, transport, &views, total_bytes)
 }
 
 /// Submit a batch of `Response` instances or raw `(request_id, status, body[, headers_raw])` tuples.

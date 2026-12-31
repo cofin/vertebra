@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use bytes::BytesMut;
-use vertebra_db::arrow_ffi::record_batch_logical_memory_size;
+use vertebra_db::arrow_ffi::{decode_arrow_ipc_stream_guarded, record_batch_logical_memory_size};
 
 use crate::codecs::{
     BIT_OID, BOOL_OID, BOX_OID, BPCHAR_OID, BYTEA_OID, CID_OID, CodecContext, DATE_OID, FLOAT4_OID,
@@ -230,27 +229,9 @@ pub fn decode_bounded_ipc_batches(
             ipc_bytes.len()
         )));
     }
-    let mut cursor = std::io::Cursor::new(ipc_bytes);
-    let (schema, batches) = {
-        let mut reader = StreamReader::try_new(&mut cursor, None)
-            .map_err(|e| PostgresError::Data(format!("invalid Arrow IPC stream header: {e}")))?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for item in &mut reader {
-            let batch = item.map_err(|e| {
-                PostgresError::Data(format!("invalid Arrow IPC RecordBatch frame: {e}"))
-            })?;
-            let mem = record_batch_logical_memory_size(&batch).map_err(PostgresError::Data)?;
-            if mem > MAX_ARROW_COPY_BATCH_BYTES {
-                return Err(PostgresError::Data(format!(
-                    "Arrow RecordBatch memory size {mem} bytes exceeds MAX_ARROW_COPY_BATCH_BYTES ({MAX_ARROW_COPY_BATCH_BYTES})"
-                )));
-            }
-            batches.push(batch);
-        }
-        (schema, batches)
-    };
-    let consumed = cursor.position() as usize;
+    let (schema, batches, consumed) =
+        decode_arrow_ipc_stream_guarded(ipc_bytes, Some(MAX_ARROW_COPY_BATCH_BYTES))
+            .map_err(PostgresError::Data)?;
     if consumed < ipc_bytes.len() && ipc_bytes[consumed..].iter().any(|&b| b != 0) {
         return Err(PostgresError::Data(
             "unexpected trailing bytes after Arrow IPC end-of-stream marker".to_string(),

@@ -62,16 +62,12 @@ fn validate_pem_bundle(pem_bytes: &[u8]) -> Result<(usize, bool), OracleError> {
     if pem_bytes.is_empty() {
         return Ok((0, false));
     }
-    let mut cert_reader = Cursor::new(pem_bytes);
-    let mut cert_count = 0usize;
-    for item in rustls_pemfile::certs(&mut cert_reader) {
-        item.map_err(|_| {
+    let cert_count = vertebra_core::tls::parse_pem_certs(pem_bytes)
+        .map_err(|_| {
             OracleError::Config("invalid X.509 certificate in Oracle ewallet.pem".to_owned())
-        })?;
-        cert_count += 1;
-    }
-    let mut key_reader = Cursor::new(pem_bytes);
-    let has_key = rustls_pemfile::private_key(&mut key_reader)
+        })?
+        .len();
+    let has_key = vertebra_core::tls::parse_pem_private_key(pem_bytes)
         .map_err(|_| OracleError::Config("invalid private key in Oracle ewallet.pem".to_owned()))?
         .is_some();
     if cert_count == 0 && !has_key {
@@ -295,7 +291,13 @@ impl fmt::Debug for ResolvedOracleEndpoint {
 
 fn normalize_easy_connect_uri(raw: &str) -> String {
     let trimmed = raw.trim();
-    for prefix in ["oracle+vtb://", "oracle://", "tcps://", "tcp://"] {
+    for prefix in [
+        "oracle+vertebra://",
+        "oracle+vertebra_async://",
+        "oracle://",
+        "tcps://",
+        "tcp://",
+    ] {
         if let Some(rest) = trimmed
             .get(..prefix.len())
             .filter(|p| p.eq_ignore_ascii_case(prefix))

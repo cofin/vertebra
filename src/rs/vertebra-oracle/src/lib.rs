@@ -101,7 +101,7 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<OracleClientConfig, String> {
     if let Some((scheme, _)) = trimmed.split_once("://") {
         let lower_scheme = scheme.to_ascii_lowercase();
         let rewritten = match lower_scheme.as_str() {
-            "oracle" | "oracle+thin" | "oracle+vertebra" | "oracle+vtb" => {
+            "oracle" | "oracle+thin" | "oracle+vertebra" | "oracle+vertebra_async" => {
                 format!("oracle://{}", &trimmed[scheme.len() + 3..])
             }
             other => return Err(format!("unsupported Oracle DSN scheme `{other}://`")),

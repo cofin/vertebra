@@ -1437,8 +1437,6 @@ fn extract_capsule(capsule: &Bound<'_, PyCapsule>) -> Result<GcpAuthSource, Resp
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use rcgen::{CertificateParams, KeyPair};
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
     use rustls::pki_types::CertificateDer;
@@ -1474,7 +1472,7 @@ mod tests {
         ) -> Arc<ServerConfig> {
             let mut provider = default_provider();
             provider.kx_groups = kx_groups;
-            let key = rustls_pemfile::private_key(&mut Cursor::new(self.key_pem.as_bytes()))
+            let key = vertebra_core::tls::parse_pem_private_key(self.key_pem.as_bytes())
                 .unwrap()
                 .unwrap();
             Arc::new(
@@ -1827,7 +1825,7 @@ mod tests {
     #[test]
     fn insecure_verifier_delegates_handshake_signature_verification() {
         let server = TestServer::generate();
-        let key = rustls_pemfile::private_key(&mut Cursor::new(server.key_pem.as_bytes()))
+        let key = vertebra_core::tls::parse_pem_private_key(server.key_pem.as_bytes())
             .unwrap()
             .unwrap();
         let provider = Arc::new(TlsProfile::Compatible.crypto_provider());

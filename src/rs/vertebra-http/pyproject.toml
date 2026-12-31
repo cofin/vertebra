@@ -99,7 +99,6 @@ include = [
     { path = "vertebra/__main__.py", format = ["sdist", "wheel"] },
     { path = "vertebra/framework/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/server/**/*", format = ["sdist", "wheel"] },
-    { path = "vertebra/server/_js/bundle/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/cli/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/supervisor/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/agent/**/*", format = ["sdist", "wheel"] },

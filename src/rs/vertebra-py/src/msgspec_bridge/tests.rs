@@ -42,7 +42,7 @@ fn decode_grpc_payload_slice<'py>(
     format: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
     let body = PyMemoryView::from(pyo3::types::PyBytes::new(py, payload).as_any())?;
-    decode_grpc_payload(&body, 0, payload, target_type, format)
+    decode_grpc_payload(body.as_any(), 0, payload, target_type, format)
 }
 
 /// Serializes tests that assert exact `UNWEAKREFABLE_LRU` residency or eviction behavior
@@ -1416,7 +1416,9 @@ ValidationError = pydantic_core.ValidationError
         let py_ba = pyo3::types::PyByteArray::new(py, raw);
         let res_ba = decode_pydantic_from_buffer(py_ba.as_any(), &id_model, raw).unwrap();
         assert_eq!(res_ba.get_item("k").unwrap().extract::<i64>().unwrap(), 1);
-        assert_eq!(seen_objs.get_item(1).unwrap().as_ptr(), py_ba.as_ptr());
+        let seen_ba = seen_objs.get_item(1).unwrap();
+        assert_ne!(seen_ba.as_ptr(), py_ba.as_ptr());
+        assert!(seen_ba.is_exact_instance_of::<pyo3::types::PyBytes>());
 
         let buf_model = m.getattr("BufferCapableModel").unwrap();
         fn decode_view<'py>(model: &Bound<'py, PyAny>, raw: &[u8]) -> PyResult<Bound<'py, PyAny>> {
@@ -3155,20 +3157,13 @@ def retaining_decoder(view):
         let res = decode_with_from_buffer(ba.as_any(), &dec).unwrap();
         assert_eq!(res.get_item("a").unwrap().extract::<i64>().unwrap(), 1);
         let retained_view = m.getattr("retained").unwrap().get_item(0).unwrap();
-        assert!(
-            retained_view
-                .getattr("readonly")
-                .unwrap()
-                .is_truthy()
-                .unwrap()
-        );
+        assert!(retained_view.is_exact_instance_of::<pyo3::types::PyBytes>());
         ba.set_item(6, b'9').unwrap();
         assert_eq!(
             retained_view
-                .call_method0("tobytes")
+                .cast_exact::<pyo3::types::PyBytes>()
                 .unwrap()
-                .extract::<Vec<u8>>()
-                .unwrap(),
+                .as_bytes(),
             br#"{"a": 1, "b": "ok"}"#
         );
 

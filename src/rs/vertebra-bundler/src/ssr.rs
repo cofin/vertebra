@@ -42,6 +42,25 @@ impl SSRResult {
 const DEFAULT_SSR_CACHE_CAPACITY: usize = 256;
 const DEFAULT_SSR_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SSR_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_SSR_POOL_SIZE: usize = 64;
+const MAX_SSR_TIMEOUT_MS: u64 = 86_400_000;
+const MAX_SSR_STACK_SIZE: usize = 1024 * 1024;
+const MAX_SSR_CONSOLE_LOG_BYTES: usize = 4096;
+
+fn sanitize_ssr_console_line(raw: &str) -> String {
+    let mut sanitized = String::with_capacity(raw.len().min(MAX_SSR_CONSOLE_LOG_BYTES));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if sanitized.len() + ch.len_utf8() > MAX_SSR_CONSOLE_LOG_BYTES {
+            sanitized.push_str("...");
+            break;
+        }
+        sanitized.push(ch);
+    }
+    sanitized
+}
 
 trait RenderCacheKeyRef {
     fn parts(&self) -> (&str, &str);
@@ -320,7 +339,8 @@ impl SSRPool {
 
     /// Create a new SSR pool with explicit per-render timeout in milliseconds.
     pub fn new_with_timeout(bundle_path: &str, pool_size: usize, timeout_ms: u64) -> Result<Self> {
-        let resolved_size = pool_size.max(1);
+        let resolved_size = pool_size.clamp(1, MAX_SSR_POOL_SIZE);
+        let render_timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_SSR_TIMEOUT_MS));
         let path_buf = PathBuf::from(bundle_path);
         let source_raw = std::fs::read_to_string(&path_buf).map_err(BundlerError::Io)?;
         let bundle_source: Arc<str> = Arc::from(source_raw);
@@ -329,7 +349,7 @@ impl SSRPool {
         let mut available = VecDeque::with_capacity(resolved_size);
 
         for i in 0..resolved_size {
-            let engine = Self::create_slot_engine(&bundle_source, 0)?;
+            let engine = Self::create_slot_engine(&bundle_source, 0, render_timeout)?;
             slots.push(SsrSlot {
                 engine: Mutex::new(Some(engine)),
             });
@@ -344,7 +364,7 @@ impl SSRPool {
             available: Mutex::new(available),
             condvar: Condvar::new(),
             acquire_timeout: Duration::from_millis(500),
-            render_timeout: Duration::from_millis(timeout_ms.max(1)),
+            render_timeout,
             cache: RwLock::new(BoundedRenderCache::new(
                 DEFAULT_SSR_CACHE_CAPACITY,
                 DEFAULT_SSR_CACHE_TTL,
@@ -352,15 +372,28 @@ impl SSRPool {
         })
     }
 
-    fn create_slot_engine(source: &str, generation: u64) -> Result<SlotEngine> {
+    fn create_slot_engine(
+        source: &str,
+        generation: u64,
+        eval_timeout: Duration,
+    ) -> Result<SlotEngine> {
         let runtime = Runtime::new()
             .map_err(|e| BundlerError::Ssr(format!("Failed to create QuickJS runtime: {e}")))?;
         runtime.set_memory_limit(256 * 1024 * 1024);
+        runtime.set_max_stack_size(MAX_SSR_STACK_SIZE);
 
         let ctx = Context::full(&runtime)
             .map_err(|e| BundlerError::Ssr(format!("Failed to create context: {e}")))?;
 
-        ctx.with(|ctx| {
+        let deadline = Instant::now().checked_add(eval_timeout).ok_or_else(|| {
+            BundlerError::Ssr(format!(
+                "SSR bundle evaluation timeout ({}ms) overflows monotonic clock",
+                eval_timeout.as_millis()
+            ))
+        })?;
+        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+
+        let eval_outcome = ctx.with(|ctx| {
             let globals = ctx.globals();
 
             let console = Object::new(ctx.clone())
@@ -376,7 +409,8 @@ impl SSRPool {
                             .unwrap_or_else(|| format!("{v:?}"))
                     })
                     .collect();
-                eprintln!("[ssr] {}", parts.join(" "));
+                let line = sanitize_ssr_console_line(&parts.join(" "));
+                eprintln!("[ssr] {line}");
             })
             .map_err(|e| BundlerError::Ssr(format!("Failed to create console.log: {e}")))?;
 
@@ -400,7 +434,18 @@ impl SSRPool {
                     .eval()
                     .catch(&ctx)
                     .map_err(|e| BundlerError::Ssr(format!("ESM module eval failed: {e}")))?;
-                let _ = promise.finish::<Value<'_>>().catch(&ctx);
+                match promise.finish::<Value<'_>>().catch(&ctx) {
+                    Ok(_) => {}
+                    Err(CaughtError::Error(rquickjs::Error::WouldBlock)) => {
+                        return Err(BundlerError::Ssr(
+                            "ESM module top-level evaluation returned an unsettled Promise"
+                                .to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(BundlerError::Ssr(format!("ESM module eval failed: {err}")));
+                    }
+                }
                 let has_global = globals
                     .get::<_, Value<'_>>("__ssr_render")
                     .map(|v| v.is_function())
@@ -419,7 +464,18 @@ impl SSRPool {
             }
 
             Ok::<_, BundlerError>(())
-        })?;
+        });
+
+        runtime.set_interrupt_handler(None);
+        if let Err(err) = eval_outcome {
+            if Instant::now() >= deadline {
+                return Err(BundlerError::Ssr(format!(
+                    "SSR bundle evaluation timed out after {}ms: {err}",
+                    eval_timeout.as_millis()
+                )));
+            }
+            return Err(err);
+        }
 
         Ok(SlotEngine {
             runtime,
@@ -489,7 +545,8 @@ impl SSRPool {
                 .read()
                 .map_err(|_| BundlerError::Ssr("SSR bundle_source lock poisoned".to_string()))?
                 .clone();
-            let fresh_engine = Self::create_slot_engine(&latest_source, current_gen)?;
+            let fresh_engine =
+                Self::create_slot_engine(&latest_source, current_gen, self.render_timeout)?;
             *slot_guard = Some(fresh_engine);
         }
 
@@ -497,7 +554,14 @@ impl SSRPool {
             .as_ref()
             .ok_or_else(|| BundlerError::Ssr("SSR slot unavailable".to_string()))?;
 
-        let deadline = Instant::now() + self.render_timeout;
+        let deadline = Instant::now()
+            .checked_add(self.render_timeout)
+            .ok_or_else(|| {
+                BundlerError::Ssr(format!(
+                    "SSR render timeout ({}ms) overflows monotonic clock",
+                    self.render_timeout.as_millis()
+                ))
+            })?;
         eng.runtime
             .set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
@@ -1245,5 +1309,25 @@ mod tests {
         pool.invalidate();
         assert_eq!(pool.generation(), 0);
         assert_eq!(pool.cache_len(), 1);
+    }
+
+    #[test]
+    fn test_ssr_pool_huge_timeout_ms_clamps_without_panicking() {
+        let bundle = create_bundle_file(MOCK_BUNDLE);
+        let pool = SSRPool::new_with_timeout(bundle.path().to_str().unwrap(), 1, u64::MAX)
+            .expect("u64::MAX timeout_ms must not panic");
+        assert_eq!(
+            pool.render_timeout,
+            Duration::from_millis(MAX_SSR_TIMEOUT_MS)
+        );
+        let res = pool
+            .render("App", r#"{"title":"MaxTimeout","msg":"ok"}"#)
+            .expect("render with clamped timeout succeeds");
+        assert!(res.body.contains("ok"));
+
+        let err = SSRPool::create_slot_engine(MOCK_BUNDLE, 0, Duration::MAX)
+            .err()
+            .expect("Duration::MAX must fail with BundlerError::Ssr instead of panicking");
+        assert!(matches!(err, BundlerError::Ssr(_)));
     }
 }

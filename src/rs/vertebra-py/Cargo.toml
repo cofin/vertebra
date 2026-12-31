@@ -10,6 +10,7 @@ description = "PyO3 bindings for Vertebra native extension"
 [dependencies]
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "multipart", "outbound-http"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = [
+    "arrow-ffi",
     "arrow-shm",
     "broker",
     "codecs-duckdb",
@@ -33,7 +34,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 smallvec = { workspace = true }
 jsonwebtoken = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

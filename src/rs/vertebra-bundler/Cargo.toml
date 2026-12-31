@@ -18,26 +18,26 @@ extension-module = ["pyo3/extension-module"]
 pyo3 = { workspace = true }
 
 # oxc for parsing/transforming (Rolldown's foundation)
-oxc_allocator = "0.164"
-oxc_ast = "0.164"
-oxc_ast_visit = "0.164"
-oxc_codegen = "0.164"
-oxc_parser = "0.164"
-oxc_semantic = "0.164"
+oxc_allocator = "0.165"
+oxc_ast = "0.165"
+oxc_ast_visit = "0.165"
+oxc_codegen = "0.165"
+oxc_parser = "0.165"
+oxc_semantic = "0.165"
 oxc_sourcemap = "11.0"
-oxc_span = "0.164"
-oxc_transformer = "0.164"
+oxc_span = "0.165"
+oxc_transformer = "0.165"
 
 # File watching for HMR
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 
 # QuickJS for SSR and JS test runner
-rquickjs = { version = "0.15", features = ["classes", "properties", "parallel", "loader"] }
+rquickjs = { workspace = true }
 
 # Async runtime / channels
 crossbeam-channel = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 # Static asset precompression & npm tarball extraction
 brotli = { workspace = true }
@@ -57,6 +57,7 @@ sha2 = { workspace = true }
 smallvec = { workspace = true }
 
 # Utilities
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 [build-dependencies]
@@ -65,7 +66,6 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
-tempfile = { workspace = true }
 
 [[bench]]
 name = "ssr_render"

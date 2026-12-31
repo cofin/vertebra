@@ -29,7 +29,7 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp", "pyo3"] }
@@ -46,6 +46,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
 tokio-rustls = { workspace = true }
 
 [lints]

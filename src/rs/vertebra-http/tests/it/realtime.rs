@@ -291,7 +291,7 @@ async fn start() -> Harness {
 }
 
 fn ticket(seed: u32) -> String {
-    format!("{seed:0>43}")
+    format!("wsct.{seed:0>21}A.{seed:0>42}A")
 }
 
 fn grant(harness: &Harness, ticket: &str, topic: &str, session: &[u8]) {
@@ -324,7 +324,7 @@ async fn connect(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Upgr
 }
 
 async fn connect_ticket(harness: &Harness, path: &str, ticket: &str) -> Client {
-    let protocols = format!("{LIVE_STATE}, vertebra.ticket.{ticket}");
+    let protocols = format!("{LIVE_STATE}, {ticket}");
     let (client, response) = connect(
         harness.addr,
         path,
@@ -460,7 +460,7 @@ fn operation_codec_and_reply_decoder_round_trip() {
 async fn ticket_upgrade_is_accepted_once() {
     let harness = start().await;
     grant(&harness, &ticket(1), "doc", b"session");
-    let protocols = format!("{LIVE_STATE}, vertebra.ticket.{}", ticket(1));
+    let protocols = format!("{LIVE_STATE}, {}", ticket(1));
     let (_client, response) = connect(
         harness.addr,
         "/live/doc",
@@ -491,12 +491,12 @@ async fn ticket_upgrade_is_accepted_once() {
 #[tokio::test]
 async fn rejections_carry_no_store_and_expected_status() {
     let harness = start().await;
-    let offer = |seed: u32| format!("{LIVE_STATE}, vertebra.ticket.{}", ticket(seed));
+    let offer = |seed: u32| format!("{LIVE_STATE}, {}", ticket(seed));
     for seed in 1..=4 {
         grant(&harness, &ticket(seed), "doc", b"session");
     }
     grant(&harness, &ticket(5), "doc", b"deny");
-    let two_tickets = format!("{}, vertebra.ticket.{}", offer(1), ticket(2));
+    let two_tickets = format!("{}, {}", offer(1), ticket(2));
     let cases: Vec<RejectionCase> = vec![
         (
             "/live/doc",
@@ -529,8 +529,24 @@ async fn rejections_carry_no_store_and_expected_status() {
                 ("Origin", ORIGIN.to_owned()),
                 (
                     "Sec-WebSocket-Protocol",
-                    format!("vertebra.ticket.{}", ticket(1)),
+                    format!("{LIVE_STATE}, wsct.{}", ticket(1)),
                 ),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/live/doc",
+            vec![
+                ("Origin", ORIGIN.to_owned()),
+                ("Sec-WebSocket-Protocol", format!("{LIVE_STATE}, wsct.")),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/live/doc",
+            vec![
+                ("Origin", ORIGIN.to_owned()),
+                ("Sec-WebSocket-Protocol", ticket(1)),
             ],
             StatusCode::FORBIDDEN,
         ),
@@ -594,7 +610,7 @@ async fn rejections_carry_no_store_and_expected_status() {
 async fn open_headers_exclude_credentials_on_ticket_path() {
     let harness = start().await;
     grant(&harness, &ticket(1), "doc", b"session");
-    let protocols = format!("{LIVE_STATE}, vertebra.ticket.{}", ticket(1));
+    let protocols = format!("{LIVE_STATE}, {}", ticket(1));
     let (_client, _) = connect(
         harness.addr,
         "/live/doc",
@@ -723,7 +739,7 @@ async fn expiry_closes_with_1008() {
     assert_eq!(close_code(&mut client).await, 1008);
 
     grant(&harness, &ticket(2), "doc", b"past");
-    let protocols = format!("{LIVE_STATE}, vertebra.ticket.{}", ticket(2));
+    let protocols = format!("{LIVE_STATE}, {}", ticket(2));
     let status = rejected(
         &harness,
         "/live/doc",
@@ -737,7 +753,7 @@ async fn expiry_closes_with_1008() {
 async fn open_reply_without_topic_is_502() {
     let harness = start().await;
     grant(&harness, &ticket(1), "doc", b"untopic");
-    let protocols = format!("{LIVE_STATE}, vertebra.ticket.{}", ticket(1));
+    let protocols = format!("{LIVE_STATE}, {}", ticket(1));
     let status = rejected(
         &harness,
         "/live/doc",

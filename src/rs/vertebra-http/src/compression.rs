@@ -2,10 +2,25 @@
 
 use std::cell::RefCell;
 use std::io::Write;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, header};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+
+/// Payloads larger than this threshold are offloaded to Tokio's blocking pool so
+/// synchronous compression or decompression does not stall async reactor workers.
+pub(crate) const CODEC_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Bounded concurrency semaphore shared by compression and decompression blocking tasks.
+pub(crate) fn codec_blocking_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = crate::config::num_cpus().saturating_mul(2).max(4);
+        Semaphore::new(permits)
+    })
+}
 
 /// Supported HTTP response `Content-Encoding` codecs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,12 +365,24 @@ impl Default for CompressionOffloadConfig {
 
 impl CompressionOffloadConfig {
     pub fn is_path_excluded(&self, path: &str) -> bool {
-        if self.excluded_paths.iter().any(|p| p == path) {
+        let norm = vertebra_core::router::normalize_request_path(path);
+        let p = norm.as_ref();
+        if self.excluded_paths.iter().any(|excluded| {
+            !excluded.is_empty()
+                && vertebra_core::router::normalize_request_path(excluded).as_ref() == p
+        }) {
             return true;
         }
-        self.exclude_patterns
-            .iter()
-            .any(|pattern| path == pattern || path.starts_with(pattern.as_str()))
+        self.exclude_patterns.iter().any(|pattern| {
+            if pattern.is_empty() {
+                return false;
+            }
+            let pat_norm = vertebra_core::router::normalize_request_path(pattern);
+            let pat = pat_norm.as_ref();
+            p == pat
+                || pat == "/"
+                || (p.starts_with(pat) && p.as_bytes().get(pat.len()) == Some(&b'/'))
+        })
     }
 
     pub fn is_content_type_excluded(&self, content_type: &str) -> bool {
@@ -372,6 +399,35 @@ impl CompressionOffloadConfig {
         })
     }
 
+    fn negotiate_target(
+        &self,
+        path: &str,
+        accept_encoding: Option<&str>,
+        headers: &mut HeaderMap,
+        body_len: usize,
+    ) -> Option<ResponseCodec> {
+        if body_len < self.minimum_size || self.is_path_excluded(path) {
+            return None;
+        }
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            return None;
+        }
+        let ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())?;
+        if self.is_content_type_excluded(ct) || !is_compressible_content_type(ct) {
+            return None;
+        }
+        crate::cors::append_vary_token(headers, "Accept-Encoding");
+        let accept = accept_encoding?;
+        let target_codec = match self.backend {
+            CompressionBackend::Zstd => ResponseCodec::Zstd,
+            CompressionBackend::Gzip => ResponseCodec::Gzip,
+            CompressionBackend::Brotli => ResponseCodec::Brotli,
+        };
+        negotiate_accept_encoding(accept, &[target_codec])
+    }
+
     pub fn compress_if_eligible(
         &self,
         path: &str,
@@ -379,32 +435,8 @@ impl CompressionOffloadConfig {
         headers: &mut HeaderMap,
         body: Bytes,
     ) -> Bytes {
-        if body.len() < self.minimum_size || self.is_path_excluded(path) {
-            return body;
-        }
-        if headers.contains_key(header::CONTENT_ENCODING) {
-            return body;
-        }
-        let Some(ct) = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+        let Some(negotiated) = self.negotiate_target(path, accept_encoding, headers, body.len())
         else {
-            return body;
-        };
-        if self.is_content_type_excluded(ct) || !is_compressible_content_type(ct) {
-            return body;
-        }
-        crate::cors::append_vary_token(headers, "Accept-Encoding");
-        let Some(accept) = accept_encoding else {
-            return body;
-        };
-
-        let target_codec = match self.backend {
-            CompressionBackend::Zstd => ResponseCodec::Zstd,
-            CompressionBackend::Gzip => ResponseCodec::Gzip,
-            CompressionBackend::Brotli => ResponseCodec::Brotli,
-        };
-        let Some(negotiated) = negotiate_accept_encoding(accept, &[target_codec]) else {
             return body;
         };
 
@@ -416,6 +448,56 @@ impl CompressionOffloadConfig {
             self.brotli_quality,
         ) else {
             return body;
+        };
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(negotiated.as_str()),
+        );
+        weaken_strong_etag(headers);
+        headers.remove(header::CONTENT_LENGTH);
+        compressed
+    }
+
+    /// Compress `body` if eligible, offloading payloads larger than 64 KiB to Tokio's
+    /// bounded blocking pool.
+    pub async fn compress_if_eligible_async(
+        &self,
+        path: &str,
+        accept_encoding: Option<&str>,
+        headers: &mut HeaderMap,
+        body: Bytes,
+    ) -> Bytes {
+        let Some(negotiated) = self.negotiate_target(path, accept_encoding, headers, body.len())
+        else {
+            return body;
+        };
+        let compressed = if body.len() > CODEC_OFFLOAD_THRESHOLD_BYTES {
+            let Ok(_permit) = codec_blocking_semaphore().acquire().await else {
+                return body;
+            };
+            let zstd_level = self.zstd_level;
+            let gzip_level = self.gzip_compress_level;
+            let brotli_quality = self.brotli_quality;
+            let input = body.clone();
+            match tokio::task::spawn_blocking(move || {
+                encode(negotiated, &input, zstd_level, gzip_level, brotli_quality)
+            })
+            .await
+            {
+                Ok(Some(bytes)) => bytes,
+                _ => return body,
+            }
+        } else {
+            match encode(
+                negotiated,
+                &body,
+                self.zstd_level,
+                self.gzip_compress_level,
+                self.brotli_quality,
+            ) {
+                Some(bytes) => bytes,
+                None => return body,
+            }
         };
         headers.insert(
             header::CONTENT_ENCODING,

@@ -1,7 +1,6 @@
 //! In-process Tokio TDS 5.0 loopback server supporting plain TCP, TLS 1.3 (`rcgen`),
 //! ENCRYPT4 RSA-OAEP-SHA1 negotiation, dynamic statements, scripted EED errors, and `ATTENTION`.
 
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -111,10 +110,8 @@ fn build_tls_acceptor() -> (TlsAcceptor, Vec<u8>) {
     let key_pem = cert.signing_key.serialize_pem().into_bytes();
 
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(ca_pem.as_slice()))
-            .collect::<Result<Vec<_>, _>>()
-            .expect("parse cert");
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_slice()))
+        vertebra_core::tls::parse_pem_certs(&ca_pem).expect("parse cert");
+    let key = vertebra_core::tls::parse_pem_private_key(&key_pem)
         .expect("parse key")
         .expect("private key");
 

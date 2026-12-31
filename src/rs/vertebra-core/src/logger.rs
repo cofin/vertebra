@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -106,6 +106,45 @@ impl BoundedLogQueue {
         self.metrics.enqueued.fetch_add(1, Ordering::AcqRel);
         self.not_empty.notify_one();
         true
+    }
+
+    /// Attempt to enqueue `payload` without blocking on mutex contention or queue capacity.
+    ///
+    /// Returns `Some(true)` when enqueued, `Some(false)` when immediately rejected (queue closed
+    /// or full under `OverflowPolicy::DropNewest`), and `None` when the operation would block
+    /// (contended lock or full queue under `OverflowPolicy::BlockTimeoutMs`).
+    pub fn try_push_slice(&self, payload: &[u8]) -> Option<bool> {
+        let mut guard = match self.state.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if guard.closed {
+            return Some(false);
+        }
+        if guard.buf.len() >= self.capacity {
+            match self.policy {
+                OverflowPolicy::DropNewest => {
+                    self.metrics.dropped.fetch_add(1, Ordering::AcqRel);
+                    return Some(false);
+                }
+                OverflowPolicy::DropOldest => {
+                    if guard.buf.pop_front().is_some() {
+                        guard.evicted_seq += 1;
+                        self.metrics.dropped.fetch_add(1, Ordering::AcqRel);
+                        self.flushed_cv.notify_all();
+                    }
+                }
+                OverflowPolicy::BlockTimeoutMs(_) => {
+                    return None;
+                }
+            }
+        }
+        guard.buf.push_back(payload.to_vec());
+        guard.write_seq += 1;
+        self.metrics.enqueued.fetch_add(1, Ordering::AcqRel);
+        self.not_empty.notify_one();
+        Some(true)
     }
 
     pub fn drain_batch(&self, max_items: usize, wait_timeout: Duration) -> Vec<Vec<u8>> {
@@ -263,6 +302,12 @@ impl AsyncLogCore {
 
     pub fn write_bytes(&self, payload: &[u8]) -> bool {
         self.queue.push(payload.to_vec())
+    }
+
+    /// Try to enqueue `payload` without blocking; returns `None` when the caller should fall back
+    /// to [`Self::write_bytes`] off-GIL.
+    pub fn try_write_bytes(&self, payload: &[u8]) -> Option<bool> {
+        self.queue.try_push_slice(payload)
     }
 
     pub fn flush(&self, timeout: Duration) -> bool {
@@ -443,5 +488,23 @@ mod tests {
         q.mark_flushed(1);
         assert_eq!(q.pending_len(), 0);
         assert!(q.wait_flushed(Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn try_push_slice_fast_path_and_would_block_under_blocking_policy() {
+        let q = BoundedLogQueue::new(2, OverflowPolicy::BlockTimeoutMs(50));
+        assert_eq!(q.try_push_slice(b"first"), Some(true));
+        assert_eq!(q.try_push_slice(b"second"), Some(true));
+        assert_eq!(q.try_push_slice(b"third"), None);
+        assert_eq!(q.metrics.dropped.load(Ordering::Acquire), 0);
+        assert_eq!(q.pending_len(), 2);
+
+        let batch = q.drain_batch(1, Duration::ZERO);
+        assert_eq!(batch.len(), 1);
+        q.mark_flushed(1);
+        assert_eq!(q.try_push_slice(b"third"), Some(true));
+
+        q.close();
+        assert_eq!(q.try_push_slice(b"after-close"), Some(false));
     }
 }

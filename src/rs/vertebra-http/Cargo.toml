@@ -5,10 +5,15 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Native HTTP server, router, and batch collector for Vertebra"
+default-run = "vertebra-server"
 
 [[bin]]
 name = "vertebra-server"
 path = "src/main.rs"
+
+[[bin]]
+name = "vtb"
+path = "src/bin/vtb.rs"
 
 [dependencies]
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["multipart"] }
@@ -21,16 +26,15 @@ http           = { workspace = true }
 http-body-util = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true, features = ["fs", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal"] }
 
 # Routing
 futures-util = { workspace = true }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = { workspace = true }
 
 # TLS (optional feature)
 rustls          = { workspace = true, optional = true }
 tokio-rustls    = { workspace = true, optional = true }
-rustls-pemfile  = { workspace = true, optional = true }
 quinn           = { workspace = true, optional = true }
 h3              = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"], optional = true }
 h3-quinn        = { workspace = true, optional = true }
@@ -41,7 +45,7 @@ pyo3 = { workspace = true, features = ["auto-initialize"], optional = true }
 # Serialization (for AssetManager manifest)
 base64      = { workspace = true }
 jsonwebtoken = { workspace = true }
-regex       = "1"
+regex       = { workspace = true }
 reqwest     = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
@@ -73,7 +77,7 @@ pprof = { version = "0.15", features = ["protobuf-codec"], optional = true }
 default = ["python", "mimalloc"]
 python = ["dep:pyo3", "dep:_vertebra", "vertebra-core/pyo3"]
 mimalloc = ["dep:mimalloc"]
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile", "vertebra-core/rustls-provider"]
+tls = ["dep:rustls", "dep:tokio-rustls", "vertebra-core/rustls-provider"]
 compression = ["vertebra-core/compression"]
 http3 = ["tls", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 profiling = ["dep:pprof"]
@@ -86,9 +90,9 @@ tokio          = { workspace = true, features = ["test-util"] }
 criterion      = { workspace = true }
 reqwest        = { version = "0.13", features = ["json", "http2", "blocking"] }
 tempfile       = { workspace = true }
-rustls-pemfile = { workspace = true }
 rcgen          = { workspace = true }
 serde_json     = { workspace = true }
+vertebra-core  = { path = "../vertebra-core", default-features = false, features = ["rustls-provider"] }
 
 [[bench]]
 name = "server_throughput"

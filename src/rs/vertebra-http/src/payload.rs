@@ -1,12 +1,16 @@
 //! Request payload size enforcement (`413 Payload Too Large`) and bounded `gzip`/`br`/`zstd`/`deflate` decompression.
 
 use std::io::Read;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::StatusCode;
 use http_body_util::BodyExt;
 use hyper::body::Body;
 use serde::{Deserialize, Serialize};
+
+/// Default wall-clock budget for reading an entire incoming HTTP request body.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configurable byte limits for incoming HTTP request payloads.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -38,9 +42,12 @@ pub enum PayloadError {
     UnsupportedEncoding(String),
     #[error("corrupt compressed request payload: {0}")]
     DecompressionFailed(String),
-    ///Error reading the underlying HTTP body stream.
+    /// Error reading the underlying HTTP body stream.
     #[error("failed to read request body stream: {0}")]
     StreamRead(String),
+    /// Timed out waiting for the client to finish sending the request body.
+    #[error("timed out reading request body")]
+    Timeout,
 }
 
 impl PayloadError {
@@ -52,6 +59,7 @@ impl PayloadError {
             }
             Self::UnsupportedEncoding(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::DecompressionFailed(_) | Self::StreamRead(_) => StatusCode::BAD_REQUEST,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
         }
     }
 }
@@ -59,10 +67,35 @@ impl PayloadError {
 /// Streamingly collect an HTTP request body while enforcing `limits.max_body_size` on every frame
 /// and optionally decompressing `Content-Encoding` (`gzip`, `deflate`, `br`, `zstd`).
 pub async fn collect_bounded_body<B>(
+    body: B,
+    content_length: Option<usize>,
+    content_encoding: Option<&str>,
+    limits: &PayloadLimits,
+) -> Result<Bytes, PayloadError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    collect_bounded_body_with_timeout(
+        body,
+        content_length,
+        content_encoding,
+        limits,
+        DEFAULT_BODY_READ_TIMEOUT,
+    )
+    .await
+}
+
+/// Streamingly collect an HTTP request body with an explicit total read deadline.
+///
+/// A zero `timeout` disables the wall-clock deadline. Decompression of payloads larger than
+/// 64 KiB is offloaded to Tokio's bounded blocking pool.
+pub async fn collect_bounded_body_with_timeout<B>(
     mut body: B,
     content_length: Option<usize>,
     content_encoding: Option<&str>,
     limits: &PayloadLimits,
+    timeout: Duration,
 ) -> Result<Bytes, PayloadError>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -89,11 +122,23 @@ where
         return Ok(Bytes::new());
     }
 
+    let deadline = (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout);
     let mut first_chunk: Option<Bytes> = None;
     let mut multi_buf: Option<BytesMut> = None;
     let mut total_bytes = 0usize;
 
-    while let Some(frame_res) = body.frame().await {
+    loop {
+        let next_frame = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Ok(frame_opt) => frame_opt,
+                Err(_) => return Err(PayloadError::Timeout),
+            }
+        } else {
+            body.frame().await
+        };
+        let Some(frame_res) = next_frame else {
+            break;
+        };
         let frame = frame_res.map_err(|e| PayloadError::StreamRead(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
             if data.is_empty() {
@@ -130,7 +175,7 @@ where
     };
 
     if let Some(enc) = is_active_content_encoding(content_encoding) {
-        return decode_request_payload(&raw_bytes, Some(enc), limits);
+        return decode_request_payload_async(raw_bytes, Some(enc), *limits).await;
     }
 
     Ok(raw_bytes)
@@ -178,6 +223,71 @@ pub fn decode_buffered_body(
     Ok((body, false))
 }
 
+/// Async variant of [`decode_buffered_body`] that offloads decompression above 64 KiB
+/// to Tokio's bounded blocking pool.
+pub async fn decode_buffered_body_async(
+    body: Bytes,
+    content_length: Option<usize>,
+    content_encoding: Option<&str>,
+    limits: &PayloadLimits,
+) -> Result<(Bytes, bool), PayloadError> {
+    if let Some(len) = content_length
+        && len > limits.max_body_size
+    {
+        return Err(PayloadError::TooLarge {
+            actual: len,
+            limit: limits.max_body_size,
+        });
+    }
+    if body.len() > limits.max_body_size {
+        return Err(PayloadError::TooLarge {
+            actual: body.len(),
+            limit: limits.max_body_size,
+        });
+    }
+    if body.is_empty() {
+        return Ok((Bytes::new(), false));
+    }
+    if let Some(enc) = is_active_content_encoding(content_encoding) {
+        return decode_request_payload_async(body, Some(enc), *limits)
+            .await
+            .map(|decoded| (decoded, true));
+    }
+    Ok((body, false))
+}
+
+/// Async variant of [`decode_request_payload`] that offloads payloads larger than 64 KiB
+/// to Tokio's bounded blocking pool.
+pub async fn decode_request_payload_async(
+    body: Bytes,
+    content_encoding: Option<&str>,
+    limits: PayloadLimits,
+) -> Result<Bytes, PayloadError> {
+    if body.len() > limits.max_body_size {
+        return Err(PayloadError::TooLarge {
+            actual: body.len(),
+            limit: limits.max_body_size,
+        });
+    }
+    let Some(enc) = is_active_content_encoding(content_encoding) else {
+        return Ok(body);
+    };
+    if body.len() > crate::compression::CODEC_OFFLOAD_THRESHOLD_BYTES {
+        let _permit = crate::compression::codec_blocking_semaphore()
+            .acquire()
+            .await
+            .map_err(|e| PayloadError::DecompressionFailed(e.to_string()))?;
+        let enc_owned = enc.to_owned();
+        tokio::task::spawn_blocking(move || {
+            decode_request_payload(&body, Some(enc_owned.as_str()), &limits)
+        })
+        .await
+        .map_err(|e| PayloadError::DecompressionFailed(e.to_string()))?
+    } else {
+        decode_request_payload(&body, Some(enc), &limits)
+    }
+}
+
 /// Derive libzstd `window_log_max` from `max_decompressed_size`.
 ///
 /// The lower bound of `21` (2 MiB) matches libzstd's default streaming window for level-3
@@ -190,12 +300,38 @@ fn zstd_window_log_max(max_decompressed_size: usize) -> u32 {
     log2_ceil.clamp(21, 27)
 }
 
-fn read_bounded<R: Read>(reader: R, max_decompressed_size: usize) -> Result<Bytes, PayloadError> {
-    let mut limited = reader.take((max_decompressed_size as u64) + 1);
-    let mut out = Vec::with_capacity(max_decompressed_size.min(64 * 1024));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| PayloadError::DecompressionFailed(e.to_string()))?;
+fn read_bounded<R: Read>(
+    mut reader: R,
+    max_decompressed_size: usize,
+) -> Result<Bytes, PayloadError> {
+    let hard_cap = max_decompressed_size.saturating_add(1);
+    let mut out = Vec::with_capacity(hard_cap.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let remaining = hard_cap.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_decompressed_size {
+                    return Err(PayloadError::DecompressedTooLarge {
+                        limit: max_decompressed_size,
+                    });
+                }
+                let needed = out.len().saturating_add(n);
+                if needed > out.capacity() {
+                    let next_cap = out.capacity().saturating_mul(2).max(needed).min(hard_cap);
+                    out.reserve_exact(next_cap.saturating_sub(out.len()));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PayloadError::DecompressionFailed(e.to_string())),
+        }
+    }
     if out.len() > max_decompressed_size {
         return Err(PayloadError::DecompressedTooLarge {
             limit: max_decompressed_size,

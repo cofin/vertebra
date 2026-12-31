@@ -740,7 +740,7 @@ async fn test_malformed_expected_digest_hex_rejected_before_io() {
 #[tokio::test]
 async fn test_verified_reads_get_get_file_and_verifying_stream() {
     use _storage::store::StorageError;
-    use futures::StreamExt;
+    use futures_util::StreamExt;
 
     let tmp = TempDir::new().expect("tempdir");
     let local_root = tmp.path().join("store");

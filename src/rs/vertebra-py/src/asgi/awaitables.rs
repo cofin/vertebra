@@ -88,6 +88,43 @@ impl ValueAwaitable {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Err(PyStopIteration::new_err(self.value.clone_ref(py)))
+        Err(PyStopIteration::new_err((self.value.clone_ref(py),)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyo3::types::{PyBytes, PyTuple};
+
+    #[test]
+    fn value_awaitable_preserves_tuple_values() {
+        Python::attach(|py| {
+            let pair = (PyBytes::new(py, b"chunk"), true)
+                .into_pyobject(py)
+                .unwrap()
+                .into_any()
+                .unbind();
+            let awaitable = ValueAwaitable::with_value(py, pair).unwrap();
+            let err = awaitable
+                .bind(py)
+                .call_method0("__next__")
+                .expect_err("ValueAwaitable.__next__ must raise StopIteration");
+            assert!(err.is_instance_of::<PyStopIteration>(py));
+            let resolved = err.value(py).getattr("value").unwrap();
+            let tup = resolved
+                .cast::<PyTuple>()
+                .expect("StopIteration.value must remain a 2-tuple");
+            assert_eq!(tup.len(), 2);
+            assert_eq!(
+                tup.get_item(0)
+                    .unwrap()
+                    .cast::<PyBytes>()
+                    .unwrap()
+                    .as_bytes(),
+                b"chunk"
+            );
+            assert!(tup.get_item(1).unwrap().extract::<bool>().unwrap());
+        });
     }
 }
