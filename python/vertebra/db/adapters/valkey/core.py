@@ -275,7 +275,7 @@ def build_valkey_client_config(mod: Any, config: Any) -> Any:
         password=config.password,
         client_name=config.client_name,
         max_redirections=config.max_redirections,
-        client_tracking_enabled=(config.enable_client_side_caching or config.enable_client_tracking),
+        client_tracking_enabled=config.effective_tracking_enabled,
         client_tracking_prefixes=list(config.client_tracking_prefixes),
         client_tracking_capacity=config.effective_cache_capacity,
         client_tracking_ttl_ms=int(config.client_cache_ttl_seconds * 1000) if config.client_cache_ttl_seconds else None,

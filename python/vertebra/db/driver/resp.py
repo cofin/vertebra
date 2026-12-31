@@ -770,6 +770,14 @@ class SyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _SyncRESPClientShape]
         self._client_token = initial_token
         self._client = self._create_client(self.config, resolved_password=initial_token)
 
+    def __enter__(self) -> Self:
+        """Enter the synchronous driver context."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the driver upon exiting the synchronous context."""
+        self.close()
+
     def discover_sentinel_master(self) -> tuple[str, int]:
         """Query Sentinel nodes to locate the active primary."""
         name = self.config.effective_sentinel_master_name
@@ -1025,6 +1033,14 @@ class AsyncRESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _AsyncRESPClientShap
         self._token_locks = WeakKeyDictionary()
         self._token_locks_guard = threading.Lock()
         self._client = self._create_client(self.config)
+
+    async def __aenter__(self) -> Self:
+        """Enter the asynchronous driver context."""
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the driver upon exiting the asynchronous context."""
+        await self.close()
 
     async def discover_sentinel_master(self) -> tuple[str, int]:
         """Query Sentinel nodes asynchronously to locate the active primary."""

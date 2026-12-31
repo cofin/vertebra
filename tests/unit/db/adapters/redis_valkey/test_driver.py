@@ -2801,3 +2801,58 @@ async def test_resp_attach_broker_updates_broker_kind_and_rejects_invalid(
         assert driver._broker_kind == CommonDriverMixin._classify_driver_broker(async_broker)
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("body_fails", [False, True], ids=["clean-exit", "error-exit"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("engine", ["redis", "valkey"])
+async def test_resp_driver_context_manager_closes_and_propagates_errors(
+    resp3_server: "Resp3FakeServer",
+    monkeypatch: pytest.MonkeyPatch,
+    engine: Literal["redis", "valkey"],
+    mode: Literal["sync", "async"],
+    body_fails: bool,
+) -> None:
+    """Drivers enter as themselves, close once on exit, and let body exceptions through."""
+    driver_cls = _ENGINE_DRIVER_CLASSES[engine, mode]
+    driver = driver_cls(
+        RedisConfig(url=resp3_server.redis_url) if engine == "redis" else ValkeyConfig(url=resp3_server.valkey_url)
+    )
+    closed: list[Any] = []
+    original_close = driver_cls.close
+
+    def _recording_close(self: Any) -> Any:
+        closed.append(self)
+        return original_close(self)
+
+    monkeypatch.setattr(driver_cls, "close", _recording_close)
+
+    async def _use(entered: Any) -> None:
+        assert entered is driver
+        assert await settle(mode, entered.set("ctx", b"1")) is not False
+        assert closed == []
+        if body_fails:
+            raise RuntimeError("body failed")
+
+    with pytest.raises(RuntimeError, match="body failed") if body_fails else contextlib.nullcontext():
+        if mode == "sync":
+            with driver as entered:
+                await _use(entered)
+        else:
+            async with driver as entered:
+                await _use(entered)
+    assert closed == [driver]
+
+
+@pytest.mark.parametrize(
+    ("caching", "tracking", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+def test_valkey_client_tracking_requires_both_flags(caching: bool, tracking: bool, expected: bool) -> None:
+    """The native client enables tracking only when caching and tracking are both on."""
+    config = ValkeyConfig(
+        url="valkey://127.0.0.1:6379/0", enable_client_side_caching=caching, enable_client_tracking=tracking
+    )
+    native_config = valkey_core_mod.build_valkey_client_config(native_valkey, config)
+    assert config.effective_tracking_enabled is expected
+    assert native_config.client_tracking_enabled is expected
