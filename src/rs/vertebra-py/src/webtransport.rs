@@ -935,7 +935,7 @@ impl WebTransportSessionOps for SyntheticSessionState {
 
 #[pyclass(
     name = "SyntheticWebTransportStreamPeer",
-    module = "vertebra._vertebra._testing",
+    module = "vertebra._testing",
     frozen,
     immutable_type
 )]
@@ -994,7 +994,7 @@ impl SyntheticWebTransportStreamPeer {
 
 #[pyclass(
     name = "SyntheticWebTransportPeer",
-    module = "vertebra._vertebra._testing",
+    module = "vertebra._testing",
     frozen,
     immutable_type
 )]

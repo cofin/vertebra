@@ -67,17 +67,6 @@ pub fn resolve_bundled_aws_rds_ca_pem(py: Python<'_>) -> Result<String, MongoErr
     Ok(pem)
 }
 
-/// Return whether the compiled `vertebra._vertebra` extension is importable.
-///
-/// Without a compiled extension, the `vertebra/_vertebra/` stub directory imports as an empty
-/// namespace package with no `__file__`, so a successful import alone proves nothing.
-#[cfg(test)]
-pub(crate) fn native_core_is_built(py: Python<'_>) -> bool {
-    py.import("vertebra._vertebra")
-        .and_then(|core| core.getattr("__file__"))
-        .is_ok_and(|file| !file.is_none())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -133,7 +122,7 @@ mod tests {
     #[test]
     fn test_resolve_bundled_aws_rds_ca_pem() {
         Python::attach(|py| {
-            if !native_core_is_built(py) {
+            if py.import("vertebra._vertebra").is_err() {
                 return;
             }
             let pem = resolve_bundled_aws_rds_ca_pem(py).expect("resolve bundled AWS RDS CA PEM");

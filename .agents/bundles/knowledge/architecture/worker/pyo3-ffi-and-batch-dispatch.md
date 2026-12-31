@@ -111,8 +111,8 @@ sources:
   resource: repo:src/rs/vertebra-py/src/text.rs
   title: Native text, identifier, humanize, and UUID/NanoID primitives
 - id: src-vertebra-pyi
-  resource: repo:src/py/vertebra/_vertebra/__init__.pyi
-  title: Core extension type stubs (src/py/vertebra/_vertebra/__init__.pyi)
+  resource: repo:src/py/vertebra/_vertebra.pyi
+  title: Core extension type stubs (src/py/vertebra/_vertebra.pyi)
 - id: src-bundler-pyi
   resource: repo:src/py/vertebra/build/_native.pyi
   title: Python implementation module (src/py/vertebra/build/_native.pyi)
@@ -193,14 +193,14 @@ sources:
 # PyO3 FFI & Vectorized Batch Dispatch
 
 <!-- truth: start -->
-- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. The public bindings of the core module are listed in `src/py/vertebra/_vertebra/__init__.pyi`, with internal test helpers under `vertebra._vertebra._testing` (`_testing.pyi`) [^src-vertebra-pyi].
+- All 17 PyO3 extensions declare `#[pymodule(gil_used = false)]`. The public bindings of the core module are listed in `src/py/vertebra/_vertebra.pyi`, with internal test helpers under `vertebra._testing` (`_testing.pyi`) [^src-vertebra-pyi].
 - `RequestBatch`, `Request` and their read-only views share an `Arc<BatchSnapshot>`. A retained view keeps its backing alive until the last consumer releases it.
 - `Worker` compiles routes into `HandlerSpec` tables, checks `RequestBatch::has_reserved()` before scanning for reserved control handlers, keeps `all_sync_native` and `native_only` on the native batch path even with observation-only `before_send` hooks (flushing sync replies via `submit_batch_raw` and driving async replies via `drive_native_batch`), defers WebSocket `OP_OPEN` header materialization until open frames, streams tuple iterables progressively, resolves lazy string mounts on startup, and drives ASGI/RSGI/WSGI mounts directly from Rust [^src-server-dispatch-exceptions].
 - Optional database extensions (`_bigquery`, `_duckdb`, `_mssql`, `_mysql`, `_oracle`, `_postgres`, `_redis`, `_spanner`, `_sqlite`, `_valkey`) isolate per-loop completion drainers (`spawn_rust_db_task_with_attr` / `_and_future` / `_and_cancel`), guard ordered replication and listener leases with RAII guards, and transfer Arrow tables via `vertebra.ShmCapsule`.
 - `drive_native_batch` accepts optional `raw_header` and `content_type` alongside the request. The finalizer retains them across suspension [^native-call].
 - `DIRECT_SUBMIT_TYPES` includes `RawJsonResponse` and `RawMsgPackResponse`. These immutable buffers already carry the encoded payload and media type. Submit them directly to avoid double encoding [^raw-types][^raw-response].
 - `AsgiStreamChannel` bounds outstanding ASGI data. `WsgiMountCapture` collects WSGI output and `RsgiMountProtocol` handles RSGI response calls [^asgi-mount][^wsgi-mount][^rsgi-mount].
-- `vertebra._vertebra._testing.TestResponseSink` captures native submissions. `wait_for(count, timeout)` detaches while waiting and raises `TimeoutError` on expiry [^sink-capture].
+- `vertebra._testing.TestResponseSink` captures native submissions. `wait_for(count, timeout)` detaches while waiting and raises `TimeoutError` on expiry [^sink-capture].
 <!-- truth: end -->
 
 The native `Router` exposes the same route matcher used at ingress [^router-ffi].
@@ -247,7 +247,7 @@ Provenance sources: [^src-vertebra-py-src-transport-rs].
 [^src-vertebra-py-src-errors-rs]: `src/rs/vertebra-py/src/errors.rs` — Canonical DB & Google Cloud exception classes.
 [^src-vertebra-py-src-vector-rs]: `src/rs/vertebra-py/src/vector.rs` — Vector views, cache, Gemini gRPC frame codecs & embedder core.
 [^src-vertebra-py-src-text-rs]: `src/rs/vertebra-py/src/text.rs` — Native text & fail-loud UUID/NanoID bindings.
-[^src-vertebra-pyi]: `src/py/vertebra/_vertebra/__init__.pyi` - Core extension type stubs (internal test helpers live in `src/py/vertebra/_vertebra/_testing.pyi`).
+[^src-vertebra-pyi]: `src/py/vertebra/_vertebra.pyi` - Core extension type stubs (internal test helpers live in `src/py/vertebra/_testing.pyi`).
 [^src-bundler-pyi]: `src/py/vertebra/build/_native.pyi` — Bundler extension type stubs.
 [^src-storage-pyi]: `src/py/vertebra/storage/_native.pyi` — Storage extension type stubs.
 [^src-bigquery-pyi]: `src/py/vertebra/db/adapters/bigquery/_native.pyi` — BigQuery extension type stubs.

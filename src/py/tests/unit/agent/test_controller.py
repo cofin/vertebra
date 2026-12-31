@@ -11,8 +11,8 @@ import pytest
 from tests._support.http import DummyMockModel
 from tests.async_helpers import wait_all_tasks_blocked
 from tests.unit.agent._sse import python_stream
+from vertebra._testing import sse_capture, sse_captured
 from vertebra._vertebra import TopicSubscription, init_transport
-from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.agent import (
     Agent,
     AgentChatController,

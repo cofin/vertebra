@@ -12,8 +12,8 @@ import pyarrow as pa
 import pytest
 
 from vertebra import _vertebra as native
+from vertebra._testing import TestResponseSink as _ResponseSink
 from vertebra._vertebra import STREAM_FLAG_ERROR, STREAM_FLAG_HEADERS_SENT, Request, Response
-from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
 from vertebra.db.arrow import ArrowCursor
 from vertebra.framework import Vertebra
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin

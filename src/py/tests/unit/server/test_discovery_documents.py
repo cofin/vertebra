@@ -13,6 +13,7 @@ import msgspec
 import pytest
 from starlette.applications import Starlette
 
+from vertebra._testing import TestResponseSink as NativeSink
 from vertebra._vertebra import (
     DISCOVERY_HANDLER_ID,
     Request,
@@ -22,7 +23,6 @@ from vertebra._vertebra import (
     discovery_withdraw,
     reset_transport_mode,
 )
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
 from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
 from vertebra.framework.app import discovery as app_discovery

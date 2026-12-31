@@ -32,6 +32,8 @@ import vertebra
 import vertebra.framework as vertebra_framework
 from tests._support.http import JWT_SECRET, dispatch_collect, hs256_token, make_request
 from tests.unit.shm_test_support import unique_shm_name
+from vertebra._testing import TestResponseSink as NativeSink
+from vertebra._testing import sse_capture, sse_captured
 from vertebra._vertebra import (
     DISCOVERY_HANDLER_ID,
     STREAM_FLAG_TRAILERS,
@@ -49,8 +51,6 @@ from vertebra._vertebra import (
     drive_rsgi_batch,
     init_transport,
 )
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
-from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.di import (
     CaptiveDependencyError,
     Dependency,

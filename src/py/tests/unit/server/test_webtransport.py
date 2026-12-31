@@ -7,7 +7,7 @@ from typing import Any, cast
 import pytest
 
 import vertebra._vertebra as _native
-from vertebra._vertebra._testing import SyntheticWebTransportPeer, synthetic_webtransport_pair
+from vertebra._testing import SyntheticWebTransportPeer, synthetic_webtransport_pair
 from vertebra.server import (
     WebTransportDispatcher,
     WebTransportRecvStream,

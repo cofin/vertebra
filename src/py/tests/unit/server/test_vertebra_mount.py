@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from vertebra import FromQuery, Route, Vertebra, get, post
+from vertebra._testing import TestResponseSink as NativeSink
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
-from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.middleware import NextHandler
 from vertebra.server import responses

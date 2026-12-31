@@ -14,9 +14,9 @@ from google.protobuf.json_format import ParseDict
 from jwt.algorithms import ECAlgorithm
 
 from tests.unit.agent._sse import generator_stream
+from vertebra._testing import TestResponseSink as _ResponseSink
+from vertebra._testing import sse_capture, sse_captured
 from vertebra._vertebra import TopicSubscription, drive_native_batch, init_transport
-from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
-from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.agent.a2a import A2ABindingsConfig, A2AConfig, A2AHttpHandler, A2AService, AgentCard
 from vertebra.agent.a2a.models import Message, Task, TaskStatus, TaskStatusUpdateEvent, TextPart
 from vertebra.agent.a2a.service import streaming, v03
