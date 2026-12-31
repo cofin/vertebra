@@ -15,7 +15,7 @@ generated:
 verified:
 - by: agent:antigravity
   at: '2026-12-31T04:30:00Z'
-  commit: 85bbb9b63
+  commit: 319d88b59
 sources:
 - id: cargo-workspace
   resource: repo:Cargo.toml
