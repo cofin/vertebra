@@ -3,15 +3,13 @@
 import functools
 import inspect
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import parse_qsl
 
-from vertebra._vertebra import Request, Response
-from vertebra.di import (
-    DependencyKey,
-    Provider,
-    coerce_dependencies,
-)
+from vertebra._vertebra import Request, Response, TopicSubscription
+from vertebra.di import DependencyKey, Provider
+from vertebra.di.registry import coerce_dependencies
 from vertebra.framework.app import core, plugins
 from vertebra.framework.app.offload import RouteLayers
 from vertebra.framework.exceptions import (
@@ -55,8 +53,8 @@ from vertebra.framework.security.websocket import WebSocketConnectAuthorization,
 from vertebra.framework.stores import MemoryStore
 from vertebra.server.routing.paths import make_handler_id
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.module_loader import import_module
-from vertebra.utils.serializers import encode_grpc_frame_into
+from vertebra.utils.module_loader import ensure_module, import_module
+from vertebra.utils.serializers import encode_grpc_frame_into, encode_json_bytes
 
 if TYPE_CHECKING:
     from vertebra.framework.app.core import Vertebra
@@ -752,7 +750,7 @@ def mount_subapp(
     """Mount a Vertebra, WSGI, ASGI, or RSGI sub-application under a path prefix."""
     norm_prefix = normalize_mount_prefix(prefix)
     norm_protocol = protocol.strip().lower()
-    valid_protocols = ("auto", "asgi", "wsgi", "rsgi")
+    valid_protocols = ("auto", "asgi", "wsgi", "rsgi", "rsgi-sync")
     if norm_protocol not in valid_protocols:
         allowed = ", ".join(sorted(valid_protocols))
         msg = f"Invalid mount protocol {protocol!r} for prefix {norm_prefix or '/'!r}; expected one of: {allowed}"
@@ -788,13 +786,142 @@ def mount_subapp(
     )
 
 
+_SSE_RESPONSE_HEADERS: list[tuple[bytes, bytes]] = [
+    (b"content-type", b"text/event-stream; charset=utf-8"),
+    (b"cache-control", b"no-cache"),
+    (b"x-accel-buffering", b"no"),
+]
+
+
+def _extract_last_event_id(request: Request) -> str:
+    header_val = request.headers.get("last-event-id")
+    if header_val:
+        return str(header_val)
+    query = request.query
+    if query:
+        for key, value in parse_qsl(query, keep_blank_values=False):
+            if key == "lastEventId" and value:
+                return value
+    return ""
+
+
+def _encode_sse_item(item: Any, seq: int) -> bytes:
+    if isinstance(item, bytes):
+        if item.endswith(b"\n\n"):
+            return item
+        return b"id: %b\ndata: %b\n\n" % (str(seq).encode("ascii"), item.replace(b"\n", b"\ndata: "))
+    encode_method = getattr(item, "encode", None)
+    if callable(encode_method) and hasattr(item, "event") and hasattr(item, "data"):
+        return cast("bytes", encode_method())
+    payload = encode_json_bytes(item)
+    return b"id: %b\ndata: %b\n\n" % (str(seq).encode("ascii"), payload)
+
+
+def _format_subscription_stream(
+    source: AsyncIterable[Any] | Iterable[Any],
+    *,
+    broker: Any = None,
+    topic: str | None = None,
+) -> AsyncIterator[bytes]:
+    async def _stream() -> AsyncIterator[bytes]:
+        seq = 0
+        sse_mod = ensure_module("vertebra.agent.core.sse") if broker is not None else None
+        if isinstance(source, AsyncIterable):
+            async for item in source:
+                seq += 1
+                encoded = _encode_sse_item(item, seq)
+                if broker is not None and topic is not None and sse_mod is not None:
+                    frame = (
+                        item
+                        if isinstance(item, sse_mod.SseFrame)
+                        else sse_mod.SseFrame(
+                            id=str(seq),
+                            event="message",
+                            data=item if isinstance(item, bytes) else encode_json_bytes(item),
+                        )
+                    )
+                    broker.publish(topic, frame)
+                yield encoded
+        else:
+            for item in source:
+                seq += 1
+                encoded = _encode_sse_item(item, seq)
+                if broker is not None and topic is not None and sse_mod is not None:
+                    frame = (
+                        item
+                        if isinstance(item, sse_mod.SseFrame)
+                        else sse_mod.SseFrame(
+                            id=str(seq),
+                            event="message",
+                            data=item if isinstance(item, bytes) else encode_json_bytes(item),
+                        )
+                    )
+                    broker.publish(topic, frame)
+                yield encoded
+
+    return _stream()
+
+
 def register_procedure_and_mount(app: "Vertebra", proc: Procedure, *, prefix: str) -> None:
-    """Register a Procedure in the app's ProcedureRouter and mount its HTTP and gRPC endpoints."""
+    """Register a Procedure in the app's ProcedureRouter and mount its HTTP, SSE, and gRPC endpoints."""
     bound = app._procedure_router.register(proc)
     norm_prefix = normalize_prefix(prefix) or "/_rpc"
     rpc_path = f"{norm_prefix}/{bound.name}"
     grpc_path = f"/vertebra.rpc.ProcedureService/{bound.name}"
     proc_name = bound.name
+
+    if bound.kind == "subscription":
+
+        async def _rpc_subscription_handler(request: Request) -> Any:
+            result = await app._procedure_router.call(
+                proc_name,
+                None,
+                request=request,
+                di_registry=app._dependency_registry,
+                app_di_context=app._dependency_context,
+            )
+            if isinstance(result, TopicSubscription):
+                return (200, list(_SSE_RESPONSE_HEADERS), result)
+            broker = bound.broker
+            topic_spec = bound.topic
+            if isinstance(topic_spec, str):
+                resolved_topic = topic_spec
+            elif callable(topic_spec):
+                resolved_topic = str(topic_spec(request))
+            else:
+                resolved_topic = proc_name
+            if broker is not None and result is None:
+                last_event_id = _extract_last_event_id(request)
+                replay = "cursor" if last_event_id else "retained"
+                attach_async = getattr(broker, "attach_async", None)
+                body = (
+                    await cast("Awaitable[Any]", attach_async(resolved_topic, replay=replay, cursor=last_event_id))
+                    if callable(attach_async)
+                    else broker.attach(resolved_topic, replay=replay, cursor=last_event_id)
+                )
+                return (200, list(_SSE_RESPONSE_HEADERS), body)
+            if isinstance(result, AsyncIterable) or (
+                isinstance(result, Iterable) and not isinstance(result, (bytes, bytearray, memoryview, str, Mapping))
+            ):
+                stream = _format_subscription_stream(result, broker=broker, topic=resolved_topic)
+                return (200, list(_SSE_RESPONSE_HEADERS), stream)
+            req_ct = request.headers.get("content-type")
+            if req_ct and req_ct.startswith("application/grpc"):
+                frame_mv = encode_grpc_frame_into(result, format=req_ct)
+                return Response.from_buffer(
+                    200,
+                    frame_mv,
+                    [("content-type", req_ct), ("grpc-status", "0")],
+                    request.request_id,
+                )
+            return (200, list(_SSE_RESPONSE_HEADERS), _format_subscription_stream((result,)))
+
+        _rpc_subscription_handler.__name__ = f"rpc_sub_{proc_name}"
+        _rpc_subscription_handler.__qualname__ = f"Vertebra.rpc_sub_{proc_name}"
+        app.add_route(Route(method="GET", path=rpc_path, handler=_rpc_subscription_handler, tags=("rpc", "sse")))
+        app.add_route(Route(method="POST", path=rpc_path, handler=_rpc_subscription_handler, tags=("rpc", "sse")))
+        app.add_route(Route(method="POST", path=grpc_path, handler=_rpc_subscription_handler, tags=("rpc", "grpc")))
+        return
 
     async def _rpc_http_handler(request: Request) -> Any:
         result = await app._procedure_router.call(

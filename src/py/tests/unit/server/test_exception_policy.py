@@ -16,7 +16,7 @@ import pytest
 from vertebra import di as _framework_di
 from vertebra._vertebra import Request, Response
 from vertebra.agent.sessions.object_store import _object_store_supports_cas
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
 from vertebra.framework.exceptions import (
@@ -1609,8 +1609,10 @@ async def test_hot_path_signature_caches_and_guard_plan_cleanup(monkeypatch: pyt
 
     assert _invoke_backend_heartbeat(backend_a.heartbeat, env, worker_id="w-1", lease_seconds=10.0) is True
     assert _invoke_backend_heartbeat(worker_backend.heartbeat, env, worker_id="w-1", lease_seconds=10.0) is True
-    chunks_legacy_1 = [c async for c in ObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"one")), 4)]
-    chunks_bytes_1 = [c async for c in ObjectStoreBackend._iter_async_data(io.BytesIO(b"abcdef"), 4)]
+    chunks_legacy_1 = [
+        c async for c in AlchemyObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"one")), 4)
+    ]
+    chunks_bytes_1 = [c async for c in AlchemyObjectStoreBackend._iter_async_data(io.BytesIO(b"abcdef"), 4)]
     assert chunks_legacy_1 == [b"one"]
     assert chunks_bytes_1 == [b"abcd", b"ef"]
     assert _object_store_supports_cas(_CasStore()) is True
@@ -1622,8 +1624,10 @@ async def test_hot_path_signature_caches_and_guard_plan_cleanup(monkeypatch: pyt
     assert backend_b.seen == [(["t-1"], "w-2", 20.0)]
     assert _invoke_backend_heartbeat(worker_backend.heartbeat, env, worker_id="w-2", lease_seconds=20.0) is True
     assert worker_backend.seen[-1] == ("t-1", "w-2", 20.0)
-    chunks_legacy_2 = [c async for c in ObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"two")), 4)]
-    chunks_bytes_2 = [c async for c in ObjectStoreBackend._iter_async_data(io.BytesIO(b"ghijkl"), 4)]
+    chunks_legacy_2 = [
+        c async for c in AlchemyObjectStoreBackend._iter_async_data(cast("Any", _LegacyAsyncReader(b"two")), 4)
+    ]
+    chunks_bytes_2 = [c async for c in AlchemyObjectStoreBackend._iter_async_data(io.BytesIO(b"ghijkl"), 4)]
     assert chunks_legacy_2 == [b"two"]
     assert chunks_bytes_2 == [b"ghij", b"kl"]
     assert _object_store_supports_cas(_CasStore()) is True

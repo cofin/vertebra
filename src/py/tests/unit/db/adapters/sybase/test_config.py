@@ -19,7 +19,7 @@ _VALID_KEY_PEM = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\
     [
         ("sybase://sa:pw@db/app", 5000, "disable", "app"),
         ("sybases://sa:pw@db:5005/app", 5005, "verify-full", "app"),
-        ("sybase+vtb://sa:pw@db:5001/reporting?sslmode=require", 5001, "require", "reporting"),
+        ("sybase+vertebra://sa:pw@db:5001/reporting?sslmode=require", 5001, "require", "reporting"),
         ("sybases+vertebra_async://sa:pw@db/analytics?tls_profile=strict", 5000, "verify-full", "analytics"),
     ],
 )
@@ -119,6 +119,7 @@ def test_from_url_rejects_unknown_schemes_and_invalid_options(bad_url: str) -> N
         {"enable_lowercase_column_names": 1},
         {"allow_plaintext_login": "true"},
         {"allow_plaintext_login": 1},
+        {"tls_mode": "require", "tls_profile": "strict"},
     ],
 )
 def test_sybase_config_validation_rejects_invalid_fields(kwargs: dict[str, Any]) -> None:

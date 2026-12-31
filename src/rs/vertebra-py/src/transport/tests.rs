@@ -89,7 +89,8 @@ fn shm_lock_serializes_contending_producers() {
             });
         }
     });
-    assert_eq!(lock.state.lock().unwrap().waiters, 0);
+    assert_eq!(*lock.waiters.lock().unwrap(), 0);
+    assert_eq!(lock.state.load(Ordering::Acquire), SHM_LOCK_UNLOCKED);
 }
 
 #[test]

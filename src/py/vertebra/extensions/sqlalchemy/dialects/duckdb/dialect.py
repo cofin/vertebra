@@ -129,10 +129,10 @@ class DuckDBDialectBase(DuckDBReflectionMixin):
 
 
 class SyncDuckDBDialect(DuckDBDialectBase, SyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 synchronous dialect for DuckDB (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for DuckDB (+vertebra)."""
 
     name = "duckdb"
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     ddl_compiler = DuckDBDDLCompiler
     preparer = DuckDBIdentifierPreparer
@@ -141,10 +141,10 @@ class SyncDuckDBDialect(DuckDBDialectBase, SyncDialectMixin, PGDialect):
 
 
 class AsyncDuckDBDialect(DuckDBDialectBase, AsyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for DuckDB (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for DuckDB (+vertebra_async)."""
 
     name = "duckdb"
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     ddl_compiler = DuckDBDDLCompiler

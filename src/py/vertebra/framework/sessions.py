@@ -73,7 +73,7 @@ class Session(MutableMapping[str, Any]):
 
     @property
     def rotated(self) -> bool:
-        """Return True when ``rotate_id()`` or ``regenerate()`` requested a fresh session identifier."""
+        """Return True when ``rotate_id()`` requested a fresh session identifier."""
         return self._rotated
 
     def __getitem__(self, key: str) -> Any:
@@ -104,8 +104,9 @@ class Session(MutableMapping[str, Any]):
         return key in self._data
 
     def __repr__(self) -> str:
-        """Return a concise developer representation without exposing session values."""
-        return f"Session(session_id={self._session_id!r}, keys={list(self._data)!r}, modified={self._modified!r})"
+        """Return a concise developer representation without exposing session values or identifiers."""
+        redacted_sid = "'<redacted>'" if self._session_id is not None else "None"
+        return f"Session(session_id={redacted_sid}, keys={list(self._data)!r}, modified={self._modified!r})"
 
     def clear(self) -> None:
         """Remove all session entries, mark cleared, and schedule ID rotation if a session ID is active."""
@@ -119,10 +120,6 @@ class Session(MutableMapping[str, Any]):
         """Request session ID rotation on response to prevent session fixation after privilege changes."""
         self._rotated = True
         self._modified = True
-
-    def regenerate(self) -> None:
-        """Alias for ``rotate_id()`` requesting a fresh signed session identifier."""
-        self.rotate_id()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a shallow dictionary copy of the session payload."""
@@ -157,8 +154,14 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
             if not self.secret.strip():
                 msg = "ServerSideSessionConfig.secret must be a non-empty string or bytes value"
                 raise ValueError(msg)
-        elif not self.secret.strip():
-            msg = "ServerSideSessionConfig.secret must be a non-empty string or bytes value"
+            secret_bytes = self.secret
+        else:
+            if not self.secret.strip():
+                msg = "ServerSideSessionConfig.secret must be a non-empty string or bytes value"
+                raise ValueError(msg)
+            secret_bytes = self.secret.encode("utf-8")
+        if len(secret_bytes) < _MIN_SESSION_SECRET_BYTES:
+            msg = f"ServerSideSessionConfig.secret must be at least {_MIN_SESSION_SECRET_BYTES} bytes"
             raise ValueError(msg)
 
         raw_fallbacks: Any = self.fallback_secrets
@@ -173,8 +176,17 @@ class ServerSideSessionConfig(msgspec.Struct, frozen=True, kw_only=True):
                 if not item.strip():
                     msg = "ServerSideSessionConfig.fallback_secrets entries must be non-empty string or bytes values"
                     raise ValueError(msg)
+                item_bytes = item
             elif not isinstance(item, str) or not item.strip():
                 msg = "ServerSideSessionConfig.fallback_secrets entries must be non-empty string or bytes values"
+                raise ValueError(msg)
+            else:
+                item_bytes = item.encode("utf-8")
+            if len(item_bytes) < _MIN_SESSION_SECRET_BYTES:
+                msg = (
+                    f"ServerSideSessionConfig.fallback_secrets entries must be at least "
+                    f"{_MIN_SESSION_SECRET_BYTES} bytes"
+                )
                 raise ValueError(msg)
 
         raw_use_hkdf: Any = self.use_hkdf
@@ -291,7 +303,7 @@ class ServerSideSessionMiddleware:
         """Initialize the middleware from ``config`` and an optional lazy ``store_resolver``."""
         self._config: ServerSideSessionConfig = config
         self._cookie_name: str = config.effective_cookie_name
-        base_ring = KeyRing(config.secret, config.fallback_secrets, min_length=1)
+        base_ring = KeyRing(config.secret, config.fallback_secrets, min_length=_MIN_SESSION_SECRET_BYTES)
         self._key_ring: KeyRing = base_ring.derive(_SESSION_COOKIE_HKDF_INFO) if config.use_hkdf else base_ring
         self._key_prefix: str = config.key_prefix
         self._exclude_patterns: NormalizedExcludePatterns = normalize_exclude_patterns(config.exclude_paths)
@@ -537,6 +549,7 @@ class SessionPlugin(InitPlugin):
         return Session()
 
 
+_MIN_SESSION_SECRET_BYTES: Final[int] = 32
 _EXPIRED_COOKIE_DATE: Final[str] = "Thu, 01 Jan 1970 00:00:00 GMT"
 _SESSION_COOKIE_HKDF_INFO: Final[bytes] = b"vertebra:session:cookie-hmac-v1"
 _SAMESITE_WIRE: Final[dict[SessionSameSite, str]] = {

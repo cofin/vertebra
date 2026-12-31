@@ -17,7 +17,7 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 pyo3 = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["pyo3", "rustls-provider"] }
 vertebra-resp = { path = "../vertebra-resp", features = ["pyo3"] }
 
@@ -27,7 +27,7 @@ pyo3-build-config = { workspace = true }
 [dev-dependencies]
 bytes = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 vertebra-resp = { path = "../vertebra-resp", features = ["pyo3", "test-support"] }
 
 [lints]

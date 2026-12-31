@@ -23,9 +23,10 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-from vertebra import CORSConfig, NextHandler, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request, Response
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.middleware import CORSConfig, NextHandler
 
 _CHUNKS = (b"one", b"two", b"three")
 
@@ -67,14 +68,14 @@ async def asgi_app(scope, receive, send):
 class RsgiApp:
     async def __rsgi__(self, scope, protocol):
         if scope.path.endswith("/stream"):
-            transport = protocol.response_stream(200, [("content-type", "text/plain")])
+            writer = protocol.writer(200, [("content-type", "text/plain")])
             for chunk in _CHUNKS:
-                await transport.send_bytes(chunk)
+                await writer.write_bytes(chunk)
             return
         if scope.path.endswith("/protocol"):
-            protocol.response_str(200, [("content-type", "text/plain")], type(protocol).__name__)
+            protocol.write_str(200, [("content-type", "text/plain")], type(protocol).__name__)
             return
-        protocol.response_str(200, [("content-type", "text/plain")], "rsgi-one")
+        protocol.write_str(200, [("content-type", "text/plain")], "rsgi-one")
 
 
 def wsgi_chunks() -> Iterator[bytes]:
@@ -137,8 +138,9 @@ _UNARY_BODIES = {"asgi": b"asgi-one", "rsgi": b"rsgi-one", "wsgi": b"wsgi-one"}
 _NATIVE_RSGI_PROTOCOL = b"RsgiHttpProtocol"
 
 _REQUEST_APP_MODULE = """\
-from vertebra import NextHandler, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request, Response
+from vertebra.framework.middleware import NextHandler
 
 
 class Boom(Exception):
@@ -197,8 +199,9 @@ app.mount("/sub", sub)
 _ROOT_APP_MODULE = """\
 import os
 
-from vertebra import CORSConfig, Vertebra
+from vertebra import Vertebra
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.middleware import CORSConfig
 from vertebra.server.discovery import DiscoveryDocument
 
 
@@ -311,9 +314,9 @@ class RsgiChild:
     async def __rsgi__(self, scope, protocol):
         headers = [("content-type", "application/octet-stream")]
         if scope.path.endswith("/part"):
-            protocol.response_file_range(206, headers, DATA_FILE, 2, 5)
+            protocol.write_file_range(206, headers, DATA_FILE, 2, 5)
         else:
-            protocol.response_file(200, headers, DATA_FILE)
+            protocol.write_file(200, headers, DATA_FILE)
 
 
 async def echo(socket: WebSocket, label: str) -> None:

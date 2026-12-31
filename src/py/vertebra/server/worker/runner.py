@@ -24,6 +24,7 @@ from vertebra._vertebra import (
     drive_asgi_batch,
     drive_native_batch,
     drive_rsgi_batch,
+    drive_rsgi_sync_batch,
     drive_wsgi_batch,
     get_batch,
     handle_webtransport_request,
@@ -660,15 +661,26 @@ class Worker:
                         is_current_loop=is_current_loop,
                     )
                 elif single_root_rsgi is not None:
-                    drive_rsgi_batch(
-                        single_root_rsgi._target,
-                        batch,
-                        loop_obj=loop_pool.primary_loop,
-                        root_path="",
-                        scheme=single_root_rsgi._scheme,
-                        server=single_root_rsgi._server,
-                        client=single_root_rsgi._client,
-                    )
+                    if single_root_rsgi.is_sync:
+                        drive_rsgi_sync_batch(
+                            single_root_rsgi._target,
+                            batch,
+                            root_path="",
+                            scheme=single_root_rsgi._scheme,
+                            server=single_root_rsgi._server,
+                            client=single_root_rsgi._client,
+                        )
+                    else:
+                        drive_rsgi_batch(
+                            single_root_rsgi._target,
+                            batch,
+                            loop_obj=loop_pool.primary_loop,
+                            root_path="",
+                            scheme=single_root_rsgi._scheme,
+                            server=single_root_rsgi._server,
+                            client=single_root_rsgi._client,
+                            is_current_loop=is_current_loop,
+                        )
                 elif single_root_wsgi is not None:
                     drive_wsgi_batch(single_root_wsgi.app, batch, root_path="")
                 return

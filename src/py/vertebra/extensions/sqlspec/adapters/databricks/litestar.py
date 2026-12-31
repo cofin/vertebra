@@ -8,12 +8,12 @@ from sqlspec.migrations.schema import SchemaTarget
 
 from vertebra.extensions.sqlspec.adapters.databricks.core import (
     build_databricks_schema_target,
-    databricks_ensure_utc,
     databricks_row_value,
     is_databricks_table_missing,
     qualify_databricks_table,
     split_databricks_table_name,
 )
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore, LitestarSQLTemplates
 
 __all__ = ("DatabricksLitestarStore",)
@@ -111,7 +111,7 @@ class DatabricksLitestarStore(AdapterLitestarStore):
         return data.hex()
 
     def _encode_expires_at(self, expires_at: datetime | None) -> datetime | None:
-        return None if expires_at is None else databricks_ensure_utc(expires_at)
+        return None if expires_at is None else ensure_utc(expires_at)
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
-        return None if raw is None else databricks_ensure_utc(raw)
+        return None if raw is None else ensure_utc(raw)

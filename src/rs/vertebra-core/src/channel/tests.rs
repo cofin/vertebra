@@ -847,9 +847,26 @@ fn validate_region_rejects_invalid_layout_short_and_misaligned_segments() {
         Err(ChannelError::CorruptedSegment(_))
     ));
 
+    let mut bad_ring_offset_layout = mpmc_layout;
+    bad_ring_offset_layout.header_size += 1;
+    bad_ring_offset_layout.total_size += 1;
+    // SAFETY: `mpmc_ptr` is valid for `bad_ring_offset_layout.total_size` bytes inside `mpmc_alloc`.
+    let mpmc_bad_ring_region =
+        Arc::new(unsafe { ShmRegion::from_raw(mpmc_ptr, bad_ring_offset_layout.total_size) });
+    assert!(matches!(
+        validate_region_for_layout(
+            &mpmc_bad_ring_region,
+            &bad_ring_offset_layout,
+            core::mem::align_of::<ShmHeader>()
+        ),
+        Err(ChannelError::InvalidLayout)
+    ));
+    drop(mpmc_bad_ring_region);
+
     let mut bad_seq_offset_layout = mpmc_layout;
-    bad_seq_offset_layout.header_size += 1;
-    bad_seq_offset_layout.total_size += 1;
+    let slot_align = core::mem::align_of::<SlotHeader>();
+    bad_seq_offset_layout.header_size += slot_align;
+    bad_seq_offset_layout.total_size += slot_align;
     // SAFETY: `mpmc_ptr` is valid for `bad_seq_offset_layout.total_size` bytes inside `mpmc_alloc`.
     let mpmc_bad_seq_region =
         Arc::new(unsafe { ShmRegion::from_raw(mpmc_ptr, bad_seq_offset_layout.total_size) });

@@ -71,14 +71,13 @@ from vertebra.agent.mcp.mrtr import (
 )
 from vertebra.cache import AsyncCacheStore
 from vertebra.di import (
-    DependencyBinding,
     DependencyKey,
     DIContext,
     DIRegistrationError,
     DIRegistry,
     MissingProviderError,
 )
-from vertebra.di.core import unwrap_optional_type
+from vertebra.di.core import DependencyBinding, unwrap_optional_type
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_json_sorted
 

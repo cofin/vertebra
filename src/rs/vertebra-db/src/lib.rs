@@ -69,8 +69,9 @@ pub use arrow_ffi::try_extract_arrow_ffi;
 #[cfg(feature = "arrow-ffi")]
 pub use arrow_ffi::{
     ARROW_ARRAY_CAPSULE_NAME, ARROW_ARRAY_STREAM_CAPSULE_NAME, ARROW_SCHEMA_CAPSULE_NAME,
-    ArrowFfiInput, decode_arrow_ipc, project_record_batch, record_batch_logical_memory_size,
-    resolve_column_indices, unpack_dictionary_batch,
+    ArrowFfiInput, decode_arrow_ipc, decode_arrow_ipc_stream_guarded, project_record_batch,
+    record_batch_logical_memory_size, resolve_column_indices, scan_arrow_ipc_stream,
+    unpack_dictionary_batch, validate_arrow_ipc_file,
 };
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{

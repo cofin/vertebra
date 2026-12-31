@@ -363,7 +363,7 @@ class RequestLoggingMiddleware:
             return await call_next(request)
         if self._config.sink is None and not self._logger.isEnabledFor(self._config.log_level):
             return await call_next(request)
-        req_path = request.path.split("?", 1)[0]
+        req_path = request.path
         if self._exclude_paths.matches(req_path):
             return await call_next(request)
 
@@ -379,16 +379,41 @@ class RequestLoggingMiddleware:
             self._logger.log(self._config.log_level, message)
         return response
 
+    @staticmethod
+    def _resolve_trace_context(
+        request: Request,
+        response: Response,
+        resp_headers: list[tuple[str, str]] | None,
+    ) -> tuple[TraceContext | None, list[tuple[str, str]] | None]:
+        current = TraceContext.current()
+        if current is not None:
+            return current, resp_headers
+        inbound = request.headers.get("traceparent")
+        if inbound:
+            parsed = TraceContext.parse(inbound)
+            if parsed is not None:
+                return parsed, resp_headers
+        if resp_headers is None:
+            resp_headers = _decode_response_headers(response.headers)
+        for name, val in resp_headers:
+            if name.lower() == "traceparent":
+                parsed = TraceContext.parse(val)
+                if parsed is not None:
+                    return parsed, resp_headers
+        return None, resp_headers
+
     def _populate_request_field(
         self,
         record: dict[str, Any],
         field: str,
         request: Request,
+        response: Response,
         *,
         req_path: str,
-        get_resp_headers: Callable[[], list[tuple[str, str]]],
-        get_trace_context: Callable[[], TraceContext | None],
-    ) -> None:
+        resp_headers: list[tuple[str, str]] | None,
+        trace_ctx: TraceContext | None,
+        trace_resolved: bool,
+    ) -> tuple[list[tuple[str, str]] | None, TraceContext | None, bool]:
         if field == "method":
             record["method"] = request.method
         elif field == "path":
@@ -416,20 +441,26 @@ class RequestLoggingMiddleware:
         elif field == "request_id":
             req_id_hdr = request.headers.get("x-request-id")
             if req_id_hdr is None:
-                for name, val in get_resp_headers():
+                if resp_headers is None:
+                    resp_headers = _decode_response_headers(response.headers)
+                for name, val in resp_headers:
                     if name.lower() == "x-request-id":
                         req_id_hdr = val
                         break
             if req_id_hdr is not None:
                 record["request_id"] = req_id_hdr
         elif field == "trace_id":
-            ctx = get_trace_context()
-            if ctx is not None:
-                record["trace_id"] = ctx.trace_id
+            if not trace_resolved:
+                trace_ctx, resp_headers = self._resolve_trace_context(request, response, resp_headers)
+                trace_resolved = True
+            if trace_ctx is not None:
+                record["trace_id"] = trace_ctx.trace_id
         elif field == "span_id":
-            ctx = get_trace_context()
-            if ctx is not None:
-                record["span_id"] = ctx.span_id
+            if not trace_resolved:
+                trace_ctx, resp_headers = self._resolve_trace_context(request, response, resp_headers)
+                trace_resolved = True
+            if trace_ctx is not None:
+                record["span_id"] = trace_ctx.span_id
         elif field in {"headers", "request_headers"}:
             record["headers"] = self._redact_headers_map(request.headers.items())
         elif field in {"cookies", "request_cookies"}:
@@ -441,9 +472,14 @@ class RequestLoggingMiddleware:
         elif field in {"body", "request_body"}:
             record["body"] = self._redact_body_value(request.body)
         elif field == "response_headers":
-            record["response_headers"] = self._redact_headers_map(get_resp_headers())
+            if resp_headers is None:
+                resp_headers = _decode_response_headers(response.headers)
+            record["response_headers"] = self._redact_headers_map(resp_headers)
         elif field == "response_cookies":
-            record["response_cookies"] = self._redact_response_cookies_map(get_resp_headers())
+            if resp_headers is None:
+                resp_headers = _decode_response_headers(response.headers)
+            record["response_cookies"] = self._redact_response_cookies_map(resp_headers)
+        return resp_headers, trace_ctx, trace_resolved
 
     def _populate_response_field(
         self,
@@ -452,8 +488,8 @@ class RequestLoggingMiddleware:
         response: Response,
         *,
         duration_ns: int,
-        get_resp_headers: Callable[[], list[tuple[str, str]]],
-    ) -> None:
+        resp_headers: list[tuple[str, str]] | None,
+    ) -> list[tuple[str, str]] | None:
         if field in {"status", "status_code"}:
             record["status"] = response.status
         elif field in {"body_size", "bytes", "content_length"}:
@@ -463,11 +499,16 @@ class RequestLoggingMiddleware:
         elif field == "duration_us":
             record["duration_us"] = duration_ns // 1_000
         elif field in {"headers", "response_headers"}:
-            record["response_headers"] = self._redact_headers_map(get_resp_headers())
+            if resp_headers is None:
+                resp_headers = _decode_response_headers(response.headers)
+            record["response_headers"] = self._redact_headers_map(resp_headers)
         elif field in {"cookies", "response_cookies"}:
-            record["response_cookies"] = self._redact_response_cookies_map(get_resp_headers())
+            if resp_headers is None:
+                resp_headers = _decode_response_headers(response.headers)
+            record["response_cookies"] = self._redact_response_cookies_map(resp_headers)
         elif field in {"body", "response_body"}:
             record["response_body"] = self._redact_body_value(response.body)
+        return resp_headers
 
     def _build_record(
         self,
@@ -478,54 +519,29 @@ class RequestLoggingMiddleware:
         duration_ns: int,
     ) -> dict[str, Any]:
         record: dict[str, Any] = {}
-        resp_headers_decoded: list[tuple[str, str]] | None = None
+        resp_headers: list[tuple[str, str]] | None = None
         trace_ctx: TraceContext | None = None
         trace_resolved = False
 
-        def _get_resp_headers() -> list[tuple[str, str]]:
-            nonlocal resp_headers_decoded
-            if resp_headers_decoded is None:
-                resp_headers_decoded = _decode_response_headers(response.headers)
-            return resp_headers_decoded
-
-        def _get_trace_context() -> TraceContext | None:
-            nonlocal trace_ctx, trace_resolved
-            if trace_resolved:
-                return trace_ctx
-            trace_resolved = True
-            current = TraceContext.current()
-            if current is not None:
-                trace_ctx = current
-                return trace_ctx
-            inbound = request.headers.get("traceparent")
-            if inbound:
-                trace_ctx = TraceContext.parse(inbound)
-                if trace_ctx is not None:
-                    return trace_ctx
-            for name, val in _get_resp_headers():
-                if name.lower() == "traceparent":
-                    trace_ctx = TraceContext.parse(val)
-                    if trace_ctx is not None:
-                        return trace_ctx
-            return None
-
         for field in self._request_fields:
-            self._populate_request_field(
+            resp_headers, trace_ctx, trace_resolved = self._populate_request_field(
                 record,
                 field,
                 request,
+                response,
                 req_path=req_path,
-                get_resp_headers=_get_resp_headers,
-                get_trace_context=_get_trace_context,
+                resp_headers=resp_headers,
+                trace_ctx=trace_ctx,
+                trace_resolved=trace_resolved,
             )
 
         for field in self._response_fields:
-            self._populate_response_field(
+            resp_headers = self._populate_response_field(
                 record,
                 field,
                 response,
                 duration_ns=duration_ns,
-                get_resp_headers=_get_resp_headers,
+                resp_headers=resp_headers,
             )
 
         return record
@@ -1196,5 +1212,38 @@ def _redact_request_body(
     return parsed
 
 
+def _escape_logfmt_value(raw: str) -> str:
+    escaped_chars: list[str] = []
+    needs_quotes = False
+    for ch in raw:
+        code = ord(ch)
+        if ch == "\r":
+            escaped_chars.append("\\r")
+            needs_quotes = True
+        elif ch == "\n":
+            escaped_chars.append("\\n")
+            needs_quotes = True
+        elif ch == "\t":
+            escaped_chars.append("\\t")
+            needs_quotes = True
+        elif code < 0x20 or code == 0x7F:
+            escaped_chars.append(f"\\x{code:02x}")
+            needs_quotes = True
+        elif ch == "\\":
+            escaped_chars.append("\\\\")
+            needs_quotes = True
+        elif ch == '"':
+            escaped_chars.append('\\"')
+            needs_quotes = True
+        else:
+            if ch.isspace() or ch == "=":
+                needs_quotes = True
+            escaped_chars.append(ch)
+    escaped = "".join(escaped_chars)
+    return f'"{escaped}"' if needs_quotes else escaped
+
+
 def _format_text_record(record: dict[str, Any]) -> str:
-    return " ".join(f"{key}={value}" for key, value in record.items())
+    return " ".join(
+        f"{_escape_logfmt_value(str(key))}={_escape_logfmt_value(str(value))}" for key, value in record.items()
+    )

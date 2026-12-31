@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
+import msgspec
 import pytest
 
 from vertebra.framework.app import Vertebra
@@ -250,8 +251,9 @@ async def test_frame_splits_direct_and_publications_without_publisher() -> None:
     assert StateDeltaFrame.decode(frame).opcode == StateOpcode.SYNC_RESPONSE
 
     change = _field_set(state, "Renamed")
+    expected_change = msgspec.structs.replace(StateDeltaFrame.decode(change), sequence=1).encode()
     status, body = await connections.handle(_request(_op(2, 1, change)))
-    assert (status, _records(body)) == (200, [(2, change)])
+    assert (status, _records(body)) == (200, [(2, expected_change)])
     assert state.title == "Renamed"
 
 
@@ -268,9 +270,10 @@ async def test_frame_with_publisher_emits_no_publication_records(published: list
     connections = RealtimeConnections([("/live", mount)])
     await _open(connections)
     change = _field_set(state, "Published")
+    expected_change = msgspec.structs.replace(StateDeltaFrame.decode(change), sequence=1).encode()
     status, body = await connections.handle(_request(_op(2, 1, change)))
     assert (status, _records(body)) == (200, [])
-    assert published == [(ROOM_TOPIC, change)]
+    assert published == [(ROOM_TOPIC, expected_change)]
 
 
 async def test_malformed_frame_is_400_and_unknown_connection_is_410() -> None:
@@ -396,6 +399,20 @@ def _make_projected_room(
     def project_delta(frame: StateDeltaFrame, principal: Principal | None) -> StateDeltaFrame | None:
         if principal is not None and "admin" in principal.roles:
             return frame
+        if frame.opcode == StateOpcode.BATCH_PATCH and isinstance(frame.value, dict):
+            projected_patch = {
+                key: (f"redacted:{val}" if key == "title" else val)
+                for key, val in frame.value.items()
+                if key != "secret"
+            }
+            if not projected_patch:
+                return None
+            return StateDeltaFrame(
+                opcode=StateOpcode.BATCH_PATCH,
+                state_id=frame.state_id,
+                timestamp_ns=frame.timestamp_ns,
+                value=projected_patch,
+            )
         if frame.field_id == secret_fid:
             return None
         if frame.field_id == title_fid:
@@ -508,14 +525,18 @@ async def test_projected_room_routes_viewer_topics_sync_and_deltas(
     assert decoded_reply.opcode == StateOpcode.ACTION_RESULT
     assert decoded_reply.value == "updated:Release"
 
-    admin_values = [
-        StateDeltaFrame.decode(payload).value for topic, payload in published if topic == "\x00rt:/live:doc#admin"
+    admin_frames = [
+        StateDeltaFrame.decode(payload) for topic, payload in published if topic == "\x00rt:/live:doc#admin"
     ]
-    member_values = [
-        StateDeltaFrame.decode(payload).value for topic, payload in published if topic == "\x00rt:/live:doc#member"
+    member_frames = [
+        StateDeltaFrame.decode(payload) for topic, payload in published if topic == "\x00rt:/live:doc#member"
     ]
-    assert sorted(admin_values) == ["Release", "vault"]
-    assert member_values == ["redacted:Release"]
+    assert len(admin_frames) == 1
+    assert admin_frames[0].opcode == StateOpcode.BATCH_PATCH
+    assert admin_frames[0].value == {"title": "Release", "secret": "vault"}
+    assert len(member_frames) == 1
+    assert member_frames[0].opcode == StateOpcode.BATCH_PATCH
+    assert member_frames[0].value == {"title": "redacted:Release"}
 
 
 async def test_projected_room_detaches_on_close_prune_and_duplicate_open() -> None:

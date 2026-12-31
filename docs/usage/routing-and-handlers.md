@@ -121,7 +121,7 @@ another scope raises `DIScopeError` at startup.
 Native role and scope guards evaluate the authenticated `Principal` supplied by
 the request or by a dependency. The guarded inventory example registers a
 request-scoped principal provider that verifies a bearer credential.
-[Inventory app](../examples/index.md#controllers-routers-guards)
+[Inventory app](../examples/index.md#controllers-routers-and-guards)
 
 ## Exception Handling & RFC 9457 Problem Details
 
@@ -189,13 +189,8 @@ returns `None` falls back to the default response.
 handler you registered yourself.
 
 ```python
-from vertebra import (
-    ProblemDetailsConfig,
-    ProblemDetailsException,
-    ProblemDetailsPlugin,
-    Vertebra,
-    get,
-)
+from vertebra.framework.problem_details import ProblemDetailsConfig, ProblemDetailsException, ProblemDetailsPlugin
+from vertebra import Vertebra, get
 
 
 class OutOfStockError(Exception):
@@ -328,21 +323,13 @@ app = Vertebra(route_handlers=[ping_route])
 
 ## Path, Query, Header & Cookie Parameters
 
-Extract path parameters from placeholders like `{name}` or typed variants (`int`, `float`, `uuid`, `path`), or annotate parameters explicitly with markers imported directly from `vertebra` (`from vertebra import Body, CookieParameter, FromCookie, FromHeader, FromPath, FromQuery, HeaderParameter, JSONBody, MsgPackBody, PathParameter, QueryParameter`):
+Extract path parameters from placeholders like `{name}` or typed variants (`int`, `float`, `uuid`, `path`), or annotate parameters explicitly with markers imported from `vertebra` (`Body`, `FromCookie`, `FromHeader`, `FromPath`, `FromQuery`) and `vertebra.framework.params` (`CookieParameter`, `HeaderParameter`, `JSONBody`, `MsgPackBody`, `PathParameter`, `QueryParameter`):
 
 ```python
 from typing import Annotated
 
-from vertebra import (
-    FromCookie,
-    FromHeader,
-    FromPath,
-    FromQuery,
-    HeaderParameter,
-    QueryParameter,
-    Vertebra,
-    get,
-)
+from vertebra import FromCookie, FromHeader, FromPath, FromQuery, Vertebra, get
+from vertebra.framework.params import HeaderParameter, QueryParameter
 
 
 @get("/catalog/{tenant_id}/search")
@@ -382,7 +369,8 @@ from typing import Annotated
 
 import msgspec
 
-from vertebra import Body, JSONBody, MsgPackBody, Vertebra, post
+from vertebra import Body, Vertebra, post
+from vertebra.framework.params import JSONBody, MsgPackBody
 
 
 class CreateOrderInput(msgspec.Struct):
@@ -439,7 +427,8 @@ def page() -> str:
 Declare query, mutation, and subscription endpoints on a `Controller` or `ProcedureRouter` to expose typed RPC APIs with automatic TypeScript client generation:
 
 ```python
-from vertebra import ProcedureRouter, Vertebra
+from vertebra.framework.routing.procedures import ProcedureRouter
+from vertebra import Vertebra
 
 procedures = ProcedureRouter(prefix="/_rpc")
 
@@ -469,7 +458,8 @@ messages, and return; returning after `accept()` closes with code `1000`.
 ```python
 import msgspec
 
-from vertebra import Provider, TypeDependency, Vertebra, WebSocket
+from vertebra import Provider, Vertebra, WebSocket
+from vertebra.di import TypeDependency
 from vertebra.testing import SyncTestClient
 
 

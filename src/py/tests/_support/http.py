@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from vertebra._vertebra import Request, Response
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.agent import AgentContext, AgentMessage, ModelDelta, Tool
 from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill, Message, TextPart
 from vertebra.agent.core.context import CallerIdentity
@@ -77,7 +77,7 @@ JWT_SECRET = "super-secret-hmac-key-32-bytes-minimum"
 JWT_FORGING_SECRET = "wrong-secret-hmac-key-32-bytes-minimum"
 JWT_ISSUER = "https://auth.example.test"
 JWT_CLAIMS: dict[str, Any] = {"sub": "alice", "iss": JWT_ISSUER, "aud": "orders-api"}
-CSRF_SECRET = "csrf-secret"
+CSRF_SECRET = "csrf-secret-hmac-key-32-bytes-minimum"
 
 
 def make_request(

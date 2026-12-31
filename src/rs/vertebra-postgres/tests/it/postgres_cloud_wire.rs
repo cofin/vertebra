@@ -9,13 +9,15 @@ use _postgres::cloud::material::{
     Clock, CloudConnector, CloudConnectorConfig, CloudResourceTarget,
 };
 use _postgres::errors::PostgresError;
+use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, PublicKey as RsaPublicKey};
+use aws_lc_rs::signature::KeyPair as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use rcgen::{
     BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PublicKeyData, SignatureAlgorithm,
     date_time_ymd,
 };
-use rsa::PublicKey;
-use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPublicKey};
-use rsa::traits::PublicKeyParts;
+use rustls::pki_types::PrivateKeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -62,6 +64,17 @@ struct TestCa {
     ca_key: KeyPair,
 }
 
+fn decode_pkcs1_public_pem(pem: &str) -> Vec<u8> {
+    let body = pem
+        .strip_prefix("-----BEGIN RSA PUBLIC KEY-----\n")
+        .and_then(|s| s.strip_suffix("-----END RSA PUBLIC KEY-----\n"))
+        .expect("PKCS#1 RSA PUBLIC KEY PEM wrapper");
+    let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    BASE64_STANDARD
+        .decode(compact.as_bytes())
+        .expect("decode PKCS#1 RSA public key base64")
+}
+
 impl TestCa {
     fn new() -> Self {
         let ca_key = KeyPair::generate().expect("generate CA key");
@@ -76,13 +89,9 @@ impl TestCa {
     }
 
     fn sign_rsa_public_key_pem(&self, public_key_pem: &str, not_after_unix_secs: i64) -> String {
-        let rsa_pub =
-            PublicKey::from_pkcs1_pem(public_key_pem).expect("decode PKCS#1 RSA public key");
-        let pkcs1_der = rsa_pub
-            .to_pkcs1_der()
-            .expect("encode PKCS#1 DER")
-            .as_bytes()
-            .to_vec();
+        let raw_der = decode_pkcs1_public_pem(public_key_pem);
+        let rsa_pub = RsaPublicKey::from_der(&raw_der).expect("decode PKCS#1 RSA public key");
+        let pkcs1_der = rsa_pub.as_ref().to_vec();
         let adapter = RsaPublicKeyAdapter(pkcs1_der);
         let issuer = Issuer::new(
             self.ca_params.clone(),
@@ -186,15 +195,23 @@ async fn issued_key_pkcs1_pem_roundtrip_and_redaction() {
     assert!(!pub_pem.contains('\r'));
     assert!(!pub_pem.contains("BEGIN CERTIFICATE"));
 
-    let decoded_pub = PublicKey::from_pkcs1_pem(pub_pem).expect("decode PKCS#1 public key");
-    assert_eq!(decoded_pub.size() * 8, 2048);
+    let decoded_pub = RsaPublicKey::from_der(&decode_pkcs1_public_pem(pub_pem))
+        .expect("decode PKCS#1 public key");
+    assert_eq!(decoded_pub.modulus_len() * 8, 2048);
 
-    let priv_str = std::str::from_utf8(keypair.private_key_pem()).expect("utf8 priv pem");
+    let PrivateKeyDer::Pkcs8(priv_der) =
+        vertebra_core::tls::parse_pem_private_key(keypair.private_key_pem())
+            .expect("decode private key PEM")
+            .expect("private key present")
+    else {
+        panic!("expected PKCS#8 private key");
+    };
     let decoded_priv =
-        rsa::PrivateKey::from_pkcs1_pem(priv_str).expect("decode PKCS#1 private key");
-    assert_eq!(PublicKey::from(&decoded_priv), decoded_pub);
+        RsaKeyPair::from_pkcs8(priv_der.secret_pkcs8_der()).expect("decode PKCS#8 private key");
+    assert_eq!(decoded_priv.public_key().as_ref(), decoded_pub.as_ref());
 
     let dbg = format!("{keypair:?}");
+    assert!(!dbg.contains("BEGIN PRIVATE KEY"));
     assert!(!dbg.contains("BEGIN RSA PRIVATE KEY"));
     assert!(dbg.contains("<redacted>"));
 }
@@ -1447,23 +1464,18 @@ async fn cloudsql_mtls_and_alloydb_end_to_end_dial_keepalive_and_token_expiry_gu
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(ca.ca_pem.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(ca.ca_pem.as_bytes()).unwrap();
     roots.add_parsable_certificates(ca_certs);
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .unwrap();
     let srv_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(csql_srv_cert.pem().as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
+        vertebra_core::tls::parse_pem_certs(csql_srv_cert.pem().as_bytes()).unwrap();
+    let srv_key: PrivateKeyDer<'static> =
+        vertebra_core::tls::parse_pem_private_key(csql_srv_key.serialize_pem().as_bytes())
+            .unwrap()
             .unwrap();
-    let srv_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(
-        &mut std::io::BufReader::new(csql_srv_key.serialize_pem().as_bytes()),
-    )
-    .unwrap()
-    .unwrap();
     let srv_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -1555,16 +1567,12 @@ async fn cloudsql_mtls_and_alloydb_end_to_end_dial_keepalive_and_token_expiry_gu
         .push(DnType::CommonName, "alloydb-srv");
     let alloy_srv_key = KeyPair::generate().unwrap();
     let alloy_srv_cert = alloy_srv_params.signed_by(&alloy_srv_key, &issuer).unwrap();
-    let alloy_srv_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(
-        &mut std::io::BufReader::new(alloy_srv_cert.pem().as_bytes()),
-    )
-    .collect::<Result<Vec<_>, _>>()
-    .unwrap();
-    let alloy_srv_pk: PrivateKeyDer<'static> = rustls_pemfile::private_key(
-        &mut std::io::BufReader::new(alloy_srv_key.serialize_pem().as_bytes()),
-    )
-    .unwrap()
-    .unwrap();
+    let alloy_srv_certs: Vec<CertificateDer<'static>> =
+        vertebra_core::tls::parse_pem_certs(alloy_srv_cert.pem().as_bytes()).unwrap();
+    let alloy_srv_pk: PrivateKeyDer<'static> =
+        vertebra_core::tls::parse_pem_private_key(alloy_srv_key.serialize_pem().as_bytes())
+            .unwrap()
+            .unwrap();
     let alloy_srv_cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -1869,24 +1877,18 @@ async fn alloydb_metadata_exchange_error_surfaces_structured_code_and_diagnostic
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(ca.ca_pem.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(ca.ca_pem.as_bytes()).unwrap();
     roots.add_parsable_certificates(ca_certs);
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .unwrap();
-    let srv_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(
-        &mut std::io::BufReader::new(alloy_srv_cert.pem().as_bytes()),
-    )
-    .collect::<Result<Vec<_>, _>>()
-    .unwrap();
-    let srv_pk: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-        alloy_srv_key.serialize_pem().as_bytes(),
-    ))
-    .unwrap()
-    .unwrap();
+    let srv_certs: Vec<CertificateDer<'static>> =
+        vertebra_core::tls::parse_pem_certs(alloy_srv_cert.pem().as_bytes()).unwrap();
+    let srv_pk: PrivateKeyDer<'static> =
+        vertebra_core::tls::parse_pem_private_key(alloy_srv_key.serialize_pem().as_bytes())
+            .unwrap()
+            .unwrap();
     let srv_cfg = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

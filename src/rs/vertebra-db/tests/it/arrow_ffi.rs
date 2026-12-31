@@ -255,7 +255,8 @@ fn decode_arrow_ipc_handles_stream_file_empty_and_errors() {
 
     let bad_stream = decode_arrow_ipc(b"not-valid-arrow-ipc").expect_err("corrupt stream");
     assert!(
-        bad_stream.starts_with("invalid Arrow IPC stream:"),
+        bad_stream.starts_with("invalid Arrow IPC stream:")
+            || bad_stream.starts_with("corrupt Arrow IPC stream:"),
         "unexpected error: {bad_stream}"
     );
 

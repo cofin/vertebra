@@ -630,16 +630,16 @@ class SybaseDialectBase(SybaseReflectionMixin):
 
 
 class SyncSybaseDialect(SybaseDialectBase, SyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 synchronous dialect for SAP ASE / Sybase (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for SAP ASE / Sybase (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
 
 
 class AsyncSybaseDialect(SybaseDialectBase, AsyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for SAP ASE / Sybase (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for SAP ASE / Sybase (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
 

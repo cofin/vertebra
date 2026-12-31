@@ -11,7 +11,7 @@ use rustc_hash::FxBuildHasher;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
-use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
+use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery, TryStreamDelivery};
 use vertebra_core::sse_control::{decode_attach_request, decode_topic_op};
 use vertebra_core::transport::push_compact_pair;
 
@@ -153,7 +153,8 @@ impl ResponseStreamRegistry {
                                 SSE_DEFAULT_HEADERS.iter().zip(missing)
                             {
                                 if is_missing {
-                                    push_compact_pair(&mut buf, name, value);
+                                    let wrote = push_compact_pair(&mut buf, name, value);
+                                    debug_assert!(wrote);
                                 }
                             }
                             Bytes::from(buf)
@@ -279,6 +280,73 @@ impl ResponseStreamRegistry {
             StreamDelivery::Accepted
         } else {
             StreamDelivery::Closed
+        }
+    }
+
+    /// Non-blocking stream frame delivery safe to invoke while attached to Python.
+    ///
+    /// Returns [`TryStreamDelivery::WouldBlock`] with the original frame when the bounded
+    /// stream channel cannot immediately accept the frame's body and/or trailers.
+    pub fn try_deliver(
+        &self,
+        frame: ResponseStreamFrame,
+        complete: impl FnOnce(u64, PendingResponse) -> bool,
+    ) -> TryStreamDelivery {
+        if frame.is_sse_publish() || frame.is_sse_attach() {
+            return match self.route_hub(frame, complete) {
+                StreamDelivery::Accepted => TryStreamDelivery::Accepted,
+                StreamDelivery::Closed => TryStreamDelivery::Closed,
+            };
+        }
+        if frame.is_first() {
+            return match self.route_first(frame, complete) {
+                StreamDelivery::Accepted => TryStreamDelivery::Accepted,
+                StreamDelivery::Closed => TryStreamDelivery::Closed,
+            };
+        }
+        let Some(sender) = self.take_sender(&frame) else {
+            return TryStreamDelivery::Closed;
+        };
+        if sender.sender.is_closed() {
+            self.remove_closed(frame.request_id);
+            return TryStreamDelivery::Closed;
+        }
+        if frame.is_error() {
+            return TryStreamDelivery::Accepted;
+        }
+        let has_body = !frame.body.is_empty();
+        let has_trailers = frame.has_trailers();
+        let needed = usize::from(has_body) + usize::from(has_trailers);
+        if needed == 0 {
+            return match self.finish(frame.request_id, frame.is_terminal(), true) {
+                StreamDelivery::Accepted => TryStreamDelivery::Accepted,
+                StreamDelivery::Closed => TryStreamDelivery::Closed,
+            };
+        }
+        let mut permits = match sender.sender.try_reserve_many(needed) {
+            Ok(permits) => permits,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return TryStreamDelivery::WouldBlock(frame);
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                self.remove_closed(frame.request_id);
+                return TryStreamDelivery::Closed;
+            }
+        };
+        let trailers = has_trailers.then(|| Self::trailers(&frame));
+        let terminal = frame.is_terminal();
+        let request_id = frame.request_id;
+        if has_body && let Some(permit) = permits.next() {
+            permit.send(Ok(Frame::data(frame.body)));
+        }
+        if let Some(trailers) = trailers
+            && let Some(permit) = permits.next()
+        {
+            permit.send(Ok(Frame::trailers(trailers)));
+        }
+        match self.finish(request_id, terminal, true) {
+            StreamDelivery::Accepted => TryStreamDelivery::Accepted,
+            StreamDelivery::Closed => TryStreamDelivery::Closed,
         }
     }
 

@@ -29,8 +29,7 @@ responses are buffered. Use finite streams so the client can return a
 `TestResponse` and `iter_sse()` can read the events.
 
 ```python
-from vertebra import FromCookie, Vertebra, get, post
-from vertebra._vertebra import Response
+from vertebra import FromCookie, Response, Vertebra, get, post
 from vertebra.testing import SyncTestClient
 
 

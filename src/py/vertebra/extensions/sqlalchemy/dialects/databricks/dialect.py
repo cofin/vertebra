@@ -602,18 +602,18 @@ class DatabricksDialectMixin(DatabricksReflectionMixin):
 
 
 class SyncDatabricksDialect(DatabricksDialectMixin, SyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Databricks SQL (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Databricks SQL (+vertebra)."""
 
     name = "databricks"
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
 
 
 class AsyncDatabricksDialect(DatabricksDialectMixin, AsyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Databricks SQL (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Databricks SQL (+vertebra_async)."""
 
     name = "databricks"
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
 

@@ -61,7 +61,7 @@ async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.Monke
         "cursor",
         lambda self, *args, **kwargs: _NoAenterCursorProxy(orig_cursor(self, *args, **kwargs)),
     )
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
+    engine = create_async_engine("sqlite+vertebra_async:///:memory:")
     try:
         async with engine.connect() as conn:
             row = (await conn.execute(text("SELECT 1"))).one()
@@ -72,7 +72,7 @@ async def test_async_adapter_never_calls_cursor_aenter(monkeypatch: pytest.Monke
 
 async def test_async_adapter_transaction_opens_on_first_statement() -> None:
     """Driver reports in_transaction after the first statement and rollback discards uncommitted rows."""
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
+    engine = create_async_engine("sqlite+vertebra_async:///:memory:")
     try:
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE tx_items (id INTEGER)"))
@@ -92,7 +92,7 @@ async def test_async_adapter_transaction_opens_on_first_statement() -> None:
 async def test_async_adapter_autocommit_isolation_level_opens_no_transaction(tmp_path: "Path") -> None:
     """Autocommit mode leaves driver.in_transaction False and exposes writes immediately."""
     db_path = tmp_path / "autocommit.db"
-    url = f"sqlite+vtb_async:///{db_path}"
+    url = f"sqlite+vertebra_async:///{db_path}"
     engine_a = create_async_engine(url, connect_args={"autocommit": True})
     engine_b = create_async_engine(url)
     try:
@@ -287,7 +287,7 @@ async def test_async_adapter_async_creator_fn_and_error_hierarchy() -> None:
     finally:
         await greenlet_spawn(adapted.close)
 
-    async_engine = create_async_engine("sqlite+vtb_async:///:memory:", async_creator=_make_conn)
+    async_engine = create_async_engine("sqlite+vertebra_async:///:memory:", async_creator=_make_conn)
     try:
         async with async_engine.connect() as conn:
             res = await conn.exec_driver_sql("SELECT 41")
@@ -327,7 +327,7 @@ async def test_asyncio_adapter_receives_native_async_cursor() -> None:
 async def test_async_cursor_indexed_buffer_fetch_semantics(case: str) -> None:
     """Verify indexed list buffer semantics across live SQLite and fake async cursors."""
     if case == "sqlite_buffer":
-        engine = create_async_engine("sqlite+vtb_async:///:memory:")
+        engine = create_async_engine("sqlite+vertebra_async:///:memory:")
         try:
             async with engine.connect() as conn:
                 raw_conn = await conn.get_raw_connection()

@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
@@ -485,6 +485,31 @@ impl BigQueryCursorCore {
     }
 }
 
+struct BorrowedBusyGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> BorrowedBusyGuard<'a> {
+    fn try_enter(py: Python<'_>, flag: &'a AtomicBool) -> PyResult<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(cursor_interface_err(
+                py,
+                "BigQuery cursor already has an operation in flight",
+            ));
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for BorrowedBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Synchronous PEP 249 cursor backed by a Google Cloud BigQuery client.
 #[pyclass(
     name = "SyncBigQueryCursor",
@@ -495,7 +520,7 @@ impl BigQueryCursorCore {
 )]
 pub struct SyncBigQueryCursor {
     core: BigQueryCursorCore,
-    execute_lock: Mutex<()>,
+    busy: AtomicBool,
 }
 
 impl SyncBigQueryCursor {
@@ -507,32 +532,31 @@ impl SyncBigQueryCursor {
     ) -> Self {
         Self {
             core: BigQueryCursorCore::new(client, session_id, options, param_encoder),
-            execute_lock: Mutex::new(()),
+            busy: AtomicBool::new(false),
         }
     }
 
-    fn run_and_install<F, Fut>(&self, py: Python<'_>, build_fut: F) -> PyResult<()>
+    fn run_and_install<F, Fut>(
+        &self,
+        py: Python<'_>,
+        _busy: &BorrowedBusyGuard<'_>,
+        build_fut: F,
+    ) -> PyResult<()>
     where
         F: FnOnce(Option<String>) -> Fut + Send,
         Fut: std::future::Future<Output = Result<BigQueryCursorOutcome, BigQueryError>> + Send,
     {
-        let execute_lock = &self.execute_lock;
         let state_lock = self.core.state_arc();
-        py.detach(move || {
-            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let session_id = lock_state(state_lock).session_id.clone();
-            let outcome = block_on_db(build_fut(session_id));
-            Python::attach(|py| {
-                let mut state = lock_state(state_lock);
-                match outcome {
-                    Ok(result) => BigQueryCursorCore::install_outcome(py, &mut state, result),
-                    Err(err) => {
-                        state.clear_result();
-                        Err(bigquery_error_to_py(py, err))
-                    }
-                }
-            })
-        })
+        let session_id = lock_state(state_lock).session_id.clone();
+        let outcome = py.detach(move || block_on_db(build_fut(session_id)));
+        let mut state = lock_state(state_lock);
+        match outcome {
+            Ok(result) => BigQueryCursorCore::install_outcome(py, &mut state, result),
+            Err(err) => {
+                state.clear_result();
+                Err(bigquery_error_to_py(py, err))
+            }
+        }
     }
 }
 
@@ -550,10 +574,11 @@ impl_sync_buffered_cursor_methods!(SyncBigQueryCursor, state = |slf| &slf.core.s
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
+        let busy = BorrowedBusyGuard::try_enter(py, &this.busy)?;
         this.core.state().ensure_open(py)?;
         let (client, options, resolved_sql, encoded_params) =
             this.core.prepare_execute(py, sql, params)?;
-        this.run_and_install(py, move |session_id| {
+        this.run_and_install(py, &busy, move |session_id| {
             run_execute_job(client, options, session_id, resolved_sql, encoded_params)
         })?;
         Ok(slf.clone())
@@ -566,10 +591,11 @@ impl_sync_buffered_cursor_methods!(SyncBigQueryCursor, state = |slf| &slf.core.s
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
+        let busy = BorrowedBusyGuard::try_enter(py, &this.busy)?;
         this.core.state().ensure_open(py)?;
         let (client, options, statements) =
             this.core.prepare_executemany(py, sql, seq_of_params)?;
-        this.run_and_install(py, move |session_id| {
+        this.run_and_install(py, &busy, move |session_id| {
             run_executemany_jobs(client, options, session_id, statements)
         })?;
         Ok(slf.clone())

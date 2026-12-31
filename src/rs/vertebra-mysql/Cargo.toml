@@ -25,14 +25,13 @@ mysql_async = { version = "=0.37.1", default-features = false, features = ["defa
 pyo3 = { workspace = true }
 rsa = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "pyo3", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "dialer", "pyo3", "rustls-provider"] }
 
 [build-dependencies]

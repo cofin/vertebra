@@ -129,8 +129,9 @@ _LIFECYCLE_MODULE = """\
 import os
 from pathlib import Path
 
-from vertebra import NextHandler, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request, Response
+from vertebra.framework.middleware import NextHandler
 
 MARKERS = Path(os.environ["LIFECYCLE_MARKER_DIR"])
 
@@ -296,7 +297,7 @@ def test_vertebra_server_logging_json_format_emits_json_rust_lines(
 _HUB_FIXTURE_MODULE = """
 from vertebra._vertebra import TopicSubscription, sse_drain_detached, sse_open_topic, sse_publish
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
-from vertebra.agent.core.sse_hub import scoped_topic
+from vertebra.framework.realtime.streams import scoped_topic
 from vertebra.framework import Vertebra
 
 app = Vertebra()
@@ -996,6 +997,7 @@ import asyncio
 import json
 import anyio
 
+from vertebra._vertebra import RSGIProtocolClosed
 from vertebra.framework import Vertebra
 
 STATE = {"disconnect_cancelled": False}
@@ -1005,7 +1007,7 @@ class _RsgiApp:
     async def __rsgi__(self, scope, proto):
         path = scope.path
         if path == "/state":
-            proto.response_bytes(200, [(b"content-type", b"application/json")], json.dumps(STATE).encode())
+            proto.write_bytes(200, [(b"content-type", b"application/json")], json.dumps(STATE).encode())
             return
         if path == "/primitives":
             seen_task = asyncio.current_task() is not None
@@ -1024,21 +1026,21 @@ class _RsgiApp:
                 task.uncancel()
                 self_cancel_ok = True
             payload = json.dumps({"task": seen_task, "child": child.result(), "cancel": self_cancel_ok}).encode()
-            proto.response_bytes(200, [(b"content-type", b"application/json")], payload)
+            proto.write_bytes(200, [(b"content-type", b"application/json")], payload)
             return
         if path == "/disconnect":
-            trx = proto.response_stream(200, [(b"content-type", b"text/plain")])
+            writer = proto.writer(200, [(b"content-type", b"text/plain")])
             try:
-                await trx.send_bytes(b"first-chunk\\n")
+                await writer.write_bytes(b"first-chunk\\n")
                 while True:
                     await asyncio.sleep(0.05)
-                    await trx.send_bytes(b"tick\\n")
-            except (ConnectionResetError, OSError):
+                    await writer.write_bytes(b"tick\\n")
+            except (RSGIProtocolClosed, ConnectionResetError, OSError):
                 pass
             finally:
                 STATE["disconnect_cancelled"] = True
             return
-        proto.response_bytes(404, [], b"not found")
+        proto.write_bytes(404, [], b"not found")
 
 
 app = Vertebra()

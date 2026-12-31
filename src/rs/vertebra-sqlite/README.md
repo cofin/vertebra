@@ -30,7 +30,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 - GIL-free synchronous (`SyncSQLiteDriver`) and asynchronous (`AsyncSQLiteDriver`) drivers with a dedicated writer and configurable concurrent WAL reader pool (`wal_mode=True`, `max_readers`).
 - Positional (`?`) and named (`:name`) parameter binding, batched `driver.pipeline()` execution, and online `backup_to` / `restore_from` without blocking readers.
 - Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker with cross-process Arrow page streaming.
-- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`sqlite+vertebra://`, `sqlite+vertebra_async://`, and `+vtb`/`+vtb_async` aliases), and SQLSpec configs (`SQLiteSyncConfig`, `SQLiteAsyncConfig`).
+- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`sqlite+vertebra://` and `sqlite+vertebra_async://`), and SQLSpec configs (`SQLiteSyncConfig`, `SQLiteAsyncConfig`).
 
 ## Quickstart
 
@@ -102,7 +102,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Sync (`sqlite+vertebra://` or `sqlite+vtb://`):
+Sync (`sqlite+vertebra://`):
 
 ```python
 from sqlalchemy import create_engine, text
@@ -113,7 +113,7 @@ with engine.connect() as conn:
 engine.dispose()
 ```
 
-Async (`sqlite+vertebra_async://` or `sqlite+vtb_async://`):
+Async (`sqlite+vertebra_async://`):
 
 ```python
 import asyncio

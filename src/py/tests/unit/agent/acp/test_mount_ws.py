@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 import vertebra.agent.acp.routes as acp_routes_mod
-from vertebra import Vertebra, WebSocketDisconnect
+from vertebra import Vertebra
 from vertebra.agent.acp.connection import InMemoryACPTransport, create_memory_acp_pair
 from vertebra.agent.acp.models import (
     ACP_RESOURCE_NOT_FOUND,
@@ -32,6 +32,7 @@ from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.agent.runtime import AgentRuntime, ModelDelta
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.cache import AsyncCacheStore
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.security.websocket import (
     MemoryWebSocketConnectTokenStore,
     WebSocketConnectTokenService,

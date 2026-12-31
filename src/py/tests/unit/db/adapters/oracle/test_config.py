@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import hmac as std_hmac
+import io
 import socket
+import zipfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -610,3 +612,26 @@ def test_oracle_config_decrypts_3des_pkcs12_seps_wallet(
     err_msg = str(exc_info.value)
     assert "failed to decrypt Oracle SEPS wallet" not in err_msg
     assert "does not contain credentials matching" not in err_msg
+
+
+def test_oracle_wallet_from_zip_bytes_enforces_entry_and_size_caps() -> None:
+    """OracleWallet.from_zip_bytes rejects excessive entry counts, per-entry sizes, and total uncompressed size."""
+    too_many_buf = io.BytesIO()
+    with zipfile.ZipFile(too_many_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx in range(65):
+            zf.writestr(f"file_{idx}.txt", b"x")
+    with pytest.raises(ImproperConfigurationError, match="maximum entry count"):
+        OracleWallet.from_zip_bytes(too_many_buf.getvalue())
+
+    oversized_entry_buf = io.BytesIO()
+    with zipfile.ZipFile(oversized_entry_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("tnsnames.ora", b"A" * (1_048_576 + 1))
+    with pytest.raises(ImproperConfigurationError, match="maximum uncompressed size"):
+        OracleWallet.from_zip_bytes(oversized_entry_buf.getvalue())
+
+    oversized_total_buf = io.BytesIO()
+    with zipfile.ZipFile(oversized_total_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx in range(5):
+            zf.writestr(f"part_{idx}.pem", b"B" * 1_000_000)
+    with pytest.raises(ImproperConfigurationError, match="maximum total uncompressed size"):
+        OracleWallet.from_zip_bytes(oversized_total_buf.getvalue())

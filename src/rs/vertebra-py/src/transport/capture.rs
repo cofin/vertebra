@@ -79,7 +79,7 @@ fn headers(raw: &[u8]) -> Headers {
 }
 
 /// Intercept native response submissions on all worker threads until context exit.
-#[pyclass(module = "vertebra._vertebra", frozen, immutable_type)]
+#[pyclass(module = "vertebra._vertebra._testing", frozen, immutable_type)]
 #[derive(Default)]
 pub struct TestResponseSink {
     buffer: Sink,

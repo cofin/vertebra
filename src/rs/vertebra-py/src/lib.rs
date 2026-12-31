@@ -93,7 +93,11 @@ pub use queue_ring::SharedQueue;
 pub use request::{Request, RequestBatch, RequestBatchIterator, parse_multipart_body};
 pub use response::Response;
 pub use router::{PyRouteMatchResult, PyRouter, normalize_request_path_py};
-pub use rsgi::{RsgiHttpProtocol, RsgiScope, RsgiTransport, drive_rsgi_batch};
+pub use rsgi::{
+    RSGIProtocolClosed, RSGIProtocolError, RSGIReadError, RsgiHttpProtocol, RsgiHttpReader,
+    RsgiHttpWriter, RsgiScope, RsgiSyncHttpProtocol, RsgiSyncHttpReader, RsgiSyncHttpWriter,
+    drive_rsgi_batch, drive_rsgi_sync_batch,
+};
 pub use telemetry::{
     JWTGuard, LogSink, RateLimiter, format_traceparent, parse_traceparent, sanitize_sql,
 };
@@ -154,7 +158,6 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<headers::Headers>()?;
     m.add_class::<headers::HeadersIterator>()?;
     m.add_class::<response::Response>()?;
-    m.add_class::<transport::TestResponseSink>()?;
     m.add_class::<response::RawJsonResponse>()?;
     m.add_class::<response::RawMsgPackResponse>()?;
     m.add_class::<request::RequestBatch>()?;
@@ -173,11 +176,25 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<wsgi::WsgiFileWrapper>()?;
     m.add_class::<wsgi::WsgiStartResponse>()?;
     m.add_class::<wsgi::runner::mount::WsgiMountCapture>()?;
+    m.add(
+        "RSGIProtocolError",
+        m.py().get_type::<rsgi::RSGIProtocolError>(),
+    )?;
+    m.add(
+        "RSGIProtocolClosed",
+        m.py().get_type::<rsgi::RSGIProtocolClosed>(),
+    )?;
+    m.add("RSGIReadError", m.py().get_type::<rsgi::RSGIReadError>())?;
     m.add_class::<rsgi::RsgiScope>()?;
     m.add_class::<rsgi::RsgiHttpProtocol>()?;
-    m.add_class::<rsgi::RsgiTransport>()?;
+    m.add_class::<rsgi::RsgiHttpReader>()?;
+    m.add_class::<rsgi::RsgiHttpWriter>()?;
+    m.add_class::<rsgi::RsgiSyncHttpProtocol>()?;
+    m.add_class::<rsgi::RsgiSyncHttpReader>()?;
+    m.add_class::<rsgi::RsgiSyncHttpWriter>()?;
     m.add_class::<rsgi::mount::RsgiMountProtocol>()?;
-    m.add_class::<rsgi::mount::RsgiMountTransport>()?;
+    m.add_class::<rsgi::mount::RsgiMountReader>()?;
+    m.add_class::<rsgi::mount::RsgiMountWriter>()?;
     m.add_class::<telemetry::LogSink>()?;
     m.add_class::<telemetry::JWTGuard>()?;
     m.add_class::<telemetry::RateLimiter>()?;
@@ -238,6 +255,7 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(asgi::drive_native_batch, m)?)?;
     m.add_function(wrap_pyfunction!(asgi::active_request_tasks, m)?)?;
     m.add_function(wrap_pyfunction!(rsgi::drive_rsgi_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(rsgi::drive_rsgi_sync_batch, m)?)?;
 
     // Telemetry helpers
     m.add_function(wrap_pyfunction!(telemetry::parse_traceparent, m)?)?;
@@ -279,15 +297,46 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vector::register_vector_bindings(m)?;
     text::register(m)?;
     webtransport::register(m)?;
+    register_testing_submodule(m)?;
 
     Ok(())
+}
+
+fn register_testing_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let testing = PyModule::new(py, "vertebra._vertebra._testing")?;
+    testing.setattr(
+        "__doc__",
+        "Internal native test and benchmark helpers for vertebra._vertebra.",
+    )?;
+    testing.add_class::<transport::TestResponseSink>()?;
+    sse::register_testing(&testing)?;
+    webtransport::register_testing(&testing)?;
+    // Attach via setattr rather than add_submodule so `_testing` stays out of `__all__`.
+    m.setattr("_testing", &testing)?;
+    m.setattr("__path__", pyo3::types::PyList::empty(py))?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item("vertebra._vertebra._testing", &testing)?;
+    Ok(())
+}
+
+/// Return whether the compiled `vertebra._vertebra` extension is importable.
+///
+/// Without a compiled extension, the `vertebra/_vertebra/` stub directory imports as an empty
+/// namespace package with no `__file__`, so a successful import alone proves nothing.
+#[cfg(test)]
+fn native_core_is_built(py: Python<'_>) -> bool {
+    py.import("vertebra._vertebra")
+        .and_then(|core| core.getattr("__file__"))
+        .is_ok_and(|file| !file.is_none())
 }
 
 #[cfg(test)]
 pub(crate) fn ensure_embedded_vertebra_module(py: Python<'_>) {
     static EMBEDDED_INIT: pyo3::sync::PyOnceLock<()> = pyo3::sync::PyOnceLock::new();
     let _ = EMBEDDED_INIT.get_or_init(py, || {
-        if py.import("vertebra._vertebra").is_ok() {
+        if native_core_is_built(py) {
             return;
         }
         let sys_modules = py

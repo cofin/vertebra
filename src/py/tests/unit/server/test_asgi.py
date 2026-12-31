@@ -31,6 +31,8 @@ from vertebra._vertebra import (
     RequestTask,
     Response,
     RsgiMountProtocol,
+    RSGIProtocolClosed,
+    RSGIProtocolError,
     ValueAwaitable,
     WsgiFileWrapper,
     WsgiMountCapture,
@@ -1866,31 +1868,39 @@ async def test_rsgi_unary_and_file_range(tmp_path: Path) -> None:
     path = tmp_path / "file"
     path.write_bytes(b"abc")
     proto = RsgiMountProtocol(b"input")
-    assert await proto() == b"input"
-    assert [chunk async for chunk in proto] == [b"input"]
-    proto.response_empty(204, [])
-    proto.response_str(200, [], "string")
-    proto.response_bytes(200, [], b"bytes")
-    proto.response_file(200, [], str(path))
-    with pytest.raises(ValueError, match="less than"):
-        proto.response_file_range(206, [], str(path), 1, 1)
-    proto.response_file_range(206, [], str(path), 1, 3)
+    assert await proto.read() == b"input"
+    with pytest.raises(RSGIProtocolError):
+        await proto.read()
+    proto.write(204, [])
+    proto.write_str(200, [], "string")
+    proto.write_bytes(200, [], b"bytes")
     proto.signal_exit()
     kind, response = await proto.next_event()
     assert kind == "unary"
-    assert response.status == 206
-    assert response.body == b"bc"
+    assert response.status == 204
+    assert response.body == b""
+
+    range_proto = RsgiMountProtocol(b"input")
+    assert [chunk async for chunk in range_proto.reader()] == [b"input"]
+    with pytest.raises(ValueError, match="less than"):
+        range_proto.write_file_range(206, [], str(path), 1, 1)
+    range_proto.write_file_range(206, [], str(path), 1, 3)
+    range_proto.signal_exit()
+    kind, range_resp = await range_proto.next_event()
+    assert kind == "unary"
+    assert range_resp.status == 206
+    assert range_resp.body == b"bc"
 
 
 async def test_rsgi_stream_order_and_disconnect() -> None:
     proto = RsgiMountProtocol(b"", capacity=1)
-    disconnected = asyncio.ensure_future(proto.client_disconnect())
-    transport = proto.response_stream(202, [("x-test", "yes")])
+    disconnected = asyncio.ensure_future(proto.watch())
+    writer = proto.writer(202, [("x-test", "yes")])
     kind, response = await proto.next_event()
     assert kind == "stream"
     assert response.status == 202
-    await transport.send_bytes(b"first")
-    second = asyncio.ensure_future(transport.send_str("second"))
+    await writer.write_bytes(b"first")
+    second = asyncio.ensure_future(writer.write_str("second"))
     assert not second.done()
     assert await proto.next_event() == ("chunk", b"first")
     await second
@@ -1899,10 +1909,10 @@ async def test_rsgi_stream_order_and_disconnect() -> None:
     assert await proto.next_event() == ("chunk", b"second")
     assert await proto.next_event() == ("error", error)
     assert not disconnected.done()
-    await transport.aclose()
+    await writer.aclose()
     await disconnected
-    with pytest.raises(ConnectionResetError):
-        await transport.send_str("late")
+    with pytest.raises(RSGIProtocolClosed):
+        await writer.write_str("late")
 
 
 async def test_wsgi_empty_yield_can_precede_start_response() -> None:
@@ -1927,10 +1937,10 @@ async def test_rsgi_cancelled_head_waiter_does_not_consume_response(streaming: b
     pending = asyncio.ensure_future(protocol.next_event())
     await asyncio.sleep(0)
     if streaming:
-        transport = protocol.response_stream(200, [])
-        await transport.send_bytes(b"chunk")
+        writer = protocol.writer(200, [])
+        await writer.write_bytes(b"chunk")
     else:
-        protocol.response_bytes(200, [], b"body")
+        protocol.write_bytes(200, [], b"body")
     protocol.signal_exit()
     assert pending.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1960,8 +1970,8 @@ async def test_rsgi_exit_error_releases_traceback(streaming: bool) -> None:
         marker = Token()
         protocol = RsgiMountProtocol(b"")
         if streaming:
-            transport = protocol.response_stream(200, [])
-            assert transport is not None
+            writer = protocol.writer(200, [])
+            assert writer is not None
             await protocol.next_event()
         try:
             raise_error()

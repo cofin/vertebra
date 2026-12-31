@@ -5,7 +5,7 @@ import base64
 import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard
 
 import msgspec
 
@@ -59,7 +59,19 @@ class JWTAuthGuard:
         require_jti: bool = False,
     ) -> None:
         """Initialize the HMAC JWT guard with secret bytes, clock leeway, and optional issuer, audience, or revocation."""
-        secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        if isinstance(secret, str):
+            if not secret.strip():
+                msg = "JWTAuthGuard secret must be a non-blank string or bytes value"
+                raise ValueError(msg)
+            secret_bytes = secret.encode("utf-8")
+        else:
+            secret_bytes = bytes(secret)
+            if not secret_bytes.strip():
+                msg = "JWTAuthGuard secret must be a non-blank string or bytes value"
+                raise ValueError(msg)
+        if len(secret_bytes) < _MIN_HMAC_SECRET_BYTES:
+            msg = f"JWTAuthGuard secret must be at least {_MIN_HMAC_SECRET_BYTES} bytes"
+            raise ValueError(msg)
         self._guard = _vertebra.JWTGuard(secret_bytes, int(leeway_secs))
         self._issuer = issuer
         self._audience = audience
@@ -249,10 +261,14 @@ class JWKSVerifier:
             msg = "JWKSConfig.max_lifetime_seconds must be positive when set"
             raise ValueError(msg)
         self._jwt_mod = ensure_module("jwt", install_package="pyjwt[crypto]")
-        allowed_algs = tuple(alg for alg in config.algorithms if alg.strip().lower() != "none")
-        if not allowed_algs:
-            msg = "JWKSConfig.algorithms must include at least one non-'none' algorithm"
+        if not config.algorithms:
+            msg = "JWKSConfig.algorithms must include at least one asymmetric signing algorithm"
             raise ValueError(msg)
+        disallowed_algs = [alg for alg in config.algorithms if alg not in _ASYMMETRIC_ALGORITHMS]
+        if disallowed_algs:
+            msg = f"JWKSConfig.algorithms only permits asymmetric algorithms, got disallowed: {disallowed_algs!r}"
+            raise ValueError(msg)
+        allowed_algs = tuple(dict.fromkeys(config.algorithms))
         self._config = config
         self._algorithms = allowed_algs
         self._async_client = async_client
@@ -465,11 +481,13 @@ class JWKSVerifier:
         self._last_refresh_attempt = now
         client = self._async_client
         if client is None:
+            policy: Literal["public", "private"] = "private" if self._config.allow_loopback_http else "public"
             client = AsyncHttpClient(
                 timeout_s=self._config.request_timeout_seconds,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self._config.max_jwks_bytes,
+                address_policy=policy,
             )
             self._async_client = client
         try:
@@ -484,11 +502,13 @@ class JWKSVerifier:
         self._last_refresh_attempt = now
         client = self._sync_client
         if client is None:
+            policy: Literal["public", "private"] = "private" if self._config.allow_loopback_http else "public"
             client = SyncHttpClient(
                 timeout_s=self._config.request_timeout_seconds,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self._config.max_jwks_bytes,
+                address_policy=policy,
             )
             self._sync_client = client
         try:
@@ -540,8 +560,10 @@ class JWKSVerifier:
         expected_issuer = issuer if issuer is not None else self._config.issuer
         expected_audience = audience if audience is not None else self._config.audience
         required_claims: list[str] = []
+        if self._config.require_exp or self._config.max_lifetime_seconds is not None:
+            required_claims.append("exp")
         if self._config.max_lifetime_seconds is not None:
-            required_claims.extend(("exp", "iat"))
+            required_claims.append("iat")
         options: dict[str, Any] = {
             "verify_signature": True,
             "verify_exp": True,
@@ -583,6 +605,12 @@ class JWKSVerifier:
                 msg = "JWT verification failed: missing required subject claim"
                 raise ValueError(msg)
         return principal_from_claims(claims)
+
+
+_MIN_HMAC_SECRET_BYTES: Final[int] = 32
+_ASYMMETRIC_ALGORITHMS: Final[frozenset[str]] = frozenset(
+    {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
+)
 
 
 def _extract_bearer_token(header_value: object, *, scheme: str = "bearer") -> str | None:

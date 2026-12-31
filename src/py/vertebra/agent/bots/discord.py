@@ -6,6 +6,7 @@ import logging
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, unquote
@@ -54,6 +55,7 @@ _DISCORD_BUTTON_STYLES: dict[str, int] = {
 _DISCORD_THREAD_CHANNEL_TYPES: frozenset[int] = frozenset({10, 11, 12})
 _MODAL_TRIGGER_PREFIX = "vtb:workflow:modal:"
 _MAX_INTERRUPT_CACHE = 512
+_MAX_SEEN_EVENT_IDS = 4096
 
 
 class DiscordBotConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -213,6 +215,8 @@ class DiscordBotAdapter:
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._interrupt_cache: dict[tuple[str, str], tuple[str, str, tuple[tuple[str, str, bool], ...]]] = {}
         self._interrupt_cache_lock = threading.Lock()
+        self._seen_events: OrderedDict[str, float] = OrderedDict()
+        self._seen_events_lock = threading.Lock()
         self._client_lock = threading.Lock()
         if client is None:
             owned = AsyncHttpClient(follow_redirects=False, timeout_s=config.request_timeout_s)
@@ -312,6 +316,8 @@ class DiscordBotAdapter:
 
         interaction_token = str(payload.get("token") or "")
         interaction_id = str(payload.get("id") or "") or None
+        if interaction_id is not None and self._record_event_id(interaction_id):
+            return json_webhook_response({"ok": True, "duplicate": True}, status_code=200)
         thread_id = _extract_interaction_thread_id(payload, channel_id)
         message_obj = payload.get("message")
         message_id = str(message_obj.get("id") or "") or None if isinstance(message_obj, Mapping) else None
@@ -564,6 +570,24 @@ class DiscordBotAdapter:
         with self._client_lock:
             owned, self._owned_client = self._owned_client, None
         close_http_client(owned)
+
+    def _record_event_id(self, event_id: str) -> bool:
+        now = float(self._clock())
+        ttl = max(self.config.timestamp_tolerance_s, 300.0)
+        expired_cutoff = now - ttl
+        with self._seen_events_lock:
+            while self._seen_events:
+                _, oldest_ts = next(iter(self._seen_events.items()))
+                if oldest_ts < expired_cutoff:
+                    self._seen_events.popitem(last=False)
+                else:
+                    break
+            if event_id in self._seen_events:
+                return True
+            if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
+                self._seen_events.popitem(last=False)
+            self._seen_events[event_id] = now
+            return False
 
     def _discord_message_payload(self, response: BotResponse) -> dict[str, Any]:
         self._cache_interrupt_metadata(response)

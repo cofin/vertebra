@@ -107,7 +107,7 @@ async def capture_advanced_alchemy_report(
     include_external: bool = True,
     strict_free_threading: bool = False,
 ) -> AdapterBenchmarkReport:
-    """Measure Vertebra ``+vtb``/``+vtb_async`` Advanced Alchemy services against vanilla SQLAlchemy baselines."""
+    """Measure Vertebra ``+vertebra``/``+vertebra_async`` Advanced Alchemy services against vanilla SQLAlchemy baselines."""
     _validate_sampling(iterations, warmup)
     if engine not in _ADVANCED_ALCHEMY_ENGINES:
         msg = f"Unsupported Advanced Alchemy engine: {engine!r}"
@@ -195,8 +195,8 @@ async def capture_advanced_alchemy_report(
             )
         )
 
-    vtb_sync_dialect = "sqlite+vtb" if engine == "sqlite" else "postgresql+vtb"
-    vtb_async_dialect = "sqlite+vtb_async" if engine == "sqlite" else "postgresql+vtb_async"
+    vtb_sync_dialect = "sqlite+vertebra" if engine == "sqlite" else "postgresql+vertebra"
+    vtb_async_dialect = "sqlite+vertebra_async" if engine == "sqlite" else "postgresql+vertebra_async"
     _run_sync_suite(_rewrite_aa_url(engine, dsn, dialect=vtb_sync_dialect), f"vertebra-aa-{engine}-sync")
     await _run_async_suite(_rewrite_aa_url(engine, dsn, dialect=vtb_async_dialect), f"vertebra-aa-{engine}-async")
 

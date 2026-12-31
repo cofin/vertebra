@@ -9,6 +9,7 @@ from urllib.parse import unquote
 
 import msgspec
 
+from vertebra import __version__
 from vertebra.agent.core.schema import ToolSpec
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.server import MCPServer
@@ -893,7 +894,7 @@ def _render_web_package_json(config: AIStudioExportConfig) -> str:
         },
         "dependencies": {
             "@google/genai": "^1.0.0",
-            "@vertebra/client": "^0.13.0",
+            "@vertebra/client": f"^{__version__}",
             "react": "^19.0.0",
             "react-dom": "^19.0.0",
         },

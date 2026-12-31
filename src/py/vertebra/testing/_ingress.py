@@ -24,6 +24,7 @@ import msgspec
 
 from vertebra.framework.app import Vertebra
 from vertebra.framework.realtime.auth import LiveStateTicketMount
+from vertebra.framework.security.websocket import CONNECT_TOKEN_PREFIX, is_valid_connect_token
 from vertebra.server.realtime.sessions import (
     OP_CLOSE,
     OP_FRAME,
@@ -466,8 +467,6 @@ _MAX_SESSION_BYTES = 4096
 _MAX_IP_BYTES = 255
 _MAX_U16 = 65_535
 _REPLY_KINDS = frozenset({REPLY_SEND, REPLY_PUBLISH, REPLY_TOPIC, REPLY_EXPIRY})
-_TICKET_PREFIX = "vertebra.ticket."
-_TICKET = re.compile(r"[A-Za-z0-9_-]{43}")
 _TOPIC = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
 _PROTOCOL_HEADER = "sec-websocket-protocol"
 _FORBIDDEN = 403
@@ -732,16 +731,15 @@ def _parse_offer(values: Sequence[str], protocols: Sequence[str]) -> tuple[str |
     ]
     ticket: str | None = None
     for item in items:
-        if not item.startswith(_TICKET_PREFIX):
+        if not item.startswith(CONNECT_TOKEN_PREFIX):
             continue
-        candidate = item.removeprefix(_TICKET_PREFIX)
-        if invalid or ticket is not None or not _TICKET.fullmatch(candidate):
+        if invalid or ticket is not None or not is_valid_connect_token(item):
             invalid = True
             ticket = None
         else:
-            ticket = candidate
+            ticket = item
     selected = next(
-        (protocol for protocol in protocols if not protocol.startswith(_TICKET_PREFIX) and protocol in items),
+        (protocol for protocol in protocols if not protocol.startswith(CONNECT_TOKEN_PREFIX) and protocol in items),
         None,
     )
     return ticket, invalid, selected

@@ -157,7 +157,7 @@ class AuthorizationSnapshot(msgspec.Struct, frozen=True, kw_only=True):
             )
 
 
-class CredentialRestrictions(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+class CredentialRestrictions(msgspec.Struct, frozen=True, kw_only=True):
     """Upper-bound grant restrictions carried by a credential such as a scoped API key or token."""
 
     scopes: frozenset[str] | None = None

@@ -29,7 +29,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["tls-client"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "pyo3", "rustls-provider"] }
@@ -43,6 +43,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
 
 [lints]
 workspace = true

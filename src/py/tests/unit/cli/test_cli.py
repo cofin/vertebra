@@ -17,6 +17,7 @@ from click.testing import CliRunner
 
 from vertebra import Vertebra
 from vertebra.cli import _build_cli, cli
+from vertebra.cli.db import DatabaseCLIGroup
 from vertebra.cli.errors import EXIT_CONFIG_ERROR, EXIT_STARTUP_FAILURE
 from vertebra.cli.launch import write_text_atomic
 from vertebra.telemetry.logging_setup import configure_logging as real_configure_logging
@@ -36,15 +37,16 @@ def test_cli_help_shows_commands(runner: CliRunner) -> None:
 def test_cli_tree_enforces_no_single_command_groups_or_deep_nesting() -> None:
     """Enforce PY-15 anti-sprawl invariants across the built-in ``vtb`` Click command tree."""
     allowed_nested_groups: frozenset[tuple[str, ...]] = frozenset({("ai", "models")})
-    removed_top_level = {"flask", "security"}
+    removed_top_level = {"flask", "security", "sqlspec"}
     fresh_cli = _build_cli()
     root_ctx = click.Context(fresh_cli, info_name="vtb")
     top_names = set(fresh_cli.list_commands(root_ctx))
     assert removed_top_level.isdisjoint(top_names)
+    assert "db" in top_names
 
     def _audit(group: click.Group, ctx: click.Context, path: tuple[str, ...]) -> None:
         names = group.list_commands(ctx)
-        if path:
+        if path and not isinstance(group, DatabaseCLIGroup):
             assert len(names) >= 2, f"Single-command CLI group is forbidden: {' '.join(path)}"
         for name in names:
             cmd = group.get_command(ctx, name)

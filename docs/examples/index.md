@@ -20,7 +20,7 @@ curl http://localhost:8000/health
 --8<-- "docs/examples/quickstart_app.py:example"
 ```
 
-## Controllers, Routers & Guards
+## Controllers, routers, and guards
 
 Start the inventory API with a credential for the local example. The request
 with the bearer token returns item 42. Omitting the header produces HTTP 403.
@@ -53,8 +53,11 @@ python -m docs.examples.background_queues
 
 ## Live State
 
-Serve a counter and open [localhost:8000/live](http://localhost:8000/live).
-The page receives an initial value and three updates through server-sent events.
+Serve a server-rendered counter page and open
+[localhost:8000/live](http://localhost:8000/live). The server embeds the
+initial snapshot in HTML and `LiveStateClient` connects to `/_live/counter`
+with a single-use `wsct.` ticket to sync `@live_action` updates over
+WebSocket.
 
 ```bash
 vtb run docs.examples.live_state_and_ssr:app
@@ -64,7 +67,7 @@ vtb run docs.examples.live_state_and_ssr:app
 --8<-- "docs/examples/live_state_and_ssr.py:example"
 ```
 
-## Object Storage & SQLite
+## Object storage and SQLite
 
 Save an attachment, record its key in a SQLite transaction, and display the
 retrieved JSON.
@@ -100,10 +103,10 @@ curl http://localhost:8000/mcp \
 --8<-- "docs/examples/agent_mcp_tools.py:example"
 ```
 
-## Vector Embeddings & Search
+## Vector embeddings and search
 
 Start the search API and submit some documents. It ranks the documents using a
-deterministic local embedder.
+local embedder.
 
 ```bash
 vtb run docs.examples.embeddings_app:app

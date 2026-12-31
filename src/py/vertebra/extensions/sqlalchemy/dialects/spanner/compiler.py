@@ -11,8 +11,8 @@ from vertebra.extensions.sqlalchemy.dialects.base import (
     BacktickIdentifierPreparer,
     DeclarativeTypeCompiler,
     GoogleSQLCompiler,
+    quote_googlesql_string_literal,
 )
-from vertebra.extensions.sqlalchemy.dialects.spanner.types import quote_spanner_string_literal
 
 __all__ = (
     "SpannerDDLCompiler",
@@ -525,6 +525,6 @@ class SpannerDDLCompiler(compiler.DDLCompiler):
         if isinstance(value, (int, float)):
             return str(value)
         if isinstance(value, str):
-            return quote_spanner_string_literal(value)
+            return quote_googlesql_string_literal(value)
         msg = f"Unsupported Spanner DDL option value for {key!r}: {value!r}"
         raise TypeError(msg)

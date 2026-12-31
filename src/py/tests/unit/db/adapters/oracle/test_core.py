@@ -462,3 +462,65 @@ async def test_oracle_embedding_pushdown_batch_vectors_and_similarity_search() -
         assert "VECTOR_DISTANCE(embedding, TO_VECTOR(:query_vector), COSINE)" in search_call["sql"]
         assert search_call["params"]["top_k"] == 5
         assert msgspec.json.decode(search_call["params"]["query_vector"]) == [0.25, -0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "expected_host", "expected_port", "expected_service", "expected_protocol"),
+    [
+        pytest.param(
+            "oracle://app:secret@db.example.com:1521/ORCLPDB1",
+            "db.example.com",
+            1521,
+            "ORCLPDB1",
+            "TCP",
+            id="oracle",
+        ),
+        pytest.param(
+            "oracle+vertebra://app:secret@db.example.com:1521/ORCLPDB1",
+            "db.example.com",
+            1521,
+            "ORCLPDB1",
+            "TCP",
+            id="oracle-vertebra",
+        ),
+        pytest.param(
+            "oracle+vertebra_async://app:secret@db.example.com:1521/ORCLPDB1",
+            "db.example.com",
+            1521,
+            "ORCLPDB1",
+            "TCP",
+            id="oracle-vertebra-async",
+        ),
+        pytest.param(
+            "tcps://app:secret@db.example.com:1522/ORCLPDB1",
+            "db.example.com",
+            1522,
+            "ORCLPDB1",
+            "TCPS",
+            id="tcps",
+        ),
+        pytest.param(
+            "tcp://db.example.com:1521/FREEPDB1",
+            "db.example.com",
+            1521,
+            "FREEPDB1",
+            "TCP",
+            id="tcp",
+        ),
+    ],
+)
+def test_parse_tns_descriptor_fields_easy_connect_schemes(
+    descriptor: str,
+    expected_host: str,
+    expected_port: int,
+    expected_service: str,
+    expected_protocol: str,
+) -> None:
+    """Verify Easy Connect URL parsing strips sync and async Vertebra Oracle schemes cleanly."""
+    parsed = OracleCore.parse_tns_descriptor_fields(descriptor)
+    assert parsed == {
+        "host": expected_host,
+        "port": expected_port,
+        "service_name": expected_service,
+        "protocol": expected_protocol,
+    }

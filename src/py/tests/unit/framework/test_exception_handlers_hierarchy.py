@@ -5,9 +5,10 @@ from typing import Any, cast
 
 import pytest
 
-from vertebra import AppConfig, InitPlugin, Vertebra
+from vertebra import AppConfig, Vertebra
 from vertebra._vertebra import Response
 from vertebra.framework.exceptions import ExceptionHandler
+from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.router import Controller, Route, Router, delete, get, patch, post, put
 from vertebra.server.routing.paths import make_handler_id
 

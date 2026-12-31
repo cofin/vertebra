@@ -99,12 +99,12 @@ from vertebra.cli.plugin_registry import (
     register_app_cli_plugins,
 )
 from vertebra.extensions.alchemy import (
+    AlchemyObjectStoreBackend,
     AsyncBrokerTransport,
     AsyncSessionBroker,
     BrokerConfig,
     ChannelMessage,
     FilterSet,
-    ObjectStoreBackend,
     RelationshipFilter,
     SchemaDumpConfig,
     ServiceGroup,
@@ -193,21 +193,23 @@ def test_canonical_extension_exports() -> None:
     assert RouterTable is not None
     assert DirectRouteDispatcher is not None
     assert OffloadPlan is not None
-    assert ObjectStoreBackend is not None
+    assert AlchemyObjectStoreBackend is not None
     assert set(ALL_DIALECT_SCHEMES) == set(DIALECT_DESCRIPTORS)
-    assert len(ALL_DIALECT_SCHEMES) == 48
+    assert len(ALL_DIALECT_SCHEMES) == 24
 
 
 def test_alchemy_generic_configs_and_attachment_storage() -> None:
-    """Verify SQLAlchemyAsyncConfig, SQLAlchemySyncConfig, create_alchemy_plugin, and ObjectStoreBackend."""
+    """Verify SQLAlchemyAsyncConfig, SQLAlchemySyncConfig, create_alchemy_plugin, and AlchemyObjectStoreBackend."""
     async_cfg = create_async_alchemy_config(
         connection_string="postgresql+asyncpg://localhost/db",
+        framework="litestar",
     )
     assert async_cfg.engine_config.pool_pre_ping is True
     assert async_cfg.engine_config.pool_recycle == 1800
 
     sync_mem_cfg = create_sync_alchemy_config(
         connection_string="sqlite:///:memory:",
+        framework="litestar",
     )
     assert sync_mem_cfg.engine_config.pool_pre_ping is not True
 
@@ -215,6 +217,7 @@ def test_alchemy_generic_configs_and_attachment_storage() -> None:
     plugin = create_alchemy_plugin(
         async_cfg,
         storage_backend=store,
+        framework="litestar",
     )
     assert isinstance(plugin, SQLAlchemyPlugin)
 
@@ -226,7 +229,7 @@ def test_alchemy_generic_configs_and_attachment_storage() -> None:
     assert "db_session" in app_config.dependencies
     assert "db_engine" in app_config.dependencies
 
-    backend = ObjectStoreBackend(store=store, prefix="docs")
+    backend = AlchemyObjectStoreBackend(store=store, prefix="docs")
     file_obj = FileObject(backend=backend, filename="hello.txt")
     saved = backend.save_object(file_obj, b"hello world")
     assert saved.size == 11
@@ -371,7 +374,7 @@ async def test_shm_session_broker_concurrency_and_lock_safety() -> None:
 async def test_database_service_and_stored_object_delegation() -> None:
     """Verify ObjectStoreBackend async delegation and alchemy engine configuration."""
     mem_store = SyncObjectStore("memory://")
-    backend = ObjectStoreBackend(store=mem_store, prefix="reports")
+    backend = AlchemyObjectStoreBackend(store=mem_store, prefix="reports")
     file_obj = FileObject(backend=backend, filename="summary.csv")
     await backend.save_object_async(file_obj, b"col1,col2\n1,2\n")
     content = await backend.get_content_async("summary.csv")
@@ -551,6 +554,7 @@ async def test_sqlalchemy_store_delete_expired() -> None:
     """Verify SQLAlchemyStore.delete_expired purges expired rows while preserving live and foreign-namespace rows."""
     sync_cfg = create_sync_alchemy_config(
         connection_string="sqlite:///:memory:",
+        framework="litestar",
         engine_config={"poolclass": StaticPool},
     )
     with sync_cfg.get_engine().begin() as conn:
@@ -610,7 +614,7 @@ def test_routing_session_maker_listeners() -> None:
         session.commit()
 
     async_cfg = create_async_alchemy_config(
-        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vertebra_async:///:memory:"]}),
     )
     async_maker = async_cfg.create_session_maker()
     assert isinstance(async_maker, RoutingAsyncSessionMaker)
@@ -635,7 +639,7 @@ class AlreadyExists(Exception):
             ),
             DuplicateKeyError,
         ),
-        ("spanner+vtb", lambda: AlreadyExists("row exists"), DuplicateKeyError),
+        ("spanner+vertebra", lambda: AlreadyExists("row exists"), DuplicateKeyError),
         (
             "cockroach",
             lambda: type("_CrdbUniqueOrig", (Exception,), {"sqlstate": "23505"})("duplicate key"),
@@ -650,7 +654,7 @@ class AlreadyExists(Exception):
     ids=[
         "spanner-already-exists",
         "spanner+spanner-grpc-status",
-        "spanner+vtb-already-exists",
+        "spanner+vertebra-already-exists",
         "cockroach-23505-duplicate",
         "cockroachdb-23503-fk",
     ],
@@ -686,7 +690,7 @@ def test_alchemy_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) ->
     sync_cfg = create_sync_alchemy_config("sqlite:///:memory:")
     sync_engine = sync_cfg.get_engine()
     sync_engine.dispose()
-    assert sync_urls == ["sqlite+vtb:///:memory:"]
+    assert sync_urls == ["sqlite+vertebra:///:memory:"]
 
     sync_routing_cfg = create_sync_alchemy_config(
         routing_config=RoutingConfig(engines={"default": ["sqlite:///:memory:"]}),
@@ -695,20 +699,20 @@ def test_alchemy_late_bound_engine_factories(monkeypatch: pytest.MonkeyPatch) ->
     assert len(sync_urls) == 2
     assert isinstance(sync_maker, RoutingSyncSessionMaker)
 
-    async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:")
+    async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:")
     _ = async_cfg.get_engine()
-    assert async_urls == ["sqlite+vtb_async:///:memory:"]
+    assert async_urls == ["sqlite+vertebra_async:///:memory:"]
 
     async_routing_cfg = create_async_alchemy_config(
-        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vertebra_async:///:memory:"]}),
     )
     async_maker = async_routing_cfg.create_session_maker()
     assert len(async_urls) == 2
     assert isinstance(async_maker, RoutingAsyncSessionMaker)
 
-    direct_engine = real_create_async_engine("sqlite+vtb_async:///:memory:")
+    direct_engine = real_create_async_engine("sqlite+vertebra_async:///:memory:")
     routing_session = RoutingAsyncSession(
-        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb_async:///:memory:"]}),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vertebra_async:///:memory:"]}),
         selectors={"default": RoundRobinSelector([direct_engine])},
         default_engine=direct_engine,
     )
@@ -1131,37 +1135,37 @@ def test_alchemy_audit_bool_cache_and_sqlspec_arrow_compatibility() -> None:
         pytest.param(
             "SyncDB2Dialect",
             "vertebra.extensions.sqlalchemy.dialects.db2",
-            ("db2+vertebra", "db2+vtb"),
+            ("db2+vertebra",),
             id="sync-db2",
         ),
         pytest.param(
             "AsyncDB2Dialect",
             "vertebra.extensions.sqlalchemy.dialects.db2",
-            ("db2+vertebra_async", "db2+vtb_async"),
+            ("db2+vertebra_async",),
             id="async-db2",
         ),
         pytest.param(
             "SyncSybaseDialect",
             "vertebra.extensions.sqlalchemy.dialects.sybase",
-            ("sybase+vertebra", "sybase+vtb"),
+            ("sybase+vertebra",),
             id="sync-sybase",
         ),
         pytest.param(
             "AsyncSybaseDialect",
             "vertebra.extensions.sqlalchemy.dialects.sybase",
-            ("sybase+vertebra_async", "sybase+vtb_async"),
+            ("sybase+vertebra_async",),
             id="async-sybase",
         ),
         pytest.param(
             "SyncDatabricksDialect",
             "vertebra.extensions.sqlalchemy.dialects.databricks",
-            ("databricks+vertebra", "databricks+vtb"),
+            ("databricks+vertebra",),
             id="sync-databricks",
         ),
         pytest.param(
             "AsyncDatabricksDialect",
             "vertebra.extensions.sqlalchemy.dialects.databricks",
-            ("databricks+vertebra_async", "databricks+vtb_async"),
+            ("databricks+vertebra_async",),
             id="async-databricks",
         ),
     ],
@@ -1191,103 +1195,103 @@ def test_db2_sybase_databricks_dialect_lazy_exports_and_registry(
         pytest.param(
             "db2://user:test-token-placeholder@db2.example.com:50000/sample",
             False,
-            "db2+vtb://user:test-token-placeholder@db2.example.com:50000/sample",
+            "db2+vertebra://user:test-token-placeholder@db2.example.com:50000/sample",
             id="db2-sync",
         ),
         pytest.param(
             "db2://user:test-token-placeholder@db2.example.com:50000/sample",
             True,
-            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50000/sample",
+            "db2+vertebra_async://user:test-token-placeholder@db2.example.com:50000/sample",
             id="db2-async",
         ),
         pytest.param(
             "db2s://user:test-token-placeholder@db2.example.com:50001/sample",
             True,
-            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
+            "db2+vertebra_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
             id="db2s-implicit-tls",
         ),
         pytest.param(
             "db2s://user:test-token-placeholder@db2.example.com:50001/sample?schema=app#frag",
             False,
-            "db2+vtb://user:test-token-placeholder@db2.example.com:50001/sample?schema=app&tls=true#frag",
+            "db2+vertebra://user:test-token-placeholder@db2.example.com:50001/sample?schema=app&tls=true#frag",
             id="db2s-implicit-tls-existing-query-and-fragment",
         ),
         pytest.param(
             "db2s://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
             True,
-            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
+            "db2+vertebra_async://user:test-token-placeholder@db2.example.com:50001/sample?tls=true",
             id="db2s-explicit-tls-preserved",
         ),
         pytest.param(
             "db2s://user:test-token-placeholder@db2.example.com:50001/sample?ssl=true",
             True,
-            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?ssl=true",
+            "db2+vertebra_async://user:test-token-placeholder@db2.example.com:50001/sample?ssl=true",
             id="db2s-explicit-ssl-preserved",
         ),
         pytest.param(
             "db2s://user:test-token-placeholder@db2.example.com:50001/sample?security=ssl",
             True,
-            "db2+vtb_async://user:test-token-placeholder@db2.example.com:50001/sample?security=ssl",
+            "db2+vertebra_async://user:test-token-placeholder@db2.example.com:50001/sample?security=ssl",
             id="db2s-explicit-security-preserved",
         ),
         pytest.param(
             "sybase://sa:test-token-placeholder@ase.example.com:5000/master",
             False,
-            "sybase+vtb://sa:test-token-placeholder@ase.example.com:5000/master",
+            "sybase+vertebra://sa:test-token-placeholder@ase.example.com:5000/master",
             id="sybase-sync",
         ),
         pytest.param(
             "sybase://sa:test-token-placeholder@ase.example.com:5000/master",
             True,
-            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5000/master",
+            "sybase+vertebra_async://sa:test-token-placeholder@ase.example.com:5000/master",
             id="sybase-async",
         ),
         pytest.param(
             "sybases://sa:test-token-placeholder@ase.example.com:5001/master",
             True,
-            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=verify-full",
+            "sybase+vertebra_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=verify-full",
             id="sybases-implicit-tls-mode",
         ),
         pytest.param(
             "sybases://sa:test-token-placeholder@ase.example.com:5001/master?charset=utf8",
             False,
-            "sybase+vtb://sa:test-token-placeholder@ase.example.com:5001/master?charset=utf8&tls_mode=verify-full",
+            "sybase+vertebra://sa:test-token-placeholder@ase.example.com:5001/master?charset=utf8&tls_mode=verify-full",
             id="sybases-implicit-tls-mode-with-query",
         ),
         pytest.param(
             "sybases://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=require",
             True,
-            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=require",
+            "sybase+vertebra_async://sa:test-token-placeholder@ase.example.com:5001/master?tls_mode=require",
             id="sybases-explicit-tls-mode-preserved",
         ),
         pytest.param(
             "sybases://sa:test-token-placeholder@ase.example.com:5001/master?sslmode=verify-ca",
             True,
-            "sybase+vtb_async://sa:test-token-placeholder@ase.example.com:5001/master?sslmode=verify-ca",
+            "sybase+vertebra_async://sa:test-token-placeholder@ase.example.com:5001/master?sslmode=verify-ca",
             id="sybases-explicit-sslmode-preserved",
         ),
         pytest.param(
             "databricks://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
             False,
-            "databricks+vtb://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            "databricks+vertebra://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
             id="databricks-sync",
         ),
         pytest.param(
             "db2s://host/db",
             True,
-            "db2+vtb_async://host/db?tls=true",
+            "db2+vertebra_async://host/db?tls=true",
             id="db2s-default-tls-preservation",
         ),
         pytest.param(
             "db2s://host/db?SSL=true",
             True,
-            "db2+vtb_async://host/db?SSL=true",
+            "db2+vertebra_async://host/db?SSL=true",
             id="db2s-uppercase-ssl-preserved",
         ),
         pytest.param(
             "databricks://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
             True,
-            "databricks+vtb_async://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
+            "databricks+vertebra_async://token:test-token-placeholder@adb-123.azuredatabricks.net/sql/1.0/warehouses/abc",
             id="databricks-async",
         ),
     ],

@@ -1,11 +1,18 @@
 """Unit tests for Live Event State MessagePack deltas, HLC LWW, and LiveStateRoom."""
 
+import asyncio
 import time
 from typing import Any
 
 import pytest
 
+from tests.unit.agent._sse import HubCapture
+from vertebra._vertebra import TopicSubscription
+from vertebra.cache import AsyncCacheStore
+from vertebra.db import CDCConfig, ChangeFeed
+from vertebra.framework.queues.events import QueueEventLog
 from vertebra.framework.realtime import live as live_mod
+from vertebra.framework.realtime.channels import ChannelBus
 from vertebra.framework.realtime.live import (
     HybridLogicalClock,
     LiveState,
@@ -14,8 +21,9 @@ from vertebra.framework.realtime.live import (
     StateOpcode,
     live_action,
 )
+from vertebra.framework.realtime.streams import HubStreamBroker
 from vertebra.framework.security import Principal
-from vertebra.utils.serializers import encode_msgpack_bytes
+from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
 
 
 class GameState(LiveState):
@@ -110,8 +118,8 @@ async def test_live_state_room_action_call_and_broadcast() -> None:
     assert len(published) == 1
 
 
-def test_live_state_coalesces_and_bounds_pending_deltas() -> None:
-    """Verify mutating a field 1,000 times coalesces into 1 delta with latest value and bounded pending capacity."""
+def test_live_state_coalesces_and_promotes_overflow_without_dropping_mutations() -> None:
+    """Mutating one field 1,000 times coalesces to 1 delta; >256 fields promote to a lossless full BATCH_PATCH."""
     state = GameState(score=0)
     for i in range(1, 1001):
         state.score = i
@@ -123,7 +131,19 @@ def test_live_state_coalesces_and_bounds_pending_deltas() -> None:
     for i in range(300):
         setattr(state, f"dynamic_field_{i}", i)
     dynamic_deltas = state.flush_deltas()
-    assert len(dynamic_deltas) <= state._max_pending_deltas
+    assert len(dynamic_deltas) == 1
+    assert dynamic_deltas[0].opcode == StateOpcode.BATCH_PATCH
+    assert isinstance(dynamic_deltas[0].value, dict)
+    for i in range(300):
+        assert dynamic_deltas[0].value[f"dynamic_field_{i}"] == i
+
+    for i in range(260):
+        state.delete_field(f"dynamic_field_{i}")
+    delete_overflow = state.flush_deltas()
+    assert len(delete_overflow) == 1
+    assert delete_overflow[0].opcode == StateOpcode.SYNC_RESPONSE
+    assert "dynamic_field_0" not in delete_overflow[0].value
+    assert delete_overflow[0].value["dynamic_field_299"] == 299
 
 
 def test_live_state_wire_hex_format() -> None:
@@ -144,12 +164,15 @@ def test_live_state_wire_hex_format() -> None:
         {"not": "a-list"},
         [StateOpcode.FIELD_SET],
         [StateOpcode.FIELD_SET, 1, 2],
-        [StateOpcode.SYNC_REQUEST, 1, 99],
-        [StateOpcode.FIELD_DELETE, 1, 2, 3, 4],
+        [StateOpcode.SYNC_REQUEST, 1, 99, 100],
+        [StateOpcode.SYNC_REQUEST, 1, -1],
+        [StateOpcode.FIELD_DELETE, 1, 2, 3, 4, 5],
         [StateOpcode.SYNC_RESPONSE, 1],
         [StateOpcode.ACTION_CALL, 1, 2, 3],
         [StateOpcode.ACTION_RESULT, 1, 2],
-        [StateOpcode.BATCH_PATCH, 1, 2, 3, 4],
+        [StateOpcode.BATCH_PATCH, 1, 2, 3, 4, 5],
+        [StateOpcode.PING, 1, 2, 3],
+        [StateOpcode.PONG, 1, 2, 3, 4],
         [True, 1],
         ["FIELD_SET", 1, 2, 3, 4],
         [0xFE, 1, 2],
@@ -160,11 +183,14 @@ def test_live_state_wire_hex_format() -> None:
         "single-item",
         "field-set-short",
         "sync-request-extra",
+        "sync-request-negative-seq",
         "field-delete-extra",
         "sync-response-short",
         "action-call-short",
         "action-result-short",
         "batch-patch-extra",
+        "ping-extra",
+        "pong-extra",
         "bool-opcode",
         "str-opcode",
         "unknown-opcode",
@@ -198,9 +224,9 @@ async def test_live_state_subclass_inherits_mro_annotations_and_actions() -> Non
     state.count = 5
     state.label = "updated"
     deltas = state.drain_deltas()
-    assert len(deltas) == 2
-    field_ids = {d.field_id for d in deltas}
-    assert field_ids == {LiveState.compute_field_id("count"), LiveState.compute_field_id("label")}
+    assert len(deltas) == 1
+    assert deltas[0].opcode == StateOpcode.BATCH_PATCH
+    assert deltas[0].value == {"count": 5, "label": "updated"}
 
     room = LiveStateRoom("room:mro", state)
     call_frame = StateDeltaFrame(
@@ -485,22 +511,20 @@ async def test_action_call_projects_deltas_per_viewer_and_for_caller() -> None:
     assert decoded_out[-1].call_id == 9
     assert decoded_out[-1].value == "ok"
 
-    member_values = {state.field_name(f.field_id): f.value for f in decoded_out[:-1]}
-    assert member_values == {"title": "v2", "secret_note": "***"}
+    assert len(decoded_out) == 2
+    assert decoded_out[0].opcode == StateOpcode.BATCH_PATCH
+    assert decoded_out[0].value == {"title": "v2", "secret_note": "***"}
 
     admin_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#admin"]
     member_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#member"]
     guest_published = [StateDeltaFrame.decode(p) for ch, p in published if ch == "doc:action#guest"]
-    assert {state.field_name(f.field_id): f.value for f in admin_published} == {"title": "v2", "secret_note": "s2"}
-    assert {state.field_name(f.field_id): f.value for f in member_published} == {"title": "v2", "secret_note": "***"}
+    assert len(admin_published) == 1 and admin_published[0].value == {"title": "v2", "secret_note": "s2"}
+    assert len(member_published) == 1 and member_published[0].value == {"title": "v2", "secret_note": "***"}
     assert guest_published == []
 
-    assert len(room.published_frames) == 2
-    canonical_values = {
-        state.field_name(StateDeltaFrame.decode(raw).field_id): StateDeltaFrame.decode(raw).value
-        for raw in room.published_frames
-    }
-    assert canonical_values == {"title": "v2", "secret_note": "s2"}
+    assert len(room.published_frames) == 1
+    assert StateDeltaFrame.decode(room.published_frames[0]).opcode == StateOpcode.BATCH_PATCH
+    assert StateDeltaFrame.decode(room.published_frames[0]).value == {"title": "v2", "secret_note": "s2"}
 
     guest_call = StateDeltaFrame(
         opcode=StateOpcode.ACTION_CALL,
@@ -996,11 +1020,10 @@ async def test_client_action_logs_other_group_projector_failure_without_raising(
     assert reply[:-1] == room.published_frames
     assert all(out is canonical for out, canonical in zip(reply[:-1], room.published_frames, strict=True))
     assert StateDeltaFrame.decode(reply[-1]).opcode == StateOpcode.ACTION_RESULT
-    member_values = {
-        state.field_name(frame.field_id): frame.value
-        for frame in (StateDeltaFrame.decode(payload) for ch, payload in published if ch == "doc:groups#member")
-    }
-    assert member_values == {"title": "v2", "secret_note": "***"}
+    member_frames = [StateDeltaFrame.decode(payload) for ch, payload in published if ch == "doc:groups#member"]
+    assert len(member_frames) == 1
+    assert member_frames[0].opcode == StateOpcode.BATCH_PATCH
+    assert member_frames[0].value == {"title": "v2", "secret_note": "***"}
     assert {ch for ch, _ in published} == {"doc:groups#admin", "doc:groups#member"}
     assert "doc:groups#broken" in caplog.text
 
@@ -1052,6 +1075,7 @@ async def test_projected_broadcast_delivers_each_group_its_own_temporary_project
         room.attach_viewer(Principal(subject=subject))
 
     state.title = "v2"
+    await room.broadcast_pending()
     state.secret_note = "s2"
     await room.broadcast_pending()
 
@@ -1100,8 +1124,9 @@ async def test_projected_broadcast_encode_count_per_frame(
     monkeypatch.setattr(StateDeltaFrame, "encode", counting_encode)
 
     state.title = "v2"
-    state.secret_note = "s2"
     frames = await room.broadcast_pending()
+    state.secret_note = "s2"
+    frames.extend(await room.broadcast_pending())
 
     assert len(frames) == 2
     assert len(encode_calls) == encodes_per_frame * len(frames)
@@ -1206,16 +1231,16 @@ async def test_unencodable_in_place_edit_withholds_only_its_own_frame(caplog: py
     blind = Principal(subject="blind")
     room.attach_viewer(blind)
 
-    state.note = "healthy"
+    state.delete_field("note")
     state.entry = {"secret": "s1"}
     with (
         caplog.at_level("ERROR", logger="vertebra.framework.realtime.live"),
         pytest.raises(RuntimeError, match="in place"),
     ):
         await room.broadcast_pending()
-    assert {ch: StateDeltaFrame.decode(payload).value for ch, payload in published} == {
-        "ledger#guest": "healthy",
-        "ledger#blind": "healthy",
+    assert {ch: StateDeltaFrame.decode(payload).opcode for ch, payload in published} == {
+        "ledger#guest": StateOpcode.FIELD_DELETE,
+        "ledger#blind": StateOpcode.FIELD_DELETE,
     }
     assert "'ledger'" in caplog.text
 
@@ -1316,7 +1341,7 @@ async def test_default_max_history_size_bounds_history() -> None:
 
     assert room.published_frames == frames[-bound:]
     assert room.history_sequence == bound + 2
-    assert room.replay_since(1) == [(bound + 2, state.encode_sync_response())]
+    assert room.replay_since(1) == [(bound + 2, state.encode_sync_response(sequence=bound + 2))]
     assert room.replay_since(2) == list(enumerate(frames[2:], start=3))
 
 
@@ -1346,9 +1371,25 @@ def test_projector_editing_list_withholds_caller_frame() -> None:
 async def test_client_scalar_uses_one_canonical_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
     state = GameState()
     room = LiveStateRoom("scores", state, project_delta=lambda frame, _principal: frame)
-    canonical = _field_set(state, "score", 7)
-    assert canonical.endswith(b"\x07")
-    noncanonical = canonical[:-1] + b"\xcc\x07"
+    ts = time.time_ns()
+    raw_frame = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=state.compute_field_id("score"),
+        timestamp_ns=ts,
+        value=7,
+    )
+    canonical_in = raw_frame.encode()
+    assert canonical_in.endswith(b"\x07")
+    noncanonical = canonical_in[:-1] + b"\xcc\x07"
+    expected_stamped = StateDeltaFrame(
+        opcode=StateOpcode.FIELD_SET,
+        state_id=state.state_id,
+        field_id=state.compute_field_id("score"),
+        timestamp_ns=ts,
+        value=7,
+        sequence=1,
+    ).encode()
     encoded: list[bytes] = []
     original = StateDeltaFrame.encode
 
@@ -1357,8 +1398,8 @@ async def test_client_scalar_uses_one_canonical_encoding(monkeypatch: pytest.Mon
         return encoded[-1]
 
     monkeypatch.setattr(StateDeltaFrame, "encode", track)
-    assert await room.handle_client_frame(noncanonical) == [canonical]
-    assert encoded == [canonical]
+    assert await room.handle_client_frame(noncanonical) == [expected_stamped]
+    assert encoded == [expected_stamped]
     assert state.score == 7
 
 
@@ -1388,3 +1429,338 @@ def test_hlc_carries_logical_overflow_into_wall_ms(
     assert packed == ((expected_wall << 16) | 0)
     assert clock.wall_ms == expected_wall
     assert clock.logical == 0
+
+
+def test_qualified_state_id_and_per_room_state_key_avoid_collisions() -> None:
+    """Two classes with the same bare name or two keyed instances produce distinct state_ids."""
+
+    def _make_first() -> type[LiveState]:
+        class Shared(LiveState):
+            value: int = 0
+
+        return Shared
+
+    def _make_second() -> type[LiveState]:
+        class Shared(LiveState):
+            value: int = 0
+
+        return Shared
+
+    first_cls = _make_first()
+    second_cls = _make_second()
+    assert first_cls.state_name != second_cls.state_name
+    assert first_cls.state_id != second_cls.state_id
+    assert GameState.state_name == f"{GameState.__module__}.{GameState.__qualname__}"
+
+    class ExplicitState(LiveState, state_name="app.explicit"):
+        count: int = 0
+
+    assert ExplicitState.state_name == "app.explicit"
+    assert ExplicitState.state_id == LiveState.compute_state_id("app.explicit")
+
+    room_a = ExplicitState(state_key="room-a")
+    room_b = ExplicitState(state_key="room-b")
+    assert room_a.state_name == "app.explicit:room-a"
+    assert room_a.state_id == LiveState.compute_state_id("app.explicit", key="room-a")
+    assert room_a.state_id != room_b.state_id
+
+
+async def test_room_ping_pong_and_sync_request_sequence_replay() -> None:
+    """PING returns PONG with sequence, and SYNC_REQUEST(last_sequence) replays or sends PONG/SYNC_RESPONSE."""
+    state = GameState(score=0, player="ada")
+    room = LiveStateRoom("game:seq", state, max_history_size=2)
+    state.score = 1
+    await room.broadcast_pending()
+    state.score = 2
+    await room.broadcast_pending()
+    state.score = 3
+    await room.broadcast_pending()
+
+    ping_reply = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.PING, state_id=state.state_id, timestamp_ns=777).encode()
+    )
+    assert len(ping_reply) == 1
+    pong = StateDeltaFrame.decode(ping_reply[0])
+    assert (pong.opcode, pong.timestamp_ns, pong.sequence) == (StateOpcode.PONG, 777, 3)
+
+    in_window = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=1).encode()
+    )
+    assert [(StateDeltaFrame.decode(raw).sequence, StateDeltaFrame.decode(raw).value) for raw in in_window] == [
+        (2, 2),
+        (3, 3),
+    ]
+
+    caught_up = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=3).encode()
+    )
+    assert len(caught_up) == 1
+    caught_frame = StateDeltaFrame.decode(caught_up[0])
+    assert (caught_frame.opcode, caught_frame.sequence) == (StateOpcode.PONG, 3)
+
+    stale = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=1).encode()
+    )
+    assert len(stale) == 2
+
+    state.score = 4
+    await room.broadcast_pending()
+    expired = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=1).encode()
+    )
+    assert len(expired) == 1
+    snap = StateDeltaFrame.decode(expired[0])
+    assert (snap.opcode, snap.sequence, snap.value) == (StateOpcode.SYNC_RESPONSE, 4, {"score": 4, "player": "ada"})
+
+
+async def test_live_state_and_room_snapshot_persistence_via_claim_revision() -> None:
+    """LiveState and LiveStateRoom persist and hydrate snapshots over AsyncCacheStore with monotonic revisions."""
+    store = AsyncCacheStore("memory://")
+    try:
+        state_a = GameState(score=10, player="ada")
+        room_a = LiveStateRoom("game:persist", state_a, store=store)
+        rev1 = await room_a.save_snapshot()
+        assert rev1 == 1
+
+        state_b = GameState()
+        room_b = LiveStateRoom("game:persist", state_b, store=store)
+        loaded = await room_b.load_snapshot()
+        assert loaded is True
+        assert state_b._snapshot_revision == 1
+        assert state_b.snapshot() == {"score": 10, "player": "ada"}
+
+        state_a.score = 42
+        rev2 = await room_a.save_snapshot(expected_revision=1)
+        assert rev2 == 2
+        with pytest.raises(RuntimeError, match="conflict"):
+            await room_b.save_snapshot(expected_revision=1)
+    finally:
+        await store.aclose()
+
+
+async def test_live_state_room_stream_broker_sse_fanout_and_attach() -> None:
+    """LiveStateRoom emits JSON delta frames to a configured HubStreamBroker and supports attach_sse."""
+    with HubCapture() as hub:
+        broker = HubStreamBroker(namespace="live")
+        state = GameState(score=5, player="ada")
+        room = LiveStateRoom("game:sse", state, stream_broker=broker)
+        marker = room.attach_sse(owner_id="ada")
+        assert isinstance(marker, TopicSubscription)
+        assert marker.topic == "live:game:sse"
+        assert b"event: snapshot\n" in marker.prelude
+
+        state.score = 9
+        await room.broadcast_pending()
+        events = [frame for frame in hub.frames() if frame["op"] == "event"]
+    assert len(events) == 1
+    assert events[0]["topic"] == "live:game:sse"
+    assert events[0]["id"] == "1"
+    payload = decode_json(events[0]["data"])
+    assert payload["sequence"] == 1
+    assert payload["field"] == "score"
+    assert payload["value"] == 9
+
+
+async def test_live_state_room_bridges_channel_bus_change_feed_and_queue_events() -> None:
+    """Opt-in bridges reduce ChannelBus, ChangeFeed, and QueueEventLog updates into state and cancel cleanly."""
+    state = GameState(score=0, player="init")
+    published: list[bytes] = []
+
+    async def publish_fn(_channel: str, payload: bytes) -> None:
+        published.append(payload)
+
+    room = LiveStateRoom("game:bridges", state, publish_fn=publish_fn)
+    bus = ChannelBus(history=4)
+    feed = ChangeFeed(CDCConfig(channel="players"))
+    event_log = QueueEventLog()
+
+    await bus.on_startup()
+    try:
+        bus_task = room.bridge_channel_bus(bus, ["scores"], lambda st, msg: setattr(st, "score", int(msg.data)))
+        detach_feed = room.bridge_change_feed(
+            feed,
+            lambda st, ev: setattr(st, "player", str(ev.payload["name"])),
+            channels=["players"],
+        )
+        queue_task = room.bridge_queue_events(
+            event_log,
+            lambda st, ev: setattr(st, "score", int(ev.payload["score"])),
+            task_id="job-1",
+        )
+        await asyncio.sleep(0)
+
+        await bus.publish(b"15", ["scores"])
+        feed.publish_event("update", {"name": "grace"})
+        await event_log.emit("job-1", "progress", payload={"score": 30})
+
+        for _ in range(50):
+            if state.score == 30 and state.player == "grace":
+                break
+            await asyncio.sleep(0.01)
+
+        assert state.score == 30
+        assert state.player == "grace"
+        assert len(published) >= 3
+
+        detach_feed()
+        await room.stop_bridges()
+        assert bus_task.done()
+        assert queue_task.done()
+    finally:
+        await bus.on_shutdown()
+
+
+def test_live_state_empty_state_key_matches_compute_state_id_without_trailing_colon() -> None:
+    """Passing state_key='' matches compute_state_id(name, key='') without appending a trailing colon."""
+
+    class KeyedState(LiveState, state_name="app.keyed"):
+        value: int = 0
+
+    plain = KeyedState()
+    empty_key = KeyedState(state_key="")
+    assert empty_key.state_name == "app.keyed"
+    assert empty_key.state_id == plain.state_id
+    assert empty_key.state_id == LiveState.compute_state_id("app.keyed", key="")
+
+
+class _ProjectedOverflowDoc(LiveState):
+    """Projected state with low pending-delta limit to trigger _delete_overflow SYNC_RESPONSE."""
+
+    _max_pending_deltas = 2
+    title: str = "v1"
+    secret_note: str = "classified"
+    extra_a: int
+    extra_b: int
+    extra_c: int
+
+    @live_action
+    def wipe_extras(self) -> str:
+        """Delete three fields to overflow _pending_deletes and emit SYNC_RESPONSE."""
+        self.delete_field("extra_a")
+        self.delete_field("extra_b")
+        self.delete_field("extra_c")
+        return "wiped"
+
+
+async def test_delete_overflow_sync_response_is_projected_for_viewers_and_replay() -> None:
+    """_delete_overflow SYNC_RESPONSE frames are projected through project_snapshot across publish, caller, and replay."""
+    published: list[tuple[str, bytes]] = []
+
+    async def publish_fn(channel: str, payload: bytes) -> None:
+        published.append((channel, payload))
+
+    def mutating_snapshot_projector(snapshot: dict[str, Any], principal: Principal | None) -> dict[str, Any]:
+        if principal is not None and "admin" in principal.roles:
+            return snapshot
+        snapshot["secret_note"] = "***"
+        return snapshot
+
+    state = _ProjectedOverflowDoc(extra_a=1, extra_b=2, extra_c=3)
+    room = LiveStateRoom(
+        "doc:overflow",
+        state,
+        publish_fn=publish_fn,
+        project_snapshot=mutating_snapshot_projector,
+        viewer_key=_role_viewer_key,
+    )
+    member = Principal(subject="mem", roles=frozenset({"member"}))
+    room.attach_viewer(member)
+    room.attach_viewer(_ADMIN)
+
+    raw_sync = StateDeltaFrame(
+        opcode=StateOpcode.SYNC_RESPONSE,
+        state_id=state.state_id,
+        value={"title": "v1", "secret_note": "classified"},
+        sequence=7,
+    )
+    projected_member = room.project_frame(raw_sync, member)
+    assert projected_member is not None
+    assert (projected_member.opcode, projected_member.state_id, projected_member.sequence) == (
+        StateOpcode.SYNC_RESPONSE,
+        state.state_id,
+        7,
+    )
+    assert projected_member.value == {"title": "v1", "secret_note": "***"}
+    assert raw_sync.value == {"title": "v1", "secret_note": "classified"}
+
+    action_bytes = StateDeltaFrame(
+        opcode=StateOpcode.ACTION_CALL,
+        state_id=state.state_id,
+        field_id=_ProjectedOverflowDoc.compute_field_id("wipe_extras"),
+        call_id=9,
+        value={},
+    ).encode()
+    caller_frames = await room.handle_client_frame(action_bytes, principal=member)
+    assert len(caller_frames) == 2
+    caller_sync = StateDeltaFrame.decode(caller_frames[0])
+    assert caller_sync.opcode == StateOpcode.SYNC_RESPONSE
+    assert caller_sync.sequence == 1
+    assert caller_sync.value == {"title": "v1", "secret_note": "***"}
+    assert StateDeltaFrame.decode(caller_frames[1]).opcode == StateOpcode.ACTION_RESULT
+
+    by_channel = {channel: StateDeltaFrame.decode(raw) for channel, raw in published}
+    assert by_channel["doc:overflow#member"].opcode == StateOpcode.SYNC_RESPONSE
+    assert by_channel["doc:overflow#member"].sequence == 1
+    assert by_channel["doc:overflow#member"].value == {"title": "v1", "secret_note": "***"}
+    assert by_channel["doc:overflow#admin"].opcode == StateOpcode.SYNC_RESPONSE
+    assert by_channel["doc:overflow#admin"].sequence == 1
+    assert by_channel["doc:overflow#admin"].value == {"title": "v1", "secret_note": "classified"}
+
+    replayed = room.replay_since(0, principal=member)
+    assert len(replayed) == 1
+    replayed_sync = StateDeltaFrame.decode(replayed[0][1])
+    assert replayed_sync.opcode == StateOpcode.SYNC_RESPONSE
+    assert replayed_sync.value == {"title": "v1", "secret_note": "***"}
+
+
+async def test_sync_request_catchup_pong_uses_atomic_sequence_when_concurrent_delta_lands() -> None:
+    """Catch-up PONG reports the sequence captured under _history_lock so a concurrent visible delta is not skipped."""
+    state = SecretDocState(title="v0", secret_note="s0")
+    injected = False
+
+    def suppress_secret_and_race_visible(
+        frame: StateDeltaFrame,
+        principal: Principal | None,
+    ) -> StateDeltaFrame | None:
+        nonlocal injected
+        if frame.field_id == SecretDocState.compute_field_id("secret_note"):
+            if not injected:
+                injected = True
+                state.title = "concurrent-visible"
+                room._stamp_and_record(state.drain_deltas())
+            return None
+        return frame
+
+    room = LiveStateRoom(
+        "doc:atomic-pong",
+        state,
+        project_delta=suppress_secret_and_race_visible,
+        viewer_key=_role_viewer_key,
+    )
+    member = Principal(subject="mem", roles=frozenset({"member"}))
+
+    state.title = "v1"
+    await room.broadcast_pending()
+    state.secret_note = "hidden-update"
+    await room.broadcast_pending()
+    assert room.history_sequence == 2
+
+    sync_reply = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=1).encode(),
+        principal=member,
+    )
+    assert len(sync_reply) == 1
+    pong = StateDeltaFrame.decode(sync_reply[0])
+    assert pong.opcode == StateOpcode.PONG
+    assert pong.sequence == 2
+    assert room.history_sequence == 3
+
+    followup = await room.handle_client_frame(
+        StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=state.state_id, last_sequence=pong.sequence).encode(),
+        principal=member,
+    )
+    assert len(followup) == 1
+    visible = StateDeltaFrame.decode(followup[0])
+    assert visible.opcode == StateOpcode.FIELD_SET
+    assert visible.sequence == 3
+    assert visible.value == "concurrent-visible"

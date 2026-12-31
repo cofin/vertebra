@@ -25,7 +25,7 @@ pub type ResponseSink = Arc<dyn Fn(BridgeResponse) + Send + Sync>;
 pub type BatchResponseSink = Arc<dyn Fn(Vec<BridgeResponse>) + Send + Sync>;
 
 /// Ordered response frame sent through the dedicated streaming sink.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseStreamFrame {
     pub request_id: u64,
     pub status: u16,
@@ -73,9 +73,21 @@ pub enum StreamDelivery {
     Closed,
 }
 
+/// Outcome of a non-blocking embedded stream frame submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TryStreamDelivery {
+    Accepted,
+    WouldBlock(ResponseStreamFrame),
+    Closed,
+}
+
 /// Streaming callback that may block until the client accepts a frame.
 /// Invoke only outside async runtime threads, with the Python GIL detached.
 pub type StreamSink = Arc<dyn Fn(ResponseStreamFrame) -> StreamDelivery + Send + Sync>;
+
+/// Non-blocking streaming callback safe to invoke while attached to Python.
+/// Must return `TryStreamDelivery::WouldBlock(frame)` rather than blocking.
+pub type TryStreamSink = Arc<dyn Fn(ResponseStreamFrame) -> TryStreamDelivery + Send + Sync>;
 
 /// Direct pub/sub publish callback registered by the embedded HTTP server.
 ///
@@ -621,21 +633,23 @@ impl<T: Clone> FastSinkCell<T> {
     }
 
     fn set(&self, sink: T) {
+        let mut guard = self
+            .override_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if !self.has_override.load(Ordering::Acquire) && self.fast.set(sink.clone()).is_ok() {
             return;
         }
-        *self
-            .override_sink
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+        *guard = Some(sink);
         self.has_override.store(true, Ordering::Release);
     }
 
     fn clear(&self) {
-        *self
+        let mut guard = self
             .override_sink
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = None;
         self.has_override.store(true, Ordering::Release);
     }
 
@@ -674,6 +688,7 @@ pub struct BatchBridge {
     response_sink: FastSinkCell<ResponseSink>,
     batch_response_sink: FastSinkCell<BatchResponseSink>,
     stream_sink: FastSinkCell<StreamSink>,
+    try_stream_sink: FastSinkCell<TryStreamSink>,
     pubsub_sink: FastSinkCell<PubSubSink>,
     sse_detached: Mutex<VecDeque<String>>,
     discovery: Mutex<DiscoveryState>,
@@ -703,6 +718,7 @@ impl BatchBridge {
             response_sink: FastSinkCell::new(),
             batch_response_sink: FastSinkCell::new(),
             stream_sink: FastSinkCell::new(),
+            try_stream_sink: FastSinkCell::new(),
             pubsub_sink: FastSinkCell::new(),
             sse_detached: Mutex::new(VecDeque::new()),
             discovery: Mutex::new(DiscoveryState::default()),
@@ -842,9 +858,38 @@ impl BatchBridge {
         self.stream_sink.set(sink);
     }
 
-    /// Clear any registered stream callback.
+    /// Replace the registered non-blocking stream callback.
+    pub fn set_try_stream_sink(&self, sink: TryStreamSink) {
+        self.try_stream_sink.set(sink);
+    }
+
+    /// Clear any registered stream callbacks.
     pub fn clear_stream_sink(&self) {
         self.stream_sink.clear();
+        self.try_stream_sink.clear();
+    }
+
+    /// Attempt to submit a stream frame without blocking.
+    ///
+    /// Returns `TryStreamDelivery::WouldBlock(frame)` when no non-blocking sink is registered
+    /// (while a blocking sink exists) or when the destination queue is full.
+    pub fn try_submit_stream_frame(
+        &self,
+        frame: ResponseStreamFrame,
+    ) -> Result<TryStreamDelivery, TransportError> {
+        let mut pending = Some(frame);
+        if let Some(outcome) = self
+            .try_stream_sink
+            .with_ref(|sink| sink(pending.take().expect("frame present")))
+        {
+            return Ok(outcome);
+        }
+        if self.stream_sink.is_set() {
+            return Ok(TryStreamDelivery::WouldBlock(
+                pending.take().expect("frame present"),
+            ));
+        }
+        Err(TransportError::Disconnected)
     }
 
     /// Submit a stream frame without holding the sink lock during delivery.

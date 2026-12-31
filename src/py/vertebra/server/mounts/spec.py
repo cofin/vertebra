@@ -50,7 +50,7 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 MOUNT_ENTRYPOINT_APP_PATH: str = "vertebra.server.mounts.spec:app"
-VALID_MOUNT_PROTOCOLS: frozenset[str] = frozenset({"auto", "asgi", "wsgi", "rsgi"})
+VALID_MOUNT_PROTOCOLS: frozenset[str] = frozenset({"auto", "asgi", "wsgi", "rsgi", "rsgi-sync"})
 _DEFAULT_ASGI_BATCH_TIMEOUT_SECONDS: float = 30.0
 
 
@@ -437,6 +437,8 @@ def resolve_configured_interface() -> InterfaceMode:
         return "asgi"
     if raw == "rsgi":
         return "rsgi"
+    if raw == "rsgi-sync":
+        return "rsgi-sync"
     if raw == "wsgi":
         return "wsgi"
     return "auto"
@@ -663,14 +665,14 @@ def instantiate_mount_runners(
                     lifespan_state=state,
                 )
             result.append((prefix, runner, "asgi"))
-        elif resolved == "rsgi":
+        elif resolved in {"rsgi", "rsgi-sync"}:
             init_fn = getattr(app, "__rsgi_init__", None)
-            if callable(init_fn) and primary_loop is not None:
+            if callable(init_fn):
                 try:
-                    init_fn(primary_loop)
+                    init_fn()
                 except Exception as exc:
                     raise WorkerStartupError(prefix, "rsgi_init") from exc
-            adapter = RsgiAdapter(app, mount_prefix=prefix)
+            adapter = RsgiAdapter(app, mount_prefix=prefix, sync=resolved == "rsgi-sync")
             result.append((prefix, adapter, "rsgi"))
         elif resolved == "wsgi":
             wsgi_adapter = WsgiAdapter(app, mount_prefix=prefix)

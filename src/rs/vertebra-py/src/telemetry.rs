@@ -1,7 +1,9 @@
 //! Native telemetry, logging, and guard boosters backed by Rust primitives.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
+use std::hash::Hasher;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,7 +107,10 @@ impl LogSink {
         };
         let slice = record;
         let success = if self.blocking {
-            py.detach(|| core.write_bytes(slice))
+            match core.try_write_bytes(slice) {
+                Some(ok) => ok,
+                None => py.detach(|| core.write_bytes(slice)),
+            }
         } else {
             core.write_bytes(slice)
         };
@@ -308,10 +313,12 @@ pub fn sanitize_sql(sql: &str) -> String {
     out
 }
 
+const MIN_JWT_SECRET_BYTES: usize = 32;
+
 /// HS256 JWT validator executing in Rust.
 #[pyclass(name = "JWTGuard", frozen, immutable_type)]
 pub struct JWTGuard {
-    secret: Vec<u8>,
+    decoding_key: jsonwebtoken::DecodingKey,
     leeway_secs: u64,
 }
 
@@ -320,11 +327,20 @@ impl JWTGuard {
     #[new]
     #[pyo3(signature = (secret, leeway_secs=60))]
     pub fn py_new(secret: &[u8], leeway_secs: u64) -> PyResult<Self> {
-        if secret.is_empty() {
-            return Err(PyValueError::new_err("JWT secret must not be empty"));
+        if secret.is_empty() || secret.iter().all(u8::is_ascii_whitespace) {
+            return Err(PyValueError::new_err(
+                "JWT secret must not be empty or blank",
+            ));
         }
+        if secret.len() < MIN_JWT_SECRET_BYTES {
+            return Err(PyValueError::new_err(format!(
+                "JWT secret must be at least {MIN_JWT_SECRET_BYTES} bytes"
+            )));
+        }
+        let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret)
+            .map_err(|e| PyValueError::new_err(format!("invalid JWT secret: {e}")))?;
         Ok(Self {
-            secret: secret.to_vec(),
+            decoding_key,
             leeway_secs,
         })
     }
@@ -339,10 +355,8 @@ impl JWTGuard {
         validation.validate_exp = true;
         validation.validate_nbf = true;
         validation.validate_aud = false;
-        let decoding_key = jsonwebtoken::DecodingKey::from_secret(&self.secret)
-            .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
         let token_data =
-            jsonwebtoken::decode::<serde_json::Value>(token, &decoding_key, &validation)
+            jsonwebtoken::decode::<serde_json::Value>(token, &self.decoding_key, &validation)
                 .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
         serde_json::to_string(&token_data.claims)
             .map_err(|e| PyRuntimeError::new_err(format!("failed to serialize claims: {e}")))
@@ -352,13 +366,189 @@ impl JWTGuard {
 #[cfg(test)]
 const DEFAULT_RATE_LIMITER_MAX_KEYS: usize = 65_536;
 
-/// Token bucket rate limiter executing in Rust with bounded key storage.
+const RATE_LIMITER_SHARDS: usize = 16;
+const LRU_NONE: usize = usize::MAX;
+const EXPIRED_PROBE_LIMIT: usize = 4;
+
+struct BucketNode {
+    key: String,
+    tokens: f64,
+    last_refill: Instant,
+    prev: usize,
+    next: usize,
+}
+
+struct RateLimiterShard {
+    map: HashMap<String, usize>,
+    slots: Vec<BucketNode>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+    max_keys: usize,
+}
+
+impl RateLimiterShard {
+    fn new(max_keys: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            max_keys,
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if prev != LRU_NONE {
+            self.slots[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.slots[idx].prev = LRU_NONE;
+        self.slots[idx].next = LRU_NONE;
+    }
+
+    #[inline]
+    fn push_tail(&mut self, idx: usize) {
+        self.slots[idx].prev = self.tail;
+        self.slots[idx].next = LRU_NONE;
+        if self.tail != LRU_NONE {
+            self.slots[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: usize) {
+        if self.tail != idx {
+            self.unlink(idx);
+            self.push_tail(idx);
+        }
+    }
+
+    fn evict_slot(&mut self, idx: usize) -> usize {
+        self.unlink(idx);
+        let old_key = std::mem::take(&mut self.slots[idx].key);
+        self.map.remove(&old_key);
+        idx
+    }
+
+    fn acquire(
+        &mut self,
+        key: &str,
+        needed: f64,
+        capacity: f64,
+        refill_rate: f64,
+        now: Instant,
+    ) -> bool {
+        if needed == 0.0 {
+            return true;
+        }
+        if let Some(&idx) = self.map.get(key) {
+            let node = &mut self.slots[idx];
+            let elapsed = now
+                .saturating_duration_since(node.last_refill)
+                .as_secs_f64();
+            if elapsed > 0.0 {
+                let refilled = elapsed * refill_rate;
+                node.tokens = (node.tokens + refilled).min(capacity);
+                node.last_refill = now;
+            }
+            let allowed = if node.tokens >= needed {
+                node.tokens -= needed;
+                true
+            } else {
+                false
+            };
+            self.touch(idx);
+            return allowed;
+        }
+
+        let mut reused_slot: Option<usize> = None;
+        if self.map.len() >= self.max_keys {
+            let mut cur = self.head;
+            let mut checked = 0usize;
+            while cur != LRU_NONE && checked < EXPIRED_PROBE_LIMIT {
+                let next = self.slots[cur].next;
+                let node = &self.slots[cur];
+                let effective = if refill_rate > 0.0 {
+                    let elapsed = now
+                        .saturating_duration_since(node.last_refill)
+                        .as_secs_f64();
+                    node.tokens + elapsed * refill_rate
+                } else {
+                    node.tokens
+                };
+                if effective >= capacity {
+                    let freed = self.evict_slot(cur);
+                    if reused_slot.is_none() {
+                        reused_slot = Some(freed);
+                    } else {
+                        self.free.push(freed);
+                    }
+                }
+                cur = next;
+                checked += 1;
+            }
+            if self.map.len() >= self.max_keys {
+                return false;
+            }
+        }
+
+        let slot_idx = if let Some(idx) = reused_slot.or_else(|| self.free.pop()) {
+            let slot = &mut self.slots[idx];
+            slot.key = key.to_string();
+            slot.tokens = capacity - needed;
+            slot.last_refill = now;
+            slot.prev = LRU_NONE;
+            slot.next = LRU_NONE;
+            idx
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(BucketNode {
+                key: key.to_string(),
+                tokens: capacity - needed,
+                last_refill: now,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            idx
+        };
+        self.map.insert(self.slots[slot_idx].key.clone(), slot_idx);
+        self.push_tail(slot_idx);
+        true
+    }
+
+    fn current_tokens(&self, key: &str, capacity: f64, refill_rate: f64) -> f64 {
+        let Some(&idx) = self.map.get(key) else {
+            return capacity;
+        };
+        let node = &self.slots[idx];
+        let elapsed = Instant::now()
+            .saturating_duration_since(node.last_refill)
+            .as_secs_f64();
+        (node.tokens + elapsed * refill_rate).min(capacity)
+    }
+}
+
+/// Token bucket rate limiter executing in Rust with sharded O(1) bounded LRU key storage.
 #[pyclass(name = "RateLimiter", frozen, immutable_type)]
 pub struct RateLimiter {
     capacity: f64,
     refill_rate_per_sec: f64,
-    max_keys: usize,
-    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+    hash_seed: u64,
+    shards: Box<[Mutex<RateLimiterShard>]>,
 }
 
 #[pymethods]
@@ -378,58 +568,41 @@ impl RateLimiter {
         if max_keys == 0 {
             return Err(PyValueError::new_err("max_keys must be > 0"));
         }
+        let shard_count = if max_keys >= RATE_LIMITER_SHARDS {
+            RATE_LIMITER_SHARDS
+        } else {
+            1
+        };
+        let base = max_keys / shard_count;
+        let rem = max_keys % shard_count;
+        let shards: Vec<Mutex<RateLimiterShard>> = (0..shard_count)
+            .map(|idx| Mutex::new(RateLimiterShard::new(base + usize::from(idx < rem))))
+            .collect();
+        let mut seed_bytes = [0u8; 8];
+        vertebra_core::id::fill_fast_random(&mut seed_bytes);
         Ok(Self {
             capacity: cap_f,
             refill_rate_per_sec,
-            max_keys,
-            buckets: Mutex::new(HashMap::new()),
+            hash_seed: u64::from_ne_bytes(seed_bytes),
+            shards: shards.into_boxed_slice(),
         })
     }
 
     #[pyo3(signature = (key, tokens=1))]
     pub fn acquire(&self, key: &str, tokens: u64) -> bool {
+        if tokens == 0 {
+            return true;
+        }
         let needed = tokens as f64;
         if self.capacity < needed {
             return false;
         }
         let now = Instant::now();
-        let mut buckets = self
-            .buckets
+        let mut shard = self
+            .shard_for(key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((current_tokens, last_refill)) = buckets.get_mut(key) {
-            let elapsed = now.duration_since(*last_refill).as_secs_f64();
-            if elapsed > 0.0 {
-                let refilled = elapsed * self.refill_rate_per_sec;
-                *current_tokens = (*current_tokens + refilled).min(self.capacity);
-                *last_refill = now;
-            }
-            if *current_tokens >= needed {
-                *current_tokens -= needed;
-                return true;
-            }
-            return false;
-        }
-        if buckets.len() >= self.max_keys {
-            if self.refill_rate_per_sec > 0.0 {
-                let cap = self.capacity;
-                let rate = self.refill_rate_per_sec;
-                buckets.retain(|_, (toks, last)| {
-                    let elapsed = now.duration_since(*last).as_secs_f64();
-                    *toks + elapsed * rate < cap
-                });
-            }
-            if buckets.len() >= self.max_keys
-                && let Some(oldest_key) = buckets
-                    .iter()
-                    .min_by_key(|(_, (_, last))| *last)
-                    .map(|(k, _)| k.clone())
-            {
-                buckets.remove(&oldest_key);
-            }
-        }
-        buckets.insert(key.to_string(), (self.capacity - needed, now));
-        true
+        shard.acquire(key, needed, self.capacity, self.refill_rate_per_sec, now)
     }
 
     /// Return the integer number of tokens currently available for `key` without consuming any.
@@ -457,18 +630,48 @@ impl RateLimiter {
 }
 
 impl RateLimiter {
+    #[inline]
+    fn shard_for(&self, key: &str) -> &Mutex<RateLimiterShard> {
+        if self.shards.len() == 1 {
+            return &self.shards[0];
+        }
+        let mut hasher = DefaultHasher::new();
+        hasher.write_u64(self.hash_seed);
+        hasher.write(key.as_bytes());
+        let idx = (hasher.finish() as usize) & (self.shards.len() - 1);
+        &self.shards[idx]
+    }
+
     fn current_tokens(&self, key: &str) -> f64 {
-        let buckets = self
-            .buckets
+        let shard = self
+            .shard_for(key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(&(stored_tokens, last_refill)) = buckets.get(key) else {
-            return self.capacity;
-        };
-        let elapsed = Instant::now()
-            .saturating_duration_since(last_refill)
-            .as_secs_f64();
-        (stored_tokens + elapsed * self.refill_rate_per_sec).min(self.capacity)
+        shard.current_tokens(key, self.capacity, self.refill_rate_per_sec)
+    }
+
+    #[cfg(test)]
+    fn total_keys(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .map
+                    .len()
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn set_bucket_for_test(&self, key: &str, tokens: f64, last_refill: Instant) {
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = *shard.map.get(key).expect("key must exist in shard");
+        shard.slots[idx].tokens = tokens;
+        shard.slots[idx].last_refill = last_refill;
     }
 }
 
@@ -687,6 +890,15 @@ mod tests {
                 .err()
                 .expect("expected ValueError for empty secret");
             assert!(err.is_instance_of::<PyValueError>(py));
+            let blank_err = JWTGuard::py_new(b"                                ", 60)
+                .err()
+                .expect("expected ValueError for blank secret");
+            assert!(blank_err.is_instance_of::<PyValueError>(py));
+            let short_err = JWTGuard::py_new(b"short-secret-under-32-bytes", 60)
+                .err()
+                .expect("expected ValueError for short secret");
+            assert!(short_err.is_instance_of::<PyValueError>(py));
+            assert!(JWTGuard::py_new(b"0123456789abcdef0123456789abcdef", 60).is_ok());
             assert!(
                 RateLimiter::py_new(0, 1.0, 10)
                     .err()
@@ -720,10 +932,41 @@ mod tests {
         });
 
         let limiter = RateLimiter::py_new(1, 0.0, 2).unwrap();
+        assert!(limiter.acquire("zero-before", 0));
+        assert_eq!(limiter.total_keys(), 0);
         assert!(limiter.acquire("k1", 1));
         assert!(limiter.acquire("k2", 1));
-        assert!(limiter.acquire("k3", 1));
-        assert_eq!(limiter.buckets.lock().unwrap().len(), 2);
+        assert!(limiter.acquire("zero-full", 0));
+        assert!(!limiter.acquire("k3", 1));
+        assert!(!limiter.acquire("k1", 1));
+        assert_eq!(limiter.remaining("k1"), 0);
+        assert_eq!(limiter.total_keys(), 2);
+
+        let sharded = RateLimiter::py_new(1, 0.0, 32).unwrap();
+        assert_eq!(sharded.shards.len(), RATE_LIMITER_SHARDS);
+        let admitted = (0..128)
+            .filter(|idx| sharded.acquire(&format!("client-{idx}"), 1))
+            .count();
+        assert!(admitted > 0 && admitted <= 32);
+        assert_eq!(sharded.total_keys(), admitted);
+    }
+
+    #[test]
+    fn test_rate_limiter_probe_unlinks_expired_behind_active_head() {
+        let limiter = RateLimiter::py_new(1, 1.0, 2).unwrap();
+        assert!(limiter.acquire("active_head", 1));
+        assert!(limiter.acquire("expired_second", 1));
+        assert!(!limiter.acquire("blocked_while_full", 1));
+
+        limiter.set_bucket_for_test(
+            "expired_second",
+            0.0,
+            Instant::now() - Duration::from_secs(2),
+        );
+        assert!(limiter.acquire("new_caller", 1));
+        assert!(!limiter.acquire("active_head", 1));
+        assert_eq!(limiter.remaining("active_head"), 0);
+        assert_eq!(limiter.total_keys(), 2);
     }
 
     #[test]
@@ -735,7 +978,7 @@ mod tests {
         assert_eq!(limiter.reset_after("new", 1), 0.0);
         assert_eq!(limiter.reset_after("new", 5), 0.0);
         assert_eq!(limiter.reset_after("new", 0), 0.0);
-        assert!(limiter.buckets.lock().unwrap().is_empty());
+        assert_eq!(limiter.total_keys(), 0);
 
         // Partially depleted bucket reflects remaining tokens and deficit wait.
         assert!(limiter.acquire("k1", 3));
@@ -759,12 +1002,7 @@ mod tests {
         );
 
         // Post-refill recovery after 1s at 2.0 tokens/sec restores 2 tokens without consuming.
-        {
-            let mut buckets = limiter.buckets.lock().unwrap();
-            let entry = buckets.get_mut("k1").unwrap();
-            entry.0 = 0.0;
-            entry.1 = Instant::now() - Duration::from_secs(1);
-        }
+        limiter.set_bucket_for_test("k1", 0.0, Instant::now() - Duration::from_secs(1));
         assert_eq!(limiter.remaining("k1"), 2);
         assert_eq!(limiter.reset_after("k1", 1), 0.0);
         assert_eq!(limiter.reset_after("k1", 2), 0.0);
@@ -775,12 +1013,7 @@ mod tests {
         );
 
         // Refill is capped at capacity after extended idle time.
-        {
-            let mut buckets = limiter.buckets.lock().unwrap();
-            let entry = buckets.get_mut("k1").unwrap();
-            entry.0 = 0.0;
-            entry.1 = Instant::now() - Duration::from_secs(10);
-        }
+        limiter.set_bucket_for_test("k1", 0.0, Instant::now() - Duration::from_secs(10));
         assert_eq!(limiter.remaining("k1"), 5);
         assert_eq!(limiter.reset_after("k1", 5), 0.0);
     }
@@ -814,12 +1047,12 @@ mod tests {
 
         let poisoned = Arc::clone(&limiter);
         let _ = std::thread::spawn(move || {
-            let _guard = poisoned.buckets.lock().unwrap();
+            let _guard = poisoned.shard_for("p").lock().unwrap();
             panic!("intentional poison");
         })
         .join();
 
-        assert!(limiter.buckets.is_poisoned());
+        assert!(limiter.shard_for("p").is_poisoned());
         assert_eq!(limiter.remaining("p"), 2);
         assert_eq!(limiter.reset_after("p", 1), 0.0);
         assert_eq!(limiter.remaining("unknown"), 3);

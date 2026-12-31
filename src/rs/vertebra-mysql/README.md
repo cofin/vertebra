@@ -31,7 +31,7 @@ Install optional third-party integrations directly as needed (`uv add sqlalchemy
 - Statement pipelining (`driver.pipeline()`), out-of-band `KILL QUERY` cancellation, and change stream support (`SyncMySQLChangeStreamSource`, `AsyncMySQLChangeStreamSource`).
 - Cloud IAM token authentication via `AWSRDSIAMTokenProvider`, `AzureEntraTokenProvider`, and Google Cloud SQL (IAM on `:3306` or zero-sidecar `:3307` mTLS dialer), with lazy `effective_ssl_ca` resolution (auto-supplying the AWS RDS root CA bundle for remote AWS RDS IAM targets) and custom root CA support via `ssl_ca` on `MySQLConfig` or `ca_pem`/`ssl_ca` in DB-API `connect_args`.
 - Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker connection leasing across worker processes.
-- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`mysql+vertebra://`, `mysql+vertebra_async://`, and `+vtb`/`+vtb_async` aliases), and SQLSpec configs (`MySQLSyncConfig`, `MySQLAsyncConfig`).
+- Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`mysql+vertebra://` and `mysql+vertebra_async://`), and SQLSpec configs (`MySQLSyncConfig`, `MySQLAsyncConfig`).
 
 ## Quickstart
 
@@ -99,7 +99,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Sync (`mysql+vertebra://` or `mysql+vtb://`):
+Sync (`mysql+vertebra://`):
 
 ```python
 from sqlalchemy import create_engine, text
@@ -110,7 +110,7 @@ with engine.connect() as conn:
 engine.dispose()
 ```
 
-Async (`mysql+vertebra_async://` or `mysql+vtb_async://`):
+Async (`mysql+vertebra_async://`):
 
 ```python
 import asyncio

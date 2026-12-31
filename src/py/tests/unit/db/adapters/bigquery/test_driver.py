@@ -48,7 +48,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
 from vertebra.extensions.sqlspec.adapters.bigquery import (
     BigQuerySyncDriver as SQLSpecBigQuerySyncDriver,
 )
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.storage import SigningConfig, SyncObjectStore
 from vertebra.typing import (
     FrozenBaseStruct,
@@ -135,7 +135,7 @@ def test_sync_bigquery_driver_queries_dry_run_and_transactions(
         labels={"Env Name!": "Prod-01"},
     )
     store = SyncObjectStore(f"file://{tmp_path}")
-    backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
+    backend = SQLSpecObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
     with SyncBigQueryDriver(cfg) as driver:
         rows = driver.select("SELECT id, name, score FROM metrics WHERE id >= @min_id", {"min_id": 1})
         assert rows == [
@@ -1231,7 +1231,7 @@ async def test_async_bigquery_driver_arrow_object_store_and_object_tables(
             endpoint="https://storage.example.com",
         ),
     )
-    backend = ObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
+    backend = SQLSpecObjectStoreBackend(f"file://{tmp_path}/warehouse", store=store)
 
     async with AsyncBigQueryDriver(cfg) as driver:
         cursor = await driver.select_to_arrow("SELECT id, name, score FROM metrics")

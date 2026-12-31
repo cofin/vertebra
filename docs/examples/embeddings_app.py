@@ -5,8 +5,9 @@ __all__ = ("SearchHit", "SearchRequest", "SearchResponse", "VectorSearchControll
 # --8<-- [start:example]
 import msgspec
 
-from vertebra import Controller, JSONBody, NamedDependency, Provider, Vertebra, post
+from vertebra import Controller, NamedDependency, Provider, Vertebra, post
 from vertebra.embeddings import Embedder, StaticEmbedder
+from vertebra.framework.params import JSONBody
 
 
 class SearchRequest(msgspec.Struct):

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     )
     from vertebra.framework.middleware.pipeline import MiddlewareCallable
     from vertebra.framework.routing.response_cache import ResponseCacheConfig
+    from vertebra.framework.security.policy import AuthenticationPolicy
     from vertebra.server.offload import JwksOffloadSpec, StaticMountOffloadSpec
     from vertebra.telemetry.logger import RequestLoggingConfig
 
@@ -71,7 +72,9 @@ class AppConfig(msgspec.Struct, kw_only=True):
     di_check_graph_divergence_ignore: list[Any] = msgspec.field(default_factory=list)
     """Dependency keys excluded from shared-scope graph divergence checks."""
     guards: list[Callable[..., Any]] = msgspec.field(default_factory=list)
+    auth: "AuthenticationPolicy | None" = None
     middleware: "list[MiddlewareCallable]" = msgspec.field(default_factory=list)
+    websocket_middleware: list[Any] = msgspec.field(default_factory=list)
     cors_config: "CORSConfig | None" = None
     compression_config: "CompressionConfig | None" = None
     proxy_headers_config: "ProxyHeadersConfig | None" = None

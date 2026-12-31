@@ -1,7 +1,12 @@
 # Bundle Activity Log
 
+## 2026-12-31
+
+- 2026-12-31 `archive`: pre-release-review-cleanup-and-alignment-plan (Pre-Release Review, Cleanup, and Alignment Plan) — 8 task(s) closed; removed from specs/
+
 ## 2026-12-30
 
+- 2026-12-30 `spec`: Created pre-release-review-cleanup-and-alignment-plan (Pre-Release Review, Cleanup, and Alignment Plan).
 - 2026-12-30 `learn`: Updated Rust `repo:` citations, relative links, footnotes, and prose across knowledge, product, research, and skill docs after PR #696 (`20877a810`) split `vertebra-core/src/py_async.rs`, `vertebra-py/src/msgspec_bridge.rs`, and `vertebra-resp/src/client.rs` into module directories (`py_async/{mod,awaitable}.rs`, `msgspec_bridge/{mod,dispatch}.rs`, `client/engine.rs`), updated `vertebra-duckdb/src/values.rs::duck_value_to_py` to `duck_value_to_py_with_types` in `rust-driver-crate-limitations.md`, and pointed the example `SpscRing` URI in `.agents/skills/review-docs-okf/references/okf-frontmatter.md` to `channel/spsc.rs`.
 - 2026-12-30 `archive`: python-optimization-cleanup (Python Optimization, Naming Cleanup, and Ecosystem Alignment) — 11 task(s) closed; removed from specs/
 - 2026-12-30 `sync`: Closed 0 task(s), recorded 1 commit(s), freed 0 claim(s), updated 4 file(s).

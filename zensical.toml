@@ -1,6 +1,6 @@
 [project]
 site_name = "Vertebra"
-site_description = "One runtime for Python and TypeScript: backend, frontend, web, gRPC, workers, and standalone apps."
+site_description = "HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python."
 site_url = "https://cofin.github.io/vertebra/"
 repo_url = "https://github.com/cofin/vertebra"
 repo_name = "cofin/vertebra"
@@ -20,153 +20,155 @@ nav = [
     { "Configuration" = "getting-started/configuration.md" },
     { "CLI" = "getting-started/cli.md" },
     { "Migration Guide" = "getting-started/migration.md" },
-    { "Examples" = "examples/index.md" },
     { "Changelog" = "changelog/index.md" },
   ] },
   { "Usage" = [
     { "Overview" = "usage/index.md" },
-    { "Framework & Routing" = [
-      { "Routing, Controllers & Procedures" = "usage/routing-and-handlers.md" },
-      { "DI, Security & OpenAPI" = "usage/framework-features.md" },
-      { "Passkeys, OAuth & App Associations" = [
+    { "Framework and Routing" = [
+      { "Routing, Controllers and Procedures" = "usage/routing-and-handlers.md" },
+      { "DI, Security and OpenAPI" = "usage/framework-features.md" },
+      { "Passkeys and OAuth" = [
         { "Overview" = "usage/native-webview-identity/index.md" },
         { "First-Party Auth Sessions" = "usage/native-webview-identity/sessions.md" },
-        { "Local Accounts, MFA & API Keys" = "usage/native-webview-identity/accounts.md" },
+        { "Local Accounts, MFA and API Keys" = "usage/native-webview-identity/accounts.md" },
         { "Passkeys" = "usage/native-webview-identity/passkeys.md" },
-        { "OAuth & OpenID Connect" = "usage/native-webview-identity/oauth.md" },
-        { "WebSocket Tokens & App Associations" = "usage/native-webview-identity/native-apps.md" },
+        { "OAuth and OpenID Connect" = "usage/native-webview-identity/oauth.md" },
+        { "WebSocket Tokens and App Associations" = "usage/native-webview-identity/native-apps.md" },
       ] },
-      { "Queues, LiveState, Email & Telemetry" = "usage/queues-and-realtime.md" },
+      { "Queues, LiveState, Email and Telemetry" = "usage/queues-and-realtime.md" },
       { "Migrating from Litestar" = "usage/litestar-migration.md" },
     ] },
-    { "Server & Runtime" = [
-      { "Server & Workers" = "usage/server-and-workers.md" },
-      { "Packaging & Deployment" = "usage/packaging-and-deployment.md" },
+    { "Server and Runtime" = [
+      { "Server and Workers" = "usage/server-and-workers.md" },
+      { "Packaging and Deployment" = "usage/packaging-and-deployment.md" },
       { "Testing" = [
         { "Overview" = "usage/testing/index.md" },
-        { "Lifespan, Requests & Streaming" = "usage/testing/requests.md" },
+        { "Lifespan, Requests and Streaming" = "usage/testing/requests.md" },
         { "Mounted Sub-Applications" = "usage/testing/mounts.md" },
         { "WebSocket Endpoints" = "usage/testing/websockets.md" },
         { "LiveState Sockets" = "usage/testing/livestate.md" },
-        { "Fixtures & In-Memory Backends" = "usage/testing/fixtures.md" },
+        { "Fixtures and In-Memory Backends" = "usage/testing/fixtures.md" },
       ] },
     ] },
     { "Databases" = [
-      { "Overview & Drivers" = "usage/databases.md" },
-      { "Cloud Dialers (Cloud SQL & AlloyDB)" = "usage/cloud-dialers.md" },
-      { "RLS, CDC & Arrow Analytics" = "usage/analytics-and-cdc.md" },
-      { "SQLSpec, SQLAlchemy & Extensions" = "usage/extensions.md" },
+      { "Overview and Drivers" = "usage/databases.md" },
+      { "Cloud Dialers" = "usage/cloud-dialers.md" },
+      { "RLS, CDC and Arrow Analytics" = "usage/analytics-and-cdc.md" },
+      { "SQLSpec, SQLAlchemy and Extensions" = "usage/extensions.md" },
     ] },
     { "Object Storage" = [
-      { "Overview & Backends" = "usage/storage.md" },
-      { "GCS, Active ADC & Presigning" = "usage/storage-auth-and-signing.md" },
-      { "Range Reads, Parquet & Attachments" = "usage/storage-parquet-and-orm.md" },
+      { "Overview and Backends" = "usage/storage.md" },
+      { "GCS, Active ADC and Presigning" = "usage/storage-auth-and-signing.md" },
+      { "Range Reads, Parquet and Attachments" = "usage/storage-parquet-and-orm.md" },
     ] },
-    { "AI, Agents & Embeddings" = [
-      { "MCP, Skills & Stdio Bridge" = "usage/agent-protocols.md" },
-      { "A2A, WebMCP & Workflows" = "usage/a2a-and-workflows.md" },
-      { "Vector Embeddings & Slabs" = "usage/embeddings-and-vectors.md" },
+    { "AI, Agents and Embeddings" = [
+      { "MCP, Skills and Stdio Bridge" = "usage/agent-protocols.md" },
+      { "A2A, WebMCP and Workflows" = "usage/a2a-and-workflows.md" },
+      { "Vector Embeddings and Slabs" = "usage/embeddings-and-vectors.md" },
     ] },
-    { "Frontend & Client SDK" = [
-      { "Bundler, Inertia v3 & QuickJS SSR" = "usage/frontend-and-ssr.md" },
-      { "TypeScript SDK & Framework Adapters" = "usage/typescript-sdk.md" },
+    { "Frontend and Client SDK" = [
+      { "Bundler, Inertia v3 and QuickJS SSR" = "usage/frontend-and-ssr.md" },
+      { "TypeScript SDK and Framework Adapters" = "usage/typescript-sdk.md" },
       { "Static SPAs and Tauri sidecars" = "usage/native-webview.md" },
     ] },
   ] },
   { "Architecture" = [
     { "Overview" = "architecture/index.md" },
-    { "Runtime & Shared-Memory IPC" = "architecture/runtime-and-ipc.md" },
-    { "HTTP/1.1, HTTP/2, HTTP/3 & gRPC Ingress" = "architecture/http-ingress.md" },
-    { "PyO3 Bridge & Worker Lanes" = "architecture/pyo3-and-workers.md" },
-    { "Bundler, QuickJS SSR & TypeScript SDK" = "architecture/bundler-and-client.md" },
+    { "Runtime and Shared-Memory IPC" = "architecture/runtime-and-ipc.md" },
+    { "HTTP/1.1, HTTP/2, HTTP/3 and gRPC Ingress" = "architecture/http-ingress.md" },
+    { "PyO3 Bridge and Worker Lanes" = "architecture/pyo3-and-workers.md" },
+    { "Bundler, QuickJS SSR and TypeScript SDK" = "architecture/bundler-and-client.md" },
     { "Benchmarks" = "architecture/benchmarks.md" },
   ] },
   { "Reference" = [
     { "Overview" = "reference/index.md" },
-    { "Framework & Routing" = [
+    { "Framework and Routing" = [
       { "vertebra" = [
         { "Overview" = "reference/vertebra/index.md" },
-        { "Application & Routing" = "reference/vertebra/application.md" },
+        { "Application and Routing" = "reference/vertebra/application.md" },
         { "WebSocket Routes" = "reference/vertebra/websockets.md" },
-        { "Configuration & Plugins" = "reference/vertebra/configuration.md" },
+        { "Configuration and Plugins" = "reference/vertebra/configuration.md" },
       ] },
-      { "Framework" = [
-        { "Overview" = "reference/framework/index.md" },
-        { "DI, OpenAPI & AsyncAPI" = "reference/framework/di-and-openapi.md" },
-        { "Live State & Procedures" = "reference/framework/live-state.md" },
-        { "Static Files & SPAs" = "reference/framework/static-files.md" },
-        { "Email & Stores" = "reference/framework/email-and-stores.md" },
-      ] },
-      { "Security, Passkeys & OAuth" = [
+      { "Dependency Injection (vertebra.di)" = "reference/di.md" },
+      { "Cache Stores (vertebra.cache)" = "reference/cache.md" },
+      { "Framework Overview" = "reference/framework/index.md" },
+      { "OpenAPI and AsyncAPI" = "reference/framework/openapi-and-asyncapi.md" },
+      { "Live State and Procedures" = "reference/framework/live-state.md" },
+      { "Static Files and SPAs" = "reference/framework/static-files.md" },
+      { "Email and Stores" = "reference/framework/email-and-stores.md" },
+      { "Security, Passkeys and OAuth" = [
         { "Overview" = "reference/auth/index.md" },
-        { "Policy, Guards & CSRF" = "reference/auth/policy.md" },
-        { "Refresh Tokens & Cookie JWT" = "reference/auth/tokens.md" },
-        { "Accounts, MFA & Passkeys" = "reference/auth/accounts.md" },
-        { "OAuth, OIDC & App Associations" = "reference/auth/oauth.md" },
+        { "Policy, Guards and CSRF" = "reference/auth/policy.md" },
+        { "Refresh Tokens and Cookie JWT" = "reference/auth/tokens.md" },
+        { "Accounts, MFA and Passkeys" = "reference/auth/accounts.md" },
+        { "OAuth, OIDC and App Associations" = "reference/auth/oauth.md" },
       ] },
       { "Task Queues" = [
         { "Overview" = "reference/queues/index.md" },
-        { "Configuration & Service" = "reference/queues/service.md" },
-        { "Cron & Backends" = "reference/queues/backends.md" },
+        { "Configuration and Service" = "reference/queues/service.md" },
+        { "Cron and Backends" = "reference/queues/backends.md" },
       ] },
     ] },
-    { "Server & Runtime" = [
-      { "Server & Workers" = [
-        { "Overview" = "reference/server/index.md" },
-        { "Workers, Lanes & Runners" = "reference/server/workers.md" },
-        { "Cgroups, Z-Pages & Drain" = "reference/server/operations.md" },
-      ] },
-      { "Telemetry & Logging" = "reference/telemetry.md" },
-      { "Build, Wasm & Supervisor" = [
+    { "Server and Runtime" = [
+      { "Server Overview" = "reference/server/index.md" },
+      { "Workers, Lanes and Runners" = "reference/server/workers.md" },
+      { "Cgroups, Z-Pages and Drain" = "reference/server/operations.md" },
+      { "Telemetry and Logging" = "reference/telemetry.md" },
+      { "Build, Wasm and Supervisor" = [
         { "Overview" = "reference/build-and-wasm/index.md" },
-        { "Build & Packaging" = "reference/build-and-wasm/build.md" },
-        { "Schema & Client Codegen" = "reference/build-and-wasm/codegen.md" },
-        { "Wasm Sandbox & Supervisor" = "reference/build-and-wasm/wasm.md" },
+        { "Build and Packaging" = "reference/build-and-wasm/build.md" },
+        { "Schema and Client Codegen" = "reference/build-and-wasm/codegen.md" },
+        { "Wasm Sandbox and Supervisor" = "reference/build-and-wasm/wasm.md" },
       ] },
       { "CLI Reference" = "reference/cli.md" },
     ] },
     { "Databases" = [
-      { "Database Drivers & Pools" = [
+      { "Database Drivers and Pools" = [
         { "Overview" = "reference/db/index.md" },
-        { "Registry, Contracts & DB-API" = "reference/db/core.md" },
-        { "Drivers, Dialers, CDC & RLS" = "reference/db/drivers.md" },
+        { "Registry, Contracts and DB-API" = "reference/db/core.md" },
+        { "Drivers, Dialers, CDC and RLS" = "reference/db/drivers.md" },
       ] },
       { "Database Capabilities" = "reference/database-capabilities.md" },
-      { "SQLSpec, Alchemy & Extensions" = [
+      { "SQLSpec, Alchemy and Extensions" = [
         { "Overview" = "reference/extensions/index.md" },
         { "Litestar" = "reference/extensions/litestar.md" },
         { "SQLSpec" = "reference/extensions/sqlspec.md" },
-        { "SQLAlchemy, Alchemy & Django" = "reference/extensions/sqlalchemy.md" },
+        { "SQLAlchemy, Alchemy and Django" = "reference/extensions/sqlalchemy.md" },
         { "Oracle APEX" = "reference/extensions/apex.md" },
-        { "gRPC & SHM Broker" = "reference/extensions/grpc.md" },
+        { "gRPC and SHM Broker" = "reference/extensions/grpc.md" },
       ] },
     ] },
     { "Object Storage" = [
       { "Overview" = "reference/storage/index.md" },
-      { "Stores & Backends" = "reference/storage/stores.md" },
-      { "Readers, Signing & Ranges" = "reference/storage/io.md" },
+      { "Stores and Backends" = "reference/storage/stores.md" },
+      { "Readers, Signing and Ranges" = "reference/storage/io.md" },
     ] },
-    { "Frontend & Client SDK" = [
-      { "Inertia, HTMX & SSR" = "reference/inertia.md" },
-      { "@vertebra/client (TypeScript)" = "reference/typescript-client.md" },
+    { "Frontend and Client SDK" = [
+      { "Inertia, HTMX and SSR" = "reference/inertia.md" },
+      { "@vertebra/client (TypeScript)" = [
+        { "Core, HTTP and Realtime" = "reference/typescript-client/index.md" },
+        { "Agents, APEX and Binary Streams" = "reference/typescript-client/agents-and-data.md" },
+        { "Framework Adapters" = "reference/typescript-client/adapters.md" },
+      ] },
     ] },
-    { "Agents & Native SDKs" = [
-      { "Agent Runtime (MCP & A2A)" = [
+    { "Agents" = [
+      { "Agent Runtime (MCP and A2A)" = [
         { "Overview" = "reference/agent/index.md" },
-        { "Runtime, Providers & Tools" = "reference/agent/runtime.md" },
-        { "A2A Protocol & Bridges" = "reference/agent/a2a.md" },
-        { "Workflows, Checkpoints & Sessions" = "reference/agent/workflows.md" },
+        { "Runtime, Providers and Tools" = "reference/agent/runtime.md" },
+        { "A2A Protocol and Bridges" = "reference/agent/a2a.md" },
+        { "Workflows, Checkpoints and Sessions" = "reference/agent/workflows.md" },
       ] },
       { "Model Context Protocol" = "reference/mcp.md" },
-      { "PyO3 Native Stubs" = [
-        { "Overview" = "reference/native-stubs/index.md" },
-        { "Core Runtime & Protocol Views" = "reference/native-stubs/core.md" },
-        { "Outbound HTTP & Provider Streams" = "reference/native-stubs/http.md" },
-        { "Bundler & QuickJS SSR" = "reference/native-stubs/bundler.md" },
-        { "Storage & Database Drivers" = "reference/native-stubs/data.md" },
-      ] },
+    ] },
+    { "PyO3 Native Stubs" = [
+      { "Overview" = "reference/native-stubs/index.md" },
+      { "Core Runtime and Protocol Views" = "reference/native-stubs/core.md" },
+      { "Outbound HTTP and Provider Streams" = "reference/native-stubs/http.md" },
+      { "Bundler and QuickJS SSR" = "reference/native-stubs/bundler.md" },
+      { "Storage and Database Drivers" = "reference/native-stubs/data.md" },
     ] },
   ] },
+  { "Examples" = "examples/index.md" },
 ]
 
 [project.theme]
@@ -214,6 +216,7 @@ generator = false
 "backpressure.md" = "architecture/http-ingress.md"
 "parallelism.md" = "architecture/pyo3-and-workers.md"
 "usage/databases-and-storage.md" = "usage/databases.md"
+"reference/framework/di-and-openapi.md" = "reference/di.md"
 
 [project.plugins.mkdocstrings]
 default_handler = "python"

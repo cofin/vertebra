@@ -92,10 +92,11 @@ def escape_html(value: Any) -> str:
 
 
 def sanitize_url(raw: Any) -> str | None:
-    """Allow only safe relative paths or ``http``/``https``/``mailto`` URLs.
+    r"""Allow only safe relative paths or ``http``/``https``/``mailto`` URLs.
 
     Neutralizes ``javascript:``, ``data:``, ``vbscript:``, protocol-relative ``//``,
-    and control-character obfuscated URLs by returning ``None``.
+    backslash-obfuscated paths such as ``/\evil.com``, and control-character obfuscated
+    URLs by returning ``None``.
     """
     if not isinstance(raw, str):
         return None
@@ -103,6 +104,8 @@ def sanitize_url(raw: Any) -> str | None:
     if not trimmed:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed):
+        return None
+    if "\\" in trimmed:
         return None
     if trimmed.startswith("//"):
         return None

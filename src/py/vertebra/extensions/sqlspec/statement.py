@@ -13,7 +13,35 @@ from vertebra.utils.serializers import decode_json, encode_json
 if TYPE_CHECKING:
     from sqlspec.core import DriverParameterProfile
 
-__all__ = ("build_cached_statement_config", "coerce_declared_json", "native_statement_config")
+__all__ = (
+    "DeclaredJsonCoercer",
+    "build_cached_statement_config",
+    "coerce_declared_json",
+    "native_statement_config",
+)
+
+
+class DeclaredJsonCoercer:
+    """Value-comparable callable adapting a custom JSON serializer for ``declared_json_coercer``."""
+
+    __slots__ = ("serializer",)
+
+    def __init__(self, serializer: Callable[[Any], str]) -> None:
+        self.serializer = serializer
+
+    def __call__(self, value: Any, declared_type: str) -> Any:
+        _ = declared_type
+        if value is None or isinstance(value, str):
+            return value
+        return self.serializer(value)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, DeclaredJsonCoercer):
+            return bool(self.serializer == other.serializer)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((DeclaredJsonCoercer, self.serializer))
 
 
 def coerce_declared_json(value: Any, declared_type: str) -> Any:

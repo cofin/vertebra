@@ -1,9 +1,11 @@
-"""Native ``vtb db`` Click command group wrapping Advanced Alchemy migrations and shell."""
+"""Advanced Alchemy backend integration for the unified ``vtb db`` Click command group."""
 
+import os
 from typing import TYPE_CHECKING, Any, cast
 
 import click
 
+from vertebra.cli.db import register_db_backend
 from vertebra.cli.plugin_registry import (
     VertebraGroup,
     config_option_callback,
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
 __all__ = (
     "db_group",
     "get_alchemy_plugin",
+    "prepare_alchemy_cli_context",
     "register_alchemy_cli",
 )
 
@@ -46,18 +49,27 @@ def get_alchemy_plugin(app: Any) -> "AlchemyPlugin | None":
     )
 
 
+def prepare_alchemy_cli_context(ctx: click.Context) -> None:
+    """Populate Click state with Advanced Alchemy configs from the app plugin or env."""
+    import_optional("vertebra.extensions.sqlalchemy.alembic")
+    env = resolve_env_from_context(ctx)
+    state = ensure_cli_state_dict(ctx)
+    if not state.get("config_path"):
+        env_cfg = os.environ.get("ALCHEMY_CONFIG", "").strip()
+        if env_cfg:
+            state["config_path"] = env_cfg
+    if env is not None:
+        state["app"] = env
+        if not state.get("config_path") and not state.get("configs"):
+            plugin = get_alchemy_plugin(env.app)
+            if plugin is not None:
+                state["configs"] = list(plugin.config)
+
+
 @click.group(cls=VertebraGroup, name="db")
 def db_group() -> None:
     """Manage SQLAlchemy database migrations, fixtures, and interactive shell."""
-    import_optional("vertebra.extensions.sqlalchemy.alembic")
-    ctx = click.get_current_context()
-    env = resolve_env_from_context(ctx)
-    state = ensure_cli_state_dict(ctx)
-    if env is not None:
-        state["app"] = env
-        plugin = get_alchemy_plugin(env.app)
-        if plugin is not None and not state.get("configs"):
-            state["configs"] = list(plugin.config)
+    prepare_alchemy_cli_context(click.get_current_context())
 
 
 def _configure_db_group(group: click.Group) -> None:
@@ -88,8 +100,8 @@ def _configure_db_group(group: click.Group) -> None:
 
 
 def register_alchemy_cli(cli: click.Group) -> None:
-    """Mount ``db_group`` on ``cli`` as ``db``."""
-    cli.add_command(db_group, name="db")
+    """Register the Alchemy backend on the unified ``db`` group of ``cli`` without overwriting."""
+    register_db_backend(cli, "alchemy")
 
 
 _configure_db_group(cast("click.Group", db_group))

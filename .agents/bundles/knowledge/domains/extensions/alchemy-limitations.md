@@ -62,19 +62,19 @@ sources:
     title: Lazy exports for the Advanced Alchemy public surface
   - id: src-extensions-sqlalchemy-pg-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py
-    title: PostgreSQL +vtb dialect cast-rendering colspecs and BindTyping.RENDER_CASTS
+    title: PostgreSQL +vertebra dialect cast-rendering colspecs and BindTyping.RENDER_CASTS
   - id: src-extensions-sqlalchemy-types-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/types.py
     title: Custom PgVector and _SlottedVectorType.adapt() SQLAlchemy UserDefinedType definitions
   - id: src-extensions-sqlalchemy-duckdb-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/duckdb/dialect.py
-    title: DuckDB +vtb dialects built on SQLAlchemy PGDialect over the Vertebra DBAPI
+    title: DuckDB +vertebra dialects built on SQLAlchemy PGDialect over the Vertebra DBAPI
   - id: src-extensions-sqlalchemy-mysql-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py
-    title: MySQL +vtb dialect error extraction, charset detection, and disconnect checks
+    title: MySQL +vertebra dialect error extraction, charset detection, and disconnect checks
   - id: src-extensions-sqlalchemy-mssql-py
     resource: repo:src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py
-    title: SQL Server +vtb dialect version lookup, OUTPUT nextset, and disconnect checks
+    title: SQL Server +vertebra dialect version lookup, OUTPUT nextset, and disconnect checks
   - id: src-extensions-alchemy-native-py
     resource: repo:src/py/vertebra/extensions/alchemy/native.py
     title: Native AlchemyPlugin same-thread sync before_send and after_exception hooks
@@ -94,7 +94,7 @@ sources:
 - SQLAlchemy's `util.get_cls_kwargs()` inspects positional-or-keyword `__init__` arguments only, so `SyncBrokerPool` and `AsyncBrokerPool` declare `pool_size` and `max_overflow` before `*`, while `BigQuery` and `Spanner` inherit `_resolve_broker_pool_class` from `dialects/_base.py` with `_use_null_pool_when_unbrokered = True` [^src-extensions-alchemy-plugin-py].
 - `PgVector` (alongside `Vector`, `HalfVector`, `SparseVector`, `OracleVector`, and `SpannerVector`) inherits `_SlottedVectorType.adapt()` in `types.py`, preserving slotted attributes (`dimensions`, `column_name`, `precision`, `binary_format`) when SQLAlchemy adapts `PgVector(dim)` to `_PGVectorCast` [^src-extensions-sqlalchemy-pg-py] [^src-extensions-sqlalchemy-types-py].
 - `SyncDuckDBDialect` and `AsyncDuckDBDialect` in `dialects/duckdb/dialect.py` build on SQLAlchemy `PGDialect` with no `duckdb_engine` dependency. `DuckDBDialectBase` leaves `do_begin()` to DBAPI execution, pings with `SELECT 1` instead of reading `.closed`, and restores `/:memory:` in `create_connect_args()` after SQLAlchemy `URL.render_as_string()` percent-encodes it as `/%3Amemory%3A`, so `:memory:` stays in-memory on `vertebra.db.adapters.duckdb._native` [^src-extensions-sqlalchemy-duckdb-py].
-- `BaseMySQLDialect.initialize()` calls `_detect_charset()`, which raises `NotImplementedError` on SQLAlchemy's base MySQL dialect; `_MySQLDialectMixin` provides `_detect_charset()` alongside `_extract_error_code()` so `mysql+vtb://` and `mysql+vtb_async://` initialize cleanly without a `pymysql` driver [^src-extensions-sqlalchemy-mysql-py].
+- `BaseMySQLDialect.initialize()` calls `_detect_charset()`, which raises `NotImplementedError` on SQLAlchemy's base MySQL dialect; `_MySQLDialectMixin` provides `_detect_charset()` alongside `_extract_error_code()` so `mysql+vertebra://` and `mysql+vertebra_async://` initialize cleanly without a `pymysql` driver [^src-extensions-sqlalchemy-mysql-py].
 - `StructuredJSON` overrides `bind_processor()` and `result_processor()` to bypass `sqltypes.JSON`'s `json.dumps`/`json.loads` wrappers when delegating DDL and `jsonb()`/`json()` SQL expressions to `sqlite.JSONB()`, `postgresql.JSONB()`, and `oracle.JSON()` [^src-extensions-sqlalchemy-types-py].
 - `alembic/impl.py` registers `BigQueryAlembicImpl` (`__dialect__ = "bigquery"`, `transactional_ddl = False`) directly as a self-contained `DefaultImpl` subclass with zero dependency on or import of `sqlalchemy_bigquery` [^src-extensions-sqlalchemy-alembic-impl].
 - `vertebra.utils.type_guards.is_pydantic_model` returns `True` for both `pydantic.BaseModel` and `@pydantic.dataclasses.dataclass` because both expose `__pydantic_validator__`; `SchemaServiceMixin` filters with `is_pydantic_model(schema_type) and not is_dataclass(schema_type)` so `@pydantic.dataclasses.dataclass` continues delegating to `ResultConverter.to_schema` (`ResultConverter` rejects single `Row` for Pydantic dataclasses upstream because `Row` subclasses `Sequence`).
@@ -125,10 +125,10 @@ sources:
 [^src-extensions-alchemy-cache-py]: `src/py/vertebra/extensions/alchemy/cache.py` — `SyncCacheRegion`, `AsyncCacheRegion`, and `create_cache_config` region factory.
 [^src-extensions-alchemy-plugin-py]: `src/py/vertebra/extensions/alchemy/plugin.py` — Framework-aware Alchemy config factories and `RoutingConfig` passthrough.
 [^src-extensions-alchemy-init-py]: `src/py/vertebra/extensions/alchemy/__init__.py` — Lazy exports for the Advanced Alchemy public surface.
-[^src-extensions-sqlalchemy-pg-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py` — PostgreSQL `+vtb` dialect cast-rendering `colspecs` and `BindTyping.RENDER_CASTS`.
+[^src-extensions-sqlalchemy-pg-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/postgresql.py` — PostgreSQL `+vertebra` dialect cast-rendering `colspecs` and `BindTyping.RENDER_CASTS`.
 [^src-extensions-sqlalchemy-types-py]: `src/py/vertebra/extensions/sqlalchemy/types.py` — Custom `PgVector` and `_SlottedVectorType.adapt()` SQLAlchemy `UserDefinedType` definitions.
-[^src-extensions-sqlalchemy-duckdb-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/duckdb/dialect.py` — DuckDB `+vtb` dialects built on SQLAlchemy `PGDialect` over the Vertebra DBAPI.
-[^src-extensions-sqlalchemy-mysql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py` — MySQL `+vtb` dialect error extraction, charset detection, and disconnect checks.
-[^src-extensions-sqlalchemy-mssql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py` — SQL Server `+vtb` dialect version lookup, `OUTPUT` `nextset`, and disconnect checks.
+[^src-extensions-sqlalchemy-duckdb-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/duckdb/dialect.py` — DuckDB `+vertebra` dialects built on SQLAlchemy `PGDialect` over the Vertebra DBAPI.
+[^src-extensions-sqlalchemy-mysql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mysql.py` — MySQL `+vertebra` dialect error extraction, charset detection, and disconnect checks.
+[^src-extensions-sqlalchemy-mssql-py]: `src/py/vertebra/extensions/sqlalchemy/dialects/mssql.py` — SQL Server `+vertebra` dialect version lookup, `OUTPUT` `nextset`, and disconnect checks.
 [^src-extensions-alchemy-native-py]: `src/py/vertebra/extensions/alchemy/native.py` — Native `AlchemyPlugin` same-thread sync `before_send` and `after_exception` hooks.
 [^src-extensions-sqlalchemy-alembic-impl]: `src/py/vertebra/extensions/sqlalchemy/alembic/impl.py::BigQueryAlembicImpl` — Self-contained `BigQueryAlembicImpl` direct registration without third-party dialect imports.

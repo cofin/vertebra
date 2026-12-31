@@ -882,3 +882,64 @@ async def test_discord_deferred_error_sends_generic_message_without_leaking_exce
     finally:
         await adapter.aclose()
         client.close()
+
+
+async def test_discord_webhook_deduplicates_replayed_interaction_id() -> None:
+    """DiscordBotAdapter deduplicates replayed non-PING interaction IDs without re-invoking router."""
+    priv_key, pub_hex = _make_ed25519_pair()
+    calls = 0
+
+    class _CountingRouter:
+        async def handle_message(self, *_args: Any, **_kwargs: Any) -> BotResponse:
+            nonlocal calls
+            calls += 1
+            return BotResponse(text="first-run")
+
+    adapter = DiscordBotAdapter(
+        _make_discord_config(pub_hex, defer_agent_turns=False),
+        clock=lambda: 1700000000.0,
+    )
+    payload = {
+        "id": "int-replay-1",
+        "type": 2,
+        "token": "tok-replay",
+        "guild_id": "G1",
+        "channel_id": "C1",
+        "member": {"user": {"id": "U1"}},
+        "data": {"name": "ask", "options": [{"name": "prompt", "value": "hi"}]},
+    }
+    body = encode_json_bytes(payload)
+    headers = _sign_discord_payload(priv_key, body, timestamp="1700000000")
+    router: Any = _CountingRouter()
+    try:
+        first = await adapter.handle_webhook(headers, body, router)
+        second = await adapter.handle_webhook(headers, body, router)
+    finally:
+        await adapter.aclose()
+
+    assert first.status_code == 200
+    assert decode_json(first.body)["type"] == 4
+    assert second.status_code == 200
+    assert decode_json(second.body) == {"ok": True, "duplicate": True}
+    assert calls == 1
+
+
+async def test_discord_replay_dedup_preserves_insertion_timestamp_order_on_duplicate() -> None:
+    """Duplicate replay hits do not reorder _seen_events so expired heads prune cleanly before fresher entries."""
+    _, pub_hex = _make_ed25519_pair()
+    now_box = [1000.0]
+    adapter = DiscordBotAdapter(_make_discord_config(pub_hex), clock=lambda: now_box[0])
+    try:
+        assert adapter._record_event_id("evt-old") is False
+        now_box[0] = 1200.0
+        assert adapter._record_event_id("evt-fresh") is False
+        now_box[0] = 1250.0
+        assert adapter._record_event_id("evt-old") is True
+        assert list(adapter._seen_events.keys()) == ["evt-old", "evt-fresh"]
+
+        now_box[0] = 1350.0
+        assert adapter._record_event_id("evt-new") is False
+        assert "evt-old" not in adapter._seen_events
+        assert adapter._record_event_id("evt-fresh") is True
+    finally:
+        await adapter.aclose()

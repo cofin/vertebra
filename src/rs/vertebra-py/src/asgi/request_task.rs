@@ -126,12 +126,26 @@ struct TaskState {
 }
 
 /// Task driving one request coroutine; visible through `asyncio.current_task()` on every step.
-#[pyclass(
-    name = "RequestTask",
-    module = "vertebra._vertebra",
-    frozen,
-    immutable_type,
-    weakref
+#[cfg_attr(
+    not(Py_GIL_DISABLED),
+    pyclass(
+        name = "RequestTask",
+        module = "vertebra._vertebra",
+        frozen,
+        immutable_type,
+        weakref,
+        freelist = 128
+    )
+)]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(
+        name = "RequestTask",
+        module = "vertebra._vertebra",
+        frozen,
+        immutable_type,
+        weakref
+    )
 )]
 pub struct RequestTask {
     state: Mutex<TaskState>,
@@ -475,7 +489,13 @@ impl RequestTask {
         let py = slf.py();
         let throw = match fut {
             Some(f) if f.is_instance_of::<PyBaseException>() => Some(PyErr::from_value(f.clone())),
-            Some(f) => f.call_method0(pyo3::intern!(py, "result")).err(),
+            Some(f) => {
+                if let Ok(ta) = f.cast::<crate::TaskAwaitable>() {
+                    ta.get().result_err(py)
+                } else {
+                    f.call_method0(pyo3::intern!(py, "result")).err()
+                }
+            }
             None => None,
         };
         Self::advance(slf, throw)
@@ -947,7 +967,7 @@ impl<'py> RequestTaskScope<'py> {
             coro: coro.map(|c| c.clone().unbind()),
             ..TaskState::default()
         };
-        let task = Bound::new(
+        let task = crate::request::new_gc_tracked(
             py,
             RequestTask::new_with_state(lp.clone().unbind(), self.label, state),
         )?;
@@ -1030,7 +1050,7 @@ impl<'py> RequestTaskScope<'py> {
         let Some(task) = self.task.as_ref() else {
             return Ok(());
         };
-        if Self::try_reuse_if_untouched(task) {
+        if err.is_none() && Self::try_reuse_if_untouched(task) {
             return Ok(());
         }
         if let Some(task) = self.task.take() {
@@ -1068,7 +1088,7 @@ impl<'py> RequestTaskScope<'py> {
             Some(task) => task,
             None => {
                 let lp = super::batch::resolve_inline_loop(py, None)?;
-                Bound::new(py, RequestTask::new(lp.unbind(), self.label))?
+                crate::request::new_gc_tracked(py, RequestTask::new(lp.unbind(), self.label))?
             }
         };
         if let Some(lp) = self.loop_obj.as_ref() {

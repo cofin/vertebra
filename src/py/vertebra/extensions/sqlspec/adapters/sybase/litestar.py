@@ -11,10 +11,10 @@ from vertebra.extensions.sqlspec.adapters.sybase.core import (
     escape_sql_literal,
     is_sybase_table_missing,
     split_schema_and_table,
-    sybase_ensure_utc,
     sybase_row_value,
     sybase_table_ref,
 )
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.litestar import (
     AdapterLitestarStore,
     LitestarSQLTemplates,
@@ -116,10 +116,10 @@ class SybaseLitestarStore(AdapterLitestarStore):
         return sybase_row_value(row, key, index)
 
     def _encode_expires_at(self, expires_at: datetime | None) -> datetime | None:
-        return None if expires_at is None else sybase_ensure_utc(expires_at)
+        return None if expires_at is None else ensure_utc(expires_at)
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
-        return None if raw is None else sybase_ensure_utc(raw)
+        return None if raw is None else ensure_utc(raw)
 
     def _set_params(self, key: str, data: bytes, encoded_expires_at: Any) -> tuple[Any, ...]:
         return (key, data, encoded_expires_at, key, key, data, encoded_expires_at)

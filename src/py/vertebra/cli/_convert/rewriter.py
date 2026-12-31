@@ -63,6 +63,18 @@ _RESPONSE_CACHE_POSITIONAL_PARAMS: tuple[str, ...] = (
     "cache_response_filter",
 )
 
+_TRACKED_TARGET_MODULES: tuple[str, ...] = (
+    "typing",
+    "jinja2",
+    "vertebra",
+    "vertebra._vertebra",
+    "vertebra.di",
+    "vertebra.framework.middleware",
+    "vertebra.framework.params",
+)
+
+_TRACKED_TARGET_MODULE_SET: frozenset[str] = frozenset(_TRACKED_TARGET_MODULES)
+
 _HELPER_HOOKS_MIDDLEWARE = """def _vtb_hooks_middleware(
     *,
     before_request: Any = None,
@@ -390,15 +402,9 @@ class _LitestarConverter:
         "_dto_classes",
         "_dto_data_dto_names",
         "_edits",
-        "_existing_jinja_import_node",
-        "_existing_jinja_names",
-        "_existing_native_import_node",
-        "_existing_native_names",
+        "_existing_from_import_nodes",
+        "_existing_from_imports",
         "_existing_plain_imports",
-        "_existing_typing_import_node",
-        "_existing_typing_names",
-        "_existing_vertebra_import_node",
-        "_existing_vertebra_names",
         "_external_dto_classes",
         "_handled_name_nodes",
         "_handled_template_config_calls",
@@ -408,10 +414,9 @@ class _LitestarConverter:
         "_model_classes",
         "_needed_configure_templates",
         "_needed_dto_spec",
+        "_needed_from_imports",
         "_needed_hooks_middleware",
-        "_needed_jinja_import",
         "_needed_msgspec_import",
-        "_needed_native_symbols",
         "_needed_param_classes",
         "_needed_plain_imports",
         "_needed_render_template",
@@ -419,8 +424,6 @@ class _LitestarConverter:
         "_needed_response_base",
         "_needed_response_class_middleware",
         "_needed_return_dto_middleware",
-        "_needed_typing_any",
-        "_needed_vertebra_symbols",
         "_parameter_call_count",
         "_parent_map",
         "_path",
@@ -440,14 +443,8 @@ class _LitestarConverter:
         self._bindings: dict[str, ImportBinding] = {}
         self._litestar_module_aliases: dict[str, str] = {}
         self._top_level_imports: set[int] = {id(node) for node in tree.body if isinstance(node, ast.ImportFrom)}
-        self._existing_vertebra_names: set[str] = set()
-        self._existing_vertebra_import_node: ast.ImportFrom | None = None
-        self._existing_native_names: set[str] = set()
-        self._existing_native_import_node: ast.ImportFrom | None = None
-        self._existing_typing_names: set[str] = set()
-        self._existing_typing_import_node: ast.ImportFrom | None = None
-        self._existing_jinja_names: set[str] = set()
-        self._existing_jinja_import_node: ast.ImportFrom | None = None
+        self._existing_from_imports: dict[str, set[str]] = {}
+        self._existing_from_import_nodes: dict[str, ast.ImportFrom] = {}
         self._existing_plain_imports: set[str] = set()
 
         self._parent_map: dict[int, ast.AST] = {}
@@ -465,12 +462,9 @@ class _LitestarConverter:
         self._needed_param_classes: set[str] = set()
         self._has_unconverted_parameter_call: bool = False
         self._parameter_call_count: int = 0
-        self._needed_vertebra_symbols: set[str] = set()
-        self._needed_native_symbols: set[str] = set()
+        self._needed_from_imports: dict[str, set[str]] = {}
         self._needed_plain_imports: set[str] = set()
         self._needed_msgspec_import: bool = False
-        self._needed_typing_any: bool = False
-        self._needed_jinja_import: bool = False
 
         self._needed_hooks_middleware: bool = False
         self._needed_return_dto_middleware: bool = False
@@ -556,42 +550,20 @@ class _LitestarConverter:
                 if spec is not None:
                     self._emit_spec(node, spec)
 
+    def _require_from_import(self, module: str, *symbols: str) -> None:
+        self._needed_from_imports.setdefault(module, set()).update(symbols)
+
     def _inspect_import_from(self, node: ast.ImportFrom) -> None:
         if node.level != 0 or not node.module:
             return
         module = node.module
 
-        if module == "vertebra":
+        if module in _TRACKED_TARGET_MODULE_SET:
+            names = self._existing_from_imports.setdefault(module, set())
             for alias in node.names:
-                self._existing_vertebra_names.add(alias.asname or alias.name)
-            if id(node) in self._top_level_imports and self._existing_vertebra_import_node is None:
-                self._existing_vertebra_import_node = node
-            return
-
-        if module == "vertebra._vertebra":
-            for alias in node.names:
-                self._existing_native_names.add(alias.asname or alias.name)
-            if id(node) in self._top_level_imports and self._existing_native_import_node is None:
-                self._existing_native_import_node = node
-            return
-
-        if module == "typing":
-            for alias in node.names:
-                self._existing_typing_names.add(alias.asname or alias.name)
-            if id(node) in self._top_level_imports and self._existing_typing_import_node is None:
-                self._existing_typing_import_node = node
-            return
-
-        if module == "jinja2":
-            for alias in node.names:
-                self._existing_jinja_names.add(alias.asname or alias.name)
-            if id(node) in self._top_level_imports and self._existing_jinja_import_node is None:
-                self._existing_jinja_import_node = node
-            return
-
-        if module == "vertebra.framework.params":
-            for alias in node.names:
-                self._existing_vertebra_names.add(alias.asname or alias.name)
+                names.add(alias.asname or alias.name)
+            if id(node) in self._top_level_imports and module not in self._existing_from_import_nodes:
+                self._existing_from_import_nodes[module] = node
             return
 
         if not is_tracked_source_module(module):
@@ -911,8 +883,8 @@ class _LitestarConverter:
         self._handled_name_nodes.add(id(node.func))
         args_str, _ = self._format_template_config_args(node)
         self._needed_configure_templates = True
-        self._needed_jinja_import = True
-        self._needed_typing_any = True
+        self._require_from_import("jinja2", "Environment", "FileSystemLoader")
+        self._require_from_import("typing", "Any")
         start, end = self._index.span(node)
         self._edits.append(TextEdit(start=start, end=end, replacement=f"_vtb_configure_templates({args_str})"))
 
@@ -921,9 +893,9 @@ class _LitestarConverter:
         func_start, func_end = self._index.span(node.func)
         self._edits.append(TextEdit(start=func_start, end=func_end, replacement="_vtb_render_template"))
         self._needed_render_template = True
-        self._needed_jinja_import = True
-        self._needed_native_symbols.add("Response")
-        self._needed_typing_any = True
+        self._require_from_import("jinja2", "Environment", "FileSystemLoader")
+        self._require_from_import("vertebra._vertebra", "Response")
+        self._require_from_import("typing", "Any")
         for kw in node.keywords:
             if kw.arg == "background":
                 self._emit_diag(
@@ -1017,9 +989,9 @@ class _LitestarConverter:
     def _mark_hooks_middleware_needed(self) -> None:
         self._needed_hooks_middleware = True
         self._needed_plain_imports.update(("inspect", "msgspec"))
-        self._needed_typing_any = True
-        self._needed_vertebra_symbols.add("NextHandler")
-        self._needed_native_symbols.update(("Request", "Response"))
+        self._require_from_import("typing", "Any")
+        self._require_from_import("vertebra.framework.middleware", "NextHandler")
+        self._require_from_import("vertebra._vertebra", "Request", "Response")
 
     def _validate_dto_expr(self, kw: ast.keyword | ast.stmt, *, is_return: bool) -> None:
         val = kw.value if isinstance(kw, (ast.keyword, ast.Assign, ast.AnnAssign)) else None
@@ -1060,9 +1032,9 @@ class _LitestarConverter:
             self._needed_return_dto_middleware = True
             self._needed_dto_spec = True
             self._needed_msgspec_import = True
-            self._needed_typing_any = True
-            self._needed_vertebra_symbols.add("NextHandler")
-            self._needed_native_symbols.update(("Request", "Response"))
+            self._require_from_import("typing", "Any")
+            self._require_from_import("vertebra.framework.middleware", "NextHandler")
+            self._require_from_import("vertebra._vertebra", "Request", "Response")
             return f"_vtb_return_dto_middleware({val.id})"
         if isinstance(val, ast.Name) and self._is_bound_symbol(val, {"MsgspecDTO", "DataclassDTO"}, ("litestar.dto",)):
             return None
@@ -1084,7 +1056,7 @@ class _LitestarConverter:
         if val is None or (isinstance(val, ast.Constant) and val.value is None):
             return None
         if isinstance(val, ast.Name) and val.id in self._custom_request_classes:
-            self._needed_vertebra_symbols.add("Provider")
+            self._require_from_import("vertebra", "Provider")
             return f'{val.id}: Provider(_provide_{val.id}, scope="request", sync_to_thread=False)'
         self._emit_diag(
             kw,
@@ -1104,9 +1076,9 @@ class _LitestarConverter:
             self._needed_response_base = True
             self._needed_plain_imports.add("contextvars")
             self._needed_msgspec_import = True
-            self._needed_typing_any = True
-            self._needed_vertebra_symbols.add("NextHandler")
-            self._needed_native_symbols.update(("Request", "Response"))
+            self._require_from_import("typing", "Any")
+            self._require_from_import("vertebra.framework.middleware", "NextHandler")
+            self._require_from_import("vertebra._vertebra", "Request", "Response")
             return f"_vtb_response_class_middleware({val.id})"
         self._emit_diag(
             kw,
@@ -1128,8 +1100,8 @@ class _LitestarConverter:
             self._handled_template_config_calls.add(id(kw.value))
             args_str, _ = self._format_template_config_args(kw.value)
             self._needed_configure_templates = True
-            self._needed_jinja_import = True
-            self._needed_typing_any = True
+            self._require_from_import("jinja2", "Environment", "FileSystemLoader")
+            self._require_from_import("typing", "Any")
             enclosing = find_enclosing_stmt(app_call, self._parent_map)
             if enclosing is not None:
                 stmt_start = self._index.offset(enclosing.lineno, 0)
@@ -1306,7 +1278,7 @@ class _LitestarConverter:
             start, end = self._index.span(returns)
             self._handled_name_nodes.add(id(returns))
             self._edits.append(TextEdit(start=start, end=end, replacement="Response"))
-            self._needed_native_symbols.add("Response")
+            self._require_from_import("vertebra._vertebra", "Response")
             return
         if isinstance(returns, ast.Constant) and isinstance(returns.value, str):
             stripped = returns.value.strip()
@@ -1323,7 +1295,7 @@ class _LitestarConverter:
                 orig = self._index.slice_node(returns)
                 quote = orig[0] if orig and orig[0] in ("'", '"') else '"'
                 self._edits.append(TextEdit(start=start, end=end, replacement=f"{quote}Response{quote}"))
-                self._needed_native_symbols.add("Response")
+                self._require_from_import("vertebra._vertebra", "Response")
 
     def _inspect_route_handler(
         self,
@@ -1394,7 +1366,7 @@ class _LitestarConverter:
         else:
             replacement = f"TypeDependency[{target_name}]"
         self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
-        self._needed_vertebra_symbols.add("TypeDependency")
+        self._require_from_import("vertebra.di", "TypeDependency")
         return True
 
     def _maybe_rewrite_dto_data_param(
@@ -1420,11 +1392,11 @@ class _LitestarConverter:
 
         if target_type in self._dto_classes and self._uses_dto_data_methods(func_node, param_name):
             self._dto_data_dto_names.add(target_type)
-            self._needed_typing_any = True
+            self._require_from_import("typing", "Any")
 
         start, end = self._index.span(annotation)
         self._edits.append(TextEdit(start=start, end=end, replacement=f"RequestBody[{target_type}]"))
-        self._needed_vertebra_symbols.add("RequestBody")
+        self._require_from_import("vertebra.framework.params", "RequestBody")
         return True
 
     def _uses_dto_data_methods(self, func_node: ast.FunctionDef | ast.AsyncFunctionDef, param_name: str) -> bool:
@@ -1481,7 +1453,7 @@ class _LitestarConverter:
             replacement = f"RequestBody[{inner}]"
 
         self._edits.append(TextEdit(start=start, end=end, replacement=replacement))
-        self._needed_vertebra_symbols.add("RequestBody")
+        self._require_from_import("vertebra.framework.params", "RequestBody")
 
     def _find_state_annotated_params(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         state_local_names = {
@@ -1703,9 +1675,9 @@ class _LitestarConverter:
             self._needed_dto_spec = True
             self._needed_return_dto_middleware = True
             self._needed_msgspec_import = True
-            self._needed_typing_any = True
-            self._needed_vertebra_symbols.add("NextHandler")
-            self._needed_native_symbols.update(("Request", "Response"))
+            self._require_from_import("typing", "Any")
+            self._require_from_import("vertebra.framework.middleware", "NextHandler")
+            self._require_from_import("vertebra._vertebra", "Request", "Response")
 
             spec_args = [info.model_name or "object"]
             if info.config.exclude:
@@ -1764,7 +1736,7 @@ class _LitestarConverter:
             body_lines.append(f"{body_indent}{rendered_field}")
 
         if info.name in self._dto_data_dto_names and info.model_name is not None:
-            self._needed_typing_any = True
+            self._require_from_import("typing", "Any")
             body_lines.extend(
                 [
                     "",
@@ -1792,8 +1764,8 @@ class _LitestarConverter:
         self._edits.append(TextEdit(start=base_start, end=base_end, replacement="_VtbRequestWrapper"))
 
         self._needed_request_wrapper = True
-        self._needed_native_symbols.add("Request")
-        self._needed_typing_any = True
+        self._require_from_import("vertebra._vertebra", "Request")
+        self._require_from_import("typing", "Any")
 
         indent = self._index.line_indent(info.node.lineno)
         insert_pos = self._index.line_end_offset(info.node.end_lineno or info.node.lineno)
@@ -1818,10 +1790,10 @@ class _LitestarConverter:
         self._edits.append(TextEdit(start=base_start, end=base_end, replacement="_VtbResponseBase"))
 
         self._needed_response_base = True
-        self._needed_native_symbols.add("Response")
+        self._require_from_import("vertebra._vertebra", "Response")
         self._needed_plain_imports.add("contextvars")
         self._needed_msgspec_import = True
-        self._needed_typing_any = True
+        self._require_from_import("typing", "Any")
 
         if info.has_complex_overrides:
             self._emit_diag(
@@ -1858,18 +1830,15 @@ class _LitestarConverter:
         if self._needed_msgspec_import:
             self._needed_plain_imports.add("msgspec")
 
-        pending_vertebra = {sym for sym in self._needed_vertebra_symbols if sym not in self._existing_vertebra_names}
-        pending_native = {sym for sym in self._needed_native_symbols if sym not in self._existing_native_names}
-        pending_typing = {"Any"} if self._needed_typing_any and "Any" not in self._existing_typing_names else set()
-        pending_jinja = (
-            {sym for sym in ("Environment", "FileSystemLoader") if sym not in self._existing_jinja_names}
-            if self._needed_jinja_import
-            else set()
-        )
-        pending_plain = sorted(mod for mod in self._needed_plain_imports if mod not in self._existing_plain_imports)
+        pending_by_module: dict[str, set[str]] = {}
+        for module_name, symbols in self._needed_from_imports.items():
+            existing = self._existing_from_imports.get(module_name, set())
+            missing = symbols - existing
+            if missing:
+                pending_by_module[module_name] = missing
 
-        merged_vertebra = False
-        merged_native = False
+        pending_plain = sorted(mod for mod in self._needed_plain_imports if mod not in self._existing_plain_imports)
+        merged_modules: set[str] = set()
 
         for node in self._deferred_import_nodes:
             if node.module is None:
@@ -1907,16 +1876,12 @@ class _LitestarConverter:
                     kept_original.append((alias.name, alias.asname))
 
             if id(node) in self._top_level_imports:
-                if pending_vertebra and not merged_vertebra and "vertebra" in grouped:
-                    existing_in_group = {name for name, _ in grouped["vertebra"]}
-                    for sym in sorted(pending_vertebra - existing_in_group):
-                        grouped["vertebra"].append((sym, None))
-                    merged_vertebra = True
-                if pending_native and not merged_native and "vertebra._vertebra" in grouped:
-                    existing_in_native = {name for name, _ in grouped["vertebra._vertebra"]}
-                    for sym in sorted(pending_native - existing_in_native):
-                        grouped["vertebra._vertebra"].append((sym, None))
-                    merged_native = True
+                for target_mod, pending_syms in pending_by_module.items():
+                    if target_mod not in merged_modules and target_mod in grouped:
+                        existing_in_group = {name for name, _ in grouped[target_mod]}
+                        for sym in sorted(pending_syms - existing_in_group):
+                            grouped[target_mod].append((sym, None))
+                        merged_modules.add(target_mod)
 
             indent = self._index.line_indent(node.lineno)
             new_lines: list[str] = []
@@ -1953,39 +1918,15 @@ class _LitestarConverter:
 
         extra_import_lines: list[str] = [f"import {mod}" for mod in pending_plain]
 
-        if pending_typing:
-            if self._existing_typing_import_node is not None:
-                self._merge_into_existing_import(self._existing_typing_import_node, "typing", pending_typing)
+        for target_mod in _TRACKED_TARGET_MODULES:
+            remaining_syms = pending_by_module.get(target_mod)
+            if not remaining_syms or target_mod in merged_modules:
+                continue
+            existing_node = self._existing_from_import_nodes.get(target_mod)
+            if existing_node is not None:
+                self._merge_into_existing_import(existing_node, target_mod, remaining_syms)
             else:
-                extra_import_lines.append(format_import_from("typing", [(s, None) for s in pending_typing], ""))
-
-        if pending_jinja:
-            if self._existing_jinja_import_node is not None:
-                self._merge_into_existing_import(self._existing_jinja_import_node, "jinja2", pending_jinja)
-            else:
-                extra_import_lines.append(format_import_from("jinja2", [(s, None) for s in pending_jinja], ""))
-
-        if pending_vertebra and not merged_vertebra:
-            if self._existing_vertebra_import_node is not None:
-                self._merge_into_existing_import(
-                    self._existing_vertebra_import_node,
-                    "vertebra",
-                    pending_vertebra,
-                )
-            else:
-                extra_import_lines.append(format_import_from("vertebra", [(s, None) for s in pending_vertebra], ""))
-
-        if pending_native and not merged_native:
-            if self._existing_native_import_node is not None:
-                self._merge_into_existing_import(
-                    self._existing_native_import_node,
-                    "vertebra._vertebra",
-                    pending_native,
-                )
-            else:
-                extra_import_lines.append(
-                    format_import_from("vertebra._vertebra", [(s, None) for s in pending_native], "")
-                )
+                extra_import_lines.append(format_import_from(target_mod, [(sym, None) for sym in remaining_syms], ""))
 
         if extra_import_lines:
             insert_at = find_import_insertion_offset(self._tree, self._index)
@@ -2044,7 +1985,7 @@ class _LitestarConverter:
     ) -> None:
         if self._needed_param_classes:
             for cls_name in sorted(self._needed_param_classes):
-                grouped.setdefault("vertebra", []).append((cls_name, None))
+                grouped.setdefault("vertebra.framework.params", []).append((cls_name, None))
             if self._has_unconverted_parameter_call:
                 kept_original.append((alias.name, alias.asname))
             return
@@ -2056,7 +1997,7 @@ class _LitestarConverter:
                 code="VTB202",
                 severity="warning",
                 message="Imported `Parameter` has no convertible `Parameter(query=/header=/cookie=...)` calls in this file.",
-                suggestion="Replace with `QueryParameter`, `HeaderParameter`, `CookieParameter`, or `PathParameter` from `vertebra`.",
+                suggestion="Replace with `QueryParameter`, `HeaderParameter`, `CookieParameter`, or `PathParameter` from `vertebra.framework.params`.",
             )
 
     def _resolve_call_binding(self, expr: ast.expr) -> ImportBinding | None:

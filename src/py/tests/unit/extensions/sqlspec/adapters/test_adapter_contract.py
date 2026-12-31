@@ -201,7 +201,6 @@ from vertebra.extensions.sqlspec.adapters.databricks.core import (
     build_connection_config as build_databricks_connection_config,
 )
 from vertebra.extensions.sqlspec.adapters.databricks.core import (
-    databricks_ensure_utc,
     databricks_row_value,
     is_databricks_table_missing,
     qualify_databricks_table,
@@ -233,7 +232,6 @@ from vertebra.extensions.sqlspec.adapters.datafusion.core import (
 )
 from vertebra.extensions.sqlspec.adapters.datafusion.core import (
     coerce_table_registrations,
-    datafusion_ensure_utc,
     datafusion_row_value,
     enable_information_schema,
     is_datafusion_table_missing,
@@ -272,7 +270,6 @@ from vertebra.extensions.sqlspec.adapters.db2.core import (
     build_connection_config as build_db2_connection_config,
 )
 from vertebra.extensions.sqlspec.adapters.db2.core import (
-    db2_ensure_utc,
     db2_row_value,
     db2_table_ref,
     extract_db2_sqlcode,
@@ -432,7 +429,6 @@ from vertebra.extensions.sqlspec.adapters.sybase.core import (
     is_sybase_table_missing,
     map_sybase_exception,
     rewrite_sybase_placeholders,
-    sybase_ensure_utc,
     sybase_row_value,
     sybase_table_ref,
 )
@@ -462,9 +458,10 @@ from vertebra.extensions.sqlspec.driver import helpers as helpers_mod
 from vertebra.extensions.sqlspec.driver import native_statement_config
 from vertebra.extensions.sqlspec.driver.base import BaseAsyncDriver, BaseSyncDriver
 from vertebra.extensions.sqlspec.driver.config import AsyncAdapterConfig, SyncAdapterConfig
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
 from vertebra.extensions.sqlspec.driver.helpers import map_native_database_exception as shared_mapper
 from vertebra.extensions.sqlspec.statement import build_cached_statement_config
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.storage import MemoryConfig, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_module, import_optional
@@ -840,7 +837,7 @@ class AdapterContractCase(msgspec.Struct, frozen=True):
     extra_statement_config_dialects: tuple[tuple[str, ParameterStyle], ...] = ()
     driver_profile_name: str | None = None
     event_store_expectation: EventStoreContractExpectation | None = None
-    reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade", "down")
+    reconcile_module_hooks: tuple[str, ...] = ("reconcile", "downgrade")
     events_reconcile_hooks: tuple[str, ...] = (
         "get_schema_targets",
         "companion_index_statement",
@@ -1638,7 +1635,7 @@ def test_adapter_reconcile_hooks(engine: str) -> None:
     reconcile_mod = case.load_reconcile_module()
     for hook_name in case.reconcile_module_hooks:
         assert callable(getattr(reconcile_mod, hook_name))
-    assert reconcile_mod.down is reconcile_mod.downgrade
+    assert not hasattr(reconcile_mod, "down")
 
     events_cls = case.load_symbol("events", f"{case.prefix}EventQueueStore")
     litestar_cls = case.load_symbol("litestar", f"{case.prefix}LitestarStore")
@@ -2810,9 +2807,9 @@ async def test_postgres_autocommit_isolation_and_bind_casts(mode: Literal["sync"
 
     if asynchronous:
         async_driver = _FakePGMetaAsyncDriver()
-        async_raw = AsyncDBAPIConnection("postgresql+vtb_async://localhost/app", driver=async_driver)
+        async_raw = AsyncDBAPIConnection("postgresql+vertebra_async://localhost/app", driver=async_driver)
         async_engine = create_async_engine(
-            "postgresql+vtb_async://localhost/app",
+            "postgresql+vertebra_async://localhost/app",
             isolation_level="AUTOCOMMIT",
             async_creator=lambda: async_raw,
         )
@@ -2842,9 +2839,9 @@ async def test_postgres_autocommit_isolation_and_bind_casts(mode: Literal["sync"
         return
 
     sync_driver = _FakePGMetaSyncDriver()
-    sync_raw = SyncDBAPIConnection("postgresql+vtb://localhost/app", driver=sync_driver)
+    sync_raw = SyncDBAPIConnection("postgresql+vertebra://localhost/app", driver=sync_driver)
     sync_engine = create_engine(
-        "postgresql+vtb://localhost/app",
+        "postgresql+vertebra://localhost/app",
         isolation_level="AUTOCOMMIT",
         creator=lambda: sync_raw,
     )
@@ -2903,9 +2900,9 @@ async def test_postgres_server_version(mode: Literal["sync", "async"]) -> None:
     """Verify PostgreSQL dialect parses server_version_info and keeps insert_executemany_returning enabled."""
     if mode == "async":
         async_engine = create_async_engine(
-            "postgresql+vtb_async://localhost/app",
+            "postgresql+vertebra_async://localhost/app",
             async_creator=lambda: AsyncDBAPIConnection(
-                "postgresql+vtb_async://localhost/app", driver=_FakePGMetaAsyncDriver()
+                "postgresql+vertebra_async://localhost/app", driver=_FakePGMetaAsyncDriver()
             ),
         )
         try:
@@ -2917,8 +2914,8 @@ async def test_postgres_server_version(mode: Literal["sync", "async"]) -> None:
         return
 
     sync_engine = create_engine(
-        "postgresql+vtb://localhost/app",
-        creator=lambda: SyncDBAPIConnection("postgresql+vtb://localhost/app", driver=_FakePGMetaSyncDriver()),
+        "postgresql+vertebra://localhost/app",
+        creator=lambda: SyncDBAPIConnection("postgresql+vertebra://localhost/app", driver=_FakePGMetaSyncDriver()),
     )
     try:
         with sync_engine.connect():
@@ -3019,9 +3016,13 @@ async def test_postgres_native_cursor_cache_hit_crud_typed_param_and_dbapi(mode:
             await settle(mode, adapter.execute("INSERT INTO items (id) VALUES (7) /* DUPLICATE_TRIGGER */"))
 
         dbapi: Any = (
-            AsyncDBAPIConnection("postgres+vtb_async://localhost/app", driver=native, share_pool=False, autocommit=True)
+            AsyncDBAPIConnection(
+                "postgres+vertebra_async://localhost/app", driver=native, share_pool=False, autocommit=True
+            )
             if mode == "async"
-            else SyncDBAPIConnection("postgres+vtb://localhost/app", driver=native, share_pool=False, autocommit=True)
+            else SyncDBAPIConnection(
+                "postgres+vertebra://localhost/app", driver=native, share_pool=False, autocommit=True
+            )
         )
         try:
             assert isinstance(dbapi.cursor(), _AsyncCountingCursor if mode == "async" else _SyncCountingCursor)
@@ -3970,9 +3971,9 @@ async def test_mysql_native_cursor_cache_hit_crud_json_error_and_dbapi(mode: Lit
             await settle(mode, adapter.execute("INSERT INTO items (id) VALUES (7) /* DUPLICATE_TRIGGER */"))
 
         dbapi: Any = (
-            AsyncDBAPIConnection("mysql+vtb_async://localhost/app", driver=native, share_pool=False)
+            AsyncDBAPIConnection("mysql+vertebra_async://localhost/app", driver=native, share_pool=False)
             if mode == "async"
-            else SyncDBAPIConnection("mysql+vtb://localhost/app", driver=native, share_pool=False)
+            else SyncDBAPIConnection("mysql+vertebra://localhost/app", driver=native, share_pool=False)
         )
         try:
             cur = dbapi.cursor()
@@ -4275,9 +4276,9 @@ async def test_mssql_native_cursor_cache_hit_crud_output_error_and_dbapi(mode: L
             )
 
         dbapi: Any = (
-            AsyncDBAPIConnection("mssql+vtb_async://localhost/app", driver=native, share_pool=False)
+            AsyncDBAPIConnection("mssql+vertebra_async://localhost/app", driver=native, share_pool=False)
             if mode == "async"
-            else SyncDBAPIConnection("mssql+vtb://localhost/app", driver=native, share_pool=False)
+            else SyncDBAPIConnection("mssql+vertebra://localhost/app", driver=native, share_pool=False)
         )
         try:
             cur = dbapi.cursor()
@@ -5040,10 +5041,10 @@ def test_db2_misc_value_helpers_and_empty_table_rejection() -> None:
     assert db2_escape_sql_literal("O'Reilly") == "O''Reilly"
 
     naive = datetime(2026, 1, 2, 3, 4, 5)
-    assert db2_ensure_utc(naive) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc(naive) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     offset_dt = datetime(2026, 1, 2, 5, 4, 5, tzinfo=timezone(timedelta(hours=2)))
-    assert db2_ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    assert db2_ensure_utc("2026-01-02T03:04:05+00:00") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc("2026-01-02T03:04:05+00:00") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
     assert db2_row_value({"ID": 7}, "id", 0) == 7
     assert db2_row_value(("alpha", "beta"), "second", 1) == "beta"
@@ -5545,10 +5546,10 @@ def test_sybase_identifier_and_value_helpers() -> None:
         sybase_split_schema_and_table("db.dbo.users")
 
     naive = datetime(2026, 1, 15, 12, 0, 0)
-    assert sybase_ensure_utc(naive) == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
+    assert ensure_utc(naive) == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
     offset_dt = datetime(2026, 1, 15, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
-    assert sybase_ensure_utc(offset_dt) == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
-    assert sybase_ensure_utc("2026-01-15T12:00:00") == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
+    assert ensure_utc(offset_dt) == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
+    assert ensure_utc("2026-01-15T12:00:00") == datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
 
     assert sybase_row_value({"ID": 7}, "id", 0) == 7
     assert sybase_row_value((10, 20), "second", 1) == 20
@@ -6282,10 +6283,10 @@ def test_databricks_identifier_value_and_storage_helpers() -> None:
     assert qualify_databricks_table(None, "orders") == "`orders`"
 
     naive = datetime(2026, 1, 2, 3, 4, 5)
-    assert databricks_ensure_utc(naive) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc(naive) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     offset_dt = datetime(2026, 1, 2, 5, 4, 5, tzinfo=timezone(timedelta(hours=2)))
-    assert databricks_ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    assert databricks_ensure_utc("2026-01-02T03:04:05Z") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc(offset_dt) == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert ensure_utc("2026-01-02T03:04:05Z") == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
     assert databricks_row_value({"ID": 9}, "id", 0) == 9
     assert databricks_row_value((10, 20), "second", 1) == 20
@@ -6716,10 +6717,10 @@ def test_datafusion_coerce_table_registrations_and_helpers(tmp_path: Path) -> No
     assert datafusion_escape_sql_literal("o'hare") == "o''hare"
 
     naive_dt = datetime(2026, 5, 1, 12, 0, 0)
-    assert datafusion_ensure_utc(naive_dt) == naive_dt.replace(tzinfo=UTC)
+    assert ensure_utc(naive_dt) == naive_dt.replace(tzinfo=UTC)
     offset_dt = datetime(2026, 5, 1, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
-    assert datafusion_ensure_utc(offset_dt) == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
-    assert datafusion_ensure_utc("2026-05-01T12:00:00Z") == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+    assert ensure_utc(offset_dt) == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
+    assert ensure_utc("2026-05-01T12:00:00Z") == datetime(2026, 5, 1, 12, 0, 0, tzinfo=UTC)
 
     assert datafusion_row_value({"Table_Name": "metrics"}, "table_name", 0) == "metrics"
     assert datafusion_row_value(("public", "metrics"), "table_name", 1) == "metrics"
@@ -9008,7 +9009,7 @@ def test_bigquery_sync_config_driver_data_dictionary_and_connection_shim() -> No
     """Verify BigQuerySyncConfig, BigQuerySyncDriver, BigQueryDataDictionary, and BigQueryConnection."""
     engine = InMemoryBigQueryEngine()
     core_sync = SimulatedSyncCoreDriver(engine)
-    storage = ObjectStoreBackend("memory://bq-stage")
+    storage = SQLSpecObjectStoreBackend("memory://bq-stage")
 
     cfg = BigQuerySyncConfig(
         project_id="test-proj",

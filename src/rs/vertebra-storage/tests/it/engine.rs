@@ -101,7 +101,7 @@ fn block_on_storage_succeeds_inside_multi_thread_runtime_and_enter() {
 
 #[tokio::test]
 async fn test_streaming_chunk_read_memory_and_local() {
-    use futures::TryStreamExt;
+    use futures_util::TryStreamExt;
 
     let expected: Vec<u8> = (0..(3 * 65536)).map(|i| (i % 251) as u8).collect();
     let payload = Bytes::from(expected.clone());
@@ -1401,8 +1401,8 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
             location: &object_store::path::Path,
             _options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
-            let stream: futures::stream::BoxStream<'static, object_store::Result<Bytes>> =
-                Box::pin(futures::stream::iter(vec![
+            let stream: futures_util::stream::BoxStream<'static, object_store::Result<Bytes>> =
+                Box::pin(futures_util::stream::iter(vec![
                     Ok(Bytes::from_static(b"partial-chunk")),
                     Err(object_store::Error::Generic {
                         store: "FailingGetStore",
@@ -1427,11 +1427,11 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
 
         fn delete_stream(
             &self,
-            locations: futures::stream::BoxStream<
+            locations: futures_util::stream::BoxStream<
                 'static,
                 object_store::Result<object_store::path::Path>,
             >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
         {
             self.inner.delete_stream(locations)
         }
@@ -1439,7 +1439,7 @@ async fn test_get_file_sync_durability_and_cleanup_on_stream_error() {
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
             self.inner.list(prefix)
         }

@@ -7,9 +7,10 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from vertebra import CrossOriginIsolationPolicy, Vertebra
+from vertebra import Vertebra
 from vertebra.cli.plugin_registry import enter_app_server_lifespan
 from vertebra.framework._welcome import WelcomePageRenderer
+from vertebra.framework.config import CrossOriginIsolationPolicy
 from vertebra.utils.serializers import decode_json, encode_json
 
 
@@ -78,7 +79,8 @@ def test_run_passes_frontend_directory_and_policy_to_native_supervisor(
     static_dir = tmp_path / "dist"
     static_dir.mkdir()
     (tmp_path / "scoped_frontend.py").write_text(
-        "from vertebra import CrossOriginIsolationPolicy, Vertebra\n"
+        "from vertebra import Vertebra\n"
+        "from vertebra.framework.config import CrossOriginIsolationPolicy\n"
         "app = Vertebra(cross_origin_isolation=CrossOriginIsolationPolicy("
         "mode='require-corp', frontend_prefix='/site', worker_paths=('/site/worker.js',)))\n"
     )

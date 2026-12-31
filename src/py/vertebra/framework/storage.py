@@ -107,6 +107,15 @@ class SyncStorageRegistry:
         """Return all registered storage alias names in insertion order."""
         return tuple(self._stores.keys())
 
+    def close(self) -> None:
+        """Close all registered synchronous object stores."""
+        for store in self._stores.values():
+            store.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close all registered synchronous object stores."""
+        self.close()
+
     def __getitem__(self, name: str) -> SyncObjectStore:
         """Return the ``SyncObjectStore`` registered under ``name``."""
         return self.get(name)
@@ -185,6 +194,16 @@ class AsyncStorageRegistry:
         """Return all registered storage alias names in insertion order."""
         return tuple(self._stores.keys())
 
+    def close(self) -> None:
+        """Close all registered asynchronous object stores."""
+        for store in self._stores.values():
+            store.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close all registered asynchronous object stores."""
+        for store in self._stores.values():
+            await store.aclose()
+
     def __getitem__(self, name: str) -> AsyncObjectStore:
         """Return the ``AsyncObjectStore`` registered under ``name``."""
         return self.get(name)
@@ -216,23 +235,39 @@ class StoragePlugin(InitPlugin):
         self._default_name = default_name
         self._state_key = state_key
         self._async_registry = (
-            async_registry if async_registry is not None else AsyncStorageRegistry(stores, default_name=default_name)
+            async_registry if async_registry is not None else AsyncStorageRegistry(default_name=default_name)
         )
         self._sync_registry = (
-            sync_registry if sync_registry is not None else SyncStorageRegistry(stores, default_name=default_name)
+            sync_registry if sync_registry is not None else SyncStorageRegistry(default_name=default_name)
         )
-        if stores is not None and async_registry is not None:
-            if isinstance(stores, Mapping):
-                for alias, item in stores.items():
-                    self._async_registry.register(alias, item, default=(alias == default_name))
-            else:
-                self._async_registry.register(default_name, stores, default=True)
-        if stores is not None and sync_registry is not None:
-            if isinstance(stores, Mapping):
-                for alias, item in stores.items():
-                    self._sync_registry.register(alias, item, default=(alias == default_name))
-            else:
-                self._sync_registry.register(default_name, stores, default=True)
+        if async_registry is not None and sync_registry is None:
+            for alias in async_registry.names():
+                self._sync_registry.register(
+                    alias,
+                    async_registry.get(alias).to_sync(),
+                    default=(alias == async_registry.default_name),
+                )
+        elif sync_registry is not None and async_registry is None:
+            for alias in sync_registry.names():
+                self._async_registry.register(
+                    alias,
+                    sync_registry.get(alias).to_async(),
+                    default=(alias == sync_registry.default_name),
+                )
+        if stores is not None:
+            items = stores.items() if isinstance(stores, Mapping) else ((default_name, stores),)
+            for alias, item in items:
+                is_default = alias == default_name or not isinstance(stores, Mapping)
+                if isinstance(item, SyncObjectStore):
+                    self._sync_registry.register(alias, item, default=is_default)
+                    self._async_registry.register(alias, item.to_async(), default=is_default)
+                else:
+                    self._async_registry.register(alias, item, default=is_default)
+                    self._sync_registry.register(
+                        alias,
+                        self._async_registry.get(alias).to_sync(),
+                        default=is_default,
+                    )
 
     @property
     def async_registry(self) -> AsyncStorageRegistry:
@@ -248,6 +283,16 @@ class StoragePlugin(InitPlugin):
     def names(self) -> tuple[str, ...]:
         """Registered storage alias names in insertion order."""
         return self._async_registry.names()
+
+    def close(self) -> None:
+        """Close all object stores managed by this plugin."""
+        self._async_registry.close()
+        self._sync_registry.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close all object stores managed by this plugin."""
+        await self._async_registry.aclose()
+        self._sync_registry.close()
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register storage registries and per-alias object store DI providers."""
@@ -315,6 +360,8 @@ class StoragePlugin(InitPlugin):
                     sync_to_thread=False,
                 ),
             )
+        if self.aclose not in app_config.on_shutdown:
+            app_config.on_shutdown.append(self.aclose)
         return app_config
 
     @staticmethod

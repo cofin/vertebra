@@ -4,7 +4,7 @@
 import msgspec
 
 from vertebra import Vertebra, get
-from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin
+from vertebra.framework.openapi import OpenAPIConfig
 
 
 class HealthStatus(msgspec.Struct):
@@ -28,7 +28,7 @@ async def get_user(user_id: int) -> dict[str, int | str]:
 
 app = Vertebra(
     route_handlers=[health, get_user],
-    plugins=[OpenAPIPlugin(OpenAPIConfig(title="Vertebra API", version="1.0.0"))],
+    openapi_config=OpenAPIConfig(title="Vertebra API", version="1.0.0"),
 )
 # --8<-- [end:example]
 

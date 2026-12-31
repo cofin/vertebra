@@ -1,12 +1,10 @@
-//! High-throughput RFC 9562 UUIDv4, monotonic UUIDv7, and URL-safe NanoID generation.
+//! High-throughput RFC 9562 UUIDv4 and monotonic UUIDv7 generation.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-const NANOID_ALPHABET: &[u8; 64] =
-    b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const ENTROPY_POOL_BYTES: usize = 256;
 
 static UUID7_STATE: AtomicU64 = AtomicU64::new(0);
@@ -242,22 +240,6 @@ pub fn uuid7_str() -> String {
     format_uuid_hyphenated(uuid7_u128())
 }
 
-/// Generate a URL-safe NanoID string of length `size` (1..=1024, default 21).
-pub fn nanoid(size: usize) -> Result<String, String> {
-    if size == 0 || size > 1024 {
-        return Err(format!(
-            "nanoid size must be between 1 and 1024, got {size}"
-        ));
-    }
-    let mut raw = vec![0u8; size];
-    fill_random(&mut raw);
-    let mut out = String::with_capacity(size);
-    for byte in raw {
-        out.push(NANOID_ALPHABET[(byte & 63) as usize] as char);
-    }
-    Ok(out)
-}
-
 #[inline]
 fn format_uuid_hyphenated(value: u128) -> String {
     let bytes = value.to_be_bytes();
@@ -322,18 +304,6 @@ mod tests {
         let s = uuid7_str();
         assert_eq!(s.len(), 36);
         assert_eq!(&s[14..15], "7");
-    }
-
-    #[test]
-    fn nanoid_generates_url_safe_strings_and_validates_bounds() {
-        let id = nanoid(21).unwrap();
-        assert_eq!(id.len(), 21);
-        assert!(
-            id.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        );
-        assert!(nanoid(0).is_err());
-        assert!(nanoid(1025).is_err());
     }
 
     #[test]

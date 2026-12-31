@@ -1,4 +1,4 @@
-# Cgroups, Z-Pages, Graceful Drain & GIL Audit
+# Cgroups, z-pages, graceful drain, and GIL audit
 
 `vertebra.server.platform` reads container quotas, serves diagnostic pages, and drains traffic on shutdown. `GilAuditReport` records GIL state on free-threaded Python.
 

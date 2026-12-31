@@ -11,20 +11,22 @@ from pathlib import Path
 import pytest
 
 from vertebra.build import (
+    TypecheckConfig,
+    TypecheckResult,
+    run_typecheck,
+)
+from vertebra.build.typecheck import (
     DEFAULT_TSGO_VERSION,
     TSGO_BIN_ENV,
     TSGO_CHECKSUMS,
     TSGO_PLATFORMS,
-    TypecheckConfig,
-    TypecheckResult,
+    TypecheckError,
     resolve_tsconfig_path,
     resolve_tsgo_binary,
     resolve_tsgo_cache_path,
     resolve_tsgo_platform,
-    run_typecheck,
     verify_sha256,
 )
-from vertebra.build.typecheck import TypecheckError
 from vertebra.utils.serializers import decode_json
 
 

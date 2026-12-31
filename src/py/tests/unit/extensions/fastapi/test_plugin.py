@@ -668,9 +668,13 @@ def test_alchemy_config_rejects_missing_or_conflicting_sources(
     use_engine: bool,
 ) -> None:
     """Verify Alchemy config factories require exactly one source among URL, routing_config, or engine_instance."""
-    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]}) if use_routing else None
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vertebra:///:memory:"]}) if use_routing else None
     engine = (
-        (create_async_engine("sqlite+vtb_async:///:memory:") if is_async else create_engine("sqlite+vtb:///:memory:"))
+        (
+            create_async_engine("sqlite+vertebra_async:///:memory:")
+            if is_async
+            else create_engine("sqlite+vertebra:///:memory:")
+        )
         if use_engine
         else None
     )
@@ -701,9 +705,9 @@ def test_alchemy_config_rejects_unknown_framework(is_async: bool) -> None:
     """Verify Alchemy config factories reject unsupported framework hosts with ValueError."""
     with pytest.raises(ValueError, match="Unsupported framework host"):
         if is_async:
-            create_async_alchemy_config("sqlite+vtb_async:///:memory:", framework=cast("Any", "django"))
+            create_async_alchemy_config("sqlite+vertebra_async:///:memory:", framework=cast("Any", "django"))
         else:
-            create_sync_alchemy_config("sqlite+vtb:///:memory:", framework=cast("Any", "django"))
+            create_sync_alchemy_config("sqlite+vertebra:///:memory:", framework=cast("Any", "django"))
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -718,14 +722,14 @@ def test_alchemy_config_preserves_explicit_pool_settings_with_broker(is_async: b
     try:
         cfg = (
             create_async_alchemy_config(
-                "postgresql+vtb_async://user:pass@localhost/appdb",
+                "postgresql+vertebra_async://user:pass@localhost/appdb",
                 framework="fastapi",
                 broker=broker,
                 engine_config=explicit_engine_cfg,
             )
             if is_async
             else create_sync_alchemy_config(
-                "postgresql+vtb://user:pass@localhost/appdb",
+                "postgresql+vertebra://user:pass@localhost/appdb",
                 framework="fastapi",
                 broker=broker,
                 engine_config=explicit_engine_cfg,
@@ -747,8 +751,8 @@ def test_fastapi_alchemy_factory_and_app_binding() -> None:
     with pytest.raises(ValueError, match="at least one configuration"):
         create_fastapi_alchemy()
 
-    async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:", framework="fastapi")
-    sync_cfg = create_sync_alchemy_config("sqlite+vtb:///:memory:", framework="fastapi")
+    async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:", framework="fastapi")
+    sync_cfg = create_sync_alchemy_config("sqlite+vertebra:///:memory:", framework="fastapi")
     assert isinstance(async_cfg, FastAPISQLAlchemyAsyncConfig)
     assert isinstance(sync_cfg, FastAPISQLAlchemySyncConfig)
 
@@ -759,7 +763,7 @@ def test_fastapi_alchemy_factory_and_app_binding() -> None:
 
     routed_cfg = create_sync_alchemy_config(
         framework="fastapi",
-        routing_config=RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]}),
+        routing_config=RoutingConfig(engines={"default": ["sqlite+vertebra:///:memory:"]}),
     )
     assert isinstance(routed_cfg, FastAPISQLAlchemySyncConfig)
     assert routed_cfg.routing_config is not None

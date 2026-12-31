@@ -1,24 +1,23 @@
-//! Off-GIL PKCS#1 RSA-2048 ephemeral keypair generation and issued X.509 certificate chain validation.
+//! Off-GIL RSA-2048 ephemeral keypair generation and issued X.509 certificate chain validation.
 
 use std::fmt;
-use std::io::BufReader;
 
-use getrandom::SysRng;
-use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding};
-use rsa::pkcs8::DecodePublicKey;
-use rsa::traits::PublicKeyParts;
-use rsa::{PrivateKey, PublicKey};
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize, PublicKey as RsaPublicKey};
+use aws_lc_rs::signature::KeyPair as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use tokio::time::Instant;
 use x509_parser::parse_x509_certificate;
 
 use crate::errors::PostgresError;
 
-/// Ephemeral 2048-bit PKCS#1 RSA keypair generated for Cloud SQL (`:3307`) or AlloyDB (`:5433`) mTLS.
+/// Ephemeral 2048-bit RSA keypair generated for Cloud SQL (`:3307`) or AlloyDB (`:5433`) mTLS.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EphemeralRsaKeyPair {
     public_key_pem: String,
     private_key_pem: Vec<u8>,
-    public_key: PublicKey,
+    public_key_der: Vec<u8>,
 }
 
 impl EphemeralRsaKeyPair {
@@ -27,14 +26,14 @@ impl EphemeralRsaKeyPair {
         &self.public_key_pem
     }
 
-    /// Borrow the PKCS#1 `RSA PRIVATE KEY` PEM bytes (LF line endings).
+    /// Borrow the PKCS#8 `PRIVATE KEY` PEM bytes (LF line endings).
     pub fn private_key_pem(&self) -> &[u8] {
         &self.private_key_pem
     }
 
-    /// Borrow the parsed [`PublicKey`].
-    pub const fn public_key(&self) -> &PublicKey {
-        &self.public_key
+    /// Borrow the canonical PKCS#1 `RSAPublicKey` DER bytes.
+    pub fn public_key_der(&self) -> &[u8] {
+        &self.public_key_der
     }
 }
 
@@ -87,26 +86,42 @@ pub async fn generate_ephemeral_rsa_keypair(
         })?
 }
 
-fn encode_rsa_keypair(priv_key: PrivateKey) -> Result<EphemeralRsaKeyPair, PostgresError> {
-    let pub_key = PublicKey::from(&priv_key);
-    let public_key_pem = pub_key.to_pkcs1_pem(LineEnding::LF).map_err(|e| {
-        PostgresError::Transport(format!("failed to encode PKCS#1 RSA public key PEM: {e}"))
+fn encode_pem_lf(label: &str, der: &[u8]) -> String {
+    let b64 = BASE64_STANDARD.encode(der);
+    let mut out = String::with_capacity(label.len() * 2 + b64.len() + b64.len() / 64 + 32);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        // SAFETY: base64 output consists strictly of ASCII characters.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(chunk) });
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+fn encode_rsa_keypair(key_pair: &RsaKeyPair) -> Result<EphemeralRsaKeyPair, PostgresError> {
+    let public_key_der = key_pair.public_key().as_ref().to_vec();
+    let public_key_pem = encode_pem_lf("RSA PUBLIC KEY", &public_key_der);
+    let pkcs8_der: Pkcs8V1Der<'static> = key_pair.as_der().map_err(|e| {
+        PostgresError::Transport(format!("failed to encode PKCS#8 RSA private key DER: {e}"))
     })?;
-    let priv_pem_zeroizing = priv_key.to_pkcs1_pem(LineEnding::LF).map_err(|e| {
-        PostgresError::Transport(format!("failed to encode PKCS#1 RSA private key PEM: {e}"))
-    })?;
+    let private_key_pem = encode_pem_lf("PRIVATE KEY", pkcs8_der.as_ref()).into_bytes();
     Ok(EphemeralRsaKeyPair {
         public_key_pem,
-        private_key_pem: priv_pem_zeroizing.as_bytes().to_vec(),
-        public_key: pub_key,
+        private_key_pem,
+        public_key_der,
     })
 }
 
 fn generate_rsa_keypair_blocking() -> Result<EphemeralRsaKeyPair, PostgresError> {
-    let priv_key = PrivateKey::new(&mut SysRng, 2048).map_err(|e| {
+    let key_pair = RsaKeyPair::generate(KeySize::Rsa2048).map_err(|e| {
         PostgresError::Transport(format!("failed to generate 2048-bit RSA keypair: {e}"))
     })?;
-    encode_rsa_keypair(priv_key)
+    encode_rsa_keypair(&key_pair)
 }
 
 /// Validate an Admin-issued X.509 certificate chain against `expected_key` and `now_unix_ms`.
@@ -142,14 +157,11 @@ pub fn validate_issued_certificate_chain(
             )));
         }
 
-        let mut reader = BufReader::new(trimmed.as_bytes());
-        let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                PostgresError::Protocol(format!(
-                    "failed to decode CERTIFICATE PEM at index {idx}: {e}"
-                ))
-            })?;
+        let certs = vertebra_core::tls::parse_pem_certs(trimmed.as_bytes()).map_err(|e| {
+            PostgresError::Protocol(format!(
+                "failed to decode CERTIFICATE PEM at index {idx}: {e}"
+            ))
+        })?;
         if certs.len() != 1 {
             return Err(PostgresError::Protocol(format!(
                 "expected exactly 1 CERTIFICATE in PEM entry {idx}, found {}",
@@ -172,14 +184,12 @@ pub fn validate_issued_certificate_chain(
 
         if idx == 0 {
             let spki_der = x509.public_key().raw;
-            let cert_rsa_pub = PublicKey::from_public_key_der(spki_der).map_err(|e| {
+            let cert_rsa_pub = RsaPublicKey::from_der(spki_der).map_err(|e| {
                 PostgresError::Protocol(format!(
                     "issued leaf certificate SPKI is not a valid RSA public key: {e}"
                 ))
             })?;
-            if cert_rsa_pub.n() != expected_key.public_key().n()
-                || cert_rsa_pub.e() != expected_key.public_key().e()
-            {
+            if cert_rsa_pub.as_ref() != expected_key.public_key_der() {
                 return Err(PostgresError::Protocol(
                     "issued leaf certificate RSA public key (n, e) does not match generated keypair"
                         .to_string(),

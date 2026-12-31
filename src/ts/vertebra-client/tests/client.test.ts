@@ -74,7 +74,7 @@ describe.runIf(existsSync(dist))("built client", () => {
 
   it("loads the WebSocket protocol only through a dynamic import from React's HTTP client", () => {
     const modules = staticModules(path.join(dist, "react/index.js"));
-    const protocol = ["vertebra.livestate.v1", "vertebra.ticket."];
+    const protocol = ["vertebra.livestate.v1", "wsct."];
     for (const [file, source] of modules) {
       for (const literal of protocol) expect(source, file).not.toContain(literal);
     }

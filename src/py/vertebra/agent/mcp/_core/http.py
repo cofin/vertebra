@@ -58,15 +58,16 @@ class HttpHandlers(CoreBase):
     def _handle_options(self, lower_headers: LoweredHeaders) -> MCPHttpResponse:
         allow_origin = cors_allow_origin(lower_headers.get("origin"), lower_headers.get("host"), self.config)
         cors_headers = {
-            "Access-Control-Allow-Origin": allow_origin,
             "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
             "Access-Control-Allow-Headers": (
                 "Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, If-None-Match, Authorization"
             ),
             "Allow": "GET, POST, DELETE, OPTIONS",
         }
-        if allow_origin != "*":
-            cors_headers["Vary"] = "Origin"
+        if allow_origin is not None:
+            cors_headers["Access-Control-Allow-Origin"] = allow_origin
+            if allow_origin != "*":
+                cors_headers["Vary"] = "Origin"
         return MCPHttpResponse(status=204, headers=cors_headers, body=b"")
 
     async def _handle_delete(self, lower_headers: LoweredHeaders, context: AgentContext) -> MCPHttpResponse:

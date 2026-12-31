@@ -9,7 +9,7 @@ __all__ = (
     "is_rsgi_app",
 )
 
-type InterfaceMode = Literal["auto", "asgi", "rsgi", "wsgi"]
+type InterfaceMode = Literal["auto", "asgi", "rsgi", "rsgi-sync", "wsgi"]
 
 
 def is_rsgi_app(app: Any) -> bool:
@@ -17,7 +17,7 @@ def is_rsgi_app(app: Any) -> bool:
     return callable(getattr(app, "__rsgi__", None))
 
 
-def detect_interface(app: Any, configured: InterfaceMode = "auto") -> Literal["asgi", "rsgi", "wsgi"]:
+def detect_interface(app: Any, configured: InterfaceMode = "auto") -> Literal["asgi", "rsgi", "rsgi-sync", "wsgi"]:
     """Resolve the gateway protocol interface for an application callable."""
     if configured != "auto":
         return configured

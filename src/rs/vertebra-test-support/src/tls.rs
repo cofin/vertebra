@@ -1,11 +1,11 @@
 //! Ephemeral CA, server, and mTLS client certificate fixtures for loopback TLS tests.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -140,17 +140,13 @@ impl TestTlsBundle {
 }
 
 fn parse_pem_certs(pem: &str) -> Vec<CertificateDer<'static>> {
-    let mut cursor = Cursor::new(pem.as_bytes());
-    rustls_pemfile::certs(&mut cursor)
+    CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .expect("parse PEM certificates")
 }
 
 fn parse_pem_key(pem: &str) -> PrivateKeyDer<'static> {
-    let mut cursor = Cursor::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut cursor)
-        .expect("parse PEM private key")
-        .expect("PEM private key present")
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).expect("parse PEM private key")
 }
 
 /// Build a server-side [`TlsAcceptor`] for the given [`TestTlsBundle`] without client auth.

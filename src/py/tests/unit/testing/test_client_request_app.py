@@ -5,8 +5,9 @@ from typing import Any
 
 import pytest
 
-from vertebra import NextHandler, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request, Response
+from vertebra.framework.middleware import NextHandler
 from vertebra.framework.middleware.config import ProxyHeadersConfig
 from vertebra.framework.routing.websocket import WebSocket
 from vertebra.testing import AsyncTestClient, SyncTestClient
@@ -143,12 +144,12 @@ class _RsgiEcho:
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
         body = _fields(scope.scheme, scope.headers.get("host"), scope.client, scope.headers.get("x-forwarded-host"))
         if scope.proto == "ws":
-            transport = await protocol.accept()
-            await transport.send_str(body.decode())
-            protocol.close(1000)
+            _reader, writer = await protocol.accept()
+            await writer.write_str(body.decode())
+            writer.close(1000)
             return
-        await protocol()
-        protocol.response_bytes(200, [("content-type", "application/json")], body)
+        await protocol.read()
+        protocol.write_bytes(200, [("content-type", "application/json")], body)
 
 
 def _wsgi_echo(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
@@ -177,18 +178,21 @@ _SEEN_FROM_UNTRUSTED = {"host": "internal:8000", "client_ip": "203.0.113.9", "fo
 
 @pytest.mark.parametrize("mount", ["asgi", "rsgi"])
 @pytest.mark.parametrize(
-    ("peer", "expected"),
+    ("peer", "trusted", "expected"),
     [
-        pytest.param(_TRUSTED_PEER, {"scheme": "wss", **_SEEN_FROM_TRUSTED}, id="trusted"),
-        pytest.param(_UNTRUSTED_PEER, {"scheme": "ws", **_SEEN_FROM_UNTRUSTED}, id="untrusted"),
+        pytest.param(_TRUSTED_PEER, True, _SEEN_FROM_TRUSTED, id="trusted"),
+        pytest.param(_UNTRUSTED_PEER, False, _SEEN_FROM_UNTRUSTED, id="untrusted"),
     ],
 )
-def test_mount_websocket_sees_the_forwarded_view(mount: str, peer: tuple[str, int], expected: dict[str, str]) -> None:
+def test_mount_websocket_sees_the_forwarded_view(
+    mount: str, peer: tuple[str, int], trusted: bool, expected: dict[str, str | None]
+) -> None:
+    scheme = ("http" if mount == "rsgi" else "ws") + ("s" if trusted else "")
     with (
         SyncTestClient(_app(), base_url="http://internal:8000", client=peer) as client,
         client.websocket_connect(f"/{mount}/socket", headers=_FORWARDED) as socket,
     ):
-        assert socket.receive_json() == expected
+        assert socket.receive_json() == {"scheme": scheme, **expected}
 
 
 @pytest.mark.parametrize("mount", ["asgi", "rsgi", "wsgi"])

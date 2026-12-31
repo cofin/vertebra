@@ -7,13 +7,14 @@ cleanly with SEP-1865 ``ui://`` MCP Apps without clobbering existing metadata ke
 
 import secrets
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 import msgspec
 
 from vertebra.agent.a2a.models import AgentCapabilities, Artifact, DataPart
 from vertebra.agent.core.schema import extract_a2ui_resource_uris
+from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
     A2UI_A2A_EXTENSION,
@@ -26,9 +27,13 @@ from vertebra.agent.mcp.models import (
     SUPPORTED_PROTOCOL_VERSIONS,
 )
 from vertebra.typing import FrozenCamelizedStruct
+from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Iterable
+
     from vertebra.agent.core.context import AgentContext
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = (
     "A2UI_A2A_EXTENSION",
@@ -45,6 +50,7 @@ __all__ = (
     "A2UI_STANDARD_CATALOG_IDS",
     "A2UI_URI_PREFIX",
     "A2AAgentExtension",
+    "A2UISurfaceStream",
     "ExtendedAgentCapabilities",
     "a2ui_artifact",
     "a2ui_data_part",
@@ -107,6 +113,121 @@ class ExtendedAgentCapabilities(AgentCapabilities, frozen=True, kw_only=True):
 
     extensions: tuple[A2AAgentExtension, ...] = ()
     """Ordered tuple of A2A protocol extensions advertised on the AgentCard."""
+
+
+class A2UISurfaceStream:
+    """Replayable A2UI v1.0 surface stream backed by ``HubStreamBroker`` or ``SseStreamBroker``."""
+
+    __slots__ = ("_broker",)
+
+    def __init__(
+        self,
+        broker: SseStreamBroker | None = None,
+        *,
+        replay_capacity: int = 1024,
+    ) -> None:
+        """Initialize an A2UI stream over ``broker``, defaulting to an in-process ``SseStreamBroker``."""
+        self._broker = broker if broker is not None else SseStreamBroker(replay_capacity=replay_capacity)
+
+    @property
+    def broker(self) -> SseStreamBroker:
+        """Underlying ``SseStreamBroker`` or ``HubStreamBroker`` fanning out A2UI frames."""
+        return self._broker
+
+    def publish_surface(
+        self,
+        surface_id: str,
+        payload: Any,
+        *,
+        event: str = "a2ui",
+        event_id: str = "",
+        terminal: bool = False,
+    ) -> int:
+        """Publish an A2UI ``Surface``, message mapping, or sequence of messages to ``surface_id``."""
+        messages = _normalize_a2ui_messages(payload)
+        published = 0
+        last_index = len(messages) - 1
+        for index, message in enumerate(messages):
+            frame_id = f"{event_id}:{index}" if event_id and len(messages) > 1 else event_id
+            frame = SseFrame(id=frame_id, event=event, data=encode_json_bytes(message))
+            if self._broker.publish(surface_id, frame, terminal=terminal and index == last_index):
+                published += 1
+        return published
+
+    def publish_data_model(
+        self,
+        surface_id: str,
+        data_model: Mapping[str, Any],
+        *,
+        path: str | None = None,
+        event: str = "a2ui",
+        event_id: str = "",
+    ) -> bool:
+        """Publish a canonical A2UI v1.0 ``updateDataModel`` frame to ``surface_id``."""
+        update_payload: dict[str, Any] = {"surfaceId": surface_id, "value": dict(data_model)}
+        if path is not None:
+            update_payload["path"] = path
+        envelope = {"version": A2UI_PROTOCOL_VERSION, "updateDataModel": update_payload}
+        frame = SseFrame(id=event_id, event=event, data=encode_json_bytes(envelope))
+        return self._broker.publish(surface_id, frame)
+
+    def delete_surface(self, surface_id: str, *, event: str = "a2ui", event_id: str = "") -> bool:
+        """Publish a terminal A2UI v1.0 ``deleteSurface`` frame and close ``surface_id`` subscribers."""
+        envelope = {"version": A2UI_PROTOCOL_VERSION, "deleteSurface": {"surfaceId": surface_id}}
+        frame = SseFrame(id=event_id, event=event, data=encode_json_bytes(envelope))
+        return self._broker.publish(surface_id, frame, terminal=True)
+
+    def attach(
+        self,
+        surface_id: str,
+        *,
+        owner_id: str | None = None,
+        last_event_id: str = "",
+        max_streams_per_owner: int = 0,
+    ) -> "StreamBody":
+        """Attach an SSE subscriber to ``surface_id`` with optional ``Last-Event-ID`` replay."""
+        replay: Literal["live", "cursor", "retained"] = "cursor" if last_event_id else "retained"
+        return self._broker.attach(
+            surface_id,
+            owner_id=owner_id,
+            replay=replay,
+            cursor=last_event_id,
+            max_streams_per_owner=max_streams_per_owner,
+        )
+
+    async def attach_async(
+        self,
+        surface_id: str,
+        *,
+        owner_id: str | None = None,
+        last_event_id: str = "",
+        max_streams_per_owner: int = 0,
+    ) -> "StreamBody":
+        """Asynchronously attach to ``surface_id``, reading shared logs on ``HubStreamBroker``."""
+        replay: Literal["live", "cursor", "retained"] = "cursor" if last_event_id else "retained"
+        attach_async = getattr(self._broker, "attach_async", None)
+        if callable(attach_async):
+            return await cast(
+                "Awaitable[StreamBody]",
+                attach_async(
+                    surface_id,
+                    owner_id=owner_id,
+                    replay=replay,
+                    cursor=last_event_id,
+                    max_streams_per_owner=max_streams_per_owner,
+                ),
+            )
+        return self._broker.attach(
+            surface_id,
+            owner_id=owner_id,
+            replay=replay,
+            cursor=last_event_id,
+            max_streams_per_owner=max_streams_per_owner,
+        )
+
+    def close_surface(self, surface_id: str) -> None:
+        """Close ``surface_id`` and release its broker registration."""
+        self._broker.close_session(surface_id)
 
 
 def normalize_a2ui_mime_type(mime_type: str) -> str:
@@ -405,6 +526,19 @@ def extract_a2a_a2ui_metadata(
     caps = dict(raw_caps) if raw_caps is not None else None
     model = dict(raw_model) if raw_model is not None else None
     return caps, model
+
+
+def _normalize_a2ui_messages(payload: Any) -> list[dict[str, Any]]:
+    to_messages = getattr(payload, "to_a2ui_messages", None)
+    if callable(to_messages):
+        items = cast("Iterable[Any]", to_messages())
+        return [dict(item) if isinstance(item, Mapping) else item for item in items]
+    if isinstance(payload, Mapping):
+        return [dict(payload)]
+    if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
+        return [dict(item) if isinstance(item, Mapping) else item for item in payload]
+    msg = f"Expected an A2UI Surface, message mapping, or sequence of messages; got {type(payload).__name__}"
+    raise TypeError(msg)
 
 
 def _is_valid_catalog_id(catalog_id: str) -> bool:

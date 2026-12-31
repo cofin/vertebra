@@ -31,7 +31,7 @@ from vertebra.extensions.sqlspec.adapters.spanner.data_dictionary import (
 )
 from vertebra.extensions.sqlspec.driver import BaseAsyncDriver, BaseSyncDriver, callable_accepts_param
 from vertebra.extensions.sqlspec.driver.base import arrow_cursor_to_pyarrow
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend
+from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_pyarrow
 from vertebra.utils.serializers import decode_json
@@ -93,7 +93,7 @@ class _SpannerDriverMixin:
         _lazy_begin: bool
         _spanner_dialect: Literal["googlesql", "spangres"]
         _dialect_value: str
-        _storage_backend: ObjectStoreBackend | None
+        _storage_backend: SQLSpecObjectStoreBackend | None
         _cached_fetch_rows: Callable[..., Any]
         _cached_run_dml: Callable[..., Any]
         _native_fetch: Callable[..., Any] | None
@@ -146,7 +146,7 @@ class _SpannerDriverMixin:
         lazy_begin: bool,
         staleness: StalenessBound | None,
         active_snapshot: Any,
-        storage_backend: ObjectStoreBackend | None,
+        storage_backend: SQLSpecObjectStoreBackend | None,
     ) -> None:
         driver = cast("Any", self)
         driver._spanner_dialect = inferred
@@ -418,7 +418,7 @@ class SpannerSyncDriver(_SpannerDriverMixin, BaseSyncDriver):
         in_transaction: bool = False,
         staleness: StalenessBound | None = None,
         active_snapshot: Any = None,
-        storage_backend: ObjectStoreBackend | None = None,
+        storage_backend: SQLSpecObjectStoreBackend | None = None,
         lazy_begin: bool = False,
     ) -> None:
         _reject_tenant_isolation(tenant_predicate, tenant_id, driver_features)
@@ -821,7 +821,7 @@ class SpannerAsyncDriver(_SpannerDriverMixin, BaseAsyncDriver):
         in_transaction: bool = False,
         staleness: StalenessBound | None = None,
         active_snapshot: Any = None,
-        storage_backend: ObjectStoreBackend | None = None,
+        storage_backend: SQLSpecObjectStoreBackend | None = None,
         lazy_begin: bool = False,
     ) -> None:
         _reject_tenant_isolation(tenant_predicate, tenant_id, driver_features)

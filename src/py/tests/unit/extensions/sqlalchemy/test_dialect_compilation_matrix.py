@@ -1,4 +1,4 @@
-"""Parameterized SQL, DDL, type, and identifier compilation matrix tests for SQLAlchemy +vtb dialects."""
+"""Parameterized SQL, DDL, type, and identifier compilation matrix tests for SQLAlchemy +vertebra dialects."""
 
 import json
 import subprocess
@@ -128,6 +128,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
     SyncDuckDBDialect,
     SyncMSSQLDialect,
 )
+from vertebra.extensions.sqlalchemy.dialects.base import split_top_level_commas
 from vertebra.extensions.sqlalchemy.dialects.bigquery import (
     BigQueryCompiler,
     BigQueryDDLCompiler,
@@ -155,7 +156,6 @@ from vertebra.extensions.sqlalchemy.dialects.databricks import (
 from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
     resolve_databricks_type,
     split_struct_field,
-    split_top_level_databricks,
 )
 from vertebra.extensions.sqlalchemy.dialects.db2 import (
     DECFLOAT,
@@ -203,17 +203,11 @@ _DUCKDB_SKIP_REASON = "vertebra.db.adapters.duckdb._native native extension is n
 @pytest.mark.parametrize(
     "scheme",
     [
-        "bigquery+vtb",
         "bigquery+vertebra",
-        "bigquery+vtb_async",
         "bigquery+vertebra_async",
-        "spanner+vtb",
         "spanner+vertebra",
-        "spanner+vtb_async",
         "spanner+vertebra_async",
-        "spangres+vtb",
         "spangres+vertebra",
-        "spangres+vtb_async",
         "spangres+vertebra_async",
     ],
 )
@@ -224,7 +218,7 @@ def test_gcp_sqlalchemy_dialect_schemes_registered(scheme: str) -> None:
 
 
 def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
-    """Verify SQLAlchemy 2.1 +vtb dialects, Vector/StructuredJSON types, CreateVectorIndexOp, and SpannerAlembicImpl."""
+    """Verify SQLAlchemy 2.1 +vertebra dialects, Vector/StructuredJSON types, CreateVectorIndexOp, and SpannerAlembicImpl."""
     assert SyncBigQueryDialect.paramstyle == "named"
     assert AsyncBigQueryDialect.is_async is True
 
@@ -295,15 +289,15 @@ def test_sqlalchemy_vtb_dialects_types_and_alembic_batching() -> None:
     spangres_dialect: Any = cast("Any", SyncSpangresDialect)()
     assert DefaultImpl.get_by_dialect(spangres_dialect) is SpangresAlembicImpl
 
-    assert normalize_alchemy_url("bigquery://proj/dataset", is_async=True) == "bigquery+vtb_async://proj/dataset"
-    assert normalize_alchemy_url("bigquery://proj/dataset", is_async=False) == "bigquery+vtb://proj/dataset"
-    assert normalize_alchemy_url("spanner://proj/inst/db", is_async=True) == "spanner+vtb_async://proj/inst/db"
-    assert normalize_alchemy_url("spangres://proj/inst/db", is_async=False) == "spangres+vtb://proj/inst/db"
+    assert normalize_alchemy_url("bigquery://proj/dataset", is_async=True) == "bigquery+vertebra_async://proj/dataset"
+    assert normalize_alchemy_url("bigquery://proj/dataset", is_async=False) == "bigquery+vertebra://proj/dataset"
+    assert normalize_alchemy_url("spanner://proj/inst/db", is_async=True) == "spanner+vertebra_async://proj/inst/db"
+    assert normalize_alchemy_url("spangres://proj/inst/db", is_async=False) == "spangres+vertebra://proj/inst/db"
 
     async_cfg = create_async_alchemy_config("bigquery://proj/dataset")
     sync_cfg = create_sync_alchemy_config("spanner://proj/inst/db")
-    assert async_cfg.connection_string == "bigquery+vtb_async://proj/dataset"
-    assert sync_cfg.connection_string == "spanner+vtb://proj/inst/db"
+    assert async_cfg.connection_string == "bigquery+vertebra_async://proj/dataset"
+    assert sync_cfg.connection_string == "spanner+vertebra://proj/inst/db"
 
 
 def test_bigquery_and_spanner_load_and_compile_without_third_party_dialects() -> None:
@@ -398,11 +392,11 @@ def test_bigquery_and_spanner_load_and_compile_without_third_party_dialects() ->
             bq_idx_sql
             == "CREATE VECTOR INDEX idx_events_embedding ON analytics.events(embedding) OPTIONS(index_type = 'IVF', distance_type = 'COSINE')"
         )
-        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=True) == "bigquery+vtb_async://proj/dataset"
-        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=False) == "bigquery+vtb://proj/dataset"
+        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=True) == "bigquery+vertebra_async://proj/dataset"
+        assert normalize_alchemy_url("bigquery://proj/dataset", is_async=False) == "bigquery+vertebra://proj/dataset"
         assert (
             create_async_alchemy_config("bigquery://proj/dataset").connection_string
-            == "bigquery+vtb_async://proj/dataset"
+            == "bigquery+vertebra_async://proj/dataset"
         )
 
         lit_tbl = Table("lit", MetaData(), Column("name", String(32)), Column("ts", TIMESTAMP))
@@ -1287,7 +1281,7 @@ def test_postgres_vtb_dialect_dbapi_and_compiler_features() -> None:
         pool=FakeSyncPostgresPool(cluster),
     )
 
-    conn = pg_dbapi.connect("postgresql+vtb://localhost:5432/app", driver=driver)
+    conn = pg_dbapi.connect("postgresql+vertebra://localhost:5432/app", driver=driver)
     cur = conn.cursor()
     cur.execute("SELECT id, name FROM items")
     assert cur.description is not None
@@ -1368,7 +1362,7 @@ def test_duckdb_ddl_pk_without_autoincrement_false_and_explicit_sequence() -> No
     assert "SERIAL" not in ddl_sql.upper()
     assert "INTEGER NOT NULL" in ddl_sql
 
-    engine = create_engine("duckdb+vtb:///:memory:")
+    engine = create_engine("duckdb+vertebra:///:memory:")
     try:
         with engine.begin() as conn:
             metadata.create_all(conn)
@@ -1497,22 +1491,22 @@ def test_bigquery_schemata_region_qualifier_and_scope_validation() -> None:
             self.queries.append(str(stmt))
             return _StubScalars(["analytics"])
 
-    default_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse")
+    default_conn = _StubConnection("bigquery+vertebra://analytics-proj/warehouse")
     assert dialect.get_schema_names(cast("Any", default_conn)) == ["analytics"]
     assert "`analytics-proj`.`region-us`.INFORMATION_SCHEMA.SCHEMATA" in default_conn.queries[0]
 
-    eu_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=europe-west1")
+    eu_conn = _StubConnection("bigquery+vertebra://analytics-proj/warehouse?location=europe-west1")
     assert dialect.get_schema_names(cast("Any", eu_conn)) == ["analytics"]
     assert "`analytics-proj`.`region-europe-west1`.INFORMATION_SCHEMA.SCHEMATA" in eu_conn.queries[0]
 
-    invalid_loc_conn = _StubConnection("bigquery+vtb://analytics-proj/warehouse?location=us;DROP")
+    invalid_loc_conn = _StubConnection("bigquery+vertebra://analytics-proj/warehouse?location=us;DROP")
     with pytest.raises(ValueError, match="Invalid BigQuery location"):
         dialect.get_schema_names(cast("Any", invalid_loc_conn))
 
-    path_only_conn = _StubConnection("bigquery+vtb:///solo-proj")
+    path_only_conn = _StubConnection("bigquery+vertebra:///solo-proj")
     assert dialect._get_url_project_dataset(cast("Any", path_only_conn)) == ("solo-proj", None)
 
-    three_part_conn = _StubConnection("bigquery+vtb:///proj/ds/extra")
+    three_part_conn = _StubConnection("bigquery+vertebra:///proj/ds/extra")
     with pytest.raises(sa_exc.ArgumentError, match="Invalid BigQuery URL path"):
         dialect._get_url_project_dataset(cast("Any", three_part_conn))
 
@@ -1538,8 +1532,8 @@ def _make_sybase_dialect() -> SyncSybaseDialect:
 @pytest.mark.parametrize(
     ("dialect_cls", "expected_driver", "expected_is_async"),
     [
-        pytest.param(SyncDatabricksDialect, "vtb", False, id="databricks-sync"),
-        pytest.param(AsyncDatabricksDialect, "vtb_async", True, id="databricks-async"),
+        pytest.param(SyncDatabricksDialect, "vertebra", False, id="databricks-sync"),
+        pytest.param(AsyncDatabricksDialect, "vertebra_async", True, id="databricks-async"),
     ],
 )
 def test_databricks_dialect_attributes_and_ischema_names(
@@ -1949,7 +1943,7 @@ def test_databricks_split_struct_field_and_top_level_backticks(
 ) -> None:
     """Verify _split_struct_field and _split_top_level_databricks respect backtick-quoted identifiers."""
     assert split_struct_field(raw_field) == expected
-    assert split_top_level_databricks("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
+    assert split_top_level_commas("`a,b`: STRING, `c<d>,e` INT, `f``g)h`: BIGINT") == [
         "`a,b`: STRING",
         "`c<d>,e` INT",
         "`f``g)h`: BIGINT",

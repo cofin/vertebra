@@ -319,7 +319,7 @@ impl<'a> MatchedParams<'a> {
     #[inline]
     pub fn encode_compact_into(&self, out: &mut Vec<u8>) {
         for (k, v) in self.iter() {
-            crate::transport::push_compact_pair(out, k.as_bytes(), v.as_bytes());
+            let _ = crate::transport::push_compact_pair(out, k.as_bytes(), v.as_bytes());
         }
     }
 

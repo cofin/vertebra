@@ -59,15 +59,16 @@ pub fn is_public(addr: IpAddr) -> bool {
 }
 
 const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+const ALIBABA_IMDS_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 
 /// Return whether `addr` is neither link-local, multicast, unspecified, broadcast,
-/// nor a cloud metadata endpoint reached over IPv6 / NAT64.
+/// deprecated site-local/6to4/local-NAT64, nor a cloud metadata endpoint.
 ///
-/// Loopback, private, shared (CGNAT), and general IPv6 unique-local addresses pass.
-/// IPv4-mapped, IPv4-compatible, and well-known NAT64 (`64:ff9b::/96`) forms are checked
-/// as their embedded IPv4 address, so `::ffff:169.254.169.254` and
-/// `64:ff9b::169.254.169.254` are refused like `169.254.169.254`. `fd00:ec2::254` is
-/// also refused.
+/// Loopback, private, shared (CGNAT except `100.100.100.200`), and general IPv6 unique-local
+/// addresses pass. IPv4-mapped, IPv4-compatible, and well-known NAT64 (`64:ff9b::/96`) forms are
+/// checked as their embedded IPv4 address, so `::ffff:169.254.169.254`,
+/// `64:ff9b::169.254.169.254`, and `::ffff:100.100.100.200` are refused. `fd00:ec2::254`,
+/// `2002::/16`, `64:ff9b:1::/48`, and `fec0::/10` are also refused.
 pub fn is_non_link_local(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => is_non_link_local_v4(v4),
@@ -78,7 +79,13 @@ pub fn is_non_link_local(addr: IpAddr) -> bool {
             if let Some(v4) = nat64_embedded_v4(v6).or_else(|| embedded_v4(v6)) {
                 return is_non_link_local_v4(v4);
             }
-            !(v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80)
+            let segments = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
+                || segments[0] == 0x2002
+                || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001))
         }
     }
 }
@@ -99,6 +106,7 @@ fn nat64_embedded_v4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
 
 fn is_non_link_local_v4(addr: Ipv4Addr) -> bool {
     !(addr.is_link_local()
+        || addr == ALIBABA_IMDS_V4
         || addr.is_unspecified()
         || addr.is_multicast()
         || addr.is_broadcast()
@@ -249,6 +257,12 @@ mod tests {
             ("::169.254.169.254", false),
             ("64:ff9b::169.254.169.254", false),
             ("64:ff9b::8.8.8.8", true),
+            ("64:ff9b:1::169.254.169.254", false),
+            ("2002::1", false),
+            ("2002:a9fe:a9fe::1", false),
+            ("fec0::1", false),
+            ("100.100.100.200", false),
+            ("::ffff:100.100.100.200", false),
             ("fd00:ec2::254", false),
         ];
         for (text, expected) in cases {

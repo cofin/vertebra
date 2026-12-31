@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeGuard, runtime_checkable
 
 import msgspec
 
@@ -70,6 +70,9 @@ AGENT_PRINCIPAL_PREFIXES: Final[tuple[str, ...]] = (
 _DEFAULT_MAX_ASSERTION_BYTES: Final[int] = 16_384
 _DEFAULT_MAX_JWKS_BYTES: Final[int] = 1_048_576
 _DEFAULT_MAX_LIFETIME_SECONDS: Final[int] = 600
+_ASYMMETRIC_ALGORITHMS: Final[frozenset[str]] = frozenset(
+    {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
+)
 _UNSET: Final[Any] = object()
 _SPIFFE_TRUST_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9._-]{1,255}$")
 _SPIFFE_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -239,14 +242,19 @@ class IapIdentitySource:
         if max_lifetime_seconds is not None and max_lifetime_seconds <= 0:
             msg = "max_lifetime_seconds must be positive when configured"
             raise ValueError(msg)
-        allowed_algs = tuple(alg for alg in algorithms if alg.strip().lower() != "none")
-        if not allowed_algs:
-            msg = "algorithms must include at least one non-'none' signing algorithm"
+        if not algorithms:
+            msg = "algorithms must include at least one asymmetric signing algorithm"
             raise ValueError(msg)
+        disallowed_algs = [alg for alg in algorithms if alg not in _ASYMMETRIC_ALGORITHMS]
+        if disallowed_algs:
+            msg = f"algorithms only permits asymmetric algorithms, got disallowed: {disallowed_algs!r}"
+            raise ValueError(msg)
+        allowed_algs = tuple(dict.fromkeys(algorithms))
 
         self.header_name = header_name.lower()
         self.issuer = issuer
         self.key_url = key_url
+        self.allow_loopback_http = bool(allow_loopback_http)
         self.key_cache_seconds = float(key_cache_seconds)
         self.min_refresh_interval_seconds = float(min_refresh_interval_seconds)
         self.max_assertion_bytes = int(max_assertion_bytes)
@@ -438,11 +446,13 @@ class IapIdentitySource:
 
     def _fetch_jwks(self) -> dict[str, Any]:
         if self._sync_client is None:
+            policy: Literal["public", "private"] = "private" if self.allow_loopback_http else "public"
             self._sync_client = SyncHttpClient(
                 timeout_s=5.0,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self.max_jwks_bytes,
+                address_policy=policy,
             )
         try:
             resp = self._sync_client.request("GET", self.key_url, headers={"Accept": "application/json"})

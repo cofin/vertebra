@@ -935,7 +935,7 @@ impl WebTransportSessionOps for SyntheticSessionState {
 
 #[pyclass(
     name = "SyntheticWebTransportStreamPeer",
-    module = "vertebra._vertebra",
+    module = "vertebra._vertebra._testing",
     frozen,
     immutable_type
 )]
@@ -994,7 +994,7 @@ impl SyntheticWebTransportStreamPeer {
 
 #[pyclass(
     name = "SyntheticWebTransportPeer",
-    module = "vertebra._vertebra",
+    module = "vertebra._vertebra._testing",
     frozen,
     immutable_type
 )]
@@ -1174,12 +1174,16 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WebTransportRecvStream>()?;
     m.add_class::<WebTransportSendStream>()?;
     m.add_class::<WebTransportSession>()?;
-    m.add_class::<SyntheticWebTransportPeer>()?;
-    m.add_class::<SyntheticWebTransportStreamPeer>()?;
     m.add_function(wrap_pyfunction!(register_webtransport_handler, m)?)?;
     m.add_function(wrap_pyfunction!(has_webtransport_handler_py, m)?)?;
     m.add_function(wrap_pyfunction!(handle_webtransport_request_py, m)?)?;
     m.add_function(wrap_pyfunction!(close_webtransport_sessions_py, m)?)?;
+    Ok(())
+}
+
+pub fn register_testing(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<SyntheticWebTransportPeer>()?;
+    m.add_class::<SyntheticWebTransportStreamPeer>()?;
     m.add_function(wrap_pyfunction!(synthetic_webtransport_pair, m)?)?;
     Ok(())
 }

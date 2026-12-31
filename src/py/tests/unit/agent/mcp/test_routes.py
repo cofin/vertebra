@@ -51,7 +51,6 @@ from vertebra.agent.core.identity import (
 )
 from vertebra.agent.core.schema import tool
 from vertebra.agent.core.sse import SseByteStream, SseFrame
-from vertebra.agent.core.sse_hub import HubStreamBroker
 from vertebra.agent.mcp import (
     MCPConfig,
     MCPCore,
@@ -69,6 +68,7 @@ from vertebra.extensions.django.mcp import dispatch_mcp_request as dispatch_djan
 from vertebra.extensions.fastapi import mount_mcp_routes as mount_fastapi_mcp
 from vertebra.extensions.starlette import mount_mcp_routes as mount_starlette_mcp
 from vertebra.framework import Vertebra
+from vertebra.framework.realtime.streams import HubStreamBroker
 from vertebra.framework.security import AuthenticatedPrincipal, RequestPathAudience
 from vertebra.server.dispatch.handlers import compile_handler_spec
 from vertebra.utils.concurrency import TaskGroup, run_sync

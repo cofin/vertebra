@@ -24,8 +24,12 @@ from sqlspec.utils.text import quote_identifier, split_qualified_identifier
 from vertebra.db.adapters.datafusion.config import DataFusionConfig, TableRegistration
 from vertebra.db.adapters.datafusion.core import DataFusionCore
 from vertebra.db.driver import ConnectionFailure, NotSupportedError, QueryCancelledError, SerializationFailure
-from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.driver.helpers import escape_sql_literal
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -36,7 +40,6 @@ __all__ = (
     "build_connection_config",
     "build_statement_config",
     "coerce_table_registrations",
-    "datafusion_ensure_utc",
     "datafusion_row_value",
     "default_statement_config",
     "driver_profile",
@@ -106,11 +109,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Construct an isolated DataFusion `StatementConfig` targeting SQLGlot dialect `'postgres'`."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "postgres",
         driver_profile,
@@ -217,9 +216,6 @@ def split_schema_and_table(identifier: str, *, default_schema: str = "public") -
         raise ImproperConfigurationError(msg)
     msg = f"DataFusion table name must have at most two parts (schema.table), got {identifier!r}"
     raise ImproperConfigurationError(msg)
-
-
-datafusion_ensure_utc = ensure_utc
 
 
 def datafusion_row_value(row: Any, column: str, index: int = 0) -> Any:

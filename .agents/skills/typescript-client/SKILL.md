@@ -4,7 +4,7 @@ description: Use when implementing or debugging the @vertebra/client TypeScript 
 ---
 
 <!-- truth: start -->
-- **Package**: `src/ts/vertebra-client` (`@vertebra/client` v0.13.0, zero runtime dependencies, `sideEffects: false`, pure ESM + `.d.ts` via `tsup` + `tsc`).
+- **Package**: `src/ts/vertebra-client` (`@vertebra/client`, zero runtime dependencies, `sideEffects: false`, pure ESM + `.d.ts` via `tsup` + `tsc`).
 - **Entrypoints**: Root `src/index.ts` exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`, `LiveStateClient`, `routeUrl`, `registerWebMCPTools` (`WebMCPRegistrationHandle` over `document.modelContext ?? navigator.modelContext`), `ArrowStreamClient`, `WASMClient`, `ApexRegion`, `MCPClient`/`A2AClient`, and typed client errors (`ClientError`, `NetworkError`, `TimeoutError`, `ServerError`, `ValidationError`); 25 subpath exports (26 total with `.`) cover `./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./sse`, `./websocket`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, `./agent/workflow`, and `./acp` (`TS-01`, `TS-02`).
 - **Strictness**: `strict: true` and `noUncheckedIndexedAccess: true` in `tsconfig.json`; validate external JSON payloads before narrowing (`TS-03`).
 - **Resilience**: Realtime transports (`WebSocketClient`, `SseClient`) enforce capped exponential backoff with equal jitter (`computeBackoffDelay` returns a delay in `[capped / 2, capped]`), reset attempts only after `stableConnectionMs` of open time, and clean up listeners on `dispose()`/`AbortSignal` (`TS-04`, `TS-05`).

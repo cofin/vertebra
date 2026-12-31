@@ -226,12 +226,12 @@ impl CompiledProxyHeaders {
         secure: bool,
     ) -> ProxyForwardingOutcome {
         let trusted = self.trusted.is_trusted(peer);
+        let identity_trusted = self.identity_trusted.is_trusted(peer);
         if !headers.is_empty() {
-            remove_proxy_headers(
-                headers,
-                !self.identity_trusted.is_trusted(peer),
-                !trusted && self.strip_untrusted,
-            );
+            remove_proxy_headers(headers, !identity_trusted, !trusted && self.strip_untrusted);
+            if identity_trusted {
+                remove_derived_mtls_headers(headers);
+            }
         }
 
         if !trusted {
@@ -297,9 +297,13 @@ impl CompiledProxyHeaders {
             0
         };
 
+        let proto_host_skip = self
+            .trusted_proxy_hops
+            .map_or(0, |hops| skipped.min(hops.saturating_sub(1)));
+
         let xfp_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_PROTO);
         let resolved_proto = if !xfp_entries.is_empty() {
-            let idx = xfp_entries.len().saturating_sub(1 + skipped);
+            let idx = xfp_entries.len().saturating_sub(1 + proto_host_skip);
             Some(xfp_entries[idx])
         } else {
             resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
@@ -316,7 +320,7 @@ impl CompiledProxyHeaders {
 
         let xfh_entries = collect_csv_header_values(headers, &PROXY_HDR_X_FORWARDED_HOST);
         let resolved_host = if !xfh_entries.is_empty() {
-            let idx = xfh_entries.len().saturating_sub(1 + skipped);
+            let idx = xfh_entries.len().saturating_sub(1 + proto_host_skip);
             Some(xfh_entries[idx].to_owned())
         } else {
             resolve_forwarded_param(&forwarded_elements, forwarded_target_idx, |e| {
@@ -354,8 +358,13 @@ pub fn extract_client_identity_from_der(der: &[u8]) -> Result<ClientIdentity, St
     let tbs =
         extract_tbs_certificate(der).ok_or_else(|| "invalid X.509 DER sequence".to_string())?;
     let sha256_fingerprint = sha256_hex(der);
-    let subject_cn = extract_der_common_name_from_tbs(tbs);
-    let subject_alt_names = extract_der_subject_alt_names_from_tbs(tbs);
+    let (subject_cn, subject_alt_names) = match parse_tbs_subject_and_extensions(tbs) {
+        Some((subject_body, extensions)) => (
+            extract_der_common_name_from_subject(subject_body),
+            extensions.map_or_else(Vec::new, extract_der_subject_alt_names_from_extensions),
+        ),
+        None => (None, Vec::new()),
+    };
 
     Ok(ClientIdentity {
         subject_cn,
@@ -552,24 +561,39 @@ fn is_valid_forwarded_host(host: &str) -> bool {
     host.len() <= 1024 && crate::config::is_valid_host_header(host)
 }
 
+fn remove_derived_mtls_headers(headers: &mut HeaderMap) {
+    headers.remove(&PROXY_HDR_MTLS_SUBJECT);
+    headers.remove(&PROXY_HDR_SAN_URI);
+    headers.remove(&PROXY_HDR_MTLS_SHA256);
+}
+
+fn escape_rfc4514_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let len = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        let is_leading = idx == 0 && matches!(ch, ' ' | '#');
+        let is_trailing = idx + ch.len_utf8() == len && ch == ' ';
+        let is_special = matches!(ch, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=');
+        if is_leading || is_trailing || is_special {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Inject verified mTLS client certificate identity attributes into request headers.
 ///
 /// Removes any pre-existing `x-vertebra-mtls-subject`, `x-client-ssl-san-uri`, and
 /// `x-vertebra-mtls-sha256` headers first so peer TLS identity always supersedes
 /// client-supplied values.
 pub fn inject_verified_client_identity_headers(headers: &mut HeaderMap, identity: &ClientIdentity) {
-    headers.remove(&PROXY_HDR_MTLS_SUBJECT);
-    headers.remove(&PROXY_HDR_SAN_URI);
-    headers.remove(&PROXY_HDR_MTLS_SHA256);
+    remove_derived_mtls_headers(headers);
 
     if let Some(cn) = identity.subject_cn.as_deref()
         && !cn.is_empty()
     {
-        let formatted = if cn.contains('=') {
-            cn.to_string()
-        } else {
-            format!("CN={cn}")
-        };
+        let formatted = format!("CN={}", escape_rfc4514_value(cn));
         if let Ok(val) = HeaderValue::from_str(&formatted) {
             headers.insert(PROXY_HDR_MTLS_SUBJECT, val);
         }
@@ -613,6 +637,9 @@ pub fn apply_ingress_proxy_headers(
                 !identity_trusted,
                 !forwarding_trusted && ph.strip_untrusted,
             );
+            if identity_trusted {
+                remove_derived_mtls_headers(headers);
+            }
         }
         if identity_trusted {
             inject_xfcc_from_headers(headers);
@@ -627,7 +654,10 @@ pub fn apply_ingress_proxy_headers(
     }
 
     if trusted_proxies.is_trusted(raw_tcp_peer) {
-        inject_xfcc_from_headers(headers);
+        if !headers.is_empty() {
+            remove_derived_mtls_headers(headers);
+            inject_xfcc_from_headers(headers);
+        }
     } else if !headers.is_empty() {
         remove_proxy_headers(headers, true, !trusted_proxies.trusted_cidrs.is_empty());
     }
@@ -639,12 +669,16 @@ pub fn apply_ingress_proxy_headers(
 }
 
 fn inject_xfcc_from_headers(headers: &mut HeaderMap) {
-    let Some(xfcc_raw) = headers
-        .get(&PROXY_HDR_XFCC)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let mut xfcc_raw: Option<&str> = None;
+    for value in headers.get_all(&PROXY_HDR_XFCC) {
+        if let Ok(raw) = value.to_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                xfcc_raw = Some(trimmed);
+            }
+        }
+    }
+    let Some(xfcc_raw) = xfcc_raw else {
         return;
     };
     let (subject, uri, hash) = parse_xfcc_fields(xfcc_raw);
@@ -877,9 +911,8 @@ fn parse_tbs_subject_and_extensions(tbs: &[u8]) -> Option<(&[u8], Option<&[u8]>)
     Some((subject_body, extensions))
 }
 
-fn extract_der_common_name_from_tbs(tbs: &[u8]) -> Option<String> {
+fn extract_der_common_name_from_subject(mut subject_cur: &[u8]) -> Option<String> {
     const OID_COMMON_NAME_VAL: [u8; 3] = [0x55, 0x04, 0x03];
-    let (mut subject_cur, _) = parse_tbs_subject_and_extensions(tbs)?;
     let mut last_cn = None;
 
     while !subject_cur.is_empty() {
@@ -914,11 +947,8 @@ fn extract_der_common_name_from_tbs(tbs: &[u8]) -> Option<String> {
     last_cn
 }
 
-fn extract_der_subject_alt_names_from_tbs(tbs: &[u8]) -> Vec<String> {
+fn extract_der_subject_alt_names_from_extensions(mut exts_cur: &[u8]) -> Vec<String> {
     const OID_SUBJECT_ALT_NAME_VAL: [u8; 3] = [0x55, 0x1D, 0x11];
-    let Some((_, Some(mut exts_cur))) = parse_tbs_subject_and_extensions(tbs) else {
-        return Vec::new();
-    };
     let mut sans = Vec::new();
 
     while !exts_cur.is_empty() {
@@ -979,7 +1009,6 @@ fn extract_der_subject_alt_names_from_tbs(tbs: &[u8]) -> Vec<String> {
 
 #[cfg(feature = "tls")]
 mod rustls_acceptor {
-    use std::io::BufReader;
     use std::sync::Arc;
 
     use rustls::RootCertStore;
@@ -988,7 +1017,7 @@ mod rustls_acceptor {
     use rustls::server::WebPkiClientVerifier;
     use tokio::net::TcpStream;
     use tokio_rustls::server::TlsStream;
-    use vertebra_core::tls::TlsProfile;
+    use vertebra_core::tls::{TlsProfile, parse_pem_certs, parse_pem_private_key};
 
     use super::{ClientAuthMode, ClientIdentity, extract_client_identity_from_der};
     use crate::config::TlsConfig;
@@ -1011,13 +1040,14 @@ mod rustls_acceptor {
             cfg: &TlsConfig,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-            let cert_file = std::fs::File::open(&cfg.cert_path)?;
-            let key_file = std::fs::File::open(&cfg.key_path)?;
+            let cert_pem = std::fs::read(&cfg.cert_path)?;
+            let key_pem = std::fs::read(&cfg.key_path)?;
 
-            let certs: Vec<_> =
-                rustls_pemfile::certs(&mut BufReader::new(cert_file)).collect::<Result<_, _>>()?;
-            let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))?
-                .ok_or("no private key found in key file")?;
+            let certs = parse_pem_certs(&cert_pem)?;
+            if certs.is_empty() {
+                return Err("no certificates found in cert file".into());
+            }
+            let key = parse_pem_private_key(&key_pem)?.ok_or("no private key found in key file")?;
 
             let provider = match cfg.profile {
                 TlsProfile::Compatible => CryptoProvider::get_default()
@@ -1036,9 +1066,11 @@ mod rustls_acceptor {
                     let ca_path = cfg.mtls.client_ca_path.as_ref().ok_or(
                         "client_ca_path is required when mTLS mode is Optional or Required",
                     )?;
-                    let ca_file = std::fs::File::open(ca_path)?;
-                    let ca_certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(ca_file))
-                        .collect::<Result<_, _>>()?;
+                    let ca_pem = std::fs::read(ca_path)?;
+                    let ca_certs = parse_pem_certs(&ca_pem)?;
+                    if ca_certs.is_empty() {
+                        return Err("no CA certificates found in client_ca_path".into());
+                    }
                     let mut roots = RootCertStore::empty();
                     for cert in ca_certs {
                         roots.add(cert)?;
@@ -1345,16 +1377,6 @@ mod tests {
 
     #[test]
     fn strip_untrusted_proxy_headers_preserves_headers_for_trusted_peer() {
-        let mut headers = HeaderMap::new();
-        for name in [
-            &PROXY_HDR_IAP_JWT,
-            &PROXY_HDR_XFCC,
-            &PROXY_HDR_SUBJECT_DN,
-            &PROXY_HDR_SAN_URI,
-            &PROXY_HDR_MTLS_SUBJECT,
-        ] {
-            headers.insert(name, http::HeaderValue::from_static("verified"));
-        }
         let cfg = TrustedProxyConfig {
             trusted_cidrs: vec![
                 IpCidr::parse("10.0.0.0/8").unwrap(),
@@ -1370,21 +1392,87 @@ mod tests {
             ),
             SocketAddr::new(IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap()), 8443),
         ] {
-            apply_ingress_proxy_headers(&mut headers, trusted_peer, false, &cfg, None);
+            let mut headers = HeaderMap::new();
             for name in [
                 &PROXY_HDR_IAP_JWT,
                 &PROXY_HDR_XFCC,
                 &PROXY_HDR_SUBJECT_DN,
                 &PROXY_HDR_SAN_URI,
                 &PROXY_HDR_MTLS_SUBJECT,
+                &PROXY_HDR_MTLS_SHA256,
             ] {
+                headers.insert(name, http::HeaderValue::from_static("verified"));
+            }
+            apply_ingress_proxy_headers(&mut headers, trusted_peer, false, &cfg, None);
+            for name in [&PROXY_HDR_IAP_JWT, &PROXY_HDR_XFCC, &PROXY_HDR_SUBJECT_DN] {
                 assert_eq!(
                     headers.get(name).and_then(|v| v.to_str().ok()),
                     Some("verified"),
                     "expected {name} preserved for trusted peer {trusted_peer}"
                 );
             }
+            for derived in [
+                &PROXY_HDR_SAN_URI,
+                &PROXY_HDR_MTLS_SUBJECT,
+                &PROXY_HDR_MTLS_SHA256,
+            ] {
+                assert!(
+                    !headers.contains_key(derived),
+                    "derived mTLS header {derived} must be stripped when not parsed from XFCC"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn xfcc_uses_last_non_empty_header_and_strips_spoofed_derived_headers() {
+        let cfg = TrustedProxyConfig {
+            trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+        };
+        let trusted_peer: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            &PROXY_HDR_MTLS_SUBJECT,
+            HeaderValue::from_static("CN=spoofed-client"),
+        );
+        headers.insert(&PROXY_HDR_MTLS_SHA256, HeaderValue::from_static("deadbeef"));
+        headers.insert(
+            &PROXY_HDR_SAN_URI,
+            HeaderValue::from_static("spiffe://evil/spoof"),
+        );
+        headers.append(
+            &PROXY_HDR_XFCC,
+            HeaderValue::from_static(
+                r#"Subject="CN=client-forged";URI=spiffe://evil/first;Hash=1111"#,
+            ),
+        );
+        headers.append(
+            &PROXY_HDR_XFCC,
+            HeaderValue::from_static(
+                r#"Subject="CN=edge-verified";URI=spiffe://prod/real;Hash=2222"#,
+            ),
+        );
+        headers.append(&PROXY_HDR_XFCC, HeaderValue::from_static("   "));
+
+        apply_ingress_proxy_headers(&mut headers, trusted_peer, true, &cfg, None);
+        assert_eq!(
+            headers
+                .get(&PROXY_HDR_MTLS_SUBJECT)
+                .and_then(|v| v.to_str().ok()),
+            Some("CN=edge-verified")
+        );
+        assert_eq!(
+            headers
+                .get(&PROXY_HDR_SAN_URI)
+                .and_then(|v| v.to_str().ok()),
+            Some("spiffe://prod/real")
+        );
+        assert_eq!(
+            headers
+                .get(&PROXY_HDR_MTLS_SHA256)
+                .and_then(|v| v.to_str().ok()),
+            Some("2222")
+        );
     }
 
     #[test]
@@ -1430,13 +1518,49 @@ mod tests {
 
     #[test]
     fn compiled_proxy_headers_walks_xff_right_to_left_and_normalizes_scheme_and_host() {
-        let cfg = ProxyHeadersOffloadConfig {
+        let trusted_peer: SocketAddr = "[::ffff:10.0.2.3]:43210".parse().unwrap();
+
+        // With `trusted_proxy_hops: None`, XFF still walks trusted CIDRs right-to-left while
+        // X-Forwarded-Proto and X-Forwarded-Host read strictly the rightmost hop so client
+        // prefixes cannot be selected via XFF's hop offset.
+        let cfg_unbounded = ProxyHeadersOffloadConfig {
             trusted_hosts: vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()],
             trusted_proxy_hops: None,
             strip_untrusted: true,
         };
-        let compiled = CompiledProxyHeaders::from_config(&cfg, &TrustedProxyConfig::default());
+        let compiled_unbounded =
+            CompiledProxyHeaders::from_config(&cfg_unbounded, &TrustedProxyConfig::default());
+        let mut headers_unbounded = HeaderMap::new();
+        headers_unbounded.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 203.0.113.5, 10.0.1.2"),
+        );
+        headers_unbounded.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        headers_unbounded.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("spoof.example.com, internal.local"),
+        );
+        headers_unbounded.insert(
+            http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:8000"),
+        );
+        let outcome_unbounded =
+            compiled_unbounded.apply(&mut headers_unbounded, trusted_peer, true);
+        assert_eq!(
+            outcome_unbounded.effective_peer,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 0)
+        );
+        assert!(!outcome_unbounded.effective_secure);
+        assert_eq!(headers_unbounded[http::header::HOST], "internal.local");
 
+        // With explicit `trusted_proxy_hops: Some(2)`, the 2-hop chain resolves the edge hop.
+        let cfg_two_hops = ProxyHeadersOffloadConfig {
+            trusted_hosts: vec!["10.0.0.0/8".to_string(), "127.0.0.1".to_string()],
+            trusted_proxy_hops: Some(2),
+            strip_untrusted: true,
+        };
+        let compiled_two_hops =
+            CompiledProxyHeaders::from_config(&cfg_two_hops, &TrustedProxyConfig::default());
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
@@ -1451,9 +1575,7 @@ mod tests {
             http::header::HOST,
             HeaderValue::from_static("127.0.0.1:8000"),
         );
-
-        let trusted_peer: SocketAddr = "[::ffff:10.0.2.3]:43210".parse().unwrap();
-        let outcome = compiled.apply(&mut headers, trusted_peer, false);
+        let outcome = compiled_two_hops.apply(&mut headers, trusted_peer, false);
         assert_eq!(
             outcome.effective_peer,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 0)

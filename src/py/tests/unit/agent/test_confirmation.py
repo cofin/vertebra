@@ -16,30 +16,20 @@ import msgspec
 import pytest
 
 from tests._support.http import DummyMockModel
-from vertebra.agent import (
-    Agent,
-    AgentContext,
-    AgentRuntime,
-    AsyncConfirmationGate,
-    CallerIdentity,
-    ModelDelta,
-    PermissionDeniedError,
-    SyncConfirmationGate,
-    Tool,
-    ToolArgumentError,
-    TurnRequest,
-    build_tools,
-)
+from vertebra.agent import Agent, AgentContext, AgentRuntime, CallerIdentity, ModelDelta, Tool, TurnRequest
 from vertebra.agent.confirmation import (
+    AsyncConfirmationGate,
     CacheConfirmationStore,
     ConfirmationCapacityError,
     ConfirmationTicket,
     ConfirmationTicketStore,
+    SyncConfirmationGate,
 )
-from vertebra.agent.core import tool
+from vertebra.agent.core import PermissionDeniedError, ToolArgumentError, tool
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.mcp import MCPCore
 from vertebra.agent.mcp._core.base import CONFIRMATION_REQUIRED, CONFIRMATION_TOKEN_META_KEY
+from vertebra.agent.tools import build_tools
 from vertebra.cache import SyncCacheStore
 from vertebra.db.driver import DatabaseError
 from vertebra.typing import ToolPolicyError, VertebraError

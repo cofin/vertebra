@@ -11,14 +11,7 @@ from jwt.algorithms import RSAAlgorithm
 
 from tests._support.http import DummyMockModel
 from tests.unit._wire import StubRequester, WireRequest, WireResponse, WireServer
-from vertebra.agent import (
-    Agent,
-    AgentContext,
-    AgentRuntime,
-    AsyncConfirmationGate,
-    ModelDelta,
-    Tool,
-)
+from vertebra.agent import Agent, AgentContext, AgentRuntime, ModelDelta, Tool
 from vertebra.agent.bots import (
     BotActionButton,
     BotAdapter,
@@ -37,6 +30,7 @@ from vertebra.agent.bots.gchat import (
     build_gchat_card_v2,
     build_gchat_message,
 )
+from vertebra.agent.confirmation import AsyncConfirmationGate
 from vertebra.agent.sessions import MemorySessionStore
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
 from vertebra.storage import GcpTokenSnapshot
@@ -790,3 +784,119 @@ async def test_gchat_aclose_closes_owned_client_when_verifier_aclose_raises() ->
     with pytest.raises(RuntimeError, match="verifier close failed"):
         await adapter.aclose()
     assert owned_client.closed is True
+
+
+@pytest.mark.parametrize("dedup_mode", ["jti", "event_id", "message_name"])
+async def test_gchat_webhook_deduplicates_replayed_jti_event_and_message(dedup_mode: str) -> None:
+    """GoogleChatBotAdapter deduplicates replayed JWT jti, eventId, and MESSAGE names."""
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "iss": GOOGLE_CHAT_ISSUER,
+        "aud": _AUDIENCE,
+        "iat": now - 10,
+        "exp": now + 300,
+    }
+    if dedup_mode == "jti":
+        claims["jti"] = "gchat-jti-replay-1"
+    token = pyjwt.encode(claims, _PRIVATE_KEY, algorithm="RS256", headers={"kid": _KID})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    payload: dict[str, Any] = {
+        "type": "MESSAGE",
+        "space": {"name": "spaces/DEDUP"},
+        "user": {"name": "users/alice"},
+        "message": {"text": "hello", "thread": {"name": "spaces/DEDUP/threads/t1"}},
+    }
+    if dedup_mode == "event_id":
+        payload["eventId"] = "evt-replay-1"
+    elif dedup_mode == "message_name":
+        payload["message"]["name"] = "spaces/DEDUP/messages/m-replay-1"
+
+    calls = 0
+
+    class _CountingRouter:
+        async def handle_message(self, *_args: Any, **_kwargs: Any) -> BotResponse:
+            nonlocal calls
+            calls += 1
+            return BotResponse(text="handled")
+
+    async with WireServer(_jwks_handler) as server:
+        adapter = GoogleChatBotAdapter(
+            GoogleChatBotConfig(audience=_AUDIENCE, jwks_url=f"{server.url}/jwks", allow_loopback_http=True)
+        )
+        body = encode_json_bytes(payload)
+        router: Any = _CountingRouter()
+        try:
+            first = await adapter.handle_webhook(headers, body, router)
+            second = await adapter.handle_webhook(headers, body, router)
+        finally:
+            await adapter.aclose()
+
+    assert first.status_code == 200
+    assert decode_json(first.body)["text"] == "handled"
+    assert second.status_code == 200
+    assert decode_json(second.body) == {"ok": True, "duplicate": True}
+    assert calls == 1
+
+
+async def test_gchat_replay_dedup_preserves_insertion_timestamp_order_on_duplicate() -> None:
+    """Duplicate replay hits keep _seen_events sorted by insertion time so expired entries prune before live ones."""
+    now_box = [1000.0]
+    adapter = GoogleChatBotAdapter(
+        GoogleChatBotConfig(audience=_AUDIENCE, allow_loopback_http=True),
+        clock=lambda: now_box[0],
+        token_cache=_StubTokenCache(),
+    )
+    try:
+        assert adapter._record_event_ids(("jti:old",)) is False
+        now_box[0] = 2000.0
+        assert adapter._record_event_ids(("jti:fresh",)) is False
+        now_box[0] = 2500.0
+        assert adapter._record_event_ids(("jti:old",)) is True
+        assert list(adapter._seen_events.keys()) == ["jti:old", "jti:fresh"]
+
+        now_box[0] = 4700.0
+        assert adapter._record_event_ids(("jti:new",)) is False
+        assert "jti:old" not in adapter._seen_events
+        assert adapter._record_event_ids(("jti:fresh",)) is True
+    finally:
+        await adapter.aclose()
+
+
+@pytest.mark.parametrize(
+    ("lifetime_seconds", "expected_status"),
+    [
+        pytest.param(3600, 200, id="standard-1h-oidc-token"),
+        pytest.param(3601, 401, id="exceeds-replay-dedup-ttl"),
+        pytest.param(7200, 401, id="long-lived-token-rejected"),
+    ],
+)
+async def test_gchat_verifier_enforces_jwt_max_lifetime_matching_replay_ttl(
+    lifetime_seconds: int,
+    expected_status: int,
+) -> None:
+    """GoogleChatBotAdapter verifier accepts standard 3600s OIDC tokens and rejects lifetimes exceeding dedup TTL."""
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "iss": GOOGLE_CHAT_ISSUER,
+        "aud": _AUDIENCE,
+        "iat": now - 10,
+        "exp": (now - 10) + lifetime_seconds,
+    }
+    token = pyjwt.encode(claims, _PRIVATE_KEY, algorithm="RS256", headers={"kid": _KID})
+    headers = {"Authorization": f"Bearer {token}"}
+    body = encode_json_bytes({"type": "ADDED_TO_SPACE"})
+    runtime = AgentRuntime(model_provider=DummyMockModel([]), default_agent=Agent(name="Helper"))
+    router = BotRouter(runtime)
+
+    async with WireServer(_jwks_handler) as server:
+        adapter = GoogleChatBotAdapter(
+            GoogleChatBotConfig(audience=_AUDIENCE, jwks_url=f"{server.url}/jwks", allow_loopback_http=True)
+        )
+        try:
+            assert adapter._get_verifier()._config.max_lifetime_seconds == 3600
+            resp = await adapter.handle_webhook(headers, body, router)
+        finally:
+            await adapter.aclose()
+
+    assert resp.status_code == expected_status

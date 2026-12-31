@@ -39,14 +39,17 @@ from vertebra._vertebra import (
 )
 from vertebra.db.adapters.db2.config import DB2Config
 from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
 __all__ = (
     "build_connection_config",
     "build_statement_config",
-    "db2_ensure_utc",
     "db2_naive_utc",
     "db2_row_value",
     "db2_table_ref",
@@ -126,11 +129,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``db2`` statement configuration with optional JSON codecs."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "db2",
         driver_profile,
@@ -213,12 +212,9 @@ def db2_table_ref(table_name: str) -> str:
     return quote_db2_identifier(bare_table)
 
 
-db2_ensure_utc = ensure_utc
-
-
 def db2_naive_utc(value: datetime | str) -> datetime:
     """Convert a ``datetime`` or ISO-8601 string into a naive UTC ``datetime`` for Db2 ``TIMESTAMP``."""
-    return db2_ensure_utc(value).replace(tzinfo=None)
+    return ensure_utc(value).replace(tzinfo=None)
 
 
 def db2_row_value(row: Any, column: str, index: int = 0) -> Any:

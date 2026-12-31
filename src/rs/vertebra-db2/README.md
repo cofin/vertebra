@@ -95,7 +95,7 @@ asyncio.run(main())
 
 ### SQLAlchemy
 
-Install `sqlalchemy` directly; the `db2+vertebra://` and `db2+vertebra_async://` dialects (along with short aliases `db2+vtb://` and `db2+vtb_async://`) register automatically via entry points.
+Install `sqlalchemy` directly; the `db2+vertebra://` and `db2+vertebra_async://` dialects register automatically via entry points.
 
 ```python
 from sqlalchemy import create_engine, text

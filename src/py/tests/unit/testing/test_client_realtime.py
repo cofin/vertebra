@@ -17,13 +17,12 @@ from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.framework.realtime.auth import (
     LiveStatePlugin,
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.security import Principal, SecurityContext
-from vertebra.framework.security.websocket import WebSocketCloseCodes
+from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore, WebSocketCloseCodes
 from vertebra.testing import (
     AsyncTestClient,
     AsyncWebSocketTestSession,
@@ -170,7 +169,7 @@ def _build_live_state_ticket_app(*, allow_insecure_loopback: bool = False) -> Ve
         origins=WebViewOriginPolicy(browser_origins=("https://app.example.test",)),
         authenticate=authenticate,
         resolve_room=resolve_room,
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         allow_insecure_loopback=allow_insecure_loopback,
     )
     app = Vertebra()
@@ -545,7 +544,7 @@ def _build_live_state_mount(*, epoch_state: dict[str, bool] | None = None) -> Li
         origins=WebViewOriginPolicy(browser_origins=("https://app.example.test",)),
         authenticate=authenticate,
         resolve_room=resolve_room,
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         current_security_epoch=current_epoch,
         close_codes=WebSocketCloseCodes(),
     )
@@ -593,7 +592,7 @@ async def test_client_live_state_ticket_mount_websocket_end_to_end(
         async with client.websocket_connect(
             "/_live/doc",
             headers=origin_headers,
-            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{ticket}"),
+            subprotocols=("vertebra.livestate.v1", ticket),
         ) as ws:
             assert ws.accepted_subprotocol == "vertebra.livestate.v1"
             await ws.send_bytes(StateDeltaFrame(opcode=StateOpcode.SYNC_REQUEST, state_id=0).encode())
@@ -609,7 +608,7 @@ async def test_client_live_state_ticket_mount_websocket_end_to_end(
             async with client.websocket_connect(
                 "/_live/doc",
                 headers=origin_headers,
-                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{outage_ticket}"),
+                subprotocols=("vertebra.livestate.v1", outage_ticket),
                 extensions={},
             ):
                 pass
@@ -670,7 +669,7 @@ def test_sync_client_nested_live_state_plugin_mount() -> None:
     with SyncTestClient(outer, base_url="https://api.example.test") as client:
         ticket_res = client.post("/api/_live/ticket", headers=auth_headers, json={"topic": "doc"})
         assert ticket_res.status_code == 200
-        ticket_subprotocols = ("vertebra.livestate.v1", f"vertebra.ticket.{ticket_res.json()['ticket']}")
+        ticket_subprotocols = ("vertebra.livestate.v1", ticket_res.json()["ticket"])
 
         with client.websocket_connect("/api/_live/doc", headers=origin_headers, subprotocols=ticket_subprotocols) as ws:
             assert ws.accepted_subprotocol == "vertebra.livestate.v1"
@@ -693,7 +692,7 @@ def test_sync_client_nested_live_state_plugin_mount() -> None:
             client.websocket_connect(
                 "/api/_live/doc",
                 headers=origin_headers,
-                subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[0]}"),
+                subprotocols=("vertebra.livestate.v1", root_tickets[0]),
             ),
         ):
             pass
@@ -702,7 +701,7 @@ def test_sync_client_nested_live_state_plugin_mount() -> None:
         with client.websocket_connect(
             "/_live/doc",
             headers=origin_headers,
-            subprotocols=("vertebra.livestate.v1", f"vertebra.ticket.{root_tickets[1]}"),
+            subprotocols=("vertebra.livestate.v1", root_tickets[1]),
         ) as root_ws:
             assert root_ws.accepted_subprotocol == "vertebra.livestate.v1"
 
@@ -918,37 +917,36 @@ class _RsgiWebSocketEchoApp:
 
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
         if scope.proto != "ws":
-            protocol.response_str(200, [("content-type", "text/plain")], self._label)
+            protocol.write_str(200, [("content-type", "text/plain")], self._label)
             return
         if scope.path == "/deny":
             protocol.close(401)
             return
         if scope.path == "/ignore":
             return
-        transport = await protocol.accept()
+        reader, writer = await protocol.accept()
         scope_fields = {
             "label": self._label,
             "proto": scope.proto,
             "rsgi_version": scope.rsgi_version,
             "path": scope.path,
-            "root_path": scope.root_path,
             "query_string": scope.query_string,
             "scheme": scope.scheme,
             "client": scope.client,
             "authority": scope.authority,
         }
-        await transport.send_str(encode_json_bytes(scope_fields).decode())
+        await writer.write_str(encode_json_bytes(scope_fields).decode())
         while True:
-            message = await transport.receive()
+            message = await reader.read()
             if message.kind == 0:
                 return
             if message.kind == 1:
-                await transport.send_bytes(message.data)
+                await writer.write_bytes(message.data)
                 continue
             if message.data == "bye":
-                protocol.close(4001)
+                writer.close(4001)
                 return
-            await transport.send_str(message.data.upper())
+            await writer.write_str(message.data.upper())
 
 
 def _build_rsgi_websocket_app(layout: str) -> Vertebra:
@@ -994,13 +992,12 @@ async def test_client_rsgi_mount_websocket(
             assert await ws.receive_json() == {
                 "label": "rsgi",
                 "proto": "ws",
-                "rsgi_version": "1.6",
+                "rsgi_version": "2.0",
                 "path": "/room",
-                "root_path": root_path,
                 "query_string": "x=1",
-                "scheme": "wss",
+                "scheme": "https",
                 "client": "10.1.2.3:4567",
-                "authority": "api.example.test",
+                "authority": None,
             }
             await ws.send_text("hello")
             assert await ws.receive_text() == "HELLO"

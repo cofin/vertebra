@@ -48,7 +48,7 @@ pub fn stable_hash64(data: &Bound<'_, PyAny>) -> PyResult<u64> {
     if let Ok(buf) = PyBuffer::<u8>::get(data) {
         let py = data.py();
         // Snapshot because a read-only memoryview can still alias a mutable exporter.
-        if let Ok(vec) = buf.to_vec(py) {
+        if let Ok(vec) = crate::response::copy_pybuffer_to_vec(py, data, &buf) {
             return Ok(vertebra_core::broker::stable_hash64(&vec));
         }
     }

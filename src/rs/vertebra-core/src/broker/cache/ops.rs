@@ -46,6 +46,13 @@ impl SharedCache {
         }
     }
 
+    #[inline]
+    fn publish_invalidation_with_table(table: Option<&Arc<ShmLeaseTable>>, payload: &[u8]) {
+        if let Some(table) = table {
+            let _ = table.publish_channel(b"vtb:cache:inv", payload, 0, None);
+        }
+    }
+
     pub fn drain_invalidations(&self, max_frames: usize) -> Vec<Vec<u8>> {
         if let Ok(guard) = self.lease_table.read()
             && let Some(table) = guard.as_ref()
@@ -241,9 +248,7 @@ impl SharedCache {
                 }
                 out.truncate(vlen);
 
-                std::sync::atomic::fence(Ordering::Acquire);
-                let seq2 = slot.seq.load(Ordering::Acquire);
-                if seq1 != seq2 {
+                if !Self::seqlock_unchanged(slot, seq1) {
                     retries = retries.saturating_add(1);
                     if !spin_on_odd && retries >= MAX_NONBLOCKING_RETRIES {
                         return None;
@@ -282,6 +287,98 @@ impl SharedCache {
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.lookup_with(key, true, true, |val| val.into_owned())
             .flatten()
+    }
+
+    /// Insert or update an inline entry without blocking, yielding, or entering the overflow arena.
+    ///
+    /// Returns `None` when `value.len() > SHM_CACHE_MAX_VALUE_BYTES` or when any probed slot or
+    /// lock is contended so callers can fall back to the full detached path.
+    pub fn try_set_inline(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> Option<bool> {
+        if key.is_empty()
+            || key.len() > SHM_CACHE_MAX_KEY_BYTES
+            || value.len() > self.max_value_bytes
+        {
+            return Some(false);
+        }
+        if value.len() > SHM_CACHE_MAX_VALUE_BYTES {
+            return None;
+        }
+        let inv_guard = match self.lease_table.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let now = monotonic_now_ns();
+        let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+        let mut existing_match: Option<(usize, u64)> = None;
+        let mut first_reusable: Option<(usize, u64)> = None;
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => {
+                    first_reusable.get_or_insert((idx, 0));
+                    break;
+                }
+                CacheSlotSnapshot::Tombstone { seq } => {
+                    first_reusable.get_or_insert((idx, seq));
+                }
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        existing_match = Some((idx, seq));
+                        break;
+                    }
+                    if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                        && first_reusable.is_none()
+                    {
+                        first_reusable = Some((idx, seq));
+                    }
+                }
+            }
+        }
+
+        let (target_idx, expected_seq, is_eviction) =
+            if let Some((idx, seq)) = existing_match.or(first_reusable) {
+                (idx, seq, false)
+            } else {
+                let chosen = self.select_clock_victim(start_idx, max_probes, mask)?;
+                let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                if (seq & 1) != 0 {
+                    return None;
+                }
+                (chosen, seq, true)
+            };
+
+        let slot = self.slot(target_idx);
+        let odd_seq = expected_seq.wrapping_add(1);
+        slot.seq
+            .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Self::write_entry_locked(slot, odd_seq, hash, key, value, expiry);
+        if is_eviction {
+            hdr.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        hdr.sets.fetch_add(1, Ordering::Relaxed);
+        Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+        Some(true)
     }
 
     pub fn set(&self, key: &[u8], value: &[u8], ttl_ns: Option<u64>) -> bool {
@@ -430,6 +527,58 @@ impl SharedCache {
         false
     }
 
+    /// Delete `key` in one non-blocking attempt, returning `None` on odd-sequence or CAS contention.
+    pub fn try_delete_inline(&self, key: &[u8]) -> Option<bool> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return Some(false);
+        }
+        let inv_guard = match self.lease_table.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let hash = Self::compute_key_hash(key);
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let now = monotonic_now_ns();
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => return Some(false),
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        let was_live = self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
+                        let odd_seq = seq.wrapping_add(1);
+                        slot.seq
+                            .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                            .ok()?;
+                        Self::write_tombstone_locked(slot, odd_seq);
+                        if was_live {
+                            Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+                        }
+                        return Some(was_live);
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
     pub fn delete(&self, key: &[u8]) -> bool {
         if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
             return false;
@@ -490,6 +639,107 @@ impl SharedCache {
             std::hint::spin_loop();
         }
         false
+    }
+
+    /// Insert `key` if absent in one non-blocking inline attempt without entering the overflow arena.
+    ///
+    /// Returns `None` when `value.len() > SHM_CACHE_MAX_VALUE_BYTES` or on slot/lock contention.
+    pub fn try_add_inline(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl_ns: Option<u64>,
+        evict: bool,
+    ) -> Option<bool> {
+        if key.is_empty()
+            || key.len() > SHM_CACHE_MAX_KEY_BYTES
+            || value.len() > self.max_value_bytes
+        {
+            return Some(false);
+        }
+        if value.len() > SHM_CACHE_MAX_VALUE_BYTES {
+            return None;
+        }
+        let inv_guard = match self.lease_table.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let now = monotonic_now_ns();
+        let expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+        let mut existing_expired: Option<(usize, u64)> = None;
+        let mut first_reusable: Option<(usize, u64)> = None;
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => {
+                    first_reusable.get_or_insert((idx, 0));
+                    break;
+                }
+                CacheSlotSnapshot::Tombstone { seq } => {
+                    first_reusable.get_or_insert((idx, seq));
+                }
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    let live = self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket);
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        if live {
+                            return Some(false);
+                        }
+                        existing_expired = Some((idx, seq));
+                        break;
+                    }
+                    if !live && first_reusable.is_none() {
+                        first_reusable = Some((idx, seq));
+                    }
+                }
+            }
+        }
+
+        let (target_idx, expected_seq, is_eviction) =
+            if let Some((idx, seq)) = existing_expired.or(first_reusable) {
+                (idx, seq, false)
+            } else if !evict {
+                return Some(false);
+            } else {
+                let chosen = self.select_clock_victim(start_idx, max_probes, mask)?;
+                let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+                if (seq & 1) != 0 {
+                    return None;
+                }
+                (chosen, seq, true)
+            };
+
+        let slot = self.slot(target_idx);
+        let odd_seq = expected_seq.wrapping_add(1);
+        slot.seq
+            .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Self::write_entry_locked(slot, odd_seq, hash, key, value, expiry);
+        if is_eviction {
+            hdr.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        hdr.sets.fetch_add(1, Ordering::Relaxed);
+        Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+        Some(true)
     }
 
     /// Insert `key` only when it is absent.
@@ -715,6 +965,57 @@ impl SharedCache {
         Some(false)
     }
 
+    /// Refresh `key`'s TTL in one non-blocking attempt, returning `None` on contention.
+    pub fn try_touch_inline(&self, key: &[u8], ttl_ns: Option<u64>) -> Option<bool> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return Some(false);
+        }
+        let hash = Self::compute_key_hash(key);
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let now = monotonic_now_ns();
+        let new_expiry = ttl_ns.map(|ns| now.saturating_add(ns)).unwrap_or(0);
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => return Some(false),
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket) {
+                            return Some(false);
+                        }
+                        let odd_seq = seq.wrapping_add(1);
+                        slot.seq
+                            .compare_exchange(seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                            .ok()?;
+                        std::sync::atomic::fence(Ordering::Release);
+                        slot.expiry_ns.store(new_expiry, Ordering::Relaxed);
+                        slot.clock_and_flags
+                            .fetch_or(CLOCK_REF_BIT, Ordering::Relaxed);
+                        Self::unlock_slot(slot, odd_seq);
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
     pub fn touch(&self, key: &[u8], ttl_ns: Option<u64>) -> bool {
         if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
             return false;
@@ -778,6 +1079,140 @@ impl SharedCache {
             std::hint::spin_loop();
         }
         false
+    }
+
+    /// Increment `key` in one non-blocking attempt, returning `None` on slot or lock contention.
+    pub fn try_incr_inline(&self, key: &[u8], delta: i64) -> Option<Result<i64, BrokerError>> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return Some(Err(BrokerError::InvalidCapacity));
+        }
+        let inv_guard = match self.lease_table.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let now = monotonic_now_ns();
+        let mut existing_match: Option<(usize, u64)> = None;
+        let mut first_reusable: Option<(usize, u64)> = None;
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => {
+                    first_reusable.get_or_insert((idx, 0));
+                    break;
+                }
+                CacheSlotSnapshot::Tombstone { seq } => {
+                    first_reusable.get_or_insert((idx, seq));
+                }
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    expiry_ns,
+                    key_len,
+                    key_words,
+                    val_len,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        existing_match = Some((idx, seq));
+                        break;
+                    }
+                    if !self.is_snapshot_live(expiry_ns, now, val_len, arena_ticket)
+                        && first_reusable.is_none()
+                    {
+                        first_reusable = Some((idx, seq));
+                    }
+                }
+            }
+        }
+
+        if let Some((idx, expected_seq)) = existing_match {
+            let slot = self.slot(idx);
+            let odd_seq = expected_seq.wrapping_add(1);
+            slot.seq
+                .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+            let exp = slot.expiry_ns.load(Ordering::Relaxed);
+            let flags = slot.clock_and_flags.load(Ordering::Relaxed);
+            let is_arena = (flags & VAL_FLAG_ARENA) != 0;
+            let vlen = slot.val_len.load(Ordering::Relaxed) as usize;
+            let arena_ticket = is_arena.then(|| slot.value[0].load(Ordering::Relaxed));
+            let live = self.is_snapshot_live(exp, now, vlen, arena_ticket);
+            let (new_val, preserved_expiry) = if live {
+                let cur = if !is_arena && vlen <= SHM_CACHE_MAX_VALUE_BYTES {
+                    let mut val_words = [MaybeUninit::<u64>::uninit(); 107];
+                    let num_vwords = vlen.div_ceil(8);
+                    for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
+                        w.write(slot.value[i].load(Ordering::Relaxed));
+                    }
+                    // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`,
+                    // and the first `vlen.div_ceil(8)` words (`>= vlen` bytes) were initialized above.
+                    let val_bytes = unsafe {
+                        std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen)
+                    };
+                    if let Ok(s) = std::str::from_utf8(val_bytes) {
+                        s.trim().parse::<i64>().unwrap_or(0)
+                    } else if val_bytes.len() == 8 {
+                        i64::from_le_bytes(val_bytes.try_into().unwrap_or([0; 8]))
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                (cur.wrapping_add(delta), exp)
+            } else {
+                (delta, 0)
+            };
+            let encoded = new_val.to_string();
+            Self::write_entry_locked(
+                slot,
+                odd_seq,
+                hash,
+                key,
+                encoded.as_bytes(),
+                preserved_expiry,
+            );
+            hdr.sets.fetch_add(1, Ordering::Relaxed);
+            Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+            return Some(Ok(new_val));
+        }
+
+        let (target_idx, expected_seq, is_eviction) = if let Some((idx, seq)) = first_reusable {
+            (idx, seq, false)
+        } else {
+            let chosen = self.select_clock_victim(start_idx, max_probes, mask)?;
+            let seq = self.slot(chosen).seq.load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                return None;
+            }
+            (chosen, seq, true)
+        };
+
+        let slot = self.slot(target_idx);
+        let odd_seq = expected_seq.wrapping_add(1);
+        slot.seq
+            .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let encoded = delta.to_string();
+        Self::write_entry_locked(slot, odd_seq, hash, key, encoded.as_bytes(), 0);
+        if is_eviction {
+            hdr.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        hdr.sets.fetch_add(1, Ordering::Relaxed);
+        Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+        Some(Ok(delta))
     }
 
     pub fn incr(&self, key: &[u8], delta: i64) -> Result<i64, BrokerError> {
@@ -944,6 +1379,112 @@ impl SharedCache {
         Err(BrokerError::PoolExhausted)
     }
 
+    /// Atomically increment an existing live inline integer entry in one non-blocking attempt.
+    ///
+    /// Returns `None` on slot/lock contention or when the existing entry resides in the overflow arena.
+    pub fn try_incr_existing_inline(
+        &self,
+        key: &[u8],
+        delta: i64,
+    ) -> Option<Result<Option<i64>, BrokerError>> {
+        if key.is_empty() || key.len() > SHM_CACHE_MAX_KEY_BYTES {
+            return Some(Ok(None));
+        }
+        let inv_guard = match self.lease_table.try_read() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        };
+        let hash = Self::compute_key_hash(key);
+        let hdr = self.header();
+        let cap = self.capacity;
+        let mask = cap - 1;
+        let start_idx = (hash as usize) & mask;
+        let max_probes = SHM_CACHE_PROBE_STEPS.min(cap);
+        let mut existing_match: Option<(usize, u64)> = None;
+
+        for step in 0..max_probes {
+            let idx = (start_idx + step) & mask;
+            let slot = self.slot(idx);
+            match self.read_slot_snapshot_inner(slot, false) {
+                CacheSlotSnapshot::Empty => break,
+                CacheSlotSnapshot::Busy => return None,
+                CacheSlotSnapshot::Tombstone { .. } | CacheSlotSnapshot::Unreadable => {}
+                CacheSlotSnapshot::Occupied {
+                    seq,
+                    key_hash,
+                    key_len,
+                    key_words,
+                    arena_ticket,
+                    ..
+                } => {
+                    if key_hash == hash && Self::key_words_eq(&key_words, key_len, key) {
+                        if arena_ticket.is_some() {
+                            return None;
+                        }
+                        existing_match = Some((idx, seq));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((idx, expected_seq)) = existing_match else {
+            return Some(Ok(None));
+        };
+        let slot = self.slot(idx);
+        let odd_seq = expected_seq.wrapping_add(1);
+        slot.seq
+            .compare_exchange(expected_seq, odd_seq, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+
+        let now = monotonic_now_ns();
+        let exp = slot.expiry_ns.load(Ordering::Relaxed);
+        let flags = slot.clock_and_flags.load(Ordering::Relaxed);
+        let is_arena = (flags & VAL_FLAG_ARENA) != 0;
+        if is_arena {
+            Self::unlock_slot(slot, odd_seq);
+            return None;
+        }
+        let vlen = slot.val_len.load(Ordering::Relaxed) as usize;
+        if !self.is_snapshot_live(exp, now, vlen, None) || vlen > SHM_CACHE_MAX_VALUE_BYTES {
+            Self::unlock_slot(slot, odd_seq);
+            return Some(Ok(None));
+        }
+
+        let mut val_words = [MaybeUninit::<u64>::uninit(); 107];
+        let num_vwords = vlen.div_ceil(8);
+        for (i, w) in val_words.iter_mut().enumerate().take(num_vwords) {
+            w.write(slot.value[i].load(Ordering::Relaxed));
+        }
+        // SAFETY: `vlen <= SHM_CACHE_MAX_VALUE_BYTES` (856) == `size_of_val(&val_words)`,
+        // and the first `vlen.div_ceil(8)` words (`>= vlen` bytes) were initialized above.
+        let val_bytes =
+            unsafe { std::slice::from_raw_parts(val_words.as_ptr().cast::<u8>(), vlen) };
+        let cur = match parse_strict_i64_bytes(val_bytes) {
+            Ok(val) => val,
+            Err(err) => {
+                Self::unlock_slot(slot, odd_seq);
+                return Some(Err(err));
+            }
+        };
+        if delta == 0 {
+            Self::unlock_slot(slot, odd_seq);
+            return Some(Ok(Some(cur)));
+        }
+        let Some(new_val) = cur.checked_add(delta) else {
+            Self::unlock_slot(slot, odd_seq);
+            return Some(Err(BrokerError::InvalidValue(
+                "cache integer value is out of range",
+            )));
+        };
+        let encoded = new_val.to_string();
+        Self::write_entry_locked(slot, odd_seq, hash, key, encoded.as_bytes(), exp);
+        hdr.sets.fetch_add(1, Ordering::Relaxed);
+        Self::publish_invalidation_with_table(inv_guard.as_ref(), key);
+        Some(Ok(Some(new_val)))
+    }
+
     /// Atomically increment an existing live integer entry without creating missing keys.
     ///
     /// Returns `Ok(None)` when the key is empty, overlong, missing, or expired, and returns
@@ -1089,6 +1630,11 @@ impl SharedCache {
             return Ok(Some(new_val));
         }
         Err(BrokerError::PoolExhausted)
+    }
+
+    /// Decrement `key` in one non-blocking attempt, returning `None` on slot or lock contention.
+    pub fn try_decr_inline(&self, key: &[u8], delta: i64) -> Option<Result<i64, BrokerError>> {
+        self.try_incr_inline(key, delta.wrapping_neg())
     }
 
     pub fn decr(&self, key: &[u8], delta: i64) -> Result<i64, BrokerError> {

@@ -168,11 +168,7 @@ pub fn build_root_cert_store(
         let _ = roots.add_parsable_certificates(extra_der_roots.iter().cloned());
     }
     if let Some(pem) = ca_pem {
-        let mut reader = std::io::BufReader::new(pem);
-        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut reader)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| TlsClientConfigError::InvalidCaPem(e.to_string()))?;
+        let certs = parse_pem_certs(pem).map_err(TlsClientConfigError::InvalidCaPem)?;
         if certs.is_empty() {
             return Err(TlsClientConfigError::InvalidCaPem(
                 "no PEM certificate blocks found".to_owned(),
@@ -196,6 +192,30 @@ pub fn build_root_cert_store(
     Ok(roots)
 }
 
+/// Parse all PEM-encoded X.509 certificates from `pem`.
+#[cfg(feature = "rustls-provider")]
+pub fn parse_pem_certs(
+    pem: &[u8],
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Parse the first PEM-encoded private key from `pem`, returning `Ok(None)` when absent.
+#[cfg(feature = "rustls-provider")]
+pub fn parse_pem_private_key(
+    pem: &[u8],
+) -> Result<Option<rustls::pki_types::PrivateKeyDer<'static>>, String> {
+    use rustls::pki_types::pem::{Error as PemError, PemObject};
+    match rustls::pki_types::PrivateKeyDer::from_pem_slice(pem) {
+        Ok(key) => Ok(Some(key)),
+        Err(PemError::NoItemsFound) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Parse PEM-encoded client certificate chain and private key for mTLS.
 #[cfg(feature = "tls-client")]
 pub fn parse_client_identity(
@@ -208,18 +228,15 @@ pub fn parse_client_identity(
     ),
     TlsClientConfigError,
 > {
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                TlsClientConfigError::InvalidClientIdentity(format!("invalid client cert PEM: {e}"))
-            })?;
+    let certs = parse_pem_certs(cert_pem).map_err(|e| {
+        TlsClientConfigError::InvalidClientIdentity(format!("invalid client cert PEM: {e}"))
+    })?;
     if certs.is_empty() {
         return Err(TlsClientConfigError::InvalidClientIdentity(
             "client certificate PEM contained zero certificates".to_owned(),
         ));
     }
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_pem))
+    let key = parse_pem_private_key(key_pem)
         .map_err(|e| {
             TlsClientConfigError::InvalidClientIdentity(format!("invalid client key PEM: {e}"))
         })?

@@ -42,11 +42,15 @@ class CsrfMiddleware:
         clock_skew_seconds: float = 5.0,
     ) -> None:
         """Initialize middleware with CSRF configuration, optional clock, and forward clock-skew tolerance."""
-        if not config.secret:
+        if not config.secret or not config.secret.strip():
             msg = "CsrfConfig.secret must be a non-empty string"
             raise ValueError(msg)
+        key_bytes = config.secret.encode("utf-8")
+        if len(key_bytes) < _MIN_HMAC_SECRET_BYTES:
+            msg = f"CsrfConfig.secret must be at least {_MIN_HMAC_SECRET_BYTES} UTF-8 bytes"
+            raise ValueError(msg)
         self._config = config
-        self._key = config.secret.encode("utf-8")
+        self._key = key_bytes
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._clock_skew_seconds = float(clock_skew_seconds)
         self._header_lower = config.header_name.lower()
@@ -145,6 +149,7 @@ class CsrfMiddleware:
         return hmac.digest(self._key, message.encode("utf-8", "surrogatepass"), "sha256").hex()
 
 
+_MIN_HMAC_SECRET_BYTES: Final[int] = 32
 _SAMESITE_WIRE: Final[dict[str, str]] = {
     "lax": "Lax",
     "strict": "Strict",

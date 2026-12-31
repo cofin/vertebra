@@ -14,6 +14,8 @@ import pytest
 
 import vertebra.storage._native as native_st
 from tests._support.storage import MockIamHandler
+from vertebra.framework.app import Vertebra
+from vertebra.framework.storage import StoragePlugin
 from vertebra.storage import (
     AsyncObjectStore,
     AsyncReadableFile,
@@ -1090,6 +1092,30 @@ def test_storage_plugin_registers_registries_and_named_object_stores() -> None:
     assert solve("sync_storage") is sync_registry["uploads"]
     assert solve("avatars_storage") is async_registry["avatars"]
     assert solve("avatars_sync_storage") is sync_registry["avatars"]
+
+
+async def test_storage_plugin_shares_memory_store_between_sync_and_async_and_closes_on_shutdown() -> None:
+    """StoragePlugin shares underlying memory:// state across sync/async handles and closes them on shutdown."""
+    plugin = StoragePlugin({"uploads": MemoryConfig(), "avatars": "memory://"}, default_name="uploads")
+    app = Vertebra(plugins=[plugin])
+    assert app.dependency_context is not None
+    solve = app.dependency_context.solve_sync
+
+    async_uploads = solve(AsyncObjectStore)
+    sync_uploads = solve(SyncObjectStore)
+    sync_uploads.put("hello.txt", b"from-sync")
+    assert await async_uploads.get("hello.txt") == b"from-sync"
+
+    async_avatars = solve("avatars_storage")
+    sync_avatars = solve("avatars_sync_storage")
+    await async_avatars.put("pic.bin", b"from-async")
+    assert sync_avatars.get("pic.bin") == b"from-async"
+
+    await app.shutdown()
+    assert async_uploads._native is None
+    assert sync_uploads._native is None
+    assert async_avatars._native is None
+    assert sync_avatars._native is None
 
 
 def test_local_resolve_avoids_realpath_and_rejects_symlinks_after_warm_ops(

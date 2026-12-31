@@ -324,18 +324,14 @@ def resolve_driver_config(
 _DB2_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "db2",
-        "db2+vtb",
         "db2+vertebra",
-        "db2+vtb_async",
         "db2+vertebra_async",
     }
 )
 _DB2S_SCHEMES: Final[frozenset[str]] = frozenset(
     {
         "db2s",
-        "db2s+vtb",
         "db2s+vertebra",
-        "db2s+vtb_async",
         "db2s+vertebra_async",
     }
 )

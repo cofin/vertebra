@@ -290,7 +290,8 @@ to frontend documents, the embedder header to worker scripts, and
 `off`. [HTML cross-origin policies](https://html.spec.whatwg.org/multipage/browsers.html#cross-origin-opener-policies)
 
 ```python
-from vertebra import CrossOriginIsolationPolicy, Vertebra
+from vertebra import Vertebra
+from vertebra.framework.config import CrossOriginIsolationPolicy
 
 app = Vertebra(
     cross_origin_isolation=CrossOriginIsolationPolicy(
@@ -368,7 +369,8 @@ each worker bundle with `"target": "worker"` and each service worker with
 at startup:
 
 ```python
-from vertebra import CrossOriginIsolationPolicy, Vertebra
+from vertebra import Vertebra
+from vertebra.framework.config import CrossOriginIsolationPolicy
 from vertebra.build import AssetManifest
 
 manifest = AssetManifest.from_file("dist/manifest.json")
@@ -605,8 +607,7 @@ props, and supports signed-cookie `InertiaConfig(sessionless=True, flash_secret=
 handoffs when server sessions are disabled:
 
 ```python
-from vertebra import post
-from vertebra._vertebra import Request
+from vertebra import Request, post
 from vertebra.framework.frontend.inertia import InertiaBack, InertiaRedirect, clear_history, error, flash, share
 
 
@@ -619,7 +620,7 @@ async def save_settings(request: Request) -> InertiaRedirect | InertiaBack:
 ```
 
 Generate typed Inertia page manifests (`inertia-pages.json`, `page-props.ts`,
-`inertia.d.ts`) and AsyncAPI 3.0 channel clients (`channels.ts`, covering
+`inertia.d.ts`) and AsyncAPI 3.1 channel clients (`channels.ts`, covering
 `servers`, `operations`, and protocol bindings) from your application:
 
 ```bash
@@ -635,30 +636,20 @@ worker pool (or a Node.js or Bun subprocess that Vertebra starts on
 `Vertebra.shutdown()`, and share the SSR client with `InertiaPlugin`:
 
 ```python
-from vertebra import TypeDependency, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra.framework.frontend.inertia import InertiaConfig, InertiaPlugin
 from vertebra.framework.frontend.ssr import AsyncSSRClient, SSRConfig, SSRPlugin
 
 
 @get("/preview")
-async def preview(ssr: TypeDependency[AsyncSSRClient]) -> dict[str, str]:
-    rendered = await ssr.render(
-        {
-            "component": "Dashboard/Index",
-            "props": {"title": "Overview"},
-            "url": "/preview",
-            "version": "1.0",
-        }
-    )
+async def preview(ssr: AsyncSSRClient) -> dict[str, str]:
+    rendered = await ssr.render({"component": "Dashboard/Index", "props": {"title": "Overview"}, "url": "/preview", "version": "1.0"})
     return {"head": "".join(rendered.head), "body": rendered.body}
 
 
 app = Vertebra(
     route_handlers=[preview],
-    plugins=[
-        SSRPlugin(SSRConfig(bundle_path="static/ssr/ssr.js", pool_size=4)),
-        InertiaPlugin(InertiaConfig(version="1.0", ssr=SSRConfig())),
-    ],
+    plugins=[SSRPlugin(SSRConfig(bundle_path="static/ssr/ssr.js", pool_size=4)), InertiaPlugin(InertiaConfig(version="1.0", ssr=SSRConfig()))],
 )
 ```
 
@@ -709,41 +700,28 @@ export const mountApp = (raw: string) => {
 | `svelte` | `setClient`, `getQueryCache` | `createSubscription`, `createSse`, `createLiveState`, `createACP` | `onDestroy` |
 | `angular` | `provideVertebra`, `provideQueryCache`, `injectQueryCache` | `injectSubscription`, `injectSse`, `injectLiveState`, `injectACP` | `DestroyRef` |
 
-See [`@vertebra/client` API Reference](../reference/typescript-client.md#frontend-framework-adapters).
+See [`@vertebra/client` framework adapters reference](../reference/typescript-client/adapters.md).
 
 ## HTMX & Vite Helpers
 
-Register `HTMXPlugin` to inject `TypeDependency[HTMXRequest]` and return
-`HTMXResponse` directly from native routes, and `VitePlugin` to inject
-`TypeDependency[ViteBridge]` for Vite manifest asset URLs and HMR script tags:
+Register `HTMXPlugin` to inject `TypeDependency[HTMXRequest]` and return `HTMXResponse`, and `VitePlugin` to inject `ViteBridge` for Vite manifest URLs and HMR script tags:
 
 ```python
-from vertebra import TypeDependency, Vertebra, get, post
+from vertebra import Vertebra, get, post
+from vertebra.di import TypeDependency
 from vertebra.framework.frontend.htmx import HTMXPlugin, HTMXRequest, HTMXResponse
 from vertebra.framework.frontend.vite import ViteBridge, ViteConfig, VitePlugin
 
 
 @post("/items")
 def add_item(hx: TypeDependency[HTMXRequest]) -> HTMXResponse:
-    target = f"#{hx.target}" if hx.target else "#items-list"
-    return HTMXResponse(
-        html="<li>New item</li>",
-        trigger="itemAdded",
-        retarget=target,
-        reswap="beforeend",
-    )
+    return HTMXResponse(html="<li>New item</li>", trigger="itemAdded", retarget=f"#{hx.target}" if hx.target else "#items-list", reswap="beforeend")
 
 
 @get("/assets-head")
-def assets_head(vite: TypeDependency[ViteBridge]) -> dict[str, str]:
+def assets_head(vite: ViteBridge) -> dict[str, str]:
     return {"tags": vite.asset_tags("src/main.tsx")}
 
 
-app = Vertebra(
-    route_handlers=[add_item, assets_head],
-    plugins=[
-        HTMXPlugin(),
-        VitePlugin(ViteConfig(dev_mode=True)),
-    ],
-)
+app = Vertebra(route_handlers=[add_item, assets_head], plugins=[HTMXPlugin(), VitePlugin(ViteConfig(dev_mode=True))])
 ```

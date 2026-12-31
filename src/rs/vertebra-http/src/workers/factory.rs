@@ -768,6 +768,7 @@ pub struct EmbeddedSupervisor {
     broker_table: Arc<ShmLeaseTable>,
     broker_shm_fd: std::os::fd::RawFd,
     broker_shm_size: usize,
+    drain_timeout: std::time::Duration,
     entries: Vec<EmbeddedWorkerEntry>,
 }
 
@@ -808,8 +809,15 @@ impl EmbeddedSupervisor {
             broker_table,
             broker_shm_fd,
             broker_shm_size,
+            drain_timeout: std::time::Duration::from_secs(15),
             entries: Vec::with_capacity(worker_count),
         })
+    }
+
+    /// Override the graceful shutdown timeout before force-killing child workers.
+    pub fn with_drain_timeout(mut self, drain_timeout: std::time::Duration) -> Self {
+        self.drain_timeout = drain_timeout;
+        self
     }
 
     /// Return a reference to the shared-memory connection broker lease table.
@@ -959,7 +967,7 @@ impl EmbeddedSupervisor {
             .iter_mut()
             .filter_map(|e| e.child.take())
             .collect();
-        RingFactory::shutdown_workers(&mut children, std::time::Duration::from_secs(5));
+        RingFactory::shutdown_workers(&mut children, self.drain_timeout);
     }
 }
 

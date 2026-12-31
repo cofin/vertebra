@@ -20,15 +20,14 @@ test-support = []
 bytes = { workspace = true }
 dashmap = { workspace = true }
 itoa = { workspace = true }
-lru = "0.19"
+lru = { workspace = true }
 memchr = { workspace = true }
 parking_lot = { workspace = true }
 pyo3 = { workspace = true, optional = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "tls-client"] }

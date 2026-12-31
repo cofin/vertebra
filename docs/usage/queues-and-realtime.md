@@ -50,7 +50,8 @@ Install the extra for your chosen backend:
 Replace `postgres` with `sqlite`, `oracle`, `redis`, `valkey`, or `spanner` for other backends. Register `QueuePlugin` on `Vertebra(plugins=[...])` to bind `QueueService` to the application DI container, register `@task` definitions, and wire worker shutdown:
 
 ```python
-from vertebra import TypeDependency, Vertebra, post
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, post
 from vertebra.framework.queues import (
     CronSchedule,
     QueueBackendSettings,
@@ -107,7 +108,7 @@ Tasks participate directly in Vertebra's DI container: declare `TypeDependency[T
 Inside a running task, inspect or update the active attempt with `get_current_task_context()` (`TaskExecutionContext`): call `ctx.beat()` to extend heartbeats, `await ctx.progress(current=1, total=2, message="halfway")` and `await ctx.log("started")` to record structured events, and `ctx.raise_if_cancelled()` to honor cooperative cancellation (`JobCancelledError`). Raise `NonRetryableError` to route permanent failures straight to dead-letter storage without retrying.
 
 ```python
-from vertebra import TypeDependency
+from vertebra.di import TypeDependency
 from vertebra.framework.queues import (
     NonRetryableError,
     get_current_task_context,
@@ -251,12 +252,12 @@ Run the [live counter example](../examples/index.md#live-state) from the reposit
 vtb run docs.examples.live_state_and_ssr:app
 ```
 
-Open [http://127.0.0.1:8000/live](http://127.0.0.1:8000/live). The page uses an
-`EventSource` to receive the initial counter value and three updates. Each
-subscription creates its own `LiveState` and `LiveStateRoom`. The handler calls
-an `@live_action` method to change the counter and uses `broadcast_pending()`
-to drain the room. The HTTP stream sends a JSON snapshot for each change and a
-`complete` event that closes the browser subscription.
+Open [http://127.0.0.1:8000/live](http://127.0.0.1:8000/live). The server renders
+the initial counter HTML from `room.state.snapshot()` and mounts
+`LiveStateTicketMount` through `LiveStatePlugin`. In the browser,
+`LiveStateClient` mints a single-use `wsct.` ticket from `/_live/ticket`,
+connects to `/_live/counter` using the built-in MessagePack codec, and sends
+`@live_action` calls over WebSocket.
 
 For applications that send binary deltas, the room encodes changes as MessagePack.
 Pass an async `publish_fn(channel, payload)` to `LiveStateRoom` to forward each
@@ -418,28 +419,27 @@ const disconnect = state.connectTransport({
   url: "wss://api.example.com/live/inventory",
   topic: "inventory",
   ticket: { client: http, path: "/live/ticket" },
-  codec: messagePackCodec,
 });
 ```
 
-Use a codec that preserves 64-bit fields as `bigint`. The client obtains a
-fresh one-use ticket on every connection attempt. The WebSocket offer
-carries the ticket in a reserved subprotocol; the server selects the
-ordinary application protocol. Configure reverse-proxy header logging to
+`connectTransport` uses the built-in `defaultLiveStateCodec` MessagePack codec
+automatically (preserving 64-bit fields as `bigint`), or accepts a custom
+`codec`. The client obtains a fresh single-use `wsct.` ticket on every
+connection attempt and sends it in the WebSocket subprotocol list; the server
+selects the application protocol. Configure reverse-proxy header logging to
 omit `Sec-WebSocket-Protocol` so it never captures the ticket offer.
 
-When the socket opens, the client sends its queued offline writes first
-and then a `SyncRequest`. The queue holds the newest write per field, up to
-`maxOfflineDeltas` fields (default 256). A snapshot keeps the local value of
-any field written after the matching request, so an in-flight local write is
-never replaced by older server state. The client then sends one more
-`SyncRequest`, and that snapshot carries the value the server settled on.
+When the socket opens, the client flushes its queued offline writes and sends a
+`SyncRequest` carrying `lastSequence`. If the room has the missed frames in its
+replay log, it replays only the deltas since `lastSequence`; otherwise it sends
+a `SyncResponse` snapshot. The offline queue holds the newest write per field,
+up to `maxOfflineDeltas` fields (default 256).
 
-The transport probes liveness with a `SyncRequest` after each 20 second
-interval with no inbound frame. After 45 seconds of silence it closes the
-socket locally with code 4000 and reconnects with a new ticket. Set
-`heartbeatIntervalMs` and `heartbeatTimeoutMs` on the transport options to
-change either period. Each probe costs the server one snapshot encode.
+The transport probes liveness with a lightweight `Ping` frame (answered by
+`Pong`) after each 20 second interval with no inbound frame. After 45 seconds
+of silence it closes the socket locally with code 4000 and reconnects with a
+new ticket. Set `heartbeatIntervalMs` and `heartbeatTimeoutMs` on the transport
+options to change either period.
 
 Reconnect delays double from `baseDelayMs` up to `maxDelayMs`, with equal
 jitter over the upper half of each delay. The attempt count returns to zero
@@ -451,13 +451,13 @@ server that accepts each socket and closes it inside that period uses up
 
 On another WebSocket-capable ASGI server the mount serves the socket in
 Python and keeps tickets in `store`, a process-local
-`MemoryRealtimeTicketStore` by default. Supply `subscribe` to stream room
+`MemoryWebSocketConnectTokenStore` by default. Supply `subscribe` to stream room
 publications to each socket. For unprojected rooms `subscribe(room)` receives
 the `LiveStateRoom`; for projected rooms with a `publish_fn`, supply a
 two-argument `subscribe(room, viewer_channel)` callback so each socket consumes
 its isolated viewer topic (passing a one-argument `subscribe` raises
 `ImproperConfigurationError`). For several workers, implement
-`RealtimeTicketStore` with an atomic conditional consume and one shared
+`WebSocketConnectTokenStore` with an atomic conditional consume and one shared
 namespace per deployment.
 
 `SyncTestClient` and `AsyncTestClient` run this ASGI socket path in-process;
@@ -667,7 +667,8 @@ Register `StoresPlugin` to expose named stores through `app.stores` and dependen
 `EmailPlugin` registers an `EmailService`. Its `send()` method returns an `EmailReceipt`. Use `receipt.message_id` for the transport identifier. Register `QueuePlugin` to enable background delivery.
 
 ```python
-from vertebra import TypeDependency, Vertebra, post
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, post
 from vertebra.framework.email import (
     EmailConfig,
     EmailMessage,
@@ -715,7 +716,8 @@ logging, propagate or generate request-scoped W3C `TraceContext` spans, emit
 `traceparent` response headers, and inject `SpanExporter` and `GenAiRecorder`:
 
 ```python
-from vertebra import TypeDependency, Vertebra, post
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, post
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
 from vertebra.telemetry import (
     GenAiRecorder,

@@ -283,9 +283,10 @@ pub struct Http3Config {
     pub alt_svc_max_age: u64,
     /// Maximum concurrent bidirectional QUIC streams per connection.
     pub max_concurrent_bidi_streams: u32,
-    /// QUIC keep-alive ping interval in milliseconds (`0` disables keep-alive).
+    /// QUIC keep-alive ping interval in milliseconds (`0` disables keep-alive so
+    /// `keepalive_timeout` / `max_idle_timeout` can close idle connections).
     pub keep_alive_interval_ms: u64,
-    /// Whether WebTransport over HTTP/3 extended `CONNECT` is enabled (default: `true`).
+    /// Whether WebTransport over HTTP/3 extended `CONNECT` is enabled (default: `false`).
     pub enable_webtransport: bool,
     /// Maximum concurrent WebTransport sessions per HTTP/3 connection (default: `64`).
     pub max_webtransport_sessions: u64,
@@ -297,8 +298,8 @@ impl Default for Http3Config {
             enabled: false,
             alt_svc_max_age: 86_400,
             max_concurrent_bidi_streams: 256,
-            keep_alive_interval_ms: 15_000,
-            enable_webtransport: true,
+            keep_alive_interval_ms: 0,
+            enable_webtransport: false,
             max_webtransport_sessions: 64,
         }
     }
@@ -348,8 +349,19 @@ pub enum Http3Error {
 /// Build a `quinn::ServerConfig` with ALPN `b"h3"` and configured QUIC transport parameters.
 #[cfg(feature = "http3")]
 pub fn build_quic_server_config(
+    tls_config: rustls::ServerConfig,
+    cfg: &Http3Config,
+) -> Result<quinn::ServerConfig, Http3Error> {
+    build_quic_server_config_with_idle_timeout(tls_config, cfg, None)
+}
+
+/// Build a `quinn::ServerConfig` with ALPN `b"h3"`, configured QUIC transport parameters,
+/// and an optional QUIC `max_idle_timeout`.
+#[cfg(feature = "http3")]
+pub fn build_quic_server_config_with_idle_timeout(
     mut tls_config: rustls::ServerConfig,
     cfg: &Http3Config,
+    max_idle_timeout: Option<Duration>,
 ) -> Result<quinn::ServerConfig, Http3Error> {
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
@@ -358,6 +370,12 @@ pub fn build_quic_server_config(
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(cfg.max_concurrent_bidi_streams.into());
+    if let Some(idle) = max_idle_timeout
+        && !idle.is_zero()
+        && let Ok(idle_timeout) = quinn::IdleTimeout::try_from(idle)
+    {
+        transport.max_idle_timeout(Some(idle_timeout));
+    }
     if cfg.keep_alive_interval_ms > 0 {
         transport.keep_alive_interval(Some(Duration::from_millis(cfg.keep_alive_interval_ms)));
     }
@@ -367,6 +385,153 @@ pub fn build_quic_server_config(
     }
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)
+}
+
+/// Runtime resource bounds and optional ingress policy state threaded into the HTTP/3 accept loop.
+#[cfg(feature = "http3")]
+#[derive(Clone)]
+pub(crate) struct H3RuntimeLimits {
+    pub(crate) max_field_section_size: u64,
+    pub(crate) handshake_timeout: Duration,
+    pub(crate) body_read_timeout: Duration,
+    pub(crate) conn_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) ingress_state: Option<Arc<crate::server::ServerState>>,
+}
+
+#[cfg(feature = "http3")]
+impl Default for H3RuntimeLimits {
+    fn default() -> Self {
+        Self {
+            max_field_section_size: 65_536,
+            handshake_timeout: Duration::from_secs(10),
+            body_read_timeout: crate::payload::DEFAULT_BODY_READ_TIMEOUT,
+            conn_semaphore: None,
+            ingress_state: None,
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
+fn extract_quic_peer_identity(
+    quic_conn: &quinn::Connection,
+) -> Option<Arc<crate::tls::ClientIdentity>> {
+    let certs = quic_conn
+        .peer_identity()?
+        .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+        .ok()?;
+    let leaf = certs.first()?;
+    crate::tls::extract_client_identity_from_der(leaf.as_ref())
+        .ok()
+        .map(Arc::new)
+}
+
+#[cfg(feature = "http3")]
+fn origin_matches_authority(origin: &str, host_or_authority: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    fn parse_port(raw: &str) -> Option<u16> {
+        if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        raw.parse::<u16>().ok()
+    }
+    fn normalize(authority: &str) -> Option<(&str, u16)> {
+        let trimmed = authority.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(['/', '?', '#', '@'])
+            || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        if trimmed.starts_with('[') {
+            let bracket_end = trimmed.find(']')?;
+            let host = &trimmed[..=bracket_end];
+            if host.len() <= 2 || trimmed[1..bracket_end].contains(['[', ']']) {
+                return None;
+            }
+            let suffix = &trimmed[bracket_end + 1..];
+            let port = if suffix.is_empty() {
+                443
+            } else {
+                parse_port(suffix.strip_prefix(':')?)?
+            };
+            Some((host, port))
+        } else {
+            if trimmed.contains(['[', ']']) {
+                return None;
+            }
+            if let Some((host, port_raw)) = trimmed.rsplit_once(':') {
+                if host.is_empty() || host.contains(':') {
+                    return None;
+                }
+                Some((host, parse_port(port_raw)?))
+            } else {
+                Some((trimmed, 443))
+            }
+        }
+    }
+    let Some((o_host, o_port)) = normalize(rest) else {
+        return false;
+    };
+    let Some((a_host, a_port)) = normalize(host_or_authority) else {
+        return false;
+    };
+    o_host.eq_ignore_ascii_case(a_host) && o_port == a_port
+}
+
+#[cfg(feature = "http3")]
+pub(crate) fn validate_webtransport_origin(
+    headers: &HeaderMap,
+    authority: Option<&http::uri::Authority>,
+    cors: Option<&crate::cors::CompiledCorsOffload>,
+    ws_allowed_origins: &[String],
+) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let first = origins.next();
+    if origins.next().is_some() {
+        return false;
+    }
+    let has_ws_allowlist = !ws_allowed_origins.is_empty();
+    let Some(origin_val) = first else {
+        if has_ws_allowlist {
+            return ws_allowed_origins.iter().any(|o| o == "*");
+        }
+        return match cors {
+            Some(c) => c.allows_wildcard_origin(),
+            None => true,
+        };
+    };
+    let Ok(origin_raw) = origin_val.to_str() else {
+        return false;
+    };
+    let origin = origin_raw.trim();
+    if origin.is_empty() {
+        return false;
+    }
+    if has_ws_allowlist {
+        let refs: Vec<&str> = ws_allowed_origins.iter().map(String::as_str).collect();
+        return crate::ws_mount::validate_origin(headers, &refs);
+    }
+    if let Some(c) = cors {
+        return c.is_origin_allowed(origin);
+    }
+    let target_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| authority.map(http::uri::Authority::as_str));
+    target_host.is_some_and(|host| origin_matches_authority(origin, host))
 }
 
 #[cfg(feature = "http3")]
@@ -407,15 +572,20 @@ where
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
-    let wrapped_handler = Arc::new(move |mut req: Request<Bytes>, peer: SocketAddr| {
-        req.extensions_mut().insert(peer);
-        handler(req)
-    });
+    let wrapped_handler = Arc::new(
+        move |mut req: Request<Bytes>,
+              peer: SocketAddr,
+              _peer_identity: Option<Arc<crate::tls::ClientIdentity>>| {
+            req.extensions_mut().insert(peer);
+            handler(req)
+        },
+    );
     serve_http3_inner(
         endpoint,
         alt_svc_port,
         cfg,
         max_body_size,
+        H3RuntimeLimits::default(),
         wrapped_handler,
         None::<WebTransportDispatch<fn(WebTransportSession)>>,
         shutdown_rx,
@@ -446,6 +616,53 @@ where
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
+    let wrapped_handler = Arc::new(
+        move |req: Request<Bytes>,
+              peer: SocketAddr,
+              _peer_identity: Option<Arc<crate::tls::ClientIdentity>>| {
+            handler(req, peer)
+        },
+    );
+    serve_http3_with_state(
+        endpoint,
+        alt_svc_port,
+        cfg,
+        max_body_size,
+        H3RuntimeLimits::default(),
+        wrapped_handler,
+        dispatcher,
+        embedded_topology,
+        shutdown_rx,
+    )
+    .await
+}
+
+/// Internal HTTP/3 server entrypoint threading mTLS peer identity, shared connection limits,
+/// header/body timeouts, and ingress security policies into both HTTP/3 and WebTransport.
+#[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "HTTP/3 server entrypoint wires endpoint, limits, dispatcher, and shutdown watch"
+)]
+pub(crate) async fn serve_http3_with_state<F, Fut, B>(
+    endpoint: quinn::Endpoint,
+    alt_svc_port: u16,
+    cfg: Http3Config,
+    max_body_size: usize,
+    limits: H3RuntimeLimits,
+    handler: Arc<F>,
+    dispatcher: Arc<crate::dispatcher::Dispatcher>,
+    embedded_topology: bool,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Http3Error>
+where
+    F: Fn(Request<Bytes>, SocketAddr, Option<Arc<crate::tls::ClientIdentity>>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
+    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+{
     let wt_dispatch: Option<WebTransportDispatch<dyn Fn(WebTransportSession) + Send + Sync>> =
         if embedded_topology {
             Some(WebTransportDispatch::Embedded {
@@ -471,6 +688,7 @@ where
         alt_svc_port,
         cfg,
         max_body_size,
+        limits,
         handler,
         wt_dispatch,
         shutdown_rx,
@@ -499,15 +717,20 @@ where
         is_ready: Arc::new(|| true),
         on_session,
     });
-    let wrapped_handler = Arc::new(move |mut req: Request<Bytes>, peer: SocketAddr| {
-        req.extensions_mut().insert(peer);
-        handler(req)
-    });
+    let wrapped_handler = Arc::new(
+        move |mut req: Request<Bytes>,
+              peer: SocketAddr,
+              _peer_identity: Option<Arc<crate::tls::ClientIdentity>>| {
+            req.extensions_mut().insert(peer);
+            handler(req)
+        },
+    );
     serve_http3_inner(
         endpoint,
         alt_svc_port,
         cfg,
         max_body_size,
+        H3RuntimeLimits::default(),
         wrapped_handler,
         wt_dispatch,
         shutdown_rx,
@@ -516,17 +739,25 @@ where
 }
 
 #[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal HTTP/3 accept loop receives endpoint, limits, dispatchers, and shutdown watch"
+)]
 async fn serve_http3_inner<F, Fut, B, W>(
     endpoint: quinn::Endpoint,
     alt_svc_port: u16,
     cfg: Http3Config,
     max_body_size: usize,
+    limits: H3RuntimeLimits,
     handler: Arc<F>,
     wt_dispatch: Option<WebTransportDispatch<W>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr, Option<Arc<crate::tls::ClientIdentity>>) -> Fut
+        + Send
+        + Sync
+        + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
     W: Fn(WebTransportSession) + Send + Sync + 'static + ?Sized,
@@ -534,23 +765,69 @@ where
     let mut conn_tasks = tokio::task::JoinSet::new();
     if !*shutdown_rx.borrow_and_update() {
         loop {
+            while let Some(res) = conn_tasks.try_join_next() {
+                if let Err(e) = res {
+                    warn!(error = %e, "HTTP/3 connection task panicked");
+                }
+            }
+
             tokio::select! {
                 maybe_incoming = endpoint.accept() => {
                     let Some(incoming) = maybe_incoming else {
                         break;
                     };
+                    let permit = if let Some(ref sem) = limits.conn_semaphore {
+                        match Arc::clone(sem).try_acquire_owned() {
+                            Ok(permit) => Some(permit),
+                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                let peer = incoming.remote_address();
+                                incoming.refuse();
+                                debug!(
+                                    peer = %peer,
+                                    "refused QUIC connection: max_connections limit reached"
+                                );
+                                continue;
+                            }
+                            Err(tokio::sync::TryAcquireError::Closed) => {
+                                incoming.refuse();
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let handler = Arc::clone(&handler);
                     let wt_dispatch = wt_dispatch.clone();
                     let conn_cfg = cfg.clone();
+                    let conn_limits = limits.clone();
                     let conn_shutdown = shutdown_rx.clone();
                     conn_tasks.spawn(async move {
-                        match incoming.await {
+                        let _permit = permit;
+                        let handshake_timeout = conn_limits.handshake_timeout;
+                        let handshake_res = if !handshake_timeout.is_zero() {
+                            match tokio::time::timeout(
+                                handshake_timeout,
+                                async move { incoming.await },
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    debug!("QUIC handshake timed out");
+                                    return;
+                                }
+                            }
+                        } else {
+                            incoming.await
+                        };
+                        match handshake_res {
                             Ok(quic_conn) => {
                                 if let Err(e) = serve_h3_connection(
                                     quic_conn,
                                     alt_svc_port,
                                     conn_cfg,
                                     max_body_size,
+                                    conn_limits,
                                     handler,
                                     wt_dispatch,
                                     conn_shutdown,
@@ -687,29 +964,39 @@ async fn accept_next_h3_event(
 }
 
 #[cfg(feature = "http3")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "per-connection HTTP/3 loop binds QUIC connection, limits, dispatchers, and shutdown watch"
+)]
 async fn serve_h3_connection<F, Fut, B, W>(
     quic_conn: quinn::Connection,
     alt_svc_port: u16,
     cfg: Http3Config,
     max_body_size: usize,
+    limits: H3RuntimeLimits,
     handler: Arc<F>,
     wt_dispatch: Option<WebTransportDispatch<W>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr, Option<Arc<crate::tls::ClientIdentity>>) -> Fut
+        + Send
+        + Sync
+        + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
     W: Fn(WebTransportSession) + Send + Sync + 'static,
     W: ?Sized,
 {
     let peer_addr = quic_conn.remote_address();
+    let peer_identity = extract_quic_peer_identity(&quic_conn);
     let raw_quic_conn = quic_conn.clone();
     let mut h3_builder = h3::server::builder();
     h3_builder
         .enable_webtransport(cfg.enable_webtransport)
-        .enable_extended_connect(true)
+        .enable_extended_connect(cfg.enable_webtransport)
         .enable_datagram(cfg.enable_webtransport)
+        .max_field_section_size(limits.max_field_section_size)
         .max_webtransport_sessions(if cfg.enable_webtransport {
             cfg.max_webtransport_sessions
         } else {
@@ -747,12 +1034,37 @@ where
                             let conn_close_rx = conn_close_rx.clone();
                             let alt_svc_max_age = cfg.alt_svc_max_age;
                             let wt_enabled = cfg.enable_webtransport;
+                            let peer_identity = peer_identity.clone();
+                            let header_read_timeout = limits.handshake_timeout;
+                            let body_read_timeout = limits.body_read_timeout;
+                            let ingress_state = limits.ingress_state.clone();
                             stream_tasks.spawn(async move {
                                 let mut resolver = *resolver;
-                                let first_frame = std::future::poll_fn(|cx| {
+                                let header_deadline = (!header_read_timeout.is_zero())
+                                    .then(|| tokio::time::Instant::now() + header_read_timeout);
+                                let first_frame_fut = std::future::poll_fn(|cx| {
                                     resolver.frame_stream.poll_next(cx)
-                                })
-                                .await;
+                                });
+                                let first_frame = if let Some(deadline) = header_deadline {
+                                    match tokio::time::timeout_at(deadline, first_frame_fut).await {
+                                        Ok(frame) => frame,
+                                        Err(_) => {
+                                            debug!("HTTP/3 request header read timed out");
+                                            let mut buf_stream = resolver.frame_stream.into_inner();
+                                            H3RecvStream::stop_sending(
+                                                &mut buf_stream,
+                                                h3::error::Code::H3_REQUEST_CANCELLED.value(),
+                                            );
+                                            H3SendStream::reset(
+                                                &mut buf_stream,
+                                                h3::error::Code::H3_REQUEST_CANCELLED.value(),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    first_frame_fut.await
+                                };
                                 if let Ok(Some(Frame::WebTransportStream(wt_sid))) = first_frame {
                                     let session_id = StreamId::from(wt_sid).into_inner();
                                     let mut buf_stream = resolver.frame_stream.into_inner();
@@ -780,7 +1092,20 @@ where
                                         return;
                                     }
                                 };
-                                match resolved.resolve().await {
+                                let resolve_res = if let Some(deadline) = header_deadline {
+                                    match tokio::time::timeout_at(deadline, resolved.resolve())
+                                        .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => {
+                                            debug!("HTTP/3 request resolution timed out");
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    resolved.resolve().await
+                                };
+                                match resolve_res {
                                     Ok((req, stream)) => {
                                         let is_wt_connect = req.method() == Method::CONNECT
                                             && req.extensions().get::<Protocol>()
@@ -796,6 +1121,8 @@ where
                                                 wt_registry,
                                                 raw_quic_conn,
                                                 peer_addr,
+                                                peer_identity,
+                                                ingress_state,
                                                 opener,
                                                 conn_close_rx,
                                             )
@@ -807,9 +1134,11 @@ where
                                             req,
                                             stream,
                                             peer_addr,
+                                            peer_identity,
                                             alt_svc_port,
                                             alt_svc_max_age,
                                             max_body_size,
+                                            body_read_timeout,
                                             handler,
                                             raw_quic_conn,
                                         )
@@ -898,7 +1227,7 @@ async fn send_wt_error_response(
 #[cfg(feature = "http3")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "CONNECT handler wires HTTP/3 stream, registry, dispatcher, and peer socket coordinates"
+    reason = "CONNECT handler wires HTTP/3 stream, registry, dispatcher, ingress policy, and peer socket coordinates"
 )]
 async fn handle_webtransport_connect<W>(
     req: Request<()>,
@@ -909,7 +1238,9 @@ async fn handle_webtransport_connect<W>(
     wt_dispatch: Option<WebTransportDispatch<W>>,
     wt_registry: Option<Arc<WebTransportRegistry>>,
     quic_conn: quinn::Connection,
-    peer_addr: SocketAddr,
+    mut peer_addr: SocketAddr,
+    peer_identity: Option<Arc<crate::tls::ClientIdentity>>,
+    ingress_state: Option<Arc<crate::server::ServerState>>,
     opener: h3_quinn::OpenStreams,
     mut conn_close_rx: watch::Receiver<bool>,
 ) -> Result<(), Http3Error>
@@ -917,7 +1248,8 @@ where
     W: Fn(WebTransportSession) + Send + Sync + 'static,
     W: ?Sized,
 {
-    if !crate::response::has_valid_inbound_host(req.headers(), req.uri().authority()) {
+    let (mut parts, ()) = req.into_parts();
+    if !crate::response::has_valid_inbound_host(&parts.headers, parts.uri.authority()) {
         return send_wt_error_response(
             &mut stream,
             StatusCode::BAD_REQUEST,
@@ -960,6 +1292,96 @@ where
         .await;
     }
 
+    if let Some(ref state) = ingress_state {
+        let outcome = crate::tls::apply_ingress_proxy_headers(
+            &mut parts.headers,
+            peer_addr,
+            true,
+            &state.config.trusted_proxies,
+            state.proxy_headers.as_ref(),
+        );
+        peer_addr = outcome.effective_peer;
+        if let Some(identity) = peer_identity.as_deref() {
+            crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
+        }
+
+        let norm_path = vertebra_core::router::collapse_repeated_slashes(parts.uri.path());
+        if let Some(ref allowed_hosts) = state.allowed_hosts {
+            let raw_host = match parts.headers.get(header::HOST) {
+                Some(v) => v.to_str().ok(),
+                None => parts.uri.authority().map(http::uri::Authority::as_str),
+            };
+            if !matches!(
+                allowed_hosts.evaluate(norm_path.as_ref(), raw_host),
+                crate::config::AllowedHostDecision::Allow
+            ) {
+                return send_wt_error_response(
+                    &mut stream,
+                    StatusCode::BAD_REQUEST,
+                    alt_svc_port,
+                    alt_svc_max_age,
+                )
+                .await;
+            }
+        }
+
+        if !validate_webtransport_origin(
+            &parts.headers,
+            parts.uri.authority(),
+            state.cors.as_ref(),
+            &state.ws_allowed_origins,
+        ) {
+            return send_wt_error_response(
+                &mut stream,
+                StatusCode::FORBIDDEN,
+                alt_svc_port,
+                alt_svc_max_age,
+            )
+            .await;
+        }
+
+        if let Some(ref jwks) = state.jwks {
+            jwks.strip_identity_headers(&mut parts.headers);
+            if jwks.should_verify_path(norm_path.as_ref()) {
+                match jwks.verify_headers_for_ingress(&parts.headers).await {
+                    Ok(Some(verified)) => {
+                        jwks.inject_ingress_identity_headers(&mut parts.headers, &verified);
+                    }
+                    Ok(None) | Err(_) if jwks.is_required() => {
+                        return send_wt_error_response(
+                            &mut stream,
+                            StatusCode::UNAUTHORIZED,
+                            alt_svc_port,
+                            alt_svc_max_age,
+                        )
+                        .await;
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
+    } else {
+        crate::tls::apply_ingress_proxy_headers(
+            &mut parts.headers,
+            peer_addr,
+            true,
+            &crate::tls::TrustedProxyConfig::default(),
+            None,
+        );
+        if let Some(identity) = peer_identity.as_deref() {
+            crate::tls::inject_verified_client_identity_headers(&mut parts.headers, identity);
+        }
+        if !validate_webtransport_origin(&parts.headers, parts.uri.authority(), None, &[]) {
+            return send_wt_error_response(
+                &mut stream,
+                StatusCode::FORBIDDEN,
+                alt_svc_port,
+                alt_svc_max_age,
+            )
+            .await;
+        }
+    }
+
     let session_id = stream.id().into_inner();
     let Some(registration) = registry.register(session_id) else {
         return send_wt_error_response(
@@ -972,8 +1394,8 @@ where
     };
 
     let closed_flag = Arc::clone(&registration.closed);
-    let path_and_query = req
-        .uri()
+    let path_and_query = parts
+        .uri
         .path_and_query()
         .cloned()
         .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
@@ -984,8 +1406,8 @@ where
 
     match dispatch {
         WebTransportDispatch::Embedded { on_session, .. } => {
-            let headers: Vec<(Vec<u8>, Vec<u8>)> = req
-                .headers()
+            let headers: Vec<(Vec<u8>, Vec<u8>)> = parts
+                .headers
                 .iter()
                 .map(|(k, v)| (k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
                 .collect();
@@ -1011,7 +1433,8 @@ where
         }
         WebTransportDispatch::Shm { shm } => {
             let headers_mp = Bytes::from(vertebra_core::transport::encode_headers_compact_iter(
-                req.headers()
+                parts
+                    .headers
                     .iter()
                     .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes())),
             ));
@@ -1129,14 +1552,16 @@ where
 }
 
 #[cfg(feature = "http3")]
-async fn send_payload_too_large(
+async fn send_h3_text_error(
     stream: &mut h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    status: StatusCode,
+    body: &'static [u8],
     alt_svc_port: u16,
     alt_svc_max_age: u64,
 ) -> Result<(), Http3Error> {
     stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
     let mut head_resp = Response::builder()
-        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .status(status)
         .header(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -1149,7 +1574,7 @@ async fn send_payload_too_large(
         .await
         .map_err(|e| Http3Error::H3(e.to_string()))?;
     stream
-        .send_data(Bytes::from_static(b"Payload Too Large"))
+        .send_data(Bytes::from_static(body))
         .await
         .map_err(|e| Http3Error::H3(e.to_string()))?;
     stream
@@ -1162,20 +1587,25 @@ async fn send_payload_too_large(
 #[cfg(feature = "http3")]
 #[allow(
     clippy::too_many_arguments,
-    reason = "per-stream HTTP/3 handler receives connection close monitors directly"
+    reason = "per-stream HTTP/3 handler receives connection close monitors and peer identity directly"
 )]
 async fn handle_h3_request_with_peer<F, Fut, B>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     peer_addr: SocketAddr,
+    peer_identity: Option<Arc<crate::tls::ClientIdentity>>,
     alt_svc_port: u16,
     alt_svc_max_age: u64,
     max_body_size: usize,
+    body_read_timeout: Duration,
     handler: Arc<F>,
     quic_conn: quinn::Connection,
 ) -> Result<(), Http3Error>
 where
-    F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
+    F: Fn(Request<Bytes>, SocketAddr, Option<Arc<crate::tls::ClientIdentity>>) -> Fut
+        + Send
+        + Sync
+        + 'static,
     Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
     B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
 {
@@ -1187,18 +1617,50 @@ where
         .and_then(|s| s.trim().parse::<usize>().ok())
         && len > max_body_size
     {
-        return send_payload_too_large(&mut stream, alt_svc_port, alt_svc_max_age).await;
+        return send_h3_text_error(
+            &mut stream,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            b"Payload Too Large",
+            alt_svc_port,
+            alt_svc_max_age,
+        )
+        .await;
     }
 
+    let body_deadline =
+        (!body_read_timeout.is_zero()).then(|| tokio::time::Instant::now() + body_read_timeout);
     let mut body_buf = BytesMut::new();
-    while let Some(chunk) = stream
-        .recv_data()
-        .await
-        .map_err(|e| Http3Error::H3(e.to_string()))?
-    {
+    loop {
+        let recv_res = if let Some(deadline) = body_deadline {
+            match tokio::time::timeout_at(deadline, stream.recv_data()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return send_h3_text_error(
+                        &mut stream,
+                        StatusCode::REQUEST_TIMEOUT,
+                        b"Request Timeout",
+                        alt_svc_port,
+                        alt_svc_max_age,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            stream.recv_data().await
+        };
+        let Some(chunk) = recv_res.map_err(|e| Http3Error::H3(e.to_string()))? else {
+            break;
+        };
         let chunk_len = chunk.remaining();
         if chunk_len > max_body_size.saturating_sub(body_buf.len()) {
-            return send_payload_too_large(&mut stream, alt_svc_port, alt_svc_max_age).await;
+            return send_h3_text_error(
+                &mut stream,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                b"Payload Too Large",
+                alt_svc_port,
+                alt_svc_max_age,
+            )
+            .await;
         }
         body_buf.put(chunk);
     }
@@ -1207,7 +1669,7 @@ where
     let resp = tokio::select! {
         biased;
         _ = quic_conn.closed() => return Ok(()),
-        resp = handler(full_req, peer_addr) => resp,
+        resp = handler(full_req, peer_addr, peer_identity) => resp,
     };
     let (mut resp_parts, resp_body) = resp.into_parts();
     strip_hop_by_hop_headers(&mut resp_parts.headers);
@@ -1307,5 +1769,219 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("clear")
         );
+    }
+
+    #[test]
+    fn http3_config_defaults_webtransport_off_and_idle_keepalive_disabled() {
+        let cfg = Http3Config::default();
+        assert!(!cfg.enabled);
+        assert!(!cfg.enable_webtransport);
+        assert_eq!(cfg.keep_alive_interval_ms, 0);
+        assert_eq!(cfg.max_webtransport_sessions, 64);
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn validate_webtransport_origin_enforces_single_allowlist_and_same_origin() {
+        use crate::cors::CorsOffloadConfig;
+
+        let authority: http::uri::Authority = "app.example.com:8443".parse().unwrap();
+
+        // Non-browser client without Origin is allowed when no allowlist is configured.
+        let empty = HeaderMap::new();
+        assert!(validate_webtransport_origin(
+            &empty,
+            Some(&authority),
+            None,
+            &[]
+        ));
+
+        // Same-origin matches Host/:authority, including normalized default port.
+        let mut same = HeaderMap::new();
+        same.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.com:8443"),
+        );
+        assert!(validate_webtransport_origin(
+            &same,
+            Some(&authority),
+            None,
+            &[]
+        ));
+
+        let default_port_auth: http::uri::Authority = "app.example.com".parse().unwrap();
+        let mut same_default_port = HeaderMap::new();
+        same_default_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.com:443"),
+        );
+        assert!(validate_webtransport_origin(
+            &same_default_port,
+            Some(&default_port_auth),
+            None,
+            &[]
+        ));
+
+        // Cross-origin and duplicate Origin headers are rejected.
+        let mut cross = HeaderMap::new();
+        cross.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        assert!(!validate_webtransport_origin(
+            &cross,
+            Some(&authority),
+            None,
+            &[]
+        ));
+
+        let mut dup = HeaderMap::new();
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.com:8443"),
+        );
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.com:8443"),
+        );
+        assert!(!validate_webtransport_origin(
+            &dup,
+            Some(&authority),
+            None,
+            &[]
+        ));
+
+        // Configured CORS allowlist requires a matching Origin and rejects absent Origin.
+        let cors = CorsOffloadConfig {
+            allow_origins: vec!["https://trusted.example.com".to_string()],
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(!validate_webtransport_origin(
+            &empty,
+            Some(&authority),
+            Some(&cors),
+            &[]
+        ));
+        let mut allowed = HeaderMap::new();
+        allowed.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://trusted.example.com"),
+        );
+        assert!(validate_webtransport_origin(
+            &allowed,
+            Some(&authority),
+            Some(&cors),
+            &[]
+        ));
+        assert!(!validate_webtransport_origin(
+            &cross,
+            Some(&authority),
+            Some(&cors),
+            &[]
+        ));
+
+        // Plaintext http:// scheme downgrade is rejected against HTTPS HTTP/3 authorities.
+        for (raw_origin, raw_auth) in [
+            ("http://app.example.com:8443", "app.example.com:8443"),
+            ("http://app.example.com", "app.example.com"),
+            ("http://app.example.com:80", "app.example.com"),
+            ("https://app.example.com:80", "app.example.com"),
+            ("https://app.example.com:", "app.example.com"),
+            ("https://user:pass@app.example.com", "app.example.com"),
+            ("https://app.example.com", "user:pass@app.example.com"),
+            ("https://[::1]garbage", "[::1]"),
+            ("https://[::1]:abc", "[::1]"),
+            ("https://[::1]:", "[::1]"),
+            ("https://[::1]:99999", "[::1]:99999"),
+            ("https://[::1]:123456", "[::1]"),
+            ("https://[::1]", "[::1]evil"),
+            ("https://[::1]", "user:pass@[::1]"),
+            ("https:// app.example.com", "app.example.com"),
+        ] {
+            assert!(
+                !origin_matches_authority(raw_origin, raw_auth),
+                "expected reject for origin={raw_origin:?} authority={raw_auth:?}"
+            );
+        }
+
+        for (raw_origin, raw_auth) in [
+            ("https://app.example.com:443", "app.example.com"),
+            ("HTTPS://APP.EXAMPLE.COM", "app.example.com:443"),
+            ("https://[::1]:443", "[::1]"),
+            ("https://[::1]", "[::1]:443"),
+            ("https://[::1]:8443", "[::1]:8443"),
+        ] {
+            assert!(
+                origin_matches_authority(raw_origin, raw_auth),
+                "expected match for origin={raw_origin:?} authority={raw_auth:?}"
+            );
+        }
+
+        // Explicit ws_allowed_origins takes precedence over permissive REST CORS ["*"].
+        let wildcard_cors = CorsOffloadConfig {
+            allow_origins: vec!["*".to_string()],
+            allow_credentials: false,
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        let ws_only = vec!["https://ws.example.com".to_string()];
+        let mut ws_ok = HeaderMap::new();
+        ws_ok.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://ws.example.com"),
+        );
+        assert!(validate_webtransport_origin(
+            &ws_ok,
+            Some(&authority),
+            Some(&wildcard_cors),
+            &ws_only
+        ));
+        assert!(!validate_webtransport_origin(
+            &cross,
+            Some(&authority),
+            Some(&wildcard_cors),
+            &ws_only
+        ));
+        assert!(!validate_webtransport_origin(
+            &empty,
+            Some(&authority),
+            Some(&wildcard_cors),
+            &ws_only
+        ));
+
+        // Wildcard CORS without credentials allows absent Origin when ws_allowed_origins is empty.
+        assert!(validate_webtransport_origin(
+            &empty,
+            Some(&authority),
+            Some(&wildcard_cors),
+            &[]
+        ));
+        assert!(validate_webtransport_origin(
+            &cross,
+            Some(&authority),
+            Some(&wildcard_cors),
+            &[]
+        ));
+
+        // Wildcard CORS with credentials fails closed for both absent and present Origin.
+        let wildcard_cors_creds = CorsOffloadConfig {
+            allow_origins: vec!["*".to_string()],
+            allow_credentials: true,
+            ..CorsOffloadConfig::default()
+        }
+        .compile();
+        assert!(!validate_webtransport_origin(
+            &empty,
+            Some(&authority),
+            Some(&wildcard_cors_creds),
+            &[]
+        ));
+        assert!(!validate_webtransport_origin(
+            &cross,
+            Some(&authority),
+            Some(&wildcard_cors_creds),
+            &[]
+        ));
     }
 }

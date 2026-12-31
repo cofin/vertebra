@@ -30,6 +30,8 @@ pub mod proto;
 pub mod protocol;
 #[cfg(feature = "pyo3")]
 pub mod py_async;
+#[cfg(feature = "pyo3")]
+pub mod py_buffer;
 pub mod realtime;
 pub mod router;
 pub mod shm;
@@ -50,6 +52,7 @@ mod wire_proptests;
 // Re-exports for ergonomics
 pub use bridge::{
     BatchBridge, BridgeResponse, ResponseSink, ResponseStreamFrame, StreamDelivery, StreamSink,
+    TryStreamDelivery, TryStreamSink,
 };
 pub use broker::{
     BrokerError, LeaseGrant, LeaseSlot, LeaseState, LeaseTableStats, MAX_POOL_PARTITIONS,

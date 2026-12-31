@@ -10,28 +10,23 @@ from typing import Any, cast
 import pytest
 
 import vertebra
-from vertebra import (
-    AllowedHostsConfig,
-    CompressionConfig,
-    Controller,
-    CORSConfig,
-    HTTPException,
-    NextHandler,
-    ProxyHeadersConfig,
-    RequestLoggingConfig,
-    Router,
-    Vertebra,
-    compile_middleware_chain,
-    get,
-    post,
-)
+import vertebra.framework as framework_mod
+import vertebra.framework.middleware as middleware_mod
+import vertebra.telemetry.logger as logger_mod
+from vertebra import Controller, HTTPException, Router, Vertebra, get, post
 from vertebra._vertebra import STREAM_FLAG_FINAL, Request, Response
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
 from vertebra.framework.middleware import (
+    AllowedHostsConfig,
+    CompressionConfig,
+    CORSConfig,
     CORSMiddleware,
     MiddlewareProtocol,
+    NextHandler,
+    ProxyHeadersConfig,
     build_builtin_middlewares,
+    compile_middleware_chain,
 )
 from vertebra.framework.middleware import builtin as _builtin
 from vertebra.framework.telemetry import TelemetryConfig, TelemetryPlugin
@@ -42,19 +37,30 @@ from vertebra.server.loops import EventLoopPool
 from vertebra.server.worker import Worker, resolve_app_middlewares
 from vertebra.supervisor.integration import extract_offload_config_json
 from vertebra.telemetry import TraceContext
+from vertebra.telemetry.logger import RequestLoggingConfig
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.utils.serializers import decode_json
 
 
 def test_top_level_and_submodule_exports() -> None:
-    """Verify middleware configs, protocol, compiler, and RequestLoggingConfig are exported cleanly."""
-    assert vertebra.CORSConfig is CORSConfig
-    assert vertebra.CompressionConfig is CompressionConfig
-    assert vertebra.ProxyHeadersConfig is ProxyHeadersConfig
-    assert vertebra.AllowedHostsConfig is AllowedHostsConfig
-    assert vertebra.RequestLoggingConfig is RequestLoggingConfig
-    assert vertebra.MiddlewareProtocol is MiddlewareProtocol
-    assert vertebra.compile_middleware_chain is compile_middleware_chain
+    """Verify middleware configs, protocol, compiler, and RequestLoggingConfig resolve from their owning modules."""
+    assert framework_mod.CORSConfig is CORSConfig
+    assert framework_mod.CompressionConfig is CompressionConfig
+    assert framework_mod.ProxyHeadersConfig is ProxyHeadersConfig
+    assert framework_mod.AllowedHostsConfig is AllowedHostsConfig
+    assert middleware_mod.MiddlewareProtocol is MiddlewareProtocol
+    assert middleware_mod.compile_middleware_chain is compile_middleware_chain
+    assert logger_mod.RequestLoggingConfig is RequestLoggingConfig
+    for removed in (
+        "CORSConfig",
+        "CompressionConfig",
+        "ProxyHeadersConfig",
+        "AllowedHostsConfig",
+        "RequestLoggingConfig",
+        "MiddlewareProtocol",
+        "compile_middleware_chain",
+    ):
+        assert not hasattr(vertebra, removed)
 
 
 def test_middleware_outer_to_inner_ordering_across_layers() -> None:
@@ -897,6 +903,7 @@ def test_static_files_plugin_populates_offload_plan_and_suppresses_welcome_route
             "send_as_attachment": False,
             "headers": {"X-Static-Mount": "root"},
             "follow_symlinks": True,
+            "allow_dotfiles": False,
             "exclude_prefixes": ["/api", "/health"],
             "precompressed": False,
             "immutable_max_age_secs": 86_400,
@@ -1357,3 +1364,21 @@ async def test_request_logging_middleware_skips_build_record_when_level_disabled
         assert resp.status == 200
     finally:
         test_logger.setLevel(prev_level)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_substr"),
+    [
+        ("/ok\r\nstatus=200 fake=1", r"\r\n"),
+        ("val\x00with\x1bctrl\x7f", r"\x00"),
+    ],
+)
+def test_format_text_record_escapes_crlf_and_control_characters(raw_value: str, expected_substr: str) -> None:
+    """_format_text_record neutralizes CR, LF, and control characters to prevent log line injection."""
+    formatted = _builtin._format_text_record({"method": "GET", "path": raw_value, "status": 200})
+    assert "\r" not in formatted
+    assert "\n" not in formatted
+    assert "\x00" not in formatted
+    assert "\x1b" not in formatted
+    assert "\x7f" not in formatted
+    assert expected_substr in formatted

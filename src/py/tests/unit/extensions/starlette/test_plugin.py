@@ -538,8 +538,8 @@ async def test_starlette_alchemy_factory_routing_and_engine_instance() -> None:
     with pytest.raises(ValueError, match="at least one configuration"):
         create_starlette_alchemy()
 
-    async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:", framework="starlette")
-    sync_cfg = create_sync_alchemy_config("sqlite+vtb:///:memory:", framework="starlette")
+    async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:", framework="starlette")
+    sync_cfg = create_sync_alchemy_config("sqlite+vertebra:///:memory:", framework="starlette")
     assert isinstance(async_cfg, StarletteSQLAlchemyAsyncConfig)
     assert isinstance(sync_cfg, StarletteSQLAlchemySyncConfig)
 
@@ -548,13 +548,13 @@ async def test_starlette_alchemy_factory_routing_and_engine_instance() -> None:
     assert ext.config == [async_cfg]
     assert async_cfg.app is app
 
-    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vertebra:///:memory:"]})
     routed_sync = create_sync_alchemy_config(framework="starlette", routing_config=routing_cfg)
     assert isinstance(routed_sync, StarletteSQLAlchemySyncConfig)
     assert routed_sync.routing_config is routing_cfg
 
-    sync_engine = create_engine("sqlite+vtb:///:memory:")
-    async_engine = create_async_engine("sqlite+vtb_async:///:memory:")
+    sync_engine = create_engine("sqlite+vertebra:///:memory:")
+    async_engine = create_async_engine("sqlite+vertebra_async:///:memory:")
     explicit_ec = EngineConfig(pool_pre_ping=False, pool_recycle=cast("Any", None), poolclass=NullPool)
     try:
         prebuilt_sync = create_sync_alchemy_config(

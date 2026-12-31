@@ -246,7 +246,7 @@ if TYPE_CHECKING:
         ChangeFeedAsyncEventsBackend,
         ChangeFeedSyncEventsBackend,
     )
-    from vertebra.extensions.sqlspec.native import SQLSpecPlugin
+    from vertebra.extensions.sqlspec.native import SQLSpecBindingOptions, SQLSpecPlugin
     from vertebra.extensions.sqlspec.plugin import (
         SQLSPEC_PLUGIN_PRIORITY,
         SQLSPEC_STATE_KEY,
@@ -272,7 +272,7 @@ if TYPE_CHECKING:
     )
     from vertebra.extensions.sqlspec.storage import (
         ArrowFlightSerializer,
-        ObjectStoreBackend,
+        SQLSpecObjectStoreBackend,
         register_storage_alias,
     )
     from vertebra.extensions.sqlspec.store import SQLSpecStore
@@ -407,7 +407,6 @@ __all__ = (
     "MySQLSyncDataDictionary",
     "MySQLSyncDriver",
     "MySQLSyncSessionContext",
-    "ObjectStoreBackend",
     "OracleAsyncConfig",
     "OracleAsyncConnectionContext",
     "OracleAsyncDataDictionary",
@@ -452,6 +451,8 @@ __all__ = (
     "ProxySyncDriver",
     "ProxySyncSessionContext",
     "SQLSpecAsyncProvider",
+    "SQLSpecBindingOptions",
+    "SQLSpecObjectStoreBackend",
     "SQLSpecPlugin",
     "SQLSpecStore",
     "SQLSpecSyncProvider",
@@ -523,7 +524,7 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     {
         ".adapters": tuple(name for name in _ADAPTER_EXPORTS if name in __all__),
         ".events": ("ChangeFeedAsyncEventsBackend", "ChangeFeedSyncEventsBackend"),
-        ".native": ("SQLSpecPlugin",),
+        ".native": ("SQLSpecBindingOptions", "SQLSpecPlugin"),
         ".plugin": (
             "SQLSPEC_PLUGIN_PRIORITY",
             "SQLSPEC_STATE_KEY",
@@ -537,7 +538,7 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
         ),
         ".provider": ("BrokerRPCRequest", "BrokerRPCResponse", "SQLSpecAsyncProvider", "SQLSpecSyncProvider"),
         ".proxy": ("ProxyAsyncDriver", "ProxyAsyncSessionContext", "ProxySyncDriver", "ProxySyncSessionContext"),
-        ".storage": ("ArrowFlightSerializer", "ObjectStoreBackend", "register_storage_alias"),
+        ".storage": ("ArrowFlightSerializer", "SQLSpecObjectStoreBackend", "register_storage_alias"),
         ".store": ("SQLSpecStore",),
     },
 )

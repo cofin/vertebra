@@ -19,6 +19,8 @@ pub struct StaticMountConfig {
     pub html_mode: bool,
     pub send_as_attachment: bool,
     pub follow_symlinks: bool,
+    #[serde(default)]
+    pub allow_dotfiles: bool,
     pub headers: HashMap<String, String>,
     pub exclude_prefixes: Vec<String>,
     pub precompressed: bool,
@@ -34,6 +36,7 @@ impl Default for StaticMountConfig {
             html_mode: false,
             send_as_attachment: false,
             follow_symlinks: false,
+            allow_dotfiles: false,
             headers: HashMap::new(),
             exclude_prefixes: Vec::new(),
             precompressed: true,
@@ -53,8 +56,8 @@ pub struct OpenApiCacheConfig {
     pub content_type: String,
 }
 
-/// Prefix of the `Sec-WebSocket-Protocol` item that carries a realtime ticket.
-const REALTIME_TICKET_PROTOCOL_PREFIX: &str = "vertebra.ticket.";
+/// Prefix of the `Sec-WebSocket-Protocol` item that carries a realtime connect token.
+const REALTIME_TICKET_PROTOCOL_PREFIX: &str = crate::realtime::TICKET_PREFIX;
 const REALTIME_MAX_FIELD_BYTES: usize = 128;
 
 /// Authorized realtime WebSocket mount offloaded from a `LiveStateTicketMount`.

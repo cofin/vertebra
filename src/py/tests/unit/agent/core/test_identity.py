@@ -17,6 +17,7 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from tests.unit._wire import StubRequester, SyncStubRequester
 from vertebra._vertebra import HttpResponse, SyncHttpClient
+from vertebra.agent.core import identity as identity_mod
 from vertebra.agent.core.context import (
     AgentContext,
     CallerIdentity,
@@ -46,6 +47,7 @@ from vertebra.agent.core.identity import (
     parse_spiffe_uri,
     resolve_caller_identity,
 )
+from vertebra.agent.core.validation import is_loopback_host, parse_literal_ip
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.verifiers import DEFAULT_GOOGLE_TOKENINFO_ENDPOINT, TokenInfoVerifier
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, RequestPathAudience
@@ -1332,3 +1334,102 @@ def test_tokeninfo_verifier_rejects_redirecting_sync_client() -> None:
             TokenInfoVerifier(sync_client=redirect_sync)
     finally:
         redirect_sync.close()
+
+
+@pytest.mark.parametrize("bad_alg", ["HS256", "none"])
+def test_iap_identity_source_rejects_symmetric_and_none_algorithms(bad_alg: str) -> None:
+    """IapIdentitySource rejects symmetric and unsigned JWT algorithms."""
+    with pytest.raises(ValueError, match="asymmetric"):
+        IapIdentitySource(audience="https://svc.example.com", algorithms=(bad_alg,))
+
+
+@pytest.mark.parametrize(
+    ("allow_loopback", "jwks_url", "expected_policy"),
+    [
+        (False, "https://www.gstatic.com/iap/verify/public_key-jwk", "public"),
+        (True, "http://127.0.0.1:8080/jwks", "private"),
+    ],
+)
+def test_iap_identity_source_passes_address_policy_to_sync_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+    allow_loopback: bool,
+    jwks_url: str,
+    expected_policy: str,
+) -> None:
+    """IapIdentitySource passes address_policy matching allow_loopback_http when fetching JWKS."""
+    seen: list[str | None] = []
+
+    class _CapturingSyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = args
+            seen.append(kwargs.get("address_policy"))
+
+        def request(self, method: str, url: str, **_kwargs: Any) -> HttpResponse:
+            _ = (method, url)
+            return HttpResponse(200, content=b'{"keys": []}')
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(identity_mod, "SyncHttpClient", _CapturingSyncClient)
+    source = IapIdentitySource(
+        audience="https://svc.example.com",
+        key_url=jwks_url,
+        allow_loopback_http=allow_loopback,
+    )
+    try:
+        assert source._fetch_jwks() == {"keys": []}
+        assert seen == [expected_policy]
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected_ip"),
+    [
+        ("0177.0.0.1", "127.0.0.1"),
+        ("127.1", "127.0.0.1"),
+        ("0x7f000001", "127.0.0.1"),
+        ("2130706433", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.0.0.1%foo", None),
+        ("127.0.0.1%foo:bar", None),
+        ("0177.0.0.1%eth0", None),
+        ("::1", "::1"),
+        ("::1%lo0", "::1"),
+        ("fe80::1%eth0", "fe80::1"),
+        ("::1%", None),
+        ("::1%lo%0", None),
+        ("::ffff:127.0.0.1", "::ffff:127.0.0.1"),
+        ("example.com", None),
+        ("127.0.0.1\n", None),
+    ],
+)
+def test_parse_literal_ip_handles_octal_and_shorthand_ipv4(raw_host: str, expected_ip: str | None) -> None:
+    """parse_literal_ip recognizes scoped IPv6 and octal/shorthand IPv4 while rejecting IPv4 zone suffixes."""
+    parsed = parse_literal_ip(raw_host)
+    assert (str(parsed) if parsed is not None else None) == expected_ip
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "expected"),
+    [
+        ("127.0.0.1", True),
+        ("localhost", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("::1%lo0", True),
+        ("[::1%lo0]", True),
+        ("::ffff:127.0.0.1", True),
+        ("[::ffff:127.0.0.1]", True),
+        ("::ffff:127.0.0.2", True),
+        ("::ffff:10.0.0.1", False),
+        ("127.0.0.1%foo", False),
+        ("127.0.0.1%a:b", False),
+        ("fe80::1%eth0", False),
+        ("example.com", False),
+    ],
+)
+def test_is_loopback_host_handles_ipv6_zones_and_ipv4_mapped(raw_host: str, expected: bool) -> None:
+    """is_loopback_host accepts IPv4-mapped loopback IPv6 and rejects IPv4 zone suffixes."""
+    assert is_loopback_host(raw_host) is expected

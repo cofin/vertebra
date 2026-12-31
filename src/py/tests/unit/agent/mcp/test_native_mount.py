@@ -354,9 +354,9 @@ def _native_core(**config: Any) -> Any:
 async def test_native_core_resolves_hub_broker_and_python_hosts_keep_python(hub: Any) -> None:
     """A natively mounted core streams through the hub; an ASGI-hosted core keeps a Python broker."""
     from vertebra.agent.core.sse import SseStreamBroker
-    from vertebra.agent.core.sse_hub import HubStreamBroker
     from vertebra.agent.mcp.routes import AsgiMCPApp
     from vertebra.agent.mcp.service import MCPCore
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     assert type(_native_core().stream_broker) is HubStreamBroker
     asgi_core = MCPCore()
@@ -385,7 +385,7 @@ async def test_native_core_with_redis_cache_resumes_session_streams_from_the_sha
     """A Redis ``cache_url`` puts the hub in shared mode, so another process resumes a session cursor exactly."""
     from vertebra._vertebra import TopicSubscription
     from vertebra.agent.core.sse import SseFrame
-    from vertebra.agent.core.sse_hub import HubStreamBroker
+    from vertebra.framework.realtime.streams import HubStreamBroker
 
     first = _native_core(cache_url="redis://127.0.0.1:1")
     second = _native_core(cache_url="redis://127.0.0.1:1")
@@ -412,7 +412,7 @@ def test_embedded_worker_without_shared_mode_warns_once(
     hub: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An embedded worker whose hub streams are process-local logs one warning at first broker use."""
-    from vertebra.agent.core import sse_hub
+    from vertebra.framework.realtime import streams as sse_hub
 
     monkeypatch.setenv("VERTEBRA_EMBEDDED_WORKER", "1")
     monkeypatch.setattr(sse_hub, "_process_local_warned", False)

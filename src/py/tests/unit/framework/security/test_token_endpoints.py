@@ -44,7 +44,7 @@ from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import encode_json_bytes
 
 _SIGNING_SECRET = b"token-endpoint-test-signing-secret-32b"
-_CSRF_SECRET = "token-endpoint-test-csrf-secret"
+_CSRF_SECRET = "token-endpoint-test-csrf-secret-32b"
 _RATE_LIMIT_PEPPER = b"token-endpoint-test-rate-limit-pepper-32"
 _ISSUER = "https://auth.example.test"
 _AUDIENCE = "token-endpoint-tests"

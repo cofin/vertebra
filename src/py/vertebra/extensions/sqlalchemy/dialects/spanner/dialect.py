@@ -540,7 +540,7 @@ class SpannerReflectionMixin(BaseReflectionMixin):
 
 
 class SpannerDialectMixin(SpannerReflectionMixin, SpannerCommonDisconnectMixin):
-    """Shared SQLAlchemy 2.1 dialect behavior for Cloud Spanner GoogleSQL (+vtb / +vtb_async)."""
+    """Shared SQLAlchemy 2.1 dialect behavior for Cloud Spanner GoogleSQL (+vertebra / +vertebra_async)."""
 
     name = "spanner"
     preparer: type[compiler.IdentifierPreparer] = SpannerIdentifierPreparer
@@ -945,27 +945,27 @@ class SpangresDialectMixin(SpannerCommonDisconnectMixin):
 
 
 class SyncSpannerDialect(SpannerDialectMixin, SyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Cloud Spanner GoogleSQL (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Cloud Spanner GoogleSQL (+vertebra)."""
 
     name = "spanner"
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
 
 
 class AsyncSpannerDialect(SpannerDialectMixin, AsyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Cloud Spanner GoogleSQL (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Cloud Spanner GoogleSQL (+vertebra_async)."""
 
     name = "spanner"
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
 
 
 class SyncSpangresDialect(SpangresDialectMixin, SyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Spanner Spangres (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Spanner Spangres (+vertebra)."""
 
     name = "spangres"
-    driver = "vtb"
+    driver = "vertebra"
     default_paramstyle = "numeric_dollar"
     paramstyle = "numeric_dollar"
     positional = True
@@ -974,10 +974,10 @@ class SyncSpangresDialect(SpangresDialectMixin, SyncDialectMixin, PGDialect):
 
 
 class AsyncSpangresDialect(SpangresDialectMixin, AsyncDialectMixin, PGDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Spanner Spangres (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Spanner Spangres (+vertebra_async)."""
 
     name = "spangres"
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     default_paramstyle = "numeric_dollar"
     paramstyle = "numeric_dollar"

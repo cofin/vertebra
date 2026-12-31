@@ -1,16 +1,14 @@
 //! BigQuery Storage Read/Write shared-memory `VTBARROW` IPC writers and Arrow frame planners.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use bytes::Bytes;
 use google_cloud_bigquery::model as bq_model;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{
-    ArrowFfiInput, project_record_batch, record_batch_logical_memory_size, resolve_column_indices,
-    unpack_dictionary_batch,
+    ArrowFfiInput, decode_arrow_ipc_stream_guarded, project_record_batch,
+    record_batch_logical_memory_size, resolve_column_indices, unpack_dictionary_batch,
 };
 use vertebra_db::arrow_shm::{
     IpcDataFrameKind, SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter,
@@ -179,17 +177,10 @@ impl ArrowAppendPlan {
         if columns.is_none() {
             return Self::build_bytes(stripped, mode);
         }
-        let reader = StreamReader::try_new(Cursor::new(stripped.as_ref()), None).map_err(|e| {
-            BigQueryError::InvalidArgument(format!("failed to decode Arrow IPC stream: {e}"))
-        })?;
-        let schema = reader.schema();
-        let mut batches = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|e| {
-                BigQueryError::InvalidArgument(format!("failed to read Arrow IPC batch: {e}"))
+        let (schema, batches, _) = decode_arrow_ipc_stream_guarded(stripped.as_ref(), None)
+            .map_err(|e| {
+                BigQueryError::InvalidArgument(format!("failed to decode Arrow IPC stream: {e}"))
             })?;
-            batches.push(batch);
-        }
         Self::build_from_ffi(ArrowFfiInput::from_batches(schema, batches), columns, mode)
     }
 
@@ -333,7 +324,10 @@ impl ArrowAppendPlan {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use arrow_array::{Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::reader::StreamReader;
     use arrow_schema::{DataType, Field, Schema};
     use vertebra_db::arrow_shm::ARROW_IPC_EOS_MARKER;
 

@@ -264,16 +264,11 @@ if ctx.status == "paused":
 Give `WorkflowPlanner` a dedicated agent without executable tools and an application-owned action catalog. The planner proposes a typed `WorkflowPlan`. `WorkflowEngine` validates the plan again before executing its registered actions, including dependencies and output bindings.
 
 ```python
-from vertebra.agent import (
-    Agent,
-    AgentRuntime,
-    GoogleGenAIProvider,
-    SQLiteWorkflowCheckpointStore,
-    Tool,
-    WorkflowAction,
-    WorkflowEngine,
-    WorkflowPlanner,
-)
+from vertebra.agent import Agent, AgentRuntime, Tool, WorkflowEngine
+from vertebra.agent.planning import WorkflowPlanner
+from vertebra.agent.providers import GoogleGenAIProvider
+from vertebra.agent.workflow import WorkflowAction
+from vertebra.agent.workflow_store import SQLiteWorkflowCheckpointStore
 
 
 def describe_order(order_id: str) -> dict[str, str]:
@@ -352,13 +347,9 @@ Attach `RuntimeHook` subclasses (`BaseRuntimeHook`) to `AgentPluginConfig(hooks=
 Wrap any `AgentSessionStore` in `BufferedSessionStore` to batch write-behind saves, partition `app:`, `user:`, and `temp:` scoped state keys, enforce `expected_revision` checks, and call `rewind()` or `flush()`:
 
 ```python
-from vertebra.agent import (
-    AgentPlugin,
-    AgentPluginConfig,
-    BaseRuntimeHook,
-    BufferedSessionStore,
-    MemorySessionStore,
-)
+from vertebra.agent import AgentPlugin, AgentPluginConfig
+from vertebra.agent.hooks import BaseRuntimeHook
+from vertebra.agent.sessions import BufferedSessionStore, MemorySessionStore
 
 
 class AuditHook(BaseRuntimeHook):
@@ -411,13 +402,7 @@ Configure the adapters and mount them on `Vertebra`:
 import os
 
 from vertebra import Vertebra
-from vertebra.agent import (
-    Agent,
-    AgentPlugin,
-    AgentPluginConfig,
-    AgentRuntime,
-    GoogleGenAIProvider,
-)
+from vertebra.agent import Agent, AgentPlugin, AgentPluginConfig, AgentRuntime
 from vertebra.agent.bots import (
     BotRouter,
     DiscordBotAdapter,
@@ -427,6 +412,7 @@ from vertebra.agent.bots import (
     SlackBotAdapter,
     SlackBotConfig,
 )
+from vertebra.agent.providers import GoogleGenAIProvider
 
 runtime = AgentRuntime(
     agent=Agent(name="ops", instructions="Triage incidents and runbooks."),
@@ -482,7 +468,8 @@ When an MCP tool sets `requires_confirmation=True`, unconfirmed calls fail and r
 Give `AgentRuntime` a `GoogleGenAIProvider`; it needs no extra. The adapter calls the Gemini REST API on the native provider stream, streams model output, sends structured tool results, and preserves the signed response parts needed for later model calls. Fast mode defaults to `gemini-4-hydrogen` with low thinking. Pass `thinking=True` to default to `gemini-4-neon` with high thinking. An explicit `model` overrides the preset. [Gemini 4 model guide](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4)
 
 ```python
-from vertebra.agent import AgentRuntime, GoogleGenAIProvider
+from vertebra.agent import AgentRuntime
+from vertebra.agent.providers import GoogleGenAIProvider
 
 provider = GoogleGenAIProvider(vertexai=True, project="my-project", location="us")
 runtime = AgentRuntime(model_provider=provider)

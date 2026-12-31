@@ -1838,3 +1838,210 @@ def test_spa_preload_error_recovery_and_css_crossorigin_alignment(tmp_path: Path
         ok_resp = client.get("/", headers={"Accept": "text/html"})
         assert ok_resp.status_code == 200
         assert "accept" in {token.strip().lower() for token in ok_resp.headers.get("vary", "").split(",")}
+
+
+@pytest.mark.parametrize(
+    ("request_path", "allow_dotfiles", "expected_status"),
+    [
+        ("/static/.env", False, 404),
+        ("/static/%2eenv", False, 404),
+        ("/static/.git/config", False, 404),
+        ("/static/nested/.secret", False, 404),
+        ("/static/foo/.well-known/bar", False, 404),
+        ("/static/.well-known/.hidden", False, 404),
+        ("/static/.well-known/.well-known/bar", False, 404),
+        ("/static/.well-known/jwks.json", False, 200),
+        ("/static/.well-known/acme-challenge/token-1", False, 200),
+        ("/static/.env", True, 200),
+        ("/static/.git/config", True, 200),
+        ("/static/foo/.well-known/bar", True, 200),
+    ],
+)
+def test_static_files_blocks_dotfiles_by_default_while_allowing_well_known(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request_path: str,
+    allow_dotfiles: bool,
+    expected_status: int,
+) -> None:
+    """StaticFilesConfig blocks dot-prefixed segments except root-level .well-known unless opted in."""
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "0")
+    static_dir = tmp_path / "public"
+    (static_dir / ".git").mkdir(parents=True)
+    (static_dir / "nested").mkdir(parents=True)
+    (static_dir / "foo" / ".well-known").mkdir(parents=True)
+    (static_dir / ".well-known" / "acme-challenge").mkdir(parents=True)
+    (static_dir / ".well-known" / ".well-known").mkdir(parents=True)
+    (static_dir / ".env").write_bytes(b"SECRET=1")
+    (static_dir / ".git" / "config").write_bytes(b"[core]")
+    (static_dir / "nested" / ".secret").write_bytes(b"hidden")
+    (static_dir / "foo" / ".well-known" / "bar").write_bytes(b"nested-wk")
+    (static_dir / ".well-known" / "jwks.json").write_bytes(b'{"keys":[]}')
+    (static_dir / ".well-known" / "acme-challenge" / "token-1").write_bytes(b"acme-ok")
+    (static_dir / ".well-known" / ".hidden").write_bytes(b"wk-hidden")
+    (static_dir / ".well-known" / ".well-known" / "bar").write_bytes(b"wk-nested")
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(static_dir,),
+                    allow_dotfiles=allow_dotfiles,
+                )
+            )
+        ]
+    )
+    with SyncTestClient(app) as client:
+        resp = client.get(request_path)
+        assert resp.status_code == expected_status
+
+
+@pytest.mark.parametrize(
+    ("allow_dotfiles", "expected_body", "expected_encoding"),
+    [
+        (False, b"console.log('raw');", None),
+        (True, b"SECRET_ENV_BYTES", "gzip"),
+    ],
+)
+def test_static_sidecar_symlink_to_dotfile_blocked_when_dotfiles_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allow_dotfiles: bool,
+    expected_body: bytes,
+    expected_encoding: str | None,
+) -> None:
+    """Precompressed sidecar symlinks targeting dotfiles are skipped when allow_dotfiles=False."""
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "0")
+    static_dir = tmp_path / "public"
+    static_dir.mkdir()
+    (static_dir / "app.js").write_bytes(b"console.log('raw');")
+    env_file = static_dir / ".env"
+    env_file.write_bytes(b"SECRET_ENV_BYTES")
+    os.symlink(env_file, static_dir / "app.js.gz")
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(static_dir,),
+                    precompressed=True,
+                    allow_dotfiles=allow_dotfiles,
+                )
+            )
+        ]
+    )
+    with SyncTestClient(app) as client:
+        resp = client.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
+
+    assert resp.status_code == 200
+    assert resp.content == expected_body
+    assert resp.headers.get("content-encoding") == expected_encoding
+
+
+@pytest.mark.parametrize(
+    ("link_name", "allow_dotfiles", "expected_status"),
+    [
+        ("outside_ok.txt", False, 200),
+        ("outside_git.txt", False, 404),
+        ("outside_ssh.txt", False, 404),
+        ("outside_git.txt", True, 200),
+        ("outside_ssh.txt", True, 200),
+        ("inroot_nested_wk.txt", False, 404),
+        ("inroot_nested_wk.txt", True, 200),
+        ("inroot_root_wk.txt", False, 200),
+    ],
+)
+def test_static_follow_symlinks_dotfile_target_uses_common_ancestor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_name: str,
+    allow_dotfiles: bool,
+    expected_status: int,
+) -> None:
+    """Out-of-root symlinks block dot-prefixed segments beyond the common ancestor without false positives on shared hidden parents."""
+    monkeypatch.setenv("VERTEBRA_RUST_OFFLOAD", "0")
+    hidden_base = tmp_path / ".pytest-hidden-parent"
+    static_dir = hidden_base / "public"
+    outside_dir = hidden_base / "outside"
+    repo_git = hidden_base / "repo" / ".git"
+    ssh_dir = hidden_base / ".ssh"
+    (static_dir / "foo" / ".well-known").mkdir(parents=True)
+    (static_dir / ".well-known").mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+    repo_git.mkdir(parents=True)
+    ssh_dir.mkdir(parents=True)
+
+    outside_ok = outside_dir / "shared.txt"
+    outside_ok.write_bytes(b"shared-ok")
+    git_cfg = repo_git / "config"
+    git_cfg.write_bytes(b"[core]")
+    ssh_key = ssh_dir / "id_rsa"
+    ssh_key.write_bytes(b"private-key")
+    nested_wk = static_dir / "foo" / ".well-known" / "secret.txt"
+    nested_wk.write_bytes(b"nested-wk")
+    root_wk = static_dir / ".well-known" / "jwks.json"
+    root_wk.write_bytes(b'{"keys":[]}')
+
+    os.symlink(outside_ok, static_dir / "outside_ok.txt")
+    os.symlink(git_cfg, static_dir / "outside_git.txt")
+    os.symlink(ssh_key, static_dir / "outside_ssh.txt")
+    os.symlink(nested_wk, static_dir / "inroot_nested_wk.txt")
+    os.symlink(root_wk, static_dir / "inroot_root_wk.txt")
+
+    app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(static_dir,),
+                    follow_symlinks=True,
+                    allow_dotfiles=allow_dotfiles,
+                )
+            )
+        ]
+    )
+    with SyncTestClient(app) as client:
+        resp = client.get(f"/static/{link_name}")
+        assert resp.status_code == expected_status
+
+
+@pytest.mark.parametrize("allow_dotfiles", [False, True])
+def test_static_and_spa_offload_specs_serialize_allow_dotfiles(
+    tmp_path: Path,
+    allow_dotfiles: bool,
+) -> None:
+    """StaticFilesConfig and SPAConfig thread allow_dotfiles into StaticMountOffloadSpec and offload JSON."""
+    static_app = Vertebra(
+        plugins=[
+            StaticFilesPlugin(
+                StaticFilesConfig(
+                    path="/static",
+                    directories=(tmp_path,),
+                    allow_dotfiles=allow_dotfiles,
+                )
+            )
+        ]
+    )
+    static_plan = static_app.build_offload_plan()
+    assert static_plan is not None
+    assert static_plan.static_mounts[0].allow_dotfiles is allow_dotfiles
+    assert static_plan.to_server_config()["static_mounts"][0]["allow_dotfiles"] is allow_dotfiles
+    assert json.loads(static_plan.to_server_config_json())["static_mounts"][0]["allow_dotfiles"] is allow_dotfiles
+
+    spa_app = Vertebra(
+        plugins=[
+            SPAPlugin(
+                SPAConfig(
+                    directory=tmp_path,
+                    path="/",
+                    allow_dotfiles=allow_dotfiles,
+                )
+            )
+        ]
+    )
+    spa_plan = spa_app.build_offload_plan()
+    assert spa_plan is not None
+    assert spa_plan.static_mounts[0].allow_dotfiles is allow_dotfiles
+    assert spa_plan.to_server_config()["static_mounts"][0]["allow_dotfiles"] is allow_dotfiles

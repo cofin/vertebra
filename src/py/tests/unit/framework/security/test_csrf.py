@@ -51,7 +51,7 @@ def _csrf_headers(middleware: CsrfMiddleware, templates: list[tuple[str, str]]) 
     values = {
         "token": middleware.generate_token(),
         "other": middleware.generate_token(),
-        "foreign": CsrfMiddleware(CsrfConfig(secret="another-secret")).generate_token(),
+        "foreign": CsrfMiddleware(CsrfConfig(secret="another-csrf-secret-key-32-bytes!")).generate_token(),
     }
     return [(name, template.format(**values)) for name, template in templates]
 
@@ -165,7 +165,7 @@ def test_csrf_middleware_verify_request_refuses_tokens_it_did_not_issue(header_t
 
 def test_csrf_middleware_case_insensitive_header_and_binding() -> None:
     """CsrfMiddleware matches headers case-insensitively and enforces optional session/principal binding."""
-    csrf = CsrfMiddleware(CsrfConfig(secret="super-secret-csrf-key"))
+    csrf = CsrfMiddleware(CsrfConfig(secret="super-secret-csrf-key-at-least-32-bytes"))
     bound_token = csrf.generate_token(binding="session-42")
     assert csrf.verify_request("POST", {"X-Csrf-Token": bound_token}, {"vtb_csrf": bound_token}, binding="session-42")
     assert not csrf.verify_request(
@@ -389,7 +389,13 @@ def test_csrf_config_rejects_non_bool_bind_session(bad_bind_session: Any) -> Non
 
 def test_csrf_config_repr_and_cookie_header_include_ttl_and_bind_session() -> None:
     """``CsrfConfig.__repr__`` includes ``ttl_seconds``/``bind_session`` and ``build_cookie_header`` emits ``Max-Age``."""
-    unbounded_cfg = CsrfConfig(secret=CSRF_SECRET)
+    default_cfg = CsrfConfig(secret=CSRF_SECRET)
+    assert default_cfg.ttl_seconds == 3600.0
+    default_mw = CsrfMiddleware(default_cfg)
+    assert "Max-Age=3600" in default_mw.build_cookie_header(default_mw.generate_token())
+    assert "ttl_seconds=3600.0" in repr(default_cfg)
+
+    unbounded_cfg = CsrfConfig(secret=CSRF_SECRET, ttl_seconds=None)
     unbounded_mw = CsrfMiddleware(unbounded_cfg)
     unbounded_hdr = unbounded_mw.build_cookie_header(unbounded_mw.generate_token())
     assert "Max-Age=" not in unbounded_hdr
@@ -461,7 +467,7 @@ def test_csrf_middleware_rejects_tampered_timestamp_and_legacy_tokens_when_ttl_e
     legacy_token = f"legacy-nonce.{legacy_sig}"
     assert csrf_ttl.verify_tokens(legacy_token, legacy_token) is False
 
-    csrf_no_ttl = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET), clock=lambda: 1000.0)
+    csrf_no_ttl = CsrfMiddleware(CsrfConfig(secret=CSRF_SECRET, ttl_seconds=None), clock=lambda: 1000.0)
     assert csrf_no_ttl.verify_tokens(legacy_token, legacy_token) is True
 
 
@@ -559,11 +565,17 @@ async def test_security_plugin_end_to_end_session_bound_ttl_csrf() -> None:
         route_handlers=[login, issue_csrf, transfer],
         plugins=[
             StoresPlugin({"sessions": kv_store}),
-            SessionPlugin(ServerSideSessionConfig(secret="test-token-placeholder", store="sessions", secure=False)),
+            SessionPlugin(
+                ServerSideSessionConfig(
+                    secret="session-secret-key-at-least-32-bytes",
+                    store="sessions",
+                    secure=False,
+                )
+            ),
             SecurityPlugin(
                 SecurityConfig(
                     csrf=CsrfConfig(
-                        secret="test-token-placeholder",
+                        secret="csrf-secret-key-at-least-32-bytes-ok",
                         secure=False,
                         allow_insecure=True,
                         ttl_seconds=60.0,

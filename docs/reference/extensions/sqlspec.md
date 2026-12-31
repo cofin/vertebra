@@ -9,6 +9,13 @@
       summary: false
       show_bases: false
 
+::: vertebra.extensions.sqlspec.native.SQLSpecBindingOptions
+    options:
+      heading_level: 4
+      members: false
+      summary: false
+      show_bases: false
+
 ::: vertebra.extensions.sqlspec.plugin.create_sqlspec_plugin
     options:
       heading_level: 4
@@ -29,7 +36,7 @@
       summary: false
       show_bases: false
 
-::: vertebra.extensions.sqlspec.storage.ObjectStoreBackend
+::: vertebra.extensions.sqlspec.storage.SQLSpecObjectStoreBackend
     options:
       heading_level: 4
       members: false

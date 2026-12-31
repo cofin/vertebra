@@ -17,8 +17,8 @@ from vertebra.di import (
     DIContext,
     DIRegistry,
     Provider,
-    coerce_dependencies,
 )
+from vertebra.di.registry import coerce_dependencies
 from vertebra.framework.config import AppConfig, CrossOriginIsolationMode, CrossOriginIsolationPolicy
 from vertebra.framework.exceptions import NoRouteMatchFoundException
 from vertebra.framework.params import LayerParameters, coerce_layer_parameters
@@ -312,7 +312,9 @@ class Vertebra:
     ) -> None:
         """Initialize a Vertebra application via the mutable AppConfig and plugin pipeline."""
         initial_parameters = list(coerce_layer_parameters(parameters))
-        initial_opt = merge_layer_auth_opt(opt, auth, layer="Vertebra")
+        initial_opt = dict(opt) if opt else {}
+        if auth is not None and "auth" in initial_opt:
+            merge_layer_auth_opt(initial_opt, auth, layer="Vertebra")
         app_config = AppConfig(
             route_handlers=list(route_handlers),
             dependencies=coerce_dependencies(dependencies),
@@ -320,7 +322,9 @@ class Vertebra:
             di_check_graph_divergence=di_check_graph_divergence,
             di_check_graph_divergence_ignore=list(di_check_graph_divergence_ignore),
             guards=list(guards) if guards else [],
+            auth=auth,
             middleware=list(middleware) if middleware else [],
+            websocket_middleware=list(websocket_middleware),
             cors_config=cors_config,
             compression_config=compression_config,
             proxy_headers_config=proxy_headers_config,
@@ -447,11 +451,11 @@ class Vertebra:
         self._after_exception: tuple[Callable[..., Any], ...] = tuple(app_config.after_exception)
         self._before_send: tuple[Callable[..., Any], ...] = tuple(app_config.before_send)
         self._type_encoders: dict[Any, Callable[[Any], Any]] = dict(app_config.type_encoders)
-        self._opt: dict[str, Any] = dict(app_config.opt)
+        self._opt: dict[str, Any] = merge_layer_auth_opt(app_config.opt, app_config.auth, layer="Vertebra")
         self._parameters: LayerParameters = coerce_layer_parameters(app_config.parameters)
         self._tags: tuple[str, ...] = tuple(app_config.tags)
         self._static_mounts: tuple[StaticMountOffloadSpec, ...] = tuple(app_config.static_mounts)
-        self._websocket_middleware: tuple[Any, ...] = tuple(websocket_middleware)
+        self._websocket_middleware: tuple[Any, ...] = tuple(app_config.websocket_middleware)
 
         self._procedure_router = ProcedureRouter(
             guards=self._guards,
@@ -1004,7 +1008,7 @@ class Vertebra:
             prefix: URL path prefix where the sub-application is mounted.
             sub_app: Live sub-application object or a ``module:attr`` / ``module:factory()``
                 import specification string.
-            protocol: Gateway protocol (``"auto"``, ``"asgi"``, ``"wsgi"``, or ``"rsgi"``).
+            protocol: Gateway protocol (``"auto"``, ``"asgi"``, ``"wsgi"``, ``"rsgi"``, or ``"rsgi-sync"``).
             lazy: When ``True`` (default) and ``sub_app`` is an import string, defer
                 importing until worker startup. When ``False``, resolve immediately.
             include_in_schema: Whether mounted routes are merged into the parent OpenAPI schema.

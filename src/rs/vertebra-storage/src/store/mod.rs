@@ -9,7 +9,7 @@ mod multipart;
 use thiserror::Error;
 
 pub use config::{BackendConfig, HttpTimeoutConfig, PutConditionalOptions, StoredObjectMeta};
-pub(crate) use config::{select_http_client, validate_tls_profile_endpoint};
+pub(crate) use config::{redact_url_for_error, select_http_client, validate_tls_profile_endpoint};
 pub(crate) use digest::validate_expected_hex;
 pub use engine::{ObjectStoreEngine, block_on_storage, runtime_handle};
 pub(crate) use multipart::MultipartCondition;

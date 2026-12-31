@@ -534,7 +534,7 @@ fn describe_frame<'py>(
     Ok(out)
 }
 
-/// Take the frames recorded since `_sse_capture`, decoded into dictionaries.
+/// Take the frames recorded since `sse_capture`, decoded into dictionaries.
 #[pyfunction]
 #[pyo3(name = "sse_captured")]
 pub fn sse_captured(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
@@ -571,8 +571,13 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sse_hub_ready, m)?)?;
     m.add_function(wrap_pyfunction!(sse_drain_detached, m)?)?;
     m.add_function(wrap_pyfunction!(submit_topic_subscription, m)?)?;
+    m.add_function(wrap_pyfunction!(sse_push_detached, m)?)?;
+    Ok(())
+}
+
+/// Register internal SSE capture helpers on the `_testing` submodule.
+pub fn register_testing(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sse_capture, m)?)?;
     m.add_function(wrap_pyfunction!(sse_captured, m)?)?;
-    m.add_function(wrap_pyfunction!(sse_push_detached, m)?)?;
     Ok(())
 }

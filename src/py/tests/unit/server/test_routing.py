@@ -611,6 +611,7 @@ def test_cors_preflight_validates_requested_headers_and_static_follow_symlinks()
         openapi=None,
     )
     assert plan.to_server_config()["static_mounts"][0]["follow_symlinks"] is True
+    assert plan.to_server_config()["static_mounts"][0]["allow_dotfiles"] is False
 
 
 def test_fastpath_core_delete_body_quart_exclusion_converters_and_http_exception() -> None:

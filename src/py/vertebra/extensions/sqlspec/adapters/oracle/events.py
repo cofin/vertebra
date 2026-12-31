@@ -23,7 +23,6 @@ from sqlspec.extensions.events import (
 
 from vertebra.db.adapters.oracle.notify import AsyncOracleNotificationSource, SyncOracleNotificationSource
 from vertebra.extensions.sqlspec.adapters.oracle.core import (
-    escape_oracle_literal,
     is_oracle_table_missing,
     oracle_ensure_utc,
     oracle_identifier,
@@ -37,6 +36,7 @@ from vertebra.extensions.sqlspec.adapters.oracle.core import (
     oracle_table_ref,
     validate_oracle_table_name,
 )
+from vertebra.extensions.sqlspec.driver.helpers import escape_sql_literal
 from vertebra.extensions.sqlspec.events import (
     AdapterEventQueueStore,
     AsyncNotifyPumpMixin,
@@ -182,7 +182,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
 
     @staticmethod
     def _plsql_ignore_condition(stmt: str, cond: str) -> str:
-        escaped = escape_oracle_literal(stmt)
+        escaped = escape_sql_literal(stmt)
         return (
             f"BEGIN\n    EXECUTE IMMEDIATE '{escaped}';\nEXCEPTION WHEN OTHERS THEN IF {cond} THEN RAISE; END IF;\nEND;"
         )
@@ -232,8 +232,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
             if resolved and version is not None and version.major < _ORACLE_JSON_QUEUE_MIN_MAJOR:
                 msg = (
                     f"Oracle events backend '{backend_name}' requires Oracle 21c or newer for JSON payload queues "
-                    f"(detected major version {version.major}); upgrade to Oracle 21c+ or use "
-                    'migration_mode="versioned".'
+                    f"(detected major version {version.major}); upgrade to Oracle 21c+ or set manage_schema=False."
                 )
                 raise MigrationError(msg)
 
@@ -259,7 +258,7 @@ class OracleEventQueueStore(AdapterEventQueueStore["OracleSyncConfig | OracleAsy
         if has_placeholder and not channels:
             msg = (
                 "Oracle events aq_queue template contains '{channel}', which requires non-empty 'aq_channels' "
-                'during reconcile; configure aq_channels or use migration_mode="versioned".'
+                "during reconcile; configure aq_channels or set manage_schema=False."
             )
             raise MigrationError(msg)
         if channels and not has_placeholder:

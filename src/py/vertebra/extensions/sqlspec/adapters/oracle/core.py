@@ -30,7 +30,7 @@ from sqlspec.exceptions import (
 )
 
 from vertebra.db.adapters.oracle.core import OracleCore
-from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, escape_sql_literal, map_native_database_exception
+from vertebra.extensions.sqlspec.driver.helpers import ensure_utc, map_native_database_exception
 from vertebra.extensions.sqlspec.statement import coerce_declared_json, native_statement_config
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
@@ -50,7 +50,6 @@ __all__ = (
     "build_oracle_checkout_operations",
     "build_oracle_release_operations",
     "build_oracle_statement_config",
-    "escape_oracle_literal",
     "extract_duality_view_etag",
     "inject_duality_view_etag",
     "is_oracle_table_missing",
@@ -159,9 +158,6 @@ def oracle_index_name(prefix: str, table_name: str, suffix: str) -> str:
     bare = parts[-1].lower().replace(".", "_")
     clean = _ORACLE_INDEX_SANITIZE_RE.sub("_", f"{prefix}_{bare}_{suffix}")
     return clean[:30]
-
-
-escape_oracle_literal = escape_sql_literal
 
 
 def build_oracle_statement_config(statement_config: StatementConfig | None = None) -> StatementConfig:

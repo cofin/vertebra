@@ -553,26 +553,30 @@ fn with_py_header_bytes<R>(
 }
 
 #[inline]
+#[must_use]
 fn push_compact_pair_smallvec(
     buf: &mut SmallVec<[u8; 1024]>,
     name: &[u8],
     value: &[u8],
     lowercase_name: bool,
-) {
-    let name_len = name.len().min(u8::MAX as usize);
-    let value_len = value.len().min(u16::MAX as usize);
-    buf.push(name_len as u8);
-    if lowercase_name && name[..name_len].iter().any(u8::is_ascii_uppercase) {
+) -> bool {
+    let (Ok(name_len), Ok(value_len)) = (u8::try_from(name.len()), u16::try_from(value.len()))
+    else {
+        return false;
+    };
+    buf.push(name_len);
+    if lowercase_name && name.iter().any(u8::is_ascii_uppercase) {
         let mut stack = [0u8; 255];
-        for (dst, &src) in stack[..name_len].iter_mut().zip(name[..name_len].iter()) {
+        for (dst, &src) in stack[..name.len()].iter_mut().zip(name.iter()) {
             *dst = src.to_ascii_lowercase();
         }
-        buf.extend_from_slice(&stack[..name_len]);
+        buf.extend_from_slice(&stack[..name.len()]);
     } else {
-        buf.extend_from_slice(&name[..name_len]);
+        buf.extend_from_slice(name);
     }
-    buf.extend_from_slice(&(value_len as u16).to_le_bytes());
-    buf.extend_from_slice(&value[..value_len]);
+    buf.extend_from_slice(&value_len.to_le_bytes());
+    buf.extend_from_slice(value);
+    true
 }
 
 #[inline]
@@ -591,7 +595,11 @@ fn encode_py_header_entry_into(
         let v_obj = t.get_borrowed_item(1)?;
         return with_py_header_bytes(&k_obj, |kb| {
             with_py_header_bytes(&v_obj, |vb| {
-                push_compact_pair_smallvec(out, kb, vb, lowercase_names);
+                if !push_compact_pair_smallvec(out, kb, vb, lowercase_names) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "header exceeds compact wire limits",
+                    ));
+                }
                 Ok(())
             })
         });
@@ -606,7 +614,11 @@ fn encode_py_header_entry_into(
         let v_obj = l.get_item(1)?;
         return with_py_header_bytes(&k_obj, |kb| {
             with_py_header_bytes(&v_obj, |vb| {
-                push_compact_pair_smallvec(out, kb, vb, lowercase_names);
+                if !push_compact_pair_smallvec(out, kb, vb, lowercase_names) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "header exceeds compact wire limits",
+                    ));
+                }
                 Ok(())
             })
         });
@@ -657,7 +669,11 @@ pub(crate) fn encode_py_headers_compact_smallvec(
             for (k, v) in dict.iter() {
                 with_py_header_bytes(&k, |kb| {
                     with_py_header_bytes(&v, |vb| {
-                        push_compact_pair_smallvec(&mut out, kb, vb, lowercase_names);
+                        if !push_compact_pair_smallvec(&mut out, kb, vb, lowercase_names) {
+                            return Err(pyo3::exceptions::PyValueError::new_err(
+                                "header exceeds compact wire limits",
+                            ));
+                        }
                         Ok(())
                     })
                 })?;

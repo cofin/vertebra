@@ -17,18 +17,18 @@ from vertebra.agent.mcp import (
     mcp_tool,
     render_webmcp_manifest_json,
 )
-from vertebra.build import (
-    AssetManifest,
-    escape_html_json,
-    is_fingerprinted_asset,
-    is_protected_build_metadata_path,
-)
+from vertebra.build import AssetManifest
 from vertebra.extensions.litestar.openapi import build_docs_route_handlers
 from vertebra.extensions.litestar.vite import (
     StaticAfterRequestHook,
     StaticBeforeRequestHook,
 )
 from vertebra.framework import Vertebra
+from vertebra.framework.frontend.assets import (
+    escape_html_json,
+    is_fingerprinted_asset,
+    is_protected_build_metadata_path,
+)
 from vertebra.framework.frontend.inertia import AsyncInertiaMiddleware, InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.frontend.ssr import SSRRenderTimeoutError, SyncEmbeddedSSRClient, render_page_shell
 from vertebra.framework.openapi import (

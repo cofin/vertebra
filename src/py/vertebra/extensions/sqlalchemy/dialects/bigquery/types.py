@@ -16,8 +16,6 @@ from vertebra.extensions.sqlalchemy.dialects.base import (
     GoogleSQLJSONPathType,
     GoogleSQLJSONStrIndexType,
     GoogleSQLString,
-    build_googlesql_json_path,
-    format_googlesql_json_path,
     quote_googlesql_string_literal,
     split_top_level_commas,
 )
@@ -38,15 +36,8 @@ __all__ = (
     "BigQueryStruct",
     "BigQueryTime",
     "BigQueryTimestamp",
-    "build_json_path",
-    "format_json_path",
-    "quote_bq_string_literal",
     "resolve_bigquery_type",
 )
-
-quote_bq_string_literal = quote_googlesql_string_literal
-build_json_path = build_googlesql_json_path
-format_json_path = format_googlesql_json_path
 
 
 class BigQueryString(GoogleSQLString):
@@ -67,7 +58,7 @@ class BigQueryDateTime(sqltypes.DateTime):
     def literal_processor(self, dialect: Dialect) -> Any:
         """Return a literal processor rendering ``DATETIME '...'`` literals."""
         _ = dialect
-        return lambda value: f"DATETIME {quote_bq_string_literal(str(value))}"
+        return lambda value: f"DATETIME {quote_googlesql_string_literal(str(value))}"
 
 
 class BigQueryTime(sqltypes.Time):
@@ -76,7 +67,7 @@ class BigQueryTime(sqltypes.Time):
     def literal_processor(self, dialect: Dialect) -> Any:
         """Return a literal processor rendering ``TIME '...'`` literals."""
         _ = dialect
-        return lambda value: f"TIME {quote_bq_string_literal(str(value))}"
+        return lambda value: f"TIME {quote_googlesql_string_literal(str(value))}"
 
 
 class BigQueryTimestamp(sqltypes.TIMESTAMP):
@@ -85,7 +76,7 @@ class BigQueryTimestamp(sqltypes.TIMESTAMP):
     def literal_processor(self, dialect: Dialect) -> Any:
         """Return a literal processor rendering ``TIMESTAMP '...'`` literals."""
         _ = dialect
-        return lambda value: f"TIMESTAMP {quote_bq_string_literal(str(value))}"
+        return lambda value: f"TIMESTAMP {quote_googlesql_string_literal(str(value))}"
 
 
 class BigQueryArray(GoogleSQLArray):

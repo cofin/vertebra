@@ -7,14 +7,8 @@ Vertebra includes scoped dependency injection, native HTTP middleware with ingre
 Register dependencies on an app, router, controller, route, or procedure using `Provider` or the `@provide` decorator. The dependency injection module lives in `vertebra.di` inside `vertebra-core`, so you can also use `Provider`, `DIRegistry`, and `DIContext` in scripts and workers without `vertebra-server`. Providers can be plain functions, classes, or sync and async generators. Pass `sync_to_thread=True` or `sync_to_thread=False` explicitly on non-class synchronous callables, and omit it on classes, async functions, and generators. Declare injected handler parameters explicitly with `NamedDependency[T]` (matched by parameter name) or `TypeDependency[T]` (matched by type annotation):
 
 ```python
-from vertebra import (
-    NamedDependency,
-    Provider,
-    TypeDependency,
-    Vertebra,
-    get,
-    provide,
-)
+from vertebra import NamedDependency, Provider, Vertebra, get, provide
+from vertebra.di import TypeDependency
 
 
 class ServiceSettings:
@@ -77,17 +71,15 @@ Configure built-in HTTP policies directly on `Vertebra(...)`:
 When serving under `vtb run`, `vertebra-http` executes CORS, compression, proxy-header parsing, host validation, and access logging off the GIL. Under `SyncTestClient` or custom Python sinks, the matching Python middleware runs automatically with identical semantics.
 
 ```python
-from vertebra import (
+from vertebra import Request, Response, Vertebra, get
+from vertebra.framework.middleware import (
     AllowedHostsConfig,
     CORSConfig,
     CompressionConfig,
     NextHandler,
     ProxyHeadersConfig,
-    RequestLoggingConfig,
-    Vertebra,
-    get,
 )
-from vertebra._vertebra import Request, Response
+from vertebra.telemetry.logger import RequestLoggingConfig
 
 
 async def timing_header(request: Request, call_next: NextHandler) -> Response:
@@ -131,14 +123,9 @@ Register `SessionPlugin(ServerSideSessionConfig(...))` alongside `StoresPlugin` 
 ```python
 import os
 
-from vertebra import (
-    ServerSideSessionConfig,
-    Session,
-    SessionPlugin,
-    TypeDependency,
-    Vertebra,
-    post,
-)
+from vertebra.framework.sessions import ServerSideSessionConfig, Session, SessionPlugin
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, post
 from vertebra.framework.stores import MemoryStore, StoresPlugin
 
 
@@ -174,7 +161,7 @@ policy-driven CSRF protection, hardened browser security headers with
 per-request CSP nonces, token-bucket or shared-store rate limiting, and
 request-scoped `Principal`, `CurrentUser[T]`, `AuthorizationSnapshot`, and
 `SecurityContext` injection. See the
-[guarded inventory example](../examples/index.md#controllers-routers-guards)
+[guarded inventory example](../examples/index.md#controllers-routers-and-guards)
 for a custom bearer-token provider, and
 [Identity, Local Accounts, Passkeys & OAuth](native-webview-identity/index.md) for
 first-party auth sessions, local accounts, MFA, API keys, passkeys, OAuth
@@ -207,7 +194,8 @@ import os
 
 import msgspec
 
-from vertebra import TypeDependency, Vertebra, get, post
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, get, post
 from vertebra.framework.security import (
     AuthorizationSnapshot,
     CsrfConfig,
@@ -432,7 +420,8 @@ app = Vertebra(
 import os
 from datetime import timedelta
 
-from vertebra import TypeDependency, Vertebra, post
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, post
 from vertebra.framework.security import (
     AssuranceTrait,
     JWTAuthGuard,
@@ -576,7 +565,8 @@ deduplicates plugins by identity, exposes protocol buckets (`init`, `cli`,
 lookup by class or name (`plugin_cls in app.plugins`, `app.plugins.get(cls)`).
 
 ```python
-from vertebra import AppConfig, InitPlugin, Vertebra, get
+from vertebra import AppConfig, Vertebra, get
+from vertebra.framework.plugins import InitPlugin
 
 
 class MetricsPlugin(InitPlugin):
@@ -601,7 +591,7 @@ Pass built-in plugins directly to `Vertebra(plugins=[...])`:
 | Plugin | Import Path | Responsibility |
 | --- | --- | --- |
 | `OpenAPIPlugin` | `vertebra.framework.openapi` | Mounts OpenAPI 3.1 schema and Scalar, Swagger, Redoc, Elements, or RapiDoc portals. |
-| `AsyncAPIPlugin` | `vertebra.framework.asyncapi` | Registers AsyncAPI 3.0 schema builder and documentation endpoints. |
+| `AsyncAPIPlugin` | `vertebra.framework.asyncapi` | Registers AsyncAPI 3.1 schema builder and documentation endpoints. |
 | `ProblemDetailsPlugin` | `vertebra.framework.problem_details` | Emits RFC 9457 `application/problem+json` error responses. |
 | `AutowirePlugin` | `vertebra.framework.autowire` | Discovers controllers, routers, and services across domain packages. |
 | `SecurityPlugin` | `vertebra.framework.security` | Wires layered auth policies, JWT/JWKS/IAP/session mechanisms, DI-in-Guards, CSRF, headers/CSP nonces, revocation, rate limits, and `vtb routes --security`. |

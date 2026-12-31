@@ -2599,3 +2599,432 @@ async fn realtime_and_asgi_ws_return_429_when_circuit_is_open() {
     assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(bp.snapshot().circuit_state, CircuitState::Open);
 }
+
+#[tokio::test]
+async fn repeated_slash_path_normalization_enforces_ingress_policies_and_mcp_boundaries() {
+    use crate::compression::{CompressionBackend, CompressionOffloadConfig};
+    use crate::config::AllowedHostsOffloadConfig;
+    use crate::jwks::JwksConfig;
+    use crate::tls::{IpCidr, TrustedProxyConfig};
+
+    // 1. AllowedHosts exclude_paths, JWKS protected_prefixes, and static mount exclusions
+    // must match collapsed repeated-slash paths consistently with the router.
+    let mut table = RouteTable::new();
+    table.insert("GET", "/healthz");
+    table.insert("GET", "/api/secret");
+    table.insert("POST", "/mcp");
+    table.insert("POST", "/mcp-other");
+
+    let (dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    let (collector_tx, mut collector_rx) = mpsc::channel(16);
+    let state = Arc::new(ServerState::new(
+        Arc::new(Router::from_table(table).unwrap()),
+        Arc::new(dispatcher),
+        Arc::new(ServerConfig {
+            allowed_hosts: Some(AllowedHostsOffloadConfig {
+                allowed_hosts: vec!["good.example".to_string()],
+                exclude_paths: vec!["/healthz".to_string()],
+                www_redirect: false,
+                redirect_domains: Vec::new(),
+            }),
+            jwks: Some(JwksConfig {
+                static_jwks_json: Some(
+                    r#"{"keys":[{"kty":"oct","k":"c2VjcmV0LWtleS1mb3ItdGVzdC1vbmx5LTAxMjM0NTY3ODk","alg":"HS256","use":"sig","kid":"k1"}]}"#
+                        .to_string(),
+                ),
+                algorithms: vec!["HS256".to_string()],
+                protected_prefixes: vec!["/api".to_string()],
+                required: true,
+                ..JwksConfig::default()
+            }),
+            zpages: ZPagesConfig {
+                enabled: true,
+                bearer_token: None,
+            },
+            trusted_proxies: TrustedProxyConfig {
+                trusted_cidrs: vec![IpCidr::parse("10.0.0.0/8").unwrap()],
+            },
+            ..ServerConfig::default()
+        }),
+        vec![collector_tx],
+    ));
+
+    // `//api/secret` must NOT bypass JWKS verification.
+    let jwks_bypass = handle_buffered(
+        Request::get("//api/secret")
+            .header(header::HOST, "good.example")
+            .body(Bytes::new())
+            .unwrap(),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(jwks_bypass.status(), StatusCode::UNAUTHORIZED);
+
+    // `//taskz` with `X-Real-IP` must be denied even on loopback bind when unauthenticated.
+    let zpages_x_real_ip = handle_buffered_with_peer(
+        Request::get("//taskz")
+            .header(header::HOST, "good.example")
+            .header("x-real-ip", "203.0.113.42")
+            .body(Bytes::new())
+            .unwrap(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 5555)),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(zpages_x_real_ip.status(), StatusCode::UNAUTHORIZED);
+
+    // `X-Forwarded-For` from untrusted peer gets stripped before zpages runs, yet pre-strip
+    // `had_forwarded_header` still blocks unauthenticated loopback access.
+    let zpages_stripped_xff = handle_buffered_with_peer(
+        Request::get("/taskz")
+            .header(header::HOST, "good.example")
+            .header("x-forwarded-for", "203.0.113.7")
+            .body(Bytes::new())
+            .unwrap(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 5556)),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(zpages_stripped_xff.status(), StatusCode::UNAUTHORIZED);
+
+    // Conflicting duplicate Content-Type returns 400 Bad Request before routing.
+    let bad_ct = handle_buffered(
+        Request::post("/mcp")
+            .header(header::HOST, "good.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=abc")
+            .body(Bytes::from_static(b"{}"))
+            .unwrap(),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::BAD_REQUEST);
+
+    // Conflicting duplicate Content-Encoding returns 415 Unsupported Media Type.
+    let bad_ce = handle_buffered(
+        Request::post("/mcp")
+            .header(header::HOST, "good.example")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .header(header::CONTENT_ENCODING, "br")
+            .body(Bytes::from_static(b"data"))
+            .unwrap(),
+        Arc::clone(&state),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_ce.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // `/mcp-other` must NOT match `/mcp` segment boundary, while `//mcp` MUST.
+    let mcp_other_task = tokio::spawn(handle_buffered(
+        Request::post("/mcp-other")
+            .header(header::HOST, "good.example")
+            .header("x-mcp-method", "spoofed")
+            .body(Bytes::from_static(
+                br#"{"method":"tools/call","params":{"name":"search"}}"#,
+            ))
+            .unwrap(),
+        Arc::clone(&state),
+    ));
+    let pending_other = collector_rx.recv().await.expect("routed /mcp-other");
+    let other_hdrs: Vec<(String, String)> = iter_raw_headers(&pending_other.headers_mp)
+        .map(|(k, v)| {
+            (
+                String::from_utf8_lossy(k).into_owned(),
+                String::from_utf8_lossy(v).into_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        other_hdrs
+            .iter()
+            .any(|(k, v)| k == "x-mcp-method" && v == "spoofed"),
+        "/mcp-other should not be treated as /mcp"
+    );
+    pending_other
+        .reply
+        .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+        .unwrap();
+    let _ = mcp_other_task.await.unwrap().unwrap();
+
+    let mcp_norm_task = tokio::spawn(handle_buffered(
+        Request::post("//mcp")
+            .header(header::HOST, "good.example")
+            .header("x-mcp-method", "spoofed")
+            .body(Bytes::from_static(
+                br#"{"method":"tools/call","params":{"name":"search"}}"#,
+            ))
+            .unwrap(),
+        Arc::clone(&state),
+    ));
+    let pending_mcp = collector_rx.recv().await.expect("routed //mcp");
+    let mcp_hdrs: Vec<(String, String)> = iter_raw_headers(&pending_mcp.headers_mp)
+        .map(|(k, v)| {
+            (
+                String::from_utf8_lossy(k).into_owned(),
+                String::from_utf8_lossy(v).into_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        mcp_hdrs
+            .iter()
+            .any(|(k, v)| k == "x-mcp-method" && v == "tools/call")
+    );
+    assert!(
+        mcp_hdrs
+            .iter()
+            .any(|(k, v)| k == "x-mcp-name" && v == "search")
+    );
+    pending_mcp
+        .reply
+        .send(PendingResponse::unary(200, Bytes::new(), Bytes::new()))
+        .unwrap();
+    let _ = mcp_norm_task.await.unwrap().unwrap();
+
+    // Compression exclusion normalizes repeated and trailing slashes.
+    let comp = CompressionOffloadConfig {
+        backend: CompressionBackend::Gzip,
+        minimum_size: 16,
+        excluded_paths: vec!["/raw".to_string()],
+        exclude_patterns: vec!["/metrics/".to_string()],
+        ..CompressionOffloadConfig::default()
+    };
+    assert!(comp.is_path_excluded("//raw/"));
+    assert!(comp.is_path_excluded("//metrics"));
+    assert!(comp.is_path_excluded("//metrics/cpu"));
+    assert!(!comp.is_path_excluded("/metrics-other"));
+
+    // Streaming MCP observability parser handles objects, non-strings, arrays, and bad JSON.
+    let valid_mcp = extract_mcp_observability_headers(
+        br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"lookup","nested":[1,{"a":true}]}}"#,
+    )
+    .expect("valid json");
+    assert_eq!(valid_mcp.mcp_method.as_deref(), Some("tools/call"));
+    assert_eq!(valid_mcp.mcp_name.as_deref(), Some("lookup"));
+
+    let non_string_mcp =
+        extract_mcp_observability_headers(br#"{"method":123,"params":[1,2,3]}"#).unwrap();
+    assert_eq!(non_string_mcp, McpObservabilityHeaders::default());
+    assert_eq!(
+        extract_mcp_observability_headers(br#"[1,2]"#),
+        Some(McpObservabilityHeaders::default())
+    );
+    assert_eq!(extract_mcp_observability_headers(b"{invalid"), None);
+}
+
+#[tokio::test]
+async fn cross_origin_isolation_applies_on_repeated_slash_frontend_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("index.html"), "<html>Frontend</html>").unwrap();
+    std::fs::write(
+        directory.path().join("worker.js"),
+        "self.onmessage = () => {};",
+    )
+    .unwrap();
+
+    // Both frontend_assets fallback and static_mounts must apply COOP/COEP/CORP on `//site/...`.
+    let fallback_state = isolation_state(
+        ServerConfig {
+            frontend_asset_dir: Some(directory.path().to_string_lossy().into_owned()),
+            cross_origin_isolation: CrossOriginIsolationPolicy {
+                mode: CrossOriginIsolationMode::RequireCorp,
+                frontend_prefix: "/site".into(),
+                worker_paths: vec!["/site/worker.js".into()],
+                shared_asset_prefixes: Vec::new(),
+            },
+            ..ServerConfig::default()
+        },
+        &[],
+    );
+    let mount_state = isolation_state(
+        ServerConfig {
+            cross_origin_isolation: CrossOriginIsolationPolicy {
+                mode: CrossOriginIsolationMode::RequireCorp,
+                frontend_prefix: "/site".into(),
+                worker_paths: vec!["/site/worker.js".into()],
+                shared_asset_prefixes: Vec::new(),
+            },
+            static_mounts: vec![StaticMountConfig {
+                path_prefix: "/site".into(),
+                directories: vec![directory.path().to_string_lossy().into_owned()],
+                html_mode: true,
+                ..StaticMountConfig::default()
+            }],
+            ..ServerConfig::default()
+        },
+        &[],
+    );
+
+    for state in [&fallback_state, &mount_state] {
+        let doc_req = Request::get("//site/index.html")
+            .header(header::ACCEPT, "text/html")
+            .body(Bytes::new())
+            .unwrap();
+        let doc_resp = handle_buffered(doc_req, Arc::clone(state)).await.unwrap();
+        assert_eq!(doc_resp.status(), StatusCode::OK);
+        assert_eq!(
+            doc_resp.headers()["cross-origin-opener-policy"],
+            "same-origin"
+        );
+        assert_eq!(
+            doc_resp.headers()["cross-origin-embedder-policy"],
+            "require-corp"
+        );
+        assert_eq!(
+            doc_resp.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
+
+        let worker_req = Request::get("//site//worker.js")
+            .header("sec-fetch-dest", "empty")
+            .body(Bytes::new())
+            .unwrap();
+        let worker_resp = handle_buffered(worker_req, Arc::clone(state))
+            .await
+            .unwrap();
+        assert_eq!(worker_resp.status(), StatusCode::OK);
+        assert_eq!(
+            worker_resp.headers()["cross-origin-embedder-policy"],
+            "require-corp"
+        );
+        assert_eq!(
+            worker_resp.headers()["cross-origin-resource-policy"],
+            "same-origin"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_upgrade_handlers_normalize_slashes_for_backpressure_priority_routes() {
+    use crate::asgi_ws::handle_asgi_websocket_upgrade;
+    use crate::config::RealtimeMountConfig;
+    use crate::realtime::{GrantStore, LocalGrantTable, RealtimeIngress, handle_realtime_upgrade};
+
+    let mut table = RouteTable::new();
+    table.insert("GET", "/ws/priority");
+    let router = Router::from_table(table).unwrap();
+    let (mut dispatcher, _batch_rx) = Dispatcher::new_direct(16);
+    dispatcher = dispatcher.with_backpressure(BackpressureConfig {
+        max_in_flight: 1,
+        max_queue_depth: 0,
+        priority_routes: vec![
+            "/rt/priority".to_owned(),
+            "/ws/priority".to_owned(),
+            "/__vertebra/ws/priority".to_owned(),
+        ],
+        ..BackpressureConfig::default()
+    });
+    let rt_cfg = RealtimeMountConfig {
+        path_prefix: "/rt".to_owned(),
+        socket_credentials: true,
+        allow_insecure_loopback: true,
+        ..RealtimeMountConfig::default()
+    };
+    let realtime = Arc::new(RealtimeIngress::new(
+        std::slice::from_ref(&rt_cfg),
+        Arc::new(GrantStore::Local(LocalGrantTable::new(8))),
+    ));
+    let cfg = ServerConfig {
+        enable_public_realtime: true,
+        realtime_mounts: vec![rt_cfg],
+        ..ServerConfig::default()
+    };
+    let (collector_tx, _collector_rx) = mpsc::channel(4);
+    let state = Arc::new(
+        ServerState::new(
+            Arc::new(router),
+            Arc::new(dispatcher),
+            Arc::new(cfg),
+            vec![collector_tx],
+        )
+        .with_realtime(realtime),
+    );
+    let bp = state
+        .dispatcher
+        .backpressure()
+        .expect("backpressure configured");
+    let _held = bp.try_acquire().await.expect("saturate single unary slot");
+    // Drop receiver so admitted dispatches fail with Unavailable (503) instead of waiting,
+    // while non-priority admission shedding hits Saturated immediately with Retry-After.
+    drop(_batch_rx);
+
+    let mut rt_req = Request::get("//rt//priority")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::AUTHORIZATION, "Bearer demo-token")
+        .body(Bytes::new())
+        .unwrap();
+    let rt_upgrade = hyper::upgrade::on(&mut rt_req);
+    let (rt_parts, _) = rt_req.into_parts();
+    let rt_mount = state
+        .realtime
+        .as_ref()
+        .and_then(|rt| rt.match_mount("/rt/priority"))
+        .expect("realtime mount matched")
+        .0;
+    let rt_resp = handle_realtime_upgrade(
+        &rt_parts,
+        Some(rt_upgrade),
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        false,
+        rt_mount,
+        "priority",
+        &state,
+    )
+    .await;
+    assert!(
+        rt_resp.headers().get(header::RETRY_AFTER).is_none(),
+        "collapsed //rt//priority must bypass backpressure shedding"
+    );
+
+    let mut asgi_req = Request::get("//ws//priority")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Bytes::new())
+        .unwrap();
+    let asgi_upgrade = hyper::upgrade::on(&mut asgi_req);
+    let (asgi_parts, _) = asgi_req.into_parts();
+    let asgi_resp = handle_asgi_websocket_upgrade(
+        &asgi_parts,
+        Some(asgi_upgrade),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+        false,
+        false,
+        &state,
+    )
+    .await;
+    assert!(
+        asgi_resp.headers().get(header::RETRY_AFTER).is_none(),
+        "collapsed //ws//priority must bypass backpressure shedding"
+    );
+
+    let mut pubsub_req = Request::get("//__vertebra//ws//priority")
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Bytes::new())
+        .unwrap();
+    let pubsub_upgrade = hyper::upgrade::on(&mut pubsub_req);
+    let (pubsub_parts, _) = pubsub_req.into_parts();
+    let ws_mount =
+        super::ws_upgrade::match_ws_mount("/__vertebra/ws/priority", &state).expect("ws mount");
+    let pubsub_resp = super::ws_upgrade::handle_ws_upgrade(
+        &pubsub_parts,
+        Some(pubsub_upgrade),
+        ws_mount,
+        false,
+        Some(bp),
+        &state,
+    )
+    .await;
+    assert_eq!(pubsub_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+}

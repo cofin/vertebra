@@ -1,7 +1,6 @@
 """Verify the test clients drive LiveState sockets through the in-process ingress transport."""
 
 import asyncio
-import hashlib
 import threading
 import time
 from collections.abc import Mapping
@@ -15,12 +14,12 @@ from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStatePlugin,
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
 from vertebra.framework.realtime.live import LiveState, LiveStateRoom, StateDeltaFrame, StateOpcode
 from vertebra.framework.security import Principal, SecurityContext
+from vertebra.framework.security.websocket import MemoryWebSocketConnectTokenStore
 from vertebra.testing import AsyncTestClient, SyncTestClient, WebSocketDenialError
 from vertebra.testing._ingress import SOCKET_QUEUE_DEPTH, IngressRealtimeHarness
 
@@ -54,7 +53,7 @@ async def _authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
     return RealtimeSession(Principal(subject="editor", tenant_id="team"), time.time() + 60)
 
 
-def _mount(policy: Policy, store: MemoryRealtimeTicketStore | None = None) -> LiveStateTicketMount:
+def _mount(policy: Policy, store: MemoryWebSocketConnectTokenStore | None = None) -> LiveStateTicketMount:
     return LiveStateTicketMount(
         audience="project",
         origins=WebViewOriginPolicy(browser_origins=(ORIGIN,)),
@@ -64,13 +63,15 @@ def _mount(policy: Policy, store: MemoryRealtimeTicketStore | None = None) -> Li
     )
 
 
-def _app(policy: Policy, store: MemoryRealtimeTicketStore | None = None) -> tuple[Vertebra, LiveStateTicketMount]:
+def _app(
+    policy: Policy, store: MemoryWebSocketConnectTokenStore | None = None
+) -> tuple[Vertebra, LiveStateTicketMount]:
     mount = _mount(policy, store)
     return Vertebra(plugins=[LiveStatePlugin(mount, prefix="/_live")]), mount
 
 
 def _offer(ticket: str) -> list[str]:
-    return [LIVE_STATE_PROTOCOL, f"vertebra.ticket.{ticket}"]
+    return [LIVE_STATE_PROTOCOL, ticket]
 
 
 def _sync_request() -> bytes:
@@ -222,17 +223,22 @@ async def test_async_recheck_requires_ingress_mode() -> None:
 
 def test_ingress_mode_leaves_mount_detached_after_exit() -> None:
     """After an ingress client exits, an ASGI client stores tickets in the mount's own store."""
-    store = MemoryRealtimeTicketStore()
-    app, _mount = _app(Policy(), store)
+    store = MemoryWebSocketConnectTokenStore()
+    app, mount = _app(Policy(), store)
     with SyncTestClient(app, base_url="https://testserver", realtime_transport="ingress") as client:
         _ticket(client)
+    assert store.pending_count == 0
     with SyncTestClient(app, base_url="https://testserver") as client:
         ticket = _ticket(client)
-    digest = hashlib.sha256(ticket.encode("ascii")).digest()
-    grant = asyncio.run(
-        store.consume(digest, audience="project", mount="/_live", origin=ORIGIN, topic="document", now=time.time())
+    assert store.pending_count == 1
+    result = asyncio.run(
+        mount.token_service.consume(
+            ticket,
+            route_name=mount._token_route_name("/_live", "document"),
+            origin=ORIGIN,
+        )
     )
-    assert grant is not None
+    assert result.authorized
 
 
 def test_failed_ingress_open_leaves_mount_usable_over_asgi() -> None:

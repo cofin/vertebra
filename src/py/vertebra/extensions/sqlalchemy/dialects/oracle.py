@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Oracle (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Oracle (+vertebra)."""
 
 import re
 from collections.abc import Callable, Sequence
@@ -179,7 +179,7 @@ class OracleExecutionContext(_BaseOracleExecutionContext):
 
 
 class _OracleDialectMixin:
-    """Shared SQLAlchemy 2.1 dialect behavior for Oracle (+vtb / +vtb_async)."""
+    """Shared SQLAlchemy 2.1 dialect behavior for Oracle (+vertebra / +vertebra_async)."""
 
     supports_statement_cache = True
     default_paramstyle = "named"
@@ -218,17 +218,17 @@ class _OracleDialectMixin:
 
 
 class SyncOracleDialect(_OracleDialectMixin, SyncDialectMixin, BaseOracleDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Oracle (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Oracle (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     execution_ctx_cls = OracleExecutionContext
 
 
 class AsyncOracleDialect(_OracleDialectMixin, AsyncDialectMixin, BaseOracleDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Oracle (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Oracle (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     execution_ctx_cls = OracleExecutionContext

@@ -9,7 +9,6 @@ from sqlalchemy.types import TypeEngine, UserDefinedType
 from vertebra.extensions.sqlalchemy.dialects.base import (
     build_googlesql_json_path,
     format_googlesql_json_path,
-    quote_googlesql_string_literal,
     split_top_level_commas,
 )
 
@@ -27,17 +26,10 @@ __all__ = (
     "DatabricksJSONIntIndexType",
     "DatabricksJSONPathType",
     "DatabricksJSONStrIndexType",
-    "build_json_path",
     "parse_optional_int",
-    "quote_databricks_string_literal",
     "resolve_databricks_type",
     "split_struct_field",
-    "split_top_level_databricks",
 )
-
-quote_databricks_string_literal = quote_googlesql_string_literal
-build_json_path = build_googlesql_json_path
-split_top_level_databricks = split_top_level_commas
 
 
 class TINYINT(sqltypes.Integer):
@@ -104,7 +96,7 @@ class DatabricksJSONFormatMixin:
         def process(value: Any) -> Any:
             if value is None:
                 return None
-            formatted = build_json_path(value)
+            formatted = build_googlesql_json_path(value)
             if super_proc is not None:
                 return super_proc(formatted)
             return formatted
@@ -204,7 +196,7 @@ def resolve_databricks_type(
         inner_type = resolve_databricks_type(ischema_names, dtype[6:-1])
         return sqltypes.ARRAY(inner_type)
     if upper.startswith("MAP<") and dtype.endswith(">"):
-        map_parts = split_top_level_databricks(dtype[4:-1].strip())
+        map_parts = split_top_level_commas(dtype[4:-1].strip())
         if len(map_parts) == 2:
             return MAP(
                 resolve_databricks_type(ischema_names, map_parts[0]),
@@ -216,7 +208,7 @@ def resolve_databricks_type(
         if not inner:
             return STRUCT(())
         fields: list[tuple[str, TypeEngine[Any]]] = []
-        for item in split_top_level_databricks(inner):
+        for item in split_top_level_commas(inner):
             parsed_field = split_struct_field(item)
             if parsed_field is not None:
                 field_name, field_type = parsed_field

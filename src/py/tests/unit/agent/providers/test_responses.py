@@ -10,14 +10,14 @@ import pytest
 
 from tests.unit._wire import WireRequest, WireResponse, WireServer
 from vertebra._vertebra import AsyncHttpClient, ProviderHttpError
-from vertebra.agent import Agent, AgentRuntime, RetryPolicy, Tool, TurnRequest
+from vertebra.agent import Agent, AgentRuntime, Tool, TurnRequest
 from vertebra.agent.agents import AgentMessage
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import ToolCall, ToolResult
 from vertebra.agent.providers.anthropic import AnthropicProvider
 from vertebra.agent.providers.responses import AzureOpenAIProvider, OpenAIProvider
 from vertebra.agent.providers.types import BinaryPart, FileUriPart, ModelCapabilities, ServiceTier, TextPart
-from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions
+from vertebra.agent.runtime import GENERATION_OPTIONS_CONTEXT_KEY, GenerationOptions, RetryPolicy
 from vertebra.telemetry.genai import GenAiUsage
 from vertebra.utils.serializers import decode_json, encode_json, encode_json_bytes
 

@@ -1639,7 +1639,6 @@ async def test_mcp_tool_is_error_and_output_schema_mismatch_rollback_sqlspec_ses
 
     sql_config = SQLiteSyncConfig(
         connection_config={"database": str(db_path)},
-        extension_config={"vertebra": {"commit_mode": "autocommit", "session_key": "db_session"}},
         share_pool=False,
     )
     agent_plugin = AgentPlugin(

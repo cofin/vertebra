@@ -373,7 +373,7 @@ fn arrow_payload_to_py_cursor(py: Python<'_>, payload: ArrowResultPayload) -> Py
             row_count,
             ..
         } => {
-            let shm_name = next_shm_name("/vtb_sqlite_inline", '_');
+            let shm_name = next_shm_name("/vtb-sqli", '-');
             let (name, len, region) = write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)
                 .map_err(SqliteClientError::ShmArrow)
                 .map_err(|e| e.into_py_err(py))?;

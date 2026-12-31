@@ -44,24 +44,32 @@ pub fn fast_utf8_str(bytes: &[u8]) -> &str {
     }
 }
 
-/// Encoded size including the two length fields and wire limits.
+/// Encoded size including the two length fields, or `0` when the pair exceeds wire limits
+/// (`name.len() > u8::MAX` or `value.len() > u16::MAX`).
 #[inline]
 pub fn compact_pair_len(name: &[u8], value: &[u8]) -> usize {
-    3 + name.len().min(u8::MAX as usize) + value.len().min(u16::MAX as usize)
+    if name.len() > u8::MAX as usize || value.len() > u16::MAX as usize {
+        return 0;
+    }
+    3 + name.len() + value.len()
 }
 
 /// Append one `[name_len: u8][name][value_len: u16 LE][value]` pair in the compact header format.
 ///
-/// Truncates `name` to `u8::MAX` bytes and `value` to `u16::MAX` bytes, the widest lengths the
-/// format encodes.
+/// Returns `false` without mutating `buf` when `name.len() > u8::MAX` or `value.len() > u16::MAX`,
+/// avoiding silent wire truncation.
 #[inline]
-pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    let name_len = name.len().min(u8::MAX as usize);
-    let value_len = value.len().min(u16::MAX as usize);
-    buf.push(name_len as u8);
-    buf.extend_from_slice(&name[..name_len]);
-    buf.extend_from_slice(&(value_len as u16).to_le_bytes());
-    buf.extend_from_slice(&value[..value_len]);
+#[must_use]
+pub fn push_compact_pair(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) -> bool {
+    let (Ok(name_len), Ok(value_len)) = (u8::try_from(name.len()), u16::try_from(value.len()))
+    else {
+        return false;
+    };
+    buf.push(name_len);
+    buf.extend_from_slice(name);
+    buf.extend_from_slice(&value_len.to_le_bytes());
+    buf.extend_from_slice(value);
+    true
 }
 
 /// Encode headers from an arbitrary iterator into the compact binary format without an
@@ -82,7 +90,7 @@ where
         Vec::with_capacity(lower.saturating_mul(32))
     };
     for (name, value) in iter {
-        push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
+        let _ = push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
     }
     buf
 }
@@ -100,7 +108,7 @@ pub fn encode_headers_compact<K: AsRef<[u8]>, V: AsRef<[u8]>>(headers: &[(K, V)]
         .sum();
     let mut buf = Vec::with_capacity(size);
     for (name, value) in headers {
-        push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
+        let _ = push_compact_pair(&mut buf, name.as_ref(), value.as_ref());
     }
     buf
 }

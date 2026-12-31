@@ -51,7 +51,8 @@ Pass a flat `msgspec.Struct` to `select` when you work with rows in Python:
 
 ```python
 import msgspec
-from vertebra import TypeDependency, get
+from vertebra.di import TypeDependency
+from vertebra import get
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
 
 
@@ -73,7 +74,9 @@ async def list_items(db: TypeDependency[AsyncPostgreSQLDriver]) -> list[ItemRow]
 Return `fetch_json_bytes` directly from a route handler when you only forward JSON to the client:
 
 ```python
-from vertebra import RawJsonResponse, TypeDependency, get
+from vertebra._vertebra import RawJsonResponse
+from vertebra.di import TypeDependency
+from vertebra import get
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver
 
 
@@ -168,7 +171,8 @@ On a `Vertebra` application, register `DatabasePlugin` to configure named driver
 ```python
 from typing import Any
 
-from vertebra import NamedDependency, TypeDependency, Vertebra, get
+from vertebra import NamedDependency, Vertebra, get
+from vertebra.di import TypeDependency
 from vertebra.db import DatabaseRegistry
 from vertebra.db.adapters.sqlite import SQLiteConfig
 from vertebra.framework.database import DatabasePlugin
@@ -203,7 +207,9 @@ A sync handler declares `db_sync_driver: NamedDependency[Any]` and calls `db_syn
 Register `SQLSpecPlugin` to manage pools and inject a session into a guard or handler. The session opens on first use. A handler can return query rows directly as JSON or MessagePack.
 
 ```python
-from vertebra import RawJsonResponse, TypeDependency, Vertebra, get
+from vertebra._vertebra import RawJsonResponse
+from vertebra.di import TypeDependency
+from vertebra import Vertebra, get
 from vertebra.extensions.sqlspec import (
     PostgresAsyncConfig,
     PostgresAsyncDriver,

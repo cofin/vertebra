@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// Decode a single ASCII hexadecimal nibble (`0-9`, `a-f`, `A-F`).
 #[inline]
@@ -129,16 +130,12 @@ pub fn parse_bool_flag(raw: &str) -> Option<bool> {
 }
 
 /// Compare two byte slices in constant time with respect to their contents when lengths match.
+///
+/// Slice length mismatches return `false` immediately; callers comparing variable-length secrets
+/// should hash both inputs with a fixed-length digest (for example SHA-256 or HMAC) first.
 #[inline]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// Compute the lowercase hexadecimal SHA-256 digest of `data`.

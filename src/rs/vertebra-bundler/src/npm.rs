@@ -15,10 +15,12 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tar::{Archive, EntryType};
 use tokio::task::JoinSet;
@@ -28,13 +30,267 @@ const MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACT_ENTRIES: usize = 50_000;
 const MAX_TARBALL_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CONCURRENT_NPM_FETCHES: usize = 8;
-static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_NPM_REDIRECTS: usize = 5;
+
+#[derive(Clone, PartialEq, Eq)]
+struct RegistryOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    password: Option<String>,
+}
+
+impl fmt::Debug for RegistryOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryOrigin")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "username",
+                &if self.username.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+fn parse_registry_origin(raw_url: &str) -> Result<RegistryOrigin> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
+        BundlerError::Npm(format!(
+            "Invalid npm registry URL '{}': {e}",
+            redact_url(raw_url)
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(BundlerError::Npm(format!(
+            "Unsupported npm registry URL scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| BundlerError::Npm("npm registry URL is missing host".to_string()))?;
+    Ok(RegistryOrigin {
+        scheme: parsed.scheme().to_string(),
+        host: host.to_ascii_lowercase(),
+        port: parsed.port_or_known_default(),
+        username: parsed.username().to_string(),
+        password: parsed.password().map(ToString::to_string),
+    })
+}
+
+fn url_has_allowed_userinfo(url: &reqwest::Url, origin: &RegistryOrigin) -> bool {
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if !has_userinfo {
+        return true;
+    }
+    url.username() == origin.username && url.password() == origin.password.as_deref()
+}
+
+fn url_matches_origin(url: &reqwest::Url, origin: &RegistryOrigin) -> bool {
+    url.scheme() == origin.scheme
+        && url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&origin.host))
+        && url.port_or_known_default() == origin.port
+        && url_has_allowed_userinfo(url, origin)
+}
+
+fn is_public_v4(addr: Ipv4Addr) -> bool {
+    let [a, b, c, _] = addr.octets();
+    !(addr.is_loopback()
+        || addr.is_private()
+        || addr.is_link_local()
+        || addr.is_unspecified()
+        || addr.is_multicast()
+        || addr.is_broadcast()
+        || addr.is_documentation()
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn embedded_v4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = addr.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let segments = addr.segments();
+    if segments[..6].iter().all(|s| *s == 0) && !addr.is_loopback() && !addr.is_unspecified() {
+        let [_, _, _, _, _, _, hi, lo] = segments;
+        return Some(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ));
+    }
+    None
+}
+
+fn is_public_v6(addr: Ipv6Addr) -> bool {
+    if let Some(v4) = embedded_v4(addr) {
+        return is_public_v4(v4);
+    }
+    let segments = addr.segments();
+    !(addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
+        || (segments[0] == 0x2001 && segments[1] == 0x0000)
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0)
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0010)
+        || (segments[0] == 0x2001 && (segments[1] & 0xfff0) == 0x0020)
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        || segments[0] == 0x2002
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b))
+}
+
+fn is_public_ip(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_redirect_target(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
+        || bare.eq_ignore_ascii_case("metadata.google.internal")
+        || bare.eq_ignore_ascii_case("metadata")
+    {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn validate_npm_redirect(
+    prev: Option<&reqwest::Url>,
+    next: &reqwest::Url,
+    allowed_origin: &RegistryOrigin,
+) -> std::result::Result<(), &'static str> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err("unsupported redirect scheme");
+    }
+    let prev_is_https = prev.is_some_and(|p| p.scheme() == "https");
+    if prev_is_https && next.scheme() == "http" {
+        return Err("refusing https to http redirect downgrade");
+    }
+    let same_host_port_scheme = next.scheme() == allowed_origin.scheme
+        && next
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&allowed_origin.host))
+        && next.port_or_known_default() == allowed_origin.port;
+    if same_host_port_scheme {
+        if !url_has_allowed_userinfo(next, allowed_origin) {
+            return Err("refusing redirect with unexpected URL credentials");
+        }
+        return Ok(());
+    }
+    if !prev_is_https || next.scheme() != "https" {
+        return Err("refusing cross-origin redirect away from configured npm registry");
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refusing cross-origin redirect with URL credentials");
+    }
+    if !is_public_redirect_target(next) {
+        return Err("refusing cross-origin redirect to non-public host");
+    }
+    Ok(())
+}
+
+struct NpmRedirectDnsResolver {
+    allowed_host: String,
+}
+
+#[derive(Debug)]
+struct NpmAddressDenied(String);
+
+impl fmt::Display for NpmAddressDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "refusing cross-origin npm redirect to non-public address for host '{}'",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NpmAddressDenied {}
+
+impl reqwest::dns::Resolve for NpmRedirectDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allowed_bare = self
+            .allowed_host
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let allow_non_public = host.eq_ignore_ascii_case(allowed_bare);
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| allow_non_public || is_public_ip(addr.ip()))
+                .collect();
+            if resolved.is_empty() {
+                return Err(
+                    Box::new(NpmAddressDenied(host)) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            Ok(Box::new(resolved.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
 
 /// Build one `reqwest::Client` scoped to a single `install_npm_packages_internal` runtime so
 /// pooled keep-alive/HTTP2 tasks never outlive the per-call Tokio runtime.
-fn build_npm_http_client() -> Result<reqwest::Client> {
+///
+/// Same-origin redirects (including loopback mock HTTP registries) follow with matching userinfo,
+/// while cross-origin redirects are limited to HTTPS-to-HTTPS public CDN targets without URL
+/// credentials (`reqwest` strips `Authorization`, `Proxy-Authorization`, and `Cookie` headers on
+/// cross-origin redirects, and `download_tarball` verifies mandatory SHA-512 SRI digests).
+fn build_npm_http_client(allowed_registry_url: &str) -> Result<reqwest::Client> {
+    let allowed_origin = parse_registry_origin(allowed_registry_url)?;
+    let dns_resolver = Arc::new(NpmRedirectDnsResolver {
+        allowed_host: allowed_origin.host.clone(),
+    });
     reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
+        .dns_resolver(dns_resolver)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_NPM_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            match validate_npm_redirect(attempt.previous().last(), attempt.url(), &allowed_origin) {
+                Ok(()) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
+            }
+        }))
         .build()
         .map_err(|e| BundlerError::Npm(format!("Failed to build HTTP client: {e}")))
 }
@@ -753,28 +1009,23 @@ fn extract_tarball_safely_with_limit(
 ) -> Result<()> {
     let parent_dir = target_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent_dir)?;
-    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let base_name = target_dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("pkg");
-    let staging_dir = parent_dir.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-    fs::create_dir_all(&staging_dir)?;
+    let staging_dir = tempfile::Builder::new()
+        .prefix(&format!(".{base_name}."))
+        .suffix(".tmp")
+        .tempdir_in(parent_dir)?;
 
-    let extract_res = extract_tarball_into_dir(tarball_bytes, &staging_dir, max_extract_bytes);
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err);
-    }
+    extract_tarball_into_dir(tarball_bytes, staging_dir.path(), max_extract_bytes)?;
 
     if target_dir.exists() {
         fs::remove_dir_all(target_dir)?;
     }
-    if let Err(err) = fs::rename(&staging_dir, target_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+    let staging_path = staging_dir.keep();
+    if let Err(err) = fs::rename(&staging_path, target_dir) {
+        let _ = fs::remove_dir_all(&staging_path);
         return Err(err.into());
     }
     Ok(())
@@ -854,6 +1105,11 @@ fn extract_tarball_into_dir(
                     "Refusing absolute or non-POSIX tarball path: '{raw_str}'"
                 )));
             }
+            Err(RelativePathError::InvalidSegment) => {
+                return Err(BundlerError::Npm(format!(
+                    "Refusing tarball entry with invalid path segment: '{raw_str}'"
+                )));
+            }
             Err(RelativePathError::Traversal | RelativePathError::CurDir) => {
                 return Err(BundlerError::Npm(format!(
                     "Refusing path-traversal tarball entry: '{raw_str}'"
@@ -885,7 +1141,10 @@ fn extract_tarball_into_dir(
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out_file = fs::File::create(&dest)?;
+            let mut out_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)?;
             let remaining = max_extract_bytes.saturating_sub(extracted_bytes);
             let mut limited = entry.take(remaining.saturating_add(1));
             let written = io::copy(&mut limited, &mut out_file)?;
@@ -976,6 +1235,21 @@ pub(crate) fn redact_url(raw: &str) -> String {
 
 /// Parse resolved packages from `vertebra-js.lock`, `package-lock.json` (v2/v3), or `bun.lock`.
 pub(crate) fn read_js_lockfile_internal(path: &Path) -> Result<Vec<NpmResolvedPackage>> {
+    read_js_lockfile_with_registry(path, DEFAULT_REGISTRY_URL)
+}
+
+fn read_js_lockfile_with_registry(
+    path: &Path,
+    registry_url: &str,
+) -> Result<Vec<NpmResolvedPackage>> {
+    let effective_registry = {
+        let trimmed = registry_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_REGISTRY_URL
+        } else {
+            trimmed
+        }
+    };
     let raw = fs::read_to_string(path).map_err(|e| {
         BundlerError::Lockfile(format!("Failed to read lockfile '{}': {e}", path.display()))
     })?;
@@ -1063,7 +1337,7 @@ pub(crate) fn read_js_lockfile_internal(path: &Path) -> Result<Vec<NpmResolvedPa
                 }
                 let resolved_raw = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
                 let resolved_url = if resolved_raw.is_empty() {
-                    default_npm_tarball_url(DEFAULT_REGISTRY_URL, pkg_name, version)
+                    default_npm_tarball_url(effective_registry, pkg_name, version)
                 } else {
                     resolved_raw.to_string()
                 };
@@ -1136,10 +1410,9 @@ pub(crate) fn read_js_lockfile_internal(path: &Path) -> Result<Vec<NpmResolvedPa
             let resolved_url = obj
                 .get("resolved")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| {
-                    default_npm_tarball_url(DEFAULT_REGISTRY_URL, &pkg_name, version)
-                });
+                .unwrap_or_else(|| default_npm_tarball_url(effective_registry, &pkg_name, version));
             let mut dependencies = BTreeMap::new();
             if let Some(deps) = obj.get("dependencies").and_then(|v| v.as_object()) {
                 for (dep_k, dep_v) in deps {
@@ -1554,7 +1827,12 @@ async fn resolve_dependency_graph(
     Ok(reachable)
 }
 
-async fn download_tarball(client: &reqwest::Client, pkg: &NpmResolvedPackage) -> Result<Vec<u8>> {
+async fn download_tarball(
+    client: &reqwest::Client,
+    allowed_registry_url: &str,
+    pkg: &NpmResolvedPackage,
+) -> Result<Vec<u8>> {
+    let allowed_origin = parse_registry_origin(allowed_registry_url)?;
     let safe_url = redact_url(&pkg.resolved_url);
     let parsed_url = reqwest::Url::parse(&pkg.resolved_url).map_err(|e| {
         BundlerError::Npm(format!(
@@ -1568,6 +1846,12 @@ async fn download_tarball(client: &reqwest::Client, pkg: &NpmResolvedPackage) ->
             parsed_url.scheme(),
             pkg.name,
             pkg.version
+        )));
+    }
+    if !url_matches_origin(&parsed_url, &allowed_origin) {
+        return Err(BundlerError::Npm(format!(
+            "Refusing tarball URL '{safe_url}' outside configured registry origin for '{}@{}'",
+            pkg.name, pkg.version
         )));
     }
     let mut resp = client.get(parsed_url).send().await.map_err(|e| {
@@ -1614,24 +1898,13 @@ async fn download_tarball(client: &reqwest::Client, pkg: &NpmResolvedPackage) ->
 }
 
 fn write_cache_atomic(cache_path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.{}.{seq}.tmp",
-        cache_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("tarball"),
-        std::process::id()
-    );
-    let tmp_path = cache_path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, cache_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    let parent = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.persist(cache_path)
+        .map_err(|err| BundlerError::Io(err.error))?;
     Ok(())
 }
 
@@ -1660,7 +1933,7 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
     }
 
     let existing_locked: BTreeMap<String, NpmResolvedPackage> = if lockfile_path.exists() {
-        read_js_lockfile_internal(&lockfile_path)?
+        read_js_lockfile_with_registry(&lockfile_path, &config.registry_url)?
             .into_iter()
             .map(|p| (p.name.clone(), p))
             .collect()
@@ -1679,7 +1952,7 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
         .map_err(|e| BundlerError::Npm(format!("Failed to initialize async runtime: {e}")))?;
 
     let client = if !config.offline {
-        Some(build_npm_http_client()?)
+        Some(build_npm_http_client(&config.registry_url)?)
     } else {
         None
     };
@@ -1751,6 +2024,7 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
         let http = client.as_ref().ok_or_else(|| {
             BundlerError::Npm("HTTP client unavailable in offline mode".to_string())
         })?;
+        let registry_url = config.registry_url.clone();
         let downloaded = rt.block_on(async {
             let mut join_set = JoinSet::new();
             let mut iter = pending_downloads.into_iter();
@@ -1760,8 +2034,9 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
                     break;
                 };
                 let client = http.clone();
+                let allowed_registry = registry_url.clone();
                 join_set.spawn(async move {
-                    let bytes = download_tarball(&client, &pkg).await?;
+                    let bytes = download_tarball(&client, &allowed_registry, &pkg).await?;
                     Ok::<_, BundlerError>((idx, pkg, cache_path, bytes))
                 });
             }
@@ -1771,8 +2046,10 @@ fn install_npm_packages_internal(config: &NpmInstallConfig) -> Result<NpmInstall
                         results.push(item);
                         if let Some((idx, pkg, cache_path)) = iter.next() {
                             let client = http.clone();
+                            let allowed_registry = registry_url.clone();
                             join_set.spawn(async move {
-                                let bytes = download_tarball(&client, &pkg).await?;
+                                let bytes =
+                                    download_tarball(&client, &allowed_registry, &pkg).await?;
                                 Ok::<_, BundlerError>((idx, pkg, cache_path, bytes))
                             });
                         }
@@ -1838,8 +2115,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
     fn build_tgz(files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
@@ -2851,16 +3127,17 @@ mod tests {
             None,
         );
         let dl_err = rt
-            .block_on(download_tarball(&client, &pkg))
+            .block_on(download_tarball(&client, &cred_registry, &pkg))
             .unwrap_err()
             .to_string();
         assert!(!dl_err.contains("secret"), "Leaked secret: {dl_err}");
         assert!(!dl_err.contains("token=xyz"), "Leaked token: {dl_err}");
 
-        // Also exercise reqwest transport-error path (without_url)
+        // Also exercise reqwest transport-error path (without_url) with matching userinfo
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
+        let closed_registry = format!("http://alice:secret@{closed_addr}");
         let conn_pkg = NpmResolvedPackage::new(
             "conn-pkg".to_string(),
             "1.0.0".to_string(),
@@ -2869,11 +3146,135 @@ mod tests {
             None,
         );
         let conn_err = rt
-            .block_on(download_tarball(&client, &conn_pkg))
+            .block_on(download_tarball(&client, &closed_registry, &conn_pkg))
             .unwrap_err()
             .to_string();
         assert!(!conn_err.contains("secret"), "Leaked secret: {conn_err}");
         assert!(!conn_err.contains("token=xyz"), "Leaked token: {conn_err}");
+    }
+
+    #[test]
+    fn test_lockfile_missing_resolved_uses_configured_registry_and_origin_redirect_checks() {
+        let tmp = TempDir::new().unwrap();
+        let custom_registry = "https://npm.corp.example.com/registry";
+
+        let bun_lock = tmp.path().join("bun.lock");
+        fs::write(
+            &bun_lock,
+            r#"{
+              "lockfileVersion": 1,
+              "packages": {
+                "clsx": ["clsx@2.1.1", "", {}, "sha512-clsx111=="],
+              },
+            }"#,
+        )
+        .unwrap();
+        let bun_pkgs = read_js_lockfile_with_registry(&bun_lock, custom_registry).unwrap();
+        assert_eq!(
+            bun_pkgs[0].resolved_url,
+            "https://npm.corp.example.com/registry/clsx/-/clsx-2.1.1.tgz"
+        );
+
+        let npm_lock = tmp.path().join("package-lock.json");
+        fs::write(
+            &npm_lock,
+            r#"{
+              "name": "demo",
+              "lockfileVersion": 3,
+              "packages": {
+                "": { "name": "demo", "version": "0.1.0" },
+                "node_modules/zod": {
+                  "version": "3.23.8",
+                  "integrity": "sha512-zod111=="
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let npm_pkgs = read_js_lockfile_with_registry(&npm_lock, custom_registry).unwrap();
+        assert_eq!(
+            npm_pkgs[0].resolved_url,
+            "https://npm.corp.example.com/registry/zod/-/zod-3.23.8.tgz"
+        );
+
+        // Userinfo validation on url_matches_origin
+        let plain_origin = parse_registry_origin("https://npm.pkg.github.com").unwrap();
+        assert!(url_matches_origin(
+            &reqwest::Url::parse("https://npm.pkg.github.com/pkg.tgz").unwrap(),
+            &plain_origin
+        ));
+        assert!(!url_matches_origin(
+            &reqwest::Url::parse("https://evil:pw@npm.pkg.github.com/pkg.tgz").unwrap(),
+            &plain_origin
+        ));
+        let auth_origin = parse_registry_origin("https://alice:secret@npm.corp.example").unwrap();
+        assert!(url_matches_origin(
+            &reqwest::Url::parse("https://npm.corp.example/pkg.tgz").unwrap(),
+            &auth_origin
+        ));
+        assert!(url_matches_origin(
+            &reqwest::Url::parse("https://alice:secret@npm.corp.example/pkg.tgz").unwrap(),
+            &auth_origin
+        ));
+        assert!(!url_matches_origin(
+            &reqwest::Url::parse("https://bob:secret@npm.corp.example/pkg.tgz").unwrap(),
+            &auth_origin
+        ));
+
+        // Redirect policy: HTTPS -> HTTPS public CDN allowed; private/loopback/metadata/downgrade/userinfo rejected
+        let gh_prev = reqwest::Url::parse("https://npm.pkg.github.com/download/pkg.tgz").unwrap();
+        assert!(
+            validate_npm_redirect(
+                Some(&gh_prev),
+                &reqwest::Url::parse("https://objects.githubusercontent.com/tarball.tgz").unwrap(),
+                &plain_origin
+            )
+            .is_ok()
+        );
+        for blocked in [
+            "http://objects.githubusercontent.com/tarball.tgz",
+            "https://evil:pw@objects.githubusercontent.com/tarball.tgz",
+            "https://evil:pw@npm.pkg.github.com/pkg.tgz",
+            "https://127.0.0.1/tarball.tgz",
+            "https://10.0.0.1/tarball.tgz",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/tarball.tgz",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://localhost/tarball.tgz",
+            "https://sub.localhost/tarball.tgz",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "ftp://objects.githubusercontent.com/tarball.tgz",
+        ] {
+            assert!(
+                validate_npm_redirect(
+                    Some(&gh_prev),
+                    &reqwest::Url::parse(blocked).unwrap(),
+                    &plain_origin
+                )
+                .is_err(),
+                "redirect target `{blocked}` must be rejected"
+            );
+        }
+
+        // Loopback HTTP mock registry still allows same-origin HTTP redirects, rejects cross-origin HTTP
+        let local_origin = parse_registry_origin("http://127.0.0.1:4873").unwrap();
+        let local_prev = reqwest::Url::parse("http://127.0.0.1:4873/a.tgz").unwrap();
+        assert!(
+            validate_npm_redirect(
+                Some(&local_prev),
+                &reqwest::Url::parse("http://127.0.0.1:4873/b.tgz").unwrap(),
+                &local_origin
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_npm_redirect(
+                Some(&local_prev),
+                &reqwest::Url::parse("https://objects.githubusercontent.com/b.tgz").unwrap(),
+                &local_origin
+            )
+            .is_err()
+        );
     }
 
     #[test]

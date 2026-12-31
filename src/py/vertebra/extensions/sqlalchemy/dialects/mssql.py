@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Microsoft SQL Server (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for Microsoft SQL Server (+vertebra)."""
 
 import re
 from typing import Any
@@ -111,9 +111,9 @@ class _MSSQLDialectMixin:
 
 
 class SyncMSSQLDialect(_MSSQLDialectMixin, SyncDialectMixin, MSDialect):
-    """SQLAlchemy 2.1 synchronous dialect for Microsoft SQL Server (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for Microsoft SQL Server (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     default_paramstyle = "qmark"
     paramstyle = "qmark"
@@ -121,9 +121,9 @@ class SyncMSSQLDialect(_MSSQLDialectMixin, SyncDialectMixin, MSDialect):
 
 
 class AsyncMSSQLDialect(_MSSQLDialectMixin, AsyncDialectMixin, MSDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for Microsoft SQL Server (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for Microsoft SQL Server (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     default_paramstyle = "qmark"

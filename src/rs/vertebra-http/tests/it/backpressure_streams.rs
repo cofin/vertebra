@@ -11,6 +11,7 @@ fn test_config() -> BackpressureConfig {
         max_queue_time: Duration::from_millis(25),
         max_active_streams: 4,
         priority_routes: vec!["/healthz".to_string(), "/readyz".to_string()],
+        overload_status: None,
         circuit_breaker: CircuitBreakerConfig {
             failure_rate_threshold: 0.5,
             min_samples: 2,

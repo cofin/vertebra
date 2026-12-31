@@ -17,7 +17,7 @@ from vertebra.extensions.session_helpers import make_type_alias
 from vertebra.extensions.session_helpers import route_requires_session_teardown as check_route_requires_session_teardown
 from vertebra.framework.plugins import CLIPlugin, FieldDefinition, InitPlugin, OpenAPISchemaPlugin
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import import_string
+from vertebra.utils.module_loader import ensure_module, import_string
 from vertebra.utils.serializers import resolve_uuid_utils_type
 
 try:
@@ -146,6 +146,10 @@ class AlchemyPlugin(InitPlugin, CLIPlugin, OpenAPISchemaPlugin):
     def cursor_defaults(self) -> CursorDefaults:
         """Application-wide cursor pagination defaults resolved across configured engines."""
         return self._cursor_defaults
+
+    def on_cli_init(self, cli: Any) -> None:
+        """Register the unified ``db`` CLI command group with the Alchemy backend."""
+        ensure_module("vertebra.cli.db").register_db_backend(cli, "alchemy")
 
     def on_app_init(self, app_config: "AppConfig") -> "AppConfig":
         """Register state, encoders, lifecycle hooks, DI providers, and RFC 9457 handlers."""

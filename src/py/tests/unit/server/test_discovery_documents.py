@@ -22,7 +22,7 @@ from vertebra._vertebra import (
     discovery_withdraw,
     reset_transport_mode,
 )
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.framework import Vertebra
 from vertebra.framework.app import FlattenedMountRoute, HandlerInfo, MountAncestor
 from vertebra.framework.app import discovery as app_discovery

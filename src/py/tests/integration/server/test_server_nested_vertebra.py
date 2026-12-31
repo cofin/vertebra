@@ -19,9 +19,10 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from vertebra import AllowedHostsConfig, CompressionConfig, CORSConfig, NextHandler, Vertebra, get
+from vertebra import Vertebra, get
 from vertebra._vertebra import Request, Response
 from vertebra.framework.frontend.static import StaticFilesConfig, StaticFilesPlugin
+from vertebra.framework.middleware import AllowedHostsConfig, CompressionConfig, CORSConfig, NextHandler
 
 
 class SubFailure(Exception):

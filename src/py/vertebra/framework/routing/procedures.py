@@ -13,7 +13,6 @@ from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request
 from vertebra.di import (
-    DependencyBinding,
     DependencyKey,
     DIContext,
     DIRegistrationError,
@@ -22,11 +21,9 @@ from vertebra.di import (
     MissingProviderError,
     Provider,
     check_divergence,
-    coerce_dependencies,
-    inspect_callable_bindings,
 )
-from vertebra.di.core import unwrap_optional_type
-from vertebra.di.registry import match_seed_key
+from vertebra.di.core import DependencyBinding, inspect_callable_bindings, unwrap_optional_type
+from vertebra.di.registry import coerce_dependencies, match_seed_key
 from vertebra.framework.params import (
     ParamDeclaration,
     ParamKey,
@@ -47,6 +44,8 @@ from vertebra.utils.text import snake_case
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
+
+    from vertebra.agent.core.sse import SseStreamBroker
 
 __all__ = (
     "DependencyInput",
@@ -81,6 +80,10 @@ class Procedure(msgspec.Struct, frozen=True, kw_only=True):
     """Ordered outer-to-inner guard callables and ``Guard`` instances."""
     opt: dict[str, Any] = msgspec.field(default_factory=dict)
     """Merged outer-to-inner arbitrary procedure metadata dictionary."""
+    broker: "SseStreamBroker | None" = None
+    """Optional ``HubStreamBroker`` or ``SseStreamBroker`` for replayable ``@subscription`` streams."""
+    topic: "str | Callable[..., str] | None" = None
+    """Optional topic name or resolver for broker-backed ``@subscription`` procedures."""
 
     def __post_init__(self) -> None:
         """Normalize declared dependencies and metadata dictionaries."""
@@ -121,6 +124,8 @@ class Procedure(msgspec.Struct, frozen=True, kw_only=True):
             dependencies=merged_deps,
             guards=merged_guards,
             opt=merged_opt,
+            broker=self.broker,
+            topic=self.topic,
         )
 
     @classmethod
@@ -134,6 +139,8 @@ class Procedure(msgspec.Struct, frozen=True, kw_only=True):
         dependencies: DependencyInput = None,
         guards: "Sequence[Callable[..., Any]] | None" = None,
         opt: "Mapping[str, Any] | None" = None,
+        broker: "SseStreamBroker | None" = None,
+        topic: "str | Callable[..., str] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Construct a decorator returning a typed Procedure."""
         coerced_deps = coerce_dependencies(dependencies)
@@ -150,6 +157,8 @@ class Procedure(msgspec.Struct, frozen=True, kw_only=True):
                 dependencies=dict(coerced_deps),
                 guards=tuple(guards) if guards else (),
                 opt=dict(coerced_opt),
+                broker=broker,
+                topic=topic,
             )
 
         return _dec
@@ -373,8 +382,10 @@ class ProcedureRouter:
         dependencies: DependencyInput = None,
         guards: "Sequence[Callable[..., Any]] | None" = None,
         opt: "Mapping[str, Any] | None" = None,
+        broker: "SseStreamBroker | None" = None,
+        topic: "str | Callable[..., str] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
-        """Decorator defining and registering a subscription procedure on this router."""
+        """Decorator defining and registering a streaming subscription procedure on this router."""
         return self._register_decorator(
             "subscription",
             name=name,
@@ -383,6 +394,8 @@ class ProcedureRouter:
             dependencies=dependencies,
             guards=guards,
             opt=opt,
+            broker=broker,
+            topic=topic,
         )
 
     async def call(
@@ -620,6 +633,8 @@ class ProcedureRouter:
         dependencies: DependencyInput = None,
         guards: "Sequence[Callable[..., Any]] | None" = None,
         opt: "Mapping[str, Any] | None" = None,
+        broker: "SseStreamBroker | None" = None,
+        topic: "str | Callable[..., str] | None" = None,
     ) -> "Callable[[Callable[..., Any]], Procedure]":
         """Construct a decorator defining and registering a procedure of ``kind`` on this router."""
         build_proc = Procedure.decorator(
@@ -630,6 +645,8 @@ class ProcedureRouter:
             dependencies=dependencies,
             guards=guards,
             opt=opt,
+            broker=broker,
+            topic=topic,
         )
 
         def _decorator(fn: "Callable[..., Any]") -> Procedure:
@@ -942,6 +959,8 @@ def subscription(
     dependencies: DependencyInput = None,
     guards: "Sequence[Callable[..., Any]] | None" = None,
     opt: "Mapping[str, Any] | None" = None,
+    broker: "SseStreamBroker | None" = None,
+    topic: "str | Callable[..., str] | None" = None,
 ) -> "Callable[[Callable[..., Any]], Procedure]":
     """Decorator registering a streaming subscription RPC procedure."""
     return Procedure.decorator(
@@ -952,6 +971,8 @@ def subscription(
         dependencies=dependencies,
         guards=guards,
         opt=opt,
+        broker=broker,
+        topic=topic,
     )
 
 

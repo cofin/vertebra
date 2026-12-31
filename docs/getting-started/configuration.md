@@ -40,6 +40,9 @@ By default (`--topology auto`), Vertebra picks a worker mode from `--workers` an
 | `VERTEBRA_HTTP3_ALT_SVC_MAX_AGE` | `"86400"` | `Alt-Svc` max-age in seconds when HTTP/3 is enabled. |
 | `VERTEBRA_HTTP3_MAX_STREAMS` | `"256"` | Max concurrent bidirectional QUIC streams per connection. |
 | `VERTEBRA_HTTP3_KEEP_ALIVE_MS` | `"15000"` | QUIC keep-alive interval in milliseconds (`0` disables it). |
+| `VERTEBRA_MAX_CONNECTIONS` | `"0"` (unlimited) | Cap on active HTTP/1.1, HTTP/2, and HTTP/3 connections. |
+| `VERTEBRA_H2_MAX_CONCURRENT_STREAMS` | `"200"` | Maximum concurrent HTTP/2 streams per connection. |
+| `VERTEBRA_KEEPALIVE_TIMEOUT_MS` | `"30000"` | Idle keep-alive timeout in milliseconds. |
 
 ## Logging
 
@@ -91,18 +94,18 @@ vtb run app:app \
 - **Startup checks**: An unknown profile name, or `strict` without both a certificate and a key, stops startup with an error. The server does not fall back to `compatible`.
 - **Litestar**: `litestar run` accepts the same `--tls-profile` flag alongside `--ssl-certfile` and `--ssl-keyfile`.
 
-### Database and Cache Clients
+### Database and cache clients
 
 Database and cache clients take the same `tls_profile` option (`compatible` default, or `strict`).
 
 | Driver | `strict` | What it needs |
 | --- | --- | --- |
-| **PostgreSQL** | Supported | `sslmode` of `require`, `verify-ca`, or `verify-full`, or a Cloud SQL or AlloyDB connector. |
-| **SQL Server** | Supported | `encryption="strict"`, where TLS starts before the TDS handshake, or a Cloud SQL connector endpoint. |
-| **Sybase** | Supported | `tls_mode` of `require`, `verify-ca`, or `verify-full`, or a `sybases://` URL. |
+| **PostgreSQL** | Supported | `sslmode` of `verify-ca`, `verify-full`, or `require` with `ca_pem`, or a Cloud SQL or AlloyDB connector. |
+| **SQL Server** | Supported | `encryption="strict"` with `trust_server_certificate=False`, or a Cloud SQL connector endpoint. |
+| **Sybase** | Supported | `tls_mode` of `verify-ca`, `verify-full`, or `require` with `ca_pem`, or a `sybases://` URL. |
 | **Redis** | Supported | A `rediss://` URL. |
 | **Valkey** | Supported | A `valkeys://` URL. |
-| **Object storage & outbound HTTP** | Supported | `https://` endpoint (`allow_http=False`). |
+| **Object storage and outbound HTTP** | Supported | `https://` endpoint (`allow_http=False`). |
 | **BigQuery** | Partial | `https://` on both endpoints. REST v2 enforces `strict`; Storage Read/Write gRPC uses upstream TLS defaults. |
 | **Spanner** | Partial | `https://` on both endpoints. `DatabaseAdmin` REST enforces `strict`; gRPC data and admin paths use upstream TLS defaults. |
 | **Databricks** | Partial | `https://` workspace URL. Sets minimum TLS 1.3 on the workspace HTTP client without restricting key-exchange groups. |
@@ -130,7 +133,7 @@ cache = ValkeyConfig(url="valkeys://cache.internal:6380/0", tls_profile="strict"
 - **Server support**: With `strict`, the database or cache must offer TLS 1.3 and one of the three groups, or the handshake fails. The client does not fall back to `compatible`.
 - **Partial coverage**: BigQuery Storage Read/Write gRPC and Spanner data-plane and `DatabaseAdmin` gRPC keep their upstream crate TLS settings. Databricks enforces a TLS 1.3 minimum on its workspace HTTP client without restricting key-exchange groups.
 
-## Backpressure & Circuit Breaker
+## Backpressure and circuit breaker
 
 Control request queueing and overload shedding:
 
@@ -144,7 +147,7 @@ Control request queueing and overload shedding:
 | `VERTEBRA_BP_CB_WINDOW_MS` | `10000` | Window duration in milliseconds before testing recovery. |
 | `VERTEBRA_BP_CB_HALF_OPEN_PROBES` | `5` | Consecutive successful probe requests needed to close the breaker. |
 
-## Container CPU & Memory Limits
+## Container CPU and memory limits
 
 On Linux, `vtb run`, `vtb dev`, and shared-memory ring sizing read cgroup v2 limits (`/sys/fs/cgroup/cpu.max` and `/sys/fs/cgroup/memory.max`) at startup:
 

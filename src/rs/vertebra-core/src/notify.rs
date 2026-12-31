@@ -632,9 +632,11 @@ impl<T> AsyncCompletionQueue<T> {
     /// (meaning the caller should wake the consumer if not relying solely on `notifier`),
     /// or `false` if a wakeup is already armed.
     pub fn push(&self, item: T) -> bool {
-        let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.push(item);
-        let should_signal = !self.wake_armed.swap(true, Ordering::AcqRel);
+        let should_signal = {
+            let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.push(item);
+            !self.wake_armed.swap(true, Ordering::AcqRel)
+        };
         if should_signal && let Some(ref notifier) = self.notifier {
             let _ = notifier.notify();
         }
@@ -722,8 +724,8 @@ impl<T> SyncCompletionQueue<T> {
         {
             let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             guard.push_back(item);
-            self.cvar.notify_one();
         }
+        self.cvar.notify_one();
         if let Some(ref notifier) = self.notifier {
             let _ = notifier.notify();
         }

@@ -600,6 +600,21 @@ def create_sqlspec_plugin(
     if framework_host not in ("vertebra", "litestar"):
         msg = f"Unsupported framework host: {framework_host!r}. Expected 'vertebra' or 'litestar'"
         raise ValueError(msg)
+    if framework_host == "vertebra":
+        native_plugin_cls = _load_native_sqlspec_plugin()
+        return cast(
+            "SQLSpecPlugin",
+            native_plugin_cls(
+                *configs,
+                config=config,
+                store=store,
+                storage_alias=storage_alias,
+                storage_base_path=storage_base_path,
+                loader=loader,
+                observability_config=observability_config,
+                **kwargs,
+            ),
+        )
     if store is not None:
         register_storage_alias(storage_alias, store, base_path=storage_base_path)
     sqlspec_instance = SQLSpec(
@@ -616,12 +631,6 @@ def create_sqlspec_plugin(
             all_configs.append(config)
     for cfg in all_configs:
         sqlspec_instance.add_config(cfg)
-    if framework_host == "vertebra":
-        native_plugin_cls = _load_native_sqlspec_plugin()
-        return cast(
-            "SQLSpecPlugin",
-            native_plugin_cls(sqlspec_instance, loader=loader, observability_config=observability_config, **kwargs),
-        )
     plugin_cls = _load_litestar_sqlspec_plugin()
     return cast("LitestarSQLSpecPlugin", plugin_cls(sqlspec_instance, loader=loader, **kwargs))
 

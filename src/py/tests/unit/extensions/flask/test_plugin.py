@@ -911,8 +911,8 @@ def test_flask_alchemy_factory_and_app_binding() -> None:
     with pytest.raises(ValueError, match="at least one configuration"):
         create_flask_alchemy()
 
-    async_cfg = create_async_alchemy_config("sqlite+vtb_async:///:memory:", framework="flask")
-    sync_cfg = create_sync_alchemy_config("sqlite+vtb:///:memory:", framework="flask")
+    async_cfg = create_async_alchemy_config("sqlite+vertebra_async:///:memory:", framework="flask")
+    sync_cfg = create_sync_alchemy_config("sqlite+vertebra:///:memory:", framework="flask")
     assert isinstance(async_cfg, FlaskSQLAlchemyAsyncConfig)
     assert isinstance(sync_cfg, FlaskSQLAlchemySyncConfig)
 
@@ -921,12 +921,12 @@ def test_flask_alchemy_factory_and_app_binding() -> None:
     assert ext.config == [sync_cfg]
     assert "advanced_alchemy" in app.extensions
 
-    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
+    routing_cfg = RoutingConfig(engines={"default": ["sqlite+vertebra:///:memory:"]})
     routed_cfg = create_sync_alchemy_config(framework="flask", routing_config=routing_cfg)
     assert isinstance(routed_cfg, FlaskSQLAlchemySyncConfig)
     assert routed_cfg.routing_config is routing_cfg
 
-    sync_engine = create_engine("sqlite+vtb:///:memory:")
+    sync_engine = create_engine("sqlite+vertebra:///:memory:")
     explicit_ec = EngineConfig(pool_pre_ping=False, pool_recycle=cast("Any", None), poolclass=NullPool)
     try:
         prebuilt_cfg = create_sync_alchemy_config(
@@ -1386,9 +1386,8 @@ def test_flask_mail_cache_storage_and_channels_behavior(monkeypatch: pytest.Monk
         assert loaded_resp.get_data() == b"hello"
         assert loaded_resp.headers.get("X-Cached") == "yes"
 
-    fc_pickle = FlaskCachingBackend(key_prefix="pkl:", serializer="pickle")
-    fc_pickle.set("obj", {"nums": {1, 2, 3}})
-    assert fc_pickle.get("obj") == {"nums": {1, 2, 3}}
+    with pytest.raises(ValueError, match="Unsupported cache serializer"):
+        FlaskCachingBackend(key_prefix="pkl:", serializer=cast("Any", "pickle"))
 
     store = SyncObjectStore.from_config(MemoryConfig())
     store.put("f.txt", b"payload")

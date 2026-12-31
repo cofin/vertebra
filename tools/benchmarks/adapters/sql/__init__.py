@@ -1,4 +1,4 @@
-"""Standalone SQL, SQLAlchemy `+vtb`, and SQLSpec adapter benchmark comparators."""
+"""Standalone SQL, SQLAlchemy `+vertebra`, and SQLSpec adapter benchmark comparators."""
 
 from tools.benchmarks.adapters.sql.advanced_alchemy import capture_advanced_alchemy_report
 from tools.benchmarks.adapters.sql.cli import capture_postgres_adapter_report, main

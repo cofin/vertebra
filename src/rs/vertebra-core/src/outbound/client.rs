@@ -103,7 +103,7 @@ pub enum OutboundError {
 /// timeout, pings HTTP/2 connections every 30 s, does not follow redirects (5 when enabled), caps
 /// response bodies at 64 MiB, honours proxy environment variables, allows any address, and sends
 /// `vertebra/<version>` as the user agent.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OutboundClientConfig {
     pub http2: bool,
     pub http2_prior_knowledge: bool,
@@ -124,6 +124,43 @@ pub struct OutboundClientConfig {
     pub address_policy: AddressPolicy,
     pub user_agent: Option<String>,
     pub tls_profile: TlsProfile,
+}
+
+impl std::fmt::Debug for OutboundClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .default_headers
+            .iter()
+            .map(|(k, _)| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("OutboundClientConfig")
+            .field("http2", &self.http2)
+            .field("http2_prior_knowledge", &self.http2_prior_knowledge)
+            .field("max_connections", &self.max_connections)
+            .field("pool_max_idle_per_host", &self.pool_max_idle_per_host)
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
+            .field("pool_timeout", &self.pool_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("timeout", &self.timeout)
+            .field("http2_keep_alive_interval", &self.http2_keep_alive_interval)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("default_headers", &redacted_headers)
+            .field("trust_env", &self.trust_env)
+            .field(
+                "ca_certificates",
+                &self
+                    .ca_certificates
+                    .as_ref()
+                    .map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field("address_policy", &self.address_policy)
+            .field("user_agent", &self.user_agent)
+            .field("tls_profile", &self.tls_profile)
+            .finish()
+    }
 }
 
 impl Default for OutboundClientConfig {
@@ -153,7 +190,7 @@ impl Default for OutboundClientConfig {
 }
 
 /// One outbound request.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OutboundRequest {
     pub method: http::Method,
     pub url: String,
@@ -161,6 +198,44 @@ pub struct OutboundRequest {
     pub body: Option<Bytes>,
     pub timeout: Option<Duration>,
     pub sigv4: Option<SigV4Credentials>,
+}
+
+fn redact_url_for_debug(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("redacted");
+        let _ = parsed.set_password(Some("redacted"));
+    }
+    if parsed.query().is_some() {
+        parsed.set_query(Some("redacted"));
+    }
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(None);
+    }
+    parsed.into()
+}
+
+impl std::fmt::Debug for OutboundRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, _)| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("OutboundRequest")
+            .field("method", &self.method)
+            .field("url", &redact_url_for_debug(&self.url))
+            .field("headers", &redacted_headers)
+            .field(
+                "body",
+                &self.body.as_ref().map(|b| format!("<{} bytes>", b.len())),
+            )
+            .field("timeout", &self.timeout)
+            .field("sigv4", &self.sigv4)
+            .finish()
+    }
 }
 
 impl OutboundRequest {
@@ -471,7 +546,9 @@ impl OutboundClient {
         let mut joined: Option<BytesMut> = None;
         let mut size = 0_usize;
         while let Some(chunk) = response.chunk().await? {
-            size += chunk.len();
+            size = size
+                .checked_add(chunk.len())
+                .ok_or(OutboundError::TooLarge { limit })?;
             if size > limit {
                 return Err(OutboundError::TooLarge { limit });
             }
@@ -704,6 +781,11 @@ fn strip_cross_origin_headers(headers: &mut HeaderMap) {
     headers.remove(reqwest::header::COOKIE);
     headers.remove(reqwest::header::PROXY_AUTHORIZATION);
     headers.remove("x-api-key");
+    headers.remove("api-key");
+    headers.remove("x-goog-api-key");
+    headers.remove("x-amz-security-token");
+    headers.remove("x-amz-date");
+    headers.remove("x-amz-content-sha256");
     headers.remove(reqwest::header::HOST);
 }
 
@@ -758,7 +840,7 @@ impl BodyChunks {
                             continue;
                         }
                         let mut state = reader.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.buffered += chunk.len();
+                        state.buffered = state.buffered.saturating_add(chunk.len());
                         state.chunks.push_back(chunk);
                         drop(state);
                         reader.ready.notify_one();
@@ -1191,12 +1273,25 @@ mod tests {
         hdrs.insert("cookie", HeaderValue::from_static("a=b"));
         hdrs.insert("proxy-authorization", HeaderValue::from_static("Basic y"));
         hdrs.insert("x-api-key", HeaderValue::from_static("k"));
+        hdrs.insert("api-key", HeaderValue::from_static("k2"));
+        hdrs.insert("x-goog-api-key", HeaderValue::from_static("gk"));
+        hdrs.insert("x-amz-security-token", HeaderValue::from_static("tok"));
+        hdrs.insert("x-amz-date", HeaderValue::from_static("20260101T000000Z"));
+        hdrs.insert(
+            "x-amz-content-sha256",
+            HeaderValue::from_static("UNSIGNED-PAYLOAD"),
+        );
         hdrs.insert("x-custom", HeaderValue::from_static("v"));
         strip_cross_origin_headers(&mut hdrs);
         assert!(!hdrs.contains_key("authorization"));
         assert!(!hdrs.contains_key("cookie"));
         assert!(!hdrs.contains_key("proxy-authorization"));
         assert!(!hdrs.contains_key("x-api-key"));
+        assert!(!hdrs.contains_key("api-key"));
+        assert!(!hdrs.contains_key("x-goog-api-key"));
+        assert!(!hdrs.contains_key("x-amz-security-token"));
+        assert!(!hdrs.contains_key("x-amz-date"));
+        assert!(!hdrs.contains_key("x-amz-content-sha256"));
         assert_eq!(hdrs.get("x-custom").unwrap(), "v");
     }
 

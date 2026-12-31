@@ -13,16 +13,87 @@ use vertebra_core::shm::{ShmError, ShmRegion, os_page_size};
 
 static SHM_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Generate a process-unique POSIX shared-memory name `<prefix><separator><pid><separator><seq>`.
+const MAX_SHM_NAME_LEN: usize = 30;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_shm_name(prefix: &str, separator: char, pid: u32, seq: u64, nonce: u32) -> String {
+    let sep = if separator == '/' || separator == '\0' || !separator.is_ascii() {
+        '-'
+    } else {
+        separator
+    };
+    let raw_body = prefix.trim().trim_start_matches('/');
+    let body: std::borrow::Cow<'_, str> = if raw_body.contains(['/', '\0']) {
+        std::borrow::Cow::Owned(
+            raw_body
+                .chars()
+                .filter(|&c| c != '/' && c != '\0')
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(raw_body)
+    };
+    let body = body.as_ref();
+
+    let full = if body.is_empty() {
+        format!("/{pid:x}{sep}{seq:x}{sep}{nonce:08x}")
+    } else {
+        format!("/{body}{sep}{pid:x}{sep}{seq:x}{sep}{nonce:08x}")
+    };
+    if full.len() <= MAX_SHM_NAME_LEN {
+        return full;
+    }
+
+    let pid_tag = (pid ^ pid.rotate_right(16)) as u16;
+    let suffix_with_pid = format!("{pid_tag:04x}{nonce:08x}{seq:x}");
+    if suffix_with_pid.len() + 2 < MAX_SHM_NAME_LEN {
+        let max_body = MAX_SHM_NAME_LEN - 2 - suffix_with_pid.len();
+        let truncated = truncate_utf8(body, max_body);
+        if truncated.is_empty() {
+            return format!("/{suffix_with_pid}");
+        }
+        return format!("/{truncated}{sep}{suffix_with_pid}");
+    }
+
+    let mixed_nonce = nonce ^ pid.rotate_left(13);
+    let compact_suffix = format!("{mixed_nonce:08x}{seq:x}");
+    let max_body = MAX_SHM_NAME_LEN.saturating_sub(2 + compact_suffix.len());
+    let truncated = truncate_utf8(body, max_body);
+    if truncated.is_empty() {
+        format!("/{compact_suffix}")
+    } else {
+        format!("/{truncated}{sep}{compact_suffix}")
+    }
+}
+
+/// Generate a process-unique POSIX shared-memory name starting with `/`.
 ///
-/// The process id and sequence render as lowercase hex so names stay inside the macOS
-/// 31-byte `PSHMNAMLEN` limit for long-lived processes.
+/// Includes 32 bits of OS randomness and reserves space for the leading `/` so every returned
+/// name (and its [`normalize_shm_name`] form) stays within macOS's 30-byte non-NUL `PSHMNAMLEN`
+/// budget for all `u64` sequence values and prefix lengths.
 pub fn next_shm_name(prefix: &str, separator: char) -> String {
     let seq = SHM_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "{prefix}{separator}{:x}{separator}{seq:x}",
-        std::process::id()
-    )
+    let mut rand_bytes = [0u8; 4];
+    let nonce = if getrandom::fill(&mut rand_bytes).is_ok() {
+        u32::from_le_bytes(rand_bytes)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u32)
+            .unwrap_or(0)
+            ^ std::process::id()
+    };
+    format_shm_name(prefix, separator, std::process::id(), seq, nonce)
 }
 
 /// 8-byte magic header prefixing every `VTBARROW` shared-memory frame.
@@ -372,28 +443,18 @@ pub fn open_shm_arrow_region(shm_name: &str) -> Result<(Arc<ShmRegion>, usize), 
 
     #[cfg(unix)]
     {
-        let probe_size =
-            os_page_size().map_err(|e| format!("failed to query OS page size: {e}"))?;
-        let probe = ShmRegion::open_named(&name, probe_size)
+        let region = ShmRegion::open_named_full(&name)
             .map_err(|e| format!("failed to open Arrow ShmRegion `{name}`: {e}"))?;
-        // SAFETY: `probe` maps one OS page of readable bytes of a published `VTBARROW`
-        // segment and `ShmArrowFrameHeader::from_slice` copies only the 16-byte header by value.
-        let header = unsafe { ShmArrowFrameHeader::from_slice(probe.as_slice()) }?;
+        // SAFETY: `region` maps the full published `VTBARROW` segment and is immutable thereafter.
+        let slice = unsafe { region.as_slice() };
+        let header = ShmArrowFrameHeader::from_slice(slice)?;
         let (len, total_size) = checked_header_frame_bounds(&header)?;
-        if let Some(actual_size) = probe.backing_len()
-            && total_size > actual_size
-        {
+        if slice.len() < total_size {
             return Err(
                 "corrupted ShmArrowFrameHeader byte_len exceeds backing segment size".to_string(),
             );
         }
-        if total_size <= probe.len() {
-            return Ok((Arc::new(probe), len));
-        }
-        drop(probe);
-        let full = ShmRegion::open_named(&name, total_size)
-            .map_err(|e| format!("failed to map full Arrow ShmRegion `{name}`: {e}"))?;
-        Ok((Arc::new(full), len))
+        Ok((Arc::new(region), len))
     }
     #[cfg(not(unix))]
     {
@@ -864,6 +925,11 @@ pub fn parse_ipc_stream_frames(raw: &[u8]) -> Result<ParsedIpcStream, String> {
                 let rb = msg
                     .header_as_record_batch()
                     .ok_or_else(|| "malformed RecordBatch header in Arrow IPC".to_string())?;
+                if rb.compression().is_some() {
+                    return Err(
+                        "compressed Arrow IPC RecordBatch frames are not supported".to_string()
+                    );
+                }
                 let rows_i64 = rb.length();
                 if rows_i64 < 0 {
                     return Err(format!("negative RecordBatch row count {rows_i64}"));
@@ -879,6 +945,15 @@ pub fn parse_ipc_stream_frames(raw: &[u8]) -> Result<ParsedIpcStream, String> {
             MessageHeader::DictionaryBatch => {
                 if schema_range.is_none() {
                     return Err("Arrow IPC stream has DictionaryBatch before Schema".to_string());
+                }
+                if msg
+                    .header_as_dictionary_batch()
+                    .and_then(|dict| dict.data())
+                    .is_some_and(|batch| batch.compression().is_some())
+                {
+                    return Err(
+                        "compressed Arrow IPC DictionaryBatch frames are not supported".to_string(),
+                    );
                 }
                 data_frames.push(ParsedIpcDataFrame {
                     range: frame_range,
@@ -1075,5 +1150,47 @@ mod tests {
         })
         .expect_err("invalid name must still fail");
         assert!(invalid.contains("/bad/nested"));
+    }
+
+    #[test]
+    fn next_shm_name_stays_within_macos_30_byte_budget_including_leading_slash() {
+        let long_prefix = format!("/{}", "a".repeat(40));
+        let prefixes = [
+            "/vtb-sqli",
+            "vtb-12345678",
+            "/vtb_sqlite",
+            long_prefix.as_str(),
+            "",
+            "/",
+        ];
+        for prefix in prefixes {
+            for pid in [1u32, 0x12345, u32::MAX] {
+                for seq in [1u64, 0x10000, u64::MAX] {
+                    let name = format_shm_name(prefix, '-', pid, seq, 0xdead_beef);
+                    assert!(
+                        name.starts_with('/'),
+                        "expected leading slash for prefix={prefix:?}, got {name:?}"
+                    );
+                    assert_eq!(normalize_shm_name(&name), name);
+                    assert!(
+                        name.len() <= MAX_SHM_NAME_LEN,
+                        "SHM name `{name}` ({} bytes) exceeds 30-byte macOS limit for prefix={prefix:?}, pid={pid:#x}, seq={seq:#x}",
+                        name.len()
+                    );
+                    assert!(
+                        !name[1..].contains('/') && !name.contains('\0'),
+                        "invalid interior separator or NUL in {name:?}"
+                    );
+                }
+            }
+        }
+
+        let live_sqli = next_shm_name("/vtb-sqli", '-');
+        assert!(live_sqli.starts_with("/vtb-sqli-"));
+        assert!(normalize_shm_name(&live_sqli).len() <= MAX_SHM_NAME_LEN);
+
+        let live_no_slash = next_shm_name("vtb-12345678", '-');
+        assert!(live_no_slash.starts_with('/'));
+        assert!(normalize_shm_name(&live_no_slash).len() <= MAX_SHM_NAME_LEN);
     }
 }

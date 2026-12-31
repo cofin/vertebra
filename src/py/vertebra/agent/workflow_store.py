@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import msgspec
 
-from vertebra.agent.core.cache_lease import CLAIM_LEASE_S, claim_revision
 from vertebra.agent.core.validation import require_non_negative_finite, require_positive_finite, require_positive_int
 from vertebra.cache import AsyncCacheStore, SyncCacheStore
 from vertebra.cache.keys import parse_url_scheme, resolve_relative_key_prefix
+from vertebra.cache.lease import CLAIM_LEASE_S, claim_revision
 from vertebra.db import OperationalError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module

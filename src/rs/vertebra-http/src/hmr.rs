@@ -26,7 +26,10 @@ use tracing::{debug, warn};
 
 use crate::assets::{AssetManager, StaticAssetServeConfig};
 use crate::server::ServerState;
-use crate::ws_mount::is_websocket_upgrade;
+use crate::ws_mount::{
+    WebSocketHandshakeDecision, build_h2_handshake_response, is_h2_websocket_connect_parts,
+    is_websocket_upgrade,
+};
 
 type HyperResponse = Response<Full<Bytes>>;
 
@@ -331,8 +334,13 @@ impl ClientAssets {
 }
 
 pub async fn handle(req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
-    match (req.method(), req.uri().path()) {
-        (&Method::GET, HMR_PATH) => handle_hmr_get(req, state).await,
+    let is_h2_ws =
+        is_h2_websocket_connect_parts(req.method(), req.version(), req.headers(), req.extensions());
+    let raw_path = req.uri().path().to_owned();
+    let path = vertebra_core::router::collapse_repeated_slashes(&raw_path).into_owned();
+    match (req.method(), path.as_str()) {
+        (&Method::GET, HMR_PATH) => handle_hmr_get(req, false, state).await,
+        (&Method::CONNECT, HMR_PATH) if is_h2_ws => handle_hmr_get(req, true, state).await,
         (&Method::POST, HMR_SIGNAL_PATH) => handle_hmr_signal(req, state).await,
         (_, HMR_PATH) => method_not_allowed("GET"),
         (_, HMR_SIGNAL_PATH) => method_not_allowed("POST"),
@@ -348,7 +356,7 @@ pub async fn handle(req: Request<Incoming>, state: Arc<ServerState>) -> HyperRes
                 return method_not_allowed("GET, HEAD");
             }
             client
-                .serve(path, method == Method::HEAD)
+                .serve(&raw_path, method == Method::HEAD)
                 .await
                 .unwrap_or_else(not_found)
         }
@@ -360,22 +368,34 @@ pub fn is_hmr_path(path: &str) -> bool {
     matches!(path, HMR_PATH | HMR_SIGNAL_PATH | HMR_BOOT_PATH)
 }
 
-async fn handle_hmr_get(mut req: Request<Incoming>, state: Arc<ServerState>) -> HyperResponse {
-    if !is_websocket_upgrade(&req) {
+async fn handle_hmr_get(
+    mut req: Request<Incoming>,
+    is_h2_connect: bool,
+    state: Arc<ServerState>,
+) -> HyperResponse {
+    if !is_h2_connect && !is_websocket_upgrade(&req) {
         return status_response(&state.hmr);
     }
 
-    let Some(accept_key) = req
-        .headers()
-        .get(header::SEC_WEBSOCKET_KEY)
-        .map(|key| derive_accept_key(key.as_bytes()))
-    else {
-        return bad_request("missing websocket key");
+    let response = if is_h2_connect {
+        build_h2_handshake_response(WebSocketHandshakeDecision::Accept {
+            subprotocol: None,
+            headers: Vec::new(),
+        })
+    } else {
+        let Some(accept_key) = req
+            .headers()
+            .get(header::SEC_WEBSOCKET_KEY)
+            .map(|key| derive_accept_key(key.as_bytes()))
+        else {
+            return bad_request("missing websocket key");
+        };
+        let response = switching_protocols_response(req.version(), &accept_key);
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return response;
+        }
+        response
     };
-    let response = switching_protocols_response(req.version(), &accept_key);
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        return response;
-    }
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let hmr = Arc::clone(&state.hmr);

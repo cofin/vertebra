@@ -1,5 +1,6 @@
-"""Native ``vtb sqlspec`` Click command group wrapping SQLSpec migration commands."""
+"""SQLSpec backend integration for the unified ``vtb db`` Click command group."""
 
+import os
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
+from vertebra.cli.db import register_db_backend
 from vertebra.cli.plugin_registry import (
     VertebraGroup,
     config_option_callback,
@@ -19,7 +21,7 @@ from vertebra.cli.plugin_registry import (
 from vertebra.typing import MissingDependencyError
 
 try:
-    from sqlspec.cli import add_migration_commands
+    from sqlspec.exceptions import MissingDependencyError as SQLSpecMissingDependencyError
     from sqlspec.utils.config_tools import discover_config_from_pyproject, resolve_config_sync
 except ImportError as exc:
     raise MissingDependencyError(
@@ -27,11 +29,20 @@ except ImportError as exc:
         install_package="sqlspec",
     ) from exc
 
+try:
+    from sqlspec.cli import add_migration_commands
+except (ImportError, SQLSpecMissingDependencyError) as exc:
+    raise MissingDependencyError(
+        "sqlspec[cli]",
+        install_package="sqlspec[cli]",
+    ) from exc
+
 if TYPE_CHECKING:
     from vertebra.extensions.sqlspec.native import SQLSpecPlugin
 
 __all__ = (
     "get_sqlspec_plugin",
+    "prepare_sqlspec_cli_context",
     "register_sqlspec_cli",
     "sqlspec_group",
 )
@@ -122,16 +133,14 @@ def _resolve_config_paths(raw_paths: str) -> list[Any]:
                 sys.path.remove(cwd)
 
 
-@click.group(cls=_SQLSpecCLIGroup, name="sqlspec")
-def sqlspec_group() -> None:
-    """Manage SQLSpec database migrations."""
-    ctx = click.get_current_context()
+def prepare_sqlspec_cli_context(ctx: click.Context) -> None:
+    """Populate Click state with SQLSpec configs from ``--config``, app plugin, env, or ``pyproject.toml``."""
     env = resolve_env_from_context(ctx)
     state = ensure_cli_state_dict(ctx)
     if env is not None:
         state["app"] = env
 
-    config_path = state.get("config_path")
+    config_path = state.get("config_path") or os.environ.get("SQLSPEC_CONFIG")
     if isinstance(config_path, str) and config_path.strip():
         state["configs"] = _resolve_config_paths(config_path)
         return
@@ -151,6 +160,12 @@ def sqlspec_group() -> None:
         return
 
     state["configs"] = []
+
+
+@click.group(cls=_SQLSpecCLIGroup, name="db")
+def sqlspec_group() -> None:
+    """Manage SQLSpec database migrations."""
+    prepare_sqlspec_cli_context(click.get_current_context())
 
 
 def _configure_sqlspec_group(group: click.Group) -> None:
@@ -181,11 +196,8 @@ def _configure_sqlspec_group(group: click.Group) -> None:
 
 
 def register_sqlspec_cli(cli: click.Group) -> None:
-    """Mount ``sqlspec_group`` on ``cli`` as ``sqlspec`` and as ``db`` when unused."""
-    if "sqlspec" not in cli.commands:
-        cli.add_command(sqlspec_group, name="sqlspec")
-    if "db" not in cli.commands:
-        cli.add_command(sqlspec_group, name="db")
+    """Register the SQLSpec backend on the unified ``db`` group of ``cli``."""
+    register_db_backend(cli, "sqlspec")
 
 
 _configure_sqlspec_group(cast("click.Group", sqlspec_group))

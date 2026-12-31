@@ -12,6 +12,7 @@ import msgspec
 
 from vertebra.agent.core.schema import IconDescriptor
 from vertebra.agent.core.validation import (
+    loopback_allowed_hosts,
     require_non_negative_int,
     require_positive_finite,
     require_positive_int,
@@ -25,11 +26,11 @@ if TYPE_CHECKING:
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.core.schema import ToolSpec
     from vertebra.agent.core.sse import SseStreamBroker
-    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.extensions import ExtensionBinding
     from vertebra.agent.mcp.mrtr import MRTRManager
     from vertebra.agent.mcp.sessions import CacheMCPSessionStore, MCPSessionStore
     from vertebra.agent.mcp.tasks import MCPTaskStore
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = [
     "A2UI_A2A_EXTENSION",
@@ -257,6 +258,14 @@ class MCPConfig(FrozenBaseStruct, frozen=True, kw_only=True):
         for catalog_id in self.a2ui_catalog_ids:
             if not catalog_id.strip():
                 raise ValueError("MCPConfig.a2ui_catalog_ids entries must be non-empty strings")
+
+    def effective_allowed_hosts(self, bind_host: str | None = None) -> tuple[str, ...]:
+        """Return configured ``allowed_hosts`` or loopback DNS-rebinding defaults for loopback binds."""
+        if self.allowed_hosts:
+            return self.allowed_hosts
+        if bind_host is not None:
+            return loopback_allowed_hosts(bind_host)
+        return ()
 
 
 class MCPHttpRequest(FrozenBaseStruct, frozen=True, kw_only=True):

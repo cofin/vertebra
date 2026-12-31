@@ -1,4 +1,4 @@
-"""Standalone SQLAlchemy `+vtb` adapter benchmark capture."""
+"""Standalone SQLAlchemy `+vertebra` adapter benchmark capture."""
 
 from typing import Any
 
@@ -11,7 +11,7 @@ from tools.benchmarks.adapters.base import (
     redact_target_uri,
     sample_sync,
 )
-from tools.benchmarks.adapters.sql.common import _strip_vtb_dialect_suffix, _utc_now_iso, _validate_sampling
+from tools.benchmarks.adapters.sql.common import _strip_vertebra_dialect_suffix, _utc_now_iso, _validate_sampling
 from vertebra.db.registry import DatabaseRegistry
 from vertebra.utils.module_loader import import_optional
 
@@ -28,7 +28,7 @@ async def capture_sqlalchemy_report(
     include_external: bool = True,
     strict_free_threading: bool = False,
 ) -> AdapterBenchmarkReport:
-    """Measure SQLAlchemy `+vtb` dialect (with optional `SyncBrokerPool`) against vanilla SQLAlchemy."""
+    """Measure SQLAlchemy `+vertebra` dialect (with optional `SyncBrokerPool`) against vanilla SQLAlchemy."""
     _validate_sampling(iterations, warmup)
     gil_enabled = assert_free_threaded_gil_disabled(strict=strict_free_threading)
 
@@ -79,7 +79,7 @@ async def capture_sqlalchemy_report(
     )
 
     if include_external:
-        vanilla_url = _strip_vtb_dialect_suffix(url)
+        vanilla_url = _strip_vertebra_dialect_suffix(url)
         vanilla_engine = sqlalchemy_mod.create_engine(vanilla_url, poolclass=sa_pool_mod.NullPool)
         try:
             with vanilla_engine.connect() as conn:

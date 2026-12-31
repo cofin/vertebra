@@ -1452,8 +1452,7 @@ fn extract_mysql_bulk_input(
         return Ok(MysqlBulkInput::Arrow { input, columns });
     }
     if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = buf
-            .to_vec(py)
+        let bytes = vertebra_core::py_buffer::copy_pybuffer_to_vec(py, source, &buf)
             .map_err(|e| MySQLError::protocol(e.to_string()))?;
         let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
         return Ok(MysqlBulkInput::Arrow { input, columns });

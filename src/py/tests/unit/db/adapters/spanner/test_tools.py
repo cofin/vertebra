@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-import vertebra.agent as vertebra_agent
 import vertebra.db.adapters.bigquery._native as bigquery_native
 import vertebra.db.adapters.spanner._native as spanner_native
 from tests._support.sql_adapters.bigquery import AsyncBigQueryToolClient, BigQueryToolClient
@@ -17,7 +16,7 @@ from tests._support.sql_adapters.spanner import (
     FakeAsyncSpannerCursor,
 )
 from vertebra.agent.confirmation import AsyncConfirmationGate
-from vertebra.agent.core import PermissionDeniedError
+from vertebra.agent.core import PermissionDeniedError, ToolArgumentError
 from vertebra.agent.tools import build_tools
 from vertebra.db import DatabaseRegistry, provide_driver
 from vertebra.db.adapters.bigquery import (
@@ -459,7 +458,7 @@ async def test_agent_tools_resolve_registry_at_invocation(
     tools = build_tools(provider)
     with pytest.raises(PermissionDeniedError):
         await tools[f"{engine}_query"].invoke({"sql": "DELETE FROM orders"})
-    with pytest.raises(vertebra_agent.ToolArgumentError):
+    with pytest.raises(ToolArgumentError):
         await tools[f"{engine}_query"].invoke({"sql": 42})
     assert constructors == []
     assert resolutions == []

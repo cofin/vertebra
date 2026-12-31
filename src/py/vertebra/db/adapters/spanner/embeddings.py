@@ -3,14 +3,14 @@
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from vertebra.db.driver._async import SyncSelectPort
 from vertebra.db.driver.vector_pushdown import SQLVectorPushdown
 from vertebra.utils.text import validate_identifier
 
 if TYPE_CHECKING:
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
+    from vertebra.db.driver._async import SyncSelectPort
 
-__all__ = ("SpannerEmbeddingPushdown", "SpannerSelectPort")
+__all__ = ("SpannerEmbeddingPushdown",)
 
 _DISTANCE_FUNCTIONS: dict[bool, dict[str, str]] = {
     True: {
@@ -22,17 +22,14 @@ _DISTANCE_FUNCTIONS: dict[bool, dict[str, str]] = {
 }
 
 
-SpannerSelectPort = SyncSelectPort
-
-
-class SpannerEmbeddingPushdown(SQLVectorPushdown["AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort"]):
+class SpannerEmbeddingPushdown(SQLVectorPushdown["AsyncSpannerDriver | SyncSpannerDriver | SyncSelectPort"]):
     """Execute Spanner embedding SQL through a sync or async database driver."""
 
     _ENGINE_NAME = "Spanner"
 
     def __init__(
         self,
-        driver: "AsyncSpannerDriver | SyncSpannerDriver | SpannerSelectPort",
+        driver: "AsyncSpannerDriver | SyncSpannerDriver | SyncSelectPort",
         model: str = "gemini-embedding-001",
         *,
         model_endpoint: str | None = None,

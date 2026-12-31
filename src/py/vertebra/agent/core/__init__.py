@@ -90,7 +90,7 @@ if TYPE_CHECKING:
         SseSubscription,
         StreamLimitExceededError,
     )
-    from vertebra.agent.core.sse_hub import HubStreamBroker, StreamBody, resolve_stream_broker, scoped_topic
+    from vertebra.framework.realtime.streams import HubStreamBroker, StreamBody, resolve_stream_broker, scoped_topic
 
 __all__ = [
     "DEFAULT_TOOL_EXPOSURE",
@@ -174,7 +174,7 @@ __lazy_modules__ = [
     "vertebra.agent.core.jsonrpc",
     "vertebra.agent.core.schema",
     "vertebra.agent.core.sse",
-    "vertebra.agent.core.sse_hub",
+    "vertebra.framework.realtime.streams",
 ]
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
@@ -198,7 +198,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "GuardCallable": ("vertebra.agent.core.guards", "GuardCallable"),
     "GuardChain": ("vertebra.agent.core.guards", "GuardChain"),
     "GuardProtocol": ("vertebra.agent.core.guards", "GuardProtocol"),
-    "HubStreamBroker": ("vertebra.agent.core.sse_hub", "HubStreamBroker"),
+    "HubStreamBroker": ("vertebra.framework.realtime.streams", "HubStreamBroker"),
     "JSONRPCError": ("vertebra.agent.core.jsonrpc", "JSONRPCError"),
     "JSONRPCException": ("vertebra.agent.core.jsonrpc", "JSONRPCException"),
     "JSONRPCRequest": ("vertebra.agent.core.jsonrpc", "JSONRPCRequest"),
@@ -221,7 +221,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "SseReplayGapError": ("vertebra.agent.core.sse", "SseReplayGapError"),
     "SseStreamBroker": ("vertebra.agent.core.sse", "SseStreamBroker"),
     "SseSubscription": ("vertebra.agent.core.sse", "SseSubscription"),
-    "StreamBody": ("vertebra.agent.core.sse_hub", "StreamBody"),
+    "StreamBody": ("vertebra.framework.realtime.streams", "StreamBody"),
     "StreamLimitExceededError": ("vertebra.agent.core.sse", "StreamLimitExceededError"),
     "TenantIsolationGuard": ("vertebra.agent.core.guards", "TenantIsolationGuard"),
     "TokenBucketGuard": ("vertebra.agent.core.guards", "TokenBucketGuard"),
@@ -243,9 +243,9 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "paginate_sequence": ("vertebra.agent.core.cursor", "paginate_sequence"),
     "parse_request": ("vertebra.agent.core.jsonrpc", "parse_request"),
     "reset_agent_context": ("vertebra.agent.core.context", "reset_agent_context"),
-    "resolve_stream_broker": ("vertebra.agent.core.sse_hub", "resolve_stream_broker"),
+    "resolve_stream_broker": ("vertebra.framework.realtime.streams", "resolve_stream_broker"),
     "sanitize_user_snapshot": ("vertebra.agent.core.context", "sanitize_user_snapshot"),
-    "scoped_topic": ("vertebra.agent.core.sse_hub", "scoped_topic"),
+    "scoped_topic": ("vertebra.framework.realtime.streams", "scoped_topic"),
     "strip_docstring_sections": ("vertebra.agent.core.schema", "strip_docstring_sections"),
     "tool": ("vertebra.agent.core.schema", "tool"),
     "truncate_method_name": ("vertebra.agent.core.jsonrpc", "truncate_method_name"),

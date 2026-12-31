@@ -60,7 +60,7 @@ impl Drop for ComposeTemporariesGuard {
                     }
                 }
             });
-            futures::future::join_all(deletions).await;
+            futures_util::future::join_all(deletions).await;
         }));
     }
 }
@@ -173,7 +173,7 @@ impl ObjectStoreEngine {
                 let _ = self.inner.delete(&location).await;
             }
         });
-        futures::future::join_all(deletions).await;
+        futures_util::future::join_all(deletions).await;
         guard.temporaries.clear();
         composed
     }

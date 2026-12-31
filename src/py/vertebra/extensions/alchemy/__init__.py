@@ -54,12 +54,13 @@ if TYPE_CHECKING:
         create_service_provider,
     )
     from vertebra.extensions.alchemy.storage import (
-        ObjectStoreBackend,
+        AlchemyObjectStoreBackend,
         register_storage_backend,
     )
 
 __all__ = (
     "AlchemyConfig",
+    "AlchemyObjectStoreBackend",
     "AlchemyPlugin",
     "AsyncAlchemyConfig",
     "AsyncBrokerTransport",
@@ -75,7 +76,6 @@ __all__ = (
     "DependencyDefaults",
     "FilterConfig",
     "FilterSet",
-    "ObjectStoreBackend",
     "OffsetPagination",
     "RelationshipFilter",
     "SchemaDumpConfig",
@@ -118,6 +118,7 @@ __lazy_modules__ = [
 
 _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "AlchemyConfig": ("vertebra.extensions.alchemy.config", "AlchemyConfig"),
+    "AlchemyObjectStoreBackend": ("vertebra.extensions.alchemy.storage", "AlchemyObjectStoreBackend"),
     "AlchemyPlugin": ("vertebra.extensions.alchemy.native", "AlchemyPlugin"),
     "AsyncAlchemyConfig": ("vertebra.extensions.alchemy.config", "AsyncAlchemyConfig"),
     "AsyncBrokerTransport": ("vertebra.extensions.alchemy.broker", "AsyncBrokerTransport"),
@@ -133,7 +134,6 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "DependencyDefaults": ("vertebra.extensions.alchemy.providers", "DependencyDefaults"),
     "FilterConfig": ("vertebra.extensions.alchemy.providers", "FilterConfig"),
     "FilterSet": ("advanced_alchemy.filters", "FilterSet"),
-    "ObjectStoreBackend": ("vertebra.extensions.alchemy.storage", "ObjectStoreBackend"),
     "OffsetPagination": ("advanced_alchemy.service", "OffsetPagination"),
     "RelationshipFilter": ("advanced_alchemy.filters", "RelationshipFilter"),
     "SchemaDumpConfig": ("advanced_alchemy.service", "SchemaDumpConfig"),

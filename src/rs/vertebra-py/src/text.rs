@@ -161,12 +161,6 @@ pub fn uuid7_u128() -> u128 {
     id::uuid7_u128()
 }
 
-#[pyfunction]
-#[pyo3(signature = (size = 21))]
-pub fn nanoid_generate(size: usize) -> PyResult<String> {
-    id::nanoid(size).map_err(PyValueError::new_err)
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(snake_case, m)?)?;
     m.add_function(wrap_pyfunction!(camelize, m)?)?;
@@ -195,6 +189,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(humanize_rate, m)?)?;
     m.add_function(wrap_pyfunction!(uuid4_u128, m)?)?;
     m.add_function(wrap_pyfunction!(uuid7_u128, m)?)?;
-    m.add_function(wrap_pyfunction!(nanoid_generate, m)?)?;
     Ok(())
 }

@@ -15,6 +15,7 @@ import vertebra
 from vertebra._vertebra import Request, Response, init_transport
 from vertebra.framework.exceptions import UnrenderableMediaTypeError, create_exception_response
 from vertebra.framework.openapi import OpenAPISpecBuilder
+from vertebra.framework.params import RequestBody
 from vertebra.server import responses
 from vertebra.server import worker as worker_mod
 from vertebra.server.dispatch import batch as _dispatch
@@ -31,7 +32,7 @@ from vertebra.testing import SyncTestClient
 from vertebra.utils.serializers import decode_json, decode_msgpack, encode_msgpack_bytes_with_encoders
 
 if TYPE_CHECKING:
-    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.framework.realtime.streams import StreamBody
 
 _CSV = "text/csv; charset=utf-8"
 
@@ -864,7 +865,7 @@ def test_inbound_msgpack_media_types_decode_request_body(content_type: str) -> N
     payload = _MsgPackItem(name="widget", count=3)
 
     @vertebra.post("/items")
-    def create_item(data: vertebra.RequestBody[_MsgPackItem]) -> dict[str, Any]:
+    def create_item(data: RequestBody[_MsgPackItem]) -> dict[str, Any]:
         return {"name": data.name, "count": data.count}
 
     with SyncTestClient(vertebra.Vertebra(route_handlers=[create_item])) as client:

@@ -7,6 +7,7 @@ import inspect
 import logging
 import os
 import secrets
+import sys
 import threading
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
@@ -14,14 +15,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast, overload
 from urllib.parse import urlparse
 
 from vertebra._vertebra import LeaseBroker
-from vertebra.db.cloud.gcp import (
-    AlloyDBConfig,
-    AsyncAlloyDBDialer,
-    AsyncCloudSQLDialer,
-    CloudSQLConfig,
-    SyncAlloyDBDialer,
-    SyncCloudSQLDialer,
-)
 from vertebra.db.driver._common import BaseDatabaseConfig
 from vertebra.utils.module_loader import ensure_module
 
@@ -58,6 +51,14 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.sybase.driver import AsyncSybaseDriver, SyncSybaseDriver
     from vertebra.db.adapters.valkey.config import ValkeyConfig
     from vertebra.db.adapters.valkey.driver import AsyncValkeyDriver, SyncValkeyDriver
+    from vertebra.db.cloud.gcp import (
+        AlloyDBConfig,
+        AsyncAlloyDBDialer,
+        AsyncCloudSQLDialer,
+        CloudSQLConfig,
+        SyncAlloyDBDialer,
+        SyncCloudSQLDialer,
+    )
 
     REGISTERED_CONFIG_TYPES: tuple[type["AnyDatabaseConfig"], ...]
 
@@ -170,8 +171,6 @@ _SCHEME_TARGETS: Final[dict[str, tuple[str, str]]] = {
     "mysql+pymysql": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
     "mysql+vertebra": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
     "mysql+vertebra_async": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
-    "mysql+vtb": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
-    "mysql+vtb_async": ("vertebra.db.adapters.mysql.config", "MySQLConfig"),
     "oracle": ("vertebra.db.adapters.oracle.config", "OracleConfig"),
     "postgres": ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
     "postgresql": ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
@@ -197,10 +196,7 @@ class _LazySchemeRegistry(Mapping[str, type["AnyDatabaseConfig"]]):
 
     def __init__(self, targets: Mapping[str, tuple[str, str]]) -> None:
         self._targets = targets
-        self._cache: dict[str, type[AnyDatabaseConfig]] = {
-            "cloudsql": CloudSQLConfig,
-            "alloydb": AlloyDBConfig,
-        }
+        self._cache: dict[str, type[AnyDatabaseConfig]] = {}
 
     def __getitem__(self, key: str) -> type["AnyDatabaseConfig"]:
         cached = self._cache.get(key)
@@ -367,13 +363,12 @@ class DatabaseRegistry:
         base_scheme = scheme
         if "+" in scheme:
             prefix, _, driver_tag = scheme.rpartition("+")
-            if driver_tag in {"vtb", "vertebra"}:
+            if driver_tag == "vertebra":
                 base_scheme = prefix
-            elif driver_tag in {"vtb_async", "vertebra_async"}:
+            elif driver_tag == "vertebra_async":
                 base_scheme = prefix
                 if sep:
-                    sync_tag = driver_tag.removesuffix("_async")
-                    url = f"{prefix}+{sync_tag}://{rest}"
+                    url = f"{prefix}+vertebra://{rest}"
         config_cls = (
             SCHEME_REGISTRY.get(scheme)
             or SCHEME_REGISTRY.get(base_scheme)
@@ -609,25 +604,25 @@ class DatabaseRegistry:
     @overload
     def get_dialer(
         self,
-        config: CloudSQLConfig | AlloyDBConfig,
+        config: "CloudSQLConfig | AlloyDBConfig",
         *,
         sync: Literal[False] = False,
-    ) -> AsyncCloudSQLDialer | AsyncAlloyDBDialer: ...
+    ) -> "AsyncCloudSQLDialer | AsyncAlloyDBDialer": ...
 
     @overload
     def get_dialer(
         self,
-        config: CloudSQLConfig | AlloyDBConfig,
+        config: "CloudSQLConfig | AlloyDBConfig",
         *,
         sync: Literal[True],
-    ) -> SyncCloudSQLDialer | SyncAlloyDBDialer: ...
+    ) -> "SyncCloudSQLDialer | SyncAlloyDBDialer": ...
 
     def get_dialer(
         self,
-        config: CloudSQLConfig | AlloyDBConfig,
+        config: "CloudSQLConfig | AlloyDBConfig",
         *,
         sync: bool = False,
-    ) -> SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer:
+    ) -> "SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer":
         """Return a cached Cloud SQL or AlloyDB dialer for `config` and `sync` mode."""
         retry_tuple = (
             config.connector_retry_count,
@@ -636,10 +631,16 @@ class DatabaseRegistry:
         )
         key: tuple[Any, ...] = (*config.pool_key(), bool(sync), retry_tuple)
 
-        def _build() -> SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer:
-            if isinstance(config, CloudSQLConfig):
-                return SyncCloudSQLDialer(config) if sync else AsyncCloudSQLDialer(config)
-            return SyncAlloyDBDialer(config) if sync else AsyncAlloyDBDialer(config)
+        def _build() -> "SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer":
+            gcp_mod = sys.modules.get("vertebra.db.cloud.gcp") or ensure_module("vertebra.db.cloud.gcp")
+            if isinstance(config, gcp_mod.CloudSQLConfig):
+                dialer = gcp_mod.SyncCloudSQLDialer(config) if sync else gcp_mod.AsyncCloudSQLDialer(config)
+            else:
+                dialer = gcp_mod.SyncAlloyDBDialer(config) if sync else gcp_mod.AsyncAlloyDBDialer(config)
+            return cast(
+                "SyncCloudSQLDialer | AsyncCloudSQLDialer | SyncAlloyDBDialer | AsyncAlloyDBDialer",
+                dialer,
+            )
 
         return self._get_or_create_shared(
             self._shared_dialers,
@@ -651,8 +652,8 @@ class DatabaseRegistry:
     def get_shared_driver(self, config_or_url: AnyDatabaseConfig | BaseDatabaseConfig | str) -> AnyDatabaseDriver:
         """Return a loop-sharded shared asynchronous driver keyed by canonical endpoint fingerprint."""
         config = self.parse_url(config_or_url) if isinstance(config_or_url, str) else config_or_url
-        if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
-            return self.get_dialer(config, sync=False)
+        if _is_gcp_dialer_config(config):
+            return self.get_dialer(cast("CloudSQLConfig | AlloyDBConfig", config), sync=False)
         base_key = config.pool_key()
         if base_key is None:
             return self._build_async_driver(config)
@@ -691,8 +692,8 @@ class DatabaseRegistry:
     ) -> AnySyncDatabaseDriver:
         """Return a shared synchronous driver keyed by canonical endpoint fingerprint."""
         config = self.parse_url(config_or_url) if isinstance(config_or_url, str) else config_or_url
-        if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
-            return self.get_dialer(config, sync=True)
+        if _is_gcp_dialer_config(config):
+            return self.get_dialer(cast("CloudSQLConfig | AlloyDBConfig", config), sync=True)
         key = config.pool_key()
         if key is None:
             return self._build_sync_driver(config)
@@ -737,16 +738,16 @@ class DatabaseRegistry:
             return created
 
     def _build_async_driver(self, config: object) -> AnyDatabaseDriver:
-        if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
-            return self.get_dialer(config, sync=False)
+        if _is_gcp_dialer_config(config):
+            return self.get_dialer(cast("CloudSQLConfig | AlloyDBConfig", config), sync=False)
         if isinstance(config, BaseDatabaseConfig):
             return cast("AnyDatabaseDriver", config.build_async_driver(self))
         msg = f"Unsupported config type: {type(config)!r}"
         raise TypeError(msg)
 
     def _build_sync_driver(self, config: object) -> AnySyncDatabaseDriver:
-        if isinstance(config, (CloudSQLConfig, AlloyDBConfig)):
-            return self.get_dialer(config, sync=True)
+        if _is_gcp_dialer_config(config):
+            return self.get_dialer(cast("CloudSQLConfig | AlloyDBConfig", config), sync=True)
         if isinstance(config, BaseDatabaseConfig):
             return cast("AnySyncDatabaseDriver", config.build_sync_driver(self))
         msg = f"Unsupported config type: {type(config)!r}"
@@ -831,7 +832,7 @@ def provide_driver(
     registry: DatabaseRegistry | None = None,
 ) -> Any:
     """Resolve a database, cache, or analytics driver from `DatabaseRegistry` for framework DI."""
-    if isinstance(name_or_config, (CloudSQLConfig, AlloyDBConfig)):
+    if _is_gcp_dialer_config(name_or_config):
         msg = (
             "CloudSQLConfig and AlloyDBConfig are transport dialers, not database drivers; "
             "use DatabaseRegistry.get_dialer() or attach cloud_sql_instance/alloydb_instance_uri to a database config"
@@ -841,7 +842,7 @@ def provide_driver(
     if isinstance(name_or_config, str):
         if "://" not in name_or_config:
             cfg = reg.get_config(name_or_config)
-            if isinstance(cfg, (CloudSQLConfig, AlloyDBConfig)):
+            if _is_gcp_dialer_config(cfg):
                 msg = (
                     f"Registered alias {name_or_config!r} points to a transport dialer; "
                     "use DatabaseRegistry.get_dialer() or register a database config"
@@ -849,7 +850,7 @@ def provide_driver(
                 raise TypeError(msg)
             return reg.get_sync_driver(name_or_config) if sync else reg.get_driver(name_or_config)
         parsed = reg.parse_url(name_or_config)
-        if isinstance(parsed, (CloudSQLConfig, AlloyDBConfig)):
+        if _is_gcp_dialer_config(parsed):
             msg = (
                 f"URL {name_or_config!r} resolves to a transport dialer; "
                 "use DatabaseRegistry.get_dialer() or attach cloud_sql_instance/alloydb_instance_uri to a database config"
@@ -860,6 +861,14 @@ def provide_driver(
         return reg.get_shared_sync_driver(name_or_config) if sync else reg.get_shared_driver(name_or_config)
     msg = f"Unsupported driver target: {type(name_or_config)!r}"
     raise TypeError(msg)
+
+
+def _is_gcp_dialer_config(obj: object) -> bool:
+    """Return True when ``obj`` is a loaded ``CloudSQLConfig`` or ``AlloyDBConfig`` instance."""
+    gcp_mod = sys.modules.get("vertebra.db.cloud.gcp")
+    if gcp_mod is None:
+        return False
+    return isinstance(obj, (gcp_mod.CloudSQLConfig, gcp_mod.AlloyDBConfig))
 
 
 def _config_url_hint(

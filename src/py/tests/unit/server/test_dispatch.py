@@ -48,10 +48,9 @@ from vertebra._vertebra import (
     drive_native_batch,
     drive_rsgi_batch,
     init_transport,
-    sse_capture,
-    sse_captured,
 )
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.di import (
     CaptiveDependencyError,
     Dependency,
@@ -5939,7 +5938,7 @@ async def test_wrap_asgi_fastpath_replay_delegates_disconnect_and_respects_unlim
 
     async def rsgi_app(scope: Any, protocol: Any) -> None:
         seen_rsgi_paths.append(scope.path)
-        protocol.response_bytes(200, [], b"ok")
+        protocol.write_bytes(200, [], b"ok")
 
     rsgi_adapter = RsgiAdapter(rsgi_app, mount_prefix="/api")
     await rsgi_adapter.run_single(Request.from_parts("GET", "/api2/items", b"", request_id=1))
@@ -6028,7 +6027,7 @@ def test_dispatch_batch_async_mode_rsgi_mount_uses_spawn_batch() -> None:
     class SampleRsgi:
         async def __rsgi__(self, scope: Any, protocol: Any) -> None:
             rsgi_paths.append(scope.path)
-            protocol.response_bytes(200, [], f"rsgi:{scope.path}".encode())
+            protocol.write_bytes(200, [], f"rsgi:{scope.path}".encode())
             if scope.path == "/native":
                 native_done.set()
 
@@ -6431,13 +6430,13 @@ async def test_drive_asgi_and_rsgi_isolate_sync_middleware_and_handlers() -> Non
                 async def _slow_rsgi() -> None:
                     await asyncio.sleep(0)
                     rsgi_seen.append(f"{path}:post:{req_var.get()}")
-                    protocol.response_bytes(200, [], b"ok")
+                    protocol.write_bytes(200, [], b"ok")
 
                 return _slow_rsgi()
             if path == "/r-err":
                 msg = "boom after context mutation"
                 raise RuntimeError(msg)
-            protocol.response_bytes(200, [], b"ok")
+            protocol.write_bytes(200, [], b"ok")
             return None
 
     asgi_reqs = [

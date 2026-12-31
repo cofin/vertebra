@@ -13,12 +13,9 @@ from vertebra.extensions.sqlalchemy.dialects.base import (
     BacktickIdentifierPreparer,
     DeclarativeTypeCompiler,
     NamedBindSQLCompiler,
+    quote_googlesql_string_literal,
 )
-from vertebra.extensions.sqlalchemy.dialects.databricks.types import (
-    MAP,
-    STRUCT,
-    quote_databricks_string_literal,
-)
+from vertebra.extensions.sqlalchemy.dialects.databricks.types import MAP, STRUCT
 
 if TYPE_CHECKING:
     from sqlalchemy.sql.schema import ForeignKeyConstraint, UniqueConstraint
@@ -305,7 +302,7 @@ class DatabricksDDLCompiler(DDLCompiler):
             colspec += " DEFAULT " + default
 
         if column.comment is not None:
-            colspec += f" COMMENT {quote_databricks_string_literal(column.comment)}"
+            colspec += f" COMMENT {quote_googlesql_string_literal(column.comment)}"
 
         return colspec
 
@@ -376,13 +373,13 @@ class DatabricksDDLCompiler(DDLCompiler):
 
         location = dbx_opts.get("location")
         if location is not None:
-            clauses.append(f"LOCATION {quote_databricks_string_literal(str(location))}")
+            clauses.append(f"LOCATION {quote_googlesql_string_literal(str(location))}")
 
         comment = dbx_opts.get("comment")
         if comment is None:
             comment = table.comment
         if comment is not None:
-            clauses.append(f"COMMENT {quote_databricks_string_literal(str(comment))}")
+            clauses.append(f"COMMENT {quote_googlesql_string_literal(str(comment))}")
 
         tblproperties = dbx_opts.get("tblproperties")
         if tblproperties is not None:
@@ -394,7 +391,7 @@ class DatabricksDDLCompiler(DDLCompiler):
                 for key, val in tblproperties.items():
                     rendered_val = ("true" if val else "false") if isinstance(val, bool) else str(val)
                     rendered_props.append(
-                        f"{quote_databricks_string_literal(str(key))} = {quote_databricks_string_literal(rendered_val)}"
+                        f"{quote_googlesql_string_literal(str(key))} = {quote_googlesql_string_literal(rendered_val)}"
                     )
                 clauses.append(f"TBLPROPERTIES ({', '.join(rendered_props)})")
 
@@ -404,7 +401,7 @@ class DatabricksDDLCompiler(DDLCompiler):
         """Emit COMMENT ON TABLE ... IS '...' for Databricks table comments."""
         _ = kw
         table_name = self.preparer.format_table(create.element)
-        return f"COMMENT ON TABLE {table_name} IS {quote_databricks_string_literal(create.element.comment)}"
+        return f"COMMENT ON TABLE {table_name} IS {quote_googlesql_string_literal(create.element.comment)}"
 
     def visit_drop_table_comment(self, drop: Any, **kw: Any) -> str:
         """Emit COMMENT ON TABLE ... IS NULL when dropping Databricks table comments."""

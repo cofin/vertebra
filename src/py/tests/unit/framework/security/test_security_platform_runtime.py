@@ -25,13 +25,8 @@ from vertebra._vertebra import HttpResponse, Request, Response
 from vertebra.cli import cli
 from vertebra.cli.plugin_registry import VertebraEnv
 from vertebra.di import Provider, TypeDependency
-from vertebra.framework import (
-    NotAuthorizedException,
-    ServiceUnavailableException,
-    Vertebra,
-    get,
-    post,
-)
+from vertebra.framework import Vertebra, get, post
+from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
 from vertebra.framework.frontend.inertia import InertiaConfig, SyncInertiaMiddleware, inertia
 from vertebra.framework.security import (
     RUNTIME_PLAN_OPT_KEY,
@@ -1159,9 +1154,9 @@ async def test_memory_rate_limit_mixed_windows_sql_dialect_validation_and_sync_c
 
 def test_secret_redaction_in_csrf_config_and_presented_credential_repr() -> None:
     """CsrfConfig and PresentedCredential redact secret and credential values in repr()."""
-    csrf_cfg = CsrfConfig(secret="super-secret-csrf-key-value")
+    csrf_cfg = CsrfConfig(secret="super-secret-csrf-key-value-32-bytes")
     assert "secret=<redacted>" in repr(csrf_cfg)
-    assert "super-secret-csrf-key-value" not in repr(csrf_cfg)
+    assert "super-secret-csrf-key-value-32-bytes" not in repr(csrf_cfg)
 
     cred = PresentedCredential(value="raw-api-key-secret", slot="x-api-key", mechanism="api_key")
     assert "value=<redacted>" in repr(cred)

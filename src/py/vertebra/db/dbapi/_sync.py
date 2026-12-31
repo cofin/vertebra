@@ -6,7 +6,6 @@ The PEP 249 exception names are the ``vertebra._vertebra`` classes, so ``Interfa
 
 import datetime
 import inspect
-import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
@@ -24,7 +23,7 @@ from vertebra.typing import (
     UnsupportedBackendError,
     VertebraError,
 )
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import import_module, import_optional
 
 __all__ = (
     "BFILE",
@@ -863,7 +862,7 @@ def _parse_dbapi_scheme(url: str) -> tuple[str, str, str, str]:
     base_scheme = scheme
     if "+" in scheme:
         prefix, _, driver_tag = scheme.rpartition("+")
-        if driver_tag in {"vtb", "vertebra", "vtb_async", "vertebra_async"}:
+        if driver_tag in {"vertebra", "vertebra_async"}:
             base_scheme = prefix
     return scheme, base_scheme, sep, rest
 
@@ -1019,8 +1018,9 @@ def apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
         return
     lowered = dialect.lower()
     if lowered == "sqlite":
-        module_obj.sqlite_version = sqlite3.sqlite_version
-        module_obj.sqlite_version_info = sqlite3.sqlite_version_info
+        sqlite_mod = import_module("sqlite3")
+        module_obj.sqlite_version = sqlite_mod.sqlite_version
+        module_obj.sqlite_version_info = sqlite_mod.sqlite_version_info
     elif lowered == "oracle":
         oracle_mod = import_optional("vertebra.db.adapters.oracle._native")
         out_bind_var = getattr(oracle_mod, "OracleOutBindVar", None) if oracle_mod is not None else None

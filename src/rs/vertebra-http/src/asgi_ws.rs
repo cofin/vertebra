@@ -181,8 +181,12 @@ fn decode_reject_headers(headers_raw: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn backpressure_status(reason: crate::backpressure::RejectionReason) -> HttpResponse {
-    let status = StatusCode::from_u16(reason.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+fn backpressure_status(
+    reason: crate::backpressure::RejectionReason,
+    overload_status: Option<u16>,
+) -> HttpResponse {
+    let status = StatusCode::from_u16(reason.status_with_override(overload_status))
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
     let message = match reason {
         crate::backpressure::RejectionReason::CircuitOpen => "Too Many Requests",
         _ => "Service Unavailable",
@@ -431,11 +435,12 @@ pub async fn handle_asgi_websocket_upgrade(
         return plain_status(StatusCode::UPGRADE_REQUIRED, "Upgrade Required");
     };
 
-    let req_path = parts.uri.path();
+    let raw_path = parts.uri.path();
+    let bp_path = vertebra_core::router::collapse_repeated_slashes(raw_path);
     let handshake_permit = if let Some(controller) = state.dispatcher.backpressure() {
-        match controller.try_acquire_for_path(req_path).await {
+        match controller.try_acquire_for_path(bp_path.as_ref()).await {
             Ok(permit) => Some(permit),
-            Err(reason) => return backpressure_status(reason),
+            Err(reason) => return backpressure_status(reason, controller.overload_status()),
         }
     } else {
         None
@@ -443,7 +448,7 @@ pub async fn handle_asgi_websocket_upgrade(
     let stream_guard = if let Some(controller) = state.dispatcher.backpressure() {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(reason) => return backpressure_status(reason),
+            Err(reason) => return backpressure_status(reason, controller.overload_status()),
         }
     } else {
         None
@@ -463,7 +468,7 @@ pub async fn handle_asgi_websocket_upgrade(
         vertebra_core::protocol::flags::NONE
     };
     let headers_mp = encode_request_headers_for_ws(&parts.headers, &parts.uri);
-    let open_body = encode_open_body(conn_id, state.config.bind, req_path.as_bytes(), secure);
+    let open_body = encode_open_body(conn_id, state.config.bind, raw_path.as_bytes(), secure);
 
     let reply = dispatch_ws_op(
         state,
@@ -560,7 +565,7 @@ pub async fn handle_asgi_websocket_upgrade(
     .map(Either::Left);
 
     let ws_state = Arc::clone(state);
-    let ws_path = req_path.to_owned();
+    let ws_path = raw_path.to_owned();
     let chunk_limit = client_chunk_limit(state, &path_and_query, home);
     let mut frame_rx = frame_receiver.into_inner();
 

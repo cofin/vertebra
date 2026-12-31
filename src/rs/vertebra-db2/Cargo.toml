@@ -24,11 +24,10 @@ chrono = { workspace = true }
 justybase-db2 = "=0.1.0-alpha.3"
 pyo3 = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3", "rustls-provider"] }
 
 [build-dependencies]
@@ -36,7 +35,7 @@ pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 vertebra-test-support = { path = "../vertebra-test-support", features = ["broker", "loopback"] }
 
 [lints]

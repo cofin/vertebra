@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-db2"
-version = "0.13.0"
+version = "0.14.0"
 description = "Standalone IBM Db2 LUW (DRDA) driver, pool, DB-API 2.0, SQLAlchemy, and SQLSpec client for Python with no IBM CLI or ODBC driver."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "Vertebra Contributors" }]
-dependencies = ["vertebra-core==0.13.0"]
+dependencies = ["vertebra-core==0.14.0"]
 keywords = [
     "db2",
     "ibm-db2",
@@ -59,12 +59,14 @@ include = [
     { path = "vertebra/db/adapters/db2/_native.pyi", format = ["sdist", "wheel"] },
 ]
 exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
     "**/py/vertebra/**/*.py",
     "**/py/vertebra/**/*.so",
     "**/py/vertebra/**/*.pyd",
     "**/py/vertebra/**/*.dylib",
     "**/py/vertebra/py.typed",
-    "**/py/vertebra/_vertebra.pyi",
+    "**/py/vertebra/_vertebra/**",
     "**/py/vertebra/framework/**",
     "**/py/vertebra/server/**",
     "**/py/vertebra/build/**",

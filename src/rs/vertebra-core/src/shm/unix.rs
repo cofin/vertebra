@@ -21,26 +21,97 @@ enum AttachOrRetry {
     Err(ShmError),
 }
 
+fn set_cloexec(fd: RawFd) {
+    // SAFETY: `fd` is an open file descriptor owned by the caller; `F_GETFD`/`F_SETFD`
+    // only query and update the descriptor's `FD_CLOEXEC` flag.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+fn validate_stat_mode_and_uid(st: &libc::stat, is_file_backed: bool) -> Result<(), ShmError> {
+    let fmt = st.st_mode & libc::S_IFMT;
+    #[cfg(target_os = "linux")]
+    let valid_type = {
+        let _ = is_file_backed;
+        fmt == libc::S_IFREG
+    };
+    #[cfg(not(target_os = "linux"))]
+    let valid_type = if is_file_backed {
+        fmt == libc::S_IFREG
+    } else {
+        fmt == libc::S_IFREG || fmt == 0
+    };
+    if !valid_type {
+        return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+    }
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    if st.st_uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+    }
+    Ok(())
+}
+
+fn random_nonce_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64) << 32)
+    }
+}
+
 impl ShmRegion {
     /// Open an existing named region (Unix only).
     pub fn open_named(name: &str, size: usize) -> Result<Self, ShmError> {
         if size == 0 {
             return Err(ShmError::InvalidSize);
         }
+        Self::open_named_impl(name, Some(size))
+    }
+
+    /// Open an existing named region and map its full usable length in a single `open` + `fstat`
+    /// + `mmap` sequence (Unix only).
+    pub fn open_named_full(name: &str) -> Result<Self, ShmError> {
+        Self::open_named_impl(name, None)
+    }
+
+    fn open_named_impl(name: &str, min_size: Option<usize>) -> Result<Self, ShmError> {
         validate_name(name)?;
-        let req_user_len = align_to_page(size)?;
+        let req_user_len = match min_size {
+            Some(size) => Some(align_to_page(size)?),
+            None => None,
+        };
         let page = os_page_size()?;
         let cname = CString::new(name)?;
+        let is_file_backed = name.starts_with("/tmp/vtb-");
         let start = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(INIT_WAIT_TIMEOUT_MS);
 
         loop {
-            let fd = if name.starts_with("/tmp/vtb-") {
+            let fd = if is_file_backed {
                 // SAFETY: `cname` is a validated NUL-terminated `/tmp/vtb-*` path `CString`.
-                unsafe { libc::open(cname.as_ptr(), libc::O_RDWR, 0o600) }
+                unsafe {
+                    libc::open(
+                        cname.as_ptr(),
+                        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        0o600,
+                    )
+                }
             } else {
                 // SAFETY: `cname` is a validated NUL-terminated POSIX SHM name `CString`.
-                unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) }
+                let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) };
+                if fd >= 0 {
+                    set_cloexec(fd);
+                }
+                fd
             };
             if fd < 0 {
                 return Err(io::Error::last_os_error().into());
@@ -53,6 +124,10 @@ impl ShmRegion {
                     let err = io::Error::last_os_error();
                     libc::close(fd);
                     return Err(err.into());
+                }
+                if let Err(err) = validate_stat_mode_and_uid(&st, is_file_backed) {
+                    libc::close(fd);
+                    return Err(err);
                 }
                 if st.st_size < 0 {
                     libc::close(fd);
@@ -73,7 +148,9 @@ impl ShmRegion {
                 continue;
             }
 
-            if file_len < req_user_len {
+            if let Some(min_len) = req_user_len
+                && file_len < min_len
+            {
                 // SAFETY: `fd` was opened above and is closed on size validation failure.
                 unsafe {
                     libc::close(fd);
@@ -81,13 +158,12 @@ impl ShmRegion {
                 return Err(ShmError::InvalidSize);
             }
 
-            let has_trailer_shape = !name.starts_with("/tmp/vtb-")
-                && file_len >= page * 2
-                && file_len.is_multiple_of(page);
+            let has_trailer_shape =
+                !is_file_backed && file_len >= page * 2 && file_len.is_multiple_of(page);
             let map_len = if has_trailer_shape {
                 file_len
             } else {
-                req_user_len
+                req_user_len.unwrap_or(file_len)
             };
 
             // SAFETY: `fd` is an open shared-memory descriptor backed by at least `map_len` bytes.
@@ -128,19 +204,23 @@ impl ShmRegion {
                         drop(region);
                         return Err(ShmError::InvalidSize);
                     };
-                    if available_user_len > trailer_off {
+                    if available_user_len == 0 || available_user_len > trailer_off {
                         drop(region);
                         return Err(ShmError::InvalidSize);
                     }
-                    if available_user_len < req_user_len {
-                        let pid = owner_page.header.owner_pid.load(Ordering::Acquire);
-                        drop(region);
-                        if pid != 0 && is_pid_alive(pid) {
-                            return Err(ShmError::InUse { owner_pid: pid });
+                    if let Some(min_len) = req_user_len {
+                        if available_user_len < min_len {
+                            let pid = owner_page.header.owner_pid.load(Ordering::Acquire);
+                            drop(region);
+                            if pid != 0 && is_pid_alive(pid) {
+                                return Err(ShmError::InUse { owner_pid: pid });
+                            }
+                            return Err(ShmError::InvalidSize);
                         }
-                        return Err(ShmError::InvalidSize);
+                        region.len = min_len;
+                    } else {
+                        region.len = available_user_len;
                     }
-                    region.len = req_user_len;
                     region.owner_header_offset = Some(trailer_off);
                 } else {
                     drop(region);
@@ -293,6 +373,7 @@ impl ShmRegion {
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
+        set_cloexec(fd);
         // SAFETY: `fd` is exclusively owned here and truncated before mapping.
         unsafe {
             if libc::ftruncate(fd, total_len as libc::off_t) != 0 {
@@ -359,6 +440,7 @@ impl ShmRegion {
                 }
                 return Err(CreateOrOpenConflict::Err(err.into()));
             }
+            set_cloexec(fd);
             let (file_len, dev, ino) = match stat_fd(fd) {
                 Ok(info) => info,
                 Err(err) => {
@@ -483,6 +565,7 @@ impl ShmRegion {
             }
             return Err(AttachOrRetry::Err(err.into()));
         }
+        set_cloexec(fd);
         let (file_len, dev, ino) = match stat_fd(fd) {
             Ok(info) => info,
             Err(err) => {
@@ -627,15 +710,12 @@ impl ShmRegion {
         }
         let size = align_to_page(size)?;
         let cname = CString::new(path)?;
-        // SAFETY: `cname` is a valid NUL-terminated `CString`.
-        unsafe {
-            let _ = libc::unlink(cname.as_ptr());
-        }
-        // SAFETY: `cname` is a valid NUL-terminated `CString` and flags create the file atomically.
+        // SAFETY: `cname` is a valid NUL-terminated `CString` and flags create the file atomically
+        // without following symlinks or leaking the descriptor across `exec`.
         let fd = unsafe {
             libc::open(
                 cname.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o600,
             )
         };
@@ -694,17 +774,31 @@ impl ShmRegion {
             || !dev_shm_has_headroom(size.saturating_add(8 * 1024 * 1024));
 
         if !prefer_tmp {
-            let name = format!("/vtb-{prefix}-{pid:x}-{seq:x}");
-            if let Ok(mut region) = Self::create_named(&name, size) {
-                region.disarm_unlink();
-                return Ok((name, region));
+            // Keep POSIX SHM names <= 30 chars for macOS XNU `PSHMNAMLEN` (31 bytes).
+            let compact_prefix: String = prefix.chars().take(8).collect();
+            for _ in 0..4 {
+                let nonce = random_nonce_u64();
+                let name = format!("/vtb-{compact_prefix}-{nonce:016x}");
+                if let Ok(mut region) = Self::create_named(&name, size) {
+                    region.disarm_unlink();
+                    return Ok((name, region));
+                }
             }
         }
 
-        let tmp_name = format!("/tmp/vtb-{prefix}-{pid:x}-{seq:x}");
-        let mut region = Self::create_file_backed(&tmp_name, size)?;
-        region.disarm_unlink();
-        Ok((tmp_name, region))
+        for _ in 0..4 {
+            let nonce = random_nonce_u64();
+            let tmp_name = format!("/tmp/vtb-{prefix}-{pid:x}-{seq:x}-{nonce:016x}");
+            match Self::create_file_backed(&tmp_name, size) {
+                Ok(mut region) => {
+                    region.disarm_unlink();
+                    return Ok((tmp_name, region));
+                }
+                Err(ShmError::Sys(ref err)) if err.raw_os_error() == Some(libc::EEXIST) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::EEXIST).into())
     }
 }
 
@@ -750,8 +844,14 @@ pub(super) fn create_shm_open_region(size: usize) -> Result<ShmRegion, ShmError>
     let seq = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
     loop {
         // macOS XNU limits POSIX shared memory names (PSHMNAMLEN) to 31 bytes
-        // including the leading slash. Keep the generated name compact.
-        let name = format!("/vtb-{pid:x}-{seq:x}-{attempt:x}");
+        // including the leading slash. Keep the generated name compact with a random nonce.
+        let nonce = random_nonce_u64() as u32;
+        let name = format!("/vtb-{pid:x}-{seq:x}-{nonce:08x}");
+        let name = if name.len() > 30 {
+            format!("/vtb-{nonce:08x}-{attempt:x}")
+        } else {
+            name
+        };
         let cname = CString::new(name)?;
         // SAFETY: `cname` is a valid NUL-terminated `CString` and `O_CREAT | O_EXCL` creates atomically.
         let fd = unsafe {
@@ -762,6 +862,7 @@ pub(super) fn create_shm_open_region(size: usize) -> Result<ShmRegion, ShmError>
             )
         };
         if fd >= 0 {
+            set_cloexec(fd);
             // SAFETY: `fd` is exclusively owned, truncated to page-aligned `size`, mapped, and
             // unlinked from `/dev/shm` so only the anonymous FD mapping remains.
             unsafe {
@@ -847,6 +948,7 @@ fn stat_fd(fd: RawFd) -> Result<(usize, libc::dev_t, libc::ino_t), ShmError> {
         if libc::fstat(fd, &mut st) != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        validate_stat_mode_and_uid(&st, false)?;
         if st.st_size < 0 {
             return Err(ShmError::InvalidSize);
         }
@@ -930,6 +1032,7 @@ fn try_unlink_stale_locked(
     // SAFETY: `cname` is a validated NUL-terminated SHM name.
     let cur_fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
     let matches_inode = if cur_fd >= 0 {
+        set_cloexec(cur_fd);
         let matched = stat_fd(cur_fd).is_ok_and(|(_, d, i)| d == expected_dev && i == expected_ino);
         // SAFETY: `cur_fd` was opened above.
         unsafe {
@@ -989,6 +1092,7 @@ pub(crate) fn try_unlink_if_dead_owner(name: &str) -> bool {
     if fd < 0 {
         return false;
     }
+    set_cloexec(fd);
     let Ok((file_len, dev, ino)) = stat_fd(fd) else {
         // SAFETY: `fd` was opened above.
         unsafe {
@@ -1055,6 +1159,7 @@ pub fn probe_owner_pid(name: &str) -> Option<u32> {
     if fd < 0 {
         return None;
     }
+    set_cloexec(fd);
     let (file_len, _, _) = match stat_fd(fd) {
         Ok(info) => info,
         Err(_) => {

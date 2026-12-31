@@ -25,6 +25,11 @@ pub struct BackpressureConfig {
     pub max_active_streams: usize,
     /// Priority route paths or prefixes (e.g. `/healthz`, `/readyz`) that bypass unary shedding.
     pub priority_routes: Vec<String>,
+    /// Optional HTTP status override for overload/shedding rejections.
+    ///
+    /// When `None`, `Saturated` / `QueueTimeout` / `StreamLimitExceeded` return `503` and
+    /// `CircuitOpen` returns `429`.
+    pub overload_status: Option<u16>,
     /// Circuit-breaker thresholds.
     pub circuit_breaker: CircuitBreakerConfig,
 }
@@ -41,6 +46,7 @@ impl Default for BackpressureConfig {
                 "/readyz".to_string(),
                 "/__vertebra/health".to_string(),
             ],
+            overload_status: None,
             circuit_breaker: CircuitBreakerConfig::default(),
         }
     }
@@ -87,16 +93,21 @@ impl RejectionReason {
             Self::CircuitOpen => 429,
         }
     }
+
+    /// HTTP status code honoring an optional configured overload status override.
+    pub fn status_with_override(&self, overload_status: Option<u16>) -> u16 {
+        overload_status.unwrap_or_else(|| self.status())
+    }
 }
 
-/// Atomic counters exposed via the metrics snapshot.
+/// Atomic counters exposed via the metrics snapshot, padded to isolate cache lines across cores.
 #[derive(Debug, Default)]
 struct BackpressureMetrics {
-    accepted: AtomicU64,
-    saturated_rejected: AtomicU64,
-    queue_rejected: AtomicU64,
-    circuit_rejected: AtomicU64,
-    timeout_rejected: AtomicU64,
+    accepted: CacheLine<AtomicU64>,
+    saturated_rejected: CacheLine<AtomicU64>,
+    queue_rejected: CacheLine<AtomicU64>,
+    circuit_rejected: CacheLine<AtomicU64>,
+    timeout_rejected: CacheLine<AtomicU64>,
 }
 
 /// Plain snapshot of the controller's counters for the health endpoint.
@@ -1070,6 +1081,18 @@ impl BackpressureController {
                 }
             }
         }
+    }
+
+    /// Configured optional HTTP status override for backpressure rejections.
+    #[inline]
+    pub fn overload_status(&self) -> Option<u16> {
+        self.config.overload_status
+    }
+
+    /// Resolve the HTTP status code for a rejection reason, honoring `overload_status` if set.
+    #[inline]
+    pub fn rejection_status(&self, reason: RejectionReason) -> u16 {
+        reason.status_with_override(self.config.overload_status)
     }
 
     /// Return a point-in-time snapshot of the controller's counters.

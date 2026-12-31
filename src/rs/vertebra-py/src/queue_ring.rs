@@ -968,6 +968,72 @@ impl SharedQueue {
     }
 }
 
+const QUEUE_INLINE_THRESHOLD_BYTES: usize = 65_536;
+
+impl SharedQueue {
+    fn try_push_inline(&self, payload: &[u8]) -> PyResult<Option<usize>> {
+        if payload.len() > QUEUE_INLINE_THRESHOLD_BYTES || payload.len() > self.slot_bytes {
+            return Ok(None);
+        }
+        let ring = self.ring()?;
+        if payload.len() > ring.layout.slot_bytes {
+            return Ok(None);
+        }
+        let hdr = ring.header();
+        let Some(_guard) = ShmMutex(&hdr.ring_lock).try_lock() else {
+            return Ok(None);
+        };
+        if ring.closed.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err("SharedQueue is closed"));
+        }
+        let head = hdr.head.load(Ordering::Acquire);
+        let tail = hdr.tail.load(Ordering::Acquire);
+        if tail.saturating_sub(head) as usize >= ring.layout.capacity {
+            return Err(PyOverflowError::new_err("SharedQueue is full"));
+        }
+        let idx = (tail as usize) % ring.layout.capacity;
+        let meta = ring.ring_meta_mut(idx);
+        meta.len = payload.len() as u32;
+        meta.flags = RING_FLAG_INLINE;
+        ring.ring_payload_mut(idx)[..payload.len()].copy_from_slice(payload);
+        let new_tail = tail + 1;
+        hdr.tail.store(new_tail, Ordering::Release);
+        let depth = new_tail.saturating_sub(head) as usize;
+        drop(_guard);
+        hdr.notify_epoch.fetch_add(1, Ordering::AcqRel);
+        #[cfg(windows)]
+        {
+            let _ = ring.notify_event().signal();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = wake_one(&hdr.notify_epoch);
+        }
+        Ok(Some(depth))
+    }
+
+    fn try_pop_inline(&self) -> PyResult<Option<Option<Vec<u8>>>> {
+        let ring = self.ring()?;
+        let hdr = ring.header();
+        let Some(_guard) = ShmMutex(&hdr.ring_lock).try_lock() else {
+            return Ok(None);
+        };
+        let head = hdr.head.load(Ordering::Acquire);
+        if head >= hdr.tail.load(Ordering::Acquire) {
+            return Ok(Some(None));
+        }
+        let idx = (head as usize) % ring.layout.capacity;
+        let meta = ring.ring_meta(idx);
+        let len = (meta.len as usize).min(ring.layout.slot_bytes);
+        if meta.flags == RING_FLAG_SPILLED || len > QUEUE_INLINE_THRESHOLD_BYTES {
+            return Ok(None);
+        }
+        let bytes = ring.ring_payload(idx)[..len].to_vec();
+        hdr.head.store(head + 1, Ordering::Release);
+        Ok(Some(Some(bytes)))
+    }
+}
+
 #[pymethods]
 impl SharedQueue {
     #[new]
@@ -1003,10 +1069,16 @@ impl SharedQueue {
     }
 
     fn push(&self, py: Python<'_>, payload: &[u8]) -> PyResult<usize> {
+        if let Some(depth) = self.try_push_inline(payload)? {
+            return Ok(depth);
+        }
         py.detach(|| self.push_inner(payload))
     }
 
     fn pop(&self, py: Python<'_>) -> PyResult<Option<Vec<u8>>> {
+        if let Some(item) = self.try_pop_inline()? {
+            return Ok(item);
+        }
         py.detach(|| self.pop_inner())
     }
 
@@ -1047,12 +1119,12 @@ impl SharedQueue {
     }
 
     #[pyo3(signature = (wake_all_waiters = false))]
-    fn wake(&self, py: Python<'_>, wake_all_waiters: bool) -> PyResult<()> {
-        py.detach(|| self.wake_inner(wake_all_waiters))
+    fn wake(&self, wake_all_waiters: bool) -> PyResult<()> {
+        self.wake_inner(wake_all_waiters)
     }
 
-    fn pending_len(&self, py: Python<'_>) -> PyResult<usize> {
-        py.detach(|| self.pending_len_inner())
+    fn pending_len(&self) -> PyResult<usize> {
+        self.pending_len_inner()
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

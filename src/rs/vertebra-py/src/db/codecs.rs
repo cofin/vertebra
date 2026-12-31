@@ -72,13 +72,25 @@ pub type PgCopyRowBatch = Vec<Vec<Option<Vec<u8>>>>;
 /// Type alias for a resolved Oracle TNS alias tuple `(host, port, service_name, sid, security_cert_dn)`.
 pub type ResolvedTnsAlias = (String, u16, Option<String>, Option<String>, Option<String>);
 
+const DETACH_THRESHOLD_BYTES: usize = 65_536;
+
 /// Encode rows into a PostgreSQL binary `COPY` stream (`PGCOPY\n\xff\r\n\0`).
 #[pyfunction]
 pub fn encode_pgcopy_rows<'py>(
     py: Python<'py>,
     rows: PgCopyRowBatch,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let encoded = py.detach(move || encode_pgcopy_binary_rows(&rows));
+    let total_bytes: usize = rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .filter_map(|cell| cell.as_ref())
+        .map(Vec::len)
+        .sum();
+    let encoded = if total_bytes > DETACH_THRESHOLD_BYTES || rows.len() > 256 {
+        py.detach(move || encode_pgcopy_binary_rows(&rows))
+    } else {
+        encode_pgcopy_binary_rows(&rows)
+    };
     PyBytes::new_with(py, encoded.len(), |buf| {
         buf.copy_from_slice(&encoded);
         Ok(())
@@ -88,21 +100,33 @@ pub fn encode_pgcopy_rows<'py>(
 /// Decode a PostgreSQL binary `COPY` stream (`PGCOPY\n\xff\r\n\0`) into rows of optional byte slices.
 #[pyfunction]
 pub fn decode_pgcopy_rows(py: Python<'_>, data: &[u8]) -> PyResult<PgCopyRowBatch> {
-    py.detach(|| decode_pgcopy_binary_rows(data))
-        .map_err(PyValueError::new_err)
+    let res = if data.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| decode_pgcopy_binary_rows(data))
+    } else {
+        decode_pgcopy_binary_rows(data)
+    };
+    res.map_err(PyValueError::new_err)
 }
 
 /// Parse an Oracle `tnsnames.ora` file into a dictionary of uppercase alias -> descriptor string.
 #[pyfunction]
 pub fn parse_tnsnames_ora(py: Python<'_>, contents: &str) -> HashMap<String, String> {
-    py.detach(|| rs_parse_tnsnames_ora(contents))
+    if contents.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| rs_parse_tnsnames_ora(contents))
+    } else {
+        rs_parse_tnsnames_ora(contents)
+    }
 }
 
 /// Resolve a TNS alias from `tnsnames.ora` into `(host, port, service_name, sid, security_cert_dn)`.
 #[pyfunction]
 pub fn resolve_tns_alias(py: Python<'_>, contents: &str, alias: &str) -> Option<ResolvedTnsAlias> {
-    py.detach(|| rs_resolve_tns_alias(contents, alias))
-        .map(|d| (d.host, d.port, d.service_name, d.sid, d.security_cert_dn))
+    let resolved = if contents.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| rs_resolve_tns_alias(contents, alias))
+    } else {
+        rs_resolve_tns_alias(contents, alias)
+    };
+    resolved.map(|d| (d.host, d.port, d.service_name, d.sid, d.security_cert_dn))
 }
 
 fn is_immutable_buffer_exporter(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -209,7 +233,12 @@ macro_rules! define_vector_codec_pair {
         $(#[$dec_meta])*
         #[pyfunction]
         pub fn $dec_name(py: Python<'_>, data: &[u8]) -> PyResult<Vec<$dec_ty>> {
-            py.detach(|| $rs_dec(data)).map_err(PyValueError::new_err)
+            let res = if data.len() > DETACH_THRESHOLD_BYTES {
+                py.detach(|| $rs_dec(data))
+            } else {
+                $rs_dec(data)
+            };
+            res.map_err(PyValueError::new_err)
         }
     };
     (
@@ -231,7 +260,12 @@ macro_rules! define_vector_codec_pair {
         $(#[$dec_meta])*
         #[pyfunction]
         pub fn $dec_name(py: Python<'_>, data: &[u8]) -> PyResult<Vec<$dec_ty>> {
-            py.detach(|| $rs_dec(data)).map_err(PyValueError::new_err)
+            let res = if data.len() > DETACH_THRESHOLD_BYTES {
+                py.detach(|| $rs_dec(data))
+            } else {
+                $rs_dec(data)
+            };
+            res.map_err(PyValueError::new_err)
         }
     };
 }
@@ -290,16 +324,23 @@ pub fn decode_pgvector_bit<'py>(
     py: Python<'py>,
     data: &[u8],
 ) -> PyResult<(Bound<'py, PyBytes>, usize)> {
-    let (raw, bit_len) = py
-        .detach(|| rs_decode_pgvector_bit(data))
-        .map_err(PyValueError::new_err)?;
+    let res = if data.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| rs_decode_pgvector_bit(data))
+    } else {
+        rs_decode_pgvector_bit(data)
+    };
+    let (raw, bit_len) = res.map_err(PyValueError::new_err)?;
     Ok((bytes_to_py(py, &raw)?, bit_len))
 }
 
 /// Encode JSON bytes with an Oracle 26ai `OSON` binary header (`\xff\x4a\x5a`).
 #[pyfunction]
 pub fn encode_oson_payload<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
-    let bytes = py.detach(|| rs_encode_oson_payload(data));
+    let bytes = if data.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| rs_encode_oson_payload(data))
+    } else {
+        rs_encode_oson_payload(data)
+    };
     bytes_to_py(py, &bytes)
 }
 
@@ -320,7 +361,11 @@ pub fn encode_ttc_session_attrs<'py>(
     action: Option<String>,
     ecid: Option<String>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let bytes = py.detach(move || {
+    let total_len = client_id.as_deref().map_or(0, str::len)
+        + module.as_deref().map_or(0, str::len)
+        + action.as_deref().map_or(0, str::len)
+        + ecid.as_deref().map_or(0, str::len);
+    let encode = move || {
         let attrs = OracleSessionAttrs {
             client_identifier: client_id,
             module,
@@ -328,7 +373,12 @@ pub fn encode_ttc_session_attrs<'py>(
             ecid,
         };
         attrs.encode_ttc_piggyback_session_attrs()
-    });
+    };
+    let bytes = if total_len > DETACH_THRESHOLD_BYTES {
+        py.detach(encode)
+    } else {
+        encode()
+    };
     PyBytes::new_with(py, bytes.len(), |buf| {
         buf.copy_from_slice(&bytes);
         Ok(())
@@ -338,7 +388,11 @@ pub fn encode_ttc_session_attrs<'py>(
 /// Rewrite `?` and `$1`/`$2` placeholders to SQL Server `@P1, @P2, ...` while preserving literals and comments.
 #[pyfunction]
 pub fn rewrite_mssql_placeholders(py: Python<'_>, sql: &str) -> (String, usize) {
-    py.detach(|| rs_rewrite_mssql_placeholders(sql))
+    if sql.len() > DETACH_THRESHOLD_BYTES {
+        py.detach(|| rs_rewrite_mssql_placeholders(sql))
+    } else {
+        rs_rewrite_mssql_placeholders(sql)
+    }
 }
 
 /// Generate DuckDB 2.0-safe post-initialization `SET` statements.

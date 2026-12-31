@@ -390,7 +390,7 @@ class ServerBinaryBuilder:
                 name
                 for name in archive.namelist()
                 if name == "vertebra/bin/vertebra-server"
-                or name.endswith((".data/scripts/vertebra-server", ".so", ".dylib"))
+                or name.endswith((".data/scripts/vertebra-server", ".data/scripts/vtb", ".so", ".dylib"))
             ]
             for member in sorted(macho_members):
                 extracted = Path(archive.extract(member, path=tmp_dir))
@@ -557,7 +557,8 @@ class ServerBinaryBuilder:
             server_members = [
                 name
                 for name in archive.namelist()
-                if name == "vertebra/bin/vertebra-server" or name.endswith(".data/scripts/vertebra-server")
+                if name == "vertebra/bin/vertebra-server"
+                or name.endswith((".data/scripts/vertebra-server", ".data/scripts/vtb"))
             ]
             for member in sorted(server_members):
                 extracted = Path(archive.extract(member, path=work_dir))

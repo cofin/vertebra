@@ -1,4 +1,4 @@
-# Readers, Writers, Signing & Range Responses
+# Readers, writers, signing, and range responses
 
 File-like readers and writers, object metadata and URL signing, GCS token caches, HTTP Range streaming, and storage errors.
 
@@ -49,14 +49,14 @@ Readers support `read`, `read_at`, `seek`, `tell`, and `close`; the async reader
 
 `vertebra.storage` re-exports OAuth bearer token caches (`SyncGcpTokenCache`, `AsyncGcpTokenCache`, `GcpTokenSnapshot`) and audience-bound OIDC ID token caches (`SyncGcpIdTokenCache`, `AsyncGcpIdTokenCache`, `GcpIdTokenSnapshot`) from `vertebra._vertebra`. It also provides `SyncGcsBearerSecretProvider` and `AsyncGcsBearerSecretProvider` for DuckDB GCS bearer-token rotation. Passing one cache via `token_cache=` or `id_token_cache=` shares a single token and refresh schedule across multiple stores, secret providers, or embedders. Call `get_token()` to fetch a snapshot, or `to_async()` and `to_sync()` to switch between handles sharing the same native cache. See the [authentication guide](../../usage/storage-auth-and-signing.md#google-cloud-credentials-and-token-caches) for construction, ADC discovery order, and sharing.
 
-::: vertebra.storage._secrets.SyncGcsBearerSecretProvider
+::: vertebra.storage.SyncGcsBearerSecretProvider
     options:
       heading_level: 4
       show_bases: false
       show_source: false
       members: false
 
-::: vertebra.storage._secrets.AsyncGcsBearerSecretProvider
+::: vertebra.storage.AsyncGcsBearerSecretProvider
     options:
       heading_level: 4
       show_bases: false

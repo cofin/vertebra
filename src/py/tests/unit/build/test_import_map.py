@@ -144,7 +144,7 @@ def test_generate_import_map_include_client_and_sync_wheel_bundle(tmp_path: Path
     assert pkg["version"] != "0.1.0"
     assert mapped["imports"]["@vertebra/client/react"] == "/__vertebra/client/react/index.js"
     assert mapped["imports"]["@vertebra/client/hmr"] == "/__vertebra/client/hmr/index.js"
-    assert mapped["imports"]["@vertebra/client/acp"] == "/__vertebra/client/acp.js"
+    assert mapped["imports"]["@vertebra/client/agent/acp"] == "/__vertebra/client/agent/acp.js"
     for subpath, entry in pkg["exports"].items():
         specifier = "@vertebra/client" + subpath.removeprefix(".")
         assert mapped["imports"][specifier] == "/__vertebra/client/" + entry["import"].removeprefix("./")

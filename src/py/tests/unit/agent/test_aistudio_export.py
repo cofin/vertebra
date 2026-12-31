@@ -23,6 +23,7 @@ from click.testing import CliRunner
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
+from vertebra import __version__
 from vertebra.agent.acp.client import ACPClient
 from vertebra.agent.acp.models import ACPConfig
 from vertebra.agent.agents import Agent, AgentMessage
@@ -269,7 +270,7 @@ def test_export_aistudio_app_directory_and_zip_both_runtimes(
         pkg = decode_json(files["package.json"])
         assert pkg["engines"]["node"] == ">=22.0.0"
         assert "@google/genai" in pkg["dependencies"]
-        assert "@vertebra/client" in pkg["dependencies"]
+        assert pkg["dependencies"]["@vertebra/client"] == f"^{__version__}"
         assert "react" in pkg["dependencies"]
         assert "tailwindcss" in pkg["devDependencies"]
         assert "vite" in pkg["devDependencies"]

@@ -59,7 +59,7 @@ class ObjectStoreStaging:
         format: str,
         compression: str = "ZSTD",
     ) -> None:
-        """Write `cursor` synchronously to an `ObjectStore`, `ObjectStoreBackend`, or scheme-qualified URI."""
+        """Write `cursor` synchronously to an `ObjectStore`, `SQLSpecObjectStoreBackend`, or scheme-qualified URI."""
         if store is not None and hasattr(store, "write_arrow_cursor_sync"):
             object_key = cls._resolve_backend_path(store, destination_uri)
             file_fmt = cls._normalize_backend_file_format(format)
@@ -96,7 +96,7 @@ class ObjectStoreStaging:
         format: str,
         compression: str = "ZSTD",
     ) -> None:
-        """Write `cursor` asynchronously to an `ObjectStore`, `ObjectStoreBackend`, or scheme-qualified URI."""
+        """Write `cursor` asynchronously to an `ObjectStore`, `SQLSpecObjectStoreBackend`, or scheme-qualified URI."""
         if store is not None and hasattr(store, "write_arrow_cursor_async"):
             object_key = cls._resolve_backend_path(store, destination_uri)
             file_fmt = cls._normalize_backend_file_format(format)
@@ -133,7 +133,7 @@ class ObjectStoreStaging:
         store: Any | None,
         format: str,
     ) -> ArrowCursor:
-        """Read an `ArrowCursor` synchronously from an `ObjectStore`, `ObjectStoreBackend`, or URI."""
+        """Read an `ArrowCursor` synchronously from an `ObjectStore`, `SQLSpecObjectStoreBackend`, or URI."""
         if store is not None and hasattr(store, "read_arrow_sync"):
             object_key = cls._resolve_backend_path(store, uri)
             file_fmt = cls._normalize_backend_file_format(format)
@@ -164,7 +164,7 @@ class ObjectStoreStaging:
         store: Any | None,
         format: str,
     ) -> ArrowCursor:
-        """Read an `ArrowCursor` asynchronously from an `ObjectStore`, `ObjectStoreBackend`, or URI."""
+        """Read an `ArrowCursor` asynchronously from an `ObjectStore`, `SQLSpecObjectStoreBackend`, or URI."""
         if store is not None and hasattr(store, "read_arrow_async"):
             object_key = cls._resolve_backend_path(store, uri)
             file_fmt = cls._normalize_backend_file_format(format)

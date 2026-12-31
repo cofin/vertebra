@@ -76,8 +76,8 @@ def _is_db2_missing_table(exc: BaseException) -> bool:
 
 
 def _build_db2_sa_url(cfg: DB2Config, *, asynchronous: bool) -> URL:
-    """Build a SQLAlchemy ``db2+vtb`` or ``db2+vtb_async`` URL from ``DB2Config``."""
-    drivername = "db2+vtb_async" if asynchronous else "db2+vtb"
+    """Build a SQLAlchemy ``db2+vertebra`` or ``db2+vertebra_async`` URL from ``DB2Config``."""
+    drivername = "db2+vertebra_async" if asynchronous else "db2+vertebra"
     return URL.create(
         drivername=drivername,
         username=cfg.user or None,
@@ -89,8 +89,8 @@ def _build_db2_sa_url(cfg: DB2Config, *, asynchronous: bool) -> URL:
 
 
 def _build_sybase_sa_url(cfg: SybaseConfig, *, asynchronous: bool) -> URL:
-    """Build a SQLAlchemy ``sybase+vtb`` or ``sybase+vtb_async`` URL from ``SybaseConfig``."""
-    drivername = "sybase+vtb_async" if asynchronous else "sybase+vtb"
+    """Build a SQLAlchemy ``sybase+vertebra`` or ``sybase+vertebra_async`` URL from ``SybaseConfig``."""
+    drivername = "sybase+vertebra_async" if asynchronous else "sybase+vertebra"
     return URL.create(
         drivername=drivername,
         username=cfg.user or None,

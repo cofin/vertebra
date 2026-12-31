@@ -47,14 +47,11 @@ fn extract_ipc_buffer_arc(py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResul
         let vec = copy_pybuffer_to_vec(py, payload, &py_buf)?;
         return Ok(Arc::<[u8]>::from(vec));
     }
-    // SAFETY: `payload.as_ptr()` is a valid borrowed `PyObject*` while the GIL is held; fallback
-    // handles typed `memoryview` buffers (such as `int32` views) via `PyMemoryView_FromObject`.
-    let mv_ptr = unsafe { ffi::PyMemoryView_FromObject(payload.as_ptr()) };
-    if mv_ptr.is_null() {
-        return Err(PyErr::fetch(py));
-    }
-    // SAFETY: `mv_ptr` is a non-null owned `PyObject*` returned by `PyMemoryView_FromObject`.
-    let mv = unsafe { Bound::from_owned_ptr(py, mv_ptr) };
+    let mv = if let Ok(existing) = payload.cast::<PyMemoryView>() {
+        existing.clone()
+    } else {
+        PyMemoryView::from(payload)?
+    };
     let byte_mv = mv.call_method1(pyo3::intern!(py, "cast"), ("B",))?;
     let py_buf = PyBuffer::<u8>::get(&byte_mv)?;
     let vec = copy_pybuffer_to_vec(py, &byte_mv, &py_buf)?;
@@ -470,7 +467,11 @@ impl ArrowCursor {
         if let Ok(bytes) = payload.cast_exact::<PyBytes>() {
             return Self::write_ipc_to_shm(py, shm_name, bytes.as_bytes(), row_count);
         }
-        let view = PyMemoryView::from(payload)?;
+        let view = if let Ok(mv) = payload.cast::<PyMemoryView>() {
+            mv.clone()
+        } else {
+            PyMemoryView::from(payload)?
+        };
         if !view
             .getattr(pyo3::intern!(py, "c_contiguous"))?
             .is_truthy()?
@@ -766,13 +767,18 @@ impl ArrowCursor {
         let mut total_rows = 0usize;
         let mut processed_rows = 0usize;
         let mut batch_count = 0usize;
+        let detach_next =
+            !matches!(self.backing(), Some(ArrowBacking::Bytes(_))) && self.byte_len > 65_536;
         loop {
             if batch_count > 0 && (batch_count & PYLIST_BATCH_SIGNAL_CHECK_MASK) == 0 {
-                py.detach(|| ());
                 py.check_signals()?;
             }
             batch_count += 1;
-            let next_res = py.detach(|| reader.next());
+            let next_res = if detach_next {
+                py.detach(|| reader.next())
+            } else {
+                reader.next()
+            };
             let Some(batch_res) = next_res else {
                 break;
             };
@@ -824,7 +830,13 @@ impl ArrowCursor {
         let mut hydrator: Option<RowVectorcallHydrator<'py>> = None;
         let mut rows: Vec<Bound<'py, PyAny>> = Vec::new();
         let mut processed_rows = 0usize;
-        while let Some(batch) = py.detach(|| reader.next()) {
+        let detach_next =
+            !matches!(self.backing(), Some(ArrowBacking::Bytes(_))) && self.byte_len > 65_536;
+        while let Some(batch) = if detach_next {
+            py.detach(|| reader.next())
+        } else {
+            reader.next()
+        } {
             let batch = batch.map_err(|err| PyValueError::new_err(err.to_string()))?;
             let hydrator = match hydrator {
                 Some(ref mut h) => h,

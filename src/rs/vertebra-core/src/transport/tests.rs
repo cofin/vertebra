@@ -11,8 +11,8 @@ fn request_text_handles_non_ascii_and_invalid_bytes() {
 
 #[test]
 fn compact_params_reserve_only_the_encoded_size() {
-    let name = "x".repeat(260);
-    let value = "y".repeat(65540);
+    let name = "x".repeat(255);
+    let value = "y".repeat(65535);
     for count in [0, 1, 3, 4, 5, 6] {
         let pairs = std::iter::repeat_n((name.as_str(), value.as_str()), count);
         let encoded = encode_path_params_vec(pairs);
@@ -20,6 +20,11 @@ fn compact_params_reserve_only_the_encoded_size() {
         assert_eq!(encoded.len(), count * (3 + 255 + 65535));
         assert_eq!(iter_raw_headers(&encoded).count(), count);
     }
+
+    let oversized_name = "x".repeat(260);
+    let oversized_value = "y".repeat(65540);
+    assert!(encode_path_params_vec([(oversized_name.as_str(), "v")]).is_empty());
+    assert!(encode_path_params_vec([("k", oversized_value.as_str())]).is_empty());
 }
 
 #[test]

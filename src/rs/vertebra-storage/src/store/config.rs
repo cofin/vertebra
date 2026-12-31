@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use http_body_util::{BodyDataStream, StreamBody};
 use object_store::client::{
     ClientConfigKey, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody,
@@ -112,6 +111,16 @@ fn parse_client_duration(raw: &str) -> Option<Duration> {
     matched.then_some(total)
 }
 
+pub(crate) fn is_http_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http")
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
 pub(crate) fn validate_tls_profile_endpoint(
     tls_profile: TlsProfile,
     allow_http: bool,
@@ -125,7 +134,7 @@ pub(crate) fn validate_tls_profile_endpoint(
             "tls_profile='strict' cannot be combined with allow_http=true".to_string(),
         ));
     }
-    if endpoint.is_some_and(|ep| ep.trim().to_ascii_lowercase().starts_with("http://")) {
+    if endpoint.is_some_and(is_http_endpoint) {
         return Err(StorageError::InvalidInput(
             "tls_profile='strict' requires an https:// endpoint; http:// is not allowed"
                 .to_string(),
@@ -303,9 +312,8 @@ fn build_strict_reqwest_client(options: &ClientOptions) -> object_store::Result<
     if let Some(proxy_url) = options.get_config_value(&ClientConfigKey::ProxyUrl) {
         let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(map_http_client_error)?;
         if let Some(cert_pem) = options.get_config_value(&ClientConfigKey::ProxyCaCertificate) {
-            let certs = rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_http_client_error)?;
+            let certs = vertebra_core::tls::parse_pem_certs(cert_pem.as_bytes())
+                .map_err(|msg| map_http_client_error(std::io::Error::other(msg)))?;
             extra_roots.extend(certs);
         }
         if let Some(excludes) = options.get_config_value(&ClientConfigKey::ProxyExcludes) {
@@ -463,7 +471,35 @@ impl object_store::client::HttpConnector for GcsKmsHttpConnector {
     }
 }
 
+pub(crate) fn redact_url_for_error(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("redacted");
+            let _ = parsed.set_password(Some("redacted"));
+        }
+        if parsed.query().is_some() {
+            parsed.set_query(Some("redacted"));
+        }
+        if parsed.fragment().is_some() {
+            parsed.set_fragment(None);
+        }
+        return parsed.into();
+    }
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some((scheme, rest)) = without_query.split_once("://")
+        && let Some((_, host_and_path)) = rest.split_once('@')
+    {
+        return format!("{scheme}://redacted@{host_and_path}");
+    }
+    without_query.to_string()
+}
+
 fn reject_traversal_segments(raw: &str) -> Result<(), StorageError> {
+    if raw.contains('\0') {
+        return Err(StorageError::InvalidInput(
+            "invalid storage path: NUL byte is not allowed".to_string(),
+        ));
+    }
     for seg in raw.split(['/', '\\']) {
         if seg == ".."
             || seg.eq_ignore_ascii_case("%2e%2e")
@@ -627,11 +663,16 @@ pub(super) fn resolve_s3_endpoint(
     if !virtual_hosted_style {
         return Ok(Some(raw));
     }
-    let mut parsed = Url::parse(&raw)
-        .map_err(|e| StorageError::InvalidUrl(raw.clone(), format!("invalid S3 endpoint: {e}")))?;
+    let mut parsed = Url::parse(&raw).map_err(|e| {
+        StorageError::InvalidUrl(
+            redact_url_for_error(&raw),
+            format!("invalid S3 endpoint: {e}"),
+        )
+    })?;
     if matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) {
         return Err(StorageError::InvalidInput(format!(
-            "virtual_hosted_style requires a DNS endpoint host; IP-literal endpoint `{raw}` cannot carry a bucket subdomain"
+            "virtual_hosted_style requires a DNS endpoint host; IP-literal endpoint `{}` cannot carry a bucket subdomain",
+            redact_url_for_error(&raw)
         )));
     }
     if let Some(url::Host::Domain(domain)) = parsed.host() {
@@ -639,7 +680,10 @@ pub(super) fn resolve_s3_endpoint(
         if !domain.starts_with(&bucket_dot) {
             let new_host = format!("{bucket}.{domain}");
             parsed.set_host(Some(&new_host)).map_err(|e| {
-                StorageError::InvalidUrl(raw, format!("invalid virtual-hosted S3 host: {e}"))
+                StorageError::InvalidUrl(
+                    redact_url_for_error(&raw),
+                    format!("invalid virtual-hosted S3 host: {e}"),
+                )
             })?;
         }
     }
@@ -767,7 +811,7 @@ pub(super) fn build_http_client_options(
     opts
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum BackendConfig {
     Memory,
     Local {
@@ -844,6 +888,174 @@ pub enum BackendConfig {
     },
 }
 
+impl std::fmt::Debug for BackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Memory => f.write_str("Memory"),
+            Self::Local { root } => f.debug_struct("Local").field("root", root).finish(),
+            Self::S3 {
+                bucket,
+                region,
+                access_key_id,
+                secret_access_key,
+                session_token,
+                virtual_hosted_style,
+                endpoint,
+                proxy_url,
+                allow_http,
+                tls_profile,
+                timeouts,
+            } => f
+                .debug_struct("S3")
+                .field("bucket", bucket)
+                .field("region", region)
+                .field("access_key_id", access_key_id)
+                .field(
+                    "secret_access_key",
+                    &secret_access_key.as_ref().map(|_| "<redacted>"),
+                )
+                .field(
+                    "session_token",
+                    &session_token.as_ref().map(|_| "<redacted>"),
+                )
+                .field("virtual_hosted_style", virtual_hosted_style)
+                .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field("proxy_url", &proxy_url.as_deref().map(redact_url_for_error))
+                .field("allow_http", allow_http)
+                .field("tls_profile", tls_profile)
+                .field("timeouts", timeouts)
+                .finish(),
+            Self::Gcs {
+                bucket,
+                service_account_path,
+                service_account_key,
+                application_credentials_path,
+                access_token,
+                credential_cache,
+                quota_project_id,
+                kms_key_name,
+                endpoint,
+                allow_http,
+                skip_signature,
+                allow_ambient_adc,
+                tls_profile,
+                timeouts,
+            } => f
+                .debug_struct("Gcs")
+                .field("bucket", bucket)
+                .field("service_account_path", service_account_path)
+                .field(
+                    "service_account_key",
+                    &service_account_key.as_ref().map(|_| "<redacted>"),
+                )
+                .field("application_credentials_path", application_credentials_path)
+                .field("access_token", &access_token.as_ref().map(|_| "<redacted>"))
+                .field(
+                    "credential_cache",
+                    &credential_cache.as_ref().map(|_| "<token-cache>"),
+                )
+                .field("quota_project_id", quota_project_id)
+                .field("kms_key_name", kms_key_name)
+                .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field("allow_http", allow_http)
+                .field("skip_signature", skip_signature)
+                .field("allow_ambient_adc", allow_ambient_adc)
+                .field("tls_profile", tls_profile)
+                .field("timeouts", timeouts)
+                .finish(),
+            Self::Azure {
+                container,
+                account,
+                access_key,
+                sas_token,
+                tenant_id,
+                client_id,
+                client_secret,
+                endpoint,
+                allow_http,
+                tls_profile,
+                timeouts,
+            } => f
+                .debug_struct("Azure")
+                .field("container", container)
+                .field("account", account)
+                .field("access_key", &access_key.as_ref().map(|_| "<redacted>"))
+                .field("sas_token", &sas_token.as_ref().map(|_| "<redacted>"))
+                .field("tenant_id", tenant_id)
+                .field("client_id", client_id)
+                .field(
+                    "client_secret",
+                    &client_secret.as_ref().map(|_| "<redacted>"),
+                )
+                .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field("allow_http", allow_http)
+                .field("tls_profile", tls_profile)
+                .field("timeouts", timeouts)
+                .finish(),
+            Self::Oci {
+                bucket,
+                namespace,
+                region,
+                endpoint,
+                credentials,
+                tls_profile,
+                timeouts,
+            } => f
+                .debug_struct("Oci")
+                .field("bucket", bucket)
+                .field("namespace", namespace)
+                .field("region", region)
+                .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field("credentials", credentials)
+                .field("tls_profile", tls_profile)
+                .field("timeouts", timeouts)
+                .finish(),
+            Self::R2 {
+                bucket,
+                account_id,
+                access_key_id,
+                secret_access_key,
+                jurisdiction,
+                endpoint,
+                allow_http,
+                tls_profile,
+                timeouts,
+            } => f
+                .debug_struct("R2")
+                .field("bucket", bucket)
+                .field("account_id", account_id)
+                .field("access_key_id", access_key_id)
+                .field(
+                    "secret_access_key",
+                    &secret_access_key.as_ref().map(|_| "<redacted>"),
+                )
+                .field("jurisdiction", jurisdiction)
+                .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field("allow_http", allow_http)
+                .field("tls_profile", tls_profile)
+                .field("timeouts", timeouts)
+                .finish(),
+            Self::Http {
+                url,
+                allow_http,
+                headers,
+                tls_profile,
+                timeouts,
+            } => {
+                let redacted_headers: Vec<(&str, &str)> =
+                    headers.keys().map(|k| (k.as_str(), "<redacted>")).collect();
+                f.debug_struct("Http")
+                    .field("url", &redact_url_for_error(url))
+                    .field("allow_http", allow_http)
+                    .field("headers", &redacted_headers)
+                    .field("tls_profile", tls_profile)
+                    .field("timeouts", timeouts)
+                    .finish()
+            }
+        }
+    }
+}
+
 impl BackendConfig {
     /// Return `true` when the backend executes `rename` atomically without a `copy + delete` fallback.
     pub const fn supports_atomic_rename(&self) -> bool {
@@ -890,14 +1102,14 @@ pub(super) fn parse_azure_sas_query_pairs(
     }
     for segment in without_prefix.split('&') {
         let Some((raw_k, raw_v)) = segment.split_once('=') else {
-            return Err(StorageError::InvalidInput(format!(
-                "invalid Azure sas_token segment '{segment}': expected key=value query pairs"
-            )));
+            return Err(StorageError::InvalidInput(
+                "invalid Azure sas_token: expected key=value query pairs".to_string(),
+            ));
         };
         if raw_k.is_empty() || raw_v.is_empty() {
-            return Err(StorageError::InvalidInput(format!(
-                "invalid Azure sas_token segment '{segment}': key and value must be non-empty"
-            )));
+            return Err(StorageError::InvalidInput(
+                "invalid Azure sas_token: query pair key and value must be non-empty".to_string(),
+            ));
         }
     }
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(without_prefix.as_bytes())

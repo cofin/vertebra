@@ -841,6 +841,7 @@ pub(super) fn append_record_batch_to_pylist<'py>(
     out.reserve(num_rows);
     for row in 0..num_rows {
         if *processed_rows > 0 && (*processed_rows & (PYLIST_SIGNAL_CHECK_INTERVAL - 1)) == 0 {
+            #[cfg(not(Py_GIL_DISABLED))]
             py.detach(|| ());
             py.check_signals()?;
         }

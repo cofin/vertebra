@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-spanner"
-version = "0.13.0"
+version = "0.14.0"
 description = "Standalone Google Cloud Spanner client for Python: GoogleSQL and PostgreSQL (Spangres), transactions, mutations, Data Boost Arrow reads, DB-API 2.0, SQLAlchemy, and SQLSpec."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,7 +27,7 @@ keywords = [
     "free-threaded",
     "vertebra",
 ]
-dependencies = ["vertebra-core==0.13.0"]
+dependencies = ["vertebra-core==0.14.0"]
 classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
@@ -61,12 +61,14 @@ include = [
     { path = "vertebra/db/adapters/spanner/_native.pyi", format = ["sdist", "wheel"] },
 ]
 exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
     "**/py/vertebra/**/*.py",
     "**/py/vertebra/**/*.so",
     "**/py/vertebra/**/*.pyd",
     "**/py/vertebra/**/*.dylib",
     "**/py/vertebra/py.typed",
-    "**/py/vertebra/_vertebra.pyi",
+    "**/py/vertebra/_vertebra/**",
     "**/py/vertebra/framework/**",
     "**/py/vertebra/server/**",
     "**/py/vertebra/build/**",

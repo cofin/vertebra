@@ -29,9 +29,7 @@ def test_databricks_tls_defaults() -> None:
     "scheme",
     [
         "databricks",
-        "databricks+vtb",
         "databricks+vertebra",
-        "databricks+vtb_async",
         "databricks+vertebra_async",
     ],
 )

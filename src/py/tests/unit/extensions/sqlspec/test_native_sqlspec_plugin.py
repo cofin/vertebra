@@ -24,24 +24,29 @@ from sqlspec.utils.routing import DEFAULT_BIND_KEY, RoutingContext, verify_prima
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.cli import cli as root_cli
 from vertebra.cli import sqlspec as cli_sqlspec
-from vertebra.cli.alchemy import db_group
+from vertebra.cli.db import DatabaseCLIGroup
 from vertebra.cli.plugin_registry import VertebraExtensionGroup
 from vertebra.cli.sqlspec import get_sqlspec_plugin, register_sqlspec_cli, sqlspec_group
 from vertebra.db.adapters.sqlite import SyncSQLiteDriver
 from vertebra.di import Dependency, DIContext, DIContextClosedError, NamedDependency, Provider, TypeDependency
 from vertebra.extensions.alchemy import AlchemyPlugin, AsyncAlchemyConfig
+from vertebra.extensions.broker.plugin import BrokerPlugin
+from vertebra.extensions.broker.transport import BrokerConfig
 from vertebra.extensions.sqlspec.adapters.sqlite import (
     SQLiteAsyncConfig,
     SQLiteAsyncDriver,
     SQLiteSyncConfig,
     SQLiteSyncDriver,
 )
-from vertebra.extensions.sqlspec.native import SQLSpecPlugin, _resolve_concrete_type
+from vertebra.extensions.sqlspec.native import SQLSpecBindingOptions, SQLSpecPlugin, _resolve_concrete_type
 from vertebra.extensions.sqlspec.plugin import ProxyAsyncConfig, create_sqlspec_plugin
+from vertebra.extensions.sqlspec.storage import get_object_store_registry
 from vertebra.framework.app import Vertebra
 from vertebra.framework.config import AppConfig
-from vertebra.framework.plugins import CLIPluginProtocol, InitPluginProtocol
+from vertebra.framework.plugins import CLIPluginProtocol, InitPlugin, InitPluginProtocol
 from vertebra.framework.queues.background import BackgroundResponse
+from vertebra.framework.storage import StoragePlugin
+from vertebra.storage import SyncObjectStore
 from vertebra.storage.streaming import StreamingStorageResponse
 from vertebra.testing import AsyncTestClient, SyncTestClient
 from vertebra.typing import ImproperConfigurationError
@@ -79,6 +84,11 @@ class RecordingConfigMixin:
     connection_type = object
     driver_type = object
 
+    @property
+    def has_replicas(self) -> bool:
+        """Report replica availability so SQLSpecPlugin registers replica and routing providers."""
+        return True
+
     def __init__(
         self,
         *,
@@ -86,13 +96,10 @@ class RecordingConfigMixin:
         bind_key: str | None = None,
         **options: Any,
     ) -> None:
-        routing_key = f"{bind_key}_routing" if bind_key else "db_routing"
-        cast("Any", super()).__init__(
-            bind_key=bind_key,
-            extension_config={"vertebra": {"routing_session_key": routing_key, **options}},
-        )
+        cast("Any", super()).__init__(bind_key=bind_key)
         self.events: list[str] = []
         self.routing_commit_exc = routing_commit_exc
+        self.plugin_options: dict[str, Any] = dict(options)
 
     def provide_session(self, *args: Any, **kwargs: Any) -> "_RecordingCtx":
         """Return a recording context manager for the primary session."""
@@ -483,102 +490,82 @@ def test_plugin_protocols_and_construction_modes() -> None:
 
 
 @pytest.mark.parametrize(
-    ("bad_input", "match"),
+    ("build_plugin", "match"),
     [
-        ([], "at least one database configuration"),
-        (SQLSpec(), "at least one database configuration"),
-        (object(), "Expected SyncDatabaseConfig"),
-        ("not-a-config", "Expected SyncDatabaseConfig"),
+        (lambda: SQLSpecPlugin([]), "at least one database configuration"),
+        (lambda: SQLSpecPlugin(SQLSpec()), "at least one database configuration"),
+        (lambda: SQLSpecPlugin(cast("Any", object())), "Expected SyncDatabaseConfig"),
+        (lambda: SQLSpecPlugin(cast("Any", "not-a-config")), "Expected SyncDatabaseConfig"),
         (
-            [
+            lambda: SQLSpecPlugin(
                 SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="default"),
-                SQLiteSyncConfig(
-                    path=":memory:",
-                    share_pool=False,
-                    bind_key="other",
-                    extension_config={"vertebra": {"session_key": "db_session"}},
-                ),
-            ],
+                SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="other"),
+                config_options={"other": SQLSpecBindingOptions(session_key="db_session")},
+            ),
             "session_key",
         ),
         (
-            [
+            lambda: SQLSpecPlugin(
                 SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="default"),
-                SQLiteSyncConfig(
-                    path=":memory:",
-                    share_pool=False,
-                    bind_key="other",
-                    extension_config={"vertebra": {"connection_key": "db_connection"}},
-                ),
-            ],
+                SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="other"),
+                config_options={"other": SQLSpecBindingOptions(connection_key="db_connection")},
+            ),
             "connection_key",
         ),
         (
-            [
+            lambda: SQLSpecPlugin(
                 SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="default"),
-                SQLiteSyncConfig(
-                    path=":memory:",
-                    share_pool=False,
-                    bind_key="other",
-                    extension_config={"vertebra": {"pool_key": "db_pool"}},
-                ),
-            ],
+                SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="other"),
+                config_options={"other": SQLSpecBindingOptions(pool_key="db_pool")},
+            ),
             "pool_key",
         ),
         (
-            SQLiteSyncConfig(
-                path=":memory:",
-                share_pool=False,
-                extension_config={"vertebra": {"commit_mode": "invalid_mode"}},
+            lambda: SQLSpecPlugin(
+                SQLiteSyncConfig(path=":memory:", share_pool=False),
+                commit_mode=cast("Any", "invalid_mode"),
             ),
             "Invalid commit_mode",
         ),
         (
-            SQLiteSyncConfig(
-                path=":memory:",
-                share_pool=False,
-                extension_config={
-                    "vertebra": {
-                        "extra_commit_statuses": {201, 418},
-                        "extra_rollback_statuses": {418},
-                    }
-                },
+            lambda: SQLSpecPlugin(
+                SQLiteSyncConfig(path=":memory:", share_pool=False),
+                extra_commit_statuses={201, 418},
+                extra_rollback_statuses={418},
             ),
             "cannot share status codes",
         ),
         (
-            SQLiteSyncConfig(
-                path=":memory:",
-                share_pool=False,
-                extension_config={"vertebra": {"extra_commit_statuses": 418}},
+            lambda: SQLSpecPlugin(
+                SQLiteSyncConfig(path=":memory:", share_pool=False),
+                extra_commit_statuses=cast("Any", 418),
             ),
             "extra_commit_statuses",
         ),
         (
-            SQLiteSyncConfig(
-                path=":memory:",
-                share_pool=False,
-                extension_config={"vertebra": {"extra_rollback_statuses": {True}}},
+            lambda: SQLSpecPlugin(
+                SQLiteSyncConfig(path=":memory:", share_pool=False),
+                extra_rollback_statuses=cast("Any", {True}),
             ),
             "extra_rollback_statuses",
         ),
         (
-            NoTransactionSyncConfig(
-                bind_key="notx",
-                extension_config={"vertebra": {"commit_mode": "autocommit"}},
+            lambda: SQLSpecPlugin(
+                NoTransactionSyncConfig(bind_key="notx"),
+                commit_mode="autocommit",
             ),
             "does not support transactions",
         ),
     ],
 )
-def test_plugin_rejects_invalid_configurations(bad_input: Any, match: str) -> None:
+def test_plugin_rejects_invalid_configurations(build_plugin: "Callable[[], SQLSpecPlugin]", match: str) -> None:
     """Verify invalid inputs, key collisions, commit modes, and overlapping statuses raise ImproperConfigurationError."""
     with pytest.raises(ImproperConfigurationError, match=match):
-        SQLSpecPlugin(bad_input)
+        build_plugin()
 
 
-def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
-    """Verify ``extension_config['vertebra']`` overrides ``extension_config['litestar']`` per key while inheriting unset keys."""
+def test_typed_plugin_options_override_litestar_per_key() -> None:
+    """Verify typed ``SQLSpecPlugin`` options override ``extension_config['litestar']`` per key while inheriting unset keys."""
     cfg = SQLiteSyncConfig(
         path=":memory:",
         share_pool=False,
@@ -591,13 +578,13 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
                 "extra_commit_statuses": {418},
                 "extra_rollback_statuses": {202},
             },
-            "vertebra": {
-                "session_key": "vtb_session",
-                "commit_mode": "autocommit_include_redirect",
-            },
         },
     )
-    plugin = SQLSpecPlugin(cfg)
+    plugin = SQLSpecPlugin(
+        cfg,
+        session_key="vtb_session",
+        commit_mode="autocommit_include_redirect",
+    )
     binding = plugin._bindings[0]
     assert binding.session_key == "vtb_session"
     assert binding.connection_key == "ls_conn"
@@ -615,9 +602,8 @@ def test_extension_config_vertebra_overrides_litestar_per_key() -> None:
         path=":memory:",
         share_pool=False,
         bind_key="bg",
-        extension_config={"vertebra": {"disable_di": True}},
     )
-    disabled_plugin = SQLSpecPlugin(disabled_cfg)
+    disabled_plugin = SQLSpecPlugin(disabled_cfg, disable_di=True)
     assert disabled_plugin._bindings[0].disable_di is True
     assert disabled_plugin._bindings[0].manage_lifespan is False
     app = Vertebra(plugins=[disabled_plugin])
@@ -747,7 +733,7 @@ async def test_replica_session_reads_without_commit_or_rollback(tmp_path: "Path"
     ("dependency_key", "expected_events"),
     [
         ("db_replica_session", ["replica:exit:None"]),
-        ("db_routing", ["routing:commit", "routing:exit:None"]),
+        ("db_routing_session", ["routing:commit", "routing:exit:None"]),
     ],
 )
 @pytest.mark.parametrize("direct_submit", [False, True])
@@ -788,32 +774,53 @@ async def test_replica_connection_key_exposes_replica_session_connection(tmp_pat
         assert resp.json() is True
 
 
-def test_replica_keys_follow_session_key_naming() -> None:
-    """Verify replica keys derive from session and connection keys and ``vertebra`` settings override ``litestar``."""
-    default_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
-    analytics_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="analytics")
+def test_replica_keys_follow_session_key_naming(tmp_path: "Path") -> None:
+    """Verify replica keys are guarded by ``has_replicas`` and use standardized ``<prefix>_replica_*`` naming."""
+    single_primary_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    replica_default_cfg = SQLiteSyncConfig(path=str(tmp_path / "default.db"), share_pool=False, replicas=True)
+    analytics_cfg = SQLiteSyncConfig(
+        path=str(tmp_path / "analytics.db"),
+        share_pool=False,
+        bind_key="analytics",
+        replicas=True,
+    )
     override_cfg = SQLiteSyncConfig(
-        path=":memory:",
+        path=str(tmp_path / "reporting.db"),
         share_pool=False,
         bind_key="reporting",
+        replicas=True,
         extension_config={
             "litestar": {"replica_session_key": "ls_replica", "replica_connection_key": "ls_replica_conn"},
-            "vertebra": {"replica_session_key": "vtb_replica"},
         },
     )
-    app = Vertebra(plugins=[SQLSpecPlugin([default_cfg, analytics_cfg, override_cfg])])
+    single_app = Vertebra(plugins=[SQLSpecPlugin(single_primary_cfg)])
+    assert "db_replica_session" not in single_app.dependency_registry.providers
+    assert "db_replica_connection" not in single_app.dependency_registry.providers
+    assert "db_routing_session" not in single_app.dependency_registry.providers
+
+    app = Vertebra(
+        plugins=[
+            SQLSpecPlugin(
+                replica_default_cfg,
+                analytics_cfg,
+                override_cfg,
+                config_options={"reporting": SQLSpecBindingOptions(replica_session_key="vtb_replica")},
+            )
+        ]
+    )
     providers = app.dependency_registry.providers
     for key in (
         "db_replica_session",
         "db_replica_connection",
-        "analytics_session_replica",
-        "analytics_connection_replica",
+        "db_routing_session",
+        "analytics_replica_session",
+        "analytics_replica_connection",
+        "analytics_routing_session",
         "vtb_replica",
         "ls_replica_conn",
     ):
         assert key in providers
     assert "ls_replica" not in providers
-    assert "db_routing" not in providers
 
 
 async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path: "Path") -> None:
@@ -821,9 +828,8 @@ async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path:
     cfg = SQLiteAsyncConfig(
         path=str(tmp_path / "app.db"),
         replicas=True,
-        extension_config={"vertebra": {"routing_session_key": "db_routing"}},
     )
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, routing_session_key="db_routing")])
 
     @app.post("/ok")
     async def write_ok(db_routing: NamedDependency[Any]) -> dict[str, str]:
@@ -848,47 +854,58 @@ async def test_routing_session_commits_and_rolls_back_with_commit_mode(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("configs", "match"),
+    ("build_plugin", "match"),
     [
         (
-            [
-                SQLiteSyncConfig(
-                    path=":memory:",
-                    share_pool=False,
-                    extension_config={"vertebra": {"routing_session_key": "db_session"}},
-                )
-            ],
+            lambda tmp_path: SQLSpecPlugin(
+                SQLiteSyncConfig(path=str(tmp_path / "clash_1.db"), share_pool=False, replicas=True),
+                routing_session_key="db_session",
+            ),
             "'db_session'",
         ),
         (
-            [
+            lambda tmp_path: SQLSpecPlugin(
+                SQLiteSyncConfig(path=str(tmp_path / "clash_2a.db"), share_pool=False, replicas=True),
                 SQLiteSyncConfig(
-                    path=":memory:",
-                    share_pool=False,
-                    extension_config={"vertebra": {"replica_session_key": "shared_replica"}},
-                ),
-                SQLiteSyncConfig(
-                    path=":memory:",
+                    path=str(tmp_path / "clash_2b.db"),
                     share_pool=False,
                     bind_key="analytics",
-                    extension_config={"vertebra": {"replica_session_key": "shared_replica"}},
+                    replicas=True,
                 ),
-            ],
+                config_options={
+                    "default": SQLSpecBindingOptions(replica_session_key="shared_replica"),
+                    "analytics": SQLSpecBindingOptions(replica_session_key="shared_replica"),
+                },
+            ),
             "'shared_replica'",
         ),
         (
-            [
-                SQLiteSyncConfig(path=":memory:", share_pool=False),
+            lambda tmp_path: SQLSpecPlugin(
+                SQLiteSyncConfig(path=str(tmp_path / "clash_3.db"), share_pool=False, replicas=True),
                 SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="db_replica"),
-            ],
+            ),
             r"'db_replica_session' \(session_key of the config with bind_key='db_replica'\) is already registered",
         ),
     ],
 )
-def test_dependency_key_clash_raises_at_construction(configs: list[Any], match: str) -> None:
-    """Verify a key used twice, within one config, across configs, or by a derived replica key, fails at construction."""
+def test_dependency_key_clash_raises_at_construction(
+    tmp_path: "Path",
+    build_plugin: "Callable[[Path], SQLSpecPlugin]",
+    match: str,
+) -> None:
+    """Verify a key used twice, within one config, across configs, or by a replica config, fails at construction."""
     with pytest.raises(ImproperConfigurationError, match=match):
-        SQLSpecPlugin(configs)
+        build_plugin(tmp_path)
+
+
+def test_single_primary_bind_key_db_replica_does_not_collide() -> None:
+    """Verify a single-primary config without replicas allows another config with ``bind_key='db_replica'``."""
+    primary_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False)
+    replica_bind_cfg = SQLiteSyncConfig(path=":memory:", share_pool=False, bind_key="db_replica")
+    plugin = SQLSpecPlugin(primary_cfg, replica_bind_cfg)
+    app = Vertebra(plugins=[plugin])
+    assert "db_session" in app.dependency_registry.providers
+    assert "db_replica_session" in app.dependency_registry.providers
 
 
 def test_disable_di_config_keys_do_not_clash() -> None:
@@ -898,9 +915,12 @@ def test_disable_di_config_keys_do_not_clash() -> None:
         path=":memory:",
         share_pool=False,
         bind_key="background",
-        extension_config={"vertebra": {"disable_di": True, "session_key": "db_session"}},
     )
-    plugin = SQLSpecPlugin([primary_cfg, background_cfg])
+    plugin = SQLSpecPlugin(
+        primary_cfg,
+        background_cfg,
+        config_options={"background": SQLSpecBindingOptions(disable_di=True, session_key="db_session")},
+    )
     assert plugin.config == (primary_cfg, background_cfg)
     assert "db_session" in Vertebra(plugins=[plugin]).dependency_registry.providers
 
@@ -915,7 +935,7 @@ async def test_secondary_handle_failure_still_finalizes_primary(
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
 
     @app.get("/write")
-    async def write(db_session: NamedDependency[Any], db_routing: NamedDependency[Any]) -> str:
+    async def write(db_session: NamedDependency[Any], db_routing_session: NamedDependency[Any]) -> str:
         return "ok"
 
     async with AsyncTestClient(app, raise_server_exceptions=True) as client:
@@ -952,7 +972,7 @@ async def test_handler_exception_rolls_back_routing_and_exits_replica_with_excep
     async def fail(
         db_session: NamedDependency[Any],
         db_replica_session: NamedDependency[Any],
-        db_routing: NamedDependency[Any],
+        db_routing_session: NamedDependency[Any],
     ) -> dict[str, str]:
         raise RuntimeError("boom")
 
@@ -967,7 +987,9 @@ async def test_proxy_async_config_delegates_replica_and_routing_sessions() -> No
     app = Vertebra(plugins=[SQLSpecPlugin(ProxyAsyncConfig(inner))])
 
     @app.get("/read")
-    async def read(db_replica_session: NamedDependency[Any], db_routing: NamedDependency[Any]) -> dict[str, str]:
+    async def read(
+        db_replica_session: NamedDependency[Any], db_routing_session: NamedDependency[Any]
+    ) -> dict[str, str]:
         return {"ok": "yes"}
 
     async with AsyncTestClient(app) as client:
@@ -991,7 +1013,7 @@ async def test_non_http_dicontext_replica_and_routing_lifecycle(
             allow_lazy_seeds=True,
         ) as req_ctx:
             await req_ctx.solve("db_replica_session")
-            await req_ctx.solve("db_routing")
+            await req_ctx.solve("db_routing_session")
         assert cfg.events == ["routing:commit", "routing:exit:None", "replica:exit:None"]
     finally:
         await app.shutdown()
@@ -1208,10 +1230,8 @@ async def test_async_http_di_transactions_direct_submit_and_shutdown(use_native_
 
 async def test_commit_mode_redirect_and_async_manual_semantics() -> None:
     """Verify ``autocommit_include_redirect`` commits on 302 and async ``manual`` rolls back unless committed."""
-    redirect_cfg = AiosqliteConfig(
-        extension_config={"vertebra": {"commit_mode": "autocommit_include_redirect"}},
-    )
-    redirect_app = Vertebra(plugins=[SQLSpecPlugin(redirect_cfg)])
+    redirect_cfg = AiosqliteConfig()
+    redirect_app = Vertebra(plugins=[SQLSpecPlugin(redirect_cfg, commit_mode="autocommit_include_redirect")])
 
     @redirect_app.post("/redirect-write")
     async def redirect_write(db_session: NamedDependency[AiosqliteDriver]) -> Response:
@@ -1228,10 +1248,8 @@ async def test_commit_mode_redirect_and_async_manual_semantics() -> None:
             rows = await verify_session.select("SELECT name FROM items")
             assert [row["name"] for row in rows] == ["redir_302"]
 
-    manual_cfg = AiosqliteConfig(
-        extension_config={"vertebra": {"commit_mode": "manual"}},
-    )
-    manual_app = Vertebra(plugins=[SQLSpecPlugin(manual_cfg)])
+    manual_cfg = AiosqliteConfig()
+    manual_app = Vertebra(plugins=[SQLSpecPlugin(manual_cfg, commit_mode="manual")])
 
     @manual_app.post("/manual-uncommitted")
     async def manual_uncommitted(db_session: NamedDependency[AiosqliteDriver]) -> dict[str, str]:
@@ -1257,10 +1275,8 @@ async def test_commit_mode_redirect_and_async_manual_semantics() -> None:
 
 def test_sync_manual_commit_mode_and_redirect_semantics() -> None:
     """Verify sync ``manual`` rolls back uncommitted writes and sync ``autocommit_include_redirect`` commits 302."""
-    manual_cfg = SqliteConfig(
-        extension_config={"vertebra": {"commit_mode": "manual"}},
-    )
-    manual_app = Vertebra(plugins=[SQLSpecPlugin(manual_cfg)])
+    manual_cfg = SqliteConfig()
+    manual_app = Vertebra(plugins=[SQLSpecPlugin(manual_cfg, commit_mode="manual")])
 
     @manual_app.post("/manual-uncommitted")
     def manual_uncommitted(db_session: NamedDependency[SqliteDriver]) -> dict[str, str]:
@@ -1283,10 +1299,8 @@ def test_sync_manual_commit_mode_and_redirect_semantics() -> None:
             rows = verify_session.select("SELECT name FROM items ORDER BY name")
             assert [row["name"] for row in rows] == ["explicit_commit"]
 
-    redirect_cfg = SqliteConfig(
-        extension_config={"vertebra": {"commit_mode": "autocommit_include_redirect"}},
-    )
-    redirect_app = Vertebra(plugins=[SQLSpecPlugin(redirect_cfg)])
+    redirect_cfg = SqliteConfig()
+    redirect_app = Vertebra(plugins=[SQLSpecPlugin(redirect_cfg, commit_mode="autocommit_include_redirect")])
 
     @redirect_app.post("/redirect-write")
     def redirect_write(db_session: NamedDependency[SqliteDriver]) -> Response:
@@ -1424,9 +1438,9 @@ async def test_commit_failure_logs_secondary_rollback_error_and_exits_context(
         await app.shutdown()
 
 
-def test_route_requires_session_teardown() -> None:
+def test_route_requires_session_teardown(tmp_path: "Path") -> None:
     """Detect named, typed, transitive and dynamic session access at compilation."""
-    plugin = SQLSpecPlugin(SQLiteSyncConfig(path=":memory:", share_pool=False))
+    plugin = SQLSpecPlugin(SQLiteSyncConfig(path=str(tmp_path / "teardown.db"), share_pool=False, replicas=True))
 
     def service(db_session: NamedDependency[Any]) -> Any:
         return db_session
@@ -1497,8 +1511,8 @@ async def test_route_commit_and_rollback_by_status(
     action: str,
 ) -> None:
     """Apply the same transaction policy when only a guard checks out a session."""
-    cfg = config_cls(**options)
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    cfg = config_cls()
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, **options)])
 
     def guard(db_session: NamedDependency[RecordingSession]) -> bool:
         return db_session.name == "primary"
@@ -1549,9 +1563,9 @@ async def test_multiple_commit_failures_preserve_each_exception() -> None:
     assert app.dependency_context is not None
     with pytest.raises(ExceptionGroup) as failures:
         async with app.dependency_context.enter_nested(allow_lazy_seeds=True) as scope:
-            first = scope.solve_sync("db_routing")
+            first = scope.solve_sync("db_routing_session")
             first.name = "first"
-            second = await scope.solve("analytics_routing")
+            second = await scope.solve("analytics_routing_session")
             second.name = "second"
     assert failures.value.exceptions == (async_error, sync_error)
     assert sync.events == [
@@ -1664,7 +1678,11 @@ def test_plugin_boots_and_serves_with_litestar_blocked(
         assert resp.json() == {"answer": 42}
         cli_group = click.Group("vtb")
         register_sqlspec_cli(cli_group)
-        assert "sqlspec" in cli_group.commands
+        assert "db" in cli_group.commands
+        assert "sqlspec" not in cli_group.commands
+        db_cmd = cli_group.commands["db"]
+        assert isinstance(db_cmd, DatabaseCLIGroup)
+        assert "sqlspec" in db_cmd.registered_backends
 
     assert all(sys.modules[key] is None for key in blocked)
 
@@ -1799,12 +1817,10 @@ def test_sqlspec_cli_group_mounts_upstream_commands_and_aliases() -> None:
     assert get_sqlspec_plugin(state_only_app) is plugin
 
 
-@pytest.mark.parametrize("group_name", ["sqlspec", "db"])
 def test_vtb_sqlspec_cli_root_invocation_for_sqlspec_only_app(
     monkeypatch: pytest.MonkeyPatch,
-    group_name: str,
 ) -> None:
-    """Verify ``vtb sqlspec`` and ``vtb db`` both serve SQLSpec commands on a SQLSpec-only app."""
+    """Verify ``vtb db`` auto-detects SQLSpec commands on a SQLSpec-only app and ``vtb sqlspec`` is absent."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
     monkeypatch.setattr(root_cli, "_registered_plugins", {})
@@ -1817,16 +1833,19 @@ def test_vtb_sqlspec_cli_root_invocation_for_sqlspec_only_app(
         migration_config={"enabled": True, "script_location": "migrations"},
     )
     app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
-    mod_name = f"_test_vtb_sqlspec_cli_only_{group_name}"
+    mod_name = "_test_vtb_sqlspec_cli_only_db"
     fake_mod = types.ModuleType(mod_name)
     cast("Any", fake_mod).app = app
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
     runner = CliRunner()
     assert isinstance(root_cli, VertebraExtensionGroup)
-    show_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", group_name, "show-config"])
+    show_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "show-config"])
     assert show_res.exit_code == 0, show_res.output
     assert "primary_sqlspec" in show_res.output
+
+    removed_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "sqlspec", "show-config"])
+    assert removed_res.exit_code != 0
 
 
 @pytest.mark.parametrize("alchemy_first", [True, False])
@@ -1834,7 +1853,7 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     monkeypatch: pytest.MonkeyPatch,
     alchemy_first: bool,
 ) -> None:
-    """Verify ``vtb db`` stays Alchemy's group and ``vtb sqlspec`` stays SQLSpec's group regardless of order."""
+    """Verify ``vtb db`` fails clearly when ambiguous and routes via ``--backend`` regardless of plugin order."""
     monkeypatch.delitem(root_cli.commands, "db", raising=False)
     monkeypatch.delitem(root_cli.commands, "sqlspec", raising=False)
     monkeypatch.setattr(root_cli, "_registered_plugins", {})
@@ -1858,21 +1877,30 @@ def test_vtb_cli_coexistence_between_alchemy_and_sqlspec_plugins(
     monkeypatch.setitem(sys.modules, mod_name, fake_mod)
 
     runner = CliRunner()
-    db_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "show-config"])
-    assert db_res.exit_code == 0, db_res.output
-    assert "alchemy_primary" in db_res.output
-    assert "db" not in root_cli.commands
+    ambiguous_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "show-config"])
+    assert ambiguous_res.exit_code != 0
+    assert "--backend" in ambiguous_res.output
 
-    sqlspec_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "sqlspec", "show-config"])
+    alchemy_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "--backend", "alchemy", "show-config"])
+    assert alchemy_res.exit_code == 0, alchemy_res.output
+    assert "alchemy_primary" in alchemy_res.output
+    root_db = root_cli.commands.get("db")
+    assert isinstance(root_db, DatabaseCLIGroup)
+    assert root_db.registered_backends == frozenset()
+
+    sqlspec_res = runner.invoke(root_cli, ["--app", f"{mod_name}:app", "db", "--backend", "sqlspec", "show-config"])
     assert sqlspec_res.exit_code == 0, sqlspec_res.output
     assert "sqlspec_primary" in sqlspec_res.output
+    assert root_db.registered_backends == frozenset()
     assert "sqlspec" not in root_cli.commands
 
     standalone = VertebraExtensionGroup(name="vtb")
-    standalone.add_command(db_group, name="db")
-    register_sqlspec_cli(standalone)
-    assert standalone.commands["db"] is db_group
-    assert standalone.commands["sqlspec"] is sqlspec_group
+    alchemy_plugin.on_cli_init(standalone)
+    sqlspec_plugin.on_cli_init(standalone)
+    db_cmd = standalone.commands["db"]
+    assert isinstance(db_cmd, DatabaseCLIGroup)
+    assert db_cmd.registered_backends == frozenset({"alchemy", "sqlspec"})
+    assert "sqlspec" not in standalone.commands
 
 
 def test_cli_resolve_config_paths_restores_sys_path_when_user_config_prepends(
@@ -2049,10 +2077,7 @@ async def test_replica_pool_key_registration_lifecycle_and_fallback(
             connection_config={"database": str(tmp_path / "analytics.db")},
             bind_key="analytics",
         )
-        no_pool_cfg: Any = NoPoolAsyncTestConfig(
-            bind_key="nopool",
-            extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
-        )
+        no_pool_cfg: Any = NoPoolAsyncTestConfig(bind_key="nopool")
     else:
         default_cfg = SqliteConfig(
             connection_config={"database": primary_db},
@@ -2062,28 +2087,33 @@ async def test_replica_pool_key_registration_lifecycle_and_fallback(
             connection_config={"database": str(tmp_path / "analytics.db")},
             bind_key="analytics",
         )
-        no_pool_cfg = NoTransactionSyncConfig(
-            bind_key="nopool",
-            extension_config={"vertebra": {"replica_pool_key": "nopool_custom_replica"}},
-        )
+        no_pool_cfg = NoTransactionSyncConfig(bind_key="nopool")
 
-    plugin = SQLSpecPlugin([default_cfg, analytics_cfg, no_pool_cfg])
+    plugin = SQLSpecPlugin(
+        default_cfg,
+        analytics_cfg,
+        no_pool_cfg,
+        config_options={
+            "analytics": SQLSpecBindingOptions(replica_pool_key="analytics_replica_pool"),
+            "nopool": SQLSpecBindingOptions(replica_pool_key="nopool_custom_replica"),
+        },
+    )
     app = Vertebra(plugins=[plugin])
     providers = app.dependency_registry.providers
     assert "db_replica_pool" in providers
-    assert "analytics_pool_replica" in providers
+    assert "analytics_replica_pool" in providers
     assert "nopool_custom_replica" in providers
 
     await app.startup()
     try:
         assert app.dependency_context is not None
         resolved_default_replica = await app.dependency_context.solve("db_replica_pool")
-        resolved_analytics_replica = await app.dependency_context.solve("analytics_pool_replica")
+        resolved_analytics_replica = await app.dependency_context.solve("analytics_replica_pool")
         resolved_nopool_replica = await app.dependency_context.solve("nopool_custom_replica")
         assert resolved_default_replica is default_cfg.replica_groups["default"]
         assert app.state["db_replica_pool"] is default_cfg.replica_groups["default"]
         assert resolved_analytics_replica is app.state["analytics_pool"]
-        assert "analytics_pool_replica" not in app.state
+        assert "analytics_replica_pool" not in app.state
         assert resolved_nopool_replica is None
     finally:
         await app.shutdown()
@@ -2126,20 +2156,20 @@ def test_routing_off_registers_no_middleware_hooks_or_routing_provider(
     """Verify routing stays opt-in with zero middleware, hooks, or ``db_routing`` provider when disabled."""
     db_path = str(tmp_path / f"noroute_{is_async}_{disable_with_replicas}.db")
     rep_path = str(tmp_path / f"noroute_rep_{is_async}_{disable_with_replicas}.db")
-    ext: dict[str, Any] = {"vertebra": {"enable_routing_middleware": False}} if disable_with_replicas else {}
     replicas = [{"database": rep_path}] if disable_with_replicas else None
     cfg: Any = (
-        AiosqliteConfig(connection_config={"database": db_path}, replicas=replicas, extension_config=ext)
+        AiosqliteConfig(connection_config={"database": db_path}, replicas=replicas)
         if is_async
-        else SqliteConfig(connection_config={"database": db_path}, replicas=replicas, extension_config=ext)
+        else SqliteConfig(connection_config={"database": db_path}, replicas=replicas)
     )
-    plugin = SQLSpecPlugin(cfg)
+    plugin = SQLSpecPlugin(cfg, enable_routing_middleware=False) if disable_with_replicas else SQLSpecPlugin(cfg)
     app_config = plugin.on_app_init(AppConfig())
 
     assert not app_config.middleware
     assert not app_config.before_send
     assert not app_config.after_exception
     assert "db_routing" not in app_config.dependencies
+    assert "db_routing_session" not in app_config.dependencies
     if not disable_with_replicas:
         assert cfg.supports_read_routing is False
 
@@ -2324,16 +2354,14 @@ async def test_routing_middleware_sticky_primary_headers_and_pin_cookies(
         AiosqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
         if is_async
         else SqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
     )
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, **ext_cfg)])
 
     if is_async:
 
@@ -2429,16 +2457,14 @@ async def test_routing_middleware_default_primary_mode_and_replica_header_overri
         AiosqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
         if is_async
         else SqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
     )
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, **ext_cfg)])
 
     if is_async:
 
@@ -2484,66 +2510,63 @@ async def test_routing_middleware_default_primary_mode_and_replica_header_overri
 
 
 @pytest.mark.parametrize(
-    ("configs_factory", "match"),
+    ("build_plugin", "match"),
     [
         (
-            lambda: [
-                SqliteConfig(
-                    connection_config={"database": ":memory:"},
-                    extension_config={"vertebra": {"replica_pool_key": "shared_rep_pool"}},
-                ),
-                SqliteConfig(
-                    connection_config={"database": ":memory:"},
-                    bind_key="analytics",
-                    extension_config={"vertebra": {"replica_pool_key": "shared_rep_pool"}},
-                ),
-            ],
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                SqliteConfig(connection_config={"database": ":memory:"}, bind_key="analytics"),
+                config_options={
+                    "default": SQLSpecBindingOptions(replica_pool_key="shared_rep_pool"),
+                    "analytics": SQLSpecBindingOptions(replica_pool_key="shared_rep_pool"),
+                },
+            ),
             r"'shared_rep_pool' \(replica_pool_key of the config with bind_key='analytics'\)",
         ),
         (
-            lambda: SqliteConfig(
-                connection_config={"database": ":memory:"},
-                extension_config={"vertebra": {"default_routing_mode": "replica"}},
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                default_routing_mode=cast("Any", "replica"),
             ),
             "Invalid default_routing_mode",
         ),
         (
-            lambda: SqliteConfig(
-                connection_config={"database": ":memory:"},
-                extension_config={"vertebra": {"enable_routing_middleware": "yes"}},
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                enable_routing_middleware=cast("Any", "yes"),
             ),
             "enable_routing_middleware must be a boolean",
         ),
         (
-            lambda: SqliteConfig(
-                connection_config={"database": ":memory:"},
-                extension_config={"vertebra": {"routing_header": ""}},
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                routing_header="",
             ),
             "routing_header must be None or a non-empty printable ASCII header name",
         ),
         (
-            lambda: SqliteConfig(
-                connection_config={"database": ":memory:"},
-                extension_config={"vertebra": {"primary_pin_cookie": ""}},
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                primary_pin_cookie="",
             ),
             "primary_pin_cookie must be None or a non-empty printable token",
         ),
         (
-            lambda: SqliteConfig(
-                connection_config={"database": ":memory:"},
-                extension_config={"vertebra": {"primary_pin_secret": ""}},
+            lambda: SQLSpecPlugin(
+                SqliteConfig(connection_config={"database": ":memory:"}),
+                primary_pin_secret="",
             ),
             "primary_pin_secret must be a non-empty str or bytes",
         ),
     ],
 )
 def test_routing_and_replica_pool_validation_errors(
-    configs_factory: "Callable[[], Any]",
+    build_plugin: "Callable[[], SQLSpecPlugin]",
     match: str,
 ) -> None:
     """Verify duplicate ``replica_pool_key`` and invalid routing settings raise ``ImproperConfigurationError``."""
     with pytest.raises(ImproperConfigurationError, match=match):
-        SQLSpecPlugin(configs_factory())
+        build_plugin()
 
 
 def test_native_routing_imports_and_serves_with_litestar_blocked(
@@ -2564,14 +2587,8 @@ def test_native_routing_imports_and_serves_with_litestar_blocked(
     cfg = SqliteConfig(
         connection_config={"database": primary_db},
         replicas=[{"database": replica_db}],
-        extension_config={
-            "vertebra": {
-                "routing_session_key": "db_routing",
-                "primary_pin_cookie": "db_pin",
-            }
-        },
     )
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, routing_session_key="db_routing", primary_pin_cookie="db_pin")])
 
     @app.get("/pool")
     def pool(db_replica_pool: NamedDependency[Any], db_routing: NamedDependency[Any]) -> dict[str, Any]:
@@ -2612,16 +2629,14 @@ async def test_routing_middleware_pinned_get_does_not_reemit_set_cookie(
         AiosqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
         if is_async
         else SqliteConfig(
             connection_config={"database": primary_db},
             replicas=[{"database": replica_db}],
-            extension_config={"vertebra": ext_cfg},
         )
     )
-    app = Vertebra(plugins=[SQLSpecPlugin(cfg)])
+    app = Vertebra(plugins=[SQLSpecPlugin(cfg, **ext_cfg)])
 
     if is_async:
 
@@ -2691,29 +2706,32 @@ async def test_routing_middleware_multi_bind_isolation(tmp_path: "Path") -> None
     default_cfg = AiosqliteConfig(
         connection_config={"database": default_primary},
         replicas=[{"database": default_replica}],
-        extension_config={
-            "vertebra": {
-                "routing_session_key": "db_routing",
-                "enable_routing_middleware": True,
-                "default_routing_mode": "primary",
-                "primary_pin_cookie": "db_pin",
-            }
-        },
     )
     analytics_cfg = AiosqliteConfig(
         connection_config={"database": analytics_primary},
         replicas=[{"database": analytics_replica}],
         bind_key="analytics",
-        extension_config={
-            "vertebra": {
-                "routing_session_key": "analytics_routing",
-                "enable_routing_middleware": True,
-                "default_routing_mode": "primary",
-                "primary_pin_cookie": "analytics_pin",
-            }
-        },
     )
-    app = Vertebra(plugins=[SQLSpecPlugin([default_cfg, analytics_cfg])])
+    app = Vertebra(
+        plugins=[
+            SQLSpecPlugin(
+                default_cfg,
+                analytics_cfg,
+                enable_routing_middleware=True,
+                default_routing_mode="primary",
+                config_options={
+                    "default": SQLSpecBindingOptions(
+                        routing_session_key="db_routing",
+                        primary_pin_cookie="db_pin",
+                    ),
+                    "analytics": SQLSpecBindingOptions(
+                        routing_session_key="analytics_routing",
+                        primary_pin_cookie="analytics_pin",
+                    ),
+                },
+            )
+        ]
+    )
 
     @app.post("/write-default")
     async def write_default(db_routing: NamedDependency[Any]) -> dict[str, Any]:
@@ -2839,3 +2857,53 @@ def test_resolve_config_paths_serializes_sys_path_mutations(monkeypatch: pytest.
 
     assert max_active == 1
     assert cwd not in sys.path
+
+
+def test_sqlspec_storage_discovery_preserves_base_path_on_matching_alias() -> None:
+    """When StoragePlugin already defines ``storage_alias``, ``storage_base_path`` is preserved on that alias."""
+    raw_store = SyncObjectStore("memory://")
+    other_store = SyncObjectStore("memory://")
+    storage_plugin = StoragePlugin({"tenant_lake": raw_store, "other_bucket": other_store})
+    sqlspec_plugin = SQLSpecPlugin(
+        SQLiteSyncConfig(path=":memory:", share_pool=False),
+        storage_alias="tenant_lake",
+        storage_base_path="scoped/prefix",
+    )
+    Vertebra(plugins=[storage_plugin, sqlspec_plugin])
+
+    reg = get_object_store_registry()
+    backend = reg.get("tenant_lake")
+    other_backend = reg.get("other_bucket")
+    backend.write_bytes_sync("report.txt", b"hello")
+    other_backend.write_bytes_sync("root.txt", b"world")
+    assert raw_store.get("scoped/prefix/report.txt") == b"hello"
+    assert other_store.get("root.txt") == b"world"
+
+
+def test_sqlspec_companion_discovery_retries_in_on_app_ready_for_late_plugins() -> None:
+    """SQLSpecPlugin discovers BrokerPlugin, StoragePlugin, and late state keys registered after it."""
+    proxy_cfg = ProxyAsyncConfig(SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="late_proxy"))
+    sqlspec_plugin = SQLSpecPlugin(
+        proxy_cfg,
+        storage_alias="late_bucket",
+        storage_base_path="late/base",
+    )
+    late_store = SyncObjectStore("memory://")
+    late_broker = BrokerPlugin(BrokerConfig(pool_size=2, max_overflow=0), async_mode=True)
+    late_storage = StoragePlugin({"late_bucket": late_store})
+
+    class LateStatePlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.state["db_broker"] = late_broker.transport
+            app_config.state["storage_registry"] = late_storage.sync_registry
+            app_config.state["storage_plugin"] = late_storage
+            return app_config
+
+    Vertebra(plugins=[sqlspec_plugin, LateStatePlugin()])
+
+    assert sqlspec_plugin.broker is late_broker.transport
+    assert proxy_cfg.broker is late_broker.transport
+    assert sqlspec_plugin.storage_plugin is late_storage
+    backend = get_object_store_registry().get("late_bucket")
+    backend.write_bytes_sync("entry.bin", b"ok")
+    assert late_store.get("late/base/entry.bin") == b"ok"

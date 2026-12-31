@@ -26,11 +26,11 @@ from vertebra.di import (
     DivergenceError,
     MissingSeedError,
     NamedDependency,
-    PreparedDIContext,
     Provider,
     ScopeMismatchError,
     TypeDependency,
 )
+from vertebra.di._context import PreparedDIContext
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
 from vertebra.framework.plugins import MsgspecDIPlugin
 from vertebra.typing import Empty

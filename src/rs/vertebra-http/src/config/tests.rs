@@ -77,6 +77,7 @@ fn apply_offload_json_parses_static_mount_options_and_defaults() {
                 "path_prefix": "/",
                 "directories": ["/var/www/dist"],
                 "html_mode": true,
+                "allow_dotfiles": true,
                 "exclude_prefixes": ["/api", "/index.html"],
                 "precompressed": false,
                 "immutable_max_age_secs": 86400,
@@ -97,6 +98,7 @@ fn apply_offload_json_parses_static_mount_options_and_defaults() {
     let explicit = &cfg.static_mounts[0];
     assert_eq!(explicit.path_prefix, "/");
     assert!(explicit.html_mode);
+    assert!(explicit.allow_dotfiles);
     assert_eq!(explicit.exclude_prefixes, vec!["/api", "/index.html"]);
     assert!(!explicit.precompressed);
     assert_eq!(explicit.immutable_max_age_secs, 86_400);
@@ -105,6 +107,7 @@ fn apply_offload_json_parses_static_mount_options_and_defaults() {
     let defaulted = &cfg.static_mounts[1];
     assert_eq!(defaulted.path_prefix, "/assets");
     assert!(!defaulted.html_mode);
+    assert!(!defaulted.allow_dotfiles);
     assert!(defaulted.exclude_prefixes.is_empty());
     assert!(defaulted.precompressed);
     assert_eq!(defaulted.immutable_max_age_secs, 31_536_000);
@@ -161,7 +164,8 @@ fn apply_offload_json_rejects_invalid_realtime_mount() {
     let valid = realtime_mount_json("/live");
     let cases = [
         valid.replace(r#"["https://app.test"]"#, "[]"),
-        valid.replace(r#""app.v2""#, r#""vertebra.ticket.abc""#),
+        valid.replace(r#""app.v2""#, r#""wsct.abc""#),
+        valid.replace(r#""app.v2""#, r#""wsct.""#),
         realtime_mount_json("/live/"),
         realtime_mount_json("live"),
         valid.replace(r#""recheck_ms": 30000"#, r#""recheck_ms": 0"#),
@@ -240,7 +244,8 @@ fn apply_offload_json_parses_discovery_documents() {
 fn http3_env_parsing_and_validation() {
     let mut cfg = ServerConfig::default();
     assert!(!cfg.enable_http3());
-    assert!(cfg.http3.enable_webtransport);
+    assert!(!cfg.http3.enable_webtransport);
+    assert_eq!(cfg.http3.keep_alive_interval_ms, 0);
     assert_eq!(cfg.http3.max_webtransport_sessions, 64);
     assert!(cfg.validate_http3().is_ok());
 
@@ -249,7 +254,7 @@ fn http3_env_parsing_and_validation() {
         "VERTEBRA_HTTP3_ALT_SVC_MAX_AGE" => Some("3600".to_string()),
         "VERTEBRA_HTTP3_MAX_STREAMS" => Some("512".to_string()),
         "VERTEBRA_HTTP3_KEEP_ALIVE_MS" => Some("2500".to_string()),
-        "VERTEBRA_WEBTRANSPORT" => Some("false".to_string()),
+        "VERTEBRA_WEBTRANSPORT" => Some("true".to_string()),
         "VERTEBRA_WEBTRANSPORT_MAX_SESSIONS" => Some("128".to_string()),
         _ => None,
     });
@@ -257,7 +262,7 @@ fn http3_env_parsing_and_validation() {
     assert_eq!(cfg.http3.alt_svc_max_age, 3600);
     assert_eq!(cfg.http3.max_concurrent_bidi_streams, 512);
     assert_eq!(cfg.http3.keep_alive_interval_ms, 2500);
-    assert!(!cfg.http3.enable_webtransport);
+    assert!(cfg.http3.enable_webtransport);
     assert_eq!(cfg.http3.max_webtransport_sessions, 128);
 
     cfg.apply_http3_env(|key| match key {
@@ -265,7 +270,7 @@ fn http3_env_parsing_and_validation() {
         "VERTEBRA_HTTP3_ALT_SVC_MAX_AGE" => Some("not-a-number".to_string()),
         "VERTEBRA_HTTP3_MAX_STREAMS" => Some("0".to_string()),
         "VERTEBRA_HTTP3_KEEP_ALIVE_MS" => Some("invalid".to_string()),
-        "VERTEBRA_WEBTRANSPORT" => Some("1".to_string()),
+        "VERTEBRA_WEBTRANSPORT" => Some("false".to_string()),
         "VERTEBRA_WEBTRANSPORT_MAX_SESSIONS" => Some("0".to_string()),
         _ => None,
     });
@@ -273,7 +278,7 @@ fn http3_env_parsing_and_validation() {
     assert_eq!(cfg.http3.alt_svc_max_age, 3600);
     assert_eq!(cfg.http3.max_concurrent_bidi_streams, 512);
     assert_eq!(cfg.http3.keep_alive_interval_ms, 2500);
-    assert!(cfg.http3.enable_webtransport);
+    assert!(!cfg.http3.enable_webtransport);
     assert_eq!(cfg.http3.max_webtransport_sessions, 128);
 
     cfg.apply_http3_env(|key| match key {
@@ -344,12 +349,13 @@ fn tls_env_defaults_to_the_compatible_profile() {
     assert!(plaintext.tls.is_none());
 
     let mut cert_only = ServerConfig::default();
-    cert_only
+    let err = cert_only
         .apply_tls_env(|key| match key {
             "VERTEBRA_TLS_CERT" => Some("/certs/server.pem".to_string()),
             _ => None,
         })
-        .unwrap();
+        .expect_err("partial TLS cert without key must fail closed");
+    assert!(err.contains("VERTEBRA_TLS_CERT") && err.contains("VERTEBRA_TLS_KEY"));
     assert!(cert_only.tls.is_none());
 }
 
@@ -1448,4 +1454,26 @@ async fn dispatch_request_injects_server_header_on_error_and_routed_responses() 
         override_resp.headers()[http::header::SERVER],
         "handler-server"
     );
+}
+
+#[test]
+fn h2_max_concurrent_streams_defaults_to_200_and_limits_env_parses_connection_and_h2_knobs() {
+    let mut cfg = ServerConfig::default();
+    assert_eq!(cfg.h2_max_concurrent_streams, Some(200));
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_MAX_CONNECTIONS" => Some("1024".to_string()),
+        "VERTEBRA_H2_MAX_CONCURRENT_STREAMS" => Some("512".to_string()),
+        "VERTEBRA_KEEPALIVE_TIMEOUT_MS" => Some("45000".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.max_connections, 1024);
+    assert_eq!(cfg.h2_max_concurrent_streams, Some(512));
+    assert_eq!(cfg.keepalive_timeout, Duration::from_millis(45_000));
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_H2_MAX_CONCURRENT_STREAMS" => Some("0".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.h2_max_concurrent_streams, Some(512));
 }

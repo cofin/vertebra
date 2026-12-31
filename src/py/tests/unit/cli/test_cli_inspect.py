@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 import vertebra
-from vertebra import CLIPlugin, InitPlugin, Vertebra, WebSocket, get, http_query, post, websocket
+from vertebra import Vertebra, WebSocket, get, post, websocket
 from vertebra.agent import mcp as vertebra_mcp
 from vertebra.agent.core.schema import tool as mcp_tool
 from vertebra.agent.mcp.models import MCPConfig
@@ -23,6 +23,8 @@ from vertebra.cli import inspect_cmd as inspect_cmd_module
 from vertebra.cli.errors import EXIT_CONFIG_ERROR
 from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncAPISpecBuilder, AsyncChannelDef
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin
+from vertebra.framework.plugins import CLIPlugin, InitPlugin
+from vertebra.framework.routing.router import http_query
 
 
 class _SampleCLIInitPlugin(InitPlugin, CLIPlugin):

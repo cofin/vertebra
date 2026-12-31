@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::stream::{BoxStream, StreamExt, TryStreamExt};
+use futures_util::stream::{BoxStream, StreamExt, TryStreamExt};
 use object_store::path::Path as StorePath;
 use object_store::{
     Attribute, AttributeValue, Attributes, CopyMode, CopyOptions, GetOptions, GetRange, GetResult,
@@ -19,20 +20,18 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode,
     Result as StoreResult, UploadPart,
 };
-use rsa::pkcs1v15::SigningKey;
-use rsa::signature::{SignatureEncoding, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use vertebra_core::TlsProfile;
-use vertebra_core::util::constant_time_eq;
+use vertebra_core::util::{constant_time_eq, url_is_local_endpoint};
 
 use crate::signing::{
     SigningError, cached_rsa_signing_key, format_host_with_port, parse_unix_timestamp,
-    rfc3986_encode, url_origin_matches, validate_expires_in_secs,
+    rfc3986_encode, sign_rsa_pkcs1_sha256, url_origin_matches, validate_expires_in_secs,
 };
 use crate::store::{
-    HttpTimeoutConfig, MultipartCondition, StorageError, select_http_client,
+    HttpTimeoutConfig, MultipartCondition, StorageError, redact_url_for_error, select_http_client,
     validate_tls_profile_endpoint,
 };
 
@@ -52,13 +51,28 @@ pub fn sha256_base64(body: &[u8]) -> String {
 }
 
 /// Configuration for building an OCI Object Storage Pre-Authenticated Request (PAR) URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OciParConfig {
     pub region: String,
     pub namespace: String,
     pub bucket: String,
     pub par_token: String,
     pub endpoint: Option<String>,
+}
+
+impl fmt::Debug for OciParConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OciParConfig")
+            .field("region", &self.region)
+            .field("namespace", &self.namespace)
+            .field("bucket", &self.bucket)
+            .field("par_token", &"<redacted>")
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .finish()
+    }
 }
 
 fn normalize_oci_par_token(par_token: &str) -> Result<String, SigningError> {
@@ -82,8 +96,12 @@ fn resolve_oci_par_base_endpoint(config: &OciParConfig) -> Result<String, Signin
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Url::parse(ep)
-            .map_err(|e| SigningError::InvalidInput(format!("invalid OCI endpoint `{ep}`: {e}")))?;
+        Url::parse(ep).map_err(|e| {
+            SigningError::InvalidInput(format!(
+                "invalid OCI endpoint `{}`: {e}",
+                redact_url_for_error(ep)
+            ))
+        })?;
         Ok(ep.trim_end_matches('/').to_string())
     } else {
         let region = config.region.trim();
@@ -147,7 +165,10 @@ fn parse_oci_par_segments(
     reject_query_and_origin: bool,
 ) -> Result<Option<[String; 4]>, SigningError> {
     let expected_origin = Url::parse(base_endpoint).map_err(|e| {
-        SigningError::InvalidInput(format!("invalid OCI endpoint `{base_endpoint}`: {e}"))
+        SigningError::InvalidInput(format!(
+            "invalid OCI endpoint `{}`: {e}",
+            redact_url_for_error(base_endpoint)
+        ))
     })?;
     let Ok(parsed) = Url::parse(url) else {
         return Ok(None);
@@ -231,12 +252,23 @@ pub(crate) fn extract_oci_par_object_key(
 }
 
 /// OCI `draft-cavage-http-signatures-08` credentials.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OciCavageCredentials {
     pub tenancy_ocid: String,
     pub user_ocid: String,
     pub fingerprint: String,
     pub private_key_pem: String,
+}
+
+impl fmt::Debug for OciCavageCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OciCavageCredentials")
+            .field("tenancy_ocid", &self.tenancy_ocid)
+            .field("user_ocid", &self.user_ocid)
+            .field("fingerprint", &self.fingerprint)
+            .field("private_key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 impl OciCavageCredentials {
@@ -266,10 +298,19 @@ impl OciCavageCredentials {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PreparedOciCredentials {
     key_id: String,
-    signing_key: Arc<SigningKey<Sha256>>,
+    signing_key: Arc<RsaKeyPair>,
+}
+
+impl fmt::Debug for PreparedOciCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedOciCredentials")
+            .field("key_id", &self.key_id)
+            .field("signing_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl PreparedOciCredentials {
@@ -296,15 +337,19 @@ pub struct OciSignedHeaders {
 
 fn sign_oci_request_headers_with_key(
     key_id: &str,
-    signing_key: &SigningKey<Sha256>,
+    signing_key: &RsaKeyPair,
     method: &str,
     url_str: &str,
     body: Option<&[u8]>,
     content_type: Option<&str>,
     now_unix: i64,
 ) -> Result<OciSignedHeaders, SigningError> {
-    let parsed = Url::parse(url_str)
-        .map_err(|e| SigningError::InvalidInput(format!("invalid OCI URL `{url_str}`: {e}")))?;
+    let parsed = Url::parse(url_str).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid OCI URL `{}`: {e}",
+            redact_url_for_error(url_str)
+        ))
+    })?;
     let host_only = parsed
         .host_str()
         .filter(|h| !h.is_empty())
@@ -345,7 +390,8 @@ fn sign_oci_request_headers_with_key(
         ("(request-target) date host", signing_str, None, None, None)
     };
 
-    let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(signing_string.as_bytes()).to_bytes());
+    let sig_bytes = sign_rsa_pkcs1_sha256(signing_key, signing_string.as_bytes())?;
+    let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
     let authorization = format!(
         "Signature version=\"1\",keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"{headers_list}\",signature=\"{sig_b64}\""
     );
@@ -599,6 +645,16 @@ impl fmt::Display for OciObjectStore {
     }
 }
 
+fn is_cleartext_http_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http")
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
 impl OciObjectStore {
     pub fn new(
         namespace: String,
@@ -609,11 +665,44 @@ impl OciObjectStore {
         tls_profile: TlsProfile,
         timeouts: HttpTimeoutConfig,
     ) -> Result<Self, StorageError> {
+        Self::new_with_allow_http(
+            namespace,
+            bucket,
+            region,
+            endpoint,
+            credentials,
+            false,
+            tls_profile,
+            timeouts,
+        )
+    }
+
+    pub fn new_with_allow_http(
+        namespace: String,
+        bucket: String,
+        region: String,
+        endpoint: Option<String>,
+        credentials: Option<OciCavageCredentials>,
+        allow_http: bool,
+        tls_profile: TlsProfile,
+        timeouts: HttpTimeoutConfig,
+    ) -> Result<Self, StorageError> {
         let resolved_endpoint = endpoint
+            .map(|ep| ep.trim().to_string())
+            .filter(|ep| !ep.is_empty())
             .unwrap_or_else(|| format!("https://objectstorage.{region}.oraclecloud.com"))
             .trim_end_matches('/')
             .to_string();
-        validate_tls_profile_endpoint(tls_profile, false, Some(resolved_endpoint.as_str()))?;
+        validate_tls_profile_endpoint(tls_profile, allow_http, Some(resolved_endpoint.as_str()))?;
+        if is_cleartext_http_endpoint(&resolved_endpoint)
+            && !allow_http
+            && !url_is_local_endpoint(&resolved_endpoint)
+        {
+            return Err(StorageError::InvalidInput(format!(
+                "cleartext http:// OCI endpoint `{}` requires allow_http='true'",
+                redact_url_for_error(&resolved_endpoint)
+            )));
+        }
         let prepared_creds = credentials
             .as_ref()
             .map(PreparedOciCredentials::from_credentials)
@@ -1031,7 +1120,7 @@ impl ObjectStore for OciObjectStore {
                 }
                 return Ok(GetResult {
                     payload: GetResultPayload::Stream(
-                        futures::stream::empty::<StoreResult<Bytes>>().boxed(),
+                        futures_util::stream::empty::<StoreResult<Bytes>>().boxed(),
                     ),
                     meta: head.meta,
                     range: start..start,
@@ -1148,7 +1237,7 @@ impl ObjectStore for OciObjectStore {
         };
 
         if options.head {
-            let empty_stream = futures::stream::empty::<StoreResult<Bytes>>().boxed();
+            let empty_stream = futures_util::stream::empty::<StoreResult<Bytes>>().boxed();
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(empty_stream),
                 meta,
@@ -1173,7 +1262,7 @@ impl ObjectStore for OciObjectStore {
         location: &StorePath,
         ranges: &[Range<u64>],
     ) -> StoreResult<Vec<Bytes>> {
-        futures::stream::iter(ranges.iter().cloned())
+        futures_util::stream::iter(ranges.iter().cloned())
             .map(|range| async move {
                 let res = self
                     .get_opts(
@@ -1249,7 +1338,7 @@ impl ObjectStore for OciObjectStore {
             done: false,
         };
 
-        futures::stream::try_unfold(initial, |mut state| async move {
+        futures_util::stream::try_unfold(initial, |mut state| async move {
             if state.done {
                 return Ok::<_, object_store::Error>(None);
             }
@@ -1277,7 +1366,7 @@ impl ObjectStore for OciObjectStore {
                 .into_iter()
                 .map(Ok)
                 .collect();
-            Ok(Some((futures::stream::iter(page_items), state)))
+            Ok(Some((futures_util::stream::iter(page_items), state)))
         })
         .try_flatten()
         .boxed()
@@ -1628,8 +1717,49 @@ mod tests {
             TlsProfile::Compatible,
             HttpTimeoutConfig::default(),
         )
-        .expect("compatible OCI store allows http:// endpoint");
+        .expect("compatible OCI store allows loopback http:// endpoint");
         assert_eq!(compatible_store.tls_profile(), TlsProfile::Compatible);
+
+        let remote_http_err = OciObjectStore::new(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("  HTTP://objectstorage.example.com ".to_string()),
+            None,
+            TlsProfile::Compatible,
+            HttpTimeoutConfig::default(),
+        )
+        .expect_err("compatible OCI store must reject non-loopback http:// without allow_http");
+        assert!(matches!(remote_http_err, StorageError::InvalidInput(_)));
+
+        let remote_http_ok = OciObjectStore::new_with_allow_http(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("http://objectstorage.example.com".to_string()),
+            None,
+            true,
+            TlsProfile::Compatible,
+            HttpTimeoutConfig::default(),
+        )
+        .expect("compatible OCI store with allow_http=true permits non-loopback http://");
+        assert_eq!(remote_http_ok.tls_profile(), TlsProfile::Compatible);
+
+        let strict_allow_http_err = OciObjectStore::new_with_allow_http(
+            "ns1".to_string(),
+            "bkt1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("https://objectstorage.example.com".to_string()),
+            None,
+            true,
+            TlsProfile::Strict,
+            HttpTimeoutConfig::default(),
+        )
+        .expect_err("strict OCI store must reject allow_http=true");
+        assert!(matches!(
+            strict_allow_http_err,
+            StorageError::InvalidInput(_)
+        ));
     }
 
     #[tokio::test]

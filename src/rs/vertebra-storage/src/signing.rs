@@ -6,14 +6,15 @@ use std::hash::Hash;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+use aws_lc_rs::signature::{
+    KeyPair as _, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
-use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
-use rsa::pkcs1v15::{Signature as RsaSignature, SigningKey, VerifyingKey};
-use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use rsa::signature::{SignatureEncoding, Signer, Verifier};
-use rsa::{PrivateKey, PublicKey};
+use rustls::pki_types::PrivateKeyDer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -25,7 +26,7 @@ use vertebra_core::outbound::sign_headers;
 use vertebra_core::sigv4::{self, SigV4Credentials};
 use vertebra_core::util::{constant_time_eq, hmac_sha256, percent_decode_strict, sha256_hex};
 
-use crate::store::{HttpTimeoutConfig, StorageError, select_http_client};
+use crate::store::{HttpTimeoutConfig, StorageError, redact_url_for_error, select_http_client};
 
 pub const MIN_PRESIGN_EXPIRES_SECS: u64 = 1;
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
@@ -188,10 +189,10 @@ where
     }
 }
 
-static RSA_SIGNING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<SigningKey<Sha256>>>> =
+static RSA_SIGNING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<RsaKeyPair>>> =
     LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
 
-static RSA_VERIFYING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<VerifyingKey<Sha256>>>> =
+static RSA_VERIFYING_KEY_CACHE: LazyLock<RwLock<BoundedKeyCache<ParsedPublicKey>>> =
     LazyLock::new(|| RwLock::new(BoundedKeyCache::new()));
 
 /// Evict all cached parsed RSA signing and verifying keys immediately.
@@ -213,8 +214,8 @@ fn pem_sha256_digest(trimmed: &str) -> [u8; 32] {
 pub(crate) fn format_host_with_port(parsed: &Url, effective_host: &str) -> String {
     match parsed.port() {
         Some(port)
-            if (parsed.scheme() == "http" && port != 80)
-                || (parsed.scheme() == "https" && port != 443) =>
+            if !((parsed.scheme() == "http" && port == 80)
+                || (parsed.scheme() == "https" && port == 443)) =>
         {
             format!("{effective_host}:{port}")
         }
@@ -257,24 +258,70 @@ pub(crate) fn require_object_path<'a>(
 }
 
 fn encode_sorted_query(pairs: &mut [(&str, String)]) -> String {
-    pairs.sort_by(|a, b| a.0.cmp(b.0));
-    pairs
+    let mut encoded: Vec<(String, String)> = pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", rfc3986_encode(k, true), rfc3986_encode(v, true)))
+        .map(|(k, v)| (rfc3986_encode(k, true), rfc3986_encode(v, true)))
+        .collect();
+    encoded.sort();
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&")
 }
 
-pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<PrivateKey, SigningError> {
+fn decode_pem_block(pem: &str, expected_labels: &[&str]) -> Option<Vec<u8>> {
+    for label in expected_labels {
+        let begin = format!("-----BEGIN {label}-----");
+        let end = format!("-----END {label}-----");
+        if let Some((_, after_begin)) = pem.split_once(&begin)
+            && let Some((body, _)) = after_begin.split_once(&end)
+        {
+            let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            if let Ok(der) = BASE64_STANDARD.decode(compact.as_bytes()) {
+                return Some(der);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_rsa_private_key(pem: &str) -> Result<RsaKeyPair, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA private key PEM must not be empty".to_string())
     })?;
-    PrivateKey::from_pkcs8_pem(trimmed)
-        .or_else(|_| PrivateKey::from_pkcs1_pem(trimmed))
-        .map_err(|e| SigningError::InvalidKey(format!("invalid RSA private key PEM: {e}")))
+    let parsed = vertebra_core::tls::parse_pem_private_key(trimmed.as_bytes())
+        .map_err(|e| SigningError::InvalidKey(format!("invalid RSA private key PEM: {e}")))?
+        .ok_or_else(|| {
+            SigningError::InvalidKey("invalid RSA private key PEM: no key block found".to_string())
+        })?;
+    match parsed {
+        PrivateKeyDer::Pkcs8(der) => RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()),
+        PrivateKeyDer::Pkcs1(der) => RsaKeyPair::from_der(der.secret_pkcs1_der()),
+        _ => {
+            return Err(SigningError::InvalidKey(
+                "invalid RSA private key PEM: unsupported key type".to_string(),
+            ));
+        }
+    }
+    .map_err(|e| SigningError::InvalidKey(format!("invalid RSA private key PEM: {e}")))
 }
 
-pub(crate) fn cached_rsa_signing_key(pem: &str) -> Result<Arc<SigningKey<Sha256>>, SigningError> {
+pub(crate) fn sign_rsa_pkcs1_sha256(
+    key_pair: &RsaKeyPair,
+    message: &[u8],
+) -> Result<Vec<u8>, SigningError> {
+    let rng = SystemRandom::new();
+    let mut signature = vec![0u8; key_pair.public_modulus_len()];
+    key_pair
+        .sign(&RSA_PKCS1_SHA256, &rng, message, &mut signature)
+        .map_err(|_| {
+            SigningError::InvalidKey("RSA PKCS#1 v1.5 SHA-256 signing failed".to_string())
+        })?;
+    Ok(signature)
+}
+
+pub(crate) fn cached_rsa_signing_key(pem: &str) -> Result<Arc<RsaKeyPair>, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA private key PEM must not be empty".to_string())
     })?;
@@ -286,31 +333,29 @@ pub(crate) fn cached_rsa_signing_key(pem: &str) -> Result<Arc<SigningKey<Sha256>
     {
         return Ok(cached);
     }
-    let key = Arc::new(SigningKey::<Sha256>::new(parse_rsa_private_key(trimmed)?));
+    let key = Arc::new(parse_rsa_private_key(trimmed)?);
     Ok(RSA_SIGNING_KEY_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(digest, key))
 }
 
-pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<PublicKey, SigningError> {
+pub(crate) fn parse_rsa_public_key(pem: &str) -> Result<ParsedPublicKey, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA public key PEM must not be empty".to_string())
     })?;
-    if let Ok(pub_key) = PublicKey::from_public_key_pem(trimmed) {
-        return Ok(pub_key);
+    if let Some(der) = decode_pem_block(trimmed, &["PUBLIC KEY", "RSA PUBLIC KEY"])
+        && let Ok(parsed) = ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &der)
+    {
+        return Ok(parsed);
     }
-    if let Ok(pub_key) = PublicKey::from_pkcs1_pem(trimmed) {
-        return Ok(pub_key);
-    }
-    parse_rsa_private_key(trimmed)
-        .map(|priv_key| PublicKey::from(&priv_key))
+    let key_pair = parse_rsa_private_key(trimmed)
+        .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))?;
+    ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key_pair.public_key().as_ref())
         .map_err(|e| SigningError::InvalidKey(format!("invalid RSA verification key PEM: {e}")))
 }
 
-pub(crate) fn cached_rsa_verifying_key(
-    pem: &str,
-) -> Result<Arc<VerifyingKey<Sha256>>, SigningError> {
+pub(crate) fn cached_rsa_verifying_key(pem: &str) -> Result<Arc<ParsedPublicKey>, SigningError> {
     let trimmed = require_non_empty(pem, || {
         SigningError::InvalidKey("RSA public key PEM must not be empty".to_string())
     })?;
@@ -322,16 +367,59 @@ pub(crate) fn cached_rsa_verifying_key(
     {
         return Ok(cached);
     }
-    let key = Arc::new(VerifyingKey::<Sha256>::new(parse_rsa_public_key(trimmed)?));
+    let key = Arc::new(parse_rsa_public_key(trimmed)?);
     Ok(RSA_VERIFYING_KEY_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(digest, key))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HmacSigner {
     secret: Vec<u8>,
+}
+
+impl fmt::Debug for HmacSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HmacSigner")
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+fn hmac_canonical_host_and_query(parsed: &Url) -> Result<(String, String), SigningError> {
+    let host_only = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| SigningError::InvalidInput("HMAC URL missing host".to_string()))?;
+    let host = format_host_with_port(parsed, &host_only.to_ascii_lowercase());
+    let mut query_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "X-Vtb-Expires" | "X-Vtb-Method" | "X-Vtb-Signature"
+            )
+        })
+        .map(|(k, v)| (rfc3986_encode(&k, true), rfc3986_encode(&v, true)))
+        .collect();
+    query_pairs.sort();
+    let canonical_query = query_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    Ok((host, canonical_query))
+}
+
+fn validate_hmac_method(method: &str) -> Result<String, SigningError> {
+    if method.is_empty() || method.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(SigningError::InvalidInput(
+            "HMAC HTTP method must be non-empty and must not contain whitespace or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(method.to_ascii_uppercase())
 }
 
 impl HmacSigner {
@@ -354,13 +442,48 @@ impl HmacSigner {
                 "HMAC signing key must not be empty".to_string(),
             ));
         }
-        let mut url = Url::parse(base_url)
-            .map_err(|e| SigningError::InvalidInput(format!("invalid URL `{base_url}`: {e}")))?;
+        let upper_method = validate_hmac_method(method)?;
+        let mut url = Url::parse(base_url).map_err(|e| {
+            SigningError::InvalidInput(format!(
+                "invalid URL `{}`: {e}",
+                redact_url_for_error(base_url)
+            ))
+        })?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(SigningError::InvalidInput(format!(
+                "HMAC URL scheme `{}` is not supported; expected http or https",
+                url.scheme()
+            )));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(SigningError::InvalidInput(
+                "HMAC URL must not contain userinfo credentials".to_string(),
+            ));
+        }
+        if url.fragment().is_some() {
+            return Err(SigningError::InvalidInput(
+                "HMAC URL must not contain a fragment".to_string(),
+            ));
+        }
+        if url.query_pairs().any(|(k, _)| {
+            matches!(
+                k.as_ref(),
+                "X-Vtb-Expires" | "X-Vtb-Method" | "X-Vtb-Signature"
+            )
+        }) {
+            return Err(SigningError::InvalidInput(
+                "base URL must not already contain X-Vtb-* signing parameters".to_string(),
+            ));
+        }
+        let (host, canonical_query) = hmac_canonical_host_and_query(&url)?;
         let expires_at = now_unix
             .checked_add(expires_in_secs as i64)
             .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
-        let upper_method = method.trim().to_ascii_uppercase();
-        let canonical = format!("{upper_method}\n{}\n{expires_at}", url.path());
+        let canonical = format!(
+            "{upper_method}\n{}\n{host}\n{}\n{canonical_query}\n{expires_at}",
+            url.scheme(),
+            url.path()
+        );
         let sig = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         url.query_pairs_mut()
             .append_pair("X-Vtb-Expires", &expires_at.to_string())
@@ -375,17 +498,49 @@ impl HmacSigner {
         method: &str,
         now_unix: i64,
     ) -> Result<bool, SigningError> {
-        let parsed = Url::parse(signed_url)
-            .map_err(|e| SigningError::InvalidInput(format!("invalid URL `{signed_url}`: {e}")))?;
+        let parsed = Url::parse(signed_url).map_err(|e| {
+            SigningError::InvalidInput(format!(
+                "invalid URL `{}`: {e}",
+                redact_url_for_error(signed_url)
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Ok(false);
+        }
+        let Ok(upper_method) = validate_hmac_method(method) else {
+            return Ok(false);
+        };
         let mut expires_at: Option<i64> = None;
         let mut signed_method: Option<String> = None;
         let mut signature: Option<String> = None;
 
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
-                "X-Vtb-Expires" => expires_at = v.parse::<i64>().ok(),
-                "X-Vtb-Method" => signed_method = Some(v.into_owned()),
-                "X-Vtb-Signature" => signature = Some(v.into_owned()),
+                "X-Vtb-Expires" => {
+                    if expires_at.is_some() {
+                        return Ok(false);
+                    }
+                    let Ok(parsed_exp) = v.parse::<i64>() else {
+                        return Ok(false);
+                    };
+                    expires_at = Some(parsed_exp);
+                }
+                "X-Vtb-Method" => {
+                    if signed_method.is_some() {
+                        return Ok(false);
+                    }
+                    signed_method = Some(v.into_owned());
+                }
+                "X-Vtb-Signature" => {
+                    if signature.is_some() {
+                        return Ok(false);
+                    }
+                    signature = Some(v.into_owned());
+                }
                 _ => {}
             }
         }
@@ -393,7 +548,7 @@ impl HmacSigner {
         let (Some(exp), Some(m), Some(sig)) = (expires_at, signed_method, signature) else {
             return Ok(false);
         };
-        if now_unix > exp || !m.eq_ignore_ascii_case(method.trim()) {
+        if now_unix > exp || !m.eq_ignore_ascii_case(&upper_method) {
             return Ok(false);
         }
         if self.secret.is_empty() {
@@ -401,13 +556,20 @@ impl HmacSigner {
                 "HMAC signing key must not be empty".to_string(),
             ));
         }
-        let canonical = format!("{}\n{}\n{}", m.to_ascii_uppercase(), parsed.path(), exp);
+        let Ok((host, canonical_query)) = hmac_canonical_host_and_query(&parsed) else {
+            return Ok(false);
+        };
+        let canonical = format!(
+            "{upper_method}\n{}\n{host}\n{}\n{canonical_query}\n{exp}",
+            parsed.scheme(),
+            parsed.path()
+        );
         let expected = hex::encode(hmac_sha256(&self.secret, canonical.as_bytes()));
         Ok(constant_time_eq(sig.as_bytes(), expected.as_bytes()))
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct S3SignConfig {
     pub bucket: String,
     pub region: String,
@@ -415,6 +577,22 @@ pub struct S3SignConfig {
     pub secret_access_key: String,
     pub endpoint: Option<String>,
     pub virtual_hosted_style: bool,
+}
+
+impl fmt::Debug for S3SignConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3SignConfig")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .field("virtual_hosted_style", &self.virtual_hosted_style)
+            .finish()
+    }
 }
 
 impl S3SignConfig {
@@ -469,7 +647,10 @@ impl S3SignConfig {
             .map(str::to_string)
             .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
         let base_url = Url::parse(&base_endpoint).map_err(|e| {
-            SigningError::InvalidInput(format!("invalid S3 endpoint `{base_endpoint}`: {e}"))
+            SigningError::InvalidInput(format!(
+                "invalid S3 endpoint `{}`: {e}",
+                redact_url_for_error(&base_endpoint)
+            ))
         })?;
         self.reject_ip_literal_virtual_host(&base_url)?;
         let host_only = base_url
@@ -536,7 +717,10 @@ impl S3SignConfig {
         now_unix: i64,
     ) -> Result<bool, SigningError> {
         let parsed = Url::parse(signed_url).map_err(|e| {
-            SigningError::InvalidInput(format!("invalid signed URL `{signed_url}`: {e}"))
+            SigningError::InvalidInput(format!(
+                "invalid signed URL `{}`: {e}",
+                redact_url_for_error(signed_url)
+            ))
         })?;
         let params: HashMap<String, String> = parsed
             .query_pairs()
@@ -589,7 +773,10 @@ impl S3SignConfig {
 
         let regenerated = self.sign_v4_url(method, &decoded_key, expires_secs, signed_unix)?;
         let regen_parsed = Url::parse(&regenerated).map_err(|e| {
-            SigningError::InvalidInput(format!("invalid regenerated URL `{regenerated}`: {e}"))
+            SigningError::InvalidInput(format!(
+                "invalid regenerated URL `{}`: {e}",
+                redact_url_for_error(&regenerated)
+            ))
         })?;
         if !url_origin_matches(&parsed, &regen_parsed) || parsed.path() != regen_parsed.path() {
             return Ok(false);
@@ -615,7 +802,8 @@ impl S3SignConfig {
             )
         {
             return Err(SigningError::InvalidInput(format!(
-                "virtual_hosted_style requires a DNS endpoint host; IP-literal endpoint `{endpoint}` cannot carry a bucket subdomain"
+                "virtual_hosted_style requires a DNS endpoint host; IP-literal endpoint `{}` cannot carry a bucket subdomain",
+                redact_url_for_error(endpoint.as_str())
             )));
         }
         Ok(())
@@ -702,7 +890,7 @@ fn build_gcs_signed_headers(
     (signed_headers, canonical_headers)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GcsSignConfig {
     pub bucket: String,
     pub service_account_email: String,
@@ -710,6 +898,28 @@ pub struct GcsSignConfig {
     pub access_token: Option<String>,
     pub endpoint: Option<String>,
     pub kms_key_name: Option<String>,
+}
+
+impl fmt::Debug for GcsSignConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcsSignConfig")
+            .field("bucket", &self.bucket)
+            .field("service_account_email", &self.service_account_email)
+            .field(
+                "private_key_pem",
+                &self.private_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .field("kms_key_name", &self.kms_key_name)
+            .finish()
+    }
 }
 
 /// Deterministic GCS V4 canonical request and string-to-sign components (`GOOG4-RSA-SHA256`).
@@ -732,15 +942,23 @@ pub(crate) fn resolve_gcs_endpoint_origin(
             String::new(),
         ));
     };
-    let parsed = Url::parse(raw)
-        .map_err(|e| SigningError::InvalidInput(format!("invalid GCS endpoint `{raw}`: {e}")))?;
+    let parsed = Url::parse(raw).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid GCS endpoint `{}`: {e}",
+            redact_url_for_error(raw)
+        ))
+    })?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(SigningError::InvalidInput(format!(
-            "GCS endpoint `{raw}` must use http:// or https://"
+            "GCS endpoint `{}` must use http:// or https://",
+            redact_url_for_error(raw)
         )));
     }
     let host_only = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-        SigningError::InvalidInput(format!("missing host in GCS endpoint `{raw}`"))
+        SigningError::InvalidInput(format!(
+            "missing host in GCS endpoint `{}`",
+            redact_url_for_error(raw)
+        ))
     })?;
     let host = format_host_with_port(&parsed, host_only);
     let prefix = parsed.path().trim_matches('/').to_string();
@@ -908,13 +1126,13 @@ pub fn sign_gcs_v4_url(
         config.endpoint.as_deref(),
         config.kms_key_name.as_deref(),
     )?;
-    let signature = signing_key.sign(canonical.string_to_sign.as_bytes());
-    let hex_sig = hex::encode(signature.to_bytes());
+    let signature = sign_rsa_pkcs1_sha256(&signing_key, canonical.string_to_sign.as_bytes())?;
+    let hex_sig = hex::encode(signature);
     assemble_gcs_iam_v4_url(&canonical, &hex_sig)
 }
 
 /// Configuration for offline verification of GCS V4 (`GOOG4-RSA-SHA256` and `GOOG4-HMAC-SHA256`) presigned URLs.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GcsVerifyConfig {
     pub bucket: String,
     pub service_account_email: String,
@@ -923,6 +1141,29 @@ pub struct GcsVerifyConfig {
     pub secret_access_key: Option<String>,
     pub endpoint: Option<String>,
     pub kms_key_name: Option<String>,
+}
+
+impl fmt::Debug for GcsVerifyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcsVerifyConfig")
+            .field("bucket", &self.bucket)
+            .field("service_account_email", &self.service_account_email)
+            .field(
+                "verify_key_pem",
+                &self.verify_key_pem.as_ref().map(|_| "<redacted>"),
+            )
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .field("kms_key_name", &self.kms_key_name)
+            .finish()
+    }
 }
 
 fn derive_gcs_v4_hmac_key(secret_access_key: &str, datestamp: &str, region: &str) -> [u8; 32] {
@@ -1126,11 +1367,8 @@ pub fn verify_gcs_v4_url(
             {
                 return Ok(false);
             }
-            let Ok(rsa_sig) = RsaSignature::try_from(sig_bytes.as_slice()) else {
-                return Ok(false);
-            };
             Ok(verifying_key
-                .verify(string_to_sign.as_bytes(), &rsa_sig)
+                .verify_sig(string_to_sign.as_bytes(), &sig_bytes)
                 .is_ok())
         }
         "GOOG4-HMAC-SHA256" => {
@@ -1402,12 +1640,26 @@ pub async fn sign_gcs_v4_iam_url(
     assemble_gcs_iam_v4_url(&canonical, &hex_sig)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AzureSasConfig {
     pub account: String,
     pub container: String,
     pub access_key_b64: String,
     pub endpoint: Option<String>,
+}
+
+impl fmt::Debug for AzureSasConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureSasConfig")
+            .field("account", &self.account)
+            .field("container", &self.container)
+            .field("access_key_b64", &"<redacted>")
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .finish()
+    }
 }
 
 impl AzureSasConfig {
@@ -1512,7 +1764,10 @@ pub fn verify_azure_sas_url(
 ) -> Result<bool, SigningError> {
     let (account, container, raw_key, base_endpoint) = config.validate_base()?;
     let expected_origin = Url::parse(&base_endpoint).map_err(|e| {
-        SigningError::InvalidInput(format!("invalid Azure endpoint `{base_endpoint}`: {e}"))
+        SigningError::InvalidInput(format!(
+            "invalid Azure endpoint `{}`: {e}",
+            redact_url_for_error(&base_endpoint)
+        ))
     })?;
 
     let upper_method = method.trim().to_ascii_uppercase();
@@ -1647,13 +1902,28 @@ pub fn verify_azure_sas_url(
     Ok(constant_time_eq(&decoded_sig, &expected_sig))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AwsSigV4HeaderConfig {
     pub service: String,
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: Option<String>,
+}
+
+impl fmt::Debug for AwsSigV4HeaderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSigV4HeaderConfig")
+            .field("service", &self.service)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 pub fn sign_aws_sigv4_headers(
@@ -1664,7 +1934,8 @@ pub fn sign_aws_sigv4_headers(
     content_type: &str,
     now_unix: i64,
 ) -> Result<HashMap<String, String>, StorageError> {
-    Url::parse(url).map_err(|e| StorageError::InvalidUrl(url.to_string(), e.to_string()))?;
+    Url::parse(url)
+        .map_err(|e| StorageError::InvalidUrl(redact_url_for_error(url), e.to_string()))?;
     let credentials = SigV4Credentials {
         service: config.service.clone(),
         region: config.region.clone(),
@@ -1815,15 +2086,15 @@ mod tests {
             "-----END PRIVATE KEY-----\n"
         );
         let priv_key = parse_rsa_private_key(test_pem).expect("parse test RSA key");
-        let pub_key = PublicKey::from(&priv_key);
+        let pub_key = parse_rsa_public_key(test_pem).expect("parse test RSA public key");
         RSA_SIGNING_KEY_CACHE
             .write()
             .unwrap()
-            .insert(k1, Arc::new(SigningKey::<Sha256>::new(priv_key)));
+            .insert(k1, Arc::new(priv_key));
         RSA_VERIFYING_KEY_CACHE
             .write()
             .unwrap()
-            .insert(k1, Arc::new(VerifyingKey::<Sha256>::new(pub_key)));
+            .insert(k1, Arc::new(pub_key));
         assert!(
             RSA_SIGNING_KEY_CACHE
                 .read()
@@ -1885,5 +2156,39 @@ mod tests {
             assert!(!key.contains("SECRET_SENTINEL_12345"));
             assert!(!key.contains("PRIVATE KEY"));
         }
+    }
+
+    #[test]
+    fn test_format_host_with_port_preserves_explicit_non_http_ports() {
+        let http_default = Url::parse("http://example.com:80/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&http_default, "example.com"),
+            "example.com"
+        );
+        let http_custom = Url::parse("http://example.com:8080/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&http_custom, "example.com"),
+            "example.com:8080"
+        );
+        let https_default = Url::parse("https://example.com:443/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&https_default, "example.com"),
+            "example.com"
+        );
+        let https_custom = Url::parse("https://example.com:8443/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&https_custom, "example.com"),
+            "example.com:8443"
+        );
+        let ftp_custom = Url::parse("ftp://files.example.com:2121/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&ftp_custom, "files.example.com"),
+            "files.example.com:2121"
+        );
+        let custom_scheme = Url::parse("custom://svc.example.com:9000/a").unwrap();
+        assert_eq!(
+            format_host_with_port(&custom_scheme, "svc.example.com"),
+            "svc.example.com:9000"
+        );
     }
 }

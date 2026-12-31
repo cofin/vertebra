@@ -78,7 +78,7 @@ def render_cli_reference(group: click.Group | None = None) -> str:
         "from vertebra.cli import cli",
         "```",
         "",
-        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone PyApp binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
+        "Command-line interface (`vtb`) for running Vertebra applications, hot-reload development, frontend asset and TypeScript client generation, standalone vacpack binary builds, agent protocol inspection and bridging, and background task queue operations. See the [CLI Guide](../getting-started/cli.md) for interactive usage examples.",
         "",
         "## Global Usage",
         "",
@@ -171,9 +171,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def ensure_native_stub_module() -> None:
-    """Install lightweight native extension placeholders in sys.modules when compiled extensions are absent."""
+    """Install lightweight native extension placeholders in sys.modules when compiled extensions are absent.
+
+    Checks ``spec.has_location`` in addition to ``spec is None`` because the
+    PEP 561 stub directory ``vertebra/_vertebra/`` resolves as a namespace
+    package when the compiled extension is not installed.
+    """
     for mod_name in ("vertebra._vertebra", "vertebra.build._native"):
-        if mod_name not in sys.modules and importlib.util.find_spec(mod_name) is None:
+        if mod_name in sys.modules:
+            continue
+        spec = importlib.util.find_spec(mod_name)
+        if spec is None or not spec.has_location:
             stub_mod = types.ModuleType(mod_name)
             object.__setattr__(stub_mod, "__getattr__", _make_stub_getattr())
             sys.modules[mod_name] = stub_mod

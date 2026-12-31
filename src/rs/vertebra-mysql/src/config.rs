@@ -248,7 +248,10 @@ impl MySQLConnectConfig {
         } else {
             let normalized = normalize_mysql_scheme(trimmed_dsn)?;
             let parsed = Url::parse(&normalized).map_err(|e| {
-                MySQLError::config(format!("Invalid MySQL DSN '{trimmed_dsn}': {e}"))
+                MySQLError::config(format!(
+                    "Invalid MySQL DSN '{}': {e}",
+                    redact_mysql_dsn(trimmed_dsn)
+                ))
             })?;
 
             if let Some(h) = parsed.host_str()
@@ -635,10 +638,26 @@ fn parse_supported_tls_profile(raw: &str) -> Result<TlsProfile, MySQLError> {
     }
 }
 
+fn redact_mysql_dsn(raw: &str) -> String {
+    let without_qf = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some((scheme, rest)) = without_qf.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host}{path}");
+        }
+        return format!("{scheme}://{authority}{path}");
+    }
+    if let Some((_, host)) = without_qf.rsplit_once('@') {
+        return format!("***@{host}");
+    }
+    without_qf.to_string()
+}
+
 fn validate_inline_pem_cert(pem: &str, field: &str) -> Result<(), MySQLError> {
-    let mut reader = std::io::BufReader::new(pem.trim_start().as_bytes());
-    let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut reader).collect();
-    match certs {
+    match vertebra_core::tls::parse_pem_certs(pem.trim_start().as_bytes()) {
         Ok(list) if !list.is_empty() => Ok(()),
         Ok(_) => Err(MySQLError::config(format!(
             "Invalid MySQL {field}: no PEM certificates found"
@@ -650,8 +669,7 @@ fn validate_inline_pem_cert(pem: &str, field: &str) -> Result<(), MySQLError> {
 }
 
 fn validate_inline_pem_key(pem: &str, field: &str) -> Result<(), MySQLError> {
-    let mut reader = std::io::BufReader::new(pem.trim_start().as_bytes());
-    match rustls_pemfile::private_key(&mut reader) {
+    match vertebra_core::tls::parse_pem_private_key(pem.trim_start().as_bytes()) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(MySQLError::config(format!(
             "Invalid MySQL {field}: no PEM private key found"
@@ -669,21 +687,20 @@ fn is_local_host(host: &str) -> bool {
 fn normalize_mysql_scheme(dsn: &str) -> Result<String, MySQLError> {
     let Some((scheme, rest)) = dsn.split_once("://") else {
         return Err(MySQLError::config(format!(
-            "MySQL DSN '{dsn}' is missing a URL scheme (expected mysql:// or mariadb://)"
+            "MySQL DSN '{}' is missing a URL scheme (expected mysql:// or mariadb://)",
+            redact_mysql_dsn(dsn)
         )));
     };
     let lower = scheme.to_ascii_lowercase();
     match lower.as_str() {
         "mysql"
         | "mariadb"
-        | "mysql+vtb"
         | "mysql+vertebra"
-        | "mysql+vtb_async"
         | "mysql+vertebra_async"
         | "mysql+pymysql"
         | "mysql+asyncmy"
-        | "mariadb+vtb"
-        | "mariadb+vertebra" => Ok(format!("mysql://{rest}")),
+        | "mariadb+vertebra"
+        | "mariadb+vertebra_async" => Ok(format!("mysql://{rest}")),
         other => Err(MySQLError::config(format!(
             "Unsupported MySQL URL scheme '{other}://'"
         ))),

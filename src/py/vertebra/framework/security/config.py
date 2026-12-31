@@ -49,11 +49,18 @@ class CsrfConfig(msgspec.Struct, frozen=True, kw_only=True):
     domain: str | None = None
     httponly: bool = False
     allow_insecure: bool = False
-    ttl_seconds: float | None = None
+    ttl_seconds: float | None = 3600.0
     bind_session: bool = False
 
     def __post_init__(self) -> None:
-        """Validate cookie transport flags, prefix constraints, and token safety."""
+        """Validate secret strength, cookie transport flags, prefix constraints, and token safety."""
+        raw_secret: object = self.secret
+        if type(raw_secret) is not str or not raw_secret.strip():
+            msg = "CsrfConfig.secret must be a non-empty string"
+            raise ValueError(msg)
+        if len(raw_secret.encode("utf-8")) < _MIN_HMAC_SECRET_BYTES:
+            msg = f"CsrfConfig.secret must be at least {_MIN_HMAC_SECRET_BYTES} UTF-8 bytes"
+            raise ValueError(msg)
         raw_secure: object = self.secure
         raw_allow_insecure: object = self.allow_insecure
         raw_httponly: object = self.httponly
@@ -449,6 +456,8 @@ class JWKSConfig(msgspec.Struct, frozen=True, gc=False):
     """Maximum permitted UTF-8 byte length of an inbound JWT string (default 16 KiB)."""
     max_lifetime_seconds: int | None = None
     """Optional upper bound on ``exp - iat`` in seconds; requires ``iat`` when set."""
+    require_exp: bool = True
+    """When True, reject tokens lacking an ``exp`` claim."""
     subject_required: bool = True
     """When True, reject tokens lacking a non-empty string ``sub`` claim."""
 
@@ -613,6 +622,7 @@ class TokenRouteConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             raise ImproperConfigurationError(msg)
 
 
+_MIN_HMAC_SECRET_BYTES: Final[int] = 32
 _COOKIE_TOKEN_FORBIDDEN: Final[frozenset[str]] = frozenset(";= \t\r\n")
 _COOKIE_ATTR_FORBIDDEN: Final[frozenset[str]] = frozenset(";\r\n")
 _COOKIE_NAME_FORBIDDEN: Final[frozenset[str]] = frozenset('()<>@,;:\\"/[]?={} \t\r\n')

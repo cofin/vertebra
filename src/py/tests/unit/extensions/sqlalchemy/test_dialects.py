@@ -1,4 +1,4 @@
-"""Unit tests for SQLAlchemy 2.1 +vtb dialects, native cursors, and PEP 249 DBAPI integration."""
+"""Unit tests for SQLAlchemy 2.1 +vertebra dialects, native cursors, and PEP 249 DBAPI integration."""
 
 import asyncio
 import contextlib
@@ -110,7 +110,7 @@ from vertebra.db.dbapi import (
     SyncDBAPIConnection,
 )
 from vertebra.extensions.alchemy import (
-    ObjectStoreBackend,
+    AlchemyObjectStoreBackend,
     create_alchemy_plugin,
     create_async_alchemy_config,
     create_sync_alchemy_config,
@@ -221,7 +221,7 @@ async def test_dbapi_native_dml_transaction_ownership(mode: Literal["sync", "asy
         port = NativeBindConnection()
         port.raw.execute("CREATE TABLE transaction_items (id INTEGER)")
         driver = SyncMySQLDriver(MySQLConfig(dsn="mysql://localhost/db"), client=cast("Any", port))
-        conn = SyncDBAPIConnection("mysql+vtb://localhost/db", driver=driver, share_pool=False)
+        conn = SyncDBAPIConnection("mysql+vertebra://localhost/db", driver=driver, share_pool=False)
     else:
         driver = AsyncSQLiteDriver()
         await driver.execute("CREATE TABLE transaction_items (id INTEGER)")
@@ -287,8 +287,8 @@ class DocumentService(SQLAlchemyAsyncRepositoryService[DocumentAuditModel]):
 
 
 def test_sqlite_vtb_sync_engine_ddl_dml_and_rollback() -> None:
-    """Verify create_engine with sqlite+vtb:///:memory: persists schema and executes transactions."""
-    engine = create_engine("sqlite+vtb:///:memory:")
+    """Verify create_engine with sqlite+vertebra:///:memory: persists schema and executes transactions."""
+    engine = create_engine("sqlite+vertebra:///:memory:")
 
     with engine.begin() as conn:
         BaseTestModel.metadata.create_all(conn)
@@ -321,8 +321,8 @@ def test_sqlite_vtb_sync_engine_ddl_dml_and_rollback() -> None:
 
 
 async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
-    """Verify create_async_engine with sqlite+vtb_async:///:memory: persists across sessions."""
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
+    """Verify create_async_engine with sqlite+vertebra_async:///:memory: persists across sessions."""
+    engine = create_async_engine("sqlite+vertebra_async:///:memory:")
 
     async with engine.begin() as conn:
         await conn.run_sync(BaseTestModel.metadata.create_all)
@@ -360,9 +360,9 @@ async def test_sqlite_vtb_async_engine_ddl_dml_and_rollback() -> None:
 
 @pytest.mark.parametrize("is_async", [False, True])
 async def test_sqlite_vtb_autocommit_and_isolation_level_switching(is_async: bool) -> None:
-    """Verify sqlite+vtb and sqlite+vtb_async support AUTOCOMMIT and switching back to SERIALIZABLE."""
+    """Verify sqlite+vertebra and sqlite+vertebra_async support AUTOCOMMIT and switching back to SERIALIZABLE."""
     if not is_async:
-        engine = create_engine("sqlite+vtb:///:memory:", isolation_level="AUTOCOMMIT")
+        engine = create_engine("sqlite+vertebra:///:memory:", isolation_level="AUTOCOMMIT")
         sync_dialect: Any = engine.dialect
         try:
             assert set(sync_dialect.get_isolation_level_values(None)) == {
@@ -404,7 +404,7 @@ async def test_sqlite_vtb_autocommit_and_isolation_level_switching(is_async: boo
             engine.dispose()
         return
 
-    async_engine = create_async_engine("sqlite+vtb_async:///:memory:", isolation_level="AUTOCOMMIT")
+    async_engine = create_async_engine("sqlite+vertebra_async:///:memory:", isolation_level="AUTOCOMMIT")
     async_dialect: Any = async_engine.dialect
     try:
         assert set(async_dialect.get_isolation_level_values(None)) == {
@@ -455,7 +455,7 @@ async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
     object_store = SyncObjectStore("memory://")
     async_store = object_store.to_async()
     config = create_async_alchemy_config(
-        "sqlite+vtb_async:///:memory:",
+        "sqlite+vertebra_async:///:memory:",
         storage_backend=async_store,
         storage_key="docs_store",
         enable_file_object_listener=True,
@@ -501,20 +501,20 @@ async def test_advanced_alchemy_audit_and_stored_object_lifecycle() -> None:
 def test_alchemy_sync_config_factory() -> None:
     """Verify create_sync_alchemy_config and storage backend integration."""
     store = SyncObjectStore("memory://")
-    backend = ObjectStoreBackend(store=store, key="sync_docs")
+    backend = AlchemyObjectStoreBackend(store=store, key="sync_docs")
     assert backend.store is store
 
     sync_cfg = create_sync_alchemy_config(
-        "sqlite+vtb:///:memory:",
+        "sqlite+vertebra:///:memory:",
         storage_backend=store,
         storage_key="sync_docs",
     )
-    assert sync_cfg.connection_string == "sqlite+vtb:///:memory:"
+    assert sync_cfg.connection_string == "sqlite+vertebra:///:memory:"
 
 
 async def test_pep249_sync_and_async_dbapi_dml_rowcount_routing() -> None:
     """Verify non-row-returning UPDATE and DELETE statements report affected rowcount == 1 across sync and async cursors."""
-    raw_sync = SyncDBAPIConnection("sqlite+vtb:///:memory:")
+    raw_sync = SyncDBAPIConnection("sqlite+vertebra:///:memory:")
     try:
         raw_cur = raw_sync.cursor()
         raw_cur.execute("CREATE TABLE dml_items (id INTEGER PRIMARY KEY, label TEXT)")
@@ -526,7 +526,7 @@ async def test_pep249_sync_and_async_dbapi_dml_rowcount_routing() -> None:
     finally:
         raw_sync.close()
 
-    raw_async = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:")
+    raw_async = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:")
     try:
         async_cur = raw_async.cursor()
         await async_cur.execute("CREATE TABLE dml_items (id INTEGER PRIMARY KEY, label TEXT)")
@@ -542,8 +542,8 @@ async def test_pep249_sync_and_async_dbapi_dml_rowcount_routing() -> None:
 @pytest.mark.parametrize(
     ("is_async", "plain_url", "vtb_url"),
     [
-        (False, "sqlite+pysqlite:///plain.db", "sqlite+vtb:///managed.db"),
-        (True, "sqlite+aiosqlite:///plain.db", "sqlite+vtb_async:///managed.db"),
+        (False, "sqlite+pysqlite:///plain.db", "sqlite+vertebra:///managed.db"),
+        (True, "sqlite+aiosqlite:///plain.db", "sqlite+vertebra_async:///managed.db"),
     ],
     ids=["sync", "async"],
 )
@@ -552,7 +552,7 @@ def test_alchemy_config_injects_broker_connect_args_only_for_vtb_urls(
     plain_url: str,
     vtb_url: str,
 ) -> None:
-    """Verify standard SQLAlchemy dialects exclude Vertebra-specific connect_args while +vtb dialects inject them."""
+    """Verify standard SQLAlchemy dialects exclude Vertebra-specific connect_args while +vertebra dialects inject them."""
     transport = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0))
     factory = create_async_alchemy_config if is_async else create_sync_alchemy_config
     try:
@@ -588,8 +588,8 @@ def test_sqlalchemy_and_alchemy_extensions_import_without_sqlspec() -> None:
         "from vertebra.extensions.sqlalchemy.pool import SyncBrokerPool; "
         "from vertebra.extensions.broker import BrokerConfig, SyncBrokerTransport; "
         "t = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0)); "
-        "cfg = create_sync_alchemy_config('sqlite+vtb:///:memory:', broker=t); "
-        "p = SyncBrokerPool(broker=t, url='sqlite+vtb:///%3Amemory%3A'); "
+        "cfg = create_sync_alchemy_config('sqlite+vertebra:///:memory:', broker=t); "
+        "p = SyncBrokerPool(broker=t, url='sqlite+vertebra:///%3Amemory%3A'); "
         "p.dispose(); t.close(); "
         "assert 'sqlspec' not in sys.modules or sys.modules['sqlspec'] is None"
     )
@@ -820,8 +820,8 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
     if asynchronous:
         async_driver = _AsyncOracleVersionDriver(version_text)
         async_engine = create_async_engine(
-            "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
-            async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=async_driver),
+            "oracle+vertebra_async://scott:tiger@localhost:1521/freepdb1",
+            async_creator=lambda: AsyncDBAPIConnection("oracle+vertebra_async://localhost", driver=async_driver),
         )
         try:
             async with async_engine.connect():
@@ -833,8 +833,8 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
 
         bad_driver = _AsyncOracleVersionDriver("not-a-version")
         bad_engine = create_async_engine(
-            "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
-            async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=bad_driver),
+            "oracle+vertebra_async://scott:tiger@localhost:1521/freepdb1",
+            async_creator=lambda: AsyncDBAPIConnection("oracle+vertebra_async://localhost", driver=bad_driver),
         )
         try:
             with pytest.raises(sa_exc.DBAPIError):
@@ -846,8 +846,8 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
 
     sync_driver = _SyncOracleVersionDriver(version_text)
     sync_engine = create_engine(
-        "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
-        creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=sync_driver),
+        "oracle+vertebra://scott:tiger@localhost:1521/freepdb1",
+        creator=lambda: SyncDBAPIConnection("oracle+vertebra://localhost", driver=sync_driver),
     )
     try:
         with sync_engine.connect():
@@ -859,8 +859,8 @@ async def test_oracle_get_server_version_info_queries_and_initializes_capabiliti
 
     bad_sync_driver = _SyncOracleVersionDriver(None)
     bad_sync_engine = create_engine(
-        "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
-        creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=bad_sync_driver),
+        "oracle+vertebra://scott:tiger@localhost:1521/freepdb1",
+        creator=lambda: SyncDBAPIConnection("oracle+vertebra://localhost", driver=bad_sync_driver),
     )
     try:
         with pytest.raises(sa_exc.DBAPIError), bad_sync_engine.connect():
@@ -1050,8 +1050,8 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
     if asynchronous:
         async_driver = _AsyncOracleReturningDriver()
         async_engine = create_async_engine(
-            "oracle+vtb_async://scott:tiger@localhost:1521/freepdb1",
-            async_creator=lambda: AsyncDBAPIConnection("oracle+vtb_async://localhost", driver=async_driver),
+            "oracle+vertebra_async://scott:tiger@localhost:1521/freepdb1",
+            async_creator=lambda: AsyncDBAPIConnection("oracle+vertebra_async://localhost", driver=async_driver),
         )
         try:
             async with async_engine.begin() as async_conn:
@@ -1070,8 +1070,8 @@ async def test_oracle_execution_context_returning_into_cursor_var(asynchronous: 
 
     sync_driver = _SyncOracleReturningDriver()
     sync_engine = create_engine(
-        "oracle+vtb://scott:tiger@localhost:1521/freepdb1",
-        creator=lambda: SyncDBAPIConnection("oracle+vtb://localhost", driver=sync_driver),
+        "oracle+vertebra://scott:tiger@localhost:1521/freepdb1",
+        creator=lambda: SyncDBAPIConnection("oracle+vertebra://localhost", driver=sync_driver),
     )
     try:
         with sync_engine.begin() as sync_conn:
@@ -1130,17 +1130,17 @@ def test_oracle_is_disconnect_codes(
 @pytest.mark.parametrize(
     ("is_async", "url_str", "expected_is_file", "expected_pool_name"),
     [
-        (False, "sqlite+vtb:///:memory:", False, "StaticPool"),
-        (False, "sqlite+vtb:///%3Amemory%3A", False, "StaticPool"),
-        (False, "sqlite+vtb:///file:memdb1?mode=memory&cache=shared", False, "StaticPool"),
-        (False, "sqlite+vtb://", False, "StaticPool"),
-        (False, "sqlite+vtb:///app_data.db", True, "QueuePool"),
-        (False, "sqlite+vtb:///app_data.db?shm_broker=true", True, "NullPool"),
-        (True, "sqlite+vtb_async:///:memory:", False, "StaticPool"),
-        (True, "sqlite+vtb_async:///%3Amemory%3A", False, "StaticPool"),
-        (True, "sqlite+vtb_async:///file:memdb1?mode=memory&cache=shared", False, "StaticPool"),
-        (True, "sqlite+vtb_async:///app_data.db", True, "AsyncAdaptedQueuePool"),
-        (True, "sqlite+vtb_async:///app_data.db?shm_broker=true", True, "NullPool"),
+        (False, "sqlite+vertebra:///:memory:", False, "StaticPool"),
+        (False, "sqlite+vertebra:///%3Amemory%3A", False, "StaticPool"),
+        (False, "sqlite+vertebra:///file:memdb1?mode=memory&cache=shared", False, "StaticPool"),
+        (False, "sqlite+vertebra://", False, "StaticPool"),
+        (False, "sqlite+vertebra:///app_data.db", True, "QueuePool"),
+        (False, "sqlite+vertebra:///app_data.db?shm_broker=true", True, "NullPool"),
+        (True, "sqlite+vertebra_async:///:memory:", False, "StaticPool"),
+        (True, "sqlite+vertebra_async:///%3Amemory%3A", False, "StaticPool"),
+        (True, "sqlite+vertebra_async:///file:memdb1?mode=memory&cache=shared", False, "StaticPool"),
+        (True, "sqlite+vertebra_async:///app_data.db", True, "AsyncAdaptedQueuePool"),
+        (True, "sqlite+vertebra_async:///app_data.db?shm_broker=true", True, "NullPool"),
     ],
 )
 def test_sqlite_is_url_file_db_and_pool_selection(
@@ -1172,8 +1172,8 @@ def test_sqlite_get_pool_class_broker_routes_to_bound_broker_pool(
     db_path = tmp_path / "brokered.db"
     try:
         monkeypatch.setattr(DatabaseRegistry, "default_broker", classmethod(lambda cls: fake_broker))
-        sync_pool_cls = SyncSQLiteDialect.get_pool_class(make_url(f"sqlite+vtb:///{db_path}?broker=true"))
-        async_pool_cls = AsyncSQLiteDialect.get_pool_class(make_url(f"sqlite+vtb_async:///{db_path}?broker=true"))
+        sync_pool_cls = SyncSQLiteDialect.get_pool_class(make_url(f"sqlite+vertebra:///{db_path}?broker=true"))
+        async_pool_cls = AsyncSQLiteDialect.get_pool_class(make_url(f"sqlite+vertebra_async:///{db_path}?broker=true"))
         assert issubclass(sync_pool_cls, SyncBrokerPool)
         assert issubclass(async_pool_cls, AsyncBrokerPool)
     finally:
@@ -1183,7 +1183,7 @@ def test_sqlite_get_pool_class_broker_routes_to_bound_broker_pool(
 async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     """Verify SQLite do_ping with pool_pre_ping=True executes SELECT 1 without leaving an open transaction."""
     sync_dialect = cast("Any", SyncSQLiteDialect)()
-    sync_conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", autocommit=False, share_pool=False)
+    sync_conn = SyncDBAPIConnection("sqlite+vertebra:///:memory:", autocommit=False, share_pool=False)
     try:
         assert sync_conn.autocommit is False
         assert sync_dialect.do_ping(sync_conn) is True
@@ -1193,7 +1193,7 @@ async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     finally:
         sync_conn.close()
 
-    sync_engine = create_engine("sqlite+vtb:///:memory:", pool_pre_ping=True)
+    sync_engine = create_engine("sqlite+vertebra:///:memory:", pool_pre_ping=True)
     try:
         with sync_engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT 1").scalar() == 1
@@ -1217,7 +1217,7 @@ async def test_sqlite_do_ping_leaves_no_open_transaction() -> None:
     finally:
         await greenlet_spawn(adapted.close)
 
-    async_engine = create_async_engine("sqlite+vtb_async:///:memory:", pool_pre_ping=True)
+    async_engine = create_async_engine("sqlite+vertebra_async:///:memory:", pool_pre_ping=True)
     try:
         async with async_engine.connect() as aconn:
             res = await aconn.exec_driver_sql("SELECT 1")
@@ -1250,13 +1250,13 @@ async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) ->
     assert dialect.is_disconnect(err_constraint) is False
 
     if dialect_cls is SyncSQLiteDialect:
-        conn = SyncDBAPIConnection("sqlite+vtb:///:memory:", share_pool=False)
+        conn = SyncDBAPIConnection("sqlite+vertebra:///:memory:", share_pool=False)
         conn.close()
         with pytest.raises(Exception) as exc_info:
             conn.cursor().execute("SELECT 1")
         assert dialect.is_disconnect(exc_info.value) is True
     else:
-        aconn = AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+        aconn = AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
         await aconn.close()
         with pytest.raises(Exception) as aexc_info:
             await aconn.cursor().execute("SELECT 1")
@@ -1266,10 +1266,10 @@ async def test_sqlite_is_disconnect_closed_connection(dialect_cls: type[Any]) ->
 @pytest.mark.parametrize(
     ("mode", "url"),
     [
-        pytest.param("sync", "sqlite+vtb:///:memory:", id="sync-sqlite"),
-        pytest.param("sync", "duckdb+vtb:///:memory:", id="sync-duckdb"),
-        pytest.param("async", "sqlite+vtb_async:///:memory:", id="async-sqlite"),
-        pytest.param("async", "duckdb+vtb_async:///:memory:", id="async-duckdb"),
+        pytest.param("sync", "sqlite+vertebra:///:memory:", id="sync-sqlite"),
+        pytest.param("sync", "duckdb+vertebra:///:memory:", id="sync-duckdb"),
+        pytest.param("async", "sqlite+vertebra_async:///:memory:", id="async-sqlite"),
+        pytest.param("async", "duckdb+vertebra_async:///:memory:", id="async-duckdb"),
     ],
 )
 async def test_sqlalchemy_engines_run_on_native_cursor(mode: Literal["sync", "async"], url: str) -> None:
@@ -1330,7 +1330,7 @@ async def test_sqlalchemy_engines_run_on_native_cursor(mode: Literal["sync", "as
 
 
 def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:
-    """Verify sqlite+vtb surfaces sqlalchemy.exc.IntegrityError and populated inserted_primary_key."""
+    """Verify sqlite+vertebra surfaces sqlalchemy.exc.IntegrityError and populated inserted_primary_key."""
     metadata = MetaData()
     items = Table(
         "native_pk_items",
@@ -1339,7 +1339,7 @@ def test_sqlalchemy_native_cursor_integrity_error_and_lastrowid() -> None:
         Column("name", String(64), nullable=False),
     )
 
-    engine = create_engine("sqlite+vtb:///:memory:")
+    engine = create_engine("sqlite+vertebra:///:memory:")
     try:
         with engine.begin() as conn:
             metadata.create_all(conn)
@@ -1379,7 +1379,7 @@ async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bo
     if not asynchronous:
         sync_driver = SyncOracleDriver(OracleConfig(), client=_OutBindBlockClient())
         conn = SyncDBAPIConnection(
-            "oracle+vtb://scott:test-token-placeholder@localhost:1521/freepdb1",
+            "oracle+vertebra://scott:test-token-placeholder@localhost:1521/freepdb1",
             driver=sync_driver,
             share_pool=False,
         )
@@ -1397,7 +1397,7 @@ async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bo
     async_stub._sync = _OutBindBlockClient()
     async_driver = AsyncOracleDriver(OracleConfig(), client=async_stub)
     async_conn = AsyncDBAPIConnection(
-        "oracle+vtb_async://scott:test-token-placeholder@localhost:1521/freepdb1",
+        "oracle+vertebra_async://scott:test-token-placeholder@localhost:1521/freepdb1",
         driver=async_driver,
         share_pool=False,
     )
@@ -1412,8 +1412,8 @@ async def test_oracle_dbapi_native_cursor_type_and_out_bind_var(asynchronous: bo
 
 
 def test_sqlite_vtb_engine_cursor_is_native_cursor() -> None:
-    """Verify sqlite+vtb raw_connection().cursor() returns SyncSQLiteCursor and execute scalar works."""
-    engine = create_engine("sqlite+vtb:///:memory:")
+    """Verify sqlite+vertebra raw_connection().cursor() returns SyncSQLiteCursor and execute scalar works."""
+    engine = create_engine("sqlite+vertebra:///:memory:")
     try:
         raw_conn = engine.raw_connection()
         try:
@@ -1433,19 +1433,21 @@ def test_sqlite_vtb_engine_cursor_is_native_cursor() -> None:
 
 
 def test_sqlite_dialect_defaults_max_readers_zero_and_respects_override(tmp_path: Path) -> None:
-    """Verify SQLite +vtb/+vtb_async dialects default max_readers=0, extract URL overrides, and honor connect_args."""
+    """Verify SQLite +vertebra/+vertebra_async dialects default max_readers=0, extract URL overrides, and honor connect_args."""
     db_path = tmp_path / "dialect_readers.db"
     sync_dialect = cast("Any", SyncSQLiteDialect)()
     async_dialect = cast("Any", AsyncSQLiteDialect)()
 
-    _, default_kwargs = sync_dialect.create_connect_args(make_url(f"sqlite+vtb:///{db_path}"))
+    _, default_kwargs = sync_dialect.create_connect_args(make_url(f"sqlite+vertebra:///{db_path}"))
     assert default_kwargs["max_readers"] == 0
 
-    _, url_override_kwargs = async_dialect.create_connect_args(make_url(f"sqlite+vtb_async:///{db_path}?max_readers=3"))
+    _, url_override_kwargs = async_dialect.create_connect_args(
+        make_url(f"sqlite+vertebra_async:///{db_path}?max_readers=3")
+    )
     assert url_override_kwargs["max_readers"] == 3
     assert "max_readers" not in url_override_kwargs["url"]
 
-    engine = create_engine(f"sqlite+vtb:///{db_path}", connect_args={"share_pool": False})
+    engine = create_engine(f"sqlite+vertebra:///{db_path}", connect_args={"share_pool": False})
     try:
         raw = engine.raw_connection()
         try:
@@ -1457,7 +1459,7 @@ def test_sqlite_dialect_defaults_max_readers_zero_and_respects_override(tmp_path
         engine.dispose()
 
     override_engine = create_engine(
-        f"sqlite+vtb:///{db_path}",
+        f"sqlite+vertebra:///{db_path}",
         connect_args={"share_pool": False, "max_readers": 2},
     )
     try:
@@ -1472,7 +1474,7 @@ def test_sqlite_dialect_defaults_max_readers_zero_and_respects_override(tmp_path
 
 
 async def test_async_sqlite_sqlalchemy_reads_succeed_while_writer_holds_lock(tmp_path: Path) -> None:
-    """Verify sqlite+vtb_async concurrent SELECTs do not block when another WAL connection holds BEGIN IMMEDIATE."""
+    """Verify sqlite+vertebra_async concurrent SELECTs do not block when another WAL connection holds BEGIN IMMEDIATE."""
     db_path = tmp_path / "wal_read_concurrency.db"
     setup = SyncSQLiteDriver(SQLiteConfig(path=str(db_path), wal_mode=True, max_readers=0))
     try:
@@ -1483,7 +1485,7 @@ async def test_async_sqlite_sqlalchemy_reads_succeed_while_writer_holds_lock(tmp
         setup.execute("UPDATE world SET randomnumber = 999 WHERE id = 1")
 
         engine = create_async_engine(
-            f"sqlite+vtb_async:///{db_path}",
+            f"sqlite+vertebra_async:///{db_path}",
             pool_size=8,
             connect_args={"share_pool": False},
         )
@@ -1508,7 +1510,7 @@ async def test_async_sqlite_sqlalchemy_reads_succeed_while_writer_holds_lock(tmp
 
 
 async def test_async_sqlite_sqlalchemy_concurrent_read_modify_write_sessions(tmp_path: Path) -> None:
-    """Verify concurrent sqlite+vtb_async read-then-write sessions commit cleanly without SQLITE_BUSY upgrades."""
+    """Verify concurrent sqlite+vertebra_async read-then-write sessions commit cleanly without SQLITE_BUSY upgrades."""
     db_path = tmp_path / "wal_rmw.db"
     setup = SyncSQLiteDriver(SQLiteConfig(path=str(db_path), wal_mode=True, max_readers=0))
     try:
@@ -1519,7 +1521,7 @@ async def test_async_sqlite_sqlalchemy_concurrent_read_modify_write_sessions(tmp
         setup.close()
 
     engine = create_async_engine(
-        f"sqlite+vtb_async:///{db_path}",
+        f"sqlite+vertebra_async:///{db_path}",
         pool_size=6,
         connect_args={"share_pool": False},
     )
@@ -1551,7 +1553,7 @@ async def test_async_sqlite_sqlalchemy_concurrent_read_modify_write_sessions(tmp
 async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_path: Path) -> None:
     """Verify SQLAlchemy begin_nested SAVEPOINT opens an outer transaction and rolls back on outer abort."""
     sync_db = tmp_path / "nested_sync.db"
-    sync_engine = create_engine(f"sqlite+vtb:///{sync_db}", connect_args={"share_pool": False})
+    sync_engine = create_engine(f"sqlite+vertebra:///{sync_db}", connect_args={"share_pool": False})
     try:
         with sync_engine.begin() as conn:
             conn.execute(text("CREATE TABLE nested_items (id INTEGER PRIMARY KEY)"))
@@ -1565,7 +1567,7 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
         sync_engine.dispose()
 
     async_db = tmp_path / "nested_async.db"
-    async_engine = create_async_engine(f"sqlite+vtb_async:///{async_db}", connect_args={"share_pool": False})
+    async_engine = create_async_engine(f"sqlite+vertebra_async:///{async_db}", connect_args={"share_pool": False})
     try:
         async with async_engine.begin() as conn:
             await conn.execute(text("CREATE TABLE nested_items (id INTEGER PRIMARY KEY)"))
@@ -1583,22 +1585,22 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
 @pytest.mark.parametrize(
     "dialect_name",
     [
-        "postgresql.vtb",
-        "mysql.vtb",
-        "sqlite.vtb",
-        "oracle.vtb",
-        "mssql.vtb",
-        "duckdb.vtb",
-        "db2.vtb",
-        "sybase.vtb",
-        "databricks.vtb",
+        "postgresql.vertebra",
+        "mysql.vertebra",
+        "sqlite.vertebra",
+        "oracle.vertebra",
+        "mssql.vertebra",
+        "duckdb.vertebra",
+        "db2.vertebra",
+        "sybase.vertebra",
+        "databricks.vertebra",
     ],
 )
 def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
-    """Verify SQLAlchemy +vtb dialects select NullPool when shm_broker=true is enabled."""
-    assert len(ALL_DIALECT_SCHEMES) == 48
-    assert registry.load("mssql.vtb") is SyncMSSQLDialect
-    assert registry.load("duckdb.vtb") is SyncDuckDBDialect
+    """Verify SQLAlchemy +vertebra dialects select NullPool when shm_broker=true is enabled."""
+    assert len(ALL_DIALECT_SCHEMES) == 24
+    assert registry.load("mssql.vertebra") is SyncMSSQLDialect
+    assert registry.load("duckdb.vertebra") is SyncDuckDBDialect
     dialect_cls = registry.load(dialect_name)
     broker_url = URL.create(dialect_name.replace(".", "+"), host="localhost", query={"shm_broker": "true"})
     assert dialect_cls.get_pool_class(broker_url) is NullPool
@@ -1607,8 +1609,8 @@ def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "sqlite+vtb:///:memory:",
-        "duckdb+vtb:///:memory:",
+        "sqlite+vertebra:///:memory:",
+        "duckdb+vertebra:///:memory:",
     ],
 )
 def test_sqlalchemy_dbapi_embedded_engines_take_no_broker_lease(url: str) -> None:
@@ -1858,9 +1860,9 @@ async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
         server_version_info=preset_version,
     )
     sync_engine = create_engine(
-        "mssql+vtb://localhost:1433/master",
+        "mssql+vertebra://localhost:1433/master",
         creator=lambda: SyncDBAPIConnection(
-            "mssql+vtb://localhost:1433/master",
+            "mssql+vertebra://localhost:1433/master",
             driver=sync_driver,
             share_pool=False,
         ),
@@ -1878,9 +1880,9 @@ async def test_mssql_get_server_version_info_queries_and_falls_back_to_version(
     )
     async_driver = _FakeMSSQLAsyncProtocolDriver(async_inner)
     async_engine = create_async_engine(
-        "mssql+vtb_async://localhost:1433/master",
+        "mssql+vertebra_async://localhost:1433/master",
         async_creator=lambda: AsyncDBAPIConnection(
-            "mssql+vtb_async://localhost:1433/master",
+            "mssql+vertebra_async://localhost:1433/master",
             driver=async_driver,
             share_pool=False,
         ),
@@ -1905,9 +1907,9 @@ async def test_mssql_execution_context_output_and_nextset() -> None:
 
     sync_driver = _FakeMSSQLSyncProtocolDriver(leading_empty_sets=2)
     sync_engine = create_engine(
-        "mssql+vtb://localhost:1433/master",
+        "mssql+vertebra://localhost:1433/master",
         creator=lambda: SyncDBAPIConnection(
-            "mssql+vtb://localhost:1433/master",
+            "mssql+vertebra://localhost:1433/master",
             driver=sync_driver,
             share_pool=False,
         ),
@@ -1923,9 +1925,9 @@ async def test_mssql_execution_context_output_and_nextset() -> None:
 
     async_driver = _FakeMSSQLAsyncProtocolDriver(_FakeMSSQLSyncProtocolDriver(leading_empty_sets=2))
     async_engine = create_async_engine(
-        "mssql+vtb_async://localhost:1433/master",
+        "mssql+vertebra_async://localhost:1433/master",
         async_creator=lambda: AsyncDBAPIConnection(
-            "mssql+vtb_async://localhost:1433/master",
+            "mssql+vertebra_async://localhost:1433/master",
             driver=async_driver,
             share_pool=False,
         ),
@@ -1941,9 +1943,9 @@ async def test_mssql_execution_context_output_and_nextset() -> None:
 
     spinning_driver = _FakeMSSQLSyncProtocolDriver(spin_forever=True)
     spinning_engine = create_engine(
-        "mssql+vtb://localhost:1433/master",
+        "mssql+vertebra://localhost:1433/master",
         creator=lambda: SyncDBAPIConnection(
-            "mssql+vtb://localhost:1433/master",
+            "mssql+vertebra://localhost:1433/master",
             driver=spinning_driver,
             share_pool=False,
         ),
@@ -2004,9 +2006,9 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
     assert issubclass(DuckDBExecutionContext, _BasePGExecutionContext)
     assert sync_dialect.preparer is DuckDBIdentifierPreparer
     assert sync_dialect.inspector is DuckDBInspector
-    assert sync_dialect.create_connect_args(make_url("duckdb+vtb:///:memory:?shm_broker=true")) == (
+    assert sync_dialect.create_connect_args(make_url("duckdb+vertebra:///:memory:?shm_broker=true")) == (
         (),
-        {"url": "duckdb+vtb:///:memory:"},
+        {"url": "duckdb+vertebra:///:memory:"},
     )
     for expected_type in (
         "hugeint",
@@ -2030,7 +2032,7 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
     assert preparer.quote_schema("my db.pivot") == '"my db"."pivot"'
 
     sync_engine = create_engine(
-        "duckdb+vtb:///:memory:",
+        "duckdb+vertebra:///:memory:",
         json_serializer=serializer,
         json_deserializer=deserializer,
     )
@@ -2122,7 +2124,7 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
         Column("id", Integer, primary_key=True, autoincrement=False),
         Column("name", String(64)),
     )
-    async_engine = create_async_engine("duckdb+vtb_async:///:memory:")
+    async_engine = create_async_engine("duckdb+vertebra_async:///:memory:")
     try:
         async with async_engine.begin() as aconn:
             await aconn.run_sync(async_items.metadata.create_all)
@@ -2142,7 +2144,7 @@ async def test_duckdb_sqlalchemy21_real_execution() -> None:
 
 
 def test_duckdb_dialect_works_without_duckdb_engine() -> None:
-    """Verify duckdb+vtb:///:memory: works in a cold subprocess with duckdb_engine and psycopg2 blocked."""
+    """Verify duckdb+vertebra:///:memory: works in a cold subprocess with duckdb_engine and psycopg2 blocked."""
     pytest.importorskip("vertebra.db.adapters.duckdb._native", reason=_DUCKDB_SKIP_REASON)
     script = (
         "import sys\n"
@@ -2152,7 +2154,7 @@ def test_duckdb_dialect_works_without_duckdb_engine() -> None:
         "from vertebra.extensions.sqlalchemy.dialects.duckdb import AsyncDuckDBDialect, SyncDuckDBDialect\n"
         "assert SyncDuckDBDialect.paramstyle == 'qmark'\n"
         "assert AsyncDuckDBDialect.paramstyle == 'qmark'\n"
-        "engine = create_engine('duckdb+vtb:///:memory:')\n"
+        "engine = create_engine('duckdb+vertebra:///:memory:')\n"
         "try:\n"
         "    with engine.begin() as conn:\n"
         "        conn.execute(text('CREATE TABLE isolated_duck (id INTEGER PRIMARY KEY, label VARCHAR)'))\n"
@@ -2228,29 +2230,29 @@ class _StaticTokenProvider(msgspec.Struct, frozen=True, gc=False, kw_only=True):
         (
             SyncPostgreSQLDialect,
             AsyncPostgreSQLDialect,
-            "postgresql+vtb://iam_user@localhost:5432/app",
-            "postgresql+vtb_async://iam_user@localhost:5432/app",
+            "postgresql+vertebra://iam_user@localhost:5432/app",
+            "postgresql+vertebra_async://iam_user@localhost:5432/app",
             "ca_pem",
             False,
         ),
         (
             SyncMySQLDialect,
             AsyncMySQLDialect,
-            "mysql+vtb://iam_user@localhost:3306/app",
-            "mysql+vtb_async://iam_user@localhost:3306/app",
+            "mysql+vertebra://iam_user@localhost:3306/app",
+            "mysql+vertebra_async://iam_user@localhost:3306/app",
             "ssl_ca",
             False,
         ),
         (
             SyncMSSQLDialect,
             AsyncMSSQLDialect,
-            "mssql+vtb://iam_user@localhost:1433/app",
-            "mssql+vtb_async://iam_user@localhost:1433/app",
+            "mssql+vertebra://iam_user@localhost:1433/app",
+            "mssql+vertebra_async://iam_user@localhost:1433/app",
             "ca_pem",
             True,
         ),
     ],
-    ids=["postgresql+vtb", "mysql+vtb", "mssql+vtb"],
+    ids=["postgresql+vertebra", "mysql+vertebra", "mssql+vertebra"],
 )
 async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_args(
     sync_dialect_cls: type[Any],
@@ -2260,7 +2262,7 @@ async def test_sqlalchemy_vtb_dialects_forward_token_provider_and_ca_connect_arg
     ca_kwarg: str,
     ca_is_bytes: bool,
 ) -> None:
-    """Verify SQLAlchemy +vtb and +vtb_async dialects forward token_provider and CA options into DBAPI configs."""
+    """Verify SQLAlchemy +vertebra and +vertebra_async dialects forward token_provider and CA options into DBAPI configs."""
     provider = _StaticTokenProvider()
     assert isinstance(provider, DatabaseTokenProvider)
     ca_pem_text = aws_rds_root_ca_pem()
@@ -2313,7 +2315,7 @@ def test_duckdb_sequences_temp_tables_and_quoted_schema_reflection() -> None:
     assert dialect._split_schema(quoted_name("my.schema", quote=True)) == (None, "my.schema")
     assert dialect._split_schema("other_db.analytics") == ("other_db", "analytics")
 
-    engine = create_engine("duckdb+vtb:///:memory:")
+    engine = create_engine("duckdb+vertebra:///:memory:")
     try:
         with engine.begin() as conn:
             conn.execute(text("CREATE SEQUENCE orders_id_seq"))
@@ -3298,7 +3300,7 @@ class _ProtocolFakeSybaseDriver:
     ("scheme", "dialect_cls", "default_pool", "broker_base", "url_suffix"),
     [
         pytest.param(
-            "bigquery+vtb",
+            "bigquery+vertebra",
             SyncBigQueryDialect,
             NullPool,
             SyncBrokerPool,
@@ -3306,7 +3308,7 @@ class _ProtocolFakeSybaseDriver:
             id="bigquery-sync",
         ),
         pytest.param(
-            "bigquery+vtb_async",
+            "bigquery+vertebra_async",
             AsyncBigQueryDialect,
             NullPool,
             AsyncBrokerPool,
@@ -3314,7 +3316,7 @@ class _ProtocolFakeSybaseDriver:
             id="bigquery-async",
         ),
         pytest.param(
-            "spanner+vtb",
+            "spanner+vertebra",
             SyncSpannerDialect,
             NullPool,
             SyncBrokerPool,
@@ -3322,7 +3324,7 @@ class _ProtocolFakeSybaseDriver:
             id="spanner-sync",
         ),
         pytest.param(
-            "spanner+vtb_async",
+            "spanner+vertebra_async",
             AsyncSpannerDialect,
             NullPool,
             AsyncBrokerPool,
@@ -3330,7 +3332,7 @@ class _ProtocolFakeSybaseDriver:
             id="spanner-async",
         ),
         pytest.param(
-            "spangres+vtb",
+            "spangres+vertebra",
             SyncSpangresDialect,
             NullPool,
             SyncBrokerPool,
@@ -3338,7 +3340,7 @@ class _ProtocolFakeSybaseDriver:
             id="spangres-sync",
         ),
         pytest.param(
-            "spangres+vtb_async",
+            "spangres+vertebra_async",
             AsyncSpangresDialect,
             NullPool,
             AsyncBrokerPool,
@@ -3346,7 +3348,7 @@ class _ProtocolFakeSybaseDriver:
             id="spangres-async",
         ),
         pytest.param(
-            "databricks+vtb",
+            "databricks+vertebra",
             SyncDatabricksDialect,
             NullPool,
             SyncBrokerPool,
@@ -3354,7 +3356,7 @@ class _ProtocolFakeSybaseDriver:
             id="databricks-sync",
         ),
         pytest.param(
-            "databricks+vtb_async",
+            "databricks+vertebra_async",
             AsyncDatabricksDialect,
             NullPool,
             AsyncBrokerPool,
@@ -3362,7 +3364,7 @@ class _ProtocolFakeSybaseDriver:
             id="databricks-async",
         ),
         pytest.param(
-            "db2+vtb",
+            "db2+vertebra",
             SyncDB2Dialect,
             QueuePool,
             SyncBrokerPool,
@@ -3370,7 +3372,7 @@ class _ProtocolFakeSybaseDriver:
             id="db2-sync",
         ),
         pytest.param(
-            "db2+vtb_async",
+            "db2+vertebra_async",
             AsyncDB2Dialect,
             AsyncAdaptedQueuePool,
             AsyncBrokerPool,
@@ -3378,7 +3380,7 @@ class _ProtocolFakeSybaseDriver:
             id="db2-async",
         ),
         pytest.param(
-            "sybase+vtb",
+            "sybase+vertebra",
             SyncSybaseDialect,
             QueuePool,
             SyncBrokerPool,
@@ -3386,7 +3388,7 @@ class _ProtocolFakeSybaseDriver:
             id="sybase-sync",
         ),
         pytest.param(
-            "sybase+vtb_async",
+            "sybase+vertebra_async",
             AsyncSybaseDialect,
             AsyncAdaptedQueuePool,
             AsyncBrokerPool,
@@ -3456,11 +3458,11 @@ async def test_gcp_alchemy_configs_use_broker_pool_and_stripped_dialects_module(
         assert isinstance(sp_engine.pool, AsyncBrokerPool)
         assert SyncBigQueryDialect().create_connect_args(bq_engine.url) == (
             [],
-            {"url": "bigquery+vtb://analytics-proj/ds"},
+            {"url": "bigquery+vertebra://analytics-proj/ds"},
         )
         assert AsyncSpannerDialect().create_connect_args(sp_engine.url) == (
             [],
-            {"url": "spanner+vtb_async://core-proj/prod-inst/orders"},
+            {"url": "spanner+vertebra_async://core-proj/prod-inst/orders"},
         )
     finally:
         if bq_engine is not None:
@@ -3483,11 +3485,11 @@ async def test_bigquery_sqlalchemy21_compilation_and_execution(asynchronous: boo
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
         async_engine = create_async_engine(
-            "bigquery+vtb_async://analytics-proj/warehouse",
+            "bigquery+vertebra_async://analytics-proj/warehouse",
             json_serializer=json.dumps,
             json_deserializer=json.loads,
             async_creator=lambda: AsyncDBAPIConnection(
-                "bigquery+vtb_async://analytics-proj/warehouse",
+                "bigquery+vertebra_async://analytics-proj/warehouse",
                 driver=async_driver,
             ),
         )
@@ -3515,10 +3517,10 @@ async def test_bigquery_sqlalchemy21_compilation_and_execution(asynchronous: boo
 
     sync_driver = _ProtocolFakeGCPDriver()
     sync_engine = create_engine(
-        "bigquery+vtb://analytics-proj/warehouse",
+        "bigquery+vertebra://analytics-proj/warehouse",
         json_serializer=json.dumps,
         json_deserializer=json.loads,
-        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=sync_driver),
+        creator=lambda: SyncDBAPIConnection("bigquery+vertebra://analytics-proj/warehouse", driver=sync_driver),
     )
     try:
         assert isinstance(sync_engine.dialect, SyncBigQueryDialect)
@@ -3553,7 +3555,7 @@ async def test_spanner_and_spangres_sqlalchemy21_execution_and_pool(
 ) -> None:
     """Verify Spanner and Spangres SQLAlchemy 2.1 engines execute queries, ping, and use NullPool by default."""
     items = Table("singers", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(64)))
-    dsn = f"{scheme_prefix}+{'vtb_async' if asynchronous else 'vtb'}://core-proj/prod-inst/music-db"
+    dsn = f"{scheme_prefix}+{'vertebra_async' if asynchronous else 'vertebra'}://core-proj/prod-inst/music-db"
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
         async_engine = create_async_engine(dsn, async_creator=lambda: AsyncDBAPIConnection(dsn, driver=async_driver))
@@ -3596,8 +3598,8 @@ async def test_spangres_rejects_twophase_and_spanner_is_disconnect() -> None:
     assert AsyncSpangresDialect.supports_twophase is False
     sync_driver = _ProtocolFakeGCPDriver()
     sync_engine = create_engine(
-        "spangres+vtb://core-proj/prod-inst/music-db",
-        creator=lambda: SyncDBAPIConnection("spangres+vtb://core-proj/prod-inst/music-db", driver=sync_driver),
+        "spangres+vertebra://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spangres+vertebra://core-proj/prod-inst/music-db", driver=sync_driver),
     )
     try:
         with sync_engine.connect() as conn, pytest.raises(sa_exc.NotSupportedError, match="two-phase"):
@@ -3621,9 +3623,9 @@ async def test_spangres_rejects_twophase_and_spanner_is_disconnect() -> None:
 
     async_driver = _AsyncDelegateDriver(_ProtocolFakeGCPDriver())
     async_engine = create_async_engine(
-        "spangres+vtb_async://core-proj/prod-inst/music-db",
+        "spangres+vertebra_async://core-proj/prod-inst/music-db",
         async_creator=lambda: AsyncDBAPIConnection(
-            "spangres+vtb_async://core-proj/prod-inst/music-db", driver=async_driver
+            "spangres+vertebra_async://core-proj/prod-inst/music-db", driver=async_driver
         ),
     )
     try:
@@ -3680,8 +3682,8 @@ def test_bigquery_execution_context_defaults_and_pre_exec() -> None:
     """Verify BigQueryExecutionContext evaluates column insert defaults and executes DML without lastrowid."""
     driver = _ProtocolFakeGCPDriver()
     engine = create_engine(
-        "bigquery+vtb://analytics-proj/warehouse",
-        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=driver),
+        "bigquery+vertebra://analytics-proj/warehouse",
+        creator=lambda: SyncDBAPIConnection("bigquery+vertebra://analytics-proj/warehouse", driver=driver),
     )
     try:
         events = Table(
@@ -3704,8 +3706,8 @@ def test_bigquery_information_schema_reflection() -> None:
     """Verify SyncBigQueryDialect INFORMATION_SCHEMA reflection through sqlalchemy.inspect."""
     driver = _BigQueryReflectionFakeDriver()
     engine = create_engine(
-        "bigquery+vtb://analytics-proj/warehouse",
-        creator=lambda: SyncDBAPIConnection("bigquery+vtb://analytics-proj/warehouse", driver=driver),
+        "bigquery+vertebra://analytics-proj/warehouse",
+        creator=lambda: SyncDBAPIConnection("bigquery+vertebra://analytics-proj/warehouse", driver=driver),
     )
     try:
         inspector = inspect(engine)
@@ -3796,9 +3798,9 @@ async def test_async_bigquery_information_schema_reflection() -> None:
     """Verify AsyncBigQueryDialect reflection works through AsyncEngine.run_sync."""
     async_driver = _AsyncDelegateDriver(_BigQueryReflectionFakeDriver())
     async_engine = create_async_engine(
-        "bigquery+vtb_async://analytics-proj/warehouse",
+        "bigquery+vertebra_async://analytics-proj/warehouse",
         async_creator=lambda: AsyncDBAPIConnection(
-            "bigquery+vtb_async://analytics-proj/warehouse", driver=async_driver
+            "bigquery+vertebra_async://analytics-proj/warehouse", driver=async_driver
         ),
     )
     try:
@@ -3834,7 +3836,7 @@ def test_bigquery_info_schema_without_dataset_uses_region_qualifier() -> None:
             self.queries.append(str(stmt))
             return None
 
-    conn = _StubConn("bigquery+vtb:///solo-proj?location=europe-west1")
+    conn = _StubConn("bigquery+vertebra:///solo-proj?location=europe-west1")
     with pytest.raises(sa_exc.NoSuchTableError):
         dialect.get_table_comment(cast("Any", conn), "missing_tbl")
     assert "`solo-proj.region-europe-west1.INFORMATION_SCHEMA.TABLE_OPTIONS`" in conn.queries[0]
@@ -3873,8 +3875,8 @@ def test_spanner_execution_context_fire_sequence_and_pre_exec() -> None:
 
     driver = _SpannerSeqFakeDriver()
     engine = create_engine(
-        "spanner+vtb://core-proj/prod-inst/music-db",
-        creator=lambda: SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver),
+        "spanner+vertebra://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=driver),
     )
     try:
         seq = SASequence("singer_seq")
@@ -3904,8 +3906,8 @@ def test_spanner_information_schema_reflection() -> None:
     """Verify SyncSpannerDialect INFORMATION_SCHEMA reflection and empty default schema."""
     driver = _SpannerReflectionFakeDriver()
     engine = create_engine(
-        "spanner+vtb://core-proj/prod-inst/music-db",
-        creator=lambda: SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver),
+        "spanner+vertebra://core-proj/prod-inst/music-db",
+        creator=lambda: SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=driver),
     )
     try:
         inspector = inspect(engine)
@@ -4005,9 +4007,9 @@ async def test_async_spanner_information_schema_reflection() -> None:
     """Verify AsyncSpannerDialect reflection works through AsyncEngine.run_sync."""
     async_driver = _AsyncDelegateDriver(_SpannerReflectionFakeDriver())
     async_engine = create_async_engine(
-        "spanner+vtb_async://core-proj/prod-inst/music-db",
+        "spanner+vertebra_async://core-proj/prod-inst/music-db",
         async_creator=lambda: AsyncDBAPIConnection(
-            "spanner+vtb_async://core-proj/prod-inst/music-db", driver=async_driver
+            "spanner+vertebra_async://core-proj/prod-inst/music-db", driver=async_driver
         ),
     )
     try:
@@ -4041,7 +4043,7 @@ def test_spanner_isolation_levels(level: str, expected_autocommit: bool) -> None
 def test_spanner_isolation_levels_slotted_dbapi_connection() -> None:
     """Verify Spanner isolation levels persist and clear cleanly on slotted SyncDBAPIConnection objects."""
     dialect = SyncSpannerDialect()
-    conn = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=_ProtocolFakeGCPDriver())
+    conn = SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=_ProtocolFakeGCPDriver())
     assert not hasattr(conn, "__dict__")
     assert dialect.get_isolation_level(conn) == "SERIALIZABLE"
     with pytest.raises(NotImplementedError, match="SERIALIZABLE"):
@@ -4092,12 +4094,12 @@ def test_spanner_execution_context_restores_connection_options_in_post_exec() ->
     created_conns: list[_OptionConn] = []
 
     def _creator() -> _OptionConn:
-        conn_obj = _OptionConn("spanner+vtb://core-proj/prod-inst/music-db", driver=driver)
+        conn_obj = _OptionConn("spanner+vertebra://core-proj/prod-inst/music-db", driver=driver)
         driver.conn_ref = conn_obj
         created_conns.append(conn_obj)
         return conn_obj
 
-    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_creator)
+    engine = create_engine("spanner+vertebra://core-proj/prod-inst/music-db", creator=_creator)
     try:
         tbl = Table("singers", MetaData(), Column("id", Integer, primary_key=True), Column("name", String(32)))
         with engine.connect() as conn:
@@ -4127,13 +4129,13 @@ def test_spanner_execution_context_commits_and_toggles_autocommit_for_ddl(fail_d
     created_conns: list[SyncDBAPIConnection] = []
 
     def _creator() -> SyncDBAPIConnection:
-        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=driver)
+        conn_obj = SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=driver)
         conn_obj.autocommit = False
         driver.conn_ref = conn_obj
         created_conns.append(conn_obj)
         return conn_obj
 
-    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_creator)
+    engine = create_engine("spanner+vertebra://core-proj/prod-inst/music-db", creator=_creator)
     try:
         tbl = Table("ddl_check", MetaData(), Column("id", Integer, primary_key=True))
         with engine.connect() as conn:
@@ -4157,13 +4159,13 @@ def test_spanner_execution_context_rejects_ddl_in_active_transaction() -> None:
     active_conns: list[SyncDBAPIConnection] = []
 
     def _active_creator() -> SyncDBAPIConnection:
-        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=active_driver)
+        conn_obj = SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=active_driver)
         conn_obj.autocommit = False
         active_driver.conn_ref = conn_obj
         active_conns.append(conn_obj)
         return conn_obj
 
-    active_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_active_creator)
+    active_engine = create_engine("spanner+vertebra://core-proj/prod-inst/music-db", creator=_active_creator)
     try:
         tbl = Table("ddl_active", MetaData(), Column("id", Integer, primary_key=True))
         with active_engine.connect() as conn:
@@ -4180,13 +4182,13 @@ def test_spanner_execution_context_rejects_ddl_in_active_transaction() -> None:
     ro_conns: list[SyncDBAPIConnection] = []
 
     def _ro_creator() -> SyncDBAPIConnection:
-        conn_obj = SyncDBAPIConnection("spanner+vtb://core-proj/prod-inst/music-db", driver=ro_driver)
+        conn_obj = SyncDBAPIConnection("spanner+vertebra://core-proj/prod-inst/music-db", driver=ro_driver)
         conn_obj.autocommit = False
         ro_driver.conn_ref = conn_obj
         ro_conns.append(conn_obj)
         return conn_obj
 
-    ro_engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=_ro_creator)
+    ro_engine = create_engine("spanner+vertebra://core-proj/prod-inst/music-db", creator=_ro_creator)
     try:
         tbl = Table("ddl_after_ro", MetaData(), Column("id", Integer, primary_key=True))
         with ro_engine.connect() as conn:
@@ -4253,7 +4255,9 @@ def test_spanner_execution_options_restored_on_execution_error() -> None:
             return
 
     conn_obj = _RichConn(_FailingSpannerDriver())
-    engine = create_engine("spanner+vtb://core-proj/prod-inst/music-db", creator=lambda: conn_obj, poolclass=NullPool)
+    engine = create_engine(
+        "spanner+vertebra://core-proj/prod-inst/music-db", creator=lambda: conn_obj, poolclass=NullPool
+    )
     try:
         with engine.connect() as conn, pytest.raises(RuntimeError, match="boom"):
             conn.execution_options(read_only=True, request_priority="HIGH", transaction_tag="req-1").execute(
@@ -4331,8 +4335,8 @@ def test_databricks_execution_context_pre_exec_and_insert_defaults(mode: str) ->
 async def test_databricks_engine_execution_ping_rollback_and_version(asynchronous: bool) -> None:
     """Verify SyncDatabricksDialect and AsyncDatabricksDialect execute SELECT/:name INSERT, ping, and rollback."""
     items = Table("items", MetaData(), Column("id", BigInteger, primary_key=True), Column("name", String()))
-    dsn_sync = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
-    dsn_async = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_sync = "databricks+vertebra://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_async = "databricks+vertebra_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeDatabricksDriver(protocol="thrift"))
         async_engine = create_async_engine(
@@ -4409,7 +4413,7 @@ def test_databricks_server_version_info_and_fallback(
     expected_version: tuple[int, ...] | None,
 ) -> None:
     """Verify server_version_info parses current_version().dbr_version and falls back safely to None."""
-    dsn = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn = "databricks+vertebra://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
     driver = _ProtocolFakeDatabricksDriver(**driver_kwargs)
     engine = create_engine(dsn, creator=lambda: SyncDBAPIConnection(dsn, driver=driver, autocommit=True))
     try:
@@ -4421,8 +4425,8 @@ def test_databricks_server_version_info_and_fallback(
 
 async def test_databricks_unity_catalog_reflection_two_and_three_part() -> None:
     """Verify active INFORMATION_SCHEMA and 3-part catalog.schema reflection across sync and async dialects."""
-    dsn_sync = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
-    dsn_async = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_sync = "databricks+vertebra://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    dsn_async = "databricks+vertebra_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
     sync_driver = _ProtocolFakeDatabricksDriver()
     sync_engine = create_engine(
         dsn_sync, creator=lambda: SyncDBAPIConnection(dsn_sync, driver=sync_driver, autocommit=True)
@@ -4596,8 +4600,8 @@ async def test_databricks_unity_catalog_reflection_two_and_three_part() -> None:
 @pytest.mark.parametrize(
     ("scheme", "dialect_cls"),
     [
-        pytest.param("databricks+vtb", SyncDatabricksDialect, id="databricks-sync"),
-        pytest.param("databricks+vtb_async", AsyncDatabricksDialect, id="databricks-async"),
+        pytest.param("databricks+vertebra", SyncDatabricksDialect, id="databricks-sync"),
+        pytest.param("databricks+vertebra_async", AsyncDatabricksDialect, id="databricks-async"),
     ],
 )
 def test_databricks_create_connect_args_autocommit_defaults(
@@ -4619,7 +4623,7 @@ def test_databricks_create_connect_args_autocommit_defaults(
 
 async def test_databricks_rest_autocommit_default_avoids_begin_error_while_thrift_begins() -> None:
     """Verify REST mode defaults to autocommit=True (no NotSupportedError on begin) while Thrift retains transactions."""
-    rest_dsn = "databricks+vtb://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    rest_dsn = "databricks+vertebra://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
     rest_driver = _ProtocolFakeDatabricksDriver(protocol="rest")
     rest_dialect = SyncDatabricksDialect(dbapi=cast("Any", StubDBAPI))
     _, rest_kwargs = rest_dialect.create_connect_args(make_url(rest_dsn))
@@ -4647,7 +4651,9 @@ async def test_databricks_rest_autocommit_default_avoids_begin_error_while_thrif
     assert thrift_driver.begins == 1
     thrift_conn.close()
 
-    async_rest_dsn = "databricks+vtb_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    async_rest_dsn = (
+        "databricks+vertebra_async://token:test-token-placeholder@adb-12345.azuredatabricks.net/main/default"
+    )
     async_rest_driver = _AsyncDelegateDriver(_ProtocolFakeDatabricksDriver(protocol="rest"))
     _, async_rest_kwargs = AsyncDatabricksDialect(dbapi=cast("Any", StubDBAPI)).create_connect_args(
         make_url(async_rest_dsn)
@@ -4759,9 +4765,9 @@ async def test_db2_engine_execution_ping_transactions_and_version(asynchronous: 
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeDB2Driver())
         async_engine = create_async_engine(
-            "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            "db2+vertebra_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
             async_creator=lambda: AsyncDBAPIConnection(
-                "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+                "db2+vertebra_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
                 driver=async_driver,
             ),
         )
@@ -4794,9 +4800,9 @@ async def test_db2_engine_execution_ping_transactions_and_version(asynchronous: 
 
     sync_driver = _ProtocolFakeDB2Driver()
     sync_engine = create_engine(
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
         creator=lambda: SyncDBAPIConnection(
-            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
             driver=sync_driver,
         ),
     )
@@ -4839,9 +4845,9 @@ def test_db2_server_version_info_detection_and_fallback(
     """Verify server_version_info uses driver metadata, SYSPROC.ENV_GET_INST_INFO, or (11, 5, 0) fallback."""
     driver = _ProtocolFakeDB2Driver(**driver_kwargs)
     engine = create_engine(
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
         creator=lambda: SyncDBAPIConnection(
-            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+            "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
         ),
     )
     try:
@@ -4855,9 +4861,9 @@ def test_db2_syscat_reflection() -> None:
     """Verify SYSCAT.* reflection for schemas, tables, views, columns, PKs, FKs, indexes, checks, and sequences."""
     driver = _ProtocolFakeDB2Driver()
     engine = create_engine(
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
         creator=lambda: SyncDBAPIConnection(
-            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+            "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
         ),
     )
     try:
@@ -4964,9 +4970,9 @@ async def test_db2_isolation_level_switching(asynchronous: bool) -> None:
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeDB2Driver())
         async_engine = create_async_engine(
-            "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+            "db2+vertebra_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
             async_creator=lambda: AsyncDBAPIConnection(
-                "db2+vtb_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=async_driver
+                "db2+vertebra_async://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=async_driver
             ),
         )
         try:
@@ -4996,9 +5002,9 @@ async def test_db2_isolation_level_switching(asynchronous: bool) -> None:
 
     sync_driver = _ProtocolFakeDB2Driver()
     sync_engine = create_engine(
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
         creator=lambda: SyncDBAPIConnection(
-            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=sync_driver
+            "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=sync_driver
         ),
     )
     try:
@@ -5051,9 +5057,9 @@ def test_db2_quoted_name_preserved_for_case_sensitive_identifiers() -> None:
     driver = _ProtocolFakeDB2Driver()
     driver.current_schema = "lowercase_schema"
     engine = create_engine(
-        "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
+        "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb",
         creator=lambda: SyncDBAPIConnection(
-            "db2+vtb://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
+            "db2+vertebra://db2inst1:test-token-placeholder@127.0.0.1:50000/testdb", driver=driver
         ),
     )
     try:
@@ -5189,15 +5195,15 @@ async def test_sybase_engine_execution_identity_ping_and_transactions(asynchrono
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeSybaseDriver())
         async_engine = create_async_engine(
-            "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master",
+            "sybase+vertebra_async://sa:test-token-placeholder@127.0.0.1:5000/master",
             async_creator=lambda: AsyncDBAPIConnection(
-                "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
+                "sybase+vertebra_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
             ),
         )
         try:
             assert isinstance(async_engine.dialect, AsyncSybaseDialect)
             assert async_engine.dialect.name == "sybase"
-            assert async_engine.dialect.driver == "vtb_async"
+            assert async_engine.dialect.driver == "vertebra_async"
             assert async_engine.dialect.positional is True
             assert async_engine.dialect.paramstyle == "qmark"
             async with async_engine.connect() as aconn:
@@ -5226,15 +5232,15 @@ async def test_sybase_engine_execution_identity_ping_and_transactions(asynchrono
 
     sync_driver = _ProtocolFakeSybaseDriver()
     sync_engine = create_engine(
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master",
         creator=lambda: SyncDBAPIConnection(
-            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
+            "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
         ),
     )
     try:
         assert isinstance(sync_engine.dialect, SyncSybaseDialect)
         assert sync_engine.dialect.name == "sybase"
-        assert sync_engine.dialect.driver == "vtb"
+        assert sync_engine.dialect.driver == "vertebra"
         assert sync_engine.dialect.positional is True
         assert sync_engine.dialect.paramstyle == "qmark"
         with sync_engine.connect() as conn:
@@ -5276,9 +5282,9 @@ def test_sybase_server_version_info_detection_and_fallback(
     """Verify server_version_info parses driver metadata and @@version safely, defaulting to (16, 0, 0)."""
     driver = _ProtocolFakeSybaseDriver(**driver_kwargs)
     engine = create_engine(
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master",
         creator=lambda: SyncDBAPIConnection(
-            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+            "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
         ),
     )
     try:
@@ -5292,9 +5298,9 @@ def test_sybase_catalog_reflection() -> None:
     """Verify SAP ASE catalog reflection across sysusers, sysobjects, syscomments, syscolumns, sysindexes, and sysreferences."""
     driver = _ProtocolFakeSybaseDriver()
     engine = create_engine(
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master",
         creator=lambda: SyncDBAPIConnection(
-            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+            "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
         ),
     )
     try:
@@ -5395,9 +5401,9 @@ async def test_sybase_isolation_level_switching(asynchronous: bool) -> None:
     if asynchronous:
         async_driver = _AsyncDelegateDriver(_ProtocolFakeSybaseDriver())
         async_engine = create_async_engine(
-            "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master",
+            "sybase+vertebra_async://sa:test-token-placeholder@127.0.0.1:5000/master",
             async_creator=lambda: AsyncDBAPIConnection(
-                "sybase+vtb_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
+                "sybase+vertebra_async://sa:test-token-placeholder@127.0.0.1:5000/master", driver=async_driver
             ),
         )
         try:
@@ -5427,9 +5433,9 @@ async def test_sybase_isolation_level_switching(asynchronous: bool) -> None:
 
     sync_driver = _ProtocolFakeSybaseDriver()
     sync_engine = create_engine(
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master",
         creator=lambda: SyncDBAPIConnection(
-            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
+            "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master", driver=sync_driver
         ),
     )
     try:
@@ -5510,9 +5516,9 @@ def test_sybase_batched_index_reflection_avoids_n_plus_one() -> None:
     """Verify Sybase get_indexes, get_unique_constraints, and get_pk_constraint each execute one batched query."""
     driver = _ProtocolFakeSybaseDriver()
     engine = create_engine(
-        "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master",
+        "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master",
         creator=lambda: SyncDBAPIConnection(
-            "sybase+vtb://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
+            "sybase+vertebra://sa:test-token-placeholder@127.0.0.1:5000/master", driver=driver
         ),
     )
     try:

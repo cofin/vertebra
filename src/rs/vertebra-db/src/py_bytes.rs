@@ -75,7 +75,7 @@ pub fn copy_contiguous_buffer(source: &Bound<'_, PyAny>) -> PyResult<Option<Vec<
     if !buf.is_c_contiguous() {
         return Err(PyValueError::new_err("buffer must be C-contiguous"));
     }
-    buf.to_vec(source.py()).map(Some)
+    vertebra_core::py_buffer::copy_pybuffer_to_vec(source.py(), source, &buf).map(Some)
 }
 
 #[cfg(test)]

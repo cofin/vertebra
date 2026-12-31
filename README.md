@@ -13,57 +13,60 @@
   </p>
 </div>
 
-Vertebra supports Python 3.12 to 3.15, including free-threaded builds (`3.14t` and `3.15t`). Use `vertebra-server` for web apps, or install any database driver or object storage package independently without the server.
+Vertebra supports Python 3.12 to 3.15, including free-threaded builds (`3.14t` and `3.15t`).
 
-| Package | Dependencies | What it includes |
+## Pick a starting point
+
+| Goal | Install | What you get |
 | --- | --- | --- |
-| **`vertebra-server`** | `vertebra-core`, `click` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server, `Vertebra` framework, ASGI/WSGI/RSGI hosting, MCP/A2A/ACP agent runtime, `vertebra.build`, and the `vtb` CLI. |
-| **`vertebra-core`** | `msgspec` | Shared runtime, standalone dependency injection (`vertebra.di`), outbound HTTP client, cloud IAM token caches, DB-API 2.0, cloud database dialers, SQLAlchemy dialects, SQLSpec and Advanced Alchemy adapters, and `vertebra.storage` APIs. No server or CLI. |
-| **Companion packages** | `vertebra-core` | 14 standalone database and cache packages covering 15 engines (no system C client libraries), `vertebra-storage` for object storage, and `vertebra-bundler` for asset bundling and QuickJS SSR. |
+| Build a web or agent app | `uv add vertebra-server` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server, `Vertebra` framework, MCP/A2A/ACP runtimes, and `vtb` CLI. |
+| Host an existing Python app | `uv add vertebra-server` | Serve Litestar, FastAPI, Starlette, Flask, or Django over ASGI, WSGI, or RSGI 2.0, and mount apps side by side. |
+| Use a driver or storage alone | `uv add vertebra-postgres` or `uv add vertebra-storage` | Standalone drivers for 15 database and cache engines and object storage, depending only on `vertebra-core` (`msgspec`) with no C client libraries. |
 
-## Install
-
-### Server, Framework, and CLI
+## Build an app
 
 ```bash
 uv add vertebra-server
 ```
 
-Add database drivers, object storage, or the frontend bundler as extras when pairing them with the server:
+Save this as `app.py`:
 
-```bash
-uv add "vertebra-server[postgres,storage]"
-uv add "vertebra-server[bundler]"
+```python
+from vertebra import Request, Response, Vertebra, get
+
+
+@get("/hello/{name}")
+async def hello(request: Request, name: str) -> Response:
+    return Response(200, f"Hello, {name} ({request.path})\n".encode())
+
+
+app = Vertebra(route_handlers=[hello])
 ```
 
-You do not need `vertebra-server` to use the database drivers or object storage. Every database driver and `vertebra-storage` runs on its own in scripts, workers, or other web frameworks, and the SQL drivers also work through DB-API 2.0, SQLAlchemy, or SQLSpec.
-
-### Standalone Database Drivers and Object Storage
-
-Each database driver and `vertebra-storage` installs on its own with only `vertebra-core` (`msgspec`), with no web server, CLI, or system C client library:
+Start the dev server:
 
 ```bash
-uv add vertebra-postgres
-uv add vertebra-storage
+vtb dev app:app --port 8000
 ```
 
-The 16 companion packages (including `bundler`, which is kept separate so API-only servers stay slim) are also available as extras on `vertebra-core` (for example `uv add "vertebra-core[sqlite,storage]"`). Both `vertebra-core` and `vertebra-server` also declare `pack` (`vacpack>=0.3.0`) for standalone single-file packaging, and `vertebra-core` declares `server`. Install other third-party libraries such as `sqlalchemy`, `sqlspec`, `pyarrow`, `litestar`, `fastapi`, or `uvloop` directly.
+## Serve an existing app
 
-## Run a Server
-
-Serve a `Vertebra` app or an existing ASGI, WSGI, or RSGI app (Litestar, FastAPI, Starlette, Flask, or Django):
+Run an ASGI, WSGI, or RSGI 2.0 application directly, or mount multiple apps under one server:
 
 ```bash
 vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
-vtb dev myapp:app --port 8000
 vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 ```
 
 On a 4-vCPU GitHub Actions runner (`AMD EPYC 9V74`, Python 3.12), one embedded worker handles over 79,000 req/s (3.79 ms p99) encoding JSON per request. See [Benchmarks](https://cofin.github.io/vertebra/architecture/benchmarks/) for the full route table, test conditions, and raw output.
 
-## Standalone Data and Storage
+## Use drivers or storage alone
 
-Use `vertebra-core` with standalone companions in scripts, workers, or data pipelines without installing `vertebra-server`. This example requires `vertebra-sqlite` and `vertebra-storage` (`uv add vertebra-sqlite vertebra-storage` or `uv add "vertebra-core[sqlite,storage]"`):
+Install any database driver or `vertebra-storage` on its own without `vertebra-server`:
+
+```bash
+uv add vertebra-sqlite vertebra-storage
+```
 
 ```python
 from vertebra.db import dbapi
@@ -79,9 +82,11 @@ with SyncObjectStore(MemoryConfig(namespace="exports")) as store:
     payload = store.get("summary.txt")
 ```
 
-## Works With
+All 16 companion packages (14 database and cache drivers, `storage`, and `bundler`) are also exposed as extras on `vertebra-server` and `vertebra-core` (for example `uv add "vertebra-server[postgres,storage]"`), and both packages declare `[pack]` (`vacpack`) for standalone single-file builds.
 
-Select a logo to open its guide. Database drivers need no C client libraries; install a standalone package (such as `uv add vertebra-postgres`) or add the matching extra (`uv add "vertebra-server[postgres]"`).
+## Works with
+
+Select a logo to open its guide.
 
 ### Protocols
 
@@ -99,7 +104,7 @@ Select a logo to open its guide. Database drivers need no C client libraries; in
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/extensions/#grpc-services"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/grpc.svg" alt="" width="40" height="40"><br><sub>gRPC</sub></a></td>
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/mcp.svg" alt="" width="40" height="40"><br><sub>MCP</sub></a></td>
 <td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/a2a-and-workflows/#agent-to-agent-protocol"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/a2a.svg" alt="" width="40" height="40"><br><sub>A2A</sub></a></td>
-<td align="center" valign="top" width="112"></td>
+<td align="center" valign="top" width="112"><a href="https://cofin.github.io/vertebra/usage/agent-protocols/#acp-a2ui-v10-ai-studio-build-export-gemini-live"><img src="https://cofin.github.io/vertebra/assets/logos/protocols/acp.svg" alt="" width="40" height="40"><br><sub>ACP</sub></a></td>
 </tr>
 </table>
 <!-- /logos:protocols -->
@@ -146,7 +151,7 @@ Select a logo to open its guide. Database drivers need no C client libraries; in
 </table>
 <!-- /logos:databases -->
 
-### Object Storage
+### Object storage
 
 <!-- logos:storage -->
 <table>

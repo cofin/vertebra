@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.1 synchronous and asynchronous dialects for SQLite (+vtb / +vertebra)."""
+"""SQLAlchemy 2.1 synchronous and asynchronous dialects for SQLite (+vertebra)."""
 
 from typing import TYPE_CHECKING, Any, cast
 
@@ -32,7 +32,7 @@ _SQLITE_NON_DISCONNECT_SQLSTATES: frozenset[str] = frozenset({"23505", "40001", 
 
 
 class _SQLiteDialectMixin:
-    """Shared SQLAlchemy 2.1 dialect behavior for SQLite (+vtb / +vtb_async)."""
+    """Shared SQLAlchemy 2.1 dialect behavior for SQLite (+vertebra / +vertebra_async)."""
 
     supports_statement_cache = True
 
@@ -132,17 +132,17 @@ class _SQLiteDialectMixin:
 
 
 class SyncSQLiteDialect(_SQLiteDialectMixin, SyncDialectMixin, BaseSQLiteDialect):
-    """SQLAlchemy 2.1 synchronous dialect for SQLite (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for SQLite (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
     server_version_info: tuple[int, ...] = (3, 45, 0)
 
 
 class AsyncSQLiteDialect(_SQLiteDialectMixin, AsyncDialectMixin, BaseSQLiteDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for SQLite (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for SQLite (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
     server_version_info: tuple[int, ...] = (3, 45, 0)

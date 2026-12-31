@@ -20,10 +20,10 @@ from vertebra.extensions.alchemy.config import (
     normalize_routing_config,
     register_config_storage,
 )
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import import_optional
+from vertebra.utils.module_loader import ensure_module, import_optional
 
 try:
     from advanced_alchemy.config import EngineConfig as BaseEngineConfig
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from starlette.applications import Starlette
 
     from vertebra.extensions.alchemy.broker import AsyncSessionBroker, SyncSessionBroker
+    from vertebra.extensions.alchemy.native import AlchemyPlugin
     from vertebra.extensions.broker.transport import (
         AsyncBrokerLeaseSource,
         AsyncBrokerTransport,
@@ -90,7 +91,7 @@ type BrokerTransportInput = (
     | SyncBrokerTransport
     | AsyncBrokerTransport
 )
-type _StorageArg = ObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None
+type _StorageArg = AlchemyObjectStoreBackend | SyncObjectStore | AsyncObjectStore | str | None
 type _CacheArg = CacheConfig | SyncCacheRegion | SyncCacheStore | str | None
 
 __all__ = (
@@ -110,7 +111,7 @@ _SUPPORTED_FRAMEWORKS: tuple[FrameworkHost, ...] = ("vertebra", "litestar", "fas
 def create_async_alchemy_config[ConfigT](
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -124,7 +125,7 @@ def create_async_alchemy_config[ConfigT](
 def create_async_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: Literal["vertebra"],
+    framework: Literal["vertebra"] = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -138,7 +139,7 @@ def create_async_alchemy_config(
 def create_async_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: Literal["litestar"] = "litestar",
+    framework: Literal["litestar"],
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -194,7 +195,7 @@ def create_async_alchemy_config(
 def create_async_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -209,7 +210,7 @@ def create_async_alchemy_config(
 def create_async_alchemy_config[ConfigT](
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "AsyncEngine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -243,7 +244,7 @@ def create_async_alchemy_config[ConfigT](
 def create_sync_alchemy_config[ConfigT](
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -257,7 +258,7 @@ def create_sync_alchemy_config[ConfigT](
 def create_sync_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: Literal["vertebra"],
+    framework: Literal["vertebra"] = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -271,7 +272,7 @@ def create_sync_alchemy_config(
 def create_sync_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: Literal["litestar"] = "litestar",
+    framework: Literal["litestar"],
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -327,7 +328,7 @@ def create_sync_alchemy_config(
 def create_sync_alchemy_config(
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -342,7 +343,7 @@ def create_sync_alchemy_config(
 def create_sync_alchemy_config[ConfigT](
     connection_string: str | None = None,
     *,
-    framework: FrameworkHost = "litestar",
+    framework: FrameworkHost = "vertebra",
     routing_config: "RoutingConfig | None" = None,
     engine_instance: "Engine | None" = None,
     broker: BrokerTransportInput | None = None,
@@ -372,13 +373,53 @@ def create_sync_alchemy_config[ConfigT](
     )
 
 
+@overload
 def create_alchemy_plugin(
-    *configs: "SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
+    *configs: "AsyncAlchemyConfig | SyncAlchemyConfig | SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
+    framework: Literal["vertebra"] = "vertebra",
     storage_backend: _StorageArg = None,
     storage_key: str = "default",
     **kwargs: object,
-) -> "SQLAlchemyPlugin":
-    """Create an Advanced Alchemy Litestar SQLAlchemyPlugin from one or more engine configurations."""
+) -> "AlchemyPlugin": ...
+@overload
+def create_alchemy_plugin(
+    *configs: "SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
+    framework: Literal["litestar"],
+    storage_backend: _StorageArg = None,
+    storage_key: str = "default",
+    **kwargs: object,
+) -> "SQLAlchemyPlugin": ...
+@overload
+def create_alchemy_plugin(
+    *configs: "AsyncAlchemyConfig | SyncAlchemyConfig | SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
+    framework: Literal["vertebra", "litestar"] = "vertebra",
+    storage_backend: _StorageArg = None,
+    storage_key: str = "default",
+    **kwargs: object,
+) -> "AlchemyPlugin | SQLAlchemyPlugin": ...
+
+
+def create_alchemy_plugin(
+    *configs: "AsyncAlchemyConfig | SyncAlchemyConfig | SQLAlchemyAsyncConfig | SQLAlchemySyncConfig",
+    framework: Literal["vertebra", "litestar"] = "vertebra",
+    storage_backend: _StorageArg = None,
+    storage_key: str = "default",
+    **kwargs: object,
+) -> "AlchemyPlugin | SQLAlchemyPlugin":
+    """Create a native Vertebra AlchemyPlugin or a Litestar SQLAlchemyPlugin from engine configurations."""
+    framework_host: str = framework
+    if framework_host not in ("vertebra", "litestar"):
+        msg = f"Unsupported framework host: {framework_host!r}. Expected 'vertebra' or 'litestar'"
+        raise ValueError(msg)
+    if framework_host == "vertebra":
+        if not configs:
+            msg = "create_alchemy_plugin requires at least one configuration instance"
+            raise ValueError(msg)
+        if storage_backend is not None:
+            register_config_storage(storage_backend, storage_key)
+        native_cls = ensure_module("vertebra.extensions.alchemy.native").AlchemyPlugin
+        cfg_arg: Any = configs[0] if len(configs) == 1 else list(configs)
+        return cast("AlchemyPlugin", native_cls(cfg_arg, **kwargs))
     return cast(
         "SQLAlchemyPlugin",
         _create_framework_extension(

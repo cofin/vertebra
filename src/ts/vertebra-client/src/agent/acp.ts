@@ -1,4 +1,4 @@
-export { ACPClient } from "./acp/client";
+export { ACPClient } from "../acp/client";
 export {
   ACP_AUTH_REQUIRED,
   ACP_DEFAULT_CONNECT_TOKEN_PARAM,
@@ -55,4 +55,4 @@ export {
   type ACPUpdateHandler,
   type ACPUsage,
   type ACPWebSocketLike,
-} from "./acp/types";
+} from "../acp/types";

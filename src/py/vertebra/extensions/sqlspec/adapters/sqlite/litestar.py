@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any, ClassVar, NotRequired
+from weakref import WeakSet
 
 from sqlspec.config import LitestarConfig
 from sqlspec.extensions.litestar.store import BaseSQLSpecStore
@@ -48,7 +49,7 @@ class SQLiteLitestarConfig(LitestarConfig):
 class SQLiteLitestarStore(AdapterLitestarStore):
     """Litestar server-side session store supporting both sync and async SQLite configs."""
 
-    __slots__ = ("_configured_driver_ids", "_pragma_statements")
+    __slots__ = ("_configured_drivers", "_pragma_statements")
 
     adapter_name = "vertebra_sqlite"
     _dialect: ClassVar[str] = "sqlite"
@@ -64,7 +65,7 @@ class SQLiteLitestarStore(AdapterLitestarStore):
         """Initialize the SQLite Litestar store from `SQLiteSyncConfig` or `SQLiteAsyncConfig`."""
         super().__init__(config)
         self._pragma_statements = extension_pragma_statements(config, "litestar")
-        self._configured_driver_ids: set[int] = set()
+        self._configured_drivers: WeakSet[Any] = WeakSet()
 
     def prepare_schema_sync(self, driver: Any) -> None:
         """Apply configured SQLite PRAGMAs before migration DDL generation."""
@@ -84,15 +85,27 @@ class SQLiteLitestarStore(AdapterLitestarStore):
         await self._prepare_driver_async(driver)
         await super().reconcile_companion_objects_async(driver)
 
+    def _is_driver_configured(self, driver: Any) -> bool:
+        try:
+            return driver in self._configured_drivers
+        except TypeError:
+            return False
+
+    def _mark_driver_configured(self, driver: Any) -> None:
+        try:
+            self._configured_drivers.add(driver)
+        except TypeError:
+            return
+
     def _prepare_driver_sync(self, driver: Any) -> None:
-        if self._pragma_statements and id(driver) not in self._configured_driver_ids:
+        if self._pragma_statements and not self._is_driver_configured(driver):
             apply_pragmas_sync(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
+            self._mark_driver_configured(driver)
 
     async def _prepare_driver_async(self, driver: Any) -> None:
-        if self._pragma_statements and id(driver) not in self._configured_driver_ids:
+        if self._pragma_statements and not self._is_driver_configured(driver):
             await apply_pragmas_async(driver, self._pragma_statements)
-            self._configured_driver_ids.add(id(driver))
+            self._mark_driver_configured(driver)
 
     def _table_ddl(self) -> str:
         return (

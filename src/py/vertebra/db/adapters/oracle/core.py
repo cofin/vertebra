@@ -120,7 +120,7 @@ class OracleCore:
         text = descriptor.strip()
         if not text.startswith("("):
             cleaned = text
-            for prefix in ("oracle://", "oracle+vtb://", "tcps://", "tcp://"):
+            for prefix in ("oracle://", "oracle+vertebra://", "oracle+vertebra_async://", "tcps://", "tcp://"):
                 if cleaned.lower().startswith(prefix):
                     cleaned = cleaned[len(prefix) :]
                     break

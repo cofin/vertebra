@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "vertebra-sqlite"
-version = "0.13.0"
+version = "0.14.0"
 description = "Standalone SQLite driver for Python: bundled SQLite with WAL, FTS5, JSONB, sync/async, DB-API 2.0, SQLAlchemy, SQLSpec, and Arrow IPC."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,7 +25,7 @@ keywords = [
     "free-threaded",
     "vertebra",
 ]
-dependencies = ["vertebra-core==0.13.0"]
+dependencies = ["vertebra-core==0.14.0"]
 classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
@@ -59,12 +59,14 @@ include = [
     { path = "vertebra/db/adapters/sqlite/_native.pyi", format = ["sdist", "wheel"] },
 ]
 exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
     "**/py/vertebra/**/*.py",
     "**/py/vertebra/**/*.so",
     "**/py/vertebra/**/*.pyd",
     "**/py/vertebra/**/*.dylib",
     "**/py/vertebra/py.typed",
-    "**/py/vertebra/_vertebra.pyi",
+    "**/py/vertebra/_vertebra/**",
     "**/py/vertebra/framework/**",
     "**/py/vertebra/server/**",
     "**/py/vertebra/build/**",

@@ -1,7 +1,7 @@
 //! Shared PEP 249 cursor state, statement kind cache, and sync/async cursor classes for `vertebra-spanner`.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
@@ -1016,6 +1016,31 @@ impl SpannerCursorCore {
     }
 }
 
+struct BorrowedBusyGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> BorrowedBusyGuard<'a> {
+    fn try_enter(py: Python<'_>, flag: &'a AtomicBool) -> PyResult<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(cursor_interface_err(
+                py,
+                "Spanner cursor already has an operation in flight",
+            ));
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for BorrowedBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Synchronous PEP 249 cursor backed by a Cloud Spanner client or read-write transaction.
 #[pyclass(
     name = "SyncSpannerCursor",
@@ -1026,7 +1051,7 @@ impl SpannerCursorCore {
 )]
 pub struct SyncSpannerCursor {
     core: SpannerCursorCore,
-    execute_lock: Mutex<()>,
+    busy: AtomicBool,
 }
 
 impl SyncSpannerCursor {
@@ -1038,30 +1063,29 @@ impl SyncSpannerCursor {
     ) -> Self {
         Self {
             core: SpannerCursorCore::new(source, options, param_encoder, owns_tx),
-            execute_lock: Mutex::new(()),
+            busy: AtomicBool::new(false),
         }
     }
 
-    fn run_and_install<Fut>(&self, py: Python<'_>, fut: Fut) -> PyResult<()>
+    fn run_and_install<Fut>(
+        &self,
+        py: Python<'_>,
+        _busy: &BorrowedBusyGuard<'_>,
+        fut: Fut,
+    ) -> PyResult<()>
     where
         Fut: std::future::Future<Output = Result<SpannerCursorOutcome, SpannerError>> + Send,
     {
-        let execute_lock = &self.execute_lock;
         let state_lock = self.core.state_arc();
-        py.detach(move || {
-            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let outcome = block_on_db(fut);
-            Python::attach(|py| {
-                let mut state = lock_state(state_lock);
-                match outcome {
-                    Ok(result) => SpannerCursorCore::install_outcome(py, &mut state, result),
-                    Err(err) => {
-                        state.clear_result();
-                        Err(spanner_error_to_py(py, err))
-                    }
-                }
-            })
-        })
+        let outcome = py.detach(move || block_on_db(fut));
+        let mut state = lock_state(state_lock);
+        match outcome {
+            Ok(result) => SpannerCursorCore::install_outcome(py, &mut state, result),
+            Err(err) => {
+                state.clear_result();
+                Err(spanner_error_to_py(py, err))
+            }
+        }
     }
 }
 
@@ -1108,11 +1132,13 @@ impl_spanner_cursor_props!(SyncSpannerCursor, {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
+        let busy = BorrowedBusyGuard::try_enter(py, &this.busy)?;
         this.core.state().ensure_open(py)?;
         let (source, options, kind, sql_owned, encoded_params) =
             this.core.prepare_execute(py, sql, params)?;
         this.run_and_install(
             py,
+            &busy,
             run_execute_rpc(source, options, kind, sql_owned, encoded_params),
         )?;
         Ok(slf.clone())
@@ -1125,10 +1151,11 @@ impl_spanner_cursor_props!(SyncSpannerCursor, {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let this = slf.get();
+        let busy = BorrowedBusyGuard::try_enter(py, &this.busy)?;
         this.core.state().ensure_open(py)?;
         let (source, options, statements) =
             this.core.prepare_executemany(py, sql, seq_of_params)?;
-        this.run_and_install(py, run_executemany_rpc(source, options, statements))?;
+        this.run_and_install(py, &busy, run_executemany_rpc(source, options, statements))?;
         Ok(slf.clone())
     }
 
@@ -1146,26 +1173,20 @@ impl_spanner_cursor_props!(SyncSpannerCursor, {
     }
 
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
+        let _busy = BorrowedBusyGuard::try_enter(py, &self.busy)?;
         self.core.state().ensure_open(py)?;
         let tx = self.core.owned_tx_or_err(py)?.clone();
-        let execute_lock = &self.execute_lock;
-        py.detach(move || {
-            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on_db(tx.commit(&[]))
-        })
-        .map_err(|e| spanner_error_to_py(py, e))?;
+        py.detach(move || block_on_db(tx.commit(&[])))
+            .map_err(|e| spanner_error_to_py(py, e))?;
         Ok(())
     }
 
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
+        let _busy = BorrowedBusyGuard::try_enter(py, &self.busy)?;
         self.core.state().ensure_open(py)?;
         let tx = self.core.owned_tx_or_err(py)?.clone();
-        let execute_lock = &self.execute_lock;
-        py.detach(move || {
-            let _serial = execute_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            block_on_db(tx.rollback())
-        })
-        .map_err(|e| spanner_error_to_py(py, e))?;
+        py.detach(move || block_on_db(tx.rollback()))
+            .map_err(|e| spanner_error_to_py(py, e))?;
         Ok(())
     }
 

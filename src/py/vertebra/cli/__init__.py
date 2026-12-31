@@ -40,6 +40,7 @@ _LAZY_SUBCOMMANDS: dict[str, tuple[str, str]] = {
     "ai": ("vertebra.cli.ai", "ai"),
     "build": ("vertebra.cli.build", "build"),
     "convert": ("vertebra.cli.convert", "convert"),
+    "db": ("vertebra.cli.db", "db"),
     "dev": ("vertebra.cli.dev", "dev"),
     "doctor": ("vertebra.cli.doctor", "doctor"),
     "info": ("vertebra.cli.inspect_cmd", "info"),

@@ -15,35 +15,38 @@ import pytest
 
 import vertebra
 import vertebra.framework as vtb_framework
-from vertebra import (
-    CACHE_FOREVER,
-    AppConfig,
-    CLIPlugin,
-    DIPlugin,
-    InitPlugin,
-    OpenAPISchemaPlugin,
-    PluginRegistry,
-    ReceiveRoutePlugin,
-    ResponseCacheConfig,
-    SerializationPlugin,
-    Vertebra,
-    default_cache_key_builder,
-)
+from vertebra import AppConfig, Vertebra
 from vertebra._vertebra import Request, Response
-from vertebra._vertebra import TestResponseSink as NativeSink
+from vertebra._vertebra._testing import TestResponseSink as NativeSink
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.di import (
     NamedDependency,
     Provider,
     TypeDependency,
 )
-from vertebra.framework import MsgspecDIPlugin, NoRouteMatchFoundException, RouteNameCollisionError
+from vertebra.framework._welcome import WelcomePageRenderer, WelcomeRouteItem, WelcomeSnapshot
 from vertebra.framework.app import HandlerInfo, State
 from vertebra.framework.autowire import AutowireConfig, AutowireLoader
+from vertebra.framework.exceptions import NoRouteMatchFoundException, RouteNameCollisionError
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPISpecBuilder
 from vertebra.framework.params import Body, FromHeader, FromQuery, JSONBody, RequestBody
+from vertebra.framework.plugins import (
+    CLIPlugin,
+    DIPlugin,
+    InitPlugin,
+    MsgspecDIPlugin,
+    OpenAPISchemaPlugin,
+    PluginRegistry,
+    ReceiveRoutePlugin,
+    SerializationPlugin,
+)
 from vertebra.framework.routing.procedures import mutation, query
-from vertebra.framework.routing.response_cache import CompiledRouteCache
+from vertebra.framework.routing.response_cache import (
+    CACHE_FOREVER,
+    CompiledRouteCache,
+    ResponseCacheConfig,
+    default_cache_key_builder,
+)
 from vertebra.framework.routing.router import (
     Controller,
     ResponseSpec,
@@ -67,6 +70,7 @@ from vertebra.framework.security import (
     Principal,
     SecurityContext,
 )
+from vertebra.framework.security.policy import public, required
 from vertebra.framework.stores import MemoryStore
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.server.dispatch.batch import dispatch_batch, partition_batch
@@ -742,7 +746,7 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
     monkeypatch.setenv("VERTEBRA_WORKERS", "4")
     monkeypatch.setenv("VERTEBRA_DEV", "1")
 
-    welcome_cls = vtb_framework.WelcomePageRenderer
+    welcome_cls = WelcomePageRenderer
     app = Vertebra(debug=True)
 
     @app.get("/items", tags=("<script>alert(1)</script>", "core"))
@@ -758,7 +762,7 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
     app.enable_docs()
 
     snapshot = welcome_cls.collect_snapshot(app)
-    assert isinstance(snapshot, vtb_framework.WelcomeSnapshot)
+    assert isinstance(snapshot, WelcomeSnapshot)
     assert snapshot.topology == "SHM"
     assert snapshot.loop_backend == "uvloop"
     assert snapshot.workers == 4
@@ -769,7 +773,7 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
     assert "/sub (asgi)" in snapshot.mounts
     matching_routes: list[object] = [r for r in snapshot.routes if r.path == "/items"]
     assert matching_routes
-    assert all(isinstance(r, vtb_framework.WelcomeRouteItem) for r in matching_routes)
+    assert all(isinstance(r, WelcomeRouteItem) for r in matching_routes)
 
     rendered = welcome_cls.render_html(app)
     assert "<script>alert(1)</script>" not in rendered
@@ -783,26 +787,37 @@ def test_welcome_page_renderer_snapshot_and_html_escaping(monkeypatch: pytest.Mo
 
 
 @pytest.mark.parametrize(
-    ("symbol_name", "expected_obj"),
+    ("symbol_name", "expected_obj", "on_root", "on_framework"),
     [
-        ("Vertebra", Vertebra),
-        ("AppConfig", AppConfig),
-        ("PluginRegistry", PluginRegistry),
-        ("InitPlugin", InitPlugin),
-        ("CLIPlugin", CLIPlugin),
-        ("ReceiveRoutePlugin", ReceiveRoutePlugin),
-        ("SerializationPlugin", SerializationPlugin),
-        ("DIPlugin", DIPlugin),
-        ("OpenAPISchemaPlugin", OpenAPISchemaPlugin),
-        ("CACHE_FOREVER", CACHE_FOREVER),
-        ("ResponseCacheConfig", ResponseCacheConfig),
-        ("default_cache_key_builder", default_cache_key_builder),
+        ("Vertebra", Vertebra, True, True),
+        ("AppConfig", AppConfig, True, True),
+        ("InitPlugin", InitPlugin, False, True),
+        ("CLIPlugin", CLIPlugin, False, True),
+        ("ReceiveRoutePlugin", ReceiveRoutePlugin, False, True),
+        ("SerializationPlugin", SerializationPlugin, False, True),
+        ("DIPlugin", DIPlugin, False, True),
+        ("OpenAPISchemaPlugin", OpenAPISchemaPlugin, False, True),
+        ("PluginRegistry", PluginRegistry, False, False),
+        ("CACHE_FOREVER", CACHE_FOREVER, False, False),
+        ("ResponseCacheConfig", ResponseCacheConfig, False, False),
+        ("default_cache_key_builder", default_cache_key_builder, False, False),
     ],
 )
-def test_top_level_and_framework_lazy_exports(symbol_name: str, expected_obj: Any) -> None:
-    """Verify plugin and config symbols are exported lazily from both vertebra and vertebra.framework."""
-    assert getattr(vertebra, symbol_name) is expected_obj
-    assert getattr(vtb_framework, symbol_name) is expected_obj
+def test_top_level_and_framework_lazy_exports(
+    symbol_name: str,
+    expected_obj: Any,
+    on_root: bool,
+    on_framework: bool,
+) -> None:
+    """Verify core exports resolve lazily on their canonical package surfaces."""
+    if on_root:
+        assert getattr(vertebra, symbol_name) is expected_obj
+    else:
+        assert not hasattr(vertebra, symbol_name)
+    if on_framework:
+        assert getattr(vtb_framework, symbol_name) is expected_obj
+    else:
+        assert not hasattr(vtb_framework, symbol_name)
 
 
 def test_vertebra_positional_and_keyword_route_handlers() -> None:
@@ -1730,3 +1745,54 @@ def test_app_and_router_decorators_propagate_and_validate_cache(method_name: str
         router.query("/bad", cache=-2)
     with pytest.raises(ImproperConfigurationError, match=">= 0"):
         Route(method="GET", path="/bad", handler=app_cached, cache=-10)
+
+
+def test_app_register_plugin_snapshots_and_mutates_auth_and_websocket_middleware() -> None:
+    """Dynamic plugin registration exposes and persists AppConfig.auth and AppConfig.websocket_middleware."""
+    seen: dict[str, Any] = {}
+
+    async def ws_mw_first(ws: Any, call_next: Any) -> Any:
+        return await call_next(ws)
+
+    async def ws_mw_second(ws: Any, call_next: Any) -> Any:
+        return await call_next(ws)
+
+    class LateAuthAndWsPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            seen["auth"] = app_config.auth
+            seen["opt_has_auth"] = "auth" in app_config.opt
+            seen["ws_mw"] = list(app_config.websocket_middleware)
+            app_config.auth = required()
+            app_config.websocket_middleware.append(ws_mw_second)
+            return app_config
+
+    app = Vertebra(auth=public(), websocket_middleware=[ws_mw_first])
+
+    @app.get("/items", name="items.list")
+    def list_items() -> list[str]:
+        return []
+
+    assert app._opt["auth"] == public()
+    assert list(app.websocket_middleware) == [ws_mw_first]
+
+    app.register(LateAuthAndWsPlugin())
+
+    assert seen == {
+        "auth": public(),
+        "opt_has_auth": False,
+        "ws_mw": [ws_mw_first],
+    }
+    assert app._opt["auth"] == required()
+    assert list(app.websocket_middleware) == [ws_mw_first, ws_mw_second]
+    assert app._routes_by_name["items.list"].opt["auth"] == required()
+
+    class ConflictingAuthPlugin(InitPlugin):
+        def on_app_init(self, app_config: AppConfig) -> AppConfig:
+            app_config.opt["auth"] = public()
+            app_config.auth = required()
+            return app_config
+
+    with pytest.raises(ImproperConfigurationError, match="cannot specify both 'auth'"):
+        app.register(ConflictingAuthPlugin())
+    assert app._opt["auth"] == required()
+    assert list(app.websocket_middleware) == [ws_mw_first, ws_mw_second]

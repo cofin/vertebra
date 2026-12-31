@@ -46,24 +46,31 @@ const TRANSPORT_MODE_SHM: u8 = 2;
 
 /// Cached transport mode set once by `init_transport` (`0 = Unset`, `1 = InProcess`, `2 = Shm`).
 static TRANSPORT_MODE: AtomicU8 = AtomicU8::new(TRANSPORT_MODE_UNSET);
+const SHM_LOCK_UNLOCKED: u8 = 0;
+const SHM_LOCK_LOCKED: u8 = 1;
+const SHM_LOCK_CONTENDED: u8 = 2;
+
 /// Serializes multi-thread producer writes to the single-producer SHM response rings.
-#[derive(Default)]
 struct ShmResponseLock {
-    state: Mutex<ShmLockState>,
+    state: AtomicU8,
+    waiters: Mutex<usize>,
     cv: Condvar,
 }
 
-#[derive(Default)]
-struct ShmLockState {
-    locked: bool,
-    waiters: usize,
+#[cfg(test)]
+impl Default for ShmResponseLock {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(SHM_LOCK_UNLOCKED),
+            waiters: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
 }
 
 static SHM_RESPONSE_LOCK: ShmResponseLock = ShmResponseLock {
-    state: Mutex::new(ShmLockState {
-        locked: false,
-        waiters: 0,
-    }),
+    state: AtomicU8::new(SHM_LOCK_UNLOCKED),
+    waiters: Mutex::new(0),
     cv: Condvar::new(),
 };
 
@@ -71,16 +78,15 @@ struct ShmResponseGuard<'a>(&'a ShmResponseLock);
 
 impl Drop for ShmResponseGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.locked = false;
-        let should_notify = state.waiters != 0;
-        drop(state);
-        if should_notify {
-            self.0.cv.notify_one();
+        if self.0.state.swap(SHM_LOCK_UNLOCKED, Ordering::Release) == SHM_LOCK_CONTENDED {
+            let waiters = self
+                .0
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *waiters != 0 {
+                self.0.cv.notify_one();
+            }
         }
     }
 }
@@ -88,10 +94,16 @@ impl Drop for ShmResponseGuard<'_> {
 impl ShmResponseLock {
     #[inline]
     fn acquire(&self, py: Python<'_>) -> ShmResponseGuard<'_> {
-        if let Ok(mut state) = self.state.try_lock()
-            && !state.locked
+        if self
+            .state
+            .compare_exchange(
+                SHM_LOCK_UNLOCKED,
+                SHM_LOCK_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
         {
-            state.locked = true;
             return ShmResponseGuard(self);
         }
         py.detach(|| self.acquire_detached())
@@ -99,20 +111,60 @@ impl ShmResponseLock {
 
     #[inline]
     fn acquire_detached(&self) -> ShmResponseGuard<'_> {
-        let mut state = self
+        if self
             .state
+            .compare_exchange(
+                SHM_LOCK_UNLOCKED,
+                SHM_LOCK_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            return ShmResponseGuard(self);
+        }
+        let mut waiters = self
+            .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.locked {
-            state.waiters += 1;
-            state = self
-                .cv
-                .wait_while(state, |state| state.locked)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.waiters -= 1;
+        loop {
+            let target = if *waiters > 0 {
+                SHM_LOCK_CONTENDED
+            } else {
+                SHM_LOCK_LOCKED
+            };
+            match self.state.compare_exchange(
+                SHM_LOCK_UNLOCKED,
+                target,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return ShmResponseGuard(self),
+                Err(SHM_LOCK_LOCKED) => {
+                    if self
+                        .state
+                        .compare_exchange(
+                            SHM_LOCK_LOCKED,
+                            SHM_LOCK_CONTENDED,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                }
+                Err(_) => {}
+            }
+            *waiters += 1;
+            if self.state.load(Ordering::Acquire) == SHM_LOCK_CONTENDED {
+                waiters = self
+                    .cv
+                    .wait(waiters)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            *waiters -= 1;
         }
-        state.locked = true;
-        ShmResponseGuard(self)
     }
 }
 
@@ -370,7 +422,7 @@ pub fn cancel_and_clear_request_sleep() -> PyResult<()> {
     Ok(())
 }
 
-pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 4096;
+pub(crate) const ZERO_COPY_BYTES_THRESHOLD: usize = 65_536;
 
 #[inline]
 pub(crate) fn extract_pybytes_into_bytes(obj: &Bound<'_, PyBytes>) -> Bytes {

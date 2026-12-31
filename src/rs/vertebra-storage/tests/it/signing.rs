@@ -27,6 +27,106 @@ fn test_hmac_and_s3_v4_signing_and_verification() {
             .verify_url(&signed, "GET", 1_700_004_000)
             .expect("verify expired hmac")
     );
+    let swapped_host = signed.replace("cdn.example.com", "evil.example.com");
+    assert!(
+        !signer
+            .verify_url(&swapped_host, "GET", 1_700_000_100)
+            .expect("reject tampered host")
+    );
+    let appended_query = format!("{signed}&extra=1");
+    assert!(
+        !signer
+            .verify_url(&appended_query, "GET", 1_700_000_100)
+            .expect("reject tampered query")
+    );
+
+    let downgraded_scheme = signed.replacen("https://", "http://", 1);
+    assert!(
+        !signer
+            .verify_url(&downgraded_scheme, "GET", 1_700_000_100)
+            .expect("reject https to http downgrade")
+    );
+
+    let with_userinfo = signed.replacen("https://", "https://evil:pw@", 1);
+    assert!(
+        !signer
+            .verify_url(&with_userinfo, "GET", 1_700_000_100)
+            .expect("reject injected userinfo")
+    );
+    assert!(
+        signer
+            .sign_url(
+                "https://evil:pw@cdn.example.com/assets/logo.png",
+                "GET",
+                3600,
+                1_700_000_000,
+            )
+            .is_err()
+    );
+    assert!(
+        signer
+            .sign_url(
+                "https://evil@cdn.example.com/assets/logo.png",
+                "GET",
+                3600,
+                1_700_000_000,
+            )
+            .is_err()
+    );
+
+    let with_fragment = format!("{signed}#frag");
+    assert!(
+        !signer
+            .verify_url(&with_fragment, "GET", 1_700_000_100)
+            .expect("reject fragment")
+    );
+    assert!(
+        signer
+            .sign_url(
+                "https://cdn.example.com/assets/logo.png#frag",
+                "GET",
+                3600,
+                1_700_000_000,
+            )
+            .is_err()
+    );
+
+    for bad_method in ["", "GET\n", "GET\r\nX-Inject: 1", "GET\0", " GET", "G ET"] {
+        assert!(
+            signer
+                .sign_url(
+                    "https://cdn.example.com/assets/logo.png",
+                    bad_method,
+                    3600,
+                    1_700_000_000,
+                )
+                .is_err(),
+            "sign_url must reject invalid method {bad_method:?}"
+        );
+        assert!(
+            !signer
+                .verify_url(&signed, bad_method, 1_700_000_100)
+                .expect("verify_url rejects invalid method"),
+            "verify_url must return false for invalid method {bad_method:?}"
+        );
+    }
+
+    assert!(
+        signer
+            .sign_url(
+                "ftp://cdn.example.com/assets/logo.png",
+                "GET",
+                3600,
+                1_700_000_000,
+            )
+            .is_err()
+    );
+    let ftp_signed = signed.replacen("https://", "ftp://", 1);
+    assert!(
+        !signer
+            .verify_url(&ftp_signed, "GET", 1_700_000_100)
+            .expect("reject non-http scheme")
+    );
 
     let s3_cfg = S3SignConfig {
         bucket: "artifacts".to_string(),
@@ -97,11 +197,9 @@ async fn test_gcs_v4_keyless_iam_signblob_fallback() {
 
 #[tokio::test]
 async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
-    use rsa::PrivateKey;
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::pkcs8::DecodePrivateKey;
-    use rsa::signature::Verifier;
-    use sha2::Sha256;
+    use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+    use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use rustls::pki_types::PrivateKeyDer;
     use vertebra_core::util::sha256_hex;
 
     let pem = concat!(
@@ -185,11 +283,18 @@ async fn gcs_v4_presign_auto_local_rsa_from_adc_service_account_zero_rtt() {
         sha256_hex(canonical_req.as_bytes())
     );
     let sig_bytes = hex::decode(sig_hex).expect("hex signature");
-    let signature = Signature::try_from(sig_bytes.as_slice()).expect("rsa signature");
-    let priv_key = PrivateKey::from_pkcs8_pem(pem).expect("parse rsa key");
-    let verifying_key = VerifyingKey::<Sha256>::new(priv_key.to_public_key());
+    let PrivateKeyDer::Pkcs8(der) = vertebra_core::tls::parse_pem_private_key(pem.as_bytes())
+        .expect("parse pem")
+        .expect("private key")
+    else {
+        panic!("expected pkcs8 key");
+    };
+    let priv_key = RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("parse rsa key");
+    let verifying_key =
+        ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, priv_key.public_key().as_ref())
+            .expect("verifying key");
     verifying_key
-        .verify(string_to_sign.as_bytes(), &signature)
+        .verify_sig(string_to_sign.as_bytes(), &sig_bytes)
         .expect("RSA signature must verify against public key");
 }
 
@@ -317,13 +422,15 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
     use _storage::signing::{
         SigningError, assemble_gcs_iam_v4_url, build_gcs_v4_canonical_request, sign_gcs_v4_url,
     };
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+    use aws_lc_rs::signature::{
+        KeyPair as _, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
+    };
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use hmac::{Hmac, KeyInit, Mac};
-    use rsa::PrivateKey;
-    use rsa::pkcs1v15::{SigningKey, VerifyingKey};
-    use rsa::pkcs8::DecodePrivateKey;
-    use rsa::signature::{SignatureEncoding, Signer, Verifier};
+    use rustls::pki_types::PrivateKeyDer;
     use sha2::Sha256;
 
     let pem = concat!(
@@ -390,10 +497,22 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         None,
     )
     .expect("build canonical request");
-    let rsa_priv = PrivateKey::from_pkcs8_pem(pem).expect("parse test rsa");
-    let sig_bytes = SigningKey::<Sha256>::new(rsa_priv.clone())
-        .sign(canonical.string_to_sign.as_bytes())
-        .to_bytes();
+    let PrivateKeyDer::Pkcs8(der) = vertebra_core::tls::parse_pem_private_key(pem.as_bytes())
+        .expect("parse test pem")
+        .expect("test key")
+    else {
+        panic!("expected pkcs8 key");
+    };
+    let rsa_priv = RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("parse test rsa");
+    let mut sig_bytes = vec![0u8; rsa_priv.public_modulus_len()];
+    rsa_priv
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            canonical.string_to_sign.as_bytes(),
+            &mut sig_bytes,
+        )
+        .expect("sign test rsa");
     let iam_assembled_url = assemble_gcs_iam_v4_url(&canonical, &hex::encode_upper(&sig_bytes))
         .expect("assemble IAM URL");
     assert_eq!(local_gcs_url, iam_assembled_url);
@@ -542,14 +661,13 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         .and_then(|s| s.strip_suffix('"'))
         .expect("OCI signature field");
     let oci_sig_bytes = BASE64_STANDARD.decode(sig_part).expect("decode OCI sig");
-    let oci_rsa_sig =
-        rsa::pkcs1v15::Signature::try_from(oci_sig_bytes.as_slice()).expect("rsa sig");
     let expected_oci_signing_str = format!(
         "(request-target): get /n/ns1/b/bkt/o/k%2F1.bin\ndate: {}\nhost: objectstorage.us-ashburn-1.oraclecloud.com",
         oci_hdrs.date
     );
-    VerifyingKey::<Sha256>::new(rsa_priv.to_public_key())
-        .verify(expected_oci_signing_str.as_bytes(), &oci_rsa_sig)
+    ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, rsa_priv.public_key().as_ref())
+        .expect("verifying key")
+        .verify_sig(expected_oci_signing_str.as_bytes(), &oci_sig_bytes)
         .expect("OCI RSA signature must verify");
 
     let bad_oci_creds = OciCavageCredentials {
@@ -619,11 +737,9 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
     use _storage::signing::{
         GcsSignConfig, build_gcs_v4_canonical_request, sign_gcs_v4_iam_url, sign_gcs_v4_url,
     };
-    use rsa::PrivateKey;
-    use rsa::pkcs1v15::{Signature, VerifyingKey};
-    use rsa::pkcs8::DecodePrivateKey;
-    use rsa::signature::Verifier;
-    use sha2::Sha256;
+    use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+    use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use rustls::pki_types::PrivateKeyDer;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -693,10 +809,16 @@ async fn test_gcs_v4_custom_endpoint_and_iam_signblob_quota_project() {
     );
     let (_, sig_hex) = signed.split_once("&X-Goog-Signature=").expect("sig");
     let sig_bytes = hex::decode(sig_hex).expect("hex");
-    let signature = Signature::try_from(sig_bytes.as_slice()).expect("rsa sig");
-    let priv_key = PrivateKey::from_pkcs8_pem(pem).expect("rsa key");
-    VerifyingKey::<Sha256>::new(priv_key.to_public_key())
-        .verify(canonical.string_to_sign.as_bytes(), &signature)
+    let PrivateKeyDer::Pkcs8(der) = vertebra_core::tls::parse_pem_private_key(pem.as_bytes())
+        .expect("parse pem")
+        .expect("rsa key")
+    else {
+        panic!("expected pkcs8 key");
+    };
+    let priv_key = RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("rsa key");
+    ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, priv_key.public_key().as_ref())
+        .expect("verifying key")
+        .verify_sig(canonical.string_to_sign.as_bytes(), &sig_bytes)
         .expect("custom endpoint RSA signature must verify");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind iam");

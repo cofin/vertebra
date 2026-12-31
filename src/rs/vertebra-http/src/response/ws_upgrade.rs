@@ -4,8 +4,8 @@ use crate::backpressure::BackpressureController;
 use crate::pubsub::is_private_topic;
 use crate::server::ServerState;
 use crate::ws_mount::{
-    WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_handshake_response,
-    client_offers_permessage_deflate, negotiate_subprotocol, run_ws_connection, validate_origin,
+    WebSocketHandshakeDecision, WsConfig, WsIncoming, WsOutgoing, build_h2_handshake_response,
+    build_handshake_response, negotiate_subprotocol, run_ws_connection, validate_origin,
 };
 use bytes::Bytes;
 use http::{StatusCode, header};
@@ -89,14 +89,15 @@ pub(super) async fn handle_ws_upgrade(
     parts: &http::request::Parts,
     on_upgrade: Option<OnUpgrade>,
     ws_mount: ResolvedWsMount<'_>,
+    is_h2_connect: bool,
     bp: Option<&Arc<BackpressureController>>,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
-    let req_path = parts.uri.path();
+    let req_path = vertebra_core::router::collapse_repeated_slashes(parts.uri.path());
     let _handshake_permit = if let Some(controller) = bp {
-        match controller.try_acquire_for_path(req_path).await {
+        match controller.try_acquire_for_path(req_path.as_ref()).await {
             Ok(permit) => Some(permit),
-            Err(reason) => return rejection_response(reason),
+            Err(reason) => return rejection_response(reason, bp),
         }
     } else {
         None
@@ -104,7 +105,7 @@ pub(super) async fn handle_ws_upgrade(
     let stream_guard = if let Some(controller) = bp {
         match controller.acquire_stream() {
             Ok(guard) => Some(guard),
-            Err(reason) => return rejection_response(reason),
+            Err(reason) => return rejection_response(reason, bp),
         }
     } else {
         None
@@ -137,20 +138,22 @@ pub(super) async fn handle_ws_upgrade(
         .map(String::as_str)
         .collect();
     let subprotocol = negotiate_subprotocol(&parts.headers, &subprotocol_refs);
-    let sec_key = match parts
-        .headers
-        .get(header::SEC_WEBSOCKET_KEY)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(key) if !key.is_empty() => key,
-        _ => return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key"),
+    let sec_key = if is_h2_connect {
+        ""
+    } else {
+        match parts
+            .headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(key) if !key.is_empty() => key,
+            _ => return error_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key"),
+        }
     };
-    let negotiate_deflate = ws_mount.config.enable_permessage_deflate
-        && client_offers_permessage_deflate(&parts.headers);
     let Some(on_upgrade) = on_upgrade else {
         return error_response(
             StatusCode::UPGRADE_REQUIRED,
-            "WebSocket upgrade requires HTTP/1.1 connection",
+            "WebSocket upgrade requires HTTP/1.1 or HTTP/2 connection",
         );
     };
 
@@ -160,7 +163,7 @@ pub(super) async fn handle_ws_upgrade(
         .and_then(|v| v.to_str().ok())
         .and_then(|raw| raw.trim().parse::<u64>().ok());
     let topic_owned = ws_mount.topic.to_owned();
-    let req_path_owned = req_path.to_owned();
+    let req_path_owned = req_path.into_owned();
     let ws_config = ws_mount.config.clone();
     let broker = Arc::clone(&state.pubsub_broker);
     let Some((replayed, mut envelope_rx)) =
@@ -184,14 +187,15 @@ pub(super) async fn handle_ws_upgrade(
         None
     };
 
-    let resp = build_handshake_response(
-        sec_key,
-        negotiate_deflate,
-        WebSocketHandshakeDecision::Accept {
-            subprotocol: subprotocol.clone(),
-            headers: Vec::new(),
-        },
-    )
+    let accept = WebSocketHandshakeDecision::Accept {
+        subprotocol: subprotocol.clone(),
+        headers: Vec::new(),
+    };
+    let resp = if is_h2_connect {
+        build_h2_handshake_response(accept)
+    } else {
+        build_handshake_response(sec_key, false, accept)
+    }
     .map(Either::Left);
 
     let registry = Arc::clone(&state.ws_registry);

@@ -171,7 +171,7 @@ def test_spanner_sync_sqlalchemy_emulator_roundtrip(
     table_name = unique_table_name("sp_sync")
     metadata, items, idx = _spanner_table(table_name)
     dsn = (
-        f"spanner+vtb://{live_spanner_service.project}/"
+        f"spanner+vertebra://{live_spanner_service.project}/"
         f"{live_spanner_service.instance_name}/{live_spanner_service.database_name}"
     )
     engine = create_engine(
@@ -231,7 +231,7 @@ async def test_spanner_async_sqlalchemy_emulator_roundtrip(
     table_name = unique_table_name("sp_async")
     metadata, items, idx = _spanner_table(table_name)
     dsn = (
-        f"spanner+vtb_async://{live_spanner_service.project}/"
+        f"spanner+vertebra_async://{live_spanner_service.project}/"
         f"{live_spanner_service.instance_name}/{live_spanner_service.database_name}"
     )
     engine = create_async_engine(
@@ -355,7 +355,7 @@ def test_bigquery_sync_sqlalchemy_emulator_roundtrip(
     """Verify SyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
     table_name = unique_table_name("bq_sync")
     metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
-    dsn = f"bigquery+vtb://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
+    dsn = f"bigquery+vertebra://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
     engine = create_engine(
         dsn,
         connect_args={"rest_endpoint": live_bigquery_service.endpoint, "autocommit": True},
@@ -384,7 +384,7 @@ async def test_bigquery_async_sqlalchemy_emulator_roundtrip(
     """Verify AsyncBigQueryDialect query, parameterized SQL, and DDL/DML against the BigQuery emulator."""
     table_name = unique_table_name("bq_async")
     metadata, items = _bigquery_table(live_bigquery_service.dataset, table_name)
-    dsn = f"bigquery+vtb_async://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
+    dsn = f"bigquery+vertebra_async://{live_bigquery_service.project}/{live_bigquery_service.dataset}"
     engine = create_async_engine(
         dsn,
         connect_args={"rest_endpoint": live_bigquery_service.endpoint, "autocommit": True},
@@ -456,7 +456,7 @@ def test_bigquery_django_backend_emulator_roundtrip(
         ({"VERTEBRA_LIVE_BIGQUERY": "1"}, None),
         (
             {"VERTEBRA_LIVE_BIGQUERY": "1", "VERTEBRA_BIGQUERY_PROJECT": "proj", "VERTEBRA_BIGQUERY_DATASET": "ds"},
-            "bigquery+vtb://proj/ds",
+            "bigquery+vertebra://proj/ds",
         ),
         (
             {
@@ -464,11 +464,11 @@ def test_bigquery_django_backend_emulator_roundtrip(
                 "VERTEBRA_BIGQUERY_PROJECT": "emu",
                 "VERTEBRA_BIGQUERY_DATASET": "d",
             },
-            "bigquery+vtb://emu/d?rest_endpoint=http%3A%2F%2Flocalhost%3A9050",
+            "bigquery+vertebra://emu/d?rest_endpoint=http%3A%2F%2Flocalhost%3A9050",
         ),
         (
             {"VERTEBRA_CONFORMANCE_BIGQUERY_DSN": "bigquery://cfg-proj/cfg-ds"},
-            "bigquery+vtb://cfg-proj/cfg-ds",
+            "bigquery+vertebra://cfg-proj/cfg-ds",
         ),
     ],
 )
@@ -489,15 +489,15 @@ def test_resolve_bigquery_live_url(env: dict[str, str], expected: str | None) ->
                 "VERTEBRA_SPANNER_INSTANCE": "inst",
                 "VERTEBRA_SPANNER_DATABASE": "db",
             },
-            "spanner+vtb://proj/inst/db",
+            "spanner+vertebra://proj/inst/db",
         ),
         (
             {"SPANNER_EMULATOR_HOST": "localhost:9010"},
-            "spanner+vtb://test-project/test-instance/test-database?endpoint=http%3A%2F%2Flocalhost%3A9010",
+            "spanner+vertebra://test-project/test-instance/test-database?endpoint=http%3A%2F%2Flocalhost%3A9010",
         ),
         (
             {"VERTEBRA_CONFORMANCE_SPANNER_DSN": "spanner://cfg-p/cfg-i/cfg-d"},
-            "spanner+vtb://cfg-p/cfg-i/cfg-d",
+            "spanner+vertebra://cfg-p/cfg-i/cfg-d",
         ),
     ],
 )
@@ -556,9 +556,9 @@ def _resolve_bigquery_live_url(environ: Mapping[str, str] | None = None) -> str 
     conformance_dsn = env.get("VERTEBRA_CONFORMANCE_BIGQUERY_DSN", "").strip()
     if conformance_dsn:
         if conformance_dsn.startswith("bigquery://"):
-            return "bigquery+vtb://" + conformance_dsn[len("bigquery://") :]
+            return "bigquery+vertebra://" + conformance_dsn[len("bigquery://") :]
         if conformance_dsn.startswith("bq://"):
-            return "bigquery+vtb://" + conformance_dsn[len("bq://") :]
+            return "bigquery+vertebra://" + conformance_dsn[len("bq://") :]
         return conformance_dsn
     emulator_host = env.get("BIGQUERY_EMULATOR_HOST", "").strip()
     if emulator_host:
@@ -570,11 +570,11 @@ def _resolve_bigquery_live_url(environ: Mapping[str, str] | None = None) -> str 
         )
         dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
         path = f"{project}/{dataset}" if dataset else project
-        return f"bigquery+vtb://{path}?rest_endpoint={quote(endpoint, safe='')}"
+        return f"bigquery+vertebra://{path}?rest_endpoint={quote(endpoint, safe='')}"
     if env.get("VERTEBRA_LIVE_BIGQUERY") == "1" and env.get("VERTEBRA_BIGQUERY_PROJECT", "").strip():
         project = env["VERTEBRA_BIGQUERY_PROJECT"].strip()
         dataset = env.get("VERTEBRA_BIGQUERY_DATASET", "").strip()
-        return f"bigquery+vtb://{project}/{dataset}" if dataset else f"bigquery+vtb://{project}"
+        return f"bigquery+vertebra://{project}/{dataset}" if dataset else f"bigquery+vertebra://{project}"
     return None
 
 
@@ -584,7 +584,7 @@ def _resolve_spanner_live_url(environ: Mapping[str, str] | None = None) -> str |
     conformance_dsn = env.get("VERTEBRA_CONFORMANCE_SPANNER_DSN", "").strip()
     if conformance_dsn:
         if conformance_dsn.startswith("spanner://"):
-            return "spanner+vtb://" + conformance_dsn[len("spanner://") :]
+            return "spanner+vertebra://" + conformance_dsn[len("spanner://") :]
         return conformance_dsn
     emulator_host = env.get("SPANNER_EMULATOR_HOST", "").strip()
     if emulator_host:
@@ -604,7 +604,7 @@ def _resolve_spanner_live_url(environ: Mapping[str, str] | None = None) -> str |
             or env.get("SPANNER_DATABASE_ID", "").strip()
             or "test-database"
         )
-        return f"spanner+vtb://{project}/{instance}/{database}?endpoint={quote(endpoint, safe='')}"
+        return f"spanner+vertebra://{project}/{instance}/{database}?endpoint={quote(endpoint, safe='')}"
     if (
         env.get("VERTEBRA_LIVE_SPANNER") == "1"
         and env.get("VERTEBRA_SPANNER_PROJECT", "").strip()
@@ -614,5 +614,5 @@ def _resolve_spanner_live_url(environ: Mapping[str, str] | None = None) -> str |
         project = env["VERTEBRA_SPANNER_PROJECT"].strip()
         instance = env["VERTEBRA_SPANNER_INSTANCE"].strip()
         database = env["VERTEBRA_SPANNER_DATABASE"].strip()
-        return f"spanner+vtb://{project}/{instance}/{database}"
+        return f"spanner+vertebra://{project}/{instance}/{database}"
     return None

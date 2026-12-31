@@ -55,6 +55,7 @@ from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
 from vertebra.framework.queues.base import TaskEnvelope
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.serializers import encode_json_bytes
 
 
 @task("vertebra_test_cross_process_sum")
@@ -2506,4 +2507,43 @@ async def test_store_queue_backend_external_dispatch_rejects_concurrent_local_cl
     finally:
         await backend_local.close()
         await backend_ext.close()
+        await driver.close()
+
+
+async def test_store_queue_backend_expire_overdue_avoids_n_plus_one_and_1000_cap(tmp_path: Path) -> None:
+    """StoreQueueBackend.expire_overdue expires >1000 overdue jobs without N+1 get_entry round-trips."""
+    db_path = tmp_path / "expire_bulk.db"
+    driver = AsyncSQLiteDriver(SQLiteConfig(database=str(db_path)))
+    store = AsyncSQLiteQueueStore(driver)
+    await store.ensure_schema()
+
+    get_entry_calls = 0
+    real_get_entry = store.get_entry
+
+    async def _counting_get_entry(job_id: str) -> Any:
+        nonlocal get_entry_calls
+        get_entry_calls += 1
+        return await real_get_entry(job_id)
+
+    cast("Any", store).get_entry = _counting_get_entry
+    backend = StoreQueueBackend(store=store)
+    try:
+        past_ms = int(time.time() * 1000) - 5_000
+        entries = [
+            QueueEntry(
+                job_id=str(uuid4()),
+                queue="bulk",
+                task_name="bulk.job",
+                payload=encode_json_bytes({"task_name": "bulk.job"}),
+                expires_at_ms=past_ms,
+            )
+            for _ in range(1050)
+        ]
+        await store.enqueue_many(entries)
+        get_entry_calls = 0
+        expired = await backend.expire_overdue(limit=None)
+        assert len(expired) == 1050
+        assert get_entry_calls == 0
+    finally:
+        await backend.close()
         await driver.close()

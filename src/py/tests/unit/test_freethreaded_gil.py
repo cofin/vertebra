@@ -471,7 +471,7 @@ def test_frozen_vertebra_py_classes_concurrent_access() -> None:
     queue = SharedQueue(queue_name, capacity=64, slot_bytes=128)
     limiter = RateLimiter(10_000, 1000.0)
     sink = LogSink("memory", 1024, "drop_newest", 50)
-    guard = JWTGuard(b"super-secret-key-for-testing", 60)
+    guard = JWTGuard(b"super-secret-key-for-testing-32b", 60)
     stmt_cache = StatementCache(64)
     shared_cache = SharedCache(cache_name, 65536, 64, 256, 0)
     barrier = threading.Barrier(8)

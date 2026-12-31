@@ -1,0 +1,9 @@
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-03-31
+reason = "Dev-only transitive dependency pillow 13.0.0 pinned by fastembed 0.10.1 in test-integrations; not shipped in wheels and ImageMath is unused."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-31
+reason = "chrono 0.4.46 unmaintained notice; required transitively by arrow-array 60.3.0 and object_store 0.14.3."

@@ -16,7 +16,7 @@ import pytest
 
 from tests._support import settle
 from tests.unit.shm_test_support import unique_shm_name
-from vertebra import InitPlugin, Vertebra
+from vertebra import Vertebra
 from vertebra._vertebra import (
     BrokerEngineRegistry,
     ConnectionFailure,
@@ -70,6 +70,7 @@ from vertebra.extensions.broker.dbrpc import (
 )
 from vertebra.extensions.broker.host import BrokerHost
 from vertebra.extensions.sqlspec.provider.rpc import BrokerRPCResponse
+from vertebra.framework.plugins import InitPlugin
 from vertebra.server.platform import ZPagesConfig, ZPagesPlugin, ZPagesRegistry
 from vertebra.telemetry.otel import DbPoolRecorder
 from vertebra.utils.concurrency import SyncPool

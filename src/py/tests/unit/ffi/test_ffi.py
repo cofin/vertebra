@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextvars
 import gc
+import importlib
 import importlib.util
 import io
 import sys
@@ -39,9 +40,13 @@ from vertebra._vertebra import (
     RouteMatchResult,
     Router,
     RsgiHttpProtocol,
-    RsgiTransport,
+    RsgiHttpReader,
+    RsgiHttpWriter,
+    RsgiSyncHttpReader,
+    RsgiSyncHttpWriter,
     TaskAwaitable,
     TaskPanicError,
+    TopicSubscription,
     WsgiEnviron,
     WsgiEnvironIterator,
     WsgiStartResponse,
@@ -59,9 +64,19 @@ from vertebra._vertebra import (
     normalize_request_path,
     prepare_request_sleep,
     set_stream_sink,
+    sse_close_topic,
+    sse_drain_detached,
+    sse_end_topic,
+    sse_hub_ready,
+    sse_open_topic,
+    sse_publish,
+    sse_push_detached,
     submit_batch_raw,
     submit_stream_frame,
+    submit_topic_subscription,
 )
+from vertebra._vertebra._testing import TestResponseSink as _ResponseSink
+from vertebra._vertebra._testing import sse_capture, sse_captured
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SQLiteConfig
 from vertebra.server.dispatch.batch import (
     BatchDispatchPlan,
@@ -73,18 +88,44 @@ from vertebra.server.loops import EventLoopPool
 
 def test_native_bridge_exports() -> None:
     exports = set(vars(_native))
+    assert "_testing" not in _native.__all__
     assert {"encode_pg_jsonb", "uuid4_u128", "uuid7_u128", "submit_batch_raw"} <= exports
     assert not exports.intersection(
         {
+            "SyntheticWebTransportPeer",
+            "SyntheticWebTransportStreamPeer",
+            "TestResponseSink",
             "decode_alloydb_metadata_response",
+            "sse_capture",
+            "sse_captured",
             "stream_file_chunks",
             "strip_pg_jsonb_header",
             "submit_results",
+            "synthetic_webtransport_pair",
             "uuid4_hex",
             "uuid4_str",
             "uuid7_str",
         }
     )
+
+
+@pytest.mark.parametrize(
+    "symbol_name",
+    [
+        "SyntheticWebTransportPeer",
+        "SyntheticWebTransportStreamPeer",
+        "TestResponseSink",
+        "sse_capture",
+        "sse_captured",
+        "synthetic_webtransport_pair",
+    ],
+)
+def test_native_testing_submodule_exports(symbol_name: str) -> None:
+    testing_module = importlib.import_module("vertebra._vertebra._testing")
+    assert testing_module is _native._testing
+    testing_exports = vars(_native._testing)
+    assert symbol_name in testing_exports
+    assert testing_exports[symbol_name].__module__ == "vertebra._vertebra._testing"
 
 
 def test_vertebra_response_construct_basic() -> None:
@@ -448,7 +489,7 @@ async def test_request_task_full_asyncio_contract() -> None:
         return b"ok"
 
     before = asyncio.all_tasks(loop)
-    with _native.TestResponseSink() as sink:
+    with _ResponseSink() as sink:
         drive_native_batch([(501, _cancel_before_wait(), 200), (502, _inspect_and_finish(), 200)], loop_obj=loop)
         await asyncio.wait_for(started.wait(), timeout=2.0)
         inspect_task = captured[1]
@@ -499,7 +540,7 @@ def test_request_task_cancelled_cycle_is_collected_by_gc() -> None:
                 await gate.wait()
                 return b"never"
 
-            with _native.TestResponseSink():
+            with _ResponseSink():
                 drive_native_batch([(901, _handler(), 200)], loop_obj=loop)
                 await asyncio.sleep(0)
                 t = task_ref_box[0]()
@@ -562,7 +603,7 @@ async def test_request_task_self_await_callback_context_and_remove_safety() -> N
         current.cancel("inline-stop")
         return b"ignored"
 
-    with _native.TestResponseSink():
+    with _ResponseSink():
         drive_native_batch([(902, _self_awaiter(), 200), (903, _callback_holder(), 200)], loop_obj=loop)
         await asyncio.wait_for(started.wait(), timeout=2.0)
         holder = captured[0]
@@ -617,9 +658,9 @@ def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
             async with asyncio.timeout(5.0):
                 observed.append(("rsgi", asyncio.current_task() is not None))
                 await asyncio.sleep(0)
-            proto.response_bytes(200, [], b"rsgi")
+            proto.write_bytes(200, [], b"rsgi")
 
-        with _native.TestResponseSink() as sink:
+        with _ResponseSink() as sink:
             drive_native_batch([(601, _native_handler(), 200)], loop_obj=loop)
             drive_asgi_batch(_asgi, [Request.from_parts("GET", "/a", b"", request_id=602)], loop_obj=loop)
             drive_rsgi_batch(_rsgi, [Request.from_parts("GET", "/r", b"", request_id=603)], loop_obj=loop)
@@ -756,7 +797,10 @@ def test_submit_stream_frame_and_batch_raw_copy_writable_buffer_before_mutation(
         WsgiEnviron,
         WsgiEnvironIterator,
         WsgiStartResponse,
-        RsgiTransport,
+        RsgiHttpReader,
+        RsgiHttpWriter,
+        RsgiSyncHttpReader,
+        RsgiSyncHttpWriter,
         ReadyAwaitable,
     ],
 )
@@ -767,12 +811,12 @@ def test_internal_native_classes_reject_direct_instantiation(native_cls: type[An
 
 
 @pytest.mark.parametrize("as_memoryview", [False, True])
-def test_rsgi_protocol_response_bytes_accepts_buffer(as_memoryview: bool) -> None:
-    """Verify RsgiHttpProtocol.response_bytes accepts bytearray and memoryview buffers."""
+def test_rsgi_protocol_write_bytes_accepts_buffer(as_memoryview: bool) -> None:
+    """Verify RsgiHttpProtocol.write_bytes accepts bytearray and memoryview buffers."""
     mutable = bytearray(b"rsgi-buffer-payload")
     body_arg: bytearray | memoryview = memoryview(mutable) if as_memoryview else mutable
     proto = RsgiHttpProtocol(body=b"", request_id=915)
-    proto.response_bytes(200, [("content-type", "text/plain")], body_arg)
+    proto.write_bytes(200, [("content-type", "text/plain")], body_arg)
     mutable[:] = b"mutated-rsgi-buffer"
     resp = proto.take_response()
     assert resp.status == 200
@@ -1000,8 +1044,6 @@ def test_grpc_timeout_seconds_rejects_malformed(value: str) -> None:
 
 def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
     """``TopicSubscription`` copies its buffers, exposes read-only fields, and rejects unknown replay modes."""
-    from vertebra._vertebra import TopicSubscription
-
     prelude = bytearray(b"data: hi\n\n")
     subscription = TopicSubscription("mcp:s1", replay="cursor", cursor="evt-3", prelude=prelude, resume_seq=4)
     prelude[:4] = b"XXXX"
@@ -1021,8 +1063,6 @@ def test_topic_subscription_is_frozen_and_exposes_fields() -> None:
 @pytest.mark.parametrize("data", [b"payload", "payload", memoryview(b"payload"), bytearray(b"payload")])
 def test_sse_publish_accepts_str_bytes_and_memoryview(data: str | bytes | bytearray | memoryview) -> None:
     """``sse_publish`` sends one flagged stream frame whose control block decodes to the call."""
-    from vertebra._vertebra import STREAM_FLAG_STREAMING, sse_capture, sse_captured, sse_hub_ready, sse_publish
-
     init_transport()
     sse_capture()
     try:
@@ -1039,15 +1079,6 @@ def test_sse_publish_accepts_str_bytes_and_memoryview(data: str | bytes | bytear
 
 def test_sse_topic_control_ops_reach_stream_sink() -> None:
     """Open, terminal publish, end, and close each submit one decodable control frame in order."""
-    from vertebra._vertebra import (
-        sse_capture,
-        sse_captured,
-        sse_close_topic,
-        sse_end_topic,
-        sse_open_topic,
-        sse_publish,
-    )
-
     init_transport()
     sse_capture()
     try:
@@ -1065,8 +1096,6 @@ def test_sse_topic_control_ops_reach_stream_sink() -> None:
 
 def test_sse_publish_rejects_bad_topics_and_embedded_frames_skip_the_slot_limit() -> None:
     """An empty topic raises ``ValueError``; an embedded publish larger than one ring slot is still delivered."""
-    from vertebra._vertebra import sse_capture, sse_captured, sse_publish
-
     init_transport()
     sse_capture()
     try:
@@ -1083,8 +1112,6 @@ def test_sse_publish_rejects_bad_topics_and_embedded_frames_skip_the_slot_limit(
 
 def test_submit_topic_subscription_sets_attach_flags_and_merges_headers() -> None:
     """The attach frame is first and final, carries the request id, and argument headers win per name."""
-    from vertebra._vertebra import TopicSubscription, sse_capture, sse_captured, submit_topic_subscription
-
     init_transport()
     sse_capture()
     try:
@@ -1105,8 +1132,6 @@ def test_submit_topic_subscription_sets_attach_flags_and_merges_headers() -> Non
 
 def test_sse_drain_detached_returns_bridge_notices() -> None:
     """Embedded detach notices drain in order and once."""
-    from vertebra._vertebra import sse_drain_detached, sse_push_detached
-
     init_transport()
     sse_drain_detached()
     sse_push_detached("a")
@@ -1117,8 +1142,6 @@ def test_sse_drain_detached_returns_bridge_notices() -> None:
 
 def test_sse_hub_ready_reflects_stream_sink_registration() -> None:
     """The hub transport is ready only while an embedded stream sink exists."""
-    from vertebra._vertebra import sse_capture, sse_hub_ready
-
     init_transport()
     sse_capture(False)
     assert sse_hub_ready() is False
@@ -1253,7 +1276,7 @@ def test_task_awaitable_future_protocol_and_direct_request_task_resume(
             fifo_events.append("after_await")
             return str(total).encode()
 
-        with _native.TestResponseSink() as sink:
+        with _ResponseSink() as sink:
             drive_native_batch([(777, _handler(), 200), (778, _gc_during_suspend_handler(), 200)], loop_obj=loop)
             gc.collect()
             assert await done_fut == 0
@@ -1336,7 +1359,7 @@ async def test_request_task_scope_reuse_isolation() -> None:
         cross_thread_peer_tasks.append(task)
         return b"ok"
 
-    with _native.TestResponseSink():
+    with _ResponseSink():
         drive_native_batch([(950, _untouched(), 200), (951, _untouched(), 200)], loop_obj=loop, is_current_loop=True)
         drive_native_batch(
             [(952, _keep_strong(), 200), (953, _keep_strong(), 200)],
@@ -1398,7 +1421,7 @@ async def test_request_task_remove_done_callback_reentrant_completion(
         await asyncio.wait_for(started.wait(), timeout=2.0)
         return captured[0], gate
 
-    with _native.TestResponseSink():
+    with _ResponseSink():
         holder, _gate = await _suspend_and_capture()
         called: list[str] = []
 

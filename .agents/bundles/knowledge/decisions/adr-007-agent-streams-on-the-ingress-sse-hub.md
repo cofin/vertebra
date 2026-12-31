@@ -17,13 +17,13 @@ sources:
   resource: repo:src/rs/vertebra-http/src/sse.rs::SseHub
   title: Rust SSE hub, topic buffers, and the applied-sequence window
 - id: hub-broker
-  resource: repo:src/py/vertebra/agent/core/sse_hub.py::HubStreamBroker
+  resource: repo:src/py/vertebra/framework/realtime/streams.py::HubStreamBroker
   title: Python broker that publishes to the hub and runs shared mode
 - id: log-entry
-  resource: repo:src/py/vertebra/agent/core/sse_hub.py::_encode_entry
+  resource: repo:src/py/vertebra/framework/realtime/streams.py::_encode_entry
   title: Shared-log entry layout
 - id: resolver
-  resource: repo:src/py/vertebra/agent/core/sse_hub.py::resolve_stream_broker
+  resource: repo:src/py/vertebra/framework/realtime/streams.py::resolve_stream_broker
   title: Broker selection order
 - id: capped-log
   resource: repo:src/py/vertebra/cache/_async.py::AsyncCacheStore.append_capped
@@ -72,8 +72,8 @@ Across ingress processes, shared mode uses the configured Redis or Valkey cache 
 - When the store fails an append, the event is applied locally with `seq=0` and the stream stays live on that process.
 
 [^rust-hub]: `src/rs/vertebra-http/src/sse.rs::SseHub` — Rust SSE hub, topic buffers, and `SEQ_WINDOW`.
-[^hub-broker]: `src/py/vertebra/agent/core/sse_hub.py::HubStreamBroker` — Python hub broker and shared mode.
-[^log-entry]: `src/py/vertebra/agent/core/sse_hub.py::_encode_entry` — Shared-log entry layout.
-[^resolver]: `src/py/vertebra/agent/core/sse_hub.py::resolve_stream_broker` — Broker selection order.
+[^hub-broker]: `src/py/vertebra/framework/realtime/streams.py::HubStreamBroker` — Python hub broker and shared mode.
+[^log-entry]: `src/py/vertebra/framework/realtime/streams.py::_encode_entry` — Shared-log entry layout.
+[^resolver]: `src/py/vertebra/framework/realtime/streams.py::resolve_stream_broker` — Broker selection order.
 [^capped-log]: `src/py/vertebra/cache/_async.py::AsyncCacheStore.append_capped` — Atomic capped log with relay publish.
 [^live-tests]: `src/py/tests/integration/agent/test_sse_hub_shared.py` — Live Redis and Valkey shared-mode tests.

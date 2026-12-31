@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "../../src/agent/index";
+import { WORKFLOW_LIVE_STATE_NAME, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "../../src/agent/index";
 import { fnv1aFieldId, fnv1aStateId, LiveStateClient, StateOpcode } from "../../src/live/index";
 import { interpolateRoutePath, type RouteDefinition, type RouteRegistry, routeUrl, wsUrl } from "../../src/router";
 
@@ -12,7 +12,7 @@ describe("WorkflowLiveSubscriber", () => {
       states.push(state.status);
     });
 
-    const sid = fnv1aStateId("WorkflowLiveState");
+    const sid = fnv1aStateId(WORKFLOW_LIVE_STATE_NAME);
     const statusFid = fnv1aFieldId("status");
 
     subscriber.applyDelta({
@@ -42,7 +42,7 @@ describe("WorkflowLiveSubscriber", () => {
 
   it("drops constructor and prototype keys from normalized workflow payloads", () => {
     const subscriber = new WorkflowLiveSubscriber("workflow:run_safe");
-    const sid = fnv1aStateId("WorkflowLiveState");
+    const sid = fnv1aStateId(WORKFLOW_LIVE_STATE_NAME);
     subscriber.applyDelta({
       opcode: StateOpcode.BatchPatch,
       stateId: sid,
@@ -57,7 +57,7 @@ describe("WorkflowLiveSubscriber", () => {
   });
 
   it("stops its listeners and leaves the shared LiveStateClient subscribed", () => {
-    const live = new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", {
+    const live = new LiveStateClient<WorkflowLiveStatePayload>(WORKFLOW_LIVE_STATE_NAME, {
       runId: "",
       workflowName: "",
       status: "pending",
@@ -75,7 +75,7 @@ describe("WorkflowLiveSubscriber", () => {
     subscriber.subscribe(listener);
     const status = (value: string, timestampNs: bigint) => ({
       opcode: StateOpcode.FieldSet,
-      stateId: fnv1aStateId("WorkflowLiveState"),
+      stateId: fnv1aStateId(WORKFLOW_LIVE_STATE_NAME),
       fieldId: fnv1aFieldId("status"),
       timestampNs,
       value,
@@ -93,7 +93,7 @@ describe("WorkflowLiveSubscriber", () => {
 
   it("normalizes Python snake-case FieldSet, FieldDelete, ObjectReplace, SyncResponse, and BatchPatch deltas", () => {
     const subscriber = new WorkflowLiveSubscriber("workflow:run_snake");
-    const sid = fnv1aStateId("WorkflowLiveState");
+    const sid = fnv1aStateId(WORKFLOW_LIVE_STATE_NAME);
 
     expect(subscriber.getState()).toEqual({
       runId: "",
@@ -253,7 +253,7 @@ describe("WorkflowLiveSubscriber", () => {
 
   it("ignores Object.prototype keys in normalizeRecordPayload when payload contains toString or constructor", () => {
     const subscriber = new WorkflowLiveSubscriber("workflow:proto_safe");
-    const sid = fnv1aStateId("WorkflowLiveState");
+    const sid = fnv1aStateId(WORKFLOW_LIVE_STATE_NAME);
 
     subscriber.applyDelta({
       opcode: StateOpcode.BatchPatch,
@@ -347,7 +347,7 @@ describe("WorkflowLiveSubscriber", () => {
       sockets[0]?.emitBinary(
         codec.encode({
           opcode: StateOpcode.FieldSet,
-          stateId: fnv1aStateId("WorkflowLiveState"),
+          stateId: fnv1aStateId(WORKFLOW_LIVE_STATE_NAME),
           fieldId: fnv1aFieldId("run_id"),
           timestampNs: 1000n,
           value: "run_a_val",
@@ -373,7 +373,7 @@ describe("WorkflowLiveSubscriber", () => {
       );
 
       // Injected LiveStateClient's existing transport survives subscriber disposal
-      const sharedLive = new LiveStateClient<WorkflowLiveStatePayload>("WorkflowLiveState", {
+      const sharedLive = new LiveStateClient<WorkflowLiveStatePayload>(WORKFLOW_LIVE_STATE_NAME, {
         runId: "",
         workflowName: "",
         status: "pending",

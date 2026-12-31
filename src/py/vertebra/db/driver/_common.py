@@ -12,12 +12,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, TypeGuar
 import msgspec
 
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotFoundError, PoolExhaustedError, hydrate_rows_vectorcall
-from vertebra.db.arrow import hydrate_rows_with_schema, table_to_rows_and_cols, write_arrow_shm
-from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, ToolPolicyError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module
-from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema, to_value_type
 from vertebra.utils.text import quote_dialect_identifier, validate_identifier
 from vertebra.utils.type_guards import is_coroutine_callable, is_msgspec_struct_type
 
@@ -180,7 +177,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
 
     def write_arrow_shm(self, table: Any) -> memoryview:
         """Serialize a PyArrow Table, RecordBatch, or row sequence into a shared-memory Arrow IPC buffer."""
-        return write_arrow_shm(table)
+        return cast("memoryview", _arrow_module().write_arrow_shm(table))
 
     def hydrate_rows(
         self,
@@ -189,7 +186,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         schema_type: type[Any] | None = None,
     ) -> list[Any]:
         """Hydrate tabular rows into dictionaries or typed `schema_type` instances."""
-        return hydrate_rows_with_schema(rows, columns, schema_type)
+        return cast("list[Any]", _arrow_module().hydrate_rows_with_schema(rows, columns, schema_type))
 
     def _no_row_error(self) -> NotFoundError:
         """Return the exception raised when a single-row read matches 0 rows."""
@@ -198,7 +195,7 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
     def _coerce_scalar(self, value: Any, value_type: type[Any] | None) -> Any:
         """Coerce a scalar result value to `value_type` when requested."""
         if value_type is not None and value is not None:
-            return to_value_type(value, value_type)
+            return _schema_module().to_value_type(value, value_type)
         return value
 
     @staticmethod
@@ -362,7 +359,10 @@ class CommonDriverMixin[ConfigT: BaseDatabaseConfig]:
         """Append an OpenTelemetry `traceparent` SQL comment when trace propagation is enabled and active."""
         if not propagate_trace:
             return sql
-        ctx = TraceContext.current()
+        otel_mod = sys.modules.get("vertebra.telemetry.otel")
+        if otel_mod is None:
+            return sql
+        ctx = otel_mod.TraceContext.current()
         if ctx is None:
             return sql
         return f"{sql} /*traceparent='{ctx.format()}'*/"
@@ -452,7 +452,7 @@ def can_fetch_structs_schema(schema_type: object) -> TypeGuard[type[msgspec.Stru
     return (
         is_msgspec_struct_type(schema_type)
         and not schema_type.__struct_config__.forbid_unknown_fields
-        and can_vectorcall_hydrate_schema(schema_type)
+        and _schema_module().can_vectorcall_hydrate_schema(schema_type)
     )
 
 
@@ -467,7 +467,7 @@ def prepare_tabular_insert(
     if columns is not None:
         for col in columns:
             validate_identifier(str(col), "column", allow_dots=False)
-    rows, cols = table_to_rows_and_cols(data, columns)
+    rows, cols = _arrow_module().table_to_rows_and_cols(data, columns)
     for col in cols:
         validate_identifier(str(col), "column", allow_dots=False)
     if not rows or not cols:
@@ -491,10 +491,11 @@ def hydrate_query_rows(
     col_tuple = tuple(columns)
     if schema_type is None or schema_type is dict:
         return [dict(zip(col_tuple, row, strict=False)) for row in rows]
-    if can_vectorcall_hydrate_schema(schema_type):
+    schema_mod = _schema_module()
+    if schema_mod.can_vectorcall_hydrate_schema(schema_type):
         return hydrate_rows_vectorcall(schema_type, list(rows), col_tuple)
     dicts = [dict(zip(col_tuple, row, strict=False)) for row in rows]
-    return list(to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
+    return list(schema_mod.to_schema(dicts, schema_type=schema_type, normalize_nested=normalize_nested))
 
 
 def leading_verb(sql: str) -> str:
@@ -606,6 +607,14 @@ def release_lease(broker: DriverBroker | None, lease: Any) -> None:
     if callable(release) and not is_coroutine_callable(release):
         with contextlib.suppress(RuntimeError):
             release()
+
+
+def _arrow_module() -> Any:
+    return sys.modules.get("vertebra.db.arrow") or ensure_module("vertebra.db.arrow")
+
+
+def _schema_module() -> Any:
+    return sys.modules.get("vertebra.utils.schema") or ensure_module("vertebra.utils.schema")
 
 
 def _lease_releaser(broker: DriverBroker | None, lease: Any) -> "Callable[[], None]":

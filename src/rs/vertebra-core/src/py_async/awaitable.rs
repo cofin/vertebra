@@ -144,22 +144,16 @@ impl AwaitableCore {
         ctx: Option<Py<PyAny>>,
     ) -> PyResult<()> {
         let lp = self.loop_obj.bind(py);
-        let same_thread = std::thread::current().id() == self.loop_thread;
-        let method = if same_thread {
+        let method = if std::thread::current().id() == self.loop_thread {
             intern!(py, "call_soon")
         } else {
             intern!(py, "call_soon_threadsafe")
         };
         match ctx {
-            Some(ctx) if same_thread => {
+            Some(ctx) => {
                 let kw = PyDict::new(py);
                 kw.set_item(intern!(py, "context"), ctx)?;
                 lp.call_method(method, (cb, arg), Some(&kw))?;
-            }
-            Some(ctx) => {
-                // `call_soon_threadsafe` does not accept `context=`; bind `ctx.run`.
-                let run_fn = ctx.bind(py).getattr(intern!(py, "run"))?;
-                lp.call_method1(method, (run_fn, cb, arg))?;
             }
             None => {
                 lp.call_method1(method, (cb, arg))?;
@@ -288,6 +282,25 @@ impl AwaitableCore {
             None => {
                 drop(st);
                 Err(make_invalid_state_error(py, "Result is not set."))
+            }
+        }
+    }
+
+    fn result_err(&self, py: Python<'_>) -> Option<PyErr> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.outcome {
+            Some(AwaitableOutcome::Done(_)) => None,
+            Some(AwaitableOutcome::Failed(ref exc)) => {
+                Some(PyErr::from_value(exc.clone_ref(py).into_bound(py)))
+            }
+            Some(AwaitableOutcome::Cancelled(ref msg)) => {
+                let cloned = msg.as_ref().map(|m| m.clone_ref(py));
+                drop(st);
+                Some(make_cancelled_error(py, cloned.as_ref()))
+            }
+            None => {
+                drop(st);
+                Some(make_invalid_state_error(py, "Result is not set."))
             }
         }
     }
@@ -595,6 +608,13 @@ impl TaskAwaitable {
         TaskHandle {
             core: Arc::clone(&self.core),
         }
+    }
+
+    /// Return `Some(PyErr)` when this awaitable failed, was cancelled, or is pending,
+    /// without cloning a successful result value.
+    #[inline]
+    pub fn result_err(&self, py: Python<'_>) -> Option<PyErr> {
+        self.core.result_err(py)
     }
 }
 

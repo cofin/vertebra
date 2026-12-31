@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import dataclasses
 import inspect
+import itertools
 import logging
-from collections.abc import AsyncIterable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
+import secrets
+from collections.abc import AsyncIterable, Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import msgspec
@@ -49,12 +51,16 @@ from vertebra.server.responses.media import (
 from vertebra.server.routing.direct import serialize_fastpath_special_result
 
 if TYPE_CHECKING:
+    import contextvars
+
     from vertebra._vertebra import Request
     from vertebra.framework.exceptions import AsyncErrorStub
     from vertebra.storage.streaming import StreamingStorageResponse
 
 __all__ = ("PendingStream", "submit_stream_frame")
 _STREAM_SENTINEL_HEADER: Final[bytes] = b"x-vertebra-stream-sentinel"
+_SENTINEL_NONCE: Final[str] = secrets.token_urlsafe(12)
+_SENTINEL_COUNTER: Final = itertools.count(1)
 log = logging.getLogger(__name__)
 
 
@@ -68,26 +74,61 @@ class PendingStream:
     asynchronous generator and finalize recorded direct ``before_send`` hooks exactly once.
     """
 
-    __slots__ = ("_entries", "_hook_contexts", "background_tasks")
+    __slots__ = ("_background_tasks", "_entries", "_hook_contexts", "_token")
 
     def __init__(self) -> None:
-        self._entries: list[tuple[Response, Any, int]] | None = None
-        self._hook_contexts: dict[int, list[tuple[ExceptionDispatchContext, Any]]] | None = None
-        self.background_tasks: list[Any] = []
+        self._entries: list[tuple[Response, Any, int, bytes]] | None = None
+        self._hook_contexts: dict[bytes, list[tuple[ExceptionDispatchContext, Any]]] | None = None
+        self._background_tasks: list[Any] | None = None
+        self._token: contextvars.Token[PendingStream | None] | None = None
+
+    @property
+    def background_tasks(self) -> list[Any]:
+        """Return the lazily allocated list of deferred background tasks."""
+        tasks = self._background_tasks
+        if tasks is None:
+            tasks = []
+            self._background_tasks = tasks
+        return tasks
+
+    @property
+    def has_background_tasks(self) -> bool:
+        """Return True when one or more background tasks have been queued."""
+        return bool(self._background_tasks)
+
+    def clear_background_tasks(self) -> None:
+        """Clear queued background tasks without allocating a list when none exist."""
+        if self._background_tasks is not None:
+            self._background_tasks.clear()
 
     @classmethod
     def current(cls) -> "PendingStream | None":
         """Return the active ``PendingStream`` in the current context, or ``None``."""
         return PENDING_STREAM.get()
 
-    @contextlib.contextmanager
-    def activate(self) -> Generator["PendingStream"]:
-        """Bind this ``PendingStream`` as the active contextvar owner for the enclosed block."""
-        token = PENDING_STREAM.set(self)
-        try:
-            yield self
-        finally:
+    def __enter__(self) -> "PendingStream":
+        """Bind this ``PendingStream`` as the active contextvar owner.
+
+        Raises:
+            RuntimeError: If this ``PendingStream`` is already active in an enclosing context.
+        """
+        if self._token is not None:
+            msg = "PendingStream is already active"
+            raise RuntimeError(msg)
+        self._token = PENDING_STREAM.set(self)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Restore the previous ``PendingStream`` contextvar owner."""
+        _ = (exc_type, exc, tb)
+        token = self._token
+        if token is not None:
+            self._token = None
             PENDING_STREAM.reset(token)
+
+    def activate(self) -> "PendingStream":
+        """Return this ``PendingStream`` as a direct context manager binding the active contextvar."""
+        return self
 
     def checkpoint(self) -> int:
         """Return the current entry depth so a nested layer can scope matching and abandonment."""
@@ -99,8 +140,9 @@ class PendingStream:
 
     def mark(self, raw: Any, response: Response, *, status_code: int | None = None) -> Response:
         """Stamp ``response`` with this entry's sentinel marker, record ``raw``, and return ``response``."""
-        self._stamp_marker(response, response)
-        entry = (response, raw, response.status if status_code is None else status_code)
+        marker = self._next_marker()
+        self._stamp_marker(response, marker)
+        entry = (response, raw, response.status if status_code is None else status_code, marker)
         if self._entries is None:
             self._entries = [entry]
         else:
@@ -143,25 +185,26 @@ class PendingStream:
         entries = self._entries
         if entries is None or len(entries) <= since:
             return
-        self._stamp_marker(response, entries[-1][0])
+        self._stamp_marker(response, entries[-1][3])
 
     def matches(self, response: Any, *, since: int = 0) -> bool:
         """Return True when ``response`` continues the latest pending stream registered at or after ``since``."""
         entries = self._entries
         if entries is None or len(entries) <= since:
             return False
-        return self._is_continuation(response, entries[-1][0])
+        sentinel_resp, _raw, _status, marker = entries[-1]
+        return self._is_continuation(response, sentinel_resp, marker)
 
     def record_hook_context(self, ctx: ExceptionDispatchContext, request: Any, *, since: int = 0) -> None:
         """Associate ``(ctx, request)`` whose direct header hooks ran with the latest pending sentinel."""
         entries = self._entries
         if not ctx.before_send or entries is None or len(entries) <= since:
             return
-        sentinel_resp = entries[-1][0]
+        marker = entries[-1][3]
         if self._hook_contexts is None:
-            self._hook_contexts = {id(sentinel_resp): [(ctx, request)]}
+            self._hook_contexts = {marker: [(ctx, request)]}
         else:
-            self._hook_contexts.setdefault(id(sentinel_resp), []).append((ctx, request))
+            self._hook_contexts.setdefault(marker, []).append((ctx, request))
 
     async def claim_for_dispatch(
         self,
@@ -171,12 +214,15 @@ class PendingStream:
     ) -> tuple[Any, list[tuple[ExceptionDispatchContext, Any]]] | None:
         """Claim a matching pending stream for direct dispatch, closing any earlier unused streams."""
         entries = self._entries
-        if entries is None or len(entries) <= since or not self._is_continuation(response, entries[-1][0]):
+        if entries is None or len(entries) <= since:
             return None
-        sentinel_resp, special_raw, _status = entries.pop()
+        sentinel_resp, _raw, _status, marker = entries[-1]
+        if not self._is_continuation(response, sentinel_resp, marker):
+            return None
+        _sentinel_resp, special_raw, _status, marker = entries.pop()
         if len(entries) > since:
             await self.abandon(since=since, status_code=response.status)
-        hook_entries = self._hook_contexts.pop(id(sentinel_resp), []) if self._hook_contexts is not None else []
+        hook_entries = self._hook_contexts.pop(marker, []) if self._hook_contexts is not None else []
         merged = merge_special_response_headers(
             special_raw,
             status_code=response.status,
@@ -226,22 +272,22 @@ class PendingStream:
             await self.abandon(since=since, status_code=status_code)
         return self.strip_marker(response)
 
-    async def close_streams(self, *, since: int = 0) -> list[Response]:
-        """Close all pending stream iterables at or after ``since`` and return their sentinels."""
+    async def close_streams(self, *, since: int = 0) -> list[bytes]:
+        """Close all pending stream iterables at or after ``since`` and return their sentinel markers."""
         entries = self._entries
         if entries is None or len(entries) <= since:
             return []
         abandoned = entries[since:]
         del entries[since:]
-        sentinels: list[Response] = []
-        for sentinel_resp, special_raw, _status in abandoned:
+        markers: list[bytes] = []
+        for _sentinel_resp, special_raw, _status, marker in abandoned:
             await self._close_stream(special_raw)
-            sentinels.append(sentinel_resp)
-        return sentinels
+            markers.append(marker)
+        return markers
 
     async def finalize_hooks(
         self,
-        sentinels: Sequence[Response],
+        sentinels: Sequence[bytes],
         status_code: int,
         *,
         already_finalized_ctx: ExceptionDispatchContext | None = None,
@@ -252,8 +298,8 @@ class PendingStream:
         if hook_contexts is None:
             return
         already_hooks = set(already_finalized_ctx.before_send) if already_finalized_ctx is not None else set()
-        for sentinel_resp in sentinels:
-            entries = hook_contexts.pop(id(sentinel_resp), [])
+        for marker in sentinels:
+            entries = hook_contexts.pop(marker, [])
             for hook_ctx, hook_req in entries:
                 if already_finalized_req is not None and hook_req is already_finalized_req and already_hooks:
                     remaining_hooks = tuple(h for h in hook_ctx.before_send if h not in already_hooks)
@@ -316,26 +362,24 @@ class PendingStream:
         return ExceptionDispatchContext(before_send=bound_hooks), hook_entries[-1][1]
 
     @staticmethod
-    def _marker_value(sentinel_resp: Response) -> bytes:
-        return f"{id(sentinel_resp):x}".encode("ascii")
+    def _next_marker() -> bytes:
+        return f"{_SENTINEL_NONCE}-{next(_SENTINEL_COUNTER)}".encode("ascii")
 
-    @classmethod
-    def _stamp_marker(cls, response: Response, sentinel_resp: Response) -> None:
-        marker = cls._marker_value(sentinel_resp)
+    @staticmethod
+    def _stamp_marker(response: Response, marker: bytes) -> None:
         for name, val in response.headers:
             if name.lower() == _STREAM_SENTINEL_HEADER and val == marker:
                 return
         response.append_header(_STREAM_SENTINEL_HEADER.decode("ascii"), marker.decode("ascii"))
 
-    @classmethod
-    def _is_continuation(cls, response: Any, sentinel_resp: Response) -> bool:
+    @staticmethod
+    def _is_continuation(response: Any, sentinel_resp: Response, marker: bytes) -> bool:
         if response is sentinel_resp:
             return True
         if not isinstance(response, Response) or len(response.body) != 0:
             return False
         if response.status != sentinel_resp.status and not (200 <= response.status < 300 and response.status != 204):
             return False
-        marker = cls._marker_value(sentinel_resp)
         return any(name.lower() == _STREAM_SENTINEL_HEADER and value == marker for name, value in response.headers)
 
     @staticmethod

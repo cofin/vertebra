@@ -199,14 +199,16 @@ def _make_sync_sqlite_config(
 def test_alchemy_config_url_normalization_routing_and_broker_guard() -> None:
     """Verify shorthand URL normalization, RoutingConfig normalization, and multi-URL broker guard."""
     async_cfg = AsyncAlchemyConfig(connection_string="sqlite:///:memory:")
-    assert async_cfg.connection_string == "sqlite+vtb_async:///:memory:"
+    assert async_cfg.connection_string == "sqlite+vertebra_async:///:memory:"
 
     sync_cfg = SyncAlchemyConfig(connection_string="sqlite:///:memory:")
-    assert sync_cfg.connection_string == "sqlite+vtb:///:memory:"
-    assert normalize_alchemy_url("sqlite+vtb:///:memory:", is_async=False) == "sqlite+vtb:///:memory:"
-    assert normalize_alchemy_url("sqlite+vtb_async:///:memory:", is_async=True) == "sqlite+vtb_async:///:memory:"
+    assert sync_cfg.connection_string == "sqlite+vertebra:///:memory:"
+    assert normalize_alchemy_url("sqlite+vertebra:///:memory:", is_async=False) == "sqlite+vertebra:///:memory:"
+    assert (
+        normalize_alchemy_url("sqlite+vertebra_async:///:memory:", is_async=True) == "sqlite+vertebra_async:///:memory:"
+    )
 
-    already_normalized_routing = RoutingConfig(engines={"default": ["sqlite+vtb:///:memory:"]})
+    already_normalized_routing = RoutingConfig(engines={"default": ["sqlite+vertebra:///:memory:"]})
     routed_unchanged = SyncAlchemyConfig(routing_config=already_normalized_routing)
     assert routed_unchanged.routing_config is already_normalized_routing
 
@@ -218,10 +220,10 @@ def test_alchemy_config_url_normalization_routing_and_broker_guard() -> None:
     )
     routed_async = AsyncAlchemyConfig(routing_config=routing)
     assert routed_async.routing_config is not None
-    assert routed_async.routing_config.engines["default"] == ["postgresql+vtb_async://primary/app"]
+    assert routed_async.routing_config.engines["default"] == ["postgresql+vertebra_async://primary/app"]
     assert routed_async.routing_config.engines["read"] == [
-        "postgresql+vtb_async://replica-1/app",
-        "postgresql+vtb_async://replica-2/app",
+        "postgresql+vertebra_async://replica-1/app",
+        "postgresql+vertebra_async://replica-2/app",
     ]
     assert routing.engines["default"] == ["postgresql://primary/app"]
 
@@ -243,7 +245,7 @@ def test_alchemy_config_url_normalization_routing_and_broker_guard() -> None:
 
 def test_plugin_protocols_multi_config_validation_and_base_adaptation() -> None:
     """Verify AlchemyPlugin satisfies all three protocols, validates uniqueness, and adapts base configs."""
-    base_async = SQLAlchemyAsyncConfig(connection_string="sqlite+vtb_async:///:memory:")
+    base_async = SQLAlchemyAsyncConfig(connection_string="sqlite+vertebra_async:///:memory:")
     plugin = AlchemyPlugin(config=base_async)
     assert isinstance(plugin, InitPluginProtocol)
     assert isinstance(plugin, CLIPluginProtocol)
@@ -251,7 +253,7 @@ def test_plugin_protocols_multi_config_validation_and_base_adaptation() -> None:
     assert len(plugin.config) == 1
     assert isinstance(plugin.config[0], AsyncAlchemyConfig)
 
-    base_sync = SQLAlchemySyncConfig(connection_string="sqlite+vtb:///:memory:")
+    base_sync = SQLAlchemySyncConfig(connection_string="sqlite+vertebra:///:memory:")
     sync_plugin = AlchemyPlugin(config=base_sync)
     assert isinstance(sync_plugin.config[0], SyncAlchemyConfig)
 
@@ -834,16 +836,16 @@ def test_plugin_factory_vertebra_host_env_pyproject_and_zero_copy_cursor_paginat
     sync_cfg = create_sync_alchemy_config("sqlite:///:memory:", framework="vertebra")
     assert isinstance(async_cfg, AsyncAlchemyConfig)
     assert isinstance(sync_cfg, SyncAlchemyConfig)
-    assert async_cfg.connection_string == "sqlite+vtb_async:///:memory:"
-    assert sync_cfg.connection_string == "sqlite+vtb:///:memory:"
+    assert async_cfg.connection_string == "sqlite+vertebra_async:///:memory:"
+    assert sync_cfg.connection_string == "sqlite+vertebra:///:memory:"
 
     monkeypatch.setenv("ADVANCED_ALCHEMY_CONNECTION_STRING", "sqlite:///:memory:")
     env_async = create_async_alchemy_config(framework="vertebra")
     env_sync = create_sync_alchemy_config(framework="vertebra")
     assert isinstance(env_async, AsyncAlchemyConfig)
     assert isinstance(env_sync, SyncAlchemyConfig)
-    assert env_async.connection_string == "sqlite+vtb_async:///:memory:"
-    assert env_sync.connection_string == "sqlite+vtb:///:memory:"
+    assert env_async.connection_string == "sqlite+vertebra_async:///:memory:"
+    assert env_sync.connection_string == "sqlite+vertebra:///:memory:"
 
     monkeypatch.delenv("ADVANCED_ALCHEMY_CONNECTION_STRING", raising=False)
     pyproject = tmp_path / "pyproject.toml"
@@ -854,7 +856,7 @@ def test_plugin_factory_vertebra_host_env_pyproject_and_zero_copy_cursor_paginat
     monkeypatch.chdir(tmp_path)
     toml_async = create_async_alchemy_config(framework="vertebra")
     assert isinstance(toml_async, AsyncAlchemyConfig)
-    assert toml_async.connection_string == "sqlite+vtb_async:///:memory:"
+    assert toml_async.connection_string == "sqlite+vertebra_async:///:memory:"
 
     rows = [
         _Author(id=1, name="Ada", country="UK"),

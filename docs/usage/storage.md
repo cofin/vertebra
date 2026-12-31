@@ -71,7 +71,7 @@ Pass a URI or config object as the constructor's first positional argument. Empt
 | HTTP / WebDAV | `HTTPConfig(url="https://objects.example.com")` | `https://objects.example.com` |
 | Ephemeral tests | `MemoryConfig(namespace="tests")` | `memory://tests` |
 
-Import configs from `vertebra.storage`; `from_config` accepts the same config types. Each memory store owns private storage—two stores created from the same memory URI or config do not share data unless one was derived from the other via `to_async()` or `to_sync()`.
+Import configs from `vertebra.storage`; `from_config` accepts the same config types. Each memory store owns private storage: two stores created from the same memory URI or config do not share data unless one was derived from the other via `to_async()` or `to_sync()`.
 
 See [authentication and signing](storage-auth-and-signing.md) for provider credentials, and [RLS, CDC & Arrow Analytics](analytics-and-cdc.md) for rotating GCS bearer tokens in DuckDB httpfs queries.
 
@@ -308,7 +308,8 @@ Threads within one process can safely share a single store.
 On a `Vertebra` application, attach `StoragePlugin` to register named sync and async object stores in `AsyncStorageRegistry`, `SyncStorageRegistry`, and DI:
 
 ```python
-from vertebra import NamedDependency, TypeDependency, Vertebra, post
+from vertebra import NamedDependency, Vertebra, post
+from vertebra.di import TypeDependency
 from vertebra.framework.storage import AsyncStorageRegistry, StoragePlugin
 from vertebra.storage import AsyncObjectStore, MemoryConfig
 
@@ -394,7 +395,7 @@ Valid byte ranges return HTTP 206, missing Range headers return 200, and malform
 
 ## Framework storage contracts
 
-- **SQLSpec**: `ObjectStoreBackend` implements SQLSpec's storage protocol with sync and async methods, streaming helpers, and lazy Arrow pattern reads.
+- **SQLSpec**: `SQLSpecObjectStoreBackend` implements SQLSpec's storage protocol with sync and async methods, streaming helpers, and lazy Arrow pattern reads.
 - **Advanced Alchemy**: `register_storage_backend` registers a backend in Advanced Alchemy's storage registry.
 - **Django**: `DjangoStorage` subclasses Django's Storage, supports migrations, returns seekable synchronous File handles, and supports async save and open. Calling `path()` on remote backends or reading unsupported timestamps raises `NotImplementedError`.
 

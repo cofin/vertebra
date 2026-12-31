@@ -1182,6 +1182,7 @@ class OAuthClient[T]:
                 jwks_uri=jwks,
                 algorithms=validated_algs,
                 subject_required=False,
+                require_exp=False,
                 leeway_seconds=skew,
             )
             try:
@@ -1464,9 +1465,10 @@ class OAuthClient[T]:
         jwks_uri: str,
         algorithms: tuple[str, ...],
         subject_required: bool = True,
+        require_exp: bool = True,
         leeway_seconds: int = 0,
     ) -> JWKSVerifier:
-        key = (issuer, audiences, jwks_uri, algorithms, subject_required, leeway_seconds)
+        key = (issuer, audiences, jwks_uri, algorithms, subject_required, require_exp, leeway_seconds)
         loop_state = await self._loops.get()
         verifier = loop_state.verifiers.get(key)
         if verifier is None:
@@ -1477,6 +1479,7 @@ class OAuthClient[T]:
                     audience=audiences,
                     algorithms=algorithms,
                     subject_required=subject_required,
+                    require_exp=require_exp,
                     leeway_seconds=float(leeway_seconds),
                 ),
                 async_client=self._client(),
@@ -1786,7 +1789,7 @@ class _LoopState:
 
     def __init__(self) -> None:
         self.flights: dict[str, asyncio.Event] = {}
-        self.verifiers: dict[tuple[str, tuple[str, ...], str, tuple[str, ...], bool, int], JWKSVerifier] = {}
+        self.verifiers: dict[tuple[str, tuple[str, ...], str, tuple[str, ...], bool, bool, int], JWKSVerifier] = {}
 
 
 def _split_uri(uri: str) -> "SplitResult":
@@ -1929,6 +1932,7 @@ def _build_apple_jwks_config(
         audience=allowed_audiences,
         algorithms=validated_algs,
         leeway_seconds=float(skew),
+        require_exp=False,
         subject_required=False,
     )
 

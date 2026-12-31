@@ -13,7 +13,6 @@ import pytest
 from vertebra.framework.realtime.auth import (
     LIVE_STATE_PROTOCOL,
     LiveStateTicketMount,
-    MemoryRealtimeTicketStore,
     RealtimeSession,
     WebViewOriginPolicy,
 )
@@ -734,7 +733,7 @@ async def test_livestate_ticket_mount_native_origin_and_security_epoch_close_cod
     mount = LiveStateTicketMount(
         audience="app",
         origins=WebViewOriginPolicy(allowed_native_origins=("myapp://app",)),
-        store=MemoryRealtimeTicketStore(),
+        store=MemoryWebSocketConnectTokenStore(),
         authenticate=authenticate,
         socket_authenticate=authenticate,
         resolve_room=resolve,
@@ -764,7 +763,7 @@ async def test_livestate_ticket_mount_native_origin_and_security_epoch_close_cod
         "root_path": "/live",
         "client": ("127.0.0.1", 9000),
         "headers": [(b"origin", b"myapp://app")],
-        "subprotocols": [LIVE_STATE_PROTOCOL, f"vertebra.ticket.{ticket}"],
+        "subprotocols": [LIVE_STATE_PROTOCOL, ticket],
     }
     incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
     await run_asgi_websocket(mount, scope, incoming=incoming, outgoing=outgoing, handshake_future=handshake)
@@ -810,7 +809,7 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
     epoch_error = False
     session_epoch: int | None = None
     room = LiveStateRoom("team:notes", _SampleState())
-    ticket_store = MemoryRealtimeTicketStore()
+    ticket_store = MemoryWebSocketConnectTokenStore()
 
     async def authenticate(headers: Mapping[str, str]) -> RealtimeSession | None:
         if headers.get("authorization") != "Bearer verified":
@@ -854,7 +853,7 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
         )
         assert missing_epoch_resp.status_code == 401
         assert missing_epoch_resp.headers.get("www-authenticate") == "Bearer"
-        assert len(ticket_store._tickets._entries) == 0
+        assert len(ticket_store._entries) == 0
 
         session_epoch = 1
         stale_epoch_resp = await http.post(
@@ -864,7 +863,7 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
         )
         assert stale_epoch_resp.status_code == 401
         assert stale_epoch_resp.headers.get("www-authenticate") == "Bearer"
-        assert len(ticket_store._tickets._entries) == 0
+        assert len(ticket_store._entries) == 0
 
         session_epoch = 2
         epoch_error = True
@@ -874,7 +873,7 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
             json={"topic": "notes"},
         )
         assert outage_resp.status_code == 503
-        assert len(ticket_store._tickets._entries) == 0
+        assert len(ticket_store._entries) == 0
 
         epoch_error = False
         valid_resp = await http.post(
@@ -884,7 +883,7 @@ async def test_livestate_ticket_post_and_socket_fail_closed_on_missing_stale_or_
         )
         assert valid_resp.status_code == 200
         assert "ticket" in valid_resp.json()
-        assert len(ticket_store._tickets._entries) == 1
+        assert len(ticket_store._entries) == 1
 
     session_epoch = None
     sent_events: list[MutableMapping[str, Any]] = []
@@ -967,6 +966,18 @@ async def test_livestate_asgi_two_viewers_projected_pubsub_no_double_projection_
         projection_calls.append((subject, frame.field_id))
         if principal is not None and "admin" in principal.roles:
             return frame
+        if frame.opcode == StateOpcode.BATCH_PATCH and isinstance(frame.value, dict):
+            projected_patch = {
+                k: (f"masked[{v}]" if k == "title" else v) for k, v in frame.value.items() if k != "secret"
+            }
+            if not projected_patch:
+                return None
+            return StateDeltaFrame(
+                opcode=StateOpcode.BATCH_PATCH,
+                state_id=frame.state_id,
+                timestamp_ns=frame.timestamp_ns,
+                value=projected_patch,
+            )
         if frame.field_id == secret_fid:
             return None
         if frame.field_id == title_fid:
@@ -1088,18 +1099,18 @@ async def test_livestate_asgi_two_viewers_projected_pubsub_no_double_projection_
     await admin_in.put({"type": "websocket.receive", "bytes": action_bytes})
 
     admin_action_frames = [
-        StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"]) for _ in range(3)
+        StateDeltaFrame.decode((await asyncio.wait_for(admin_out.get(), timeout=2.0))["bytes"]) for _ in range(2)
     ]
     guest_action_frame = StateDeltaFrame.decode((await asyncio.wait_for(guest_out.get(), timeout=2.0))["bytes"])
-    assert guest_action_frame.opcode == StateOpcode.FIELD_SET
-    assert guest_action_frame.field_id == title_fid
-    assert guest_action_frame.value == "masked[GoLive]"
+    assert guest_action_frame.opcode == StateOpcode.BATCH_PATCH
+    assert guest_action_frame.value == {"title": "masked[GoLive]"}
 
     action_results = [f for f in admin_action_frames if f.opcode == StateOpcode.ACTION_RESULT]
-    action_deltas = {f.field_id: f.value for f in admin_action_frames if f.opcode == StateOpcode.FIELD_SET}
+    batch_patches = [f for f in admin_action_frames if f.opcode == StateOpcode.BATCH_PATCH]
     assert len(action_results) == 1
     assert action_results[0].value == "ok:GoLive"
-    assert action_deltas == {title_fid: "GoLive", secret_fid: "vault-v2"}
+    assert len(batch_patches) == 1
+    assert batch_patches[0].value == {"title": "GoLive", "secret": "vault-v2"}
     await asyncio.sleep(0.02)
     assert admin_out.empty()
     assert guest_out.empty()

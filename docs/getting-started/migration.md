@@ -1,6 +1,6 @@
-# Migration Guide (0.6 to 0.10)
+# Migration guide (0.6 to 0.14)
 
-This guide covers the breaking changes between Vertebra `0.6` and `0.10`, organized by release window, with before-and-after code examples and a verification checklist. For `0.13` breaking changes (including moving DI to `vertebra.di` and requiring explicit `sync_to_thread` on non-class synchronous providers), see the [Changelog](../changelog/index.md#0130).
+This guide covers breaking changes from Vertebra `0.6` through `0.14`, with before-and-after updates and a verification checklist. For release-by-release details, see the [Changelog](../changelog/index.md).
 
 ## Upgrading from 0.6 to 0.8
 
@@ -40,14 +40,13 @@ This guide covers the breaking changes between Vertebra `0.6` and `0.10`, organi
         FromHeader,
         FromPath,
         FromQuery,
-        HeaderParameter,
-        JSONBody,
+        Request,
         State,
         Vertebra,
         get,
         post,
     )
-    from vertebra._vertebra import Request
+    from vertebra.framework.params import HeaderParameter, JSONBody
 
 
     class CreateItem(msgspec.Struct):
@@ -120,11 +119,11 @@ Additional application and routing changes from `0.6` to `0.8`:
     from vertebra import (
         NamedDependency,
         Provider,
-        TypeDependency,
         Vertebra,
         get,
         provide,
     )
+    from vertebra.di import TypeDependency
 
 
     class Clock:
@@ -170,17 +169,13 @@ Additional application and routing changes from `0.6` to `0.8`:
 
 ## Upgrading from 0.9 to 0.10
 
-### Storage, CLI, and App Factories
+### Storage, CLI, TLS, and driver validation
 
-- **`ObjectStoreBackend` URI prefixes**: Path segments in cloud storage URIs (such as `gs://bucket/prefix`) are now applied as object key prefixes (`prefix/x.parquet`) rather than ignored. Drop the trailing path segment from the URI (`gs://bucket`) to preserve bucket-root placement.
-- **Explicit app factory calls**: `import_app()` and `vtb run` invoke zero-argument synchronous factories automatically, but factories that accept optional parameters require explicit call syntax (`vtb run pkg.app:create_app()`).
-- **Shutdown and drain timeout ordering**: `vtb run` and `run_supervisor` default `--shutdown-timeout` to `max(30000, drain_timeout + 5000)` when omitted and reject explicit `--shutdown-timeout` values lower than `--drain-timeout`.
-
-### TLS, Cryptography, and Driver Validation
-
-- **`aws-lc-rs` and P-384 ephemeral keys**: Rust TLS uses the `rustls` `aws-lc-rs` crypto provider, and `generate_ephemeral_keypair_pem()` generates ECDSA P-384 keys instead of P-256.
-- **Stricter JWKS and TLS validation**: `JWKSConfig.algorithms` prioritizes `ES384`, `ES512`, `RS384`, `RS512`, `PS384`, and `PS512` ahead of `RS256`, `ES256`, and `EdDSA` by default. `ServerConfig` and `--tls-profile` validate TLS configuration strictly at startup (for example, `strict` without both certificate and key fails instead of falling back to `compatible`). See [TLS Profile](configuration.md#tls-profile).
-- **Oracle and MSSQL config validation**: Oracle and MSSQL SQLSpec adapters reject unrecognized or unsupported pool and connection options with `ImproperConfigurationError`. `OracleConnectionParams` and `OraclePoolParams` match `OracleSyncConfig` / `OracleAsyncConfig` exactly, `MSSQLPoolParams` removes unsupported `pool_recycle`, and `SyncOracleCursor.callfunc` / `AsyncOracleCursor.callfunc` reject unknown `return_type` values with `ProgrammingError` or `TypeError`.
+- `ObjectStoreBackend` URI path segments (such as `gs://bucket/prefix`) apply as object key prefixes (`prefix/x.parquet`) rather than bucket root. Drop the trailing path segment (`gs://bucket`) to keep bucket-root placement.
+- `import_app()` and `vtb run` call zero-argument sync factories automatically; factories with optional parameters require explicit call syntax (`vtb run pkg.app:create_app()`).
+- `--shutdown-timeout` defaults to `max(30000, drain_timeout + 5000)` and rejects values lower than `--drain-timeout`.
+- Rust TLS uses `aws-lc-rs`, and `generate_ephemeral_keypair_pem()` generates ECDSA P-384 keys. `JWKSConfig.algorithms` prefers `ES384`/`ES512`/`RS384`/`RS512`/`PS384`/`PS512`, and `--tls-profile strict` fails startup without both a certificate and key.
+- Oracle and MSSQL SQLSpec configs reject unknown pool and connection keys with `ImproperConfigurationError`, `MSSQLPoolParams` drops `pool_recycle`, and Oracle `callfunc` rejects unknown `return_type` values.
 
 ### Litestar 3.0 DI, Parameters, and Guards
 
@@ -238,14 +233,16 @@ Vertebra `0.10` aligns `vertebra.framework.di` and `vertebra.framework.params` w
     import msgspec
 
     from vertebra import (
-        HeaderParameter,
-        LayerParameters,
         Provider,
-        QueryParameter,
-        RequestBody,
         Router,
         Vertebra,
         post,
+    )
+    from vertebra.framework.params import (
+        HeaderParameter,
+        LayerParameters,
+        QueryParameter,
+        RequestBody,
     )
 
 
@@ -291,7 +288,50 @@ Review these default behavior changes before deploying `0.10`:
 - **Opt-in Flask and Django fast paths**: Direct fast-path dispatch defaults to opt-in (`False` per view/route) so existing middleware and hooks run unchanged. Decorate views explicitly with `@vertebra_route` in Flask or `@vertebra_view` / `StructuredView` in Django to opt in.
 - **PostgreSQL `SyncDBAPIConnection` transaction pinning**: `SyncDBAPIConnection` pins pooled PostgreSQL sessions via `begin()` instead of silently downgrading to autocommit. Ensure transactional blocks commit or roll back explicitly.
 
-## Verification Checklist
+## Upgrading from 0.11 to 0.13
+
+- Install `vertebra-server` for the web server, `Vertebra` framework, `vtb` CLI, and agent runtimes. `vertebra-core` now contains only `msgspec`, `vertebra.di`, drivers, storage, and framework-free data extensions.
+- Companion native extensions moved from top-level `vertebra._<pkg>` into `vertebra.build._native`, `vertebra.storage._native`, and `vertebra.db.adapters.<engine>._native`.
+- Dependency injection moved from `vertebra.framework.di` to `vertebra.di`. Non-class synchronous providers require an explicit `sync_to_thread` setting, and `anyio`, `rich`, `rich-click`, and `vertebra.cli.tui` were removed.
+- Shared-memory database brokers upgraded to DBRPC v2 with no v1 fallback. Replace the broker host, workers, `_vertebra`, and all engine capsules together.
+- Single-file and Tauri sidecar builds moved to `vacpack>=0.3.0`, renaming `--wheelhouse` / `OnefileConfig.wheelhouse` to repeatable `--wheels-dir` / `wheels_dir`.
+- `@vertebra/client` removed the global `queryCache` singleton in favor of scoped `createQueryCache()` and explicit allowlisted SSR transfer (`dehydrate(cache, publicPaths)` / `hydrate(cache, payload, publicPaths)`).
+- Consolidated CLI groups removed compatibility aliases: use `vtb ai inspect|call|send|bridge|install|export|models`, `vtb doctor --app`, `vtb routes --security`, `vtb queues list --dlq`, and `vtb convert <PATH>`.
+
+## Upgrading to 0.14
+
+### API surface, CLI, and extensions
+
+| Previous | Current (`0.14`) |
+| --- | --- |
+| `from vertebra._vertebra import Request, Response` | `from vertebra import Request, Response` |
+| Broad root exports in `vertebra`, `vertebra.framework`, `vertebra.agent` | Import trimmed root symbols from owning subpackages (`vertebra.di`, `vertebra.framework.exceptions`, `vertebra.framework.params`, `vertebra.framework.middleware`, `vertebra.framework.sessions`, `vertebra.agent.*`) |
+| `vtb` console script in `vertebra-core` | `vtb` ships in `vertebra-server` (`uvx --from vertebra-server vtb --help`) |
+| `sqlite+vtb://` and `sqlite+vtb_async://` SQLAlchemy URLs | Use `+vertebra` and `+vertebra_async` dialects (`sqlite+vertebra://`, `sqlite+vertebra_async://`) |
+| `vtb sqlspec ...` | Merged into `vtb db ...` (`--backend sqlspec\|alchemy`) |
+| `ObjectStoreBackend` (SQLSpec and Advanced Alchemy) | `SQLSpecObjectStoreBackend` and `AlchemyObjectStoreBackend` |
+| `BaseAsgiVertebra*`, `StarletteVertebraConfig`, `FastAPIVertebraConfig` | `BaseAsgiConfig`, `BaseAsgiPlugin`, `StarletteConfig`, `FastAPIConfig` |
+| `Session.regenerate()` | `Session.rotate_id()` |
+| `@vertebra/client/acp` | `@vertebra/client/agent/acp` |
+
+- `vertebra` now exports 32 core symbols (adding `Request` and `Response`), `vertebra.framework` exports 35 symbols, and `vertebra.agent` trims from 296 to 42 exports (28 core exports plus 14 lazy subpackages).
+- `SQLSpecPlugin` accepts `*configs` (or a `SQLSpec` instance), `store=`, `storage_alias=`, and typed options (plus per-config `SQLSpecBindingOptions`) directly instead of relying on untyped `extension_config["vertebra"]` dicts. Replica dependency keys (`<prefix>_replica_{session,connection,pool}`) and `<prefix>_routing_session` are registered only when `has_replicas=True`, `AlchemyPlugin` and `create_*_alchemy_*` default `framework="vertebra"`, and uniquely registered non-scalar, non-`Struct` providers resolve via bare type annotations (for example `db: PostgresAsyncDriver`).
+- `SQLSpecObjectStoreBackend.delete_many_sync` and `delete_many_async` now match SQLSpec `0.78.0` `ObjectStoreBase` (`paths`, `missing_ok=True`, `batch_size=1000`, returning `None`).
+- `cache_codec` removes `pickle` support and accepts only `msgpack` and `json`, rejecting mismatched frame prefixes.
+
+### RSGI 2.0, LiveState, and security defaults
+
+- **RSGI 2.0 replaces RSGI 1.6**: Scopes report `rsgi_version = "2.0"`, remove `root_path`, report WebSocket `scheme` as `"http"` or `"https"`, and leave `authority` empty on HTTP/1.1. Lifecycle hooks `__rsgi_init__()` and `__rsgi_del__()` take no arguments. HTTP protocols expose `read()`, `reader()`, `watch()`, `write`, `write_str`, `write_bytes`, `write_file`, `write_file_range`, `writer`, and `abort()`. WebSocket `accept()` returns `(reader, writer)`, `WebsocketMessageType.close` is `0`, and `RSGIProtocolError`, `RSGIProtocolClosed`, and `RSGIReadError` subclass `RuntimeError`. Sync RSGI apps run with `--interface rsgi-sync`.
+- **LiveState updates**: Connect tickets unify on `wsct.` tokens (removing `vertebra.ticket.` and `MemoryRealtimeTicketStore` in favor of `MemoryWebSocketConnectTokenStore`). Frames carry `sequence` and `last_sequence` for replay, multi-field `drain_deltas()` batches coalesce into `StateOpcode.BATCH_PATCH` (inspect or reject `BATCH_PATCH` inside `project_delta`), heartbeats use `PING`/`PONG` instead of full snapshots, `state_id` qualifies by module and optional `state_key`, and `@vertebra/client/live` ships `defaultLiveStateCodec` built in.
+- **`HmacSigner` URL canonicalization**: `HmacSigner.sign_url` now binds the host and sorted encoded query parameters into the signature; regenerate any previously minted HMAC URLs.
+- **Stricter runtime and crypto defaults**:
+  - `CsrfConfig`, `JWTAuthGuard`, `ServerSideSessionConfig`, and `AgentCardSigner` require non-blank secrets of at least 32 bytes, and `CsrfConfig` sets a finite default TTL.
+  - JWT verification sets `require_exp=True` by default and restricts JWKS checks to asymmetric algorithms.
+  - `StdioServerConfig.inherit_env` defaults to `False`, and `StaticFilesConfig.allow_dotfiles` defaults to `False` across both the Rust static offload and the Python fallback (`.well-known` remains allowed).
+  - `TlsProfile.Strict` rejects `sslmode=require` without `ca_pem` and rejects SQL Server `trust_server_certificate=True`.
+  - HTTP/3 defaults `enable_webtransport=False`, and HTTP/2 defaults `h2_max_concurrent_streams=200`.
+
+## Post-upgrade checklist
 
 Run these checks after updating imports, DI declarations, and ingress configuration:
 

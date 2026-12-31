@@ -681,11 +681,11 @@ async fn large_body_streams_in_frames() {
     fs::write(dir.path().join("module.wasm"), &payload).unwrap();
     let mgr = manager(dir.path(), AssetDirectoryMode::Indexed);
     let asset = request(&mgr, "/module.wasm", &[], false).await.unwrap();
-    let AssetBody::File { path, start, len } = asset.response.into_body() else {
+    let AssetBody::File { file, start, len } = asset.response.into_body() else {
         panic!("expected a streamed body");
     };
     assert_eq!((start, len), (0, payload.len() as u64));
-    let mut body = stream_file(path, start, len);
+    let mut body = stream_file(file, start, len);
     let mut collected = Vec::new();
     while let Some(frame) = body.frame().await {
         let data = frame.unwrap().into_data().unwrap();
@@ -703,7 +703,8 @@ async fn stalled_stream_resumes_after_reader_returns() {
     let payload: Vec<u8> = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
     let path = dir.path().join("module.wasm");
     fs::write(&path, &payload).unwrap();
-    let mut body = stream_file(path, 0, payload.len() as u64);
+    let file = fs::File::open(&path).unwrap();
+    let mut body = stream_file(file, 0, payload.len() as u64);
     let mut collected = Vec::new();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     collected.extend_from_slice(&first);
@@ -996,10 +997,21 @@ async fn indexed_select_borrows_cow_paths_and_serves_all_response_paths() {
 
     let live_mgr = manager(dir.path(), AssetDirectoryMode::Live);
     let live_target = live_mgr
-        .select_live(small, false, true, "", true)
+        .select_live(LiveResolveRequest {
+            clean: small.to_owned(),
+            allow_spa_fallback: false,
+            confine: true,
+            allow_dotfiles: false,
+            accept_encoding: String::new(),
+            want_sidecar: true,
+            if_none_match: Vec::new(),
+            range: None,
+            head_only: false,
+            inline_limit: STREAM_THRESHOLD_BYTES,
+        })
         .await
         .expect("live target");
-    assert!(matches!(live_target.read_path, Cow::Owned(_)));
+    assert!(live_target.opened.is_some());
 
     let first = request(&mgr, &format!("/{small}"), &[], false)
         .await
@@ -1093,12 +1105,16 @@ async fn indexed_select_borrows_cow_paths_and_serves_all_response_paths() {
         Some(expected_large_len.as_str())
     );
     match streaming.response.body() {
-        AssetBody::File { path, start, len } => {
-            assert_eq!(path, &dir.path().canonicalize().unwrap().join(large));
+        AssetBody::File { file, start, len } => {
+            assert_eq!(file.metadata().unwrap().len(), large_len as u64);
             assert_eq!((*start, *len), (0, large_len as u64));
         }
         _ => panic!("expected streaming AssetBody::File"),
     }
+    assert_eq!(
+        header_text(&streaming, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+        Some("nosniff")
+    );
 
     for blocked in ["/tauri.conf.json", "/.vertebra/ownership.json"] {
         let denied = request(&mgr, blocked, &[], false)
@@ -1156,4 +1172,334 @@ async fn wasm_mime_and_precompressed_sidecars_negotiate_for_live_and_indexed_ass
     }
     assert!(is_protected_build_metadata("SUB/MANIFEST.JSON.ZST"));
     assert!(is_protected_build_metadata("nested/TAURI.CONF.JSON.BR.GZ"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_symlinks_still_blocks_protected_build_metadata_on_canonical_path() {
+    use std::os::unix::fs::symlink;
+
+    let base = tempdir().unwrap();
+    let root = base.path().join("root");
+    let outside = base.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let secret_manifest = outside.join("manifest.json");
+    let ok_file = outside.join("public.txt");
+    fs::write(&secret_manifest, br#"{"secret":true}"#).unwrap();
+    fs::write(&ok_file, b"hello").unwrap();
+
+    symlink(&secret_manifest, root.join("alias.json")).unwrap();
+    symlink(&ok_file, root.join("ok.txt")).unwrap();
+
+    let mgr = AssetManager::with_config(
+        Some(root.to_str().unwrap()),
+        None,
+        StaticAssetServeConfig {
+            directory_mode: AssetDirectoryMode::Live,
+            spa_fallback: false,
+            follow_symlinks: true,
+            ..StaticAssetServeConfig::default()
+        },
+    );
+
+    assert!(
+        mgr.serve_static_representation("/alias.json", &HeaderMap::new(), false, false, false)
+            .await
+            .is_none(),
+        "symlink targeting protected manifest.json outside root must be blocked"
+    );
+    let ok = mgr
+        .serve_static_representation("/ok.txt", &HeaderMap::new(), false, false, false)
+        .await
+        .expect("non-protected symlink target should serve when follow_symlinks=true");
+    assert_eq!(
+        header_text(&ok, header::X_CONTENT_TYPE_OPTIONS).as_deref(),
+        Some("nosniff")
+    );
+    assert_eq!(body_bytes(&ok).as_ref(), b"hello");
+}
+
+#[test]
+fn canonical_path_protected_ignores_host_ancestors_above_root_and_external_dos_or_colon_dirs() {
+    use super::index::is_canonical_path_protected;
+
+    // Inside canonical_root: host ancestors named `con`, `dir:1`, or `.vertebra` must not block files.
+    assert!(!is_canonical_path_protected(
+        Path::new("/tmp/con/root/app.js"),
+        Some(Path::new("/tmp/con/root")),
+    ));
+    assert!(!is_canonical_path_protected(
+        Path::new("/tmp/build:1/root/app.js"),
+        Some(Path::new("/tmp/build:1/root")),
+    ));
+    assert!(!is_canonical_path_protected(
+        Path::new("/tmp/.vertebra/site/app.js"),
+        Some(Path::new("/tmp/.vertebra/site")),
+    ));
+    assert!(is_canonical_path_protected(
+        Path::new("/tmp/root/.vite/manifest.json"),
+        Some(Path::new("/tmp/root")),
+    ));
+    assert!(is_canonical_path_protected(
+        Path::new("/tmp/root/con/file.txt"),
+        Some(Path::new("/tmp/root")),
+    ));
+
+    // Outside canonical_root (follow_symlinks=true): arbitrary host ancestors (`con`, `dir:1`) are allowed,
+    // while protected metadata (`.vertebra`, `.vite/manifest.json`, `manifest.json`, `tauri.conf.json`) is blocked.
+    assert!(!is_canonical_path_protected(
+        Path::new("/tmp/con/public.txt"),
+        Some(Path::new("/tmp/root")),
+    ));
+    assert!(!is_canonical_path_protected(
+        Path::new("/tmp/build:1/public.txt"),
+        Some(Path::new("/tmp/root")),
+    ));
+    assert!(is_canonical_path_protected(
+        Path::new("/tmp/outside/.vertebra/importmap.json"),
+        Some(Path::new("/tmp/root")),
+    ));
+    assert!(is_canonical_path_protected(
+        Path::new("/tmp/outside/.vite/manifest.json.br"),
+        Some(Path::new("/tmp/root")),
+    ));
+    assert!(is_canonical_path_protected(
+        Path::new("/tmp/outside/tauri.conf.json.gz"),
+        Some(Path::new("/tmp/root")),
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_and_indexed_serve_files_under_host_ancestor_named_con_or_dot_vertebra() {
+    let base = tempdir().unwrap();
+    for ancestor in ["con", "build:1", ".vertebra"] {
+        let root = base.path().join(ancestor).join("site");
+        write_tree(&root, None, &["app.js"]);
+        for directory_mode in [AssetDirectoryMode::Live, AssetDirectoryMode::Indexed] {
+            let mgr = AssetManager::with_config(
+                Some(root.to_str().unwrap()),
+                None,
+                StaticAssetServeConfig {
+                    directory_mode,
+                    spa_fallback: false,
+                    ..StaticAssetServeConfig::default()
+                },
+            );
+            let resp = request(&mgr, "/app.js", &[], false)
+                .await
+                .unwrap_or_else(|| panic!("ancestor={ancestor} mode={directory_mode:?}"));
+            assert_eq!(resp.response.status(), StatusCode::OK);
+        }
+    }
+}
+
+#[tokio::test]
+async fn allow_dotfiles_defaults_false_with_root_only_well_known_exemption() {
+    let dir = tempdir().unwrap();
+    write_tree(
+        dir.path(),
+        Some(HASHED_MANIFEST),
+        &[
+            "index.html",
+            "public.txt",
+            ".env",
+            ".git/config",
+            "sub/.env",
+            ".well-known/acme-challenge/token",
+            ".well-known/.secret",
+            "foo/.well-known/bar",
+        ],
+    );
+
+    for directory_mode in [AssetDirectoryMode::Live, AssetDirectoryMode::Indexed] {
+        let default_mgr = AssetManager::with_config(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            StaticAssetServeConfig {
+                directory_mode,
+                spa_fallback: true,
+                ..StaticAssetServeConfig::default()
+            },
+        );
+        assert!(!default_mgr.config.allow_dotfiles);
+
+        for blocked in [
+            "/.env",
+            "/.git/config",
+            "/sub/.env",
+            "/.well-known/.secret",
+            "/foo/.well-known/bar",
+        ] {
+            assert!(
+                request(&default_mgr, blocked, &[], false).await.is_none(),
+                "dotfile {blocked} must be blocked without SPA fallback ({directory_mode:?})"
+            );
+        }
+
+        let well_known = request(
+            &default_mgr,
+            "/.well-known/acme-challenge/token",
+            &[],
+            false,
+        )
+        .await
+        .unwrap_or_else(|| panic!("root .well-known must be served ({directory_mode:?})"));
+        assert_eq!(well_known.response.status(), StatusCode::OK);
+
+        let allowed_mgr = AssetManager::with_config(
+            Some(dir.path().to_str().unwrap()),
+            None,
+            StaticAssetServeConfig {
+                directory_mode,
+                spa_fallback: false,
+                allow_dotfiles: true,
+                ..StaticAssetServeConfig::default()
+            },
+        );
+        for allowed in ["/.env", "/.git/config", "/sub/.env", "/foo/.well-known/bar"] {
+            let resp = request(&allowed_mgr, allowed, &[], false)
+                .await
+                .unwrap_or_else(|| {
+                    panic!("{allowed} must be served when allow_dotfiles=true ({directory_mode:?})")
+                });
+            assert_eq!(resp.response.status(), StatusCode::OK);
+        }
+        // Protected build metadata remains blocked even when allow_dotfiles=true.
+        let manifest_resp = request(&allowed_mgr, "/.vite/manifest.json", &[], false)
+            .await
+            .expect("protected metadata returns explicit 404");
+        assert_eq!(manifest_resp.response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn allow_dotfiles_blocks_symlinked_dotfiles_and_sidecars_without_tripping_on_dot_ancestor() {
+    use std::os::unix::fs::symlink;
+
+    let base = tempdir().unwrap();
+    let dot_parent = base.path().join(".pytest");
+    let root = dot_parent.join("root");
+    let shared = dot_parent.join("shared");
+    let repo_git = dot_parent.join("repo").join(".git");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(&repo_git).unwrap();
+
+    fs::write(root.join("app.js"), b"console.log(1);").unwrap();
+    fs::write(root.join(".secret"), b"inside-secret").unwrap();
+    fs::write(root.join(".secret.gz"), b"inside-secret-gz").unwrap();
+    fs::write(shared.join("ok.txt"), b"shared-ok").unwrap();
+    fs::write(repo_git.join("config"), b"[core]").unwrap();
+    fs::write(dot_parent.join(".env"), b"SECRET=1").unwrap();
+
+    symlink(root.join(".secret"), root.join("alias-inside.txt")).unwrap();
+    symlink(root.join(".secret.gz"), root.join("app.js.gz")).unwrap();
+    symlink(shared.join("ok.txt"), root.join("ext-ok.txt")).unwrap();
+    symlink(repo_git.join("config"), root.join("ext-git.txt")).unwrap();
+    symlink(dot_parent.join(".env"), root.join("ext-env.txt")).unwrap();
+
+    // Indexed mode skips symlinks pointing to inside dotfiles and skips dotfile sidecars.
+    let indexed = AssetManager::with_config(
+        Some(root.to_str().unwrap()),
+        None,
+        StaticAssetServeConfig {
+            directory_mode: AssetDirectoryMode::Indexed,
+            spa_fallback: false,
+            allow_dotfiles: false,
+            ..StaticAssetServeConfig::default()
+        },
+    );
+    assert!(
+        request(&indexed, "/alias-inside.txt", &[], false)
+            .await
+            .is_none()
+    );
+    let indexed_app = request(
+        &indexed,
+        "/app.js",
+        &[(header::ACCEPT_ENCODING, "gzip")],
+        false,
+    )
+    .await
+    .expect("app.js itself still served");
+    assert_eq!(header_text(&indexed_app, header::CONTENT_ENCODING), None);
+
+    // Live mode with follow_symlinks=true and allow_dotfiles=false:
+    let live_blocked = AssetManager::with_config(
+        Some(root.to_str().unwrap()),
+        None,
+        StaticAssetServeConfig {
+            directory_mode: AssetDirectoryMode::Live,
+            spa_fallback: false,
+            follow_symlinks: true,
+            allow_dotfiles: false,
+            precompressed: true,
+            ..StaticAssetServeConfig::default()
+        },
+    );
+    let empty_hdrs = HeaderMap::new();
+    let mut gzip_hdrs = HeaderMap::new();
+    gzip_hdrs.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+    assert!(
+        live_blocked
+            .serve_static_representation("/alias-inside.txt", &empty_hdrs, false, false, false)
+            .await
+            .is_none(),
+        "symlink to inside dotfile must be blocked"
+    );
+    assert!(
+        live_blocked
+            .serve_static_representation("/ext-git.txt", &empty_hdrs, false, false, false)
+            .await
+            .is_none(),
+        "external symlink traversing .git after common ancestor must be blocked"
+    );
+    assert!(
+        live_blocked
+            .serve_static_representation("/ext-env.txt", &empty_hdrs, false, false, false)
+            .await
+            .is_none(),
+        "external symlink targeting .env after common ancestor must be blocked"
+    );
+    assert!(
+        live_blocked
+            .serve_static_representation("/app.js", &gzip_hdrs, false, false, false)
+            .await
+            .is_none(),
+        "symlinked .gz sidecar targeting a dotfile must be blocked on live resolution"
+    );
+
+    // External symlink to non-dotfile under shared `.pytest` common ancestor must still work.
+    let ext_ok = live_blocked
+        .serve_static_representation("/ext-ok.txt", &empty_hdrs, false, false, false)
+        .await
+        .expect("external symlink under shared .pytest ancestor must not trip dotfile check");
+    assert_eq!(body_bytes(&ext_ok).as_ref(), b"shared-ok");
+
+    // With allow_dotfiles=true, symlinked dotfiles and sidecars are permitted.
+    let live_allowed = AssetManager::with_config(
+        Some(root.to_str().unwrap()),
+        None,
+        StaticAssetServeConfig {
+            directory_mode: AssetDirectoryMode::Live,
+            spa_fallback: false,
+            follow_symlinks: true,
+            allow_dotfiles: true,
+            precompressed: true,
+            ..StaticAssetServeConfig::default()
+        },
+    );
+    let sidecar_ok = live_allowed
+        .serve_static_representation("/app.js", &gzip_hdrs, false, false, false)
+        .await
+        .expect("sidecar targeting dotfile allowed when allow_dotfiles=true");
+    assert_eq!(
+        header_text(&sidecar_ok, header::CONTENT_ENCODING).as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(body_bytes(&sidecar_ok).as_ref(), b"inside-secret-gz");
 }

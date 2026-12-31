@@ -27,7 +27,7 @@ from tests.unit.shm_test_support import unique_shm_name
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import Request
 from vertebra.db.arrow import ArrowCursor
-from vertebra.extensions.alchemy.storage import ObjectStoreBackend as AlchemyObjectStoreBackend
+from vertebra.extensions.alchemy.storage import AlchemyObjectStoreBackend
 from vertebra.extensions.django.fastpath import CompiledRoute as DjangoCompiledRoute
 from vertebra.extensions.django.fastpath import dispatch_django_direct
 from vertebra.extensions.fastapi.fastpath import CompiledRoute as FastAPICompiledRoute
@@ -38,9 +38,9 @@ from vertebra.extensions.litestar.fastpath import execute_direct_signature_plan
 from vertebra.extensions.sqlspec.storage import (
     ArrowFlightSerializer,
     ObjectStoreRegistry,
+    SQLSpecObjectStoreBackend,
     register_storage_alias,
 )
-from vertebra.extensions.sqlspec.storage import ObjectStoreBackend as SQLSpecObjectStoreBackend
 from vertebra.extensions.starlette.fastpath import CompiledRoute as StarletteCompiledRoute
 from vertebra.extensions.starlette.fastpath import dispatch_handler_direct as dispatch_starlette_direct
 from vertebra.server.responses.coercion import coerce_response
@@ -2000,12 +2000,16 @@ async def test_sqlspec_backend_delete_many_and_delete_prefix_contract() -> None:
     with pytest.raises(ValueError, match="traversal"):
         await backend.delete_many_async(["../escape.txt"])
 
-    assert backend.delete_many_sync(["a.txt", "sub/b.txt"], batch_size=2) == 2
+    backend.delete_many_sync(["a.txt", "sub/b.txt"], batch_size=2)
     assert store.exists("sub/a.txt") is False
     assert store.exists("sub/sub/b.txt") is False
     assert store.exists("sub/preserve.txt") is True
-    assert await backend.delete_many_async(["c.txt"], batch_size=1) == 1
+    await backend.delete_many_async(["c.txt"], batch_size=1)
     assert store.exists("sub/c.txt") is False
+    with pytest.raises(FileNotFoundError):
+        backend.delete_many_sync(["missing.txt"], missing_ok=False)
+    with pytest.raises(FileNotFoundError):
+        await backend.delete_many_async(["missing.txt"], missing_ok=False)
 
     with pytest.raises(ValueError, match="traversal"):
         backend.delete_prefix_sync("../escape")

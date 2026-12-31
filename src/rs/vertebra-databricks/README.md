@@ -30,7 +30,7 @@ For optional integrations, install third-party libraries directly alongside `ver
 - **Flexible authentication**: Supports personal access tokens (`pat`), OAuth 2.0 M2M service principal client credentials (`oauth-m2m` via `/oidc/v1/token`), environment variables (`env`), `.databrickscfg` INI profiles (`config-file`), explicit CLI token providers (`cli`: Databricks CLI U2M, `az`, `gcloud`), and custom `DatabricksTokenProvider` callbacks.
 - **Workspace mTLS, strict TLS 1.3, and origin-isolated downloads**: Accepts mutual-TLS client identities (`client_cert_pem` and `client_key_pem`), custom CA bundles (`ca_pem`), and `tls_profile="strict"` (TLS 1.3 over `https://`), while fetching S3/ADLS/GCS presigned result chunks through a separate unauthenticated 4-way concurrent downloader that never forwards workspace `Authorization` headers or client TLS identities to storage origins or redirect targets.
 - **Zero-copy Arrow streaming and bulk ingestion**: Streams `EXTERNAL_LINKS` and Cloud Fetch chunks into shared-memory `ArrowCursor` handles via `select_to_arrow()`, and bulk-loads Arrow tables via `load_from_arrow()` (staged Parquet `COPY INTO` or batched parameterized `INSERT INTO`).
-- **PEP 249 DB-API 2.0, SQLAlchemy 2.1, Alembic, and SQLSpec**: Provides `vertebra.db.dbapi.connect()`, registers `databricks+vertebra://` and `databricks+vertebra_async://` (plus `+vtb` / `+vtb_async` aliases) and `DatabricksAlembicImpl`, and ships `DatabricksSyncConfig` / `DatabricksAsyncConfig`.
+- **PEP 249 DB-API 2.0, SQLAlchemy 2.1, Alembic, and SQLSpec**: Provides `vertebra.db.dbapi.connect()`, registers `databricks+vertebra://` and `databricks+vertebra_async://` and `DatabricksAlembicImpl`, and ships `DatabricksSyncConfig` / `DatabricksAsyncConfig`.
 
 ## Quickstart
 

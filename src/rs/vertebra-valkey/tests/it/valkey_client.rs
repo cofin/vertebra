@@ -4,7 +4,6 @@
 //! push invalidation, Streams/ZSET, pipelines, and Pub/Sub listeners.
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -677,10 +676,8 @@ async fn resp2_fallback_when_hello_rejected() {
 async fn rustls_tls_and_mtls_loopback_handshake() {
     ensure_rustls_provider();
 
-    let mut ca_reader = Cursor::new(TEST_CA_PEM.as_bytes());
-    let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_reader)
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let ca_certs: Vec<CertificateDer<'static>> =
+        vertebra_core::tls::parse_pem_certs(TEST_CA_PEM.as_bytes()).unwrap();
     let mut roots = RootCertStore::empty();
     let _ = roots.add_parsable_certificates(ca_certs);
     let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
@@ -690,11 +687,9 @@ async fn rustls_tls_and_mtls_loopback_handshake() {
             .unwrap();
 
     let srv_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut Cursor::new(TEST_SRV_CERT_PEM.as_bytes()))
-            .collect::<Result<_, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(TEST_SRV_CERT_PEM.as_bytes()).unwrap();
     let srv_key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut Cursor::new(TEST_SRV_KEY_PEM.as_bytes()))
+        vertebra_core::tls::parse_pem_private_key(TEST_SRV_KEY_PEM.as_bytes())
             .unwrap()
             .unwrap();
 
@@ -823,11 +818,9 @@ async fn spawn_tls_ping_server(
 ) {
     ensure_rustls_provider();
     let srv_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut Cursor::new(TEST_SRV_CERT_PEM.as_bytes()))
-            .collect::<Result<_, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(TEST_SRV_CERT_PEM.as_bytes()).unwrap();
     let srv_key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut Cursor::new(TEST_SRV_KEY_PEM.as_bytes()))
+        vertebra_core::tls::parse_pem_private_key(TEST_SRV_KEY_PEM.as_bytes())
             .unwrap()
             .unwrap();
     let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -1457,11 +1450,9 @@ async fn tls_insecure_loopback_handshake_accepts_untrusted_cert_and_verifies_sig
 
     let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
     let srv_certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut Cursor::new(TEST_SRV_CERT_PEM.as_bytes()))
-            .collect::<Result<_, _>>()
-            .unwrap();
+        vertebra_core::tls::parse_pem_certs(TEST_SRV_CERT_PEM.as_bytes()).unwrap();
     let srv_key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut Cursor::new(TEST_SRV_KEY_PEM.as_bytes()))
+        vertebra_core::tls::parse_pem_private_key(TEST_SRV_KEY_PEM.as_bytes())
             .unwrap()
             .unwrap();
     let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))

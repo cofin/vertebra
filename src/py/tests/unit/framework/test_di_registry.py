@@ -1,13 +1,20 @@
 """Unit tests for DI v3 DIRegistry graph compilation, validation, and divergence checks."""
 
+import dataclasses
 import functools
 import inspect
 from collections.abc import AsyncGenerator, Generator
-from typing import Annotated, Any
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, NamedTuple, TypedDict
+from uuid import UUID
 
 import msgspec
 import pytest
+from sqlspec.driver import AsyncRoutingSession, SyncRoutingSession
 
+from vertebra._vertebra import Request, Response
 from vertebra.di import DIContext, DIScopeError
 from vertebra.di.core import (
     DEFAULT_SCOPES,
@@ -22,6 +29,7 @@ from vertebra.di.core import (
     Provider,
     ProviderKind,
     TypeDependency,
+    inspect_callable_bindings,
     provide,
 )
 from vertebra.di.registry import (
@@ -31,8 +39,38 @@ from vertebra.di.registry import (
     check_divergence,
     coerce_dependencies,
 )
+from vertebra.extensions.alchemy import (
+    AlchemyPlugin,
+    AsyncAlchemyConfig,
+    SyncAlchemyConfig,
+    create_alchemy_plugin,
+    create_async_alchemy_config,
+    create_sync_alchemy_config,
+)
+from vertebra.extensions.broker.plugin import BrokerPlugin
+from vertebra.extensions.broker.transport import BrokerConfig
+from vertebra.extensions.sqlspec import (
+    ProxyAsyncConfig,
+    SQLiteAsyncConfig,
+    SQLiteAsyncDriver,
+    SQLiteSyncConfig,
+    SQLiteSyncDriver,
+    SQLSpecBindingOptions,
+    SQLSpecObjectStoreBackend,
+    SQLSpecPlugin,
+)
+from vertebra.extensions.sqlspec.storage import get_object_store_registry
+from vertebra.framework.app import State
+from vertebra.framework.config import AppConfig as FrameworkAppConfig
 from vertebra.framework.params import Body, FromCookie, FromHeader, FromQuery, HeaderParameter, RequestBody
-from vertebra.server.dispatch.arguments import can_solve_subgraph_sync_fast
+from vertebra.framework.params._multipart import UploadFile
+from vertebra.framework.storage import StoragePlugin
+from vertebra.server.dispatch.arguments import (
+    _is_bare_di_eligible_type,
+    can_solve_subgraph_sync_fast,
+    compile_handler_param_plans,
+)
+from vertebra.storage import SyncObjectStore
 
 
 class FakeRequest:
@@ -884,3 +922,348 @@ def test_provider_with_two_di_context_parameters_is_rejected() -> None:
 
     with pytest.raises(DIRegistrationError, match="more than one DIContext parameter"):
         DIRegistry("ambig", [Provider(ambiguous, key="ambiguous", sync_to_thread=False)]).freeze()
+
+
+class _BareService:
+    """Custom service class eligible for bare type-based DI."""
+
+
+class _UnregisteredService:
+    """Unregistered custom class not bound in the DI registry."""
+
+
+class _BodyPayload(msgspec.Struct):
+    """Structured body model that must remain a request body, never bare DI."""
+
+    name: str
+
+
+@dataclasses.dataclass
+class _DataclassPayload:
+    """Dataclass model that must remain a request body, never bare DI."""
+
+    name: str
+
+
+class _TypedDictPayload(TypedDict):
+    """TypedDict model excluded from bare DI."""
+
+    name: str
+
+
+class _NamedTuplePayload(NamedTuple):
+    """Typing NamedTuple model excluded from bare DI."""
+
+    name: str
+
+
+def test_bare_di_resolves_unique_exact_and_named_non_scalar_providers() -> None:
+    """Bare non-scalar annotations resolve uniquely registered providers by exact key or return_type."""
+
+    def make_service() -> _BareService:
+        return _BareService()
+
+    exact_reg = DIRegistry(
+        "bare_exact",
+        [Provider(make_service, key=_BareService, scope="request", sync_to_thread=False)],
+    ).freeze()
+
+    def exact_handler(svc: _BareService, maybe_svc: _BareService | None = None) -> None:
+        _ = (svc, maybe_svc)
+
+    exact_plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(exact_handler),
+        handler_name="exact_handler",
+        route_registry=exact_reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert [(p.name, p.kind, p.di_key) for p in exact_plans] == [
+        ("svc", "di", _BareService),
+        ("maybe_svc", "di", _BareService),
+    ]
+
+    named_reg = DIRegistry(
+        "bare_named",
+        [Provider(make_service, key="primary_service", scope="request", sync_to_thread=False)],
+    ).freeze()
+
+    def named_handler(svc: _BareService) -> None:
+        _ = svc
+
+    named_plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(named_handler),
+        handler_name="named_handler",
+        route_registry=named_reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert [(p.name, p.kind, p.di_key) for p in named_plans] == [("svc", "di", "primary_service")]
+
+
+def test_bare_di_rejects_ambiguous_return_type_and_advises_named_dependency() -> None:
+    """Multiple providers returning the same non-scalar type raise DIRegistrationError on bare annotation."""
+
+    def make_primary() -> _BareService:
+        return _BareService()
+
+    def make_secondary() -> _BareService:
+        return _BareService()
+
+    reg = DIRegistry(
+        "bare_ambig",
+        [
+            Provider(make_primary, key="primary_svc", scope="request", sync_to_thread=False),
+            Provider(make_secondary, key="secondary_svc", scope="request", sync_to_thread=False),
+        ],
+    ).freeze()
+
+    def ambiguous_handler(svc: _BareService) -> None:
+        _ = svc
+
+    with pytest.raises(DIRegistrationError, match="NamedDependency"):
+        compile_handler_param_plans(
+            inspect_callable_bindings(ambiguous_handler),
+            handler_name="ambiguous_handler",
+            route_registry=reg,
+            path_param_names=frozenset(),
+            bound_route=None,
+        )
+
+    def explicit_handler(primary_svc: NamedDependency[_BareService]) -> None:
+        _ = primary_svc
+
+    plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(explicit_handler),
+        handler_name="explicit_handler",
+        route_registry=reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert [(p.name, p.kind, p.di_key) for p in plans] == [("primary_svc", "di", "primary_svc")]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "expected_kind"),
+    [
+        pytest.param(str, "param", id="str"),
+        pytest.param(int, "param", id="int"),
+        pytest.param(float, "param", id="float"),
+        pytest.param(bool, "param", id="bool"),
+        pytest.param(UUID, "param", id="uuid"),
+        pytest.param(datetime, "param", id="datetime"),
+        pytest.param(Decimal, "param", id="decimal"),
+        pytest.param(_BodyPayload, "param", id="msgspec-struct"),
+        pytest.param(_DataclassPayload, "param", id="dataclass"),
+        pytest.param(list[str], "param", id="list"),
+        pytest.param(Request, "request", id="request"),
+        pytest.param(State, "seed", id="state"),
+    ],
+)
+def test_bare_di_never_hijacks_scalars_structs_collections_or_framework_seeds(
+    annotation: Any,
+    expected_kind: str,
+) -> None:
+    """Bare DI never matches scalars, bodies, collections, framework seeds, or parameter names alone."""
+
+    def provide_value() -> Any:
+        return "secret"
+
+    reg = DIRegistry(
+        "bare_guard",
+        [
+            Provider(provide_value, key="item", scope="request", sync_to_thread=False),
+            Provider(lambda: "s", key=str, scope="request", sync_to_thread=False),
+            Provider(lambda: 1, key=int, scope="request", sync_to_thread=False),
+            Provider(lambda: _BodyPayload(name="x"), key=_BodyPayload, scope="request", sync_to_thread=False),
+            Provider(lambda: _DataclassPayload(name="x"), key=_DataclassPayload, scope="request", sync_to_thread=False),
+        ],
+    ).freeze()
+
+    def handler(item: Any) -> None:
+        _ = item
+
+    handler.__annotations__["item"] = annotation
+    plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(handler),
+        handler_name="handler",
+        route_registry=reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert len(plans) == 1
+    assert plans[0].kind == expected_kind
+    assert plans[0].kind != "di"
+    assert plans[0].di_key != "item"
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pytest.param(bytes, id="bytes"),
+        pytest.param(dict[str, Any], id="dict"),
+        pytest.param(Any, id="any"),
+        pytest.param(_UnregisteredService, id="unregistered-custom-class"),
+    ],
+)
+def test_bare_di_does_not_hijack_unsupported_or_unregistered_types(annotation: Any) -> None:
+    """Unsupported builtins, Any, and unregistered classes stay rejected instead of falling back to DI."""
+
+    def provide_value() -> Any:
+        return "secret"
+
+    reg = DIRegistry(
+        "bare_guard_unsupported",
+        [
+            Provider(provide_value, key="item", scope="request", sync_to_thread=False),
+            Provider(lambda: b"raw", key=bytes, scope="request", sync_to_thread=False),
+            Provider(lambda: {"k": 1}, key=dict, scope="request", sync_to_thread=False),
+        ],
+    ).freeze()
+
+    def handler(item: Any) -> None:
+        _ = item
+
+    handler.__annotations__["item"] = annotation
+    with pytest.raises(DIRegistrationError, match="unsupported annotation"):
+        compile_handler_param_plans(
+            inspect_callable_bindings(handler),
+            handler_name="handler",
+            route_registry=reg,
+            path_param_names=frozenset(),
+            bound_route=None,
+        )
+
+
+def test_sqlspec_plugin_unified_constructor_auto_discovery_and_bare_di_routing(tmp_path: Path) -> None:
+    """SQLSpecPlugin accepts *configs/store/typed options, auto-discovers Broker/Storage, and enables bare DI."""
+    primary_cfg = SQLiteAsyncConfig(path=str(tmp_path / "primary.db"), share_pool=False, replicas=True)
+    proxy_cfg = ProxyAsyncConfig(SQLiteAsyncConfig(path=":memory:", share_pool=False, bind_key="proxied"))
+    mem_store = SyncObjectStore("memory://")
+    broker_plugin = BrokerPlugin(BrokerConfig(pool_size=2, max_overflow=0), async_mode=True)
+    storage_plugin = StoragePlugin(SyncObjectStore("memory://"))
+
+    sqlspec_plugin = SQLSpecPlugin(
+        primary_cfg,
+        proxy_cfg,
+        store=mem_store,
+        storage_alias="lake",
+        config_options={"proxied": SQLSpecBindingOptions(commit_mode="manual")},
+    )
+    app_config = FrameworkAppConfig()
+    app_config = broker_plugin.on_app_init(app_config)
+    app_config = storage_plugin.on_app_init(app_config)
+    app_config = sqlspec_plugin.on_app_init(app_config)
+
+    assert sqlspec_plugin.broker is broker_plugin.transport
+    assert proxy_cfg.broker is broker_plugin.transport
+    assert sqlspec_plugin.storage_plugin is storage_plugin
+    storage_reg = get_object_store_registry()
+    assert isinstance(storage_reg.get("lake"), SQLSpecObjectStoreBackend)
+    assert isinstance(storage_reg.get("default"), SQLSpecObjectStoreBackend)
+
+    reg = DIRegistry("sqlspec_bare_di", coerce_dependencies(app_config.dependencies).values()).freeze()
+
+    def routed_handler(db: SQLiteAsyncDriver, routed: AsyncRoutingSession) -> None:
+        _ = (db, routed)
+
+    plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(routed_handler),
+        handler_name="routed_handler",
+        route_registry=reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert [(p.name, p.kind, p.di_key) for p in plans] == [
+        ("db", "di", SQLiteAsyncDriver),
+        ("routed", "di", AsyncRoutingSession),
+    ]
+
+    sync_replica_plugin = SQLSpecPlugin(
+        SQLiteSyncConfig(path=str(tmp_path / "sync_primary.db"), share_pool=False, replicas=True)
+    )
+    sync_app_cfg = sync_replica_plugin.on_app_init(FrameworkAppConfig())
+    sync_reg = DIRegistry("sqlspec_sync_bare_di", coerce_dependencies(sync_app_cfg.dependencies).values()).freeze()
+
+    def sync_routed_handler(db: SQLiteSyncDriver, routed: SyncRoutingSession) -> None:
+        _ = (db, routed)
+
+    sync_plans, _, _, _, _, _, _ = compile_handler_param_plans(
+        inspect_callable_bindings(sync_routed_handler),
+        handler_name="sync_routed_handler",
+        route_registry=sync_reg,
+        path_param_names=frozenset(),
+        bound_route=None,
+    )
+    assert [(p.name, p.kind, p.di_key) for p in sync_plans] == [
+        ("db", "di", SQLiteSyncDriver),
+        ("routed", "di", SyncRoutingSession),
+    ]
+
+
+def test_app_config_and_alchemy_default_framework_alignment() -> None:
+    """AppConfig exposes auth/websocket_middleware and Alchemy factories default to framework='vertebra'."""
+    cfg = FrameworkAppConfig()
+    assert cfg.auth is None
+    assert cfg.websocket_middleware == []
+
+    async_cfg = create_async_alchemy_config("sqlite:///:memory:")
+    sync_cfg = create_sync_alchemy_config("sqlite:///:memory:")
+    plugin = create_alchemy_plugin(async_cfg)
+    assert isinstance(async_cfg, AsyncAlchemyConfig)
+    assert isinstance(sync_cfg, SyncAlchemyConfig)
+    assert isinstance(plugin, AlchemyPlugin)
+    assert async_cfg.connection_string == "sqlite+vertebra_async:///:memory:"
+    assert sync_cfg.connection_string == "sqlite+vertebra:///:memory:"
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expect_param_plan"),
+    [
+        pytest.param(_TypedDictPayload, False, id="typed-dict"),
+        pytest.param(_NamedTuplePayload, False, id="named-tuple"),
+        pytest.param(Path, False, id="path"),
+        pytest.param(PurePosixPath, False, id="pure-posix-path"),
+        pytest.param(Response, False, id="response"),
+        pytest.param(UploadFile, True, id="upload-file"),
+    ],
+)
+def test_bare_di_excludes_typeddict_namedtuple_paths_response_and_upload_file(
+    candidate: type[Any],
+    expect_param_plan: bool,
+) -> None:
+    """TypedDict, NamedTuple, Path/PurePosixPath, Response, and UploadFile are never bare-DI eligible."""
+    assert _is_bare_di_eligible_type(candidate) is False
+
+    def _provide_placeholder() -> object:
+        return object()
+
+    reg = DIRegistry(
+        "bare_exclusions",
+        [Provider(_provide_placeholder, key=candidate, scope="request", sync_to_thread=False)],
+    ).freeze()
+
+    def handler(item: Any) -> None:
+        _ = item
+
+    handler.__annotations__["item"] = candidate
+    if expect_param_plan:
+        plans, _, _, _, _, _, _ = compile_handler_param_plans(
+            inspect_callable_bindings(handler),
+            handler_name="handler",
+            route_registry=reg,
+            path_param_names=frozenset(),
+            bound_route=None,
+        )
+        assert len(plans) == 1
+        assert plans[0].kind == "param"
+        assert plans[0].kind != "di"
+    else:
+        with pytest.raises(DIRegistrationError, match="unsupported annotation"):
+            compile_handler_param_plans(
+                inspect_callable_bindings(handler),
+                handler_name="handler",
+                route_registry=reg,
+                path_param_names=frozenset(),
+                bound_route=None,
+            )

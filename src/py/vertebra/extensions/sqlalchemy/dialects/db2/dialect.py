@@ -643,16 +643,16 @@ class DB2DialectBase(DB2ReflectionMixin):
 
 
 class SyncDB2Dialect(DB2DialectBase, SyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 synchronous dialect for IBM Db2 LUW (+vtb / +vertebra)."""
+    """SQLAlchemy 2.1 synchronous dialect for IBM Db2 LUW (+vertebra)."""
 
-    driver = "vtb"
+    driver = "vertebra"
     supports_statement_cache = True
 
 
 class AsyncDB2Dialect(DB2DialectBase, AsyncDialectMixin, DefaultDialect):
-    """SQLAlchemy 2.1 asynchronous dialect for IBM Db2 LUW (+vtb_async / +vertebra_async)."""
+    """SQLAlchemy 2.1 asynchronous dialect for IBM Db2 LUW (+vertebra_async)."""
 
-    driver = "vtb_async"
+    driver = "vertebra_async"
     is_async = True
     supports_statement_cache = True
 

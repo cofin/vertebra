@@ -212,11 +212,8 @@ async def test_django_cache_batching_serializers_list_location_and_atomic_add() 
     assert json_cache.get("doc") == {"k": [1, 2]}
     json_cache.close()
 
-    pickle_cache = CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "pickle"}})
-    payload = {"tags": {"alpha", "beta"}, "pair": (1, 2)}
-    pickle_cache.set("obj", payload)
-    assert pickle_cache.get("obj") == payload
-    pickle_cache.close()
+    with pytest.raises(ImproperConfigurationError, match="Unsupported cache serializer"):
+        CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "pickle"}})
 
     with pytest.raises(ImproperConfigurationError, match="Unsupported cache serializer"):
         CacheBackend("memory://", {"OPTIONS": {"SERIALIZER": "yaml"}})
@@ -363,7 +360,6 @@ async def test_django_cache_incr_zero_delta_and_concurrent_reset_to_zero() -> No
     [
         ("msgpack", b"vtb:mp:\x01"),
         ("json", b"vtb:js:\x01"),
-        ("pickle", b"vtb:pk:\x01"),
     ],
 )
 def test_django_cache_writes_django_wire_prefixes(serializer: str, expected_prefix: bytes) -> None:

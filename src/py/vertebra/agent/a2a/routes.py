@@ -52,9 +52,9 @@ if TYPE_CHECKING:
     from vertebra.agent.a2a.config import A2AConfig
     from vertebra.agent.a2a.sdk import A2ABindingsConfig, A2ACall, A2AEventStream, A2ARequestHandler
     from vertebra.agent.core.identity import IdentitySource
-    from vertebra.agent.core.sse_hub import StreamBody
     from vertebra.agent.mcp.registry import ToolRegistry
     from vertebra.framework import Vertebra
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = ("A2AHttpHandler",)
 

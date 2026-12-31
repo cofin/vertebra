@@ -153,8 +153,8 @@ sources:
     resource: repo:src/ts/vertebra-client/src/angular/index.ts
     title: "TypeScript Angular adapter module (src/ts/vertebra-client/src/angular/index.ts)"
   - id: src-src-acp-ts
-    resource: repo:src/ts/vertebra-client/src/acp.ts
-    title: "TypeScript ACP client module (src/ts/vertebra-client/src/acp.ts)"
+    resource: repo:src/ts/vertebra-client/src/agent/acp.ts
+    title: "TypeScript ACP client module (src/ts/vertebra-client/src/agent/acp.ts)"
   - id: query-transfer-ts
     resource: repo:src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate
     title: "Allowlisted public GET query transfer dehydrate and hydrate helpers"
@@ -233,7 +233,7 @@ The frontend surface spans the [`_bundler`](../../../../../src/rs/vertebra-bundl
 | [`RouteDefinition`, `RouteRegistry`, `RouteQueryValue`, `createRoutes`, `routeUrl`, `wsUrl`, `interpolateRoutePath`](../../../../../src/ts/vertebra-client/src/router.ts)[^src-src-router-ts] | `./router` (`router.ts`) | `RouteRegistry` (`Readonly<Record<string, RouteDefinition>>`) plus typed HTTP and WebSocket (`ws:`/`wss:`) URL builders interpolating `{param}`, `{param:type}`, and `:param` placeholders plus primitive/array query maps (`wsUrl` requires explicit `baseUrl` outside browsers). |
 | [`registerWebMCPTools`, `WebMCPConfirmationHandler`, `WebMCPConfirmationMode`, `WebMCPConfirmationRequest`, `WebMCPConfirmationDeclinedError`, `WebMCPConfirmationDecisionContext`, `WebMCPConfirmationApprover`, `WebMCPRegistrationHandle`](../../../../../src/ts/vertebra-client/src/webmcp.ts)[^src-src-webmcp-ts] | `./webmcp` (`webmcp.ts`) | Validates `/.well-known/webmcp.json` (or explicit `WebMCPManifest`), resolves relative endpoints, enforces origin-checked headers and CSRF on tool calls and confirmation POSTs, supports `mode`/`tokenProvider`/`credentials`, registers browser tools on `document.modelContext ?? navigator.modelContext` with `AbortSignal` disposal and HMR idempotency, enforces fail-closed `requiresConfirmation` gating, and resolves server `-32003` challenges with a single `callTool` retry forwarding `meta: { "vertebra/confirmationToken": token }`. |
 | [`MCPClient`, `MCPCallOptions`, `A2AClient`, `A2AClientError`, `AgentStreamClient`, `WorkflowLiveSubscriber`, `parseMcpJsonRpcResponse`](../../../../../src/ts/vertebra-client/src/agent/index.ts)[^src-src-agent-index-ts] | `./agent` and dedicated `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, and `./agent/workflow` entries [^sdk-exports] | MCP `2026-07-28` JSON-RPC/SSE client, A2A `1.0` `JSONRPC` and `HTTP+JSON` client with same-origin `AgentCard` caching and `A2AClientError`, streaming agent chat client with `headers`/`csrf`/`credentials`/`timeoutMs`/`SseEventMeta`, `WorkflowLiveSubscriber` bound to `roomName`, and bounded A2UI v1.0 surface helpers. |
-| [`ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION`](../../../../../src/ts/vertebra-client/src/acp.ts)[^src-src-acp-ts] | `./acp` (`acp.ts`) | Agent Client Protocol v1 WebSocket and Streamable HTTP client enforcing `protocolVersion === 1`, session `agentCapabilities`, and bounded `session/update` notification queues (`256` slots, `5 s` drain timeout). |
+| [`ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION`](../../../../../src/ts/vertebra-client/src/agent/acp.ts)[^src-src-acp-ts] | `./agent/acp` (`agent/acp.ts`) | Agent Client Protocol v1 WebSocket and Streamable HTTP client enforcing `protocolVersion === 1`, session `agentCapabilities`, and bounded `session/update` notification queues (`256` slots, `5 s` drain timeout). |
 
 The CLI `Console` and command set are covered in [CLI](../framework/cli.md).
 
@@ -293,7 +293,7 @@ Provenance sources: [^src-bundler-pyi], [^src-build-orchestrator-py], [^src-buil
 [^cache-version]: `src/ts/vertebra-client/src/internal/query_cache.ts::versionOf` — Per-key versions.
 [^src-src-vue-index-ts]: `src/ts/vertebra-client/src/vue/index.ts` — TypeScript Vue 3 adapter module.
 [^src-src-angular-index-ts]: `src/ts/vertebra-client/src/angular/index.ts` — TypeScript Angular adapter module.
-[^src-src-acp-ts]: `src/ts/vertebra-client/src/acp.ts` — TypeScript ACP client module.
+[^src-src-acp-ts]: `src/ts/vertebra-client/src/agent/acp.ts` — TypeScript ACP client module.
 [^query-transfer-ts]: `src/ts/vertebra-client/src/internal/query_transfer.ts::dehydrate` — Allowlisted public `GET` query transfer `dehydrate` and `hydrate` helpers.
 [^realtime-binding-ts]: `src/ts/vertebra-client/src/internal/realtime_binding.ts::bindRealtime` — Shared browser-guarded realtime subscription lifecycle helpers.
 [^sdk-exports]: `src/ts/vertebra-client/package.json` — Agent entry points and declaration paths.

@@ -9,6 +9,8 @@ from vertebra.framework.app import Vertebra
 from vertebra.typing import LazyLoadError as LazyLoadError
 from vertebra.typing import VertebraError
 
+from . import _testing as _testing
+
 __version__: str
 FREE_THREADED: bool
 GIL_USED: bool
@@ -91,6 +93,9 @@ __all__ = [
     "ProviderStreamSummary",
     "ProviderToolCall",
     "QueryCancelledError",
+    "RSGIProtocolClosed",
+    "RSGIProtocolError",
+    "RSGIReadError",
     "RateLimiter",
     "RawJsonResponse",
     "RawMsgPackResponse",
@@ -104,10 +109,15 @@ __all__ = [
     "RouteMatchResult",
     "Router",
     "RsgiHttpProtocol",
+    "RsgiHttpReader",
+    "RsgiHttpWriter",
     "RsgiMountProtocol",
-    "RsgiMountTransport",
+    "RsgiMountReader",
+    "RsgiMountWriter",
     "RsgiScope",
-    "RsgiTransport",
+    "RsgiSyncHttpProtocol",
+    "RsgiSyncHttpReader",
+    "RsgiSyncHttpWriter",
     "SchemaDigestCache",
     "SerializationFailure",
     "SharedCache",
@@ -124,11 +134,8 @@ __all__ = [
     "SyncGcpIdTokenCache",
     "SyncGcpTokenCache",
     "SyncHttpClient",
-    "SyntheticWebTransportPeer",
-    "SyntheticWebTransportStreamPeer",
     "TaskAwaitable",
     "TaskPanicError",
-    "TestResponseSink",
     "TopicSubscription",
     "ValueAwaitable",
     "VectorBatchView",
@@ -169,6 +176,7 @@ __all__ = [
     "drive_asgi_batch",
     "drive_native_batch",
     "drive_rsgi_batch",
+    "drive_rsgi_sync_batch",
     "drive_wsgi_batch",
     "duckdb_bootstrap_statements",
     "encode_alloydb_metadata_exchange",
@@ -211,7 +219,6 @@ __all__ = [
     "is_shm_transport",
     "kebabize",
     "max_stream_frame_payload",
-    "nanoid_generate",
     "new_span_id",
     "new_trace_ids",
     "normalize_identifier",
@@ -246,8 +253,6 @@ __all__ = [
     "snake_case",
     "splice_prefix_tokens",
     "split_qualified_identifier",
-    "sse_capture",
-    "sse_captured",
     "sse_close_topic",
     "sse_drain_detached",
     "sse_end_topic",
@@ -263,7 +268,6 @@ __all__ = [
     "submit_batch_raw",
     "submit_stream_frame",
     "submit_topic_subscription",
-    "synthetic_webtransport_pair",
     "titleize",
     "truncate",
     "truncate_utf8_bytes",
@@ -435,6 +439,7 @@ class Request:
     @property
     def request_id(self) -> int: ...
     def rsgi_protocol(self, /) -> RsgiHttpProtocol: ...
+    def rsgi_sync_protocol(self, /) -> RsgiSyncHttpProtocol: ...
     def rsgi_scope(
         self,
         /,
@@ -524,22 +529,6 @@ class Response:
     @property
     def status(self) -> int: ...
     def to_bytes(self, /) -> bytes: ...
-
-@final
-class TestResponseSink:
-    def __new__(cls) -> Self: ...
-    def __enter__(self, /) -> Self: ...
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None, /
-    ) -> Literal[False]: ...
-    @property
-    def responses(self) -> list[Response]: ...
-    def wait_for(self, /, count: int, timeout: float = 2.0) -> list[Response]: ...
-    @property
-    def raw_responses(self) -> list[tuple[int, int, list[tuple[str, str]], bytes]]: ...
-    @property
-    def stream_frames(self) -> list[tuple[int, int, int, list[tuple[str, str]], bytes]]: ...
-    def clear(self, /) -> None: ...
 
 @final
 class RequestBatch:
@@ -850,31 +839,83 @@ class WsgiMountCapture:
     def next_event(self, /) -> Awaitable[tuple[str, Any]]: ...
     def cancel(self, /) -> None: ...
 
+class RSGIProtocolError(RuntimeError):
+    """Raised when an RSGI application violates protocol ordering or state rules."""
+
+class RSGIProtocolClosed(RuntimeError):
+    """Raised when writing to an RSGI stream or WebSocket that is closed or aborted."""
+
+class RSGIReadError(RuntimeError):
+    """Raised when reading an RSGI request body fails or has already ended."""
+
+@final
+class RsgiMountReader:
+    def __aiter__(self, /) -> Self: ...
+    def __anext__(self, /) -> Awaitable[bytes]: ...
+    @overload
+    def read(self, /, on_data: None = None, on_error: None = None) -> Awaitable[tuple[bytes, bool]]: ...
+    @overload
+    def read(
+        self,
+        /,
+        on_data: Callable[[bytes, bool], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+
+@final
+class RsgiMountWriter:
+    @overload
+    def write_bytes(self, /, data: Buffer, on_done: None = None, on_error: None = None) -> Awaitable[None]: ...
+    @overload
+    def write_bytes(
+        self,
+        /,
+        data: Buffer,
+        on_done: Callable[[], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+    @overload
+    def write_str(self, /, data: str, on_done: None = None, on_error: None = None) -> Awaitable[None]: ...
+    @overload
+    def write_str(
+        self,
+        /,
+        data: str,
+        on_done: Callable[[], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+    def abort(self, /) -> bool: ...
+    def close(self, /) -> None: ...
+    def aclose(self, /) -> Awaitable[None]: ...
+
 @final
 class RsgiMountProtocol:
     def __new__(cls, body: bytes, *, capacity: int = 192) -> Self: ...
-    def __call__(self, /, *args: object, **kwargs: object) -> Awaitable[bytes]: ...
-    def __aiter__(self, /) -> Self: ...
-    def __anext__(self, /) -> Awaitable[bytes]: ...
-    def client_disconnect(self, /) -> Awaitable[None]: ...
-    def response_empty(self, /, status: int, headers: list[tuple[str, str]]) -> None: ...
-    def response_str(self, /, status: int, headers: list[tuple[str, str]], body: str) -> None: ...
-    def response_bytes(self, /, status: int, headers: list[tuple[str, str]], body: Buffer) -> None: ...
-    def response_file(self, /, status: int, headers: list[tuple[str, str]], file: str) -> None: ...
-    def response_file_range(
-        self, /, status: int, headers: list[tuple[str, str]], file: str, start: int, end: int
+    @overload
+    def read(self, /, on_data: None = None, on_error: None = None) -> Awaitable[bytes]: ...
+    @overload
+    def read(
+        self,
+        /,
+        on_data: Callable[[bytes], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None] | None: ...
+    def reader(self, /) -> RsgiMountReader: ...
+    @overload
+    def watch(self, /, on_disconnect: None = None) -> Awaitable[None]: ...
+    @overload
+    def watch(self, /, on_disconnect: Callable[[], Any]) -> Callable[[], None] | None: ...
+    def write(self, /, status: int, headers: Sequence[tuple[str, str]]) -> None: ...
+    def write_str(self, /, status: int, headers: Sequence[tuple[str, str]], body: str) -> None: ...
+    def write_bytes(self, /, status: int, headers: Sequence[tuple[str, str]], body: Buffer) -> None: ...
+    def write_file(self, /, status: int, headers: Sequence[tuple[str, str]], file: str) -> None: ...
+    def write_file_range(
+        self, /, status: int, headers: Sequence[tuple[str, str]], file: str, start: int, end: int
     ) -> None: ...
-    def response_stream(self, /, status: int, headers: list[tuple[str, str]]) -> RsgiMountTransport: ...
+    def writer(self, /, status: int, headers: Sequence[tuple[str, str]]) -> RsgiMountWriter: ...
     def signal_exit(self, /, exc: BaseException | None = None) -> None: ...
     def next_event(self, /) -> Awaitable[tuple[str, Any]]: ...
     def close(self, /) -> None: ...
-
-@final
-class RsgiMountTransport:
-    def send_bytes(self, /, data: Buffer) -> Awaitable[None]: ...
-    def send_str(self, /, data: str) -> Awaitable[None]: ...
-    def close(self, /) -> None: ...
-    def aclose(self, /) -> Awaitable[None]: ...
 
 @final
 class RsgiScope:
@@ -888,7 +929,6 @@ class RsgiScope:
         scheme: str = "http",
         method: str = "GET",
         path: str = "/",
-        root_path: str = "",
         query_string: str = "",
         headers: list[tuple[str, str]] | None = None,
         authority: str | None = None,
@@ -911,13 +951,50 @@ class RsgiScope:
     @property
     def query_string(self) -> str: ...
     @property
-    def root_path(self) -> str: ...
-    @property
     def rsgi_version(self) -> str: ...
     @property
     def scheme(self) -> str: ...
     @property
     def server(self) -> str: ...
+
+@final
+class RsgiHttpReader:
+    def __aiter__(self, /) -> Self: ...
+    def __anext__(self, /) -> Awaitable[bytes]: ...
+    @overload
+    def read(self, /, on_data: None = None, on_error: None = None) -> Awaitable[tuple[bytes, bool]]: ...
+    @overload
+    def read(
+        self,
+        /,
+        on_data: Callable[[bytes, bool], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+
+@final
+class RsgiHttpWriter:
+    def __repr__(self, /) -> str: ...
+    @overload
+    def write_bytes(self, /, data: Buffer, on_done: None = None, on_error: None = None) -> Awaitable[None]: ...
+    @overload
+    def write_bytes(
+        self,
+        /,
+        data: Buffer,
+        on_done: Callable[[], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+    @overload
+    def write_str(self, /, data: str, on_done: None = None, on_error: None = None) -> Awaitable[None]: ...
+    @overload
+    def write_str(
+        self,
+        /,
+        data: str,
+        on_done: Callable[[], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None]: ...
+    def abort(self, /) -> bool: ...
 
 @final
 class RsgiHttpProtocol:
@@ -928,63 +1005,146 @@ class RsgiHttpProtocol:
         *,
         direct_submit: bool = False,
     ) -> RsgiHttpProtocol: ...
-    def __call__(self, /, *args: object, **kwargs: object) -> Awaitable[bytes]: ...
     def __repr__(self, /) -> str: ...
-    def client_disconnect(self, /) -> Awaitable[None]: ...
+    @overload
+    def read(self, /, on_data: None = None, on_error: None = None) -> Awaitable[bytes]: ...
+    @overload
+    def read(
+        self,
+        /,
+        on_data: Callable[[bytes], Any],
+        on_error: Callable[[], Any],
+    ) -> Callable[[], None] | None: ...
+    def reader(self, /) -> RsgiHttpReader: ...
+    @overload
+    def watch(self, /, on_disconnect: None = None) -> Awaitable[None]: ...
+    @overload
+    def watch(self, /, on_disconnect: Callable[[], Any]) -> Callable[[], None] | None: ...
     @property
     def file_path(self) -> str | None: ...
     @property
     def file_range(self) -> tuple[int, int] | None: ...
     def notify_disconnect(self, /) -> None: ...
-    def response_bytes(
+    def write(
         self,
         /,
         status: int,
-        headers: list[tuple[str, str]],
+        headers: Sequence[tuple[str, str]],
+    ) -> None: ...
+    def write_str(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        body: str,
+    ) -> None: ...
+    def write_bytes(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
         body: Buffer,
     ) -> None: ...
-    def response_empty(
+    def write_file(
         self,
         /,
         status: int,
-        headers: list[tuple[str, str]],
-    ) -> None: ...
-    def response_file(
-        self,
-        /,
-        status: int,
-        headers: list[tuple[str, str]],
+        headers: Sequence[tuple[str, str]],
         file: str,
     ) -> None: ...
-    def response_file_range(
+    def write_file_range(
         self,
         /,
         status: int,
-        headers: list[tuple[str, str]],
+        headers: Sequence[tuple[str, str]],
         file: str,
         start: int,
         end: int,
     ) -> None: ...
-    def response_str(
+    def writer(
         self,
         /,
         status: int,
-        headers: list[tuple[str, str]],
-        body: str,
-    ) -> None: ...
-    def response_stream(
-        self,
-        /,
-        status: int,
-        headers: list[tuple[str, str]],
-    ) -> RsgiTransport: ...
+        headers: Sequence[tuple[str, str]],
+    ) -> RsgiHttpWriter: ...
+    def close(self, /) -> None: ...
     def take_response(self, /) -> Response: ...
 
 @final
-class RsgiTransport:
+class RsgiSyncHttpReader:
+    def __iter__(self, /) -> Self: ...
+    def __next__(self, /) -> bytes: ...
+    def read(self, /) -> tuple[bytes, bool]: ...
+
+@final
+class RsgiSyncHttpWriter:
     def __repr__(self, /) -> str: ...
-    def send_bytes(self, /, data: bytes) -> Awaitable[None]: ...
-    def send_str(self, /, data: str) -> Awaitable[None]: ...
+    def write_bytes(self, /, data: Buffer) -> None: ...
+    def write_str(self, /, data: str) -> None: ...
+    def abort(self, /) -> bool: ...
+
+@final
+class RsgiSyncHttpProtocol:
+    def __new__(
+        cls,
+        body: Buffer | str | None = None,
+        request_id: int = 0,
+        *,
+        direct_submit: bool = False,
+    ) -> RsgiSyncHttpProtocol: ...
+    def __repr__(self, /) -> str: ...
+    def read(self, /) -> bytes: ...
+    def reader(self, /) -> RsgiSyncHttpReader: ...
+    def watch(self, /) -> None: ...
+    def notify_disconnect(self, /) -> None: ...
+    @property
+    def file_path(self) -> str | None: ...
+    @property
+    def file_range(self) -> tuple[int, int] | None: ...
+    def write(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+    ) -> None: ...
+    def write_str(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        body: str,
+    ) -> None: ...
+    def write_bytes(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        body: Buffer,
+    ) -> None: ...
+    def write_file(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        file: str,
+    ) -> None: ...
+    def write_file_range(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+        file: str,
+        start: int,
+        end: int,
+    ) -> None: ...
+    def writer(
+        self,
+        /,
+        status: int,
+        headers: Sequence[tuple[str, str]],
+    ) -> RsgiSyncHttpWriter: ...
+    def close(self, /) -> None: ...
+    def take_response(self, /) -> Response: ...
 
 @final
 class LogSink:
@@ -1144,8 +1304,6 @@ class TopicSubscription:
     @property
     def resume_seq(self) -> int: ...
 
-def sse_capture(enabled: bool = True, *, record: bool = True) -> None: ...
-def sse_captured() -> list[dict[str, Any]]: ...
 def sse_push_detached(topic: str) -> None: ...
 def submit_topic_subscription(
     request_id: int,
@@ -1212,6 +1370,17 @@ def drive_rsgi_batch(
     batch: RequestBatch | Sequence[Request],
     *,
     loop_obj: object = None,
+    root_path: str = "",
+    scheme: str = "http",
+    server: str = "127.0.0.1:8000",
+    client: str = "127.0.0.1:0",
+    indices: Sequence[int] | None = None,
+    is_current_loop: bool = False,
+) -> int: ...
+def drive_rsgi_sync_batch(
+    app: object,
+    batch: RequestBatch | Sequence[Request],
+    *,
     root_path: str = "",
     scheme: str = "http",
     server: str = "127.0.0.1:8000",
@@ -2198,7 +2367,6 @@ def humanize_rate(
 ) -> str: ...
 def uuid4_u128() -> int: ...
 def uuid7_u128() -> int: ...
-def nanoid_generate(size: int = 21) -> str: ...
 
 class TaskPanicError(RuntimeError):
     """Raised when a Rust background task panics before producing a result."""
@@ -2552,35 +2720,6 @@ def register_webtransport_handler(
 def has_webtransport_handler() -> bool: ...
 def handle_webtransport_request(req: Request) -> None: ...
 def close_webtransport_sessions() -> None: ...
-
-@final
-class SyntheticWebTransportStreamPeer:
-    @property
-    def stream_id(self) -> int: ...
-    def push_data(self, /, data: Buffer) -> None: ...
-    def finish_input(self, /) -> None: ...
-    def take_written(self, /) -> bytes: ...
-    def is_finished(self, /) -> bool: ...
-    def stop_error(self) -> int | None: ...
-    def reset_error(self) -> int | None: ...
-
-@final
-class SyntheticWebTransportPeer:
-    def push_client_stream(self, /, stream_id: int = 8) -> SyntheticWebTransportStreamPeer: ...
-    def pop_server_stream(self, /) -> SyntheticWebTransportStreamPeer | None: ...
-    def push_client_uni_stream(self, /, stream_id: int = 10) -> SyntheticWebTransportStreamPeer: ...
-    def pop_server_uni_stream(self, /) -> SyntheticWebTransportStreamPeer | None: ...
-    def push_datagram(self, /, data: Buffer) -> None: ...
-    def pop_sent_datagram(self, /) -> bytes | None: ...
-    def closed_info(self, /) -> tuple[bool, int | None, str | None]: ...
-    def close_from_peer(self, /) -> None: ...
-
-def synthetic_webtransport_pair(
-    session_id: int = 4,
-    path: str = "/wt",
-    headers: Sequence[tuple[bytes, bytes]] | None = None,
-    submit_to_bridge: bool = False,
-) -> tuple[WebTransportSession | bool, SyntheticWebTransportPeer]: ...
 
 type _Headers = Mapping[str, str] | Sequence[tuple[str, str]]
 type _ProviderDialect = Literal[

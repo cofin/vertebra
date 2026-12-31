@@ -12,7 +12,7 @@ from vertebra.extensions.fastapi.fastpath import (
 from vertebra.extensions.web.asgi_headers import append_missing_byte_headers
 from vertebra.extensions.web.asgi_plugin import (
     BaseAsgiOffloadMiddleware,
-    BaseAsgiVertebraPlugin,
+    BaseAsgiPlugin,
     TrackedAsgiSend,
     enter_asgi_server_lifespan,
     extract_fastapi_routes,
@@ -20,7 +20,7 @@ from vertebra.extensions.web.asgi_plugin import (
     wrap_asgi_lifespan,
 )
 from vertebra.extensions.web.asgi_plugin import (
-    FastAPIVertebraConfig as VertebraConfig,
+    FastAPIConfig as VertebraConfig,
 )
 from vertebra.extensions.web.fastpath_base import get_fastapi_json_response
 from vertebra.extensions.web.offload import offload_fastapi_middlewares
@@ -115,7 +115,7 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
         await self._next_app(scope, receive, send)
 
 
-class VertebraPlugin(BaseAsgiVertebraPlugin):
+class VertebraPlugin(BaseAsgiPlugin):
     """FastAPI plugin enabling Rust offload, CompiledDependantPlan fastpath, and Scalar/Swagger/MCP docs."""
 
     __slots__ = (

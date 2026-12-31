@@ -23,6 +23,7 @@ from vertebra._vertebra import (
     STREAM_FLAG_TRAILERS,
     Request,
     Response,
+    RSGIProtocolClosed,
     TopicSubscription,
 )
 from vertebra.framework.app import Vertebra
@@ -211,11 +212,11 @@ async def test_wrapped_scope_matches_unwrapped_scope(protocol: Literal["asgi", "
         assert calls[1] == calls[0]
         return
 
-    rsgi_calls: list[tuple[str, str, str]] = []
+    rsgi_calls: list[tuple[str, str]] = []
 
     async def rsgi_app(scope: Any, proto: Any) -> None:
-        rsgi_calls.append((scope.root_path, scope.path, scope.query_string))
-        proto.response_empty(200, [])
+        rsgi_calls.append((scope.path, scope.query_string))
+        proto.write(200, [])
 
     await RsgiAdapter(rsgi_app, mount_prefix="/api").run_single(
         Request.from_parts("GET", "/api/users/5?x=1", request_id=1)
@@ -223,7 +224,7 @@ async def test_wrapped_scope_matches_unwrapped_scope(protocol: Literal["asgi", "
     await _wrap_rsgi(rsgi_app, pool, add_root_header).run_single(
         Request.from_parts("GET", "/api/users/5?x=1", request_id=2)
     )
-    assert rsgi_calls[0][0] == "/api"
+    assert rsgi_calls[0][0] == "/users/5"
     assert rsgi_calls[1] == rsgi_calls[0]
 
 
@@ -263,35 +264,35 @@ async def _rsgi_raise(scope: Any, protocol: Any) -> None:
 
 
 async def _rsgi_empty_range(scope: Any, protocol: Any) -> None:
-    protocol.response_file_range(206, [], __file__, 5, 5)
+    protocol.write_file_range(206, [], __file__, 5, 5)
 
 
 async def _rsgi_missing_file(scope: Any, protocol: Any) -> None:
-    protocol.response_file(200, [], "/nonexistent/vertebra-missing-file")
+    protocol.write_file(200, [], "/nonexistent/vertebra-missing-file")
 
 
 async def _rsgi_no_response(scope: Any, protocol: Any) -> None:
-    await protocol()
+    await protocol.read()
 
 
 def _rsgi_status(code: int) -> RsgiApp:
     async def app(scope: Any, protocol: Any) -> None:
-        protocol.response_bytes(code, [], b"x")
+        protocol.write_bytes(code, [], b"x")
 
     return app
 
 
 async def _rsgi_stream_then_raise(scope: Any, protocol: Any) -> None:
-    protocol.response_stream(200, [])
+    protocol.writer(200, [])
     msg = "failure before stream bytes"
     raise RuntimeError(msg)
 
 
 def _rsgi_stream_status(code: int) -> RsgiApp:
     async def app(scope: Any, protocol: Any) -> None:
-        transport = protocol.response_stream(code, [])
-        await transport.send_bytes(b"x")
-        await protocol.client_disconnect()
+        writer = protocol.writer(code, [])
+        await writer.write_bytes(b"x")
+        await protocol.watch()
 
     return app
 
@@ -468,18 +469,18 @@ def _chunked_app(
 
 
 async def _rsgi_stream_live(scope: Any, protocol: Any) -> None:
-    transport = protocol.response_stream(200, _RSGI_TEXT)
-    await transport.send_bytes(b"a")
+    writer = protocol.writer(200, _RSGI_TEXT)
+    await writer.write_bytes(b"a")
     await asyncio.sleep(0)
-    await transport.send_str("b")
+    await writer.write_str("b")
     await asyncio.sleep(0)
-    await transport.send_bytes(b"c")
+    await writer.write_bytes(b"c")
 
 
 async def _rsgi_stream_then_return(scope: Any, protocol: Any) -> None:
-    transport = protocol.response_stream(200, _RSGI_TEXT)
+    writer = protocol.writer(200, _RSGI_TEXT)
     for chunk in (b"a", b"b", b"c"):
-        await transport.send_bytes(chunk)
+        await writer.write_bytes(chunk)
 
 
 @pytest.mark.parametrize(
@@ -635,8 +636,8 @@ async def test_app_error_mid_stream_ends_with_error_flag(
     else:
 
         async def rsgi_app(scope: Any, proto: Any) -> None:
-            transport = proto.response_stream(200, [])
-            await transport.send_bytes(b"partial")
+            writer = proto.writer(200, [])
+            await writer.write_bytes(b"partial")
             await asyncio.sleep(0)
             msg = "mid-stream failure"
             raise ValueError(msg)
@@ -703,9 +704,9 @@ async def test_buffered_stream_over_bound_returns_whole_body(
         chunks = [b"%d;" % index for index in range(DEFAULT_STREAM_HIGH_WATERMARK * 3)]
 
         async def rsgi_app(scope: Any, proto: Any) -> None:
-            transport = proto.response_stream(200, _RSGI_TEXT)
+            writer = proto.writer(200, _RSGI_TEXT)
             for chunk in chunks:
-                await transport.send_bytes(chunk)
+                await writer.write_bytes(chunk)
 
         wrapped = _wrap_rsgi(rsgi_app, pool, add_root_header)
 
@@ -1693,26 +1694,26 @@ async def _serve_rsgi(
 
 
 async def _respond_empty(scope: Any, protocol: Any) -> None:
-    protocol.response_empty(204, _RSGI_TEXT)
+    protocol.write(204, _RSGI_TEXT)
 
 
 async def _respond_str(scope: Any, protocol: Any) -> None:
-    protocol.response_str(200, _RSGI_TEXT, "héllo")
+    protocol.write_str(200, _RSGI_TEXT, "héllo")
 
 
 async def _respond_bytes(scope: Any, protocol: Any) -> None:
-    protocol.response_bytes(200, _RSGI_TEXT, memoryview(b"hello"))
+    protocol.write_bytes(200, _RSGI_TEXT, memoryview(b"hello"))
 
 
 def _respond_sync(scope: Any, protocol: Any) -> None:
-    protocol.response_bytes(200, _RSGI_TEXT, b"sync")
+    protocol.write_bytes(200, _RSGI_TEXT, b"sync")
 
 
 class _RsgiObject:
     """RSGI app exposed through ``__rsgi__``."""
 
     async def __rsgi__(self, scope: Any, protocol: Any) -> None:
-        protocol.response_bytes(201, _RSGI_TEXT, b"object")
+        protocol.write_bytes(201, _RSGI_TEXT, b"object")
 
 
 @pytest.mark.parametrize("branch", ["run_single", "spawn_batch"])
@@ -1748,14 +1749,14 @@ async def test_root_middleware_adds_header_to_unary_rsgi_response(
 
 
 async def _echo_call(scope: Any, protocol: Any) -> None:
-    protocol.response_bytes(200, _RSGI_TEXT, await protocol())
+    protocol.write_bytes(200, _RSGI_TEXT, await protocol.read())
 
 
 async def _echo_iter(scope: Any, protocol: Any) -> None:
-    protocol.response_bytes(200, _RSGI_TEXT, b"".join([chunk async for chunk in protocol]))
+    protocol.write_bytes(200, _RSGI_TEXT, b"".join([chunk async for chunk in protocol.reader()]))
 
 
-@pytest.mark.parametrize("app", [_echo_call, _echo_iter], ids=["call", "iterate"])
+@pytest.mark.parametrize("app", [_echo_call, _echo_iter], ids=["read", "reader"])
 async def test_rsgi_app_reads_request_body(app: RsgiApp, pool: EventLoopPool) -> None:
     """An RSGI app reading the protocol gets the request body."""
     wrapped = _wrap_rsgi(app, pool, add_root_header)
@@ -1775,15 +1776,15 @@ async def test_rsgi_file_response_returns_file_bytes(
     pool: EventLoopPool,
     tmp_path: Path,
 ) -> None:
-    """``response_file`` and ``response_file_range`` answer with the file bytes they name."""
+    """``write_file`` and ``write_file_range`` answer with the file bytes without injecting Content-Length."""
     asset = tmp_path / "asset.bin"
     asset.write_bytes(b"0123456789")
 
     async def app(scope: Any, protocol: Any) -> None:
         if file_range is None:
-            protocol.response_file(200, [("content-type", "application/octet-stream")], str(asset))
+            protocol.write_file(200, [("content-type", "application/octet-stream")], str(asset))
         else:
-            protocol.response_file_range(206, [("content-type", "application/octet-stream")], str(asset), *file_range)
+            protocol.write_file_range(206, [("content-type", "application/octet-stream")], str(asset), *file_range)
 
     response = await _wrap_rsgi(app, pool, add_root_header).run_single(
         Request.from_parts("GET", "/api/f", request_id=3)
@@ -1791,30 +1792,30 @@ async def test_rsgi_file_response_returns_file_bytes(
 
     assert response.status == (200 if file_range is None else 206)
     assert bytes(response.body) == expected
-    assert _header(response, "content-length") == str(len(expected))
+    assert _header(response, "content-length") is None
     assert _header(response, "content-type") == "application/octet-stream"
     assert _header(response, "x-root") == "1"
 
 
 async def _str_then_bytes(scope: Any, protocol: Any) -> None:
-    protocol.response_str(200, _RSGI_TEXT, "first")
-    protocol.response_bytes(202, [("content-type", "application/octet-stream")], b"second")
+    protocol.write_str(200, _RSGI_TEXT, "first")
+    protocol.write_bytes(202, [("content-type", "application/octet-stream")], b"second")
 
 
-async def _file_then_empty(scope: Any, protocol: Any) -> None:
-    protocol.response_file(200, [], __file__)
-    protocol.response_empty(204, [])
+async def _empty_then_file(scope: Any, protocol: Any) -> None:
+    protocol.write(204, [])
+    protocol.write_file(200, [], __file__)
 
 
 @pytest.mark.parametrize(
     ("app", "status", "body"),
     [
-        pytest.param(_str_then_bytes, 202, b"second", id="str-then-bytes"),
-        pytest.param(_file_then_empty, 204, b"", id="file-then-empty"),
+        pytest.param(_str_then_bytes, 200, b"first", id="str-then-bytes"),
+        pytest.param(_empty_then_file, 204, b"", id="empty-then-file"),
     ],
 )
-async def test_rsgi_last_response_call_wins(app: RsgiApp, status: int, body: bytes, pool: EventLoopPool) -> None:
-    """The last ``response_*`` call sets the status, headers, and body."""
+async def test_rsgi_first_response_call_wins(app: RsgiApp, status: int, body: bytes, pool: EventLoopPool) -> None:
+    """The first ``write*`` call sets the status, headers, and body; subsequent calls are ignored."""
     response = await _wrap_rsgi(app, pool).run_single(Request.from_parts("GET", "/api/x", request_id=4))
 
     assert response.status == status
@@ -1822,15 +1823,15 @@ async def test_rsgi_last_response_call_wins(app: RsgiApp, status: int, body: byt
 
 
 async def test_rsgi_empty_file_range_raises_value_error(pool: EventLoopPool) -> None:
-    """``response_file_range`` with ``start >= end`` raises ``ValueError`` inside the app."""
+    """``write_file_range`` with ``start >= end`` raises ``ValueError`` inside the app."""
     errors: list[BaseException] = []
 
     async def app(scope: Any, protocol: Any) -> None:
         try:
-            protocol.response_file_range(206, [], __file__, 3, 2)
+            protocol.write_file_range(206, [], __file__, 3, 2)
         except ValueError as exc:
             errors.append(exc)
-        protocol.response_empty(416, [])
+        protocol.write(416, [])
 
     response = await _wrap_rsgi(app, pool).run_single(Request.from_parts("GET", "/api/x", request_id=6))
 
@@ -1839,15 +1840,15 @@ async def test_rsgi_empty_file_range_raises_value_error(pool: EventLoopPool) -> 
 
 
 def _send_missing_file(protocol: Any) -> None:
-    protocol.response_file(200, [], "/nonexistent/vertebra-missing-file")
+    protocol.write_file(200, [], "/nonexistent/vertebra-missing-file")
 
 
 def _send_missing_range(protocol: Any) -> None:
-    protocol.response_file_range(206, [], "/nonexistent/vertebra-missing-file", 0, 4)
+    protocol.write_file_range(206, [], "/nonexistent/vertebra-missing-file", 0, 4)
 
 
 def _send_reversed_range(protocol: Any) -> None:
-    protocol.response_file_range(206, [], __file__, 3, 2)
+    protocol.write_file_range(206, [], __file__, 3, 2)
 
 
 @pytest.mark.parametrize(
@@ -1861,7 +1862,7 @@ def _send_reversed_range(protocol: Any) -> None:
 async def test_rsgi_file_call_raises_inside_app_like_native_protocol(
     send: Callable[[Any], None], pool: EventLoopPool
 ) -> None:
-    """A failing ``response_file*`` call raises inside the app with the native protocol's error."""
+    """A failing ``write_file*`` call raises inside the app with the native protocol's error."""
     errors: list[tuple[type[BaseException], str]] = []
 
     async def app(scope: Any, protocol: Any) -> None:
@@ -1869,7 +1870,7 @@ async def test_rsgi_file_call_raises_inside_app_like_native_protocol(
             send(protocol)
         except (OSError, ValueError) as exc:
             errors.append((type(exc), str(exc)))
-            protocol.response_empty(404, [])
+            protocol.write(404, [])
 
     native = await RsgiAdapter(app, mount_prefix="/api").run_single(Request.from_parts("GET", "/api/f", request_id=1))
     wrapped = await _wrap_rsgi(app, pool, add_root_header).run_single(Request.from_parts("GET", "/api/f", request_id=2))
@@ -1894,10 +1895,10 @@ async def test_rsgi_middleware_cancel_stops_app_before_returning(
             if cleanup_awaits_disconnect:
                 await asyncio.sleep(100)
             else:
-                await protocol.client_disconnect()
+                await protocol.watch()
         except asyncio.CancelledError:
             if cleanup_awaits_disconnect:
-                await protocol.client_disconnect()
+                await protocol.watch()
             outcome.append("cancelled")
             raise
 
@@ -1917,13 +1918,13 @@ async def test_rsgi_middleware_cancel_stops_app_before_returning(
     assert outcome == ["cancelled", "middleware"]
 
 
-async def test_rsgi_client_disconnect_resolves_after_response(pool: EventLoopPool) -> None:
-    """``client_disconnect()`` resolves once the endpoint has the app's response."""
+async def test_rsgi_watch_resolves_after_response(pool: EventLoopPool) -> None:
+    """``watch()`` resolves once the endpoint has the app's response."""
     watchers: list[asyncio.Task[None]] = []
 
     async def app(scope: Any, protocol: Any) -> None:
-        watchers.append(asyncio.ensure_future(protocol.client_disconnect()))
-        protocol.response_bytes(200, _RSGI_TEXT, b"ok")
+        watchers.append(asyncio.ensure_future(protocol.watch()))
+        protocol.write_bytes(200, _RSGI_TEXT, b"ok")
 
     response = await _wrap_rsgi(app, pool).run_single(Request.from_parts("GET", "/api/x", request_id=9))
 
@@ -1943,19 +1944,19 @@ class _FloodingApp:
         self.disconnects: list[asyncio.Future[None]] = []
 
     async def __call__(self, scope: Any, protocol: Any) -> None:
-        self.disconnects.append(asyncio.ensure_future(protocol.client_disconnect()))
-        transport = protocol.response_stream(200, [])
+        self.disconnects.append(asyncio.ensure_future(protocol.watch()))
+        writer = protocol.writer(200, [])
         try:
             for index in range(self.total):
                 if index == DEFAULT_STREAM_HIGH_WATERMARK:
                     self.blocked.set()
-                await transport.send_bytes(b"%d," % index)
+                await writer.write_bytes(b"%d," % index)
                 self.sent.append(index)
         except asyncio.CancelledError:
             self.outcome.append("cancelled")
             try:
-                await transport.send_bytes(b"late")
-            except ConnectionResetError:
+                await writer.write_bytes(b"late")
+            except RSGIProtocolClosed:
                 self.outcome.append("reset")
             raise
         finally:
@@ -1987,7 +1988,7 @@ async def test_rsgi_send_waits_at_queue_bound_until_drained(pool: EventLoopPool,
 
 
 async def test_rsgi_early_close_with_full_queue_stops_app(pool: EventLoopPool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Closing the stream while the app waits on a full queue ends the app and resolves ``client_disconnect()``."""
+    """Closing the stream while the app waits on a full queue ends the app and resolves ``watch()``."""
     recorder = _Client(reset_at_frame=0)
     monkeypatch.setattr(responses.streaming, "submit_stream_frame", recorder.stream)
     app = _FloodingApp(DEFAULT_STREAM_HIGH_WATERMARK + 100)

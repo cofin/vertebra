@@ -251,7 +251,7 @@ def test_mssql_entra_remote_host_rejects_unencrypted_login_modes(encryption: str
     remote = "entra_user@sql.remote.example:1433/appdb"
     if source == "dbapi_vtb_url":
         with pytest.raises(vertebra_dbapi.InterfaceError, match="encryption") as dbapi_exc:
-            vertebra_dbapi.connect(f"mssql+vtb://{remote}?encryption={encryption}", token_provider=provider)
+            vertebra_dbapi.connect(f"mssql+vertebra://{remote}?encryption={encryption}", token_provider=provider)
         assert isinstance(dbapi_exc.value.__cause__, ImproperConfigurationError)
         return
     with pytest.raises(ImproperConfigurationError, match="encryption") as exc_info:
@@ -279,7 +279,7 @@ def test_mssql_entra_remote_host_rejects_trust_server_certificate(encryption: st
     remote = f"entra_user@sql.remote.example:1433/appdb?encryption={encryption}"
     if source == "dbapi_vtb_url":
         with pytest.raises(vertebra_dbapi.InterfaceError, match="trust_server_certificate") as dbapi_exc:
-            vertebra_dbapi.connect(f"mssql+vtb://{remote}&trust_server_certificate=true", token_provider=provider)
+            vertebra_dbapi.connect(f"mssql+vertebra://{remote}&trust_server_certificate=true", token_provider=provider)
         assert isinstance(dbapi_exc.value.__cause__, ImproperConfigurationError)
         return
     with pytest.raises(ImproperConfigurationError, match="trust_server_certificate"):
@@ -347,10 +347,10 @@ def test_mssql_entra_token_provider_reexport_and_ropc_doc() -> None:
     [
         ({}, "compatible"),
         ({"encryption": "required", "tls_profile": "compatible"}, "compatible"),
+        ({"encryption": "strict", "trust_server_certificate": True, "tls_profile": "compatible"}, "compatible"),
         ({"encryption": "strict", "tls_profile": "strict"}, "strict"),
         ({"encryption": "strict", "tls_profile": " Strict "}, "strict"),
         ({"encryption": "verify-full", "tls_profile": "strict"}, "strict"),
-        ({"encryption": "strict", "trust_server_certificate": True, "tls_profile": "strict"}, "strict"),
     ],
 )
 def test_mssql_tls_profile_accepted_combinations(kwargs: dict[str, Any], expected: str) -> None:
@@ -372,6 +372,10 @@ def test_mssql_tls_profile_accepted_combinations(kwargs: dict[str, Any], expecte
         ({"encryption": "required", "tls_profile": "strict"}, "cannot be combined with"),
         ({"encryption": "optional", "tls_profile": "strict"}, "cannot be combined with"),
         ({"encryption": "not_supported", "tls_profile": "strict"}, "cannot be combined with"),
+        (
+            {"encryption": "strict", "trust_server_certificate": True, "tls_profile": "strict"},
+            "trust_server_certificate",
+        ),
     ],
 )
 def test_mssql_tls_profile_rejected_combinations(kwargs: dict[str, Any], match_pattern: str) -> None:

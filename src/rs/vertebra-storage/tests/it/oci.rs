@@ -127,7 +127,7 @@ async fn test_oci_cavage_signing_and_native_rest_v2_crud() {
 #[tokio::test]
 async fn test_oci_streaming_get_opts_conditional_put_copy_and_paginated_list() {
     use _storage::oci::OciObjectStore;
-    use futures::TryStreamExt;
+    use futures_util::TryStreamExt;
     use object_store::path::Path as StorePath;
     use object_store::{
         Attribute, AttributeValue, Attributes, CopyMode, CopyOptions, GetOptions, GetRange,

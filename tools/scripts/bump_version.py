@@ -7,19 +7,26 @@ import sys
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 __all__ = (
+    "CHANGELOG_FILES",
     "VersionChange",
     "bump_workspace_version",
     "compute_next_version",
     "discover_companion_pyprojects",
     "main",
     "read_current_version",
+    "stamp_changelog_text",
 )
 
+CHANGELOG_FILES: tuple[str, ...] = ("CHANGELOG.md", "docs/changelog/index.md")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_H2_RE = re.compile(r"^## ", re.MULTILINE)
 _SEMVER_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-(?P<pre>alpha|beta|rc)\.(?P<pre_n>\d+))?$")
 _TOML_SECTION_RE = re.compile(r"^\[{1,2}(?P<header>[^\]]+)\]{1,2}[ \t]*(?:#.*)?$", re.MULTILINE)
+_UNRELEASED_RE = re.compile(r"^## Unreleased[ \t]*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -121,7 +128,56 @@ def _replace_exact_once(text: str, old: str, new: str, *, label: str) -> str:
     return text.replace(old, new, 1)
 
 
-def _plan_changes(repo_root: Path, old: str, new: str) -> tuple[VersionChange, ...]:
+def stamp_changelog_text(
+    text: str,
+    new_version: str,
+    release_date: str,
+    *,
+    label: str,
+) -> tuple[str | None, str | None]:
+    """Stamp ``## Unreleased`` with ``## <new_version> (<release_date>)`` when entries exist.
+
+    Returns ``(updated_text, warning)``. When no ``## Unreleased`` heading is present, returns
+    ``(None, None)``. When the section exists but contains only whitespace, returns ``(None, warning)``.
+    Raises ``ValueError`` if more than one ``## Unreleased`` heading appears in the file.
+    """
+    matches = list(_UNRELEASED_RE.finditer(text))
+    if not matches:
+        return None, None
+    if len(matches) > 1:
+        msg = f"{label}: expected at most 1 '## Unreleased' heading, found {len(matches)}"
+        raise ValueError(msg)
+    match = matches[0]
+    line_end = match.end()
+    next_heading = _H2_RE.search(text, line_end)
+    section_end = next_heading.start() if next_heading is not None else len(text)
+    body = text[line_end:section_end]
+    if not body.strip():
+        return None, f"{label}: '## Unreleased' is empty; skipped stamping"
+    stripped_body = body.lstrip("\r\n")
+    updated = f"{text[:line_end]}\n\n## {new_version} ({release_date})\n\n{stripped_body}{text[section_end:]}"
+    return updated, None
+
+
+def _validate_release_date(release_date: str | None) -> str:
+    """Return a validated ``YYYY-MM-DD`` release date string, defaulting to UTC today."""
+    if release_date is None:
+        return datetime.now(UTC).date().isoformat()
+    if _DATE_RE.fullmatch(release_date) is None:
+        msg = f"Invalid release date {release_date!r}; expected YYYY-MM-DD"
+        raise ValueError(msg)
+    date.fromisoformat(release_date)
+    return release_date
+
+
+def _plan_changes(
+    repo_root: Path,
+    old: str,
+    new: str,
+    *,
+    release_date: str | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[VersionChange, ...]:
     """Plan every workspace version and companion pin update without writing files."""
     companions = discover_companion_pyprojects(repo_root)
     companion_names = tuple(path.parent.name for path in companions)
@@ -206,6 +262,30 @@ def _plan_changes(repo_root: Path, old: str, new: str) -> tuple[VersionChange, .
     )
     changes.append(VersionChange(path=pkg_json_path, replacements=('"version"',), updated_text=pkg_json_text))
 
+    new_match = _SEMVER_RE.match(new)
+    if new_match is not None and new_match.group("pre") is None:
+        stamped_date = _validate_release_date(release_date)
+        for rel_changelog in CHANGELOG_FILES:
+            changelog_path = repo_root / rel_changelog
+            if not changelog_path.is_file():
+                continue
+            updated_changelog, warning = stamp_changelog_text(
+                changelog_path.read_text(encoding="utf-8"),
+                new,
+                stamped_date,
+                label=rel_changelog,
+            )
+            if warning is not None and warnings is not None:
+                warnings.append(warning)
+            if updated_changelog is not None:
+                changes.append(
+                    VersionChange(
+                        path=changelog_path,
+                        replacements=(f"## Unreleased -> ## {new} ({stamped_date})",),
+                        updated_text=updated_changelog,
+                    )
+                )
+
     return tuple(changes)
 
 
@@ -214,15 +294,17 @@ def bump_workspace_version(
     *,
     action: str | None = None,
     explicit_version: str | None = None,
+    release_date: str | None = None,
     dry_run: bool = False,
+    _warnings: list[str] | None = None,
 ) -> tuple[str, str, tuple[VersionChange, ...]]:
-    """Compute, validate, and optionally apply a workspace-wide version bump."""
+    """Compute, validate, and optionally apply a workspace-wide version bump and changelog stamp."""
     current = read_current_version(repo_root)
     target = compute_next_version(current, action=action, explicit_version=explicit_version)
     if target == current:
         msg = f"Target version {target!r} matches current version"
         raise ValueError(msg)
-    changes = _plan_changes(repo_root, current, target)
+    changes = _plan_changes(repo_root, current, target, release_date=release_date, warnings=_warnings)
     if not dry_run:
         for change in changes:
             change.path.write_text(change.updated_text, encoding="utf-8")
@@ -244,6 +326,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         dest="explicit_version",
         default=None,
         help="Explicit target version (X.Y.Z or X.Y.Z-(alpha|beta|rc).N).",
+    )
+    parser.add_argument(
+        "--date",
+        dest="release_date",
+        default=None,
+        help="Release date (YYYY-MM-DD) used when stamping '## Unreleased' changelog headings (defaults to UTC today).",
     )
     parser.add_argument(
         "--dry-run",
@@ -270,11 +358,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.action is None and args.explicit_version is None:
         parser.error("specify one of show, patch, minor, major, finalize, or --version")
 
+    warnings: list[str] = []
     current, target, changes = bump_workspace_version(
         repo_root,
         action=args.action,
         explicit_version=args.explicit_version,
+        release_date=args.release_date,
         dry_run=args.dry_run,
+        _warnings=warnings,
     )
     mode = "Would bump" if args.dry_run else "Bumped"
     total_edits = sum(len(change.replacements) for change in changes)
@@ -282,6 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for change in changes:
         rel = change.path.relative_to(repo_root).as_posix()
         sys.stdout.write(f"  {rel} ({len(change.replacements)}): {', '.join(change.replacements)}\n")
+    for warning in warnings:
+        sys.stderr.write(f"warning: {warning}\n")
     return 0
 
 

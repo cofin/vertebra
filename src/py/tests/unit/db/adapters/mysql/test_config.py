@@ -30,7 +30,7 @@ from vertebra.typing import ImproperConfigurationError
 def test_mysql_config_dsn_parsing_and_redaction() -> None:
     """Verify MySQLConfig parses URL parameters, validates inputs, and redacts secrets in repr."""
     cfg = MySQLConfig.from_url(
-        "mysql+vtb://usr:super-secret@db.internal:3307/appdb?charset=utf8mb4&autocommit=true&ssl_mode=verify-ca&statement_cache_capacity=64",
+        "mysql+vertebra://usr:super-secret@db.internal:3307/appdb?charset=utf8mb4&autocommit=true&ssl_mode=verify-ca&statement_cache_capacity=64",
         min_size=2,
         max_size=5,
         iam_auth_options={"access_token": "oauth-secret-token"},

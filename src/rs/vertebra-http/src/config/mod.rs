@@ -219,7 +219,7 @@ impl Default for ServerConfig {
             h2_adaptive_window: true,
             h2_initial_stream_window_size: None,
             h2_initial_connection_window_size: None,
-            h2_max_concurrent_streams: None,
+            h2_max_concurrent_streams: Some(200),
             h2_keep_alive_interval_ms: None,
             h2_max_header_list_size: Some(65_536),
             header_read_timeout: Duration::from_secs(10),
@@ -430,8 +430,8 @@ impl ServerConfig {
                 ));
             }
             (Some(_), None) | (None, Some(_)) => {
-                eprintln!(
-                    "[vertebra] warning: both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY must be set for TLS"
+                return Err(
+                    "both VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY must be set for TLS".to_string(),
                 );
             }
             (None, None) => {}
@@ -501,9 +501,10 @@ impl ServerConfig {
 
         if let Ok(raw_offload) = std::env::var("VERTEBRA_OFFLOAD_CONFIG")
             && !raw_offload.trim().is_empty()
-            && let Err(e) = config.apply_offload_json(&raw_offload)
         {
-            eprintln!("[vertebra] warning: failed to parse VERTEBRA_OFFLOAD_CONFIG: {e}");
+            config
+                .apply_offload_json(&raw_offload)
+                .map_err(|e| format!("failed to parse VERTEBRA_OFFLOAD_CONFIG: {e}"))?;
         }
         if config.cross_origin_isolation.enabled() {
             config.frontend_asset_dir = std::env::var("VERTEBRA_STATIC_DIR")
@@ -521,14 +522,18 @@ impl ServerConfig {
             }
         }
 
+        let free_threaded_env = cfg!(Py_GIL_DISABLED)
+            && !matches!(
+                std::env::var("PYTHON_GIL").as_deref(),
+                Ok("1") | Ok("true") | Ok("TRUE") | Ok("True")
+            );
         // Topology and worker config (must run before thread budgeting so topology is finalized)
-        config.apply_topology_and_workers_env(cfg!(Py_GIL_DISABLED), |k| std::env::var(k).ok());
+        config.apply_topology_and_workers_env(free_threaded_env, |k| std::env::var(k).ok());
 
         // Thread scaling config (clamped to available_parallelism / cgroup quota for Tokio)
         let available_cpus = num_cpus();
-        config.apply_runtime_thread_env(available_cpus, cfg!(Py_GIL_DISABLED), |k| {
-            std::env::var(k).ok()
-        });
+        config
+            .apply_runtime_thread_env(available_cpus, free_threaded_env, |k| std::env::var(k).ok());
         if let Ok(python) = std::env::var("VERTEBRA_PYTHON_BIN") {
             config.workers.python_bin = python;
         }
@@ -568,6 +573,12 @@ impl ServerConfig {
             && let Ok(n) = v.parse::<u64>()
         {
             config.backpressure.max_queue_time = Duration::from_millis(n);
+        }
+        if let Ok(v) = std::env::var("VERTEBRA_BP_OVERLOAD_STATUS")
+            && let Ok(code) = v.trim().parse::<u16>()
+            && (400..=599).contains(&code)
+        {
+            config.backpressure.overload_status = Some(code);
         }
         // Circuit breaker knobs.
         let cb: &mut CircuitBreakerConfig = &mut config.backpressure.circuit_breaker;
@@ -873,6 +884,22 @@ impl ServerConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        if let Some(raw) = get_env("VERTEBRA_MAX_CONNECTIONS")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            self.max_connections = n;
+        }
+        if let Some(raw) = get_env("VERTEBRA_H2_MAX_CONCURRENT_STREAMS")
+            && let Ok(n) = raw.trim().parse::<u32>()
+            && n > 0
+        {
+            self.h2_max_concurrent_streams = Some(n);
+        }
+        if let Some(raw) = get_env("VERTEBRA_KEEPALIVE_TIMEOUT_MS")
+            && let Ok(n) = raw.trim().parse::<u64>()
+        {
+            self.keepalive_timeout = Duration::from_millis(n);
+        }
         if let Some(raw) = get_env("VERTEBRA_H2_MAX_HEADER_LIST_SIZE")
             && let Ok(n) = raw.trim().parse::<u32>()
             && n > 0

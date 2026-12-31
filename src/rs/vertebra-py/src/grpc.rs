@@ -18,10 +18,7 @@ use vertebra_core::grpc::{
 };
 use vertebra_core::ipc::{FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS};
 
-use crate::transport::{
-    ResponseSubmitter, StreamFramePart, closed_streams, shm_transport_initialized,
-    with_buffer_slice,
-};
+use crate::transport::{ResponseSubmitter, StreamFramePart, closed_streams, with_buffer_slice};
 use vertebra_core::transport::push_compact_pair;
 
 const STATE_OPEN: u8 = 0;
@@ -64,28 +61,40 @@ impl<'a, 'py> FromPyObject<'a, 'py> for MaxMessageBytesArg {
 }
 
 /// Encode `grpc-status`, `grpc-message`, and `grpc-status-details-bin` as compact headers.
-fn encode_trailers(status: GrpcStatus, message: &str, details: Option<&[u8]>) -> Vec<u8> {
+fn encode_trailers(status: GrpcStatus, message: &str, details: Option<&[u8]>) -> PyResult<Vec<u8>> {
     let mut trailers = Vec::with_capacity(32 + message.len() + details.map_or(0, <[u8]>::len));
-    push_compact_pair(
+    if !push_compact_pair(
         &mut trailers,
         b"grpc-status",
         status.as_code_str().as_bytes(),
-    );
-    if !message.is_empty() {
-        push_compact_pair(
+    ) {
+        return Err(PyValueError::new_err(
+            "gRPC status trailer exceeds compact wire limits",
+        ));
+    }
+    if !message.is_empty()
+        && !push_compact_pair(
             &mut trailers,
             b"grpc-message",
             percent_encode_grpc_message(message).as_bytes(),
-        );
+        )
+    {
+        return Err(PyValueError::new_err(
+            "gRPC message trailer exceeds compact wire limits",
+        ));
     }
-    if let Some(details) = details {
-        push_compact_pair(
+    if let Some(details) = details
+        && !push_compact_pair(
             &mut trailers,
             b"grpc-status-details-bin",
             STANDARD_NO_PAD.encode(details).as_bytes(),
-        );
+        )
+    {
+        return Err(PyValueError::new_err(
+            "gRPC details trailer exceeds compact wire limits",
+        ));
     }
-    trailers
+    Ok(trailers)
 }
 
 /// One gRPC call's response: messages, headers, and trailers, framed and sent in Rust.
@@ -153,7 +162,7 @@ impl GrpcResponseStream {
             self.state.load(Ordering::Acquire),
             STATE_FINISHED | STATE_PEER_CLOSED
         ) {
-            closed_streams::forget_stream(self.request_id);
+            closed_streams::forget_stream_with_py(py, self.request_id);
             return Ok(());
         }
         self.finish(
@@ -164,9 +173,9 @@ impl GrpcResponseStream {
         )
     }
 
-    fn mark_peer_closed(&self) {
+    fn mark_peer_closed(&self, py: Python<'_>) {
         self.state.store(STATE_PEER_CLOSED, Ordering::Release);
-        closed_streams::forget_stream(self.request_id);
+        closed_streams::forget_stream_with_py(py, self.request_id);
     }
 
     /// Send one message, and the OK trailers after it when `finish` is set.
@@ -199,7 +208,7 @@ impl GrpcResponseStream {
         let mut frame = bytes::BytesMut::new();
         encode_grpc_frame(payload, false, &mut frame);
         let trailers = if finish {
-            encode_trailers(GrpcStatus::Ok, "", None)
+            encode_trailers(GrpcStatus::Ok, "", None)?
         } else {
             Vec::new()
         };
@@ -229,10 +238,10 @@ impl GrpcResponseStream {
             self.headers_submitted.store(true, Ordering::Release);
         }
         if finish {
-            closed_streams::forget_stream(self.request_id);
+            closed_streams::forget_stream_with_py(py, self.request_id);
         }
         if delivery? == StreamDelivery::Closed {
-            self.mark_peer_closed();
+            self.mark_peer_closed(py);
             return Err(PyConnectionResetError::new_err("stream closed by peer"));
         }
         self.messages_sent.fetch_add(1, Ordering::Relaxed);
@@ -250,11 +259,15 @@ impl GrpcResponseStream {
         max_message_bytes: MaxMessageBytesArg,
     ) -> PyResult<Self> {
         let mut content_type_header = Vec::with_capacity(16 + content_type.len());
-        push_compact_pair(
+        if !push_compact_pair(
             &mut content_type_header,
             b"content-type",
             content_type.as_bytes(),
-        );
+        ) {
+            return Err(PyValueError::new_err(
+                "content_type exceeds compact wire limits",
+            ));
+        }
         closed_streams::register_stream(request_id);
         Ok(Self {
             request_id,
@@ -304,6 +317,12 @@ impl GrpcResponseStream {
                 "gRPC status {status} is outside 0 through 16"
             )));
         };
+        let trailers = match details {
+            Some(details) if !details.is_none() => with_buffer_slice(py, details, |bytes| {
+                encode_trailers(status, message, Some(bytes))
+            })?,
+            _ => encode_trailers(status, message, None)?,
+        };
         let _first_submit = self.first_submit_guard(py);
         let previous = loop {
             let current = self.state.load(Ordering::Acquire);
@@ -314,7 +333,7 @@ impl GrpcResponseStream {
                     ));
                 }
                 STATE_PEER_CLOSED => {
-                    closed_streams::forget_stream(self.request_id);
+                    closed_streams::forget_stream_with_py(py, self.request_id);
                     return Ok(());
                 }
                 _ => {}
@@ -326,12 +345,6 @@ impl GrpcResponseStream {
             {
                 break current;
             }
-        };
-        let trailers = match details {
-            Some(details) if !details.is_none() => with_buffer_slice(py, details, |bytes| {
-                Ok(encode_trailers(status, message, Some(bytes)))
-            })?,
-            _ => encode_trailers(status, message, None),
         };
         let headers = StreamFramePart {
             flags: FIRST_MESSAGE_FLAGS,
@@ -354,7 +367,7 @@ impl GrpcResponseStream {
         if previous == STATE_OPEN {
             self.headers_submitted.store(true, Ordering::Release);
         }
-        closed_streams::forget_stream(self.request_id);
+        closed_streams::forget_stream_with_py(py, self.request_id);
         result.map(|_| ())
     }
 
@@ -381,11 +394,7 @@ impl GrpcResponseStream {
             STATE_PEER_CLOSED => true,
             STATE_OPEN | STATE_HEADERS_SENT => {
                 let request_id = self.request_id;
-                let closed = if shm_transport_initialized() {
-                    closed_streams::stream_closed(request_id)
-                } else {
-                    py.detach(|| closed_streams::stream_closed(request_id))
-                };
+                let closed = closed_streams::stream_closed(Some(py), request_id);
                 if !closed {
                     return false;
                 }
@@ -398,7 +407,7 @@ impl GrpcResponseStream {
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
-                            closed_streams::forget_stream(request_id);
+                            closed_streams::forget_stream_with_py(py, request_id);
                             return true;
                         }
                         Err(next) => current = next,
@@ -442,14 +451,12 @@ mod tests {
     #[test]
     fn trailers_encode_status_message_and_details() {
         assert_eq!(
-            decoded(&encode_trailers(GrpcStatus::Ok, "", None)),
+            decoded(&encode_trailers(GrpcStatus::Ok, "", None).unwrap()),
             vec![("grpc-status".into(), "0".into())]
         );
-        let trailers = decoded(&encode_trailers(
-            GrpcStatus::NotFound,
-            "missing task",
-            Some(b"\x08\x05"),
-        ));
+        let trailers = decoded(
+            &encode_trailers(GrpcStatus::NotFound, "missing task", Some(b"\x08\x05")).unwrap(),
+        );
         assert_eq!(
             trailers,
             vec![

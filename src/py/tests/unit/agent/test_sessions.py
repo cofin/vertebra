@@ -12,22 +12,20 @@ import pytest
 from sqlalchemy import text as sa_text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from vertebra.agent import (
-    AgentMessage,
-    AlchemySessionStore,
-    KVSessionStore,
-    MemorySessionStore,
-    ObjectStoreSessionStore,
-    SQLSpecSessionStore,
-)
+from vertebra.agent import AgentMessage
 from vertebra.agent.sessions import (
     APP_STATE_PREFIX,
     TEMP_STATE_PREFIX,
     USER_STATE_PREFIX,
     AgentSessionStore,
+    AlchemySessionStore,
     BufferedSessionStore,
+    KVSessionStore,
+    MemorySessionStore,
+    ObjectStoreSessionStore,
     ScopedSessionStore,
     SessionRevisionConflictError,
+    SQLSpecSessionStore,
 )
 from vertebra.agent.sessions.sql import _next_cas_timestamp
 from vertebra.framework.security import KVSessionStore as SecurityKVSessionStore

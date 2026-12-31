@@ -7,7 +7,7 @@ manifests using HMAC-SHA256 (HS256) JWS detached or compact envelopes.
 import binascii
 import hashlib
 import hmac
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import msgspec
 
@@ -55,7 +55,7 @@ class AgentCardSigner:
     @classmethod
     def sign(cls, card: AgentCard, secret: bytes | str) -> AgentCard:
         """Sign an AgentCard with HMAC-SHA256 and return a new AgentCard with signature."""
-        secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+        secret_bytes = cls._validate_secret(secret)
         protected_header_json = encode_json_sorted(cls.PROTECTED_HEADER)
         protected_b64 = cls._b64url_encode(protected_header_json)
         payload_bytes = cls.canonical_payload_bytes(card)
@@ -75,10 +75,10 @@ class AgentCardSigner:
     @classmethod
     def verify(cls, card: AgentCard, secret: bytes | str) -> bool:
         """Verify the first valid JWS signature on the card using HMAC-SHA256."""
+        secret_bytes = cls._validate_secret(secret)
         if not card.signatures:
             return False
 
-        secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
         payload_bytes = cls.canonical_payload_bytes(card)
         payload_b64 = cls._b64url_encode(payload_bytes)
 
@@ -101,11 +101,32 @@ class AgentCardSigner:
         return False
 
     @staticmethod
+    def _validate_secret(secret: bytes | str) -> bytes:
+        """Validate that an HMAC secret is non-blank and at least 32 bytes."""
+        if isinstance(secret, str):
+            if not secret.strip():
+                msg = "AgentCardSigner secret must not be empty or blank"
+                raise ValueError(msg)
+            secret_bytes = secret.encode("utf-8")
+        else:
+            secret_bytes = bytes(secret)
+            if not secret_bytes.strip():
+                msg = "AgentCardSigner secret must not be empty or blank"
+                raise ValueError(msg)
+        if len(secret_bytes) < _MIN_HMAC_SECRET_BYTES:
+            msg = f"AgentCardSigner secret must be at least {_MIN_HMAC_SECRET_BYTES} bytes"
+            raise ValueError(msg)
+        return secret_bytes
+
+    @staticmethod
     def _b64url_encode(data: bytes) -> str:
         """Encode bytes using URL-safe Base64 without trailing '=' padding."""
         return encode_b64url(data)
 
     @staticmethod
     def _b64url_decode(s: str) -> bytes:
-        """Decode URL-safe Base64 string with optional stripped padding."""
-        return decode_b64url(s, validate=False)
+        """Decode URL-safe Base64 string with strict character validation."""
+        return decode_b64url(s, validate=True)
+
+
+_MIN_HMAC_SECRET_BYTES: Final[int] = 32

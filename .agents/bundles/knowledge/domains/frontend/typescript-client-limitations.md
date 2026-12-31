@@ -40,7 +40,7 @@ sources:
     title: "EventSource cursor reset and deduplication"
   - id: pkg-json
     resource: repo:src/ts/vertebra-client/package.json
-    title: "Package manifest with version 0.13.0, 26 exports, peer dependencies, and zero runtime dependencies"
+    title: "Package manifest with 26 exports, peer dependencies, and zero runtime dependencies"
   - id: tsup-config
     resource: repo:src/ts/vertebra-client/tsup.config.ts
     title: "ESM-only tsup build configuration with sourcemap disabled"
@@ -172,7 +172,7 @@ sources:
 # TypeScript Client SDK Limitations
 
 <!-- truth: start -->
-- `@vertebra/client` (`0.13.0`, zero runtime dependencies, ESM-only, `26` exports: `.` plus `25` subpaths including `./sse`, `./websocket`, and granular `./agent/{mcp,a2a,a2ui,stream,workflow}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
+- `@vertebra/client` (zero runtime dependencies, ESM-only, `26` exports: `.` plus `25` subpaths including `./sse`, `./websocket`, and granular `./agent/{mcp,a2a,a2ui,stream,workflow}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
 - `HttpClient` retries only replayable bodies on `GET`/`HEAD`, non-blank `Idempotency-Key`, or explicit `retry: true`, integrates optional `csrf`, and shares true-LRU `BoundedKeySet` (`1024` capacity) with `SseClient` and `WebSocketClient` [^client-ts] [^csrf-ts] [^lru-set-ts].
 - `ApexOfflineOutbox` is memory-only (`maxCapacity = 512`, FIFO eviction, serialized `flush()` with `ApexConflictError` on `409`/`412`), and `ApexRegion` parses `<vertebra-island>` tags with regexes without DOM mounting or hydration [^apex-ts].
 - `AgentStreamClient` supports `headers`, `credentials`, `csrf`, `timeoutMs`, and SSE metadata while omitting `tokenProvider`, auto-reconnect, and custom paths; `WorkflowLiveSubscriber` is read-only over its private `LiveStateClient` [^agent-stream-ts] [^agent-workflow-ts].
@@ -289,7 +289,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ## Intentional Design Choices
 
-- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`0.13.0`, `sideEffects: false`, `26` exports: `.` plus `25` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. React, Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
+- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`sideEffects: false`, `26` exports: `.` plus `25` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. React, Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
 - **Fail-closed security defaults**:
   - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to safe or explicitly idempotent calls [^client-ts].
   - `ACPClient` rejects JSON-RPC batches, defaults `clientCapabilities` to `fs=false` and `terminal=false`, enforces `wss://` (or loopback `ws://` with `allowInsecureLoopback`) and same-origin / `allowedOrigins` checks on `connectToken`, and cancels permission requests when `onPermissionRequest` is absent or throws [^acp-client-ts] [^acp-parsers-ts].
@@ -309,7 +309,7 @@ This chapter documents verified remaining support boundaries, intentional design
 ## External Browser, Runtime, and Protocol Constraints
 
 - **Browser `EventSource` API (`src/sse.ts`)**: Browser `EventSource` supports `GET` only, forbids custom headers (such as `Authorization`), cannot attach `Last-Event-ID` on reconnect (requiring `lastEventIdQueryParam` query parameters), cannot expose server `retry:` directives, and requires per-event listeners (no wildcard). `connect()` is an SSR no-op when `EventSource` is undefined [^sse-ts].
-- **Browser `WebSocket` authentication (`src/websocket.ts`, `src/acp/client.ts`)**: Browser `WebSocket` cannot send custom `Authorization` headers [^ws-ts] [^acp-client-ts]. `WebSocketClient` uses `vertebra.ticket.<ticket>` subprotocols and leaves native header auth to caller-supplied `connectSocket`; `ACPClient` uses a single-use query parameter (`connectToken`, with `RESERVED_CONNECT_TOKEN_PARAMS` blocking `access_token`, `authorization`, `bearer`, `jwt`, and `token`) [^acp-parsers-ts]. `WebSocketClient.connect()` is an SSR no-op when neither `WebSocket` nor `connectSocket` exists.
+- **Browser `WebSocket` authentication (`src/websocket.ts`, `src/acp/client.ts`)**: Browser `WebSocket` cannot send custom `Authorization` headers [^ws-ts] [^acp-client-ts]. `WebSocketClient` uses single-use `wsct.` connect-token subprotocols and leaves native header auth to caller-supplied `connectSocket`; `ACPClient` (`@vertebra/client/agent/acp`) uses a single-use query parameter (`connectToken`, with `RESERVED_CONNECT_TOKEN_PARAMS` blocking `access_token`, `authorization`, `bearer`, `jwt`, and `token`) [^acp-parsers-ts]. `WebSocketClient.connect()` is an SSR no-op when neither `WebSocket` nor `connectSocket` exists.
 - **Browser `HttpOnly` cookies and SSR (`src/csrf.ts`)**: JavaScript cannot read `HttpOnly` cookies, so CSRF token lookup requires a `<meta>` tag or `globalThis.__VERTEBRA_CSRF_TOKEN__` and returns `null` during SSR [^csrf-ts].
 - **Emerging WebMCP browser global (`src/webmcp.ts`)**: `WebMCP` depends on the non-standard `document.modelContext ?? navigator.modelContext` browser API, which is absent in most runtimes [^webmcp-ts].
 - **Browser WebAssembly API (`src/wasm.ts`)**: JavaScript `WebAssembly` provides no fuel or epoch preemption, no `memory.grow()` limit hook, and no WASI sandbox, unlike Python `WASMPluginHost` [^wasm-ts].
@@ -318,7 +318,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 This chapter covers source modules under `src/ts/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
 
-[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with version 0.13.0, 26 exports, peer dependencies, and zero runtime dependencies.
+[^pkg-json]: `src/ts/vertebra-client/package.json`: Package manifest with 26 exports, peer dependencies, and zero runtime dependencies.
 [^tsup-config]: `src/ts/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
 [^client-ts]: `src/ts/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
 [^lru-set-ts]: `src/ts/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.

@@ -188,7 +188,7 @@ impl SseTopicBuffer {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
-            entries: VecDeque::with_capacity(cap),
+            entries: VecDeque::new(),
         }
     }
 
@@ -526,8 +526,8 @@ impl Default for SseHubConfig {
             heartbeat_interval: Duration::from_secs(15),
             subscriber_queue: 64,
             idle_ttl: Duration::from_secs(3600),
-            max_topics: 100_000,
-            max_scoped_topics: 100_000,
+            max_topics: 16_384,
+            max_scoped_topics: 16_384,
             sweep_interval: Duration::from_secs(30),
         }
     }

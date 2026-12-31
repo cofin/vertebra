@@ -178,8 +178,14 @@ impl WsConnectionRegistry {
             .iter()
             .map(|entry| entry.value().close_tx.clone())
             .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         for tx in handles {
-            let _ = tx.send((code, reason.to_owned())).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let per_socket = (deadline - now).min(Duration::from_millis(200));
+            let _ = tokio::time::timeout(per_socket, tx.send((code, reason.to_owned()))).await;
         }
     }
 }
@@ -229,10 +235,15 @@ fn has_header_token(headers: &HeaderMap, name: HeaderName, expected: &str) -> bo
 /// non-browser clients continue to connect; browser requests carrying an `Origin` header
 /// are rejected when `allowed_origins` is empty unless `"*"` is explicitly configured.
 pub fn validate_origin(headers: &HeaderMap, allowed_origins: &[&str]) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let first = origins.next();
+    if origins.next().is_some() {
+        return false;
+    }
     if allowed_origins.contains(&"*") {
         return true;
     }
-    let Some(origin_val) = headers.get(header::ORIGIN) else {
+    let Some(origin_val) = first else {
         return allowed_origins.is_empty();
     };
     if allowed_origins.is_empty() {
@@ -308,7 +319,7 @@ pub fn build_h2_handshake_response(decision: WebSocketHandshakeDecision) -> Resp
 /// Construct either a `101 Switching Protocols` response or a pre-upgrade HTTP rejection response.
 pub fn build_handshake_response(
     sec_websocket_key: &str,
-    negotiate_deflate: bool,
+    _negotiate_deflate: bool,
     decision: WebSocketHandshakeDecision,
 ) -> Response<Full<Bytes>> {
     match decision {
@@ -327,15 +338,6 @@ pub fn build_handshake_response(
                 && let Ok(val) = HeaderValue::from_str(&proto)
             {
                 builder = builder.header(header::SEC_WEBSOCKET_PROTOCOL, val);
-            }
-
-            if negotiate_deflate {
-                builder = builder.header(
-                    header::SEC_WEBSOCKET_EXTENSIONS,
-                    HeaderValue::from_static(
-                        "permessage-deflate; client_no_context_takeover; server_no_context_takeover",
-                    ),
-                );
             }
 
             for (name, value) in headers {
@@ -390,9 +392,14 @@ pub async fn run_ws_connection<S>(
     let (close_tx, mut close_rx) = mpsc::channel::<(u16, String)>(1);
     let conn_id = registry.register(path, subprotocol, close_tx);
 
-    let mut ping_ticker = tokio::time::interval(config.ping_interval);
-    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ping_ticker.tick().await;
+    let mut ping_ticker = (!config.ping_interval.is_zero()).then(|| {
+        let mut ticker = tokio::time::interval(config.ping_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker
+    });
+    if let Some(ref mut ticker) = ping_ticker {
+        ticker.tick().await;
+    }
 
     let mut last_activity = Instant::now();
 
@@ -511,8 +518,12 @@ pub async fn run_ws_connection<S>(
                     }
                 }
             }
-            _ = ping_ticker.tick() => {
-                if last_activity.elapsed() >= config.idle_timeout {
+            _ = async {
+                if let Some(ref mut ticker) = ping_ticker {
+                    ticker.tick().await;
+                }
+            }, if ping_ticker.is_some() => {
+                if !config.idle_timeout.is_zero() && last_activity.elapsed() >= config.idle_timeout {
                     let close = CloseFrame {
                         code: CloseCode::Away,
                         reason: "Idle timeout".into(),

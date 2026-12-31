@@ -369,6 +369,13 @@ impl MssqlClientConfig {
         if self.tls_profile != TlsProfile::Strict {
             return Ok(());
         }
+        if self.trust_server_certificate {
+            return Err(MssqlError::config(
+                "MSSQL tls_profile `strict` cannot be combined with \
+                 trust_server_certificate=true because it skips server certificate verification"
+                    .to_string(),
+            ));
+        }
         let cloud_connector = self
             .cloudsql
             .as_ref()
@@ -529,6 +536,14 @@ impl MssqlClientConfig {
         let tls_mode = match self.encryption {
             MssqlEncryptionMode::Strict => {
                 if self.trust_server_certificate {
+                    if self.tls_profile == TlsProfile::Strict {
+                        return Err(MssqlError::config(
+                            "MSSQL tls_profile `strict` cannot be combined with \
+                             trust_server_certificate=true because it skips server certificate \
+                             verification"
+                                .to_string(),
+                        ));
+                    }
                     TlsMode::Require
                 } else if self.ca_pem.is_some() {
                     TlsMode::VerifyCa
@@ -839,11 +854,23 @@ mod tests {
         assert_eq!(opts.tls_mode, TlsMode::VerifyFull);
         opts.validate_tls_profile().unwrap();
 
-        let trusted = MssqlClientConfig::from_dsn(
+        let trusted_err = MssqlClientConfig::from_dsn(
             "mssql://sa:pw@sql.internal/master?encrypt=strict&trust_server_certificate=true&tls_profile=strict",
         )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            trusted_err.contains("trust_server_certificate"),
+            "{trusted_err}"
+        );
+
+        let compatible_trusted = MssqlClientConfig::from_dsn(
+            "mssql://sa:pw@sql.internal/master?encrypt=strict&trust_server_certificate=true",
+        )
         .unwrap();
-        let opts = trusted.to_connect_options("sql.internal", 1433).unwrap();
+        let opts = compatible_trusted
+            .to_connect_options("sql.internal", 1433)
+            .unwrap();
         assert_eq!(opts.tls_mode, TlsMode::Require);
         opts.validate_tls_profile().unwrap();
 

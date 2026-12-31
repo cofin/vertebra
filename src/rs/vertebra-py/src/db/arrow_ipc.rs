@@ -8,38 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_buffer::Buffer as ArrowBuffer;
 use arrow_ipc::reader::RecordBatchDecoder;
+pub(super) use vertebra_db::arrow_ffi::ipc_panic_message;
+use vertebra_db::arrow_ffi::{read_ipc_meta_header, validate_ipc_record_batch};
 
 use super::cursor::ArrowBacking;
 
+#[cfg(test)]
 pub(super) const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF; 4];
-
-#[inline]
-fn read_ipc_meta_header(payload: &[u8], mut pos: usize) -> Result<(usize, usize), String> {
-    if payload.len().saturating_sub(pos) < 4 {
-        return Err("corrupt Arrow IPC stream: truncated message length".to_string());
-    }
-    let mut word = [0u8; 4];
-    word.copy_from_slice(&payload[pos..pos + 4]);
-    pos += 4;
-    if word == IPC_CONTINUATION_MARKER {
-        if payload.len() - pos < 4 {
-            return Err("corrupt Arrow IPC stream: truncated continuation length".to_string());
-        }
-        word.copy_from_slice(&payload[pos..pos + 4]);
-        pos += 4;
-    }
-    let raw_meta_len = i32::from_le_bytes(word);
-    if raw_meta_len == 0 {
-        return Ok((pos, 0));
-    }
-    let meta_len = usize::try_from(raw_meta_len).map_err(|_| {
-        format!("invalid Arrow IPC stream: negative metadata length {raw_meta_len}")
-    })?;
-    if payload.len() - pos < meta_len {
-        return Err("corrupt Arrow IPC stream: truncated message metadata".to_string());
-    }
-    Ok((pos, meta_len))
-}
 
 #[inline]
 fn read_ipc_message_body_len(meta: &[u8]) -> Result<usize, String> {
@@ -183,61 +158,6 @@ pub(super) fn parse_ipc_schema_only(payload: &[u8]) -> Result<arrow_schema::Sche
 
 type IpcArrowError = arrow_schema::ArrowError;
 type IpcBatchResult = Result<arrow_array::RecordBatch, IpcArrowError>;
-
-#[inline]
-fn ipc_range_within_body(offset: i64, length: i64, body_len: usize) -> bool {
-    match (usize::try_from(offset), usize::try_from(length)) {
-        (Ok(offset), Ok(length)) => offset
-            .checked_add(length)
-            .is_some_and(|end| end <= body_len),
-        _ => false,
-    }
-}
-
-/// Rejects record-batch metadata whose buffers fall outside the message body or whose field
-/// nodes carry negative, overflowing, or inconsistent counts, which `arrow-ipc` slices without
-/// checking.
-fn validate_arrow_ipc_batch_ranges(
-    batch: &arrow_ipc::RecordBatch<'_>,
-    body_len: usize,
-) -> Result<(), String> {
-    if usize::try_from(batch.length()).is_err() {
-        return Err(format!(
-            "corrupt Arrow IPC stream: invalid record batch length {}",
-            batch.length()
-        ));
-    }
-    if let Some(buffers) = batch.buffers() {
-        for (index, buffer) in buffers.iter().enumerate() {
-            if !ipc_range_within_body(buffer.offset(), buffer.length(), body_len) {
-                return Err(format!(
-                    "corrupt Arrow IPC stream: buffer {index} (offset {}, length {}) exceeds message body length {body_len}",
-                    buffer.offset(),
-                    buffer.length()
-                ));
-            }
-        }
-    }
-    if let Some(nodes) = batch.nodes() {
-        for (index, node) in nodes.iter().enumerate() {
-            let valid = match (
-                usize::try_from(node.length()),
-                usize::try_from(node.null_count()),
-            ) {
-                (Ok(node_len), Ok(null_count)) => null_count <= node_len,
-                _ => false,
-            };
-            if !valid {
-                return Err(format!(
-                    "corrupt Arrow IPC stream: field node {index} has invalid length {} or null count {}",
-                    node.length(),
-                    node.null_count()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 #[inline]
 fn ipc_int_byte_width(int: Option<arrow_ipc::Int<'_>>, default: i64) -> i64 {
@@ -633,14 +553,6 @@ fn validate_compiled_batch_layout(
     Ok(())
 }
 
-pub(super) fn ipc_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("unknown panic")
-}
-
 /// Zero-copy single-pass Arrow IPC batch iterator that parses each message FlatBuffer once,
 /// validates buffer ranges and compiled field layouts, and runs decoding inside `catch_unwind`.
 pub(super) struct SinglePassIpcBatches {
@@ -703,8 +615,7 @@ impl SinglePassIpcBatches {
                             "invalid Arrow IPC stream: missing record batch header".to_string(),
                         )
                     })?;
-                    validate_arrow_ipc_batch_ranges(&batch, body_len)
-                        .map_err(IpcArrowError::IpcError)?;
+                    validate_ipc_record_batch(&batch, body_len).map_err(IpcArrowError::IpcError)?;
                     validate_compiled_batch_layout(&batch, &self.layout.root_ops, version)
                         .map_err(IpcArrowError::IpcError)?;
                     let record_batch = RecordBatchDecoder::try_new(
@@ -725,7 +636,7 @@ impl SinglePassIpcBatches {
                         )
                     })?;
                     if let Some(batch) = dict.data() {
-                        validate_arrow_ipc_batch_ranges(&batch, body_len)
+                        validate_ipc_record_batch(&batch, body_len)
                             .map_err(IpcArrowError::IpcError)?;
                         if let Some(ops) = self.layout.dict_ops.get(&dict.id()) {
                             validate_compiled_batch_layout(&batch, ops, version)

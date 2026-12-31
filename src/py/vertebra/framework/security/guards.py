@@ -14,9 +14,8 @@ from vertebra.di import (
     DIRegistry,
     DIScopeError,
     MissingProviderError,
-    inspect_callable_bindings,
 )
-from vertebra.di.core import unwrap_optional_type
+from vertebra.di.core import inspect_callable_bindings, unwrap_optional_type
 from vertebra.framework.app import State, Vertebra
 from vertebra.framework.params import ParamDeclaration, extract_param_declaration
 from vertebra.framework.routing.router import Controller, Route

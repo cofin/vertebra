@@ -421,7 +421,12 @@ def test_parameter_normalization_copies_mutable_buffers_and_ffi_views() -> None:
     [
         ("postgresql://alice@db.internal/app?sslmode=verify-full", {}, "compatible"),
         ("postgresql://alice@db.internal/app?sslmode=prefer", {"tls_profile": "compatible"}, "compatible"),
-        ("postgresql://alice@db.internal/app?sslmode=require", {"tls_profile": "strict"}, "strict"),
+        ("postgresql://alice@db.internal/app?sslmode=require", {"tls_profile": "compatible"}, "compatible"),
+        (
+            "postgresql://alice@db.internal/app?sslmode=require",
+            {"tls_profile": "strict", "ca_pem": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"},
+            "strict",
+        ),
         ("postgresql://alice@db.internal/app?sslmode=verify-ca", {"tls_profile": " Strict "}, "strict"),
         ("postgresql://alice@db.internal/app?sslmode=verify-full&tls_profile=strict", {}, "strict"),
         (
@@ -481,3 +486,10 @@ def test_tls_profile_strict_rejects_plaintext_capable_sslmode(dsn: str, sslmode:
         build_native_client_options(cfg, env={})
     for accepted in ("'require'", "'verify-ca'", "'verify-full'"):
         assert accepted in str(exc_info.value)
+
+
+def test_tls_profile_strict_rejects_require_without_ca_pem() -> None:
+    """Reject `tls_profile="strict"` with `sslmode="require"` when no `ca_pem` is supplied."""
+    cfg = PostgreSQLConfig(dsn="postgresql://alice@db.internal/app?sslmode=require", tls_profile="strict")
+    with pytest.raises(ImproperConfigurationError, match="ca_pem"):
+        build_native_client_options(cfg, env={})

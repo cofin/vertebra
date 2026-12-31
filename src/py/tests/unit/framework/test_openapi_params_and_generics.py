@@ -10,8 +10,8 @@ import pytest
 from advanced_alchemy.filters import LimitOffsetFilter, SearchFilter
 from advanced_alchemy.service import CursorPagination, OffsetPagination
 
-from vertebra import AppConfig, InitPlugin, RawJsonResponse, RawMsgPackResponse, Vertebra
-from vertebra._vertebra import Request, Response
+from vertebra import AppConfig, Vertebra
+from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, Request, Response
 from vertebra.di import DIRegistry, NamedDependency, Provider, TypeDependency
 from vertebra.framework import openapi as openapi_module
 from vertebra.framework.openapi import OpenAPIConfig, OpenAPIPlugin, OpenAPISpecBuilder
@@ -29,7 +29,7 @@ from vertebra.framework.params import (
     PathParameter,
     QueryParameter,
 )
-from vertebra.framework.plugins import FieldDefinition
+from vertebra.framework.plugins import FieldDefinition, InitPlugin
 from vertebra.framework.routing.router import Controller, Route, Router, get, post
 from vertebra.server.routing.paths import make_handler_id
 from vertebra.utils.serializers import schema_components
@@ -1247,3 +1247,81 @@ def test_openapi_mounted_prefix_resolves_custom_path_converter_schema() -> None:
             "format": "ulid",
             "pattern": r"[0-9A-HJKMNP-TV-Z]{26}",
         }
+
+
+class _BareAuditContext:
+    """Custom service resolved through bare type-keyed DI."""
+
+    def __init__(self, tenant: str, page: int, session_id: str | None) -> None:
+        self.tenant = tenant
+        self.page = page
+        self.session_id = session_id
+
+
+class _BareFilterHandle:
+    """Custom service resolved through a uniquely typed named DI provider."""
+
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+
+
+def test_openapi_bare_di_emits_transitive_params_without_bogus_request_body() -> None:
+    """Bare DI parameters contribute transitive query/header/cookie params without generating bogus requestBody."""
+
+    def provide_audit(
+        x_tenant: Annotated[str, HeaderParameter("X-Tenant-Id", description="Tenant header")],
+        page: Annotated[int, QueryParameter(ge=1, description="Audit page")] = 1,
+        sid: Annotated[str | None, CookieParameter("audit_sid", description="Audit session cookie")] = None,
+    ) -> _BareAuditContext:
+        return _BareAuditContext(tenant=x_tenant, page=page, session_id=sid)
+
+    def provide_filter(
+        tag: Annotated[str, QueryParameter(min_length=1, description="Filter tag")] = "all",
+    ) -> _BareFilterHandle:
+        return _BareFilterHandle(tag=tag)
+
+    @get("/bare-audit")
+    def read_audit(audit: _BareAuditContext, filt: _BareFilterHandle) -> MyItem:
+        _ = (audit, filt)
+        return MyItem(id=1, name="audit")
+
+    @post("/bare-audit")
+    def write_audit(audit: _BareAuditContext, filt: _BareFilterHandle, payload: MyItem) -> MyItem:
+        _ = (audit, filt)
+        return payload
+
+    app = Vertebra(
+        route_handlers=[read_audit, write_audit],
+        dependencies={
+            _BareAuditContext: Provider(provide_audit, key=_BareAuditContext, scope="request", sync_to_thread=False),
+            "named_filter": Provider(provide_filter, key="named_filter", scope="request", sync_to_thread=False),
+        },
+        openapi_config=OpenAPIConfig(title="Bare DI OpenAPI"),
+    )
+
+    for spec in (
+        app.plugins.get(OpenAPIPlugin).builder.build(),
+        OpenAPISpecBuilder.from_app(app).build(),
+    ):
+        get_op = spec["paths"]["/bare-audit"]["get"]
+        assert "requestBody" not in get_op
+        get_params = _params_by_key(get_op)
+        assert get_params[("header", "x-tenant-id")]["required"] is True
+        assert get_params[("header", "x-tenant-id")]["description"] == "Tenant header"
+        assert get_params[("query", "page")]["schema"] == {"type": "integer", "minimum": 1, "default": 1}
+        assert get_params[("cookie", "audit_sid")]["description"] == "Audit session cookie"
+        assert get_params[("query", "tag")]["description"] == "Filter tag"
+
+        post_op = spec["paths"]["/bare-audit"]["post"]
+        assert post_op["requestBody"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/MyItem"
+        }
+        post_params = _params_by_key(post_op)
+        assert ("header", "x-tenant-id") in post_params
+        assert ("query", "page") in post_params
+        assert ("cookie", "audit_sid") in post_params
+        assert ("query", "tag") in post_params
+
+        schemas = spec.get("components", {}).get("schemas", {})
+        assert "_BareAuditContext" not in schemas
+        assert "_BareFilterHandle" not in schemas

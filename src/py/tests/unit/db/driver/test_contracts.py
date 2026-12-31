@@ -1343,7 +1343,7 @@ def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
             "driver_url": "oracle://u:p@db:1521/svc",
             "registry_url": "oracle://scott:tiger@localhost:1521/FREEPDB1",
             "sync_config_cls": OracleSyncConfig,
-            "dbapi_url": "oracle+vtb://localhost:1521/FREEPDB1",
+            "dbapi_url": "oracle+vertebra://localhost:1521/FREEPDB1",
         },
         "mssql": {
             "module": "vertebra.db.adapters.mssql._native",
@@ -1354,7 +1354,7 @@ def test_enterprise_drivers_raise_missing_dependency_when_native_module_absent(
             "driver_url": "mssql://sa:secret@localhost:1433/master",
             "registry_url": "sqlserver://sa:secret@localhost:1433/master",
             "sync_config_cls": MSSQLSyncConfig,
-            "dbapi_url": "mssql+vtb://localhost:1433/master",
+            "dbapi_url": "mssql+vertebra://localhost:1433/master",
         },
     }[engine]
     module_name: str = spec["module"]

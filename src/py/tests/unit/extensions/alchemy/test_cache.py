@@ -671,7 +671,7 @@ def test_decode_enum_rejects_invalid_or_non_enum_targets(target_path: str, membe
 
 async def test_zero_copy_service_mixin_async_repository_pagination() -> None:
     """SchemaServiceMixin with SQLAlchemyAsyncRepositoryService returns OffsetPagination and single schemas."""
-    engine = create_async_engine("sqlite+vtb_async:///:memory:")
+    engine = create_async_engine("sqlite+vertebra_async:///:memory:")
     try:
         async with engine.begin() as conn:
             await conn.run_sync(_CacheBase.metadata.create_all)

@@ -63,7 +63,7 @@ def test_dbapi_standalone_imports_without_sqlalchemy_or_extensions() -> None:
         "import vertebra.db.dbapi as dbapi\n"
         "assert 'vertebra.db.dbapi._sync' not in sys.modules\n"
         "assert 'vertebra.db.dbapi._async' not in sys.modules\n"
-        "conn = dbapi.SyncDBAPIConnection('sqlite+vtb:///:memory:', share_pool=False)\n"
+        "conn = dbapi.SyncDBAPIConnection('sqlite+vertebra:///:memory:', share_pool=False)\n"
         "cur = conn.cursor()\n"
         "cur.execute('SELECT 42 AS answer')\n"
         "assert cur.fetchone() == (42,)\n"
@@ -556,7 +556,7 @@ def test_dbapi_module_connect_and_invalid_url_errors() -> None:
     assert paramstyle == "qmark"
     assert dbapi_pkg.connect is connect
 
-    direct_conn = connect("sqlite+vtb:///:memory:", share_pool=False)
+    direct_conn = connect("sqlite+vertebra:///:memory:", share_pool=False)
     try:
         direct_cur = direct_conn.cursor()
         direct_cur.execute("SELECT 7")
@@ -565,7 +565,7 @@ def test_dbapi_module_connect_and_invalid_url_errors() -> None:
         direct_conn.close()
 
     sync_mod = SyncDBAPIModule(paramstyle="qmark")
-    sync_conn = sync_mod.connect("sqlite+vtb:///:memory:", share_pool=False)
+    sync_conn = sync_mod.connect("sqlite+vertebra:///:memory:", share_pool=False)
     try:
         cur = sync_conn.cursor()
         cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
@@ -576,14 +576,14 @@ def test_dbapi_module_connect_and_invalid_url_errors() -> None:
         sync_conn.close()
 
     with pytest.raises(InterfaceError):
-        sync_mod.connect("unknown+vtb://host/db", share_pool=False)
+        sync_mod.connect("unknown+vertebra://host/db", share_pool=False)
 
 
 @pytest.mark.parametrize(
     ("url", "expected_path", "expect_none_pool_key"),
     [
         ("sqlite:///%3Amemory%3A", ":memory:", True),
-        ("sqlite+vtb:///%3Amemory%3A", ":memory:", True),
+        ("sqlite+vertebra:///%3Amemory%3A", ":memory:", True),
         ("sqlite:///file::memory:?cache=shared", "file::memory:?cache=shared", False),
         ("sqlite:///file:mem_x?mode=memory&cache=shared", "file:mem_x?mode=memory&cache=shared", False),
         ("sqlite:///file:mem_iso?mode=memory", "file:mem_iso?mode=memory", True),
@@ -620,9 +620,9 @@ async def test_sqlite_memory_url_variants_never_create_files(
         sync_conn.close()
 
     async_url = (
-        url.replace("sqlite://", "sqlite+vtb_async://", 1)
+        url.replace("sqlite://", "sqlite+vertebra_async://", 1)
         if url.startswith("sqlite:///")
-        else "sqlite+vtb_async:///%3Amemory%3A"
+        else "sqlite+vertebra_async:///%3Amemory%3A"
     )
     async_conn = AsyncDBAPIConnection(async_url, share_pool=False)
     try:
@@ -657,22 +657,22 @@ def test_dbapi_empty_or_missing_url_raises_interface_error(empty_url: Any) -> No
     ("url", "overrides", "expected_attrs"),
     [
         (
-            "sqlite+vtb:///:memory:",
+            "sqlite+vertebra:///:memory:",
             {"wal_mode": False, "busy_timeout_ms": 1500},
             {"wal_mode": False, "busy_timeout_ms": 1500},
         ),
         (
-            "postgres+vtb://localhost/app",
+            "postgres+vertebra://localhost/app",
             {"application_name": "vtb-app", "statement_timeout_ms": 2500},
             {"application_name": "vtb-app", "statement_timeout_ms": 2500},
         ),
         (
-            "mysql+vtb://localhost/app",
+            "mysql+vertebra://localhost/app",
             {"charset": "latin1", "connect_timeout": 5.0},
             {"charset": "latin1", "connect_timeout": 5.0},
         ),
         (
-            "mssql+vtb://localhost/app",
+            "mssql+vertebra://localhost/app",
             {"application_name": "vtb-mssql", "connect_timeout_ms": 3000},
             {"application_name": "vtb-mssql", "connect_timeout_ms": 3000},
         ),
@@ -692,7 +692,7 @@ def test_dbapi_empty_or_missing_url_raises_interface_error(empty_url: Any) -> No
             {"catalog": "override_cat", "protocol": "thrift"},
         ),
         (
-            "db2+vtb://127.0.0.1:50000/testdb",
+            "db2+vertebra://127.0.0.1:50000/testdb",
             {
                 "application_name": "vtb-db2",
                 "current_schema": "APP",
@@ -707,12 +707,12 @@ def test_dbapi_empty_or_missing_url_raises_interface_error(empty_url: Any) -> No
             },
         ),
         (
-            "db2s+vtb://127.0.0.1:50001/testdb",
+            "db2s+vertebra://127.0.0.1:50001/testdb",
             {"application_name": "vtb-db2s", "connect_timeout_ms": 5000, "tls_enabled": True},
             {"application_name": "vtb-db2s", "connect_timeout_ms": 5000, "tls_enabled": True},
         ),
         (
-            "sybase+vtb://127.0.0.1:5000/master",
+            "sybase+vertebra://127.0.0.1:5000/master",
             {
                 "application_name": "vtb-sybase",
                 "charset": "iso_1",
@@ -727,7 +727,7 @@ def test_dbapi_empty_or_missing_url_raises_interface_error(empty_url: Any) -> No
             },
         ),
         (
-            "sybases+vtb://127.0.0.1:5001/master",
+            "sybases+vertebra://127.0.0.1:5001/master",
             {"application_name": "vtb-sybases", "connect_timeout_ms": 4000, "enable_lowercase_column_names": True},
             {
                 "application_name": "vtb-sybases",
@@ -781,7 +781,7 @@ async def test_dbapi_connect_args_forwarding_and_validation(
     finally:
         sync_conn.close()
 
-    async_url = url.replace("+vtb://", "+vtb_async://", 1) if "+vtb://" in url else url
+    async_url = url.replace("+vertebra://", "+vertebra_async://", 1) if "+vertebra://" in url else url
     async_conn = AsyncDBAPIConnection(async_url, **async_kwargs)
     try:
         for attr, expected in expected_attrs.items():
@@ -801,7 +801,7 @@ async def test_dbapi_connect_args_forwarding_and_validation(
     assert engine_name in str(async_bad_exc.value).lower()
     assert "bad_key" in str(async_bad_exc.value)
 
-    autocommit_conn = connect("sqlite+vtb:///:memory:", share_pool=False, autocommit=True)
+    autocommit_conn = connect("sqlite+vertebra:///:memory:", share_pool=False, autocommit=True)
     try:
         assert autocommit_conn.autocommit is True
     finally:
@@ -941,9 +941,9 @@ def test_dbapi_oracle_module_exposes_native_out_bind_var() -> None:
 async def test_dbapi_native_cursor_raises_dbapi_exception_classes(mode: Literal["sync", "async"]) -> None:
     """Verify native sync/async SQLite cursors raise native PEP 249 exception classes directly."""
     conn: Any = (
-        connect("sqlite+vtb:///:memory:", share_pool=False)
+        connect("sqlite+vertebra:///:memory:", share_pool=False)
         if mode == "sync"
-        else AsyncDBAPIConnection("sqlite+vtb_async:///:memory:", share_pool=False)
+        else AsyncDBAPIConnection("sqlite+vertebra_async:///:memory:", share_pool=False)
     )
     try:
         cur = conn.cursor()
@@ -1097,97 +1097,97 @@ def test_dbapi_package_exception_names_are_native_classes(dbapi_name: str, nativ
         (
             "db2://127.0.0.1:50000/testdb",
             True,
-            "db2+vtb_async://127.0.0.1:50000/testdb",
+            "db2+vertebra_async://127.0.0.1:50000/testdb",
         ),
         (
             "db2://127.0.0.1:50000/testdb",
             False,
-            "db2+vtb://127.0.0.1:50000/testdb",
+            "db2+vertebra://127.0.0.1:50000/testdb",
         ),
         (
             "db2s://127.0.0.1:50001/testdb",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?tls=true",
         ),
         (
             "db2s://127.0.0.1:50001/testdb",
             False,
-            "db2+vtb://127.0.0.1:50001/testdb?tls=true",
+            "db2+vertebra://127.0.0.1:50001/testdb?tls=true",
         ),
         (
             "db2s://127.0.0.1:50001/testdb?application_name=vtb",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?application_name=vtb&tls=true",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?application_name=vtb&tls=true",
         ),
         (
             "db2s://127.0.0.1:50001/testdb#frag",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true#frag",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?tls=true#frag",
         ),
         (
             "db2s://127.0.0.1:50001/testdb?tls=true",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?tls=true",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?tls=true",
         ),
         (
             "db2s://127.0.0.1:50001/testdb?ssl=true",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?ssl=true",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?ssl=true",
         ),
         (
             "db2s://127.0.0.1:50001/testdb?security=ssl",
             True,
-            "db2+vtb_async://127.0.0.1:50001/testdb?security=ssl",
+            "db2+vertebra_async://127.0.0.1:50001/testdb?security=ssl",
         ),
         (
             "sybase://127.0.0.1:5000/master",
             True,
-            "sybase+vtb_async://127.0.0.1:5000/master",
+            "sybase+vertebra_async://127.0.0.1:5000/master",
         ),
         (
             "sybase://127.0.0.1:5000/master",
             False,
-            "sybase+vtb://127.0.0.1:5000/master",
+            "sybase+vertebra://127.0.0.1:5000/master",
         ),
         (
             "sybases://127.0.0.1:5001/master",
             True,
-            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=verify-full",
+            "sybase+vertebra_async://127.0.0.1:5001/master?tls_mode=verify-full",
         ),
         (
             "sybases://127.0.0.1:5001/master",
             False,
-            "sybase+vtb://127.0.0.1:5001/master?tls_mode=verify-full",
+            "sybase+vertebra://127.0.0.1:5001/master?tls_mode=verify-full",
         ),
         (
             "sybases://127.0.0.1:5001/master?charset=utf8",
             True,
-            "sybase+vtb_async://127.0.0.1:5001/master?charset=utf8&tls_mode=verify-full",
+            "sybase+vertebra_async://127.0.0.1:5001/master?charset=utf8&tls_mode=verify-full",
         ),
         (
             "sybases://127.0.0.1:5001/master#frag",
             True,
-            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=verify-full#frag",
+            "sybase+vertebra_async://127.0.0.1:5001/master?tls_mode=verify-full#frag",
         ),
         (
             "sybases://127.0.0.1:5001/master?tls_mode=require",
             True,
-            "sybase+vtb_async://127.0.0.1:5001/master?tls_mode=require",
+            "sybase+vertebra_async://127.0.0.1:5001/master?tls_mode=require",
         ),
         (
             "sybases://127.0.0.1:5001/master?sslmode=verify-ca",
             True,
-            "sybase+vtb_async://127.0.0.1:5001/master?sslmode=verify-ca",
+            "sybase+vertebra_async://127.0.0.1:5001/master?sslmode=verify-ca",
         ),
         (
             "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
             True,
-            "databricks+vtb_async://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+            "databricks+vertebra_async://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
         ),
         (
             "databricks://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
             False,
-            "databricks+vtb://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
+            "databricks+vertebra://test-token-placeholder@adb-12345.cloud.databricks.com/main_cat/analytics?http_path=/sql/protocolv1/o/12345/0102-cluster",
         ),
     ],
 )

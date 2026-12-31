@@ -16,9 +16,18 @@ from collections.abc import (
     Sequence,
 )
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Self, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
-from vertebra.extensions.storage_common import normalize_storage_uri, resolve_object_store_pair
+from vertebra.extensions.storage_common import (
+    ObjectStoreBackendMixin,
+    clean_storage_key,
+    normalize_storage_protocol,
+    normalize_storage_uri,
+    presign_object_async,
+    presign_object_sync,
+    qualify_storage_key,
+    resolve_object_store_pair,
+)
 from vertebra.storage import (
     AsyncGcpTokenCache,
     AsyncObjectStore,
@@ -50,22 +59,11 @@ if TYPE_CHECKING:
     from advanced_alchemy.types.file_object.registry import StorageRegistry
 
 __all__ = (
-    "ObjectStoreBackend",
+    "AlchemyObjectStoreBackend",
     "register_storage_backend",
 )
 
 _READER_BOUNDED_CACHE: Final[WeakIdentityCache[str, bool]] = WeakIdentityCache()
-_PROTOCOL_ALIASES: Final[dict[str, str]] = {
-    "gs": "gcs",
-    "az": "azure",
-    "abfs": "azure",
-    "abfss": "azure",
-    "wasb": "azure",
-    "wasbs": "azure",
-    "adl": "azure",
-    "s3a": "s3",
-    "local": "file",
-}
 
 
 def _inspect_reader_accepts_size(reader: Callable[..., object]) -> bool:
@@ -89,7 +87,7 @@ def _reader_accepts_size(reader: Callable[..., object]) -> bool:
     )
 
 
-class ObjectStoreBackend(AAStorageBackend):
+class AlchemyObjectStoreBackend(ObjectStoreBackendMixin, AAStorageBackend):
     """Advanced Alchemy StorageBackend delegating zero-copy and async I/O to ObjectStore instances."""
 
     driver = "vertebra"
@@ -137,70 +135,14 @@ class ObjectStoreBackend(AAStorageBackend):
         self.protocol = self._normalize_protocol(sync_store.scheme)
 
     @property
-    def closed(self) -> bool:
-        """Return True after `close()` or `aclose()` has been called."""
-        return self._closed
-
-    @property
     def store(self) -> SyncObjectStore:
         """Return the underlying SyncObjectStore instance."""
         return self._sync_store
 
     @property
-    def sync_store(self) -> SyncObjectStore:
-        """Return the underlying SyncObjectStore instance."""
-        return self._sync_store
-
-    @property
-    def async_store(self) -> AsyncObjectStore:
-        """Return the underlying AsyncObjectStore instance."""
-        return self._async_store
-
-    @property
     def prefix(self) -> str:
         """Return the configured object key prefix."""
         return self._prefix
-
-    @property
-    def supports_signing(self) -> bool:
-        """Return True when presigned URL generation is configured on the underlying store."""
-        return self._sync_store.supports_signing
-
-    def close(self) -> None:
-        """Close owned underlying object stores; no-op on injected external stores or repeated calls."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_store:
-            self._sync_store.close()
-            self._async_store.close()
-
-    async def aclose(self) -> None:
-        """Asynchronously close owned underlying object stores; no-op on injected external stores."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_store:
-            await self._async_store.aclose()
-            self._sync_store.close()
-
-    def __enter__(self) -> Self:
-        """Enter the synchronous context manager and return self."""
-        return self
-
-    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Close owned stores when exiting the synchronous context manager."""
-        _ = (exc_type, exc_val, exc_tb)
-        self.close()
-
-    async def __aenter__(self) -> Self:
-        """Enter the asynchronous context manager and return self."""
-        return self
-
-    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
-        """Close owned stores when exiting the asynchronous context manager."""
-        _ = (exc_type, exc_val, exc_tb)
-        await self.aclose()
 
     def get_content(self, path: "PathLike", *, options: Mapping[str, object] | None = None) -> bytes:
         """Read full object bytes synchronously."""
@@ -490,45 +432,37 @@ class ObjectStoreBackend(AAStorageBackend):
 
     def _sign_one(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying SyncObjectStore presigner."""
-        qualified = self._qualify(path)
-        if not self.supports_signing:
-            msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
-            raise NotImplementedError(msg)
-        signer = self._sync_store.presign_put if for_upload else self._sync_store.presign_get
-        return signer(qualified, expires_in_secs=expires_in)
+        return presign_object_sync(
+            self._sync_store,
+            self._qualify(path),
+            expires_in=expires_in,
+            for_upload=for_upload,
+            unavailable_message=f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached",
+        )
 
     async def _sign_one_async(self, path: "PathLike", *, expires_in: int, for_upload: bool) -> str:
         """Sign a single path using the underlying AsyncObjectStore presigner."""
-        qualified = self._qualify(path)
-        if not self.supports_signing:
-            msg = f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached"
-            raise NotImplementedError(msg)
-        signer = self._async_store.presign_put if for_upload else self._async_store.presign_get
-        return await signer(qualified, expires_in_secs=expires_in)
+        return await presign_object_async(
+            self._async_store,
+            self._qualify(path),
+            expires_in=expires_in,
+            for_upload=for_upload,
+            unavailable_message=f"URL signing is not configured for backend {self.key!r}: no SigningConfig is attached",
+        )
 
     def _qualify(self, path: "PathLike") -> str:
         """Normalize a PathLike key and prepend any configured namespace prefix."""
-        cleaned = self._clean_key(path)
-        if not self._prefix:
-            return cleaned
-        if cleaned == self._prefix or cleaned.startswith(f"{self._prefix}/"):
-            return cleaned
-        return f"{self._prefix}/{cleaned}" if cleaned else self._prefix
+        return qualify_storage_key(self._clean_key(path), self._prefix, allow_existing_prefix=True)
 
     @staticmethod
     def _clean_key(path: "PathLike") -> str:
         """Reject parent traversal before a key reaches native storage."""
-        cleaned = os.fspath(path).replace("\\", "/").strip().lstrip("/")
-        if ".." in cleaned.split("/"):
-            msg = f"Parent traversal is not permitted in storage keys: {path}"
-            raise ValueError(msg)
-        return cleaned
+        return clean_storage_key(path)
 
     @staticmethod
     def _normalize_protocol(scheme: str) -> str:
         """Normalize scheme aliases to canonical Advanced Alchemy protocol identifiers."""
-        lowered = scheme.lower()
-        return _PROTOCOL_ALIASES.get(lowered, lowered)
+        return normalize_storage_protocol(scheme, style="alchemy")
 
     @staticmethod
     def _resolve_upload_headers(file_object: "FileObject") -> tuple[str | None, dict[str, str] | None]:
@@ -630,8 +564,8 @@ def register_storage_backend(
     registry: "StorageRegistry | None" = None,
     signing: SigningConfig | None = None,
     token_cache: SyncGcpTokenCache | AsyncGcpTokenCache | None = None,
-) -> ObjectStoreBackend:
-    """Register an ObjectStoreBackend into Advanced Alchemy's `storages` registry."""
+) -> AlchemyObjectStoreBackend:
+    """Register an AlchemyObjectStoreBackend into Advanced Alchemy's `storages` registry."""
     target_registry = storages if registry is None else registry
     if store is not None:
         resolved_key = str(store_or_key) if key == "default" else key
@@ -642,10 +576,10 @@ def register_storage_backend(
     else:
         resolved_key = key
         resolved_store = store_or_key
-    backend = ObjectStoreBackend(
+    backend = AlchemyObjectStoreBackend(
         key=resolved_key, fs=resolved_store, prefix=prefix, signing=signing, token_cache=token_cache
     )
     target_registry.register_backend(backend)
     if set_default:
-        target_registry.set_default_backend("vertebra.extensions.alchemy.storage.ObjectStoreBackend")
+        target_registry.set_default_backend("vertebra.extensions.alchemy.storage.AlchemyObjectStoreBackend")
     return backend

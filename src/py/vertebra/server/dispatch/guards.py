@@ -12,8 +12,8 @@ from vertebra.di import (
     DIContext,
     DIRegistry,
     DIScopeError,
-    inspect_callable_bindings,
 )
+from vertebra.di.core import inspect_callable_bindings
 from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.params import ParamKey
 from vertebra.framework.routing.router import Route

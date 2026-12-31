@@ -31,7 +31,7 @@ from vertebra.utils.concurrency import (
 )
 
 if TYPE_CHECKING:
-    from vertebra.agent.core.sse_hub import StreamBody
+    from vertebra.framework.realtime.streams import StreamBody
 
 __all__ = [
     "SSE_RESYNC_EVENT",

@@ -68,6 +68,15 @@ pub(crate) mod closed_streams {
         closed: bool,
         waiters: Vec<AsyncWaiter>,
         disconnect_cbs: Vec<DisconnectCallback>,
+        sync_disconnects: Vec<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    struct ControlWakeups {
+        wake_ok: Vec<AsyncWaiter>,
+        wake_closed: Vec<AsyncWaiter>,
+        cancel_cbs: Vec<DisconnectCallback>,
+        sync_disconnects: Vec<Arc<(Mutex<bool>, Condvar)>>,
+        notify_cv: bool,
     }
 
     struct ControlState {
@@ -299,14 +308,8 @@ pub(crate) mod closed_streams {
                                 None
                             }
                         };
-                        if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
-                            dispatch_control_wakeups(
-                                None,
-                                wake_ok,
-                                wake_closed,
-                                cancel_cbs,
-                                notify_cv,
-                            );
+                        if let Some(wakeups) = wakeups {
+                            dispatch_control_wakeups(None, wakeups);
                         }
                         if ring_pair.prepare_control_sleep() {
                             let _ = ring_pair.control_notifier.wait(-1);
@@ -321,15 +324,11 @@ pub(crate) mod closed_streams {
     fn apply_control_events_state(
         closed_ids: &[u64],
         credit_grants: &[(u64, u64)],
-    ) -> (
-        Vec<AsyncWaiter>,
-        Vec<AsyncWaiter>,
-        Vec<DisconnectCallback>,
-        bool,
-    ) {
+    ) -> ControlWakeups {
         let mut wake_ok: Vec<AsyncWaiter> = Vec::new();
         let mut wake_closed: Vec<AsyncWaiter> = Vec::new();
         let mut cancel_cbs: Vec<DisconnectCallback> = Vec::new();
+        let mut sync_disconnects: Vec<Arc<(Mutex<bool>, Condvar)>> = Vec::new();
         let mut notify_cv = false;
         {
             let mut st = state_lock();
@@ -353,30 +352,54 @@ pub(crate) mod closed_streams {
                     entry.closed = true;
                     wake_closed.append(&mut entry.waiters);
                     cancel_cbs.append(&mut entry.disconnect_cbs);
+                    sync_disconnects.append(&mut entry.sync_disconnects);
                 } else {
                     st.record_early_closed(request_id);
                 }
             }
         }
-        (wake_ok, wake_closed, cancel_cbs, notify_cv)
+        ControlWakeups {
+            wake_ok,
+            wake_closed,
+            cancel_cbs,
+            sync_disconnects,
+            notify_cv,
+        }
     }
 
-    fn dispatch_control_wakeups(
-        py: Option<Python<'_>>,
-        wake_ok: Vec<AsyncWaiter>,
-        wake_closed: Vec<AsyncWaiter>,
-        cancel_cbs: Vec<DisconnectCallback>,
-        notify_cv: bool,
-    ) {
-        if notify_cv {
+    fn dispatch_control_wakeups(py: Option<Python<'_>>, wakeups: ControlWakeups) {
+        if wakeups.notify_cv {
             CREDIT_CV.notify_all();
         }
-        if !wake_ok.is_empty() || !wake_closed.is_empty() || !cancel_cbs.is_empty() {
+        for signal in wakeups.sync_disconnects {
+            {
+                let mut flag = signal
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *flag = true;
+            }
+            signal.1.notify_all();
+        }
+        if !wakeups.wake_ok.is_empty()
+            || !wakeups.wake_closed.is_empty()
+            || !wakeups.cancel_cbs.is_empty()
+        {
             if let Some(py) = py {
-                schedule_batched_wakeups(py, wake_ok, wake_closed, cancel_cbs);
+                schedule_batched_wakeups(
+                    py,
+                    wakeups.wake_ok,
+                    wakeups.wake_closed,
+                    wakeups.cancel_cbs,
+                );
             } else {
                 Python::attach(|py| {
-                    schedule_batched_wakeups(py, wake_ok, wake_closed, cancel_cbs);
+                    schedule_batched_wakeups(
+                        py,
+                        wakeups.wake_ok,
+                        wakeups.wake_closed,
+                        wakeups.cancel_cbs,
+                    );
                 });
             }
         }
@@ -406,8 +429,8 @@ pub(crate) mod closed_streams {
                 None
             }
         };
-        if let Some((wake_ok, wake_closed, cancel_cbs, notify_cv)) = wakeups {
-            dispatch_control_wakeups(py, wake_ok, wake_closed, cancel_cbs, notify_cv);
+        if let Some(wakeups) = wakeups {
+            dispatch_control_wakeups(py, wakeups);
         }
     }
 
@@ -431,6 +454,7 @@ pub(crate) mod closed_streams {
                 closed: false,
                 waiters: Vec::new(),
                 disconnect_cbs: Vec::new(),
+                sync_disconnects: Vec::new(),
             },
         );
         true
@@ -464,6 +488,7 @@ pub(crate) mod closed_streams {
             closed: false,
             waiters: Vec::new(),
             disconnect_cbs: Vec::new(),
+            sync_disconnects: Vec::new(),
         });
         if let Some(task) = task_obj
             && !entry.disconnect_cbs.iter().any(|cb| cb.cancel_task)
@@ -475,6 +500,48 @@ pub(crate) mod closed_streams {
             });
         }
         Ok(())
+    }
+
+    /// Register a synchronous disconnect condition variable for `request_id` (SHM mode).
+    pub(crate) fn register_sync_disconnect(
+        py: Option<Python<'_>>,
+        request_id: u64,
+        signal: Arc<(Mutex<bool>, Condvar)>,
+    ) {
+        if SHM_TRANSPORT.get().is_none() {
+            return;
+        }
+        drain_ring_control_now(py);
+        let initial = initial_stream_credit();
+        let mut st = state_lock();
+        if st.early_closed.contains(&request_id)
+            || st.entries.get(&request_id).is_some_and(|e| e.closed)
+        {
+            drop(st);
+            {
+                let mut flag = signal
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *flag = true;
+            }
+            signal.1.notify_all();
+            return;
+        }
+        let entry = st.entries.entry(request_id).or_insert_with(|| FlowEntry {
+            credits: initial,
+            closed: false,
+            waiters: Vec::new(),
+            disconnect_cbs: Vec::new(),
+            sync_disconnects: Vec::new(),
+        });
+        if !entry
+            .sync_disconnects
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &signal))
+        {
+            entry.sync_disconnects.push(signal);
+        }
     }
 
     /// Register an async protocol disconnect callback (`target()` called on client disconnect).
@@ -502,6 +569,7 @@ pub(crate) mod closed_streams {
             closed: false,
             waiters: Vec::new(),
             disconnect_cbs: Vec::new(),
+            sync_disconnects: Vec::new(),
         });
         if entry.disconnect_cbs.is_empty() {
             entry.disconnect_cbs.push(DisconnectCallback {
@@ -535,6 +603,7 @@ pub(crate) mod closed_streams {
             closed: false,
             waiters: Vec::new(),
             disconnect_cbs: Vec::new(),
+            sync_disconnects: Vec::new(),
         });
         if entry.closed {
             return Err(PyConnectionResetError::new_err("stream closed by peer"));
@@ -600,6 +669,7 @@ pub(crate) mod closed_streams {
             closed: false,
             waiters: Vec::new(),
             disconnect_cbs: Vec::new(),
+            sync_disconnects: Vec::new(),
         });
         if entry.closed {
             return InlineCreditOutcome::Closed;
@@ -619,7 +689,7 @@ pub(crate) mod closed_streams {
         if let Some(entry) = removed
             && (!entry.waiters.is_empty() || !entry.disconnect_cbs.is_empty())
         {
-            Python::attach(|_| {
+            let _ = Python::try_attach(|_| {
                 drop(entry);
             });
         }
@@ -678,9 +748,9 @@ pub(crate) mod closed_streams {
     }
 
     /// Whether the client of response stream `request_id` went away.
-    pub(crate) fn stream_closed(request_id: u64) -> bool {
+    pub(crate) fn stream_closed(py: Option<Python<'_>>, request_id: u64) -> bool {
         if SHM_TRANSPORT.get().is_some() {
-            drain_ring_control_now(None);
+            drain_ring_control_now(py);
             return reported_closed(request_id);
         }
         let Some(bridge) = BatchBridge::get() else {
@@ -693,10 +763,16 @@ pub(crate) mod closed_streams {
             headers_raw: bytes::Bytes::new(),
             body: bytes::Bytes::new(),
         };
-        matches!(
-            bridge.submit_stream_frame(probe),
-            Ok(StreamDelivery::Closed) | Err(_)
-        )
+        let check = || {
+            matches!(
+                bridge.submit_stream_frame(probe),
+                Ok(StreamDelivery::Closed) | Err(_)
+            )
+        };
+        match py {
+            Some(py) => py.detach(check),
+            None => check(),
+        }
     }
 
     #[cfg(test)]
@@ -717,6 +793,7 @@ pub(crate) mod closed_streams {
                         closed: true,
                         waiters: Vec::new(),
                         disconnect_cbs: Vec::new(),
+                        sync_disconnects: Vec::new(),
                     },
                 );
             }
@@ -744,6 +821,7 @@ pub(crate) mod closed_streams {
                         closed: true,
                         waiters: Vec::new(),
                         disconnect_cbs: Vec::new(),
+                        sync_disconnects: Vec::new(),
                     },
                 );
             }
@@ -758,6 +836,30 @@ pub(crate) mod closed_streams {
                 InlineCreditOutcome::Closed
             );
             assert!(!state_lock().entries.contains_key(&request_id));
+            forget_stream(request_id);
+        }
+
+        #[test]
+        fn apply_control_events_wakes_sync_disconnect_waiters() {
+            let request_id = u64::MAX - 43;
+            let signal = Arc::new((Mutex::new(false), Condvar::new()));
+            {
+                let mut st = state_lock();
+                st.early_closed.remove(&request_id);
+                st.entries.insert(
+                    request_id,
+                    FlowEntry {
+                        credits: 4,
+                        closed: false,
+                        waiters: Vec::new(),
+                        disconnect_cbs: Vec::new(),
+                        sync_disconnects: vec![Arc::clone(&signal)],
+                    },
+                );
+            }
+            let wakeups = apply_control_events_state(&[request_id], &[]);
+            dispatch_control_wakeups(None, wakeups);
+            assert!(*signal.0.lock().unwrap());
             forget_stream(request_id);
         }
     }
@@ -803,8 +905,8 @@ pub fn stream_unregister(py: Python<'_>, request_id: u64) {
 /// Return `True` if the supervisor has reported client disconnect for `request_id`.
 #[pyfunction]
 #[pyo3(name = "stream_is_closed")]
-pub fn stream_is_closed(request_id: u64) -> bool {
-    closed_streams::stream_closed(request_id)
+pub fn stream_is_closed(py: Python<'_>, request_id: u64) -> bool {
+    closed_streams::stream_closed(Some(py), request_id)
 }
 
 #[inline]

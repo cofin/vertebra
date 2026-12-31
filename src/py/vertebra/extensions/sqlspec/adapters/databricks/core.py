@@ -35,8 +35,11 @@ from vertebra.db.driver import (
     QueryCancelledError,
     SerializationFailure,
 )
-from vertebra.extensions.sqlspec.driver.helpers import ensure_utc
-from vertebra.extensions.sqlspec.statement import build_cached_statement_config, coerce_declared_json
+from vertebra.extensions.sqlspec.statement import (
+    DeclaredJsonCoercer,
+    build_cached_statement_config,
+    coerce_declared_json,
+)
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -44,7 +47,6 @@ __all__ = (
     "build_connection_config",
     "build_databricks_schema_target",
     "build_statement_config",
-    "databricks_ensure_utc",
     "databricks_row_value",
     "default_statement_config",
     "driver_profile",
@@ -106,11 +108,7 @@ def build_statement_config(
     json_deserializer: Callable[[str], Any] | None = None,
 ) -> StatementConfig:
     """Build a ``databricks`` statement configuration with optional JSON codecs."""
-    coercer = (
-        coerce_declared_json
-        if json_serializer is None
-        else lambda value, _declared_type: value if value is None or isinstance(value, str) else json_serializer(value)
-    )
+    coercer = coerce_declared_json if json_serializer is None else DeclaredJsonCoercer(json_serializer)
     return build_cached_statement_config(
         "databricks",
         driver_profile,
@@ -267,9 +265,6 @@ def qualify_databricks_table(config: Any, table_name: str) -> str:
     else:
         segments = (table,)
     return ".".join(f"`{segment.replace('`', '``')}`" for segment in segments)
-
-
-databricks_ensure_utc = ensure_utc
 
 
 def databricks_row_value(row: Any, column: str, index: int = 0) -> Any:

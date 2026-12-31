@@ -1,8 +1,9 @@
 import type { ACPClient } from "../acp/client";
 import type { ACPUpdateHandler } from "../acp/types";
-import type { LiveStateClient } from "../live/index";
+import type { LiveStateClient, LiveStateQueryFilter, QueryInvalidator } from "../live/index";
 import type { SseClient, SseEventHandler } from "../sse";
 import type { PubSubWireFrame, WebSocketClient } from "../websocket";
+import type { QueryFilter } from "./query_cache";
 
 export type RealtimeDisposer = () => void;
 
@@ -142,5 +143,65 @@ export function bindACP(
     signal,
     undefined,
     onDispose,
+  );
+}
+
+function applyQueryInvalidation(
+  cache: QueryInvalidator,
+  resolved: QueryFilter | readonly QueryFilter[] | null | undefined,
+): void {
+  if (resolved === null || resolved === undefined) return;
+  if (Array.isArray(resolved)) {
+    for (const item of resolved) {
+      cache.invalidate(item);
+    }
+  } else {
+    cache.invalidate(resolved as QueryFilter);
+  }
+}
+
+export function bindLiveStateInvalidation<S extends Record<string, unknown>>(
+  client: LiveStateClient<S>,
+  cache: QueryInvalidator,
+  filter: LiveStateQueryFilter<S>,
+  options?: { signal?: AbortSignal; onlyOnRemote?: boolean },
+): RealtimeDisposer {
+  return client.bindQueryCache(cache, filter, options);
+}
+
+export function bindSubscriptionInvalidation<T = unknown>(
+  client: WebSocketClient,
+  topic: string,
+  cache: QueryInvalidator,
+  filter:
+    | string
+    | readonly QueryFilter[]
+    | ((data: T, frame: PubSubWireFrame<T>) => QueryFilter | readonly QueryFilter[] | null | undefined),
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return bindSubscription<T>(
+    client,
+    topic,
+    () => (data, frame) => {
+      applyQueryInvalidation(cache, typeof filter === "function" ? filter(data, frame) : filter);
+    },
+    signal,
+  );
+}
+
+export function bindSseInvalidation<T = unknown>(
+  client: SseClient,
+  event: string,
+  cache: QueryInvalidator,
+  filter: string | readonly QueryFilter[] | ((data: T) => QueryFilter | readonly QueryFilter[] | null | undefined),
+  signal?: AbortSignal,
+): RealtimeDisposer {
+  return bindSse<T>(
+    client,
+    event,
+    () => (data) => {
+      applyQueryInvalidation(cache, typeof filter === "function" ? filter(data) : filter);
+    },
+    signal,
   );
 }

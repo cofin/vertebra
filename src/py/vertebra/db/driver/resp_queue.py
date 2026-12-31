@@ -69,12 +69,13 @@ return job_id
 _STORE_CLAIM_LUA: Final[str] = """
 local jobs_key = KEYS[1]
 local claimed_key = KEYS[2]
+local expires_key = KEYS[3]
 local limit = tonumber(ARGV[1])
 local worker_id = ARGV[2]
 local lease_until_ms = tonumber(ARGV[3])
 local now_ms = tonumber(ARGV[4])
 local claimed = {}
-for i = 3, #KEYS do
+for i = 4, #KEYS do
     local remaining = limit - #claimed
     if remaining <= 0 then
         break
@@ -94,6 +95,7 @@ for i = 3, #KEYS do
                 data.updated_at_ms = now_ms
                 local updated = cjson.encode(data)
                 redis.call('HSET', jobs_key, job_id, updated)
+                redis.call('ZREM', expires_key, job_id)
                 redis.call('ZADD', claimed_key, lease_until_ms, job_id)
                 table.insert(claimed, updated)
             end
@@ -193,6 +195,9 @@ else
         local ready_key = tag_prefix .. ':ready:' .. data.queue
         redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
     end
+    if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
+        redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
+    end
 end
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 return 1
@@ -202,6 +207,7 @@ _STORE_RELEASE_LUA: Final[str] = """
 local jobs_key = KEYS[1]
 local claimed_key = KEYS[2]
 local scheduled_key = KEYS[3]
+local expires_key = KEYS[4]
 local job_id = ARGV[1]
 local attempt = tonumber(ARGV[2])
 local delay_ms = ARGV[3]
@@ -236,6 +242,9 @@ else
     local seq = tonumber(data.seq or 0)
     local ready_key = tag_prefix .. ':ready:' .. data.queue
     redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
+end
+if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
+    redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
 end
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 return 1
@@ -349,6 +358,9 @@ for _, job_id in ipairs(stale) do
                 local seq = tonumber(data.seq or 0)
                 local ready_key = tag_prefix .. ':ready:' .. data.queue
                 redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
+                if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
+                    redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
+                end
             end
             redis.call('HSET', jobs_key, job_id, cjson.encode(data))
             reaped = reaped + 1
@@ -1055,7 +1067,7 @@ class SyncRESPQueueStore(
             return []
         now_ms = int(time.time() * 1000)
         lease_until_ms = now_ms + int(lease_seconds * 1000)
-        keys = [self._jobs_key, self._claimed_key, *(self._ready_key(q) for q in queues)]
+        keys = [self._jobs_key, self._claimed_key, self._expires_key, *(self._ready_key(q) for q in queues)]
         raw_items = self._driver.eval_script(
             _STORE_CLAIM_LUA,
             keys=keys,
@@ -1111,7 +1123,7 @@ class SyncRESPQueueStore(
         delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
         res = self._driver.eval_script(
             _STORE_RELEASE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._scheduled_key],
+            keys=[self._jobs_key, self._claimed_key, self._scheduled_key, self._expires_key],
             args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
         )
         return int(res or 0) > 0
@@ -1489,7 +1501,7 @@ class AsyncRESPQueueStore(
             return []
         now_ms = int(time.time() * 1000)
         lease_until_ms = now_ms + int(lease_seconds * 1000)
-        keys = [self._jobs_key, self._claimed_key, *(self._ready_key(q) for q in queues)]
+        keys = [self._jobs_key, self._claimed_key, self._expires_key, *(self._ready_key(q) for q in queues)]
         raw_items = await self._driver.eval_script(
             _STORE_CLAIM_LUA,
             keys=keys,
@@ -1545,7 +1557,7 @@ class AsyncRESPQueueStore(
         delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
         res = await self._driver.eval_script(
             _STORE_RELEASE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._scheduled_key],
+            keys=[self._jobs_key, self._claimed_key, self._scheduled_key, self._expires_key],
             args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
         )
         return int(res or 0) > 0

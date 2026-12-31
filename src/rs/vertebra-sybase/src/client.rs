@@ -282,8 +282,12 @@ impl SybaseClient {
         Ok(true)
     }
 
-    /// Close the client, deallocate cached dynamic statements on a healthy session, drop the
-    /// session, and release any attached broker lease.
+    /// Close the client, deallocate cached dynamic statements on a healthy session, and drop the
+    /// session.
+    ///
+    /// Attached Python close paths call [`Self::release_lease`] after this future finishes, and
+    /// `LeaseGuard::drop` uses `Python::try_attach` as a fallback so async close never re-attaches
+    /// to Python from a Tokio worker thread.
     pub async fn close(&self) -> Result<(), SybaseError> {
         self.closed.store(true, Ordering::Release);
         self.in_transaction.store(false, Ordering::Release);
@@ -302,10 +306,6 @@ impl SybaseClient {
                     break;
                 }
             }
-        }
-
-        if self.lease.is_held() {
-            Python::attach(|py| self.lease.release(py));
         }
 
         Ok(())

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
-use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
+use jsonwebtoken::jwk::{JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,7 +23,15 @@ pub const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const DEFAULT_JWKS_ALGORITHMS: &[&str] = &["RS256", "ES256", "EdDSA"];
 pub const DEFAULT_JWKS_EXCLUDE_PATHS: &[&str] = &[
-    "/healthz", "/readyz", "/livez", "/statusz", "/varz", "/rpcz", "/taskz", "/brokerz",
+    "/healthz",
+    "/readyz",
+    "/livez",
+    "/__vertebra/health",
+    "/statusz",
+    "/varz",
+    "/rpcz",
+    "/taskz",
+    "/brokerz",
 ];
 
 /// Inbound Bearer JWKS verification configuration for `vertebra-http`.
@@ -212,10 +220,16 @@ fn parse_subject_raw(raw: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone)]
+struct CachedJwk {
+    key: Arc<DecodingKey>,
+    alg: Option<Algorithm>,
+}
+
 #[derive(Default)]
 struct JwksCache {
-    keys_by_kid: HashMap<String, DecodingKey>,
-    all_keys: Vec<DecodingKey>,
+    keys_by_kid: HashMap<String, CachedJwk>,
+    all_keys: Vec<CachedJwk>,
     fetched_at: Option<Instant>,
     last_refresh_attempt: Option<Instant>,
 }
@@ -227,18 +241,36 @@ impl JwksCache {
         let mut keys_by_kid = HashMap::new();
         let mut all_keys = Vec::new();
         for jwk in &jwk_set.keys {
-            if matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)) {
+            if let Some(ref key_use) = jwk.common.public_key_use
+                && *key_use != PublicKeyUse::Signature
+            {
                 continue;
             }
+            if let Some(ref ops) = jwk.common.key_operations
+                && !ops.contains(&KeyOperations::Verify)
+            {
+                continue;
+            }
+            let key_alg = match jwk.common.key_algorithm {
+                Some(ka) => match Algorithm::try_from(ka) {
+                    Ok(alg) => Some(alg),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
             let Ok(decoding_key) = DecodingKey::from_jwk(jwk) else {
                 continue;
+            };
+            let cached = CachedJwk {
+                key: Arc::new(decoding_key),
+                alg: key_alg,
             };
             if let Some(ref kid) = jwk.common.key_id
                 && !kid.is_empty()
             {
-                keys_by_kid.insert(kid.clone(), decoding_key.clone());
+                keys_by_kid.insert(kid.clone(), cached.clone());
             }
-            all_keys.push(decoding_key);
+            all_keys.push(cached);
         }
         if all_keys.is_empty() {
             return Err(JwksError::InvalidJwks(
@@ -253,11 +285,45 @@ impl JwksCache {
         })
     }
 
-    fn lookup(&self, kid: Option<&str>) -> Option<&DecodingKey> {
+    fn lookup(&self, kid: Option<&str>) -> Option<&CachedJwk> {
         if let Some(kid) = kid {
             return self.keys_by_kid.get(kid);
         }
         (self.all_keys.len() == 1).then(|| &self.all_keys[0])
+    }
+}
+
+fn validate_jwks_uri(uri: &str) -> Result<(), JwksError> {
+    let parsed: http::Uri = uri
+        .parse()
+        .map_err(|_| JwksError::InvalidConfig(format!("invalid jwks_uri {uri:?}")))?;
+    let Some(host) = parsed.host() else {
+        return Err(JwksError::InvalidConfig(format!(
+            "jwks_uri must include a host, got {uri:?}"
+        )));
+    };
+    match parsed.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => Ok(()),
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {
+            let unbracketed = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
+                || unbracketed
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if is_loopback {
+                Ok(())
+            } else {
+                Err(JwksError::InvalidConfig(format!(
+                    "remote jwks_uri must use https:// (http:// is only allowed for loopback hosts), got {uri:?}"
+                )))
+            }
+        }
+        _ => Err(JwksError::InvalidConfig(format!(
+            "jwks_uri must use https:// (or http:// for loopback), got {uri:?}"
+        ))),
     }
 }
 
@@ -295,13 +361,8 @@ impl JwksVerifier {
             .map(str::trim)
             .filter(|uri| !uri.is_empty())
             .map(str::to_owned);
-        if let Some(ref uri) = normalized_uri
-            && !uri.starts_with("http://")
-            && !uri.starts_with("https://")
-        {
-            return Err(JwksError::InvalidConfig(format!(
-                "jwks_uri must use http:// or https://, got {uri:?}"
-            )));
+        if let Some(ref uri) = normalized_uri {
+            validate_jwks_uri(uri)?;
         }
 
         let normalized_static = config
@@ -437,7 +498,9 @@ impl JwksVerifier {
 
     /// Return `true` when `req_path` is subject to JWKS Bearer verification.
     pub fn should_verify_path(&self, req_path: &str) -> bool {
-        if self.exclude_matcher.matches(req_path) {
+        let norm = vertebra_core::router::collapse_repeated_slashes(req_path);
+        let p = norm.as_ref();
+        if self.exclude_matcher.matches(p) {
             return false;
         }
         if self.protected_prefixes.is_empty() {
@@ -445,7 +508,7 @@ impl JwksVerifier {
         }
         self.protected_prefixes
             .iter()
-            .any(|prefix| path_matches_prefix(req_path, prefix))
+            .any(|prefix| path_matches_prefix(p, prefix))
     }
 
     /// Verify an `Authorization: Bearer <token>` header for HTTP ingress without building a
@@ -471,7 +534,7 @@ impl JwksVerifier {
     async fn prepare_verification<'a>(
         &'a self,
         token: &'a str,
-    ) -> Result<(&'a str, DecodingKey, &'a Validation), JwksError> {
+    ) -> Result<(&'a str, Arc<DecodingKey>, &'a Validation), JwksError> {
         if let Some(ref err) = self.startup_error {
             return Err(JwksError::InvalidConfig(err.clone()));
         }
@@ -486,8 +549,16 @@ impl JwksVerifier {
             return Err(JwksError::DisallowedAlgorithm(format!("{:?}", header.alg)));
         };
 
-        let decoding_key = self.resolve_decoding_key(header.kid.as_deref()).await?;
-        Ok((token, decoding_key, validation))
+        let cached = self.resolve_decoding_key(header.kid.as_deref()).await?;
+        if let Some(key_alg) = cached.alg
+            && key_alg != header.alg
+        {
+            return Err(JwksError::DisallowedAlgorithm(format!(
+                "token alg {:?} does not match JWK alg {:?}",
+                header.alg, key_alg
+            )));
+        }
+        Ok((token, cached.key, validation))
     }
 
     /// Verify a raw JWT string for HTTP ingress without allocating a `serde_json::Value` tree
@@ -507,7 +578,7 @@ impl JwksVerifier {
         })
     }
 
-    async fn resolve_decoding_key(&self, kid: Option<&str>) -> Result<DecodingKey, JwksError> {
+    async fn resolve_decoding_key(&self, kid: Option<&str>) -> Result<CachedJwk, JwksError> {
         let cache_ttl = Duration::from_secs(self.config.cache_ttl_secs);
         {
             let guard = self.cache.read().await;
@@ -612,10 +683,17 @@ impl JwksVerifier {
 }
 
 /// Extract a Bearer token from `Authorization`, returning `Ok(None)` when absent or non-Bearer.
+///
+/// Rejects requests carrying duplicate `Authorization` headers to avoid proxy/downstream
+/// credential ambiguity.
 pub fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, JwksError> {
-    let Some(raw) = headers.get(http::header::AUTHORIZATION) else {
+    let mut auth_values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let Some(raw) = auth_values.next() else {
         return Ok(None);
     };
+    if auth_values.next().is_some() {
+        return Err(JwksError::MalformedAuthHeader);
+    }
     let Ok(text) = raw.to_str() else {
         return Err(JwksError::MalformedAuthHeader);
     };
@@ -725,15 +803,30 @@ fn path_matches_prefix(req_path: &str, prefix: &str) -> bool {
     if prefix == "/" || prefix == "*" {
         return true;
     }
+    let req_norm = vertebra_core::router::normalize_request_path(req_path);
+    let req = req_norm.as_ref();
     if let Some(raw_prefix) = prefix.strip_suffix('*') {
-        return req_path.starts_with(raw_prefix);
+        let pref_collapsed = vertebra_core::router::collapse_repeated_slashes(raw_prefix);
+        let pref = pref_collapsed.as_ref();
+        if pref.is_empty() || pref == "/" {
+            return true;
+        }
+        if let Some(trimmed) = pref.strip_suffix('/') {
+            return req == trimmed
+                || req
+                    .strip_prefix(trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'));
+        }
+        return req.starts_with(pref);
     }
-    if prefix.ends_with('/') {
-        return req_path.starts_with(prefix);
+    let pref_norm = vertebra_core::router::normalize_request_path(prefix);
+    let pref = pref_norm.as_ref();
+    if pref == "/" {
+        return true;
     }
-    req_path == prefix
-        || req_path
-            .strip_prefix(prefix)
+    req == pref
+        || req
+            .strip_prefix(pref)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -1191,5 +1284,102 @@ mod tests {
             extract_payload_segment("hdr.eyJzdWIiOiJhIn0==.sig").unwrap(),
             "eyJzdWIiOiJhIn0"
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_https_remote_uri_single_auth_header_key_ops_alg_and_normalized_paths() {
+        // Remote plain HTTP JWKS URI is rejected while loopback HTTP and remote HTTPS succeed.
+        assert!(
+            JwksVerifier::from_config(JwksConfig {
+                jwks_uri: Some("http://auth.example.com/.well-known/jwks.json".to_owned()),
+                ..JwksConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            JwksVerifier::from_config(JwksConfig {
+                jwks_uri: Some("http://127.0.0.1:8080/.well-known/jwks.json".to_owned()),
+                ..JwksConfig::default()
+            })
+            .is_ok()
+        );
+        assert!(
+            JwksVerifier::from_config(JwksConfig {
+                jwks_uri: Some("https://auth.example.com/.well-known/jwks.json".to_owned()),
+                ..JwksConfig::default()
+            })
+            .is_ok()
+        );
+
+        // Duplicate Authorization headers are rejected as malformed.
+        let mut dup_auth = HeaderMap::new();
+        dup_auth.append(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok.one.sig"),
+        );
+        dup_auth.append(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok.two.sig"),
+        );
+        assert!(matches!(
+            extract_bearer_token(&dup_auth),
+            Err(JwksError::MalformedAuthHeader)
+        ));
+
+        // Keys without `verify` in `key_ops` are skipped, and JWK `alg` mismatches are rejected.
+        let (enc_key, mut jwk_sign_only) = make_ec_keypair_jwk(Some("sign-only"));
+        jwk_sign_only["key_ops"] = serde_json::json!(["sign"]);
+        let (_, mut jwk_verify) = make_ec_keypair_jwk(Some("verify-es256"));
+        jwk_verify["key_ops"] = serde_json::json!(["verify"]);
+        let hs_secret = b"key-alg-mismatch-secret-bytes-0123456";
+        let mut hs_jwk = make_hs256_jwk(hs_secret, "hs-256-only");
+        hs_jwk["key_ops"] = serde_json::json!(["verify"]);
+
+        let verifier = JwksVerifier::from_config(JwksConfig {
+            static_jwks_json: Some(
+                serde_json::json!({ "keys": [jwk_sign_only, jwk_verify, hs_jwk] }).to_string(),
+            ),
+            algorithms: vec!["ES256".to_owned(), "HS256".to_owned(), "HS384".to_owned()],
+            protected_prefixes: vec!["/api/".to_owned()],
+            ..JwksConfig::default()
+        })
+        .unwrap();
+
+        let claims = TestClaims {
+            sub: Some("u1"),
+            iss: None,
+            aud: None,
+            exp: now_secs() + 120,
+            nbf: None,
+            role: "user",
+        };
+        let mut sign_only_hdr = Header::new(Algorithm::ES256);
+        sign_only_hdr.kid = Some("sign-only".to_owned());
+        let sign_only_tok = encode(&sign_only_hdr, &claims, &enc_key).unwrap();
+        assert!(matches!(
+            verifier.verify_token_for_ingress(&sign_only_tok).await,
+            Err(JwksError::UnknownKey(_))
+        ));
+
+        let mut mismatch_hdr = Header::new(Algorithm::HS384);
+        mismatch_hdr.kid = Some("hs-256-only".to_owned());
+        let mismatch_tok = encode(
+            &mismatch_hdr,
+            &claims,
+            &EncodingKey::from_secret(hs_secret).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verifier.verify_token_for_ingress(&mismatch_tok).await,
+            Err(JwksError::DisallowedAlgorithm(_))
+        ));
+
+        // Path normalization collapses `//` and folds trailing `/` consistently, and excludes
+        // `/__vertebra/health` by default.
+        assert!(!verifier.should_verify_path("/__vertebra/health"));
+        assert!(!verifier.should_verify_path("//__vertebra/health"));
+        assert!(verifier.should_verify_path("//api/users"));
+        assert!(verifier.should_verify_path("/api"));
+        assert!(verifier.should_verify_path("//api/"));
     }
 }

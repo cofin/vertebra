@@ -2,7 +2,6 @@
 //! mapping, TLS validation, and fail-closed GSSAPI token source rules.
 
 use std::fmt;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use url::Url;
@@ -514,15 +513,10 @@ impl Db2ClientConfig {
             if pem.is_empty() {
                 return Err(Db2Error::config("ca_pem must not be empty"));
             }
-            let mut cursor = Cursor::new(pem.as_slice());
-            let mut count = 0usize;
-            for cert in rustls_pemfile::certs(&mut cursor) {
-                cert.map_err(|err| {
-                    Db2Error::config(format!("ca_pem contains invalid PEM data: {err}"))
-                })?;
-                count += 1;
-            }
-            if count == 0 {
+            let certs = vertebra_core::tls::parse_pem_certs(pem.as_slice()).map_err(|err| {
+                Db2Error::config(format!("ca_pem contains invalid PEM data: {err}"))
+            })?;
+            if certs.is_empty() {
                 return Err(Db2Error::config(
                     "ca_pem must contain at least one PEM certificate",
                 ));

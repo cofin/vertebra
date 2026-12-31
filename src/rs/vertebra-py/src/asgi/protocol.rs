@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
 use pyo3::exceptions::{
-    PyConnectionResetError, PyIOError, PyKeyError, PyRuntimeError, PyTypeError,
+    PyConnectionResetError, PyIOError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
@@ -65,6 +65,7 @@ fn build_http_disconnect_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDic
     tmpl.bind(py).copy()
 }
 
+#[derive(Clone)]
 pub(crate) enum AsgiBodySource {
     Snapshot {
         batch: Arc<BatchSnapshot>,
@@ -213,11 +214,13 @@ pub(crate) fn encode_py_headers_into(
 ) -> PyResult<()> {
     for_each_py_header_pair(headers_obj, out, |k, v, buf| {
         extract_header_component_bytes(py, k, |kb| {
-            if kb.eq_ignore_ascii_case(b"content-length") {
-                *has_content_length = true;
-            }
             extract_header_component_bytes(py, v, |vb| {
-                push_compact_pair(buf, kb, vb);
+                if !push_compact_pair(buf, kb, vb) {
+                    return Err(PyValueError::new_err("header exceeds compact wire limits"));
+                }
+                if kb.eq_ignore_ascii_case(b"content-length") {
+                    *has_content_length = true;
+                }
                 Ok(())
             })
         })
@@ -923,12 +926,13 @@ impl AsgiProtocol {
                     Self::materialize_single_into_buf(py, &mut st_after);
                     if !st_after.has_content_length {
                         let cl_val = file_bytes.len().to_string();
-                        push_compact_pair(
+                        if push_compact_pair(
                             &mut st_after.headers_raw,
                             b"content-length",
                             cl_val.as_bytes(),
-                        );
-                        st_after.has_content_length = true;
+                        ) {
+                            st_after.has_content_length = true;
+                        }
                     }
                     st_after.body_buf.extend_from_slice(&file_bytes);
                     immediate_flush = self.finish_unary_body_locked(&mut st_after);

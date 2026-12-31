@@ -18,10 +18,9 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use hyper::Request;
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
+use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -65,13 +64,15 @@ pub struct StaticAssetMount {
     pub exclude_prefixes: Vec<String>,
     pub send_as_attachment: bool,
     pub follow_symlinks: bool,
+    pub allow_dotfiles: bool,
     pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl StaticAssetMount {
     /// Compile a static mount; outside dev mode a directory with a Vite manifest is indexed.
     pub fn from_config(cfg: &StaticMountConfig, dev_mode: bool) -> Self {
-        let trimmed = cfg.path_prefix.trim_matches('/');
+        let collapsed_prefix = vertebra_core::router::collapse_repeated_slashes(&cfg.path_prefix);
+        let trimmed = collapsed_prefix.trim_matches('/');
         let path_prefix = if trimmed.is_empty() {
             "/".to_string()
         } else {
@@ -81,7 +82,8 @@ impl StaticAssetMount {
             .exclude_prefixes
             .iter()
             .filter_map(|raw| {
-                let trimmed = raw.trim();
+                let collapsed = vertebra_core::router::collapse_repeated_slashes(raw.trim());
+                let trimmed = collapsed.as_ref();
                 if trimmed.is_empty() {
                     return None;
                 }
@@ -99,6 +101,7 @@ impl StaticAssetMount {
         let serve_cfg = StaticAssetServeConfig {
             spa_fallback: cfg.html_mode,
             follow_symlinks: cfg.follow_symlinks,
+            allow_dotfiles: cfg.allow_dotfiles,
             precompressed: cfg.precompressed,
             immutable_max_age_secs: cfg.immutable_max_age_secs,
             default_max_age_secs: cfg.default_max_age_secs,
@@ -130,17 +133,19 @@ impl StaticAssetMount {
             exclude_prefixes,
             send_as_attachment: cfg.send_as_attachment,
             follow_symlinks: cfg.follow_symlinks,
+            allow_dotfiles: cfg.allow_dotfiles,
             headers,
         }
     }
 
     #[inline]
     pub fn is_excluded(&self, req_path: &str) -> bool {
+        let norm = vertebra_core::router::normalize_request_path(req_path);
+        let p = norm.as_ref();
         self.exclude_prefixes.iter().any(|prefix| {
             prefix == "/"
-                || req_path == prefix
-                || req_path
-                    .strip_prefix(prefix.as_str())
+                || p == prefix
+                || p.strip_prefix(prefix.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     }
@@ -644,7 +649,12 @@ pub async fn run_with_listener_state(
             .as_ref()
             .ok_or("HTTP/3 requires TLS configuration")?;
         let rustls_cfg = (*tls_acc.rustls_config()).clone();
-        let quic_cfg = crate::http3::build_quic_server_config(rustls_cfg, &config.http3)?;
+        let quic_idle = (!config.keepalive_timeout.is_zero()).then_some(config.keepalive_timeout);
+        let quic_cfg = crate::http3::build_quic_server_config_with_idle_timeout(
+            rustls_cfg,
+            &config.http3,
+            quic_idle,
+        )?;
         let udp_addr = SocketAddr::new(bound_addr.ip(), bound_addr.port());
         let udp_socket = bind_udp_listener(udp_addr, config.reuse_port)?;
         let endpoint = quinn::Endpoint::new(
@@ -665,6 +675,8 @@ pub async fn run_with_listener_state(
 
     state.http3_port = quic_port;
     let state = Arc::new(state);
+    let conn_semaphore =
+        (config.max_connections > 0).then(|| Arc::new(Semaphore::new(config.max_connections)));
 
     #[cfg(feature = "http3")]
     let mut h3_handle = if let Some((endpoint, quic_port)) = h3_endpoint_setup {
@@ -673,21 +685,44 @@ pub async fn run_with_listener_state(
         let h3_cfg = config.http3.clone();
         let embedded_topology = config.topology == crate::config::Topology::Embedded;
         let h3_dispatcher = Arc::clone(&state.dispatcher);
-        let h3_handler = Arc::new(move |req: http::Request<Bytes>, peer: SocketAddr| {
-            let state = Arc::clone(&h3_state);
-            async move {
-                match crate::response::handle_buffered_with_peer(req, peer, state).await {
-                    Ok(resp) => resp,
-                    Err(infallible) => match infallible {},
+        let h3_handler = Arc::new(
+            move |req: http::Request<Bytes>,
+                  peer: SocketAddr,
+                  peer_identity: Option<Arc<crate::tls::ClientIdentity>>| {
+                let state = Arc::clone(&h3_state);
+                async move {
+                    match crate::response::handle_buffered_with_peer_identity(
+                        req,
+                        peer,
+                        peer_identity,
+                        state,
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp,
+                        Err(infallible) => match infallible {},
+                    }
                 }
-            }
-        });
+            },
+        );
         let h3_max_body_size = state.config.payload_limits.max_body_size;
-        let join = tokio::spawn(crate::http3::serve_http3_with_bridge(
+        let h3_limits = crate::http3::H3RuntimeLimits {
+            max_field_section_size: u64::from(config.h2_max_header_list_size.unwrap_or(65_536)),
+            handshake_timeout: config.header_read_timeout,
+            body_read_timeout: if config.header_read_timeout.is_zero() {
+                crate::payload::DEFAULT_BODY_READ_TIMEOUT
+            } else {
+                config.header_read_timeout.saturating_mul(3)
+            },
+            conn_semaphore: conn_semaphore.clone(),
+            ingress_state: Some(Arc::clone(&state)),
+        };
+        let join = tokio::spawn(crate::http3::serve_http3_with_state(
             endpoint,
             quic_port,
             h3_cfg,
             h3_max_body_size,
+            h3_limits,
             h3_handler,
             h3_dispatcher,
             embedded_topology,
@@ -698,51 +733,57 @@ pub async fn run_with_listener_state(
         None
     };
 
-    let conn_semaphore =
-        (config.max_connections > 0).then(|| Arc::new(Semaphore::new(config.max_connections)));
     let graceful = GracefulShutdown::new();
     let (h1_drain_tx, _) = watch::channel(());
     let mut conn_tasks = JoinSet::new();
+    let mut accept_backoff = Duration::from_millis(5);
 
     tokio::pin!(shutdown);
 
-    loop {
+    'accept: loop {
         while conn_tasks.try_join_next().is_some() {}
-
-        let permit = if let Some(ref sem) = conn_semaphore {
-            tokio::select! {
-                res = Arc::clone(sem).acquire_owned() => match res {
-                    Ok(permit) => Some(permit),
-                    Err(_) => break,
-                },
-                _ = &mut shutdown => {
-                    info!("shutdown signal received, stopping accept loop");
-                    break;
-                }
-            }
-        } else {
-            None
-        };
 
         tokio::select! {
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, peer)) => {
+                        accept_backoff = Duration::from_millis(5);
+                        let permit = if let Some(ref sem) = conn_semaphore {
+                            match Arc::clone(sem).try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(tokio::sync::TryAcquireError::NoPermits) => loop {
+                                    tokio::select! {
+                                        res = Arc::clone(sem).acquire_owned() => match res {
+                                            Ok(permit) => break Some(permit),
+                                            Err(_) => break 'accept,
+                                        },
+                                        Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
+                                        _ = &mut shutdown => {
+                                            info!("shutdown signal received, stopping accept loop");
+                                            break 'accept;
+                                        }
+                                    }
+                                },
+                                Err(tokio::sync::TryAcquireError::Closed) => break 'accept,
+                            }
+                        } else {
+                            None
+                        };
                         let _ = stream.set_nodelay(true);
                         let state = Arc::clone(&state);
                         let watcher = graceful.watcher();
+                        let h1_drain_rx = h1_drain_tx.subscribe();
                         #[cfg(feature = "tls")]
                         if let Some(ref tls_acc) = tls_acceptor {
                             let tls_acc = tls_acc.clone();
                             conn_tasks.spawn(async move {
                                 let _permit = permit;
-                                if let Err(e) = serve_tls(stream, peer, state, tls_acc, watcher).await {
+                                if let Err(e) = serve_tls(stream, peer, state, tls_acc, watcher, h1_drain_rx).await {
                                     debug!(peer = %peer, error = %e, "TLS connection error");
                                 }
                             });
                             continue;
                         }
-                        let h1_drain_rx = h1_drain_tx.subscribe();
                         conn_tasks.spawn(async move {
                             let _permit = permit;
                             if let Err(e) = serve_plain(stream, peer, state, watcher, h1_drain_rx).await {
@@ -751,15 +792,28 @@ pub async fn run_with_listener_state(
                         });
                     }
                     Err(e) => {
-                        drop(permit);
-                        error!(error = %e, "accept failed");
+                        error!(
+                            error = %e,
+                            backoff_ms = accept_backoff.as_millis() as u64,
+                            "accept failed"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(accept_backoff) => {}
+                            _ = &mut shutdown => {
+                                info!("shutdown signal received during accept backoff, stopping accept loop");
+                                break 'accept;
+                            }
+                        }
+                        accept_backoff = accept_backoff
+                            .saturating_mul(2)
+                            .min(Duration::from_millis(100));
                     }
                 }
             }
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             _ = &mut shutdown => {
-                drop(permit);
                 info!("shutdown signal received, stopping accept loop");
-                break;
+                break 'accept;
             }
         }
     }
@@ -933,38 +987,37 @@ where
     }
 }
 
-fn configure_auto_builder(
-    config: &ServerConfig,
-    pipeline_flush: bool,
-) -> AutoBuilder<TokioExecutor> {
-    let mut builder = AutoBuilder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .keep_alive(true)
+fn build_http1_builder(config: &ServerConfig) -> http1::Builder {
+    let mut h1 = http1::Builder::new();
+    h1.keep_alive(true)
         .half_close(false)
-        .pipeline_flush(pipeline_flush)
+        .pipeline_flush(config.h1_pipeline_flush)
         .max_buf_size(65_536)
         .timer(TokioTimer::new())
         .header_read_timeout(config.header_read_timeout);
-    {
-        let mut h2 = builder.http2();
-        h2.timer(TokioTimer::new())
-            .enable_connect_protocol()
-            .adaptive_window(config.h2_adaptive_window)
-            .initial_stream_window_size(config.h2_initial_stream_window_size)
-            .initial_connection_window_size(config.h2_initial_connection_window_size)
-            .max_concurrent_streams(config.h2_max_concurrent_streams);
-        if let Some(max_header_list_size) = config.h2_max_header_list_size {
-            h2.max_header_list_size(max_header_list_size);
-        }
-        if let Some(interval_ms) = config.h2_keep_alive_interval_ms
-            && interval_ms > 0
-        {
-            h2.keep_alive_interval(Some(Duration::from_millis(interval_ms)))
-                .keep_alive_timeout(config.keepalive_timeout);
-        }
+    h1
+}
+
+fn build_http2_builder(config: &ServerConfig) -> http2::Builder<TokioExecutor> {
+    let mut h2 = http2::Builder::new(TokioExecutor::new());
+    h2.timer(TokioTimer::new())
+        .enable_connect_protocol()
+        .adaptive_window(config.h2_adaptive_window)
+        .initial_stream_window_size(config.h2_initial_stream_window_size)
+        .initial_connection_window_size(config.h2_initial_connection_window_size);
+    if let Some(max_streams) = config.h2_max_concurrent_streams {
+        h2.max_concurrent_streams(max_streams);
     }
-    builder
+    if let Some(max_header_list_size) = config.h2_max_header_list_size {
+        h2.max_header_list_size(max_header_list_size);
+    }
+    if let Some(interval_ms) = config.h2_keep_alive_interval_ms
+        && interval_ms > 0
+    {
+        h2.keep_alive_interval(Some(Duration::from_millis(interval_ms)))
+            .keep_alive_timeout(config.keepalive_timeout);
+    }
+    h2
 }
 
 async fn serve_plain(
@@ -978,17 +1031,12 @@ async fn serve_plain(
     let collector_shard = state.next_collector_shard();
 
     if !state.config.enable_h2c_prior_knowledge {
+        drop(watcher);
         let io = TokioIo::new(IdleTimeoutStream::new(
             stream,
             state.config.keepalive_timeout,
         ));
-        let conn = http1::Builder::new()
-            .keep_alive(true)
-            .half_close(false)
-            .pipeline_flush(state.config.h1_pipeline_flush)
-            .max_buf_size(65_536)
-            .timer(TokioTimer::new())
-            .header_read_timeout(state.config.header_read_timeout)
+        let conn = build_http1_builder(&state.config)
             .serve_connection(
                 io,
                 service_fn(move |req: Request<Incoming>| {
@@ -1008,37 +1056,37 @@ async fn serve_plain(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cleartext protocol peek timeout"))??;
 
+    let io = TokioIo::new(IdleTimeoutStream::new(
+        stream,
+        state.config.keepalive_timeout,
+    ));
     match proto {
         CleartextProtocol::H2cPriorKnowledge => {
-            let io = TokioIo::new(IdleTimeoutStream::new(
-                stream,
-                state.config.keepalive_timeout,
-            ));
-            let builder =
-                configure_auto_builder(&state.config, state.config.h1_pipeline_flush).http2_only();
-            let conn = builder.serve_connection_with_upgrades(
+            drop(h1_drain_rx);
+            let conn = build_http2_builder(&state.config).serve_connection(
                 io,
                 service_fn(move |req: Request<Incoming>| {
                     let state = Arc::clone(&state);
                     async move { handle_with_peer_shard(req, peer, collector_shard, state).await }
                 }),
             );
-            watcher.watch(conn.into_owned()).await?;
+            watcher.watch(conn).await?;
         }
         CleartextProtocol::Http1 => {
-            let io = TokioIo::new(IdleTimeoutStream::new(
-                stream,
-                state.config.keepalive_timeout,
-            ));
-            let builder = configure_auto_builder(&state.config, state.config.h1_pipeline_flush);
-            let conn = builder.serve_connection_with_upgrades(
-                io,
-                service_fn(move |req: Request<Incoming>| {
-                    let state = Arc::clone(&state);
-                    async move { handle_with_peer_shard(req, peer, collector_shard, state).await }
-                }),
-            );
-            watcher.watch(conn.into_owned()).await?;
+            drop(watcher);
+            let conn =
+                build_http1_builder(&state.config)
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| {
+                            let state = Arc::clone(&state);
+                            async move {
+                                handle_with_peer_shard(req, peer, collector_shard, state).await
+                            }
+                        }),
+                    )
+                    .with_upgrades();
+            drive_h1_upgradeable(conn, h1_drain_rx).await?;
         }
     }
     Ok(())
@@ -1051,6 +1099,7 @@ async fn serve_tls(
     state: Arc<ServerState>,
     acceptor: TlsAcceptor,
     watcher: Watcher,
+    h1_drain_rx: watch::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     debug!(peer = %peer, "TLS connection");
     let collector_shard = state.next_collector_shard();
@@ -1058,24 +1107,44 @@ async fn serve_tls(
         tokio::time::timeout(state.config.header_read_timeout, acceptor.accept(stream))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
+    let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
     let peer_identity = TlsAcceptor::peer_identity(&tls_stream).map(Arc::new);
     let io = TokioIo::new(IdleTimeoutStream::new(
         tls_stream,
         state.config.keepalive_timeout,
     ));
 
-    let builder = configure_auto_builder(&state.config, true);
-    let conn = builder.serve_connection_with_upgrades(
-        io,
-        service_fn(move |req: Request<Incoming>| {
-            let state = Arc::clone(&state);
-            let peer_identity = peer_identity.clone();
-            async move {
-                handle_tls_with_peer_shard(req, peer, collector_shard, peer_identity, state).await
-            }
-        }),
-    );
-    watcher.watch(conn.into_owned()).await?;
+    if is_h2 {
+        drop(h1_drain_rx);
+        let conn = build_http2_builder(&state.config).serve_connection(
+            io,
+            service_fn(move |req: Request<Incoming>| {
+                let state = Arc::clone(&state);
+                let peer_identity = peer_identity.clone();
+                async move {
+                    handle_tls_with_peer_shard(req, peer, collector_shard, peer_identity, state)
+                        .await
+                }
+            }),
+        );
+        watcher.watch(conn).await?;
+    } else {
+        drop(watcher);
+        let conn = build_http1_builder(&state.config)
+            .serve_connection(
+                io,
+                service_fn(move |req: Request<Incoming>| {
+                    let state = Arc::clone(&state);
+                    let peer_identity = peer_identity.clone();
+                    async move {
+                        handle_tls_with_peer_shard(req, peer, collector_shard, peer_identity, state)
+                            .await
+                    }
+                }),
+            )
+            .with_upgrades();
+        drive_h1_upgradeable(conn, h1_drain_rx).await?;
+    }
     Ok(())
 }
 

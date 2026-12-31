@@ -1046,9 +1046,17 @@ def _parse_aws_credentials_json_bytes(
 
 
 def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _ResolvedAWSCredentials:
-    """Parse an AWS STS credential XML response while rejecting DTD and ENTITY declarations."""
-    upper_head = raw_xml.upper()
-    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+    """Parse an AWS STS credential XML response while rejecting NUL bytes, non-UTF-8 payloads, and DTD/ENTITY."""
+    if b"\x00" in raw_xml:
+        msg = "AWS STS XML response must not contain NUL bytes"
+        raise ImproperConfigurationError(msg)
+    try:
+        decoded_xml = raw_xml.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        msg = "AWS STS XML response must be valid UTF-8"
+        raise ImproperConfigurationError(msg) from exc
+    upper_head = decoded_xml.upper()
+    if "<!DOCTYPE" in upper_head or "<!ENTITY" in upper_head:
         msg = "AWS STS XML response must not contain DTD or ENTITY declarations"
         raise ImproperConfigurationError(msg)
     try:

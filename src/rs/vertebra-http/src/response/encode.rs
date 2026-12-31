@@ -11,7 +11,8 @@ use crate::grpc::{
 };
 use crate::multipart::validate_multipart_body;
 use crate::payload::{
-    PayloadError, collect_bounded_body, decode_buffered_body, is_active_content_encoding,
+    DEFAULT_BODY_READ_TIMEOUT, PayloadError, collect_bounded_body_with_timeout,
+    decode_buffered_body_async,
 };
 use crate::server::ServerState;
 use bytes::Bytes;
@@ -65,22 +66,234 @@ pub struct McpObservabilityHeaders {
     pub mcp_name: Option<String>,
 }
 
-/// Extract `method` and `params.name` from a JSON-RPC 2.0 MCP request payload.
+/// Extract `method` and `params.name` from a JSON-RPC 2.0 MCP request payload
+/// without constructing an intermediate `serde_json::Value` tree.
 pub fn extract_mcp_observability_headers(payload: &[u8]) -> Option<McpObservabilityHeaders> {
-    let parsed: serde_json::Value = serde_json::from_slice(payload).ok()?;
-    let mcp_method = parsed
-        .get("method")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let mcp_name = parsed
-        .get("params")
-        .and_then(|p| p.get("name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Some(McpObservabilityHeaders {
-        mcp_method,
-        mcp_name,
-    })
+    struct OptionalJsonString(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for OptionalJsonString {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StringOrSkip;
+
+            impl<'de> serde::de::Visitor<'de> for StringOrSkip {
+                type Value = OptionalJsonString;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(Some(value.to_owned())))
+                }
+
+                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(Some(value)))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(OptionalJsonString(None))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(OptionalJsonString(None))
+                }
+            }
+
+            deserializer.deserialize_any(StringOrSkip)
+        }
+    }
+
+    struct OptionalParamsName(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for OptionalParamsName {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct ParamsVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
+                type Value = OptionalParamsName;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON-RPC params value")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut name = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "name" {
+                            name = map.next_value::<OptionalJsonString>()?.0;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(OptionalParamsName(name))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(OptionalParamsName(None))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(OptionalParamsName(None))
+                }
+            }
+
+            deserializer.deserialize_any(ParamsVisitor)
+        }
+    }
+
+    struct McpRoot(McpObservabilityHeaders);
+
+    impl<'de> serde::Deserialize<'de> for McpRoot {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RootVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for RootVisitor {
+                type Value = McpRoot;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON-RPC MCP payload")
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut mcp_method = None;
+                    let mut mcp_name = None;
+                    while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                        if key == "method" {
+                            mcp_method = map.next_value::<OptionalJsonString>()?.0;
+                        } else if key == "params" {
+                            mcp_name = map.next_value::<OptionalParamsName>()?.0;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    Ok(McpRoot(McpObservabilityHeaders {
+                        mcp_method,
+                        mcp_name,
+                    }))
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(McpRoot(McpObservabilityHeaders::default()))
+                }
+            }
+
+            deserializer.deserialize_any(RootVisitor)
+        }
+    }
+
+    serde_json::from_slice::<McpRoot>(payload)
+        .ok()
+        .map(|root| root.0)
 }
 
 pub(super) struct CapturedRequestLog {
@@ -93,32 +306,64 @@ pub(super) struct CapturedRequestLog {
     trace_context: Option<vertebra_core::telemetry::W3cTraceContext>,
 }
 
+fn payload_error_response(err: PayloadError) -> HttpResponse {
+    warn!(error = %err, "request payload rejected");
+    let msg = match err {
+        PayloadError::TooLarge { .. } | PayloadError::DecompressedTooLarge { .. } => {
+            "Payload Too Large"
+        }
+        PayloadError::UnsupportedEncoding(_) => "Unsupported Media Type",
+        PayloadError::DecompressionFailed(_) | PayloadError::StreamRead(_) => "Bad Request",
+        PayloadError::Timeout => "Request Timeout",
+    };
+    error_response(err.status_code(), msg)
+}
+
+pub(super) fn validate_empty_body_headers(headers: &HeaderMap) -> Option<HttpResponse> {
+    if let Some(resp) = validate_content_type_headers(headers) {
+        return Some(resp);
+    }
+    if !headers.contains_key(header::CONTENT_ENCODING) {
+        return None;
+    }
+    match extract_body_headers(headers) {
+        Ok(_) => None,
+        Err(err) => Some(payload_error_response(err)),
+    }
+}
+
 pub(super) async fn collect_request_body(
     body: RequestBodySource,
     headers: &mut HeaderMap,
     state: &ServerState,
 ) -> Result<Bytes, HttpResponse> {
-    let collected_res: Result<(Bytes, bool), PayloadError> = match body {
-        RequestBodySource::Incoming(incoming) => {
-            let (content_length, active_encoding) = extract_body_headers(headers);
-            collect_bounded_body(
+    let body_timeout = if state.config.header_read_timeout.is_zero() {
+        DEFAULT_BODY_READ_TIMEOUT
+    } else {
+        state.config.header_read_timeout.saturating_mul(3)
+    };
+    let collected_res: Result<(Bytes, bool), PayloadError> = match extract_body_headers(headers) {
+        Err(err) => Err(err),
+        Ok((content_length, active_encoding)) => match body {
+            RequestBodySource::Incoming(incoming) => collect_bounded_body_with_timeout(
                 incoming,
                 content_length,
                 active_encoding,
                 &state.config.payload_limits,
+                body_timeout,
             )
             .await
-            .map(|bytes| (bytes, active_encoding.is_some()))
-        }
-        RequestBodySource::Buffered(raw_bytes) => {
-            let (content_length, active_encoding) = extract_body_headers(headers);
-            decode_buffered_body(
-                raw_bytes,
-                content_length,
-                active_encoding,
-                &state.config.payload_limits,
-            )
-        }
+            .map(|bytes| (bytes, active_encoding.is_some())),
+            RequestBodySource::Buffered(raw_bytes) => {
+                decode_buffered_body_async(
+                    raw_bytes,
+                    content_length,
+                    active_encoding,
+                    &state.config.payload_limits,
+                )
+                .await
+            }
+        },
     };
     match collected_res {
         Ok((bytes, was_decompressed)) => {
@@ -128,18 +373,36 @@ pub(super) async fn collect_request_body(
             }
             Ok(bytes)
         }
-        Err(err) => {
-            warn!(error = %err, "request payload rejected");
-            let msg = match err {
-                PayloadError::TooLarge { .. } | PayloadError::DecompressedTooLarge { .. } => {
-                    "Payload Too Large"
-                }
-                PayloadError::UnsupportedEncoding(_) => "Unsupported Media Type",
-                PayloadError::DecompressionFailed(_) | PayloadError::StreamRead(_) => "Bad Request",
-            };
-            Err(error_response(err.status_code(), msg))
+        Err(err) => Err(payload_error_response(err)),
+    }
+}
+
+/// Reject requests carrying conflicting duplicate `Content-Type` headers.
+pub(super) fn validate_content_type_headers(headers: &HeaderMap) -> Option<HttpResponse> {
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let first = iter.next()?;
+    let second = iter.next()?;
+    let Ok(first_str) = first.to_str().map(str::trim) else {
+        return Some(error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid Content-Type header",
+        ));
+    };
+    for val in std::iter::once(second).chain(iter) {
+        let Ok(next_str) = val.to_str().map(str::trim) else {
+            return Some(error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid Content-Type header",
+            ));
+        };
+        if !next_str.eq_ignore_ascii_case(first_str) {
+            return Some(error_response(
+                StatusCode::BAD_REQUEST,
+                "Conflicting Content-Type headers",
+            ));
         }
     }
+    None
 }
 
 pub(super) fn has_multipart_content_type(headers: &HeaderMap) -> bool {
@@ -328,23 +591,41 @@ pub(super) fn emit_access_log(
 }
 
 #[inline]
-fn extract_body_headers(headers: &HeaderMap) -> (Option<usize>, Option<&str>) {
+fn extract_body_headers(
+    headers: &HeaderMap,
+) -> Result<(Option<usize>, Option<&str>), PayloadError> {
     let content_length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
-    let active_encoding = is_active_content_encoding(
-        headers
-            .get(header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok()),
-    );
-    (content_length, active_encoding)
+    let mut active_encoding: Option<&str> = None;
+    let mut saw_any_encoding = false;
+    for val in headers.get_all(header::CONTENT_ENCODING) {
+        let Ok(raw) = val.to_str() else {
+            return Err(PayloadError::UnsupportedEncoding(
+                "invalid content-encoding header".to_owned(),
+            ));
+        };
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if saw_any_encoding {
+                return Err(PayloadError::UnsupportedEncoding(format!(
+                    "multiple content-encoding values: {raw}"
+                )));
+            }
+            saw_any_encoding = true;
+            if !token.eq_ignore_ascii_case("identity") {
+                active_encoding = Some(token);
+            }
+        }
+    }
+    Ok((content_length, active_encoding))
 }
 
 /// Encode an `http::HeaderMap` directly into compact binary `Bytes`.
 ///
 /// Wire format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`.
-/// Duplicate header names are preserved in iteration order and oversized components are clamped.
+/// Duplicate header names are preserved in iteration order; entries with oversized name or
+/// value components are rejected (`false` returned, not written).
 #[inline]
 pub fn encode_header_map_compact(headers: &HeaderMap) -> Bytes {
     if headers.is_empty() {
@@ -363,10 +644,31 @@ pub(super) fn encode_header_map_compact_vec(headers: &HeaderMap) -> Vec<u8> {
 
 /// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
 pub fn build_response(resp: PendingResponse) -> HttpResponse {
-    build_response_with_offloads(resp, false, None, None, None, None, None)
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() =
+        StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+    if !resp.headers_mp.is_empty() {
+        let headers = response.headers_mut();
+        for (name, value) in iter_raw_headers(&resp.headers_mp) {
+            if let (Ok(hname), Ok(hval)) = (
+                http::HeaderName::from_bytes(name),
+                HeaderValue::from_bytes(value),
+            ) {
+                headers.append(hname, hval);
+            }
+        }
+    }
+
+    match resp.stream_rx {
+        Some(stream_rx) => *response.body_mut() = Either::Right(stream_rx),
+        None => *response.body_mut() = full_body(resp.body),
+    }
+
+    response
 }
 
-pub(super) fn build_response_with_offloads(
+pub(super) async fn build_response_with_offloads(
     resp: PendingResponse,
     is_head: bool,
     cors: Option<&CompiledCorsOffload>,
@@ -417,12 +719,13 @@ pub(super) fn build_response_with_offloads(
                 Bytes::new()
             } else if let Some(comp) = compression {
                 let accept_str = accept_encoding.and_then(|v| v.to_str().ok());
-                comp.compress_if_eligible(
+                comp.compress_if_eligible_async(
                     req_path.unwrap_or("/"),
                     accept_str,
                     response.headers_mut(),
                     resp.body,
                 )
+                .await
             } else {
                 resp.body
             };
@@ -433,7 +736,7 @@ pub(super) fn build_response_with_offloads(
     response
 }
 
-pub(super) fn etag_matches_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
+pub(crate) fn etag_matches_if_none_match(if_none_match: &str, current_etag: &str) -> bool {
     let trimmed = if_none_match.trim();
     if trimmed == "*" {
         return true;

@@ -10,7 +10,7 @@ tests. A native WebSocket route matches before any mount, so a route at
 requests to that path still reach the mount.
 
 ASGI apps receive an in-process `websocket` scope; RSGI apps receive an RSGI
-1.6 `ws` scope and WebSocket protocol, the same ones the server provides. A
+2.0 `ws` scope and WebSocket protocol, the same ones the server provides. A
 WebSocket URL raises `WebSocketDenialError` with status `404` when no native
 route or ASGI or RSGI mount covers it, or when the longest matching mount is a
 WSGI app. Native HTTP routes are never WebSocket targets: a native HTTP route
@@ -27,7 +27,7 @@ lifespans shut down. Routes registered after entry are picked up on the next
 import pytest
 
 from vertebra import Vertebra, WebSocket
-from vertebra.framework import WebSocketDisconnect
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.testing import SyncTestClient, WebSocketDenialError
 
 
@@ -78,11 +78,11 @@ server sends: HTTP `500` (`WebSocketDenialError`, close code `1011`) before
 extension (`extensions={}`), a failure before `accept()` closes with `1011`
 instead.
 
-An RSGI app that calls `protocol.close(status)` before `accept()` rejects the
+An RSGI 2.0 app that calls `protocol.close(status)` before `accept()` rejects the
 upgrade with HTTP `status` (`403` unless it is a 4xx or 5xx code), and one that
 returns without accepting is rejected with `403`; both raise
-`WebSocketDenialError`. After `accept()`, `close(code)` closes with that
-WebSocket close code (default `1000`):
+`WebSocketDenialError`. After `accept()`, `(reader, writer)` exchange messages
+and `writer.close(code)` closes with that WebSocket close code (default `1000`):
 
 ```python
 import pytest
@@ -96,10 +96,10 @@ class EchoSocket:
         if scope.path == "/private":
             protocol.close(401)
             return
-        transport = await protocol.accept()
-        message = await transport.receive()
-        await transport.send_str(f"{scope.root_path}{scope.path}:{message.data}")
-        protocol.close()
+        reader, writer = await protocol.accept()
+        message = await reader.read()
+        await writer.write_str(f"{scope.path}:{message.data}")
+        writer.close()
 
 
 def test_rsgi_websocket_mount() -> None:
@@ -109,7 +109,7 @@ def test_rsgi_websocket_mount() -> None:
     with SyncTestClient(app) as client:
         with client.websocket_connect("/rsgi/room") as ws:
             ws.send_text("hi")
-            assert ws.receive_text() == "/rsgi/room:hi"
+            assert ws.receive_text() == "/room:hi"
         with pytest.raises(WebSocketDenialError) as denied:
             with client.websocket_connect("/rsgi/private"):
                 pass
@@ -149,7 +149,7 @@ Open in-process WebSocket sessions with
 from typing import Any
 import pytest
 from vertebra import Vertebra
-from vertebra.framework import WebSocketDisconnect
+from vertebra.framework.exceptions import WebSocketDisconnect
 from vertebra.testing import (
     AsyncTestClient,
     SyncTestClient,
