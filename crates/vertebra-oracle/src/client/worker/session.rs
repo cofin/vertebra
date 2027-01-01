@@ -176,6 +176,7 @@ pub(crate) enum WorkerCommand {
         params: BindArgs,
         batch_size: usize,
         lowercase_column_names: bool,
+        force_shm: Option<bool>,
     },
     LoadArrow {
         table_name: String,
@@ -196,10 +197,7 @@ pub(crate) enum WorkerReply {
     Bytes(Vec<u8>),
     RowCount(usize),
     QueryOutcome(WorkerQueryOutcome),
-    ArrowIpc {
-        ipc_bytes: Vec<u8>,
-        row_count: usize,
-    },
+    ArrowDelivery(vertebra_db::arrow_shm::ArrowIpcDelivery),
     PipelineOutcomes(Vec<WorkerPipelineStepOutcome>),
 }
 
@@ -928,6 +926,7 @@ impl WorkerSession {
                 params,
                 batch_size,
                 lowercase_column_names,
+                force_shm,
             } => {
                 let arrow_attempt = {
                     let break_clone = Arc::clone(&self.break_handle);
@@ -957,13 +956,13 @@ impl WorkerSession {
                     match res {
                         Some(Ok(batch)) => {
                             break_clone.check_cancelled()?;
-                            let (ipc_bytes, row_count) =
-                                crate::arrow::oracledb_batch_to_arrow_ipc_chunked(
-                                    &batch,
-                                    lowercase_column_names,
-                                    batch_size,
-                                )?;
-                            Ok(Some((ipc_bytes, row_count)))
+                            let delivery = crate::arrow::oracledb_batch_to_arrow_delivery(
+                                &batch,
+                                lowercase_column_names,
+                                batch_size,
+                                force_shm,
+                            )?;
+                            Ok(Some(delivery))
                         }
                         Some(Err(err)) => {
                             let mapped = OracleError::from_oracledb(&err);
@@ -980,11 +979,8 @@ impl WorkerSession {
                     }
                 }?;
 
-                if let Some((ipc_bytes, row_count)) = arrow_attempt {
-                    return Ok(WorkerReply::ArrowIpc {
-                        ipc_bytes,
-                        row_count,
-                    });
+                if let Some(delivery) = arrow_attempt {
+                    return Ok(WorkerReply::ArrowDelivery(delivery));
                 }
 
                 let outcome = self.run_query_or_execute(
@@ -997,17 +993,15 @@ impl WorkerSession {
                     true,
                     false,
                 )?;
-                let (ipc_bytes, row_count) = crate::arrow::rows_to_arrow_ipc_chunked(
+                let delivery = crate::arrow::rows_to_arrow_delivery(
                     &outcome.columns,
                     &outcome.rows,
                     lowercase_column_names,
                     batch_size,
+                    force_shm,
                 )?;
                 self.may_have_open_txn = true;
-                Ok(WorkerReply::ArrowIpc {
-                    ipc_bytes,
-                    row_count,
-                })
+                Ok(WorkerReply::ArrowDelivery(delivery))
             }
             WorkerCommand::PipelineBatch {
                 ops,

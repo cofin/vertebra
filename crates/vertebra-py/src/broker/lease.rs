@@ -804,8 +804,7 @@ impl LeaseBroker {
     }
 
     pub fn reap_expired(&self) -> u32 {
-        self.table
-            .reap_expired(vertebra_core::broker::monotonic_now_ns())
+        self.table.reap_expired(self.table.now_ns())
     }
 
     pub fn reclaim_worker(&self, worker_pid: u32) -> u32 {
@@ -880,6 +879,12 @@ impl LeaseBroker {
         {
             None
         }
+    }
+}
+
+impl LeaseBroker {
+    pub(crate) fn advance_clock_ms(&self, ms: u64) {
+        self.table.advance_clock_ns(ms.saturating_mul(1_000_000));
     }
 }
 

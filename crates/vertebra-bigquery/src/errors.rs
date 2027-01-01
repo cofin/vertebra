@@ -98,6 +98,19 @@ fn bigquery_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: BigQuery
     }
 }
 
+impl From<vertebra_db::gcp::StrictTlsConfigError> for BigQueryError {
+    fn from(err: vertebra_db::gcp::StrictTlsConfigError) -> Self {
+        match err {
+            vertebra_db::gcp::StrictTlsConfigError::InvalidCaPem(e) => {
+                Self::InvalidArgument(format!("invalid BigQuery ca_pem certificate: {e}"))
+            }
+            vertebra_db::gcp::StrictTlsConfigError::Profile(e) => {
+                Self::Http(format!("invalid BigQuery TLS profile config: {e}"))
+            }
+        }
+    }
+}
+
 /// Convert a native [`BigQueryError`] into a typed Python `BigQueryError` / `GoogleCloudAuthError`.
 pub fn bigquery_error_to_py(py: Python<'_>, err: BigQueryError) -> PyErr {
     match resolve_db_exceptions(py) {

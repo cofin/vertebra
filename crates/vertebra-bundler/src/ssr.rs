@@ -306,8 +306,9 @@ impl BoundedRenderCache {
 
 /// Independent QuickJS runtime + context pair owned by a single pool slot.
 struct SlotEngine {
-    // Declared before `ctx` and `runtime` so the persistent function drops first.
+    // Declared before `ctx` and `runtime` so persistent handles drop first.
     render_fn: Option<Persistent<Function<'static>>>,
+    custom_json_parse: Option<Persistent<Function<'static>>>,
     ctx: Context,
     runtime: Runtime,
     generation: u64,
@@ -444,6 +445,11 @@ impl SSRPool {
                 .set("console", console)
                 .map_err(|e| BundlerError::Ssr(format!("Failed to set console global: {e}")))?;
 
+            let orig_json_parse: Option<Value<'_>> = globals
+                .get::<_, Object<'_>>("JSON")
+                .ok()
+                .and_then(|json| json.get::<_, Value<'_>>("parse").ok());
+
             let is_esm = source.contains("export default")
                 || source.contains("export function")
                 || source.contains("export const")
@@ -490,12 +496,23 @@ impl SSRPool {
                 .ok()
                 .map(|f| Persistent::save(&ctx, f));
 
-            Ok::<_, BundlerError>(render_fn)
+            let curr_json_parse: Option<Function<'_>> = globals
+                .get::<_, Object<'_>>("JSON")
+                .ok()
+                .and_then(|json| json.get::<_, Function<'_>>("parse").ok());
+            let custom_json_parse = match (orig_json_parse, curr_json_parse) {
+                (Some(orig), Some(curr)) if &orig != curr.as_value() => {
+                    Some(Persistent::save(&ctx, curr))
+                }
+                _ => None,
+            };
+
+            Ok::<_, BundlerError>((render_fn, custom_json_parse))
         });
 
         runtime.set_interrupt_handler(None);
-        let render_fn = match eval_outcome {
-            Ok(render_fn) => render_fn,
+        let (render_fn, custom_json_parse) = match eval_outcome {
+            Ok(handles) => handles,
             Err(err) => {
                 if Instant::now() >= deadline {
                     return Err(BundlerError::Ssr(format!(
@@ -509,6 +526,7 @@ impl SSRPool {
 
         Ok(SlotEngine {
             render_fn,
+            custom_json_parse,
             ctx,
             runtime,
             generation,
@@ -613,10 +631,21 @@ impl SSRPool {
                 }
             };
 
-            let parsed_props: Value<'_> = ctx
-                .json_parse(page_json)
-                .catch(&ctx)
-                .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?;
+            let parsed_props: Value<'_> = match eng.custom_json_parse.clone() {
+                Some(saved) => {
+                    let parse_fn = saved.restore(&ctx).map_err(|e| {
+                        BundlerError::Ssr(format!("Failed to restore JSON.parse: {e}"))
+                    })?;
+                    parse_fn
+                        .call((page_json,))
+                        .catch(&ctx)
+                        .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?
+                }
+                None => ctx
+                    .json_parse(page_json)
+                    .catch(&ctx)
+                    .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?,
+            };
 
             let raw_result: Value<'_> = render_fn
                 .call((component, parsed_props))
@@ -1375,5 +1404,24 @@ mod tests {
             .err()
             .expect("Duration::MAX must fail with BundlerError::Ssr instead of panicking");
         assert!(matches!(err, BundlerError::Ssr(_)));
+    }
+
+    #[test]
+    fn test_ssr_pool_honors_custom_global_json_parse_override() {
+        let bundle_src = r#"
+            const origParse = globalThis.JSON.parse;
+            globalThis.JSON.parse = function(text) {
+                const parsed = origParse(text);
+                parsed.__custom_parsed = true;
+                return parsed;
+            };
+            globalThis.__ssr_render = function(component, props) {
+                return { head: [], body: props.__custom_parsed ? "custom-ok" : "native-only" };
+            };
+        "#;
+        let bundle = create_bundle_file(bundle_src);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+        let res = pool.render("App", r#"{"x":1}"#).unwrap();
+        assert_eq!(res.body, "custom-ok");
     }
 }

@@ -27,9 +27,7 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, project_record_batch, resolve_column_indices, unpack_dictionary_batch,
 };
-use vertebra_db::gcp::{
-    GcpErrorInfo, StrictTlsConfigError, install_rustls_provider, official_credentials,
-};
+use vertebra_db::gcp::{GcpErrorInfo, install_rustls_provider, official_credentials};
 
 pub use crate::arrow_ipc::*;
 pub use crate::codec::{
@@ -205,17 +203,6 @@ fn parse_ca_pem_bundle(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, SpannerE
         ));
     }
     Ok(certs)
-}
-
-fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, SpannerError> {
-    vertebra_db::gcp::build_strict_tls_config(ca_pem).map_err(|err| match err {
-        StrictTlsConfigError::InvalidCaPem(e) => {
-            SpannerError::InvalidArgument(format!("invalid Spanner ca_pem certificate: {e}"))
-        }
-        StrictTlsConfigError::Profile(e) => {
-            SpannerError::Protocol(format!("invalid Spanner TLS profile config: {e}"))
-        }
-    })
 }
 
 fn validate_spanner_config(config: &SpannerClientConfig) -> Result<(), SpannerError> {
@@ -1392,7 +1379,7 @@ impl SpannerClient {
                 }
             }
             TlsProfile::Strict => {
-                let tls_config = build_strict_tls_config(pem)?;
+                let tls_config = vertebra_db::gcp::build_strict_tls_config(pem)?;
                 builder = builder.tls_backend_preconfigured(tls_config);
             }
         }

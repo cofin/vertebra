@@ -4,12 +4,14 @@ from collections.abc import Buffer, Sequence
 from types import TracebackType
 from typing import Any, Literal, Self, final
 
-from vertebra._vertebra import Response, WebTransportSession
+from vertebra._vertebra import LeaseBroker, RateLimiter, Response, WebTransportSession
 
 __all__ = (
     "SyntheticWebTransportPeer",
     "SyntheticWebTransportStreamPeer",
     "TestResponseSink",
+    "advance_lease_broker_clock_ms",
+    "advance_rate_limiter_clock",
     "sse_capture",
     "sse_captured",
     "synthetic_webtransport_pair",
@@ -31,6 +33,8 @@ class TestResponseSink:
     def stream_frames(self) -> list[tuple[int, int, int, list[tuple[str, str]], bytes]]: ...
     def clear(self, /) -> None: ...
 
+def advance_lease_broker_clock_ms(broker: LeaseBroker, ms: int) -> None: ...
+def advance_rate_limiter_clock(limiter: RateLimiter, seconds: float) -> None: ...
 def sse_capture(enabled: bool = True, *, record: bool = True) -> None: ...
 def sse_captured() -> list[dict[str, Any]]: ...
 

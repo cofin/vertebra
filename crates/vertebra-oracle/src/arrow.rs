@@ -15,7 +15,11 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, unpack_dictionary_batch};
+use vertebra_db::arrow_shm::{
+    ArrowIpcDelivery, MAX_INLINE_ARROW_IPC_BYTES, ThresholdArrowBatchWriter,
+};
 use vertebra_db::civil::format_iso_date_ymd;
+use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};
@@ -396,6 +400,200 @@ fn try_promote_column_to_int64(field: &Field, col: &ArrayRef) -> Option<(Field, 
         }
         _ => None,
     }
+}
+
+const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
+
+fn resolve_delivery_limits(force_shm: Option<bool>) -> (usize, usize) {
+    match force_shm {
+        Some(true) => (0, 0),
+        Some(false) => (usize::MAX, usize::MAX),
+        None => (ARROW_SHM_THRESHOLD_ROWS, MAX_INLINE_ARROW_IPC_BYTES),
+    }
+}
+
+fn stream_batches_to_delivery(
+    norm_schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    lowercase_column_names: bool,
+    force_shm: Option<bool>,
+) -> Result<ArrowIpcDelivery, OracleError> {
+    let (threshold_rows, max_inline_bytes) = resolve_delivery_limits(force_shm);
+    let shm_name = next_shm_name("/vtb-ora-arrow", '-');
+    let mut writer = ThresholdArrowBatchWriter::create_with_max_inline_bytes(
+        &shm_name,
+        MAX_INLINE_ARROW_IPC_BYTES,
+        norm_schema,
+        threshold_rows,
+        max_inline_bytes,
+    )
+    .map_err(|e| OracleError::data_error(format!("Arrow 60 delivery writer init error: {e}")))?;
+
+    for batch in batches {
+        let rebound = if lowercase_column_names {
+            RecordBatch::try_new(Arc::clone(norm_schema), batch.columns().to_vec()).map_err(
+                |e| OracleError::data_error(format!("Arrow 60 RecordBatch schema error: {e}")),
+            )?
+        } else {
+            batch.clone()
+        };
+        writer.write(&rebound).map_err(|e| {
+            OracleError::data_error(format!("Arrow 60 StreamWriter write error: {e}"))
+        })?;
+    }
+
+    writer
+        .finish()
+        .map_err(|e| OracleError::data_error(format!("Arrow 60 delivery finish error: {e}")))
+}
+
+/// Convert decoded [`OracleColumn`] metadata and [`OracleCellValue`] rows directly into an [`ArrowIpcDelivery`].
+pub fn rows_to_arrow_delivery(
+    columns: &[OracleColumn],
+    rows: &[Vec<OracleCellValue>],
+    lowercase_column_names: bool,
+    batch_size: usize,
+    force_shm: Option<bool>,
+) -> Result<ArrowIpcDelivery, OracleError> {
+    if columns.is_empty() && rows.is_empty() {
+        return Ok(ArrowIpcDelivery::Inline {
+            ipc_bytes: Vec::new(),
+            row_count: 0,
+            columns: Vec::new(),
+        });
+    }
+
+    let effective_cols: Vec<OracleColumn> = if !columns.is_empty() {
+        columns.to_vec()
+    } else if let Some(first) = rows.first() {
+        (0..first.len())
+            .map(|i| {
+                OracleColumn::new(
+                    format!("col_{i}"),
+                    "VARCHAR2".to_owned(),
+                    1,
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let kinds: Vec<ColumnArrowKind> = effective_cols
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| infer_column_kind(col, rows, idx))
+        .collect();
+
+    let fields: Vec<Field> = effective_cols
+        .iter()
+        .zip(kinds.iter())
+        .map(|(col, kind)| {
+            let dt = match kind {
+                ColumnArrowKind::Int64 => DataType::Int64,
+                ColumnArrowKind::Float64 => DataType::Float64,
+                ColumnArrowKind::Boolean => DataType::Boolean,
+                ColumnArrowKind::Binary => DataType::Binary,
+                ColumnArrowKind::Utf8 => DataType::Utf8,
+            };
+            let name = if lowercase_column_names {
+                col.name.to_ascii_lowercase()
+            } else {
+                col.name.clone()
+            };
+            Field::new(name, dt, col.nullable)
+        })
+        .collect();
+
+    let schema = Arc::new(Schema::new(fields));
+    let (threshold_rows, max_inline_bytes) = resolve_delivery_limits(force_shm);
+    let shm_name = next_shm_name("/vtb-ora-arrow", '-');
+    let mut writer = ThresholdArrowBatchWriter::create_with_max_inline_bytes(
+        &shm_name,
+        MAX_INLINE_ARROW_IPC_BYTES,
+        &schema,
+        threshold_rows,
+        max_inline_bytes,
+    )
+    .map_err(|e| OracleError::data_error(format!("Arrow 60 delivery writer init error: {e}")))?;
+
+    let chunk_len = batch_size.max(1);
+    if rows.is_empty() {
+        let batch = build_record_batch_chunk(&schema, &kinds, &[])?;
+        writer.write(&batch).map_err(|e| {
+            OracleError::data_error(format!("Arrow 60 StreamWriter write error: {e}"))
+        })?;
+    } else {
+        for chunk in rows.chunks(chunk_len) {
+            let batch = build_record_batch_chunk(&schema, &kinds, chunk)?;
+            writer.write(&batch).map_err(|e| {
+                OracleError::data_error(format!("Arrow 60 StreamWriter write error: {e}"))
+            })?;
+        }
+    }
+
+    writer
+        .finish()
+        .map_err(|e| OracleError::data_error(format!("Arrow 60 delivery finish error: {e}")))
+}
+
+/// Normalize a native `oracledb` Arrow 59 [`RecordBatch`] and stream directly into an [`ArrowIpcDelivery`].
+pub fn oracledb_batch_to_arrow_delivery(
+    batch: &RecordBatch,
+    lowercase_column_names: bool,
+    batch_size: usize,
+    force_shm: Option<bool>,
+) -> Result<ArrowIpcDelivery, OracleError> {
+    let orig_schema = batch.schema();
+    if orig_schema.fields().is_empty() && batch.num_rows() == 0 {
+        return Ok(ArrowIpcDelivery::Inline {
+            ipc_bytes: Vec::new(),
+            row_count: 0,
+            columns: Vec::new(),
+        });
+    }
+
+    let mut fields = Vec::with_capacity(orig_schema.fields().len());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (idx, field_arc) in orig_schema.fields().iter().enumerate() {
+        let col = batch.column(idx);
+        if let Some((new_field, new_col)) = try_promote_column_to_int64(field_arc.as_ref(), col) {
+            fields.push(new_field);
+            columns.push(new_col);
+        } else {
+            fields.push(field_arc.as_ref().clone());
+            columns.push(Arc::clone(col));
+        }
+    }
+
+    let norm_schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        orig_schema.metadata().clone(),
+    ));
+    let norm_batch = RecordBatch::try_new(Arc::clone(&norm_schema), columns).map_err(|e| {
+        OracleError::data_error(format!("Arrow 59 RecordBatch normalize error: {e}"))
+    })?;
+    let delivery_schema = normalize_arrow59_schema(&norm_schema, lowercase_column_names);
+
+    let chunk_len = batch_size.max(1);
+    let total_rows = norm_batch.num_rows();
+    let mut slices = Vec::new();
+    if total_rows == 0 {
+        slices.push(norm_batch);
+    } else {
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let len = (total_rows - offset).min(chunk_len);
+            slices.push(norm_batch.slice(offset, len));
+            offset += len;
+        }
+    }
+
+    stream_batches_to_delivery(&delivery_schema, &slices, lowercase_column_names, force_shm)
 }
 
 /// Normalize a native `oracledb` Arrow 59 [`RecordBatch`] and serialize into chunked Arrow IPC bytes.

@@ -150,7 +150,20 @@ thread_local! {
 
 static DISPATCH_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 static STREAMING_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+static DIRECT_SUBMIT_TYPES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static DISPATCH_SPECIAL_RETURN_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+#[inline]
+fn get_module_attr_fast<'py>(
+    module: &Bound<'py, PyModule>,
+    name: &Bound<'py, pyo3::types::PyString>,
+) -> PyResult<Bound<'py, PyAny>> {
+    match module.dict().get_item(name)? {
+        Some(value) => Ok(value),
+        None => module.getattr(name),
+    }
+}
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -405,17 +418,21 @@ fn try_submit_native_special_non_common<'py>(
         })
         .map_err(SpecialSubmitError::BeforeSubmit)?
         .bind(py);
-    let is_bg = dispatch_mod
-        .getattr(pyo3::intern!(py, "is_background_response"))
+    let is_bg = get_module_attr_fast(dispatch_mod, pyo3::intern!(py, "is_background_response"))
         .and_then(|f| f.call1((raw,)))
         .and_then(|v| v.is_truthy())
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     if !is_bg {
-        let direct_types = dispatch_mod
-            .getattr(pyo3::intern!(py, "DIRECT_SUBMIT_TYPES"))
-            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        let direct_types = DIRECT_SUBMIT_TYPES
+            .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+                Ok(dispatch_mod
+                    .getattr(pyo3::intern!(py, "DIRECT_SUBMIT_TYPES"))?
+                    .unbind())
+            })
+            .map_err(SpecialSubmitError::BeforeSubmit)?
+            .bind(py);
         let is_direct = raw
-            .is_instance(&direct_types)
+            .is_instance(direct_types)
             .map_err(SpecialSubmitError::BeforeSubmit)?;
         if !is_direct {
             if is_struct {
@@ -457,8 +474,7 @@ fn try_submit_native_special_non_common<'py>(
     }
 
     let submitted = Arc::new(AtomicBool::new(false));
-    let submit_fn = dispatch_mod
-        .getattr(pyo3::intern!(py, "submit_response"))
+    let submit_fn = get_module_attr_fast(dispatch_mod, pyo3::intern!(py, "submit_response"))
         .map_err(SpecialSubmitError::BeforeSubmit)?;
     let tracked_submit = Py::new(
         py,
@@ -494,9 +510,9 @@ fn try_submit_native_special_non_common<'py>(
             })
             .map_err(SpecialSubmitError::BeforeSubmit)?
             .bind(py);
-        let stream_fn = streaming_mod
-            .getattr(pyo3::intern!(py, "submit_stream_frame"))
-            .map_err(SpecialSubmitError::BeforeSubmit)?;
+        let stream_fn =
+            get_module_attr_fast(streaming_mod, pyo3::intern!(py, "submit_stream_frame"))
+                .map_err(SpecialSubmitError::BeforeSubmit)?;
         let tracked_stream = Py::new(
             py,
             TrackedSubmit {
@@ -510,9 +526,14 @@ fn try_submit_native_special_non_common<'py>(
             .map_err(SpecialSubmitError::BeforeSubmit)?;
     }
 
-    let dispatch_special_fn = dispatch_mod
-        .getattr(pyo3::intern!(py, "dispatch_special_return"))
-        .map_err(SpecialSubmitError::BeforeSubmit)?;
+    let dispatch_special_fn = DISPATCH_SPECIAL_RETURN_FN
+        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+            Ok(dispatch_mod
+                .getattr(pyo3::intern!(py, "dispatch_special_return"))?
+                .unbind())
+        })
+        .map_err(SpecialSubmitError::BeforeSubmit)?
+        .bind(py);
     let res = match dispatch_special_fn.call((raw, request_id, tracked_submit), Some(&kwargs)) {
         Ok(res) => res,
         Err(err) => {

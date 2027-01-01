@@ -57,6 +57,7 @@ pub struct ShmLeaseTable {
     partitions: *mut ShmPartitionEntry,
     max_partitions: u32,
     slots: *mut LeaseSlot,
+    clock_offset_ns: AtomicU64,
     #[cfg(windows)]
     wake_sem: Option<crate::notify::WinNamedSemaphore>,
 }
@@ -491,9 +492,21 @@ impl ShmLeaseTable {
             partitions: partitions_ptr,
             max_partitions,
             slots: slots_ptr,
+            clock_offset_ns: AtomicU64::new(0),
             #[cfg(windows)]
             wake_sem,
         })
+    }
+
+    /// Return the current lease clock timestamp in nanoseconds, including any test offset.
+    #[inline]
+    pub fn now_ns(&self) -> u64 {
+        monotonic_now_ns().saturating_add(self.clock_offset_ns.load(Ordering::Relaxed))
+    }
+
+    /// Advance the table's local lease clock offset by `delta_ns` (non-SHM, for tests).
+    pub fn advance_clock_ns(&self, delta_ns: u64) {
+        self.clock_offset_ns.fetch_add(delta_ns, Ordering::Relaxed);
     }
 
     #[cfg(any(unix, windows))]
@@ -949,7 +962,7 @@ impl ShmLeaseTable {
                 .zip(part_cap)
                 .is_some_and(|(p, cap)| p.active_leases.load(Ordering::SeqCst) >= cap)
         {
-            self.reap_expired(monotonic_now_ns());
+            self.reap_expired(self.now_ns());
         }
 
         let part_overflow = if let (Some(entry), Some(cap)) = (part_entry, part_cap) {
@@ -1006,7 +1019,7 @@ impl ShmLeaseTable {
                             SLOT_STATE_OVERFLOW
                         };
                         let grant_gen = slot.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                        let now = monotonic_now_ns();
+                        let now = self.now_ns();
                         let expiry = if ttl_ns > 0 {
                             now.saturating_add(ttl_ns)
                         } else {
@@ -1265,7 +1278,7 @@ impl ShmLeaseTable {
                 );
                 return Err(BrokerError::StaleGeneration);
             }
-            let now = monotonic_now_ns();
+            let now = self.now_ns();
             slot.last_heartbeat_ns.store(now, Ordering::Release);
             let ttl = slot.ttl_ns.load(Ordering::Relaxed);
             if ttl > 0 {

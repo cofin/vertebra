@@ -106,6 +106,10 @@ pub fn parse_encrypt4_params(values: &[SybaseCellValue]) -> Result<Encrypt4Chall
 
 /// Parse a PKCS#1 RSA public key PEM (`-----BEGIN RSA PUBLIC KEY-----`), trimming trailing NULs
 /// and whitespace. PKCS#8 keys are rejected with [`SybaseError::auth`].
+///
+/// Uses the `rsa` crate because SAP ASE 16.0 negotiates 1024-bit PKCS#1 RSA keys (see
+/// `tests/fixtures/login_encrypt_server.bin`), whereas `aws-lc-rs` 1.20 rejects keys below 2048
+/// bits in `validate_rsa_key` and lacks direct PKCS#1 DER decoding.
 pub fn parse_rsa_public_key(pem: &[u8]) -> Result<PublicKey, SybaseError> {
     let trimmed_bytes = pem.trim_ascii_end();
     let without_nuls = match trimmed_bytes

@@ -364,7 +364,7 @@ macro_rules! impl_duckdb_client_pymethods {
 /// Native synchronous DuckDB 2.0 client executed on the calling thread.
 #[pyclass(frozen, immutable_type, weakref)]
 pub struct SyncDuckDBClient {
-    inner: Arc<DuckDBInner>,
+    pub(crate) inner: Arc<DuckDBInner>,
 }
 
 impl SyncDuckDBClient {

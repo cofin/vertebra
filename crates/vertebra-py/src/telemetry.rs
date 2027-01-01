@@ -355,11 +355,13 @@ impl JWTGuard {
     /// The `aud` and `iss` claims are returned unchecked; the caller compares them with the
     /// audience and issuer it expects.
     pub fn validate(&self, token: &str) -> PyResult<String> {
-        let token_data =
-            jsonwebtoken::decode::<serde_json::Value>(token, &self.decoding_key, &self.validation)
-                .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
-        serde_json::to_string(&token_data.claims)
-            .map_err(|e| PyRuntimeError::new_err(format!("failed to serialize claims: {e}")))
+        let token_data = jsonwebtoken::decode::<Box<serde_json::value::RawValue>>(
+            token,
+            &self.decoding_key,
+            &self.validation,
+        )
+        .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
+        Ok(token_data.claims.get().to_owned())
     }
 }
 
@@ -373,7 +375,7 @@ const EXPIRED_PROBE_LIMIT: usize = 4;
 struct BucketNode {
     key: String,
     tokens: f64,
-    last_refill: Instant,
+    last_refill_ns: u64,
     prev: usize,
     next: usize,
 }
@@ -450,20 +452,18 @@ impl RateLimiterShard {
         needed: f64,
         capacity: f64,
         refill_rate: f64,
-        now: Instant,
+        now_ns: u64,
     ) -> bool {
         if needed == 0.0 {
             return true;
         }
         if let Some(&idx) = self.map.get(key) {
             let node = &mut self.slots[idx];
-            let elapsed = now
-                .saturating_duration_since(node.last_refill)
-                .as_secs_f64();
+            let elapsed = now_ns.saturating_sub(node.last_refill_ns) as f64 / 1_000_000_000.0;
             if elapsed > 0.0 {
                 let refilled = elapsed * refill_rate;
                 node.tokens = (node.tokens + refilled).min(capacity);
-                node.last_refill = now;
+                node.last_refill_ns = now_ns;
             }
             let allowed = if node.tokens >= needed {
                 node.tokens -= needed;
@@ -483,9 +483,8 @@ impl RateLimiterShard {
                 let next = self.slots[cur].next;
                 let node = &self.slots[cur];
                 let effective = if refill_rate > 0.0 {
-                    let elapsed = now
-                        .saturating_duration_since(node.last_refill)
-                        .as_secs_f64();
+                    let elapsed =
+                        now_ns.saturating_sub(node.last_refill_ns) as f64 / 1_000_000_000.0;
                     node.tokens + elapsed * refill_rate
                 } else {
                     node.tokens
@@ -510,7 +509,7 @@ impl RateLimiterShard {
             let slot = &mut self.slots[idx];
             slot.key = key.to_string();
             slot.tokens = capacity - needed;
-            slot.last_refill = now;
+            slot.last_refill_ns = now_ns;
             slot.prev = LRU_NONE;
             slot.next = LRU_NONE;
             idx
@@ -519,7 +518,7 @@ impl RateLimiterShard {
             self.slots.push(BucketNode {
                 key: key.to_string(),
                 tokens: capacity - needed,
-                last_refill: now,
+                last_refill_ns: now_ns,
                 prev: LRU_NONE,
                 next: LRU_NONE,
             });
@@ -530,14 +529,12 @@ impl RateLimiterShard {
         true
     }
 
-    fn current_tokens(&self, key: &str, capacity: f64, refill_rate: f64) -> f64 {
+    fn current_tokens(&self, key: &str, capacity: f64, refill_rate: f64, now_ns: u64) -> f64 {
         let Some(&idx) = self.map.get(key) else {
             return capacity;
         };
         let node = &self.slots[idx];
-        let elapsed = Instant::now()
-            .saturating_duration_since(node.last_refill)
-            .as_secs_f64();
+        let elapsed = now_ns.saturating_sub(node.last_refill_ns) as f64 / 1_000_000_000.0;
         (node.tokens + elapsed * refill_rate).min(capacity)
     }
 }
@@ -548,6 +545,8 @@ pub struct RateLimiter {
     capacity: f64,
     refill_rate_per_sec: f64,
     hash_seed: u64,
+    origin: Instant,
+    clock_offset_ns: std::sync::atomic::AtomicU64,
     shards: Box<[Mutex<RateLimiterShard>]>,
 }
 
@@ -584,6 +583,8 @@ impl RateLimiter {
             capacity: cap_f,
             refill_rate_per_sec,
             hash_seed: u64::from_ne_bytes(seed_bytes),
+            origin: Instant::now(),
+            clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
             shards: shards.into_boxed_slice(),
         })
     }
@@ -597,12 +598,12 @@ impl RateLimiter {
         if self.capacity < needed {
             return false;
         }
-        let now = Instant::now();
+        let now_ns = self.now_ns();
         let mut shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        shard.acquire(key, needed, self.capacity, self.refill_rate_per_sec, now)
+        shard.acquire(key, needed, self.capacity, self.refill_rate_per_sec, now_ns)
     }
 
     /// Return the integer number of tokens currently available for `key` without consuming any.
@@ -642,12 +643,27 @@ impl RateLimiter {
         &self.shards[idx]
     }
 
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        let elapsed = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        elapsed.saturating_add(
+            self.clock_offset_ns
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn advance_clock_ns(&self, delta_ns: u64) {
+        self.clock_offset_ns
+            .fetch_add(delta_ns, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn current_tokens(&self, key: &str) -> f64 {
+        let now_ns = self.now_ns();
         let shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        shard.current_tokens(key, self.capacity, self.refill_rate_per_sec)
+        shard.current_tokens(key, self.capacity, self.refill_rate_per_sec, now_ns)
     }
 
     #[cfg(test)]
@@ -664,15 +680,46 @@ impl RateLimiter {
     }
 
     #[cfg(test)]
-    fn set_bucket_for_test(&self, key: &str, tokens: f64, last_refill: Instant) {
+    fn set_bucket_for_test(&self, key: &str, tokens: f64, age: Duration) {
+        let age_ns = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+        let now_ns = self.now_ns();
+        let shift_ns = age_ns.saturating_sub(now_ns);
+        if shift_ns > 0 {
+            self.advance_clock_ns(shift_ns);
+            for shard_mutex in &self.shards {
+                let mut shard = shard_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for slot in &mut shard.slots {
+                    slot.last_refill_ns = slot.last_refill_ns.saturating_add(shift_ns);
+                }
+            }
+        }
+        let target_now = now_ns.saturating_add(shift_ns);
         let mut shard = self
             .shard_for(key)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let idx = *shard.map.get(key).expect("key must exist in shard");
         shard.slots[idx].tokens = tokens;
-        shard.slots[idx].last_refill = last_refill;
+        shard.slots[idx].last_refill_ns = target_now.saturating_sub(age_ns);
     }
+}
+
+/// Advance a `RateLimiter` instance's monotonic clock offset by `seconds` (test helper).
+#[pyfunction]
+pub(crate) fn advance_rate_limiter_clock(limiter: &RateLimiter, seconds: f64) -> PyResult<()> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(PyValueError::new_err("seconds must be finite and >= 0.0"));
+    }
+    let delta_ns = (seconds * 1_000_000_000.0).round() as u64;
+    limiter.advance_clock_ns(delta_ns);
+    Ok(())
+}
+
+/// Register internal telemetry test helpers for `vertebra._testing`.
+pub(crate) fn register_testing(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(advance_rate_limiter_clock, m)?)
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -958,11 +1005,7 @@ mod tests {
         assert!(limiter.acquire("expired_second", 1));
         assert!(!limiter.acquire("blocked_while_full", 1));
 
-        limiter.set_bucket_for_test(
-            "expired_second",
-            0.0,
-            Instant::now() - Duration::from_secs(2),
-        );
+        limiter.set_bucket_for_test("expired_second", 0.0, Duration::from_secs(2));
         assert!(limiter.acquire("new_caller", 1));
         assert!(!limiter.acquire("active_head", 1));
         assert_eq!(limiter.remaining("active_head"), 0);
@@ -1002,7 +1045,7 @@ mod tests {
         );
 
         // Post-refill recovery after 1s at 2.0 tokens/sec restores 2 tokens without consuming.
-        limiter.set_bucket_for_test("k1", 0.0, Instant::now() - Duration::from_secs(1));
+        limiter.set_bucket_for_test("k1", 0.0, Duration::from_secs(1));
         assert_eq!(limiter.remaining("k1"), 2);
         assert_eq!(limiter.reset_after("k1", 1), 0.0);
         assert_eq!(limiter.reset_after("k1", 2), 0.0);
@@ -1013,7 +1056,7 @@ mod tests {
         );
 
         // Refill is capped at capacity after extended idle time.
-        limiter.set_bucket_for_test("k1", 0.0, Instant::now() - Duration::from_secs(10));
+        limiter.set_bucket_for_test("k1", 0.0, Duration::from_secs(10));
         assert_eq!(limiter.remaining("k1"), 5);
         assert_eq!(limiter.reset_after("k1", 5), 0.0);
     }

@@ -20,7 +20,7 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::gcp::{StrictTlsConfigError, install_rustls_provider, official_credentials};
+use vertebra_db::gcp::{install_rustls_provider, official_credentials};
 
 use crate::arrow_ipc::{build_arrow_record_batch, write_read_rows_batches_to_shm};
 use crate::codec::{
@@ -162,17 +162,6 @@ impl BigQueryClientConfig {
     }
 }
 
-fn build_strict_tls_config(ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig, BigQueryError> {
-    vertebra_db::gcp::build_strict_tls_config(ca_pem).map_err(|err| match err {
-        StrictTlsConfigError::InvalidCaPem(e) => {
-            BigQueryError::InvalidArgument(format!("invalid BigQuery ca_pem certificate: {e}"))
-        }
-        StrictTlsConfigError::Profile(e) => {
-            BigQueryError::Http(format!("invalid BigQuery TLS profile config: {e}"))
-        }
-    })
-}
-
 fn build_rest_http_client(
     config: &BigQueryClientConfig,
     no_proxy: bool,
@@ -206,7 +195,7 @@ fn build_rest_http_client(
             }
         }
         TlsProfile::Strict => {
-            let tls_config = build_strict_tls_config(config.ca_pem.as_deref())?;
+            let tls_config = vertebra_db::gcp::build_strict_tls_config(config.ca_pem.as_deref())?;
             builder = builder.tls_backend_preconfigured(tls_config);
         }
     }
