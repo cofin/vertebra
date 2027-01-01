@@ -1013,14 +1013,19 @@ def _resolve_dbapi_config(
 
 
 def apply_dialect_metadata(module_obj: Any, dialect: str | None) -> None:
-    """Attach engine-specific PEP 249 attributes onto a DBAPI module instance."""
+    """Attach engine-specific PEP 249 attributes onto a DBAPI module instance.
+
+    SQLite modules report the version bundled in ``vertebra-sqlite``. When that extension is not installed,
+    they report the standard library version, because the SQLAlchemy dialect reads the attribute at import.
+    """
     if dialect is None:
         return
     lowered = dialect.lower()
     if lowered == "sqlite":
-        sqlite_mod = import_module("sqlite3")
-        module_obj.sqlite_version = sqlite_mod.sqlite_version
-        module_obj.sqlite_version_info = sqlite_mod.sqlite_version_info
+        native_mod = import_optional("vertebra.db.adapters.sqlite._native")
+        version: str = native_mod.SQLITE_VERSION if native_mod is not None else import_module("sqlite3").sqlite_version
+        module_obj.sqlite_version = version
+        module_obj.sqlite_version_info = tuple(int(part) for part in version.split("."))
     elif lowered == "oracle":
         oracle_mod = import_optional("vertebra.db.adapters.oracle._native")
         out_bind_var = getattr(oracle_mod, "OracleOutBindVar", None) if oracle_mod is not None else None

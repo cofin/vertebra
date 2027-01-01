@@ -76,8 +76,6 @@ pub struct SqliteClientConfig {
     pub max_readers: usize,
     /// Whether to enforce foreign keys (`PRAGMA foreign_keys = ON`).
     pub foreign_keys: bool,
-    /// Whether to enable SQLite 3.45+ JSONB support.
-    pub enable_jsonb: bool,
 }
 
 impl Default for SqliteClientConfig {
@@ -90,7 +88,6 @@ impl Default for SqliteClientConfig {
             busy_timeout_ms: 5000,
             max_readers: 8,
             foreign_keys: true,
-            enable_jsonb: true,
         }
     }
 }
@@ -214,7 +211,6 @@ mod tests {
             busy_timeout_ms: 10_000,
             max_readers: 4,
             foreign_keys: false,
-            enable_jsonb: true,
         };
         assert!(!cfg.is_plain_in_memory());
         assert!(!cfg.is_in_memory());

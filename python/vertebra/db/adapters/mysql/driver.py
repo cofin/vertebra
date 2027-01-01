@@ -418,12 +418,13 @@ class SyncMySQLDriver(_MySQLDriverBase["SyncMySQLClient"], SyncDatabaseDriver[My
         batch_size: int = 65_536,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a `SELECT` query and materialize results into a `VTBARROW` `ArrowCursor`."""
+        """Execute a `SELECT` query and return an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
+        threshold = max(0, int(threshold_rows))
         native_cursor: Any = self._run_with_client(
-            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size, threshold_rows=threshold)
         )
         if isinstance(native_cursor, ArrowCursor):
             return native_cursor
@@ -803,12 +804,13 @@ class AsyncMySQLDriver(_MySQLDriverBase["AsyncMySQLClient"], AsyncDatabaseDriver
         batch_size: int = 65_536,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a `SELECT` query and materialize results into a `VTBARROW` `ArrowCursor`."""
+        """Execute a `SELECT` query and return an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
         self._ensure_open()
         compiled_sql, params = MySQLCore.compile_for_driver(sql, parameters)
         bound = params or None
+        threshold = max(0, int(threshold_rows))
         native_cursor: Any = await self._run_with_client(
-            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size)
+            lambda client: client.select_to_arrow(compiled_sql, bound, batch_size=batch_size, threshold_rows=threshold)
         )
         if isinstance(native_cursor, ArrowCursor):
             return native_cursor

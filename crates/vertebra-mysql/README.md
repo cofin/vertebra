@@ -45,7 +45,7 @@ For optional integrations, install the packages you use directly alongside `vert
 - GIL-free synchronous (`SyncMySQLDriver`) and asynchronous (`AsyncMySQLDriver`) drivers safe on free-threaded Python 3.14t/3.15t.
 - Batched statements (`driver.pipeline()`) that run in order inside one transaction, out-of-band `KILL QUERY` cancellation, and change stream support (`SyncMySQLChangeStreamSource`, `AsyncMySQLChangeStreamSource`).
 - Cloud IAM token authentication via `AWSRDSIAMTokenProvider`, `AzureEntraTokenProvider`, and Google Cloud SQL (IAM on `:3306` or zero-sidecar `:3307` mTLS dialer), with lazy `effective_ssl_ca` resolution (auto-supplying the AWS RDS root CA bundle for remote AWS RDS IAM targets) and custom root CA support via `ssl_ca` on `MySQLConfig` or `ca_pem`/`ssl_ca` in DB-API `connect_args`.
-- Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker connection leasing across worker processes.
+- Zero-copy Arrow IPC streaming (`select_to_arrow`, `load_from_arrow`) and DBRPC v2 shared-memory broker connection leasing across worker processes. Results with fewer than `threshold_rows` rows (256 by default) and less than 64 KiB of data stay in process memory.
 - Built-in PEP 249 DB-API 2.0 (`vertebra.db.dbapi`), SQLAlchemy 2.1 sync/async dialects (`mysql+vertebra://` and `mysql+vertebra_async://`), and SQLSpec configs (`MySQLSyncConfig`, `MySQLAsyncConfig`).
 - TLS uses `tls_profile="compatible"`. The config rejects `tls_profile="strict"`.
 - `mariadb://` URLs work with the native drivers, DB-API, and SQLSpec. SQLAlchemy has only the `mysql+vertebra://` and `mysql+vertebra_async://` names.

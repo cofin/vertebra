@@ -9,7 +9,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 pub(crate) use vertebra_db::py_async::run_sync_with_completion_queue;
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status, spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, construct_py_arrow_cursor, construct_py_arrow_delivery, raw_status,
+    spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::wire_encode::{
@@ -801,25 +802,27 @@ impl_mssql_client_pymethods!(
                 .map_err(|e| mssql_error_to_py(py, e))
         }
 
-        #[pyo3(signature = (sql, parameters=None))]
+        #[pyo3(signature = (sql, parameters=None, *, threshold_rows=0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<Py<PyAny>> {
             let (rewritten, params) =
                 prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
             let client = Arc::clone(&self.inner);
-            let (shm_name, byte_len, row_count, region) =
-                run_sync_with_completion_queue(py, async move {
-                    client.select_to_arrow(rewritten, params).await
-                })
-                .map_err(|e| mssql_error_to_py(py, e))?;
-            construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+            let delivery = run_sync_with_completion_queue(py, async move {
+                client
+                    .select_to_arrow(rewritten, params, threshold_rows)
+                    .await
+            })
+            .map_err(|e| mssql_error_to_py(py, e))?;
+            construct_py_arrow_delivery(py, delivery)
         }
 
-        #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
+        #[pyo3(signature = (sql, parameters=None, batch_size=65536))]
         fn stream_arrow_batches(
             &self,
             py: Python<'_>,
@@ -1096,28 +1099,31 @@ impl_mssql_client_pymethods!(
             )
         }
 
-        #[pyo3(signature = (sql, parameters=None))]
+        #[pyo3(signature = (sql, parameters=None, *, threshold_rows=0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<TaskAwaitable> {
             let (rewritten, params) =
                 prepare_sql_and_params(sql, parameters).map_err(|e| mssql_error_to_py(py, e))?;
             let client = Arc::clone(&self.inner);
             spawn_rust_db_task_with_attr(
                 py,
-                async move { client.select_to_arrow(rewritten, params).await },
-                |py, (shm_name, byte_len, row_count, region)| {
-                    construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)
+                async move {
+                    client
+                        .select_to_arrow(rewritten, params, threshold_rows)
+                        .await
                 },
+                construct_py_arrow_delivery,
                 mssql_error_to_py,
                 MSSQL_COMPLETION_DRAINER_ATTR,
             )
         }
 
-        #[pyo3(signature = (sql, parameters=None, batch_size=1024))]
+        #[pyo3(signature = (sql, parameters=None, batch_size=65536))]
         fn stream_arrow_batches(
             &self,
             py: Python<'_>,

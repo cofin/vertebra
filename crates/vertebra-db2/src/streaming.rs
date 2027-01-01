@@ -6,11 +6,12 @@ use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 use vertebra_db::py_async::db_runtime_handle;
 
 use crate::arrow_export::{
     Db2ColumnBuilder, Db2RowStream, ShmArrowBatchPart, append_upstream_value, build_arrow_schema,
-    new_column_builders, next_shm_batch, stream_to_shm_region,
+    new_column_builders, next_shm_batch, stream_to_arrow,
 };
 use crate::codecs::{Db2ColumnMeta, Db2Param, Db2SqlType, param_to_upstream};
 use crate::connection::{Db2Connection, marks_broken};
@@ -384,66 +385,64 @@ pub(crate) fn extract_lob_from_row(
     }
 }
 
-/// Stream a full query into a single unregistered `VTBARROW` POSIX shared-memory region.
-pub async fn run_to_arrow_shm(
+/// Stream a full query into a single Arrow IPC stream, inline below `threshold_rows` rows and in
+/// an unregistered `VTBARROW` POSIX shared-memory region otherwise.
+pub async fn run_to_arrow(
     conn: &mut Db2Connection,
     sql: &str,
     params: &[Db2Param],
     chunk_rows: usize,
-) -> Result<ShmArrowBatchPart, Db2Error> {
+    threshold_rows: usize,
+) -> Result<ArrowIpcDelivery, Db2Error> {
     validate_and_plan(conn, sql, params)?;
     let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
     let lowercase_columns = conn.config.enable_lowercase_column_names;
     let timeout = Duration::from_millis(conn.config.query_timeout_ms);
     let cancel = conn.cancel.clone();
 
-    let res =
-        run_with_timeout_handle(timeout, &cancel, async {
-            let phase: Result<
-                ShmArrowBatchPart,
-                (Option<Db2Error>, Option<justybase_db2::Db2Error>),
-            > = {
-                let opened = if values.is_empty() {
-                    conn.upstream_mut().query_stream(sql).await
-                } else {
-                    conn.upstream_mut()
-                        .query_stream_with_params(sql, &values)
-                        .await
-                };
-                match opened {
-                    Ok(mut reader) => {
-                        let export_res = async {
-                            let mut stream =
-                                UpstreamRowStream::open_with_casing(&mut reader, lowercase_columns)
-                                    .await?;
-                            stream_to_shm_region(&mut stream, chunk_rows).await
-                        }
-                        .await;
-                        let close_res = reader.close().await;
-                        match (export_res, close_res) {
-                            (Ok(part), Ok(())) => Ok(part),
-                            (Ok(_), Err(close_err)) => Err((None, Some(close_err))),
-                            (Err(err), close_r) => Err((Some(err), close_r.err())),
-                        }
-                    }
-                    Err(open_err) => Err((None, Some(open_err))),
-                }
+    let res = run_with_timeout_handle(timeout, &cancel, async {
+        let phase: Result<ArrowIpcDelivery, (Option<Db2Error>, Option<justybase_db2::Db2Error>)> = {
+            let opened = if values.is_empty() {
+                conn.upstream_mut().query_stream(sql).await
+            } else {
+                conn.upstream_mut()
+                    .query_stream_with_params(sql, &values)
+                    .await
             };
-
-            conn.sync_broken_from_upstream();
-            match phase {
-                Ok(part) => Ok(part),
-                Err((Some(err), maybe_close_err)) => {
-                    if let Some(close_err) = maybe_close_err {
-                        let _ = conn.record_upstream_error(close_err);
+            match opened {
+                Ok(mut reader) => {
+                    let export_res = async {
+                        let mut stream =
+                            UpstreamRowStream::open_with_casing(&mut reader, lowercase_columns)
+                                .await?;
+                        stream_to_arrow(&mut stream, chunk_rows, threshold_rows).await
                     }
-                    Err(err)
+                    .await;
+                    let close_res = reader.close().await;
+                    match (export_res, close_res) {
+                        (Ok(part), Ok(())) => Ok(part),
+                        (Ok(_), Err(close_err)) => Err((None, Some(close_err))),
+                        (Err(err), close_r) => Err((Some(err), close_r.err())),
+                    }
                 }
-                Err((None, Some(upstream_err))) => Err(conn.record_upstream_error(upstream_err)),
-                Err((None, None)) => Err(Db2Error::internal("unknown Db2 Arrow export error")),
+                Err(open_err) => Err((None, Some(open_err))),
             }
-        })
-        .await;
+        };
+
+        conn.sync_broken_from_upstream();
+        match phase {
+            Ok(part) => Ok(part),
+            Err((Some(err), maybe_close_err)) => {
+                if let Some(close_err) = maybe_close_err {
+                    let _ = conn.record_upstream_error(close_err);
+                }
+                Err(err)
+            }
+            Err((None, Some(upstream_err))) => Err(conn.record_upstream_error(upstream_err)),
+            Err((None, None)) => Err(Db2Error::internal("unknown Db2 Arrow export error")),
+        }
+    })
+    .await;
 
     match res {
         Ok((part, _)) => Ok(part),

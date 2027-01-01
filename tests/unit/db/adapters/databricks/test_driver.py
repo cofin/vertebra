@@ -40,6 +40,7 @@ from vertebra.db.adapters.databricks.driver import (
     SyncDatabricksPipeline as DirectSyncDatabricksPipeline,
 )
 from vertebra.db.arrow import ArrowCursor
+from vertebra.db.staging import ObjectStoreStaging
 from vertebra.storage import SyncObjectStore
 from vertebra.typing import MissingDependencyError, reset_dependency_cache
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -1351,9 +1352,6 @@ async def test_load_from_arrow_closes_owned_staging_cursor_and_enables_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``load_from_arrow`` closes only owned staging cursors."""
-    from vertebra.db.arrow import ArrowCursor
-    from vertebra.db.staging import ObjectStoreStaging
-
     fake: Any = _FakeSyncClient() if mode == "sync" else _FakeAsyncClient()
     driver = _make_driver(mode, client=fake)
     mem_store = SyncObjectStore("memory://")
@@ -2149,3 +2147,25 @@ async def test_strict_tls_profile_rejects_tls12_only_workspace(
             await settle(mode, compat_driver.close())
         if workspace is not None:
             workspace.close()
+
+
+@pytest.mark.parametrize("operation", ["write", "read"])
+@pytest.mark.parametrize("missing", ["pyarrow", "pyarrow.parquet"])
+def test_parquet_staging_without_pyarrow_raises_missing_dependency(
+    monkeypatch: pytest.MonkeyPatch, operation: Literal["write", "read"], missing: str
+) -> None:
+    """Parquet staging names the missing package instead of storing or returning another format."""
+    cursor = ArrowCursor.from_rows([(1, "a")], ("id", "name"))
+    monkeypatch.setitem(sys.modules, missing, None)
+    reset_dependency_cache(missing)
+    try:
+        with pytest.raises(MissingDependencyError) as exc_info:
+            if operation == "write":
+                ObjectStoreStaging._serialize_cursor(cursor, format="parquet", compression="snappy")
+            else:
+                ObjectStoreStaging._deserialize_bytes(b"PAR1", format="parquet")
+    finally:
+        reset_dependency_cache(missing)
+        cursor.close()
+    assert exc_info.value.package == "pyarrow"
+    assert exc_info.value.hint == "Install it with: uv add pyarrow"

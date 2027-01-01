@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 import msgspec
 import pytest
 
+from tests._support import settle
 from vertebra._vertebra import InterfaceError, LeaseBroker, NotSupportedError, OperationalError
 from vertebra.db.adapters.db2 import AsyncDB2Driver, AsyncDB2Pipeline, SyncDB2Driver, SyncDB2Pipeline
 from vertebra.db.adapters.db2.config import DB2Config
@@ -377,8 +378,8 @@ class _FakeNativeClient:
         self.calls.append(("release_savepoint", name))
         return self._wrap(None)
 
-    def select_to_arrow(self, sql: str, parameters: Any = None) -> Any:
-        self.calls.append(("select_to_arrow", (sql, parameters)))
+    def select_to_arrow(self, sql: str, parameters: Any = None, *, threshold_rows: int = 0) -> Any:
+        self.calls.append(("select_to_arrow", (sql, parameters, threshold_rows)))
         cursor = ArrowCursor.from_rows([(1, "alpha")], ("id", "label"))
         return self._wrap(cursor)
 
@@ -1079,3 +1080,24 @@ async def test_async_driver_pipeline_rollback_shielded_on_cancellation() -> None
     assert rollback_completed is True
     in_tx = driver.in_transaction
     assert in_tx is False
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "native_threshold"),
+    [({}, 256), ({"threshold_rows": 10}, 10), ({"threshold_rows": 0}, 0), ({"threshold_rows": -5}, 0)],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_select_to_arrow_forwards_threshold_rows(
+    mode: _Mode, kwargs: dict[str, int], native_threshold: int
+) -> None:
+    """``threshold_rows`` reaches the native client, clamped to zero or more."""
+    cfg = DB2Config(host="127.0.0.1", port=50_000, database="testdb")
+    native_pool = cast("Any", _FakeNativePool(async_mode=(mode == "async")))
+    pool: Any = (SyncDB2Pool if mode == "sync" else AsyncDB2Pool)(cfg, native_pool=native_pool)
+    driver = await settle(mode, pool.acquire())
+    cursor = await settle(mode, driver.select_to_arrow("SELECT id FROM items", **kwargs))
+    cursor.close()
+    fake = cast("_FakeNativeClient", driver._client)
+    assert ("select_to_arrow", ("SELECT id FROM items", None, native_threshold)) in fake.calls
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())

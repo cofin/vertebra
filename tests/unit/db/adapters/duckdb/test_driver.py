@@ -2924,3 +2924,18 @@ async def test_duckdb_secret_escaping_notfound_and_pipeline_schema() -> None:
     finally:
         sync_driver.close()
         await async_driver.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_duckdb_native_load_from_arrow_requires_an_existing_table_by_default(
+    mode: Literal["sync", "async"],
+) -> None:
+    """The native client creates a missing table only when asked, like the Python driver."""
+    client: Any = _sync_duckdb_client(":memory:") if mode == "sync" else _async_duckdb_client(":memory:")
+    table = pa.table({"id": [1, 2]})
+    try:
+        with pytest.raises(DatabaseError, match="missing_items"):
+            await settle(mode, client.load_from_arrow("missing_items", table))
+        assert await settle(mode, client.load_from_arrow("missing_items", table, create_if_missing=True)) == 2
+    finally:
+        await settle(mode, client.close())

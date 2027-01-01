@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from vertebra.db.arrow import ArrowCursor, write_arrow_shm
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
-from vertebra.typing import ImproperConfigurationError
+from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_json
 
@@ -352,12 +352,13 @@ class ObjectStoreStaging:
         if fmt == "parquet":
             pa = import_optional("pyarrow")
             pq = import_optional("pyarrow.parquet")
-            if pa is not None and pq is not None:
-                tbl = cursor.to_arrow_table()
-                sink = pa.BufferOutputStream()
-                comp = cls._normalize_compression(compression)
-                pq.write_table(tbl, sink, compression=comp)
-                return bytes(sink.getvalue().to_pybytes())
+            if pa is None or pq is None:
+                raise MissingDependencyError("pyarrow", install_package="pyarrow")
+            tbl = cursor.to_arrow_table()
+            sink = pa.BufferOutputStream()
+            comp = cls._normalize_compression(compression)
+            pq.write_table(tbl, sink, compression=comp)
+            return bytes(sink.getvalue().to_pybytes())
         if fmt == "csv":
             rows = cursor.to_pylist()
             if not rows:
@@ -383,10 +384,11 @@ class ObjectStoreStaging:
         if fmt == "parquet":
             pa = import_optional("pyarrow")
             pq = import_optional("pyarrow.parquet")
-            if pa is not None and pq is not None:
-                tbl = pq.read_table(pa.py_buffer(payload))
-                ipc_view = write_arrow_shm(tbl)
-                return ArrowCursor(ipc_view, used_shm=True)
+            if pa is None or pq is None:
+                raise MissingDependencyError("pyarrow", install_package="pyarrow")
+            tbl = pq.read_table(pa.py_buffer(payload))
+            ipc_view = write_arrow_shm(tbl)
+            return ArrowCursor(ipc_view, used_shm=True)
         if fmt in {"json", "jsonl", "ndjson"}:
             lines = [ln.strip() for ln in payload.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             dicts = [decode_json(ln) for ln in lines]

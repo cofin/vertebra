@@ -8,8 +8,8 @@ use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use vertebra_db::py_async::{
-    ReadyAwaitable, WireResult, ready_err, ready_ok, spawn_rust_db_task_with_attr,
-    spawn_rust_db_task_with_attr_and_cancel,
+    ReadyAwaitable, WireResult, construct_py_arrow_delivery, ready_err, ready_ok,
+    spawn_rust_db_task_with_attr, spawn_rust_db_task_with_attr_and_cancel,
 };
 use vertebra_db::wire_encode::WireQuery;
 
@@ -628,12 +628,13 @@ impl_db2_client_pymethods!(
             .map(|b| b.into_any().unbind())
         }
 
-        #[pyo3(signature = (sql, parameters = None))]
+        #[pyo3(signature = (sql, parameters = None, *, threshold_rows = 0))]
         fn select_to_arrow(
             &self,
             py: Python<'_>,
             sql: &str,
             parameters: Option<&Bound<'_, PyAny>>,
+            threshold_rows: usize,
         ) -> PyResult<Py<PyAny>> {
             if let Err(err) = self.core.check_usable() {
                 return ready_err(py, db2_error_to_py(py, err)).map(Py::into_any);
@@ -645,8 +646,8 @@ impl_db2_client_pymethods!(
             let core = Arc::clone(&self.core);
             spawn_rust_db_task_with_attr_and_cancel(
                 py,
-                core.select_to_arrow_async(sql.to_string(), bound),
-                arrow_part_to_py_cursor,
+                core.select_to_arrow_async(sql.to_string(), bound, threshold_rows),
+                construct_py_arrow_delivery,
                 db2_error_to_py,
                 self.core.cancel_callback(),
                 DB2_COMPLETION_DRAINER_ATTR,

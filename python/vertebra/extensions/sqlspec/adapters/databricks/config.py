@@ -112,6 +112,12 @@ class DatabricksConnectionParams(TypedDict, total=False):
     """HTTP timeout in seconds for OAuth M2M token exchange."""
     ca_pem: NotRequired[bytes | None]
     """Optional PEM root CA bundle trusted by outbound HTTPS clients."""
+    client_cert_pem: NotRequired[bytes | str | None]
+    """Optional mTLS client leaf certificate in PEM format."""
+    client_key_pem: NotRequired[bytes | str | None]
+    """Optional mTLS client private key in PEM format."""
+    tls_profile: NotRequired[str]
+    """TLS profile (``compatible`` or ``strict``)."""
     user_agent: NotRequired[str | None]
     """Optional ``User-Agent`` product string attached to Databricks HTTP requests."""
     extra: NotRequired[dict[str, Any]]
@@ -232,6 +238,9 @@ class _DatabricksConfigMixin(AdapterLifecycleMixin):
         "protocol",
         "disposition",
         "ca_pem",
+        "client_cert_pem",
+        "client_key_pem",
+        "tls_profile",
         "user_agent",
     )
     _URL_INHERITED_FIELDS: ClassVar[tuple[str, ...]] = _INHERITED_ENDPOINT_FIELDS
@@ -241,6 +250,7 @@ class _DatabricksConfigMixin(AdapterLifecycleMixin):
         "auth_type",
         "cli_provider",
         "config_profile",
+        "tls_profile",
     )
     _INHERITED_ALIAS_GUARDS: ClassVar[Mapping[str, tuple[str, ...]]] = {
         "token": ("access_token",),

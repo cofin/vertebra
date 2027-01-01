@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::Connection;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 
 use crate::arrow_export::{
-    ShmArrowBatchPart, query_result_to_shm_arrow, query_result_to_shm_arrow_batches,
+    ShmArrowBatchPart, query_result_to_arrow, query_result_to_shm_arrow_batches,
 };
 use crate::broker::MssqlBrokerBackend;
 use crate::bulk_load::{decode_arrow_ipc_input, decode_shm_arrow_input};
@@ -359,14 +360,16 @@ impl MssqlClient {
             .await
     }
 
-    /// Execute a query and materialize the result into a `VTBARROW` POSIX shared-memory [`ShmRegion`].
+    /// Execute a query and materialize the result into Arrow IPC, inline below `threshold_rows`
+    /// rows and in a `VTBARROW` POSIX shared-memory [`ShmRegion`] otherwise.
     pub async fn select_to_arrow(
         &self,
         sql: String,
         params: Vec<MssqlParam>,
-    ) -> Result<ShmArrowBatchPart, MssqlError> {
+        threshold_rows: usize,
+    ) -> Result<ArrowIpcDelivery, MssqlError> {
         let res = self.query(sql, params).await?;
-        query_result_to_shm_arrow(&res)
+        query_result_to_arrow(&res, threshold_rows)
     }
 
     /// Execute a query and materialize the result into chunked `VTBARROW` shared-memory [`ShmRegion`]s.

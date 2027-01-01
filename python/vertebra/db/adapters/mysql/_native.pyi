@@ -168,6 +168,7 @@ class SyncMySQLClient:
         parameters: Any = None,
         *,
         batch_size: int = 65536,
+        threshold_rows: int = 0,
     ) -> ArrowCursor: ...
     def stream_arrow_batches(
         self,
@@ -293,6 +294,7 @@ class AsyncMySQLClient:
         parameters: Any = None,
         *,
         batch_size: int = 65536,
+        threshold_rows: int = 0,
     ) -> Awaitable[ArrowCursor]: ...
     def stream_arrow_batches(
         self,

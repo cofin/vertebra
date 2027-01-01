@@ -35,7 +35,7 @@ use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore, execute_resu
 
 pub use arrow_ipc::{
     DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
-    decode_arrow_ipc_to_mysql_rows, encode_result_set_to_shm, encode_result_set_to_shm_batches,
+    decode_arrow_ipc_to_mysql_rows, encode_result_set_to_arrow, encode_result_set_to_shm_batches,
 };
 pub use client::{AsyncMySQLClient, MYSQL_COMPLETION_DRAINER_ATTR, SyncMySQLClient};
 pub use config::{MySQLConnectConfig, MySQLSslMode};

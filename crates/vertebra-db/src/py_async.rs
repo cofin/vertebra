@@ -10,11 +10,15 @@ use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+use crate::arrow_shm::ArrowIpcDelivery;
 use crate::wire_encode::WireOutputFormat;
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyCapsule;
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 pub use vertebra_core::blocking_lane;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
@@ -240,6 +244,39 @@ pub fn construct_py_arrow_cursor(
         .bind(py)
         .call1((shm_name, byte_len, row_count, capsule))?;
     Ok(cursor.unbind())
+}
+
+/// Wrap an [`ArrowIpcDelivery`] into an Arrow cursor.
+///
+/// Shared-memory payloads become a native `vertebra._vertebra.ArrowCursor`, and inline payloads
+/// become a `vertebra.db.arrow.ArrowCursor` with `used_shm=False`.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub fn construct_py_arrow_delivery(
+    py: Python<'_>,
+    delivery: ArrowIpcDelivery,
+) -> PyResult<Py<PyAny>> {
+    static ARROW_CURSOR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    match delivery {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region),
+        ArrowIpcDelivery::Inline {
+            ipc_bytes,
+            row_count,
+            columns,
+        } => {
+            let cursor_cls = ARROW_CURSOR_CLS.import(py, "vertebra.db.arrow", "ArrowCursor")?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("columns", PyTuple::new(py, &columns)?)?;
+            kwargs.set_item("used_shm", false)?;
+            kwargs.set_item("row_count", row_count)?;
+            let cursor = cursor_cls.call((PyBytes::new(py, &ipc_bytes),), Some(&kwargs))?;
+            Ok(cursor.unbind())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -9,10 +9,12 @@ from vertebra._vertebra import ArrowCursor, RawJsonResponse, RawMsgPackResponse
 __version__: str
 FREE_THREADED: bool
 GIL_USED: bool
+SQLITE_VERSION: str
 
 __all__ = [
     "FREE_THREADED",
     "GIL_USED",
+    "SQLITE_VERSION",
     "AsyncSQLiteClient",
     "AsyncSQLiteCursor",
     "SyncSQLiteClient",
@@ -38,7 +40,6 @@ class SyncSQLiteClient:
         busy_timeout_ms: int = 5000,
         max_readers: int = 8,
         foreign_keys: bool = True,
-        enable_jsonb: bool = True,
     ) -> SyncSQLiteClient:
         """Initialize a synchronous SQLite worker pool handle."""
 
@@ -318,7 +319,6 @@ class AsyncSQLiteClient:
         busy_timeout_ms: int = 5000,
         max_readers: int = 8,
         foreign_keys: bool = True,
-        enable_jsonb: bool = True,
     ) -> AsyncSQLiteClient:
         """Initialize an asynchronous SQLite worker pool handle."""
 

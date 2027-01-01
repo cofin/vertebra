@@ -115,7 +115,7 @@ class SyncDuckDBClient:
         source: Any,
         *,
         columns: Sequence[str] | None = None,
-        create_if_missing: bool = True,
+        create_if_missing: bool = False,
     ) -> int:
         """Bulk-ingest an Arrow IPC buffer, `ArrowCursor`, PyArrow table, or row sequence via `Appender`."""
     def begin(self) -> None:
@@ -414,7 +414,7 @@ class AsyncDuckDBClient:
         source: Any,
         *,
         columns: Sequence[str] | None = None,
-        create_if_missing: bool = True,
+        create_if_missing: bool = False,
     ) -> Awaitable[int]:
         """Bulk-ingest an Arrow IPC buffer, `ArrowCursor`, PyArrow table, or row sequence asynchronously."""
     def begin(self) -> Awaitable[None]:

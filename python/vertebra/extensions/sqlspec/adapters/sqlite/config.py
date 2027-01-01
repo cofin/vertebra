@@ -106,8 +106,6 @@ class SQLiteConnectionParams(TypedDict, total=False):
     """Maximum concurrent SQLite reader leases permitted."""
     foreign_keys: NotRequired[bool]
     """Default SQLite foreign key enforcement toggle."""
-    enable_jsonb: NotRequired[bool]
-    """Enable SQLite JSONB binary serialization helpers."""
     extra: NotRequired[dict[str, Any]]
     """Additional backend-specific keyword parameters."""
 
@@ -434,7 +432,6 @@ class _SQLiteConfigMixin(AdapterLifecycleMixin):
             "busy_timeout_ms": int(driver_cfg.busy_timeout_ms),
             "max_readers": int(driver_cfg.max_readers),
             "foreign_keys": bool(driver_cfg.foreign_keys),
-            "enable_jsonb": bool(driver_cfg.enable_jsonb),
         }
         merged_conn.update(self.connection_config)
         override_conn = overrides.get("connection_config")

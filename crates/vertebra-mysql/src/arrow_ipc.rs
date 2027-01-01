@@ -28,7 +28,7 @@ use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::arrow_shm::ShmArrowBatchWriter;
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowBatchWriter, ThresholdArrowBatchWriter};
 use vertebra_db::civil::{
     civil_from_days, days_from_civil as shared_days_from_civil, format_iso_date_ymd,
 };
@@ -479,17 +479,25 @@ fn infer_result_set_schema(
     (Arc::new(Schema::new(fields)), kinds)
 }
 
-/// Encode a decoded MySQL result set into a single `VTBARROW` POSIX shared-memory segment.
-pub fn encode_result_set_to_shm(
+/// Encode a decoded MySQL result set into one Arrow IPC stream of `batch_size`-row batches.
+///
+/// Results with fewer than `threshold_rows` rows are delivered inline while they stay below
+/// [`MAX_INLINE_ARROW_IPC_BYTES`](vertebra_db::arrow_shm::MAX_INLINE_ARROW_IPC_BYTES).
+/// Larger results use an unregistered `VTBARROW` shared-memory segment.
+pub fn encode_result_set_to_arrow(
     columns: &[(String, u8)],
     rows: &[Vec<DecodedCell>],
     batch_size: usize,
-) -> Result<ShmArrowBatchHandle, MySQLError> {
+    threshold_rows: usize,
+) -> Result<ArrowIpcDelivery, MySQLError> {
     let (schema, kinds) = infer_result_set_schema(columns, rows);
-    let shm_name = next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP);
-    let mut writer =
-        ShmArrowBatchWriter::create(&shm_name, DEFAULT_MYSQL_ARROW_SHM_CAPACITY, schema.as_ref())
-            .map_err(MySQLError::protocol)?;
+    let mut writer = ThresholdArrowBatchWriter::create(
+        &next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP),
+        DEFAULT_MYSQL_ARROW_SHM_CAPACITY,
+        &schema,
+        threshold_rows,
+    )
+    .map_err(MySQLError::protocol)?;
     if rows.is_empty() {
         let batch = build_record_batch(&schema, &kinds, &[])?;
         writer.write(&batch).map_err(MySQLError::protocol)?;
@@ -499,7 +507,7 @@ pub fn encode_result_set_to_shm(
             writer.write(&batch).map_err(MySQLError::protocol)?;
         }
     }
-    writer.finish_unregistered().map_err(MySQLError::protocol)
+    writer.finish().map_err(MySQLError::protocol)
 }
 
 /// Encode a decoded MySQL result set into chunked `VTBARROW` POSIX shared-memory batch segments.
@@ -514,7 +522,17 @@ pub fn encode_result_set_to_shm_batches(
     }
     let mut handles = Vec::with_capacity(rows.len().div_ceil(chunk_len));
     for chunk in rows.chunks(chunk_len) {
-        handles.push(encode_result_set_to_shm(columns, chunk, chunk_len)?);
+        let (schema, kinds) = infer_result_set_schema(columns, chunk);
+        let mut writer = ShmArrowBatchWriter::create(
+            &next_shm_name(MYSQL_SHM_PREFIX, MYSQL_SHM_SEP),
+            DEFAULT_MYSQL_ARROW_SHM_CAPACITY,
+            schema.as_ref(),
+        )
+        .map_err(MySQLError::protocol)?;
+        writer
+            .write(&build_record_batch(&schema, &kinds, chunk)?)
+            .map_err(MySQLError::protocol)?;
+        handles.push(writer.finish_unregistered().map_err(MySQLError::protocol)?);
     }
     Ok(handles)
 }
@@ -985,8 +1003,15 @@ mod tests {
             ],
         ];
 
-        let (shm_name, byte_len, row_count, region) =
-            encode_result_set_to_shm(&columns, &rows, 1024).expect("encode to shm");
+        let ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } = encode_result_set_to_arrow(&columns, &rows, 1024, 0).expect("encode to shm")
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
         assert!(shm_name.starts_with("/vtb-my-"));
         assert!(
             shm_name.len() <= 31,
@@ -997,7 +1022,7 @@ mod tests {
         assert!(byte_len > 0);
         assert_eq!(row_count, 2);
 
-        // SAFETY: `region` was initialized by `encode_result_set_to_shm` and is immutable.
+        // SAFETY: `region` was initialized by `encode_result_set_to_arrow` and is immutable.
         let slice = unsafe { region.as_slice() };
         let (decoded_cols, decoded_rows) =
             decode_arrow_ipc_to_mysql_rows(&slice[..ShmArrowFrameHeader::SIZE + byte_len], None)

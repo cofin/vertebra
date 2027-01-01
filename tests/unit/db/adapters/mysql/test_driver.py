@@ -1638,3 +1638,32 @@ def test_async_mysql_get_client_sync_rejects_rotation_without_event_loop(
         drv._get_client_sync(force_refresh=True)
     assert close_called is False
     assert drv._client is first
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "used_shm"),
+    [({}, False), ({"threshold_rows": 4}, False), ({"threshold_rows": 3}, True), ({"threshold_rows": 0}, True)],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mysql_select_to_arrow_honors_threshold_rows(
+    mysql_server: MySQLWireTestServer, mode: Literal["sync", "async"], kwargs: dict[str, int], used_shm: bool
+) -> None:
+    """Results below ``threshold_rows`` stay inline and larger results use shared memory."""
+    config = MySQLConfig.from_url(mysql_server.dsn)
+    driver: Any = SyncMySQLDriver(config) if mode == "sync" else AsyncMySQLDriver(config)
+    try:
+        await settle(mode, driver.execute("CREATE TABLE threshold_items (id INT PRIMARY KEY, name VARCHAR(64))"))
+        await settle(
+            mode,
+            driver.execute_many(
+                "INSERT INTO threshold_items (id, name) VALUES (%s, %s)", [(1, "a"), (2, "b"), (3, "c")]
+            ),
+        )
+        sql = "SELECT id, name FROM threshold_items ORDER BY id"
+        with await settle(mode, driver.select_to_arrow(sql, batch_size=2, **kwargs)) as cursor:
+            assert isinstance(cursor, ArrowCursor)
+            assert cursor.used_shm is used_shm
+            assert cursor.row_count == 3
+            assert cursor.to_pylist() == [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}, {"id": 3, "name": "c"}]
+    finally:
+        await settle(mode, driver.close())

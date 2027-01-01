@@ -13,10 +13,10 @@ use std::time::Duration;
 use arrow_ipc::reader::StreamReader;
 use justybase_db2::replay::{ReplayFixture, connect_replay, spawn_replay_server};
 use tokio::net::TcpListener;
-use vertebra_db::arrow_shm::{ACTIVE_ARROW_SHM_REGIONS, ShmArrowFrameHeader};
+use vertebra_db::arrow_shm::{ACTIVE_ARROW_SHM_REGIONS, ArrowIpcDelivery, ShmArrowFrameHeader};
 
 use _db2::arrow_export::{
-    Db2RowStream, build_arrow_schema, new_column_builders, next_shm_batch, stream_to_shm_region,
+    Db2RowStream, build_arrow_schema, new_column_builders, next_shm_batch, stream_to_arrow,
 };
 use _db2::config::{Db2AuthMethod, Db2TokenSource, parse_db2_dsn};
 use _db2::errors::Db2ErrorKind;
@@ -87,7 +87,7 @@ async fn test_replay_streams_over_32_mib_in_bounded_arrow_shm_chunks() {
 }
 
 #[tokio::test]
-async fn test_replay_stream_to_shm_region_multi_chunk_round_trip() {
+async fn test_replay_stream_to_arrow_multi_chunk_round_trip() {
     let rows: usize = 5_000;
     let chunk_rows: usize = 1_024;
     let (port, _server) = spawn_replay_server(ReplayFixture::Wide, rows, 16 * 1024).await;
@@ -100,9 +100,18 @@ async fn test_replay_stream_to_shm_region_multi_chunk_round_trip() {
     let mut stream = UpstreamRowStream::open(&mut reader)
         .await
         .expect("wrap stream");
-    let (_shm_name, byte_len, row_count, region) = stream_to_shm_region(&mut stream, chunk_rows)
+    let delivery = stream_to_arrow(&mut stream, chunk_rows, 0)
         .await
-        .expect("stream_to_shm_region");
+        .expect("stream_to_arrow");
+    let ArrowIpcDelivery::Shm {
+        byte_len,
+        row_count,
+        region,
+        ..
+    } = delivery
+    else {
+        panic!("threshold_rows=0 must always use shared memory");
+    };
     reader.close().await.expect("close reader");
     session.close().await.expect("close session");
 
@@ -110,7 +119,7 @@ async fn test_replay_stream_to_shm_region_multi_chunk_round_trip() {
     assert!(byte_len > 0);
     assert!(ACTIVE_ARROW_SHM_REGIONS.len() <= 1);
 
-    // SAFETY: `region` is uniquely owned by this test after `stream_to_shm_region` completed and
+    // SAFETY: `region` is uniquely owned by this test after `stream_to_arrow` completed and
     // is read immutably while alive.
     let raw = unsafe { region.as_slice() };
     let header = ShmArrowFrameHeader::from_slice(&raw[..ShmArrowFrameHeader::SIZE])

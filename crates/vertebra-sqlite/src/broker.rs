@@ -1099,7 +1099,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let client = crate::client::SyncSQLiteClient::new(
-                py, ":memory:", true, "NORMAL", 0, 5000, 1, true, true,
+                py, ":memory:", true, "NORMAL", 0, 5000, 1, true,
             )
             .expect("open client");
             client

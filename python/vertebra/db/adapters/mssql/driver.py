@@ -360,11 +360,14 @@ class SyncMSSQLDriver(_MSSQLDriverBase["SyncMSSQLClient", "SyncCloudSQLDialer"],
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
+        """Execute a query and return an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
+        threshold = max(0, int(threshold_rows))
         if self.config.token_provider is None:
-            raw_cursor: Any = self._require_client().select_to_arrow(sql, parameters)
+            raw_cursor: Any = self._require_client().select_to_arrow(sql, parameters, threshold_rows=threshold)
         else:
-            raw_cursor = self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+            raw_cursor = self._run_with_client(
+                lambda client: client.select_to_arrow(sql, parameters, threshold_rows=threshold)
+            )
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)
@@ -697,11 +700,14 @@ class AsyncMSSQLDriver(_MSSQLDriverBase["AsyncMSSQLClient", "AsyncCloudSQLDialer
         threshold_rows: int = ARROW_SHM_THRESHOLD_ROWS,
         **kwargs: Any,
     ) -> ArrowCursor:
-        """Execute a query asynchronously and materialize the result set as a zero-copy `VTBARROW` `ArrowCursor`."""
+        """Execute a query asynchronously and return an `ArrowCursor`, spilling to `VTBARROW` SHM at `threshold_rows`."""
+        threshold = max(0, int(threshold_rows))
         if self.config.token_provider is None:
-            raw_cursor: Any = await self._require_client().select_to_arrow(sql, parameters)
+            raw_cursor: Any = await self._require_client().select_to_arrow(sql, parameters, threshold_rows=threshold)
         else:
-            raw_cursor = await self._run_with_client(lambda client: client.select_to_arrow(sql, parameters))
+            raw_cursor = await self._run_with_client(
+                lambda client: client.select_to_arrow(sql, parameters, threshold_rows=threshold)
+            )
         if isinstance(raw_cursor, ArrowCursor):
             return raw_cursor
         return ArrowCursor(raw_cursor)

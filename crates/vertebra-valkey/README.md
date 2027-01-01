@@ -32,7 +32,7 @@ The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, 
 
 ## Features
 
-- **Valkey-native RESP3 client**: Defaults to `valkey://` / `valkeys://` URL schemes, `HELLO 3`, `CLIENT TRACKING` client-side caching (`enable_client_side_caching=True`, `enable_client_tracking=True`). Set both flags to `False` to turn tracking off. Cluster connections also negotiate `CLIENT CAPA redirect`.
+- **Valkey-native RESP3 client**: Defaults to `valkey://` / `valkeys://` URL schemes, `HELLO 3`, `CLIENT TRACKING` client-side caching (`enable_client_side_caching=True`, `enable_client_tracking=True`). Set either flag to `False` to turn tracking off. Cluster connections also negotiate `CLIENT CAPA redirect`.
 - **Valkey 9.0 hash-field expiration**: Driver and pipeline methods for per-field hash TTLs (`hexpire`, `hpexpire`, `hexpireat`, `hpexpireat`, `httl`, `hpttl`, `hpersist`).
 - **Standalone, Sentinel, and Cluster topologies**: Supports `topology="standalone"`, `topology="sentinel"` (`discover_sentinel_master()`, Sentinel ACL auth), and `topology="cluster"` with CRC16-XMODEM `hash_slot()` routing and `MOVED` / `ASK` redirection handling.
 - **Pipelining, Pub/Sub, and Streams**: Supports batched pipelines (`execute_pipeline()`, which is never atomic), atomic `MULTI` / `EXEC` pipelines (`pipeline(atomic=True)`), Lua scripting (`eval_script()`), Pub/Sub (`publish()`, `spublish()`, `subscribe()`, `psubscribe()`, `ssubscribe()`, `notification_source()`), and Valkey Streams (`XADD`, `XREADGROUP`, `XACK`, `XAUTOCLAIM`) through `execute_command()`.

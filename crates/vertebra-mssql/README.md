@@ -44,7 +44,7 @@ For optional integrations, install the packages you use directly alongside `vert
 - Native TDS 7.4 wire protocol for SQL Server 2012+ and Azure SQL with zero ODBC Driver Manager or FreeTDS dependency.
 - Synchronous (`SyncMSSQLDriver`) and asynchronous (`AsyncMSSQLDriver`) drivers with `?` and `$1` placeholder rewriting to `sp_executesql` `@P1` parameters, SQL Server Browser named-instance resolution, and Always On `read_only_intent` / `ENVCHANGE` routing.
 - Azure SQL and Microsoft Entra ID (`FEDAUTH`) token authentication (`AzureEntraTokenProvider`, `aad_token`), Google Cloud SQL for SQL Server `:3307` mTLS dialer, TLS-in-TDS or TLS-first `encryption="strict"`, `tls_profile="strict"`, custom CA verification via `ca_pem` / `ssl_ca`, and mTLS client certificates.
-- Zero-copy `VTBARROW` shared-memory Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`), TDS `BulkLoad` Arrow ingestion (`load_from_arrow`), out-of-band `ATTENTION` query cancellation, transactional pipelines, Change Tracking streams, and `DBRPC v2` cross-worker shared-memory broker leasing.
+- Zero-copy `VTBARROW` shared-memory Arrow IPC streaming (`select_to_arrow`, `stream_arrow_batches`), TDS `BulkLoad` Arrow ingestion (`load_from_arrow`), out-of-band `ATTENTION` query cancellation, transactional pipelines, Change Tracking streams, and `DBRPC v2` cross-worker shared-memory broker leasing. Results with fewer than `threshold_rows` rows (256 by default) and less than 64 KiB of data stay in process memory.
 - `MSSQLConfig` takes `ca_pem`. `ssl_ca` is a DB-API option.
 - `stream_arrow_batches` reads the full result into memory before it yields the first batch.
 

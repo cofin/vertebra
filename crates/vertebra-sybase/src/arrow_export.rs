@@ -10,8 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::{Datelike, Timelike};
-use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::ShmArrowBatchWriter;
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, ThresholdArrowBatchWriter};
 use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseDecimal, SybaseTypeId};
@@ -22,9 +21,6 @@ pub const DEFAULT_SYBASE_ARROW_SHM_CAPACITY: usize = 64 * 1024;
 
 /// POSIX shared-memory name prefix for Sybase `VTBARROW` segments (`/vtb-sy-<pid>-<seq>`).
 pub const SYBASE_SHM_PREFIX: &str = "/vtb-sy";
-
-/// Tuple `(shm_name, payload_len, row_count, Arc<ShmRegion>)` returned by `VTBARROW` exporters.
-pub type ShmArrowBatchPart = (String, usize, usize, Arc<ShmRegion>);
 
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 
@@ -408,9 +404,13 @@ pub fn rows_to_record_batch(
         .map_err(|e| SybaseError::data(format!("failed to construct Arrow RecordBatch: {e}")))
 }
 
-/// Bounded streaming exporter writing Sybase rows incrementally into a single `VTBARROW` SHM stream.
+/// Bounded streaming exporter writing Sybase rows incrementally into a single Arrow IPC stream.
+///
+/// Results with fewer than `threshold_rows` rows are delivered inline while they stay below
+/// [`MAX_INLINE_ARROW_IPC_BYTES`](vertebra_db::arrow_shm::MAX_INLINE_ARROW_IPC_BYTES).
+/// Larger results use an unregistered `VTBARROW` shared-memory segment.
 pub struct SybaseArrowStreamExporter {
-    writer: ShmArrowBatchWriter,
+    writer: ThresholdArrowBatchWriter,
     schema: Arc<Schema>,
     columns: Vec<SybaseColumnMeta>,
     row_buffer: Vec<Vec<SybaseCellValue>>,
@@ -418,8 +418,13 @@ pub struct SybaseArrowStreamExporter {
 }
 
 impl SybaseArrowStreamExporter {
-    /// Open a new streaming exporter with the declared `columns` and bounded `batch_size >= 1`.
-    pub fn new(columns: &[SybaseColumnMeta], batch_size: usize) -> Result<Self, SybaseError> {
+    /// Open a new streaming exporter with the declared `columns`, bounded `batch_size >= 1`, and
+    /// inline limit `threshold_rows` (`0` always uses shared memory).
+    pub fn new(
+        columns: &[SybaseColumnMeta],
+        batch_size: usize,
+        threshold_rows: usize,
+    ) -> Result<Self, SybaseError> {
         if batch_size == 0 {
             return Err(SybaseError::config(
                 "Sybase Arrow stream batch_size must be >= 1",
@@ -427,10 +432,11 @@ impl SybaseArrowStreamExporter {
         }
         let schema = build_arrow_schema(columns);
         let shm_name = next_shm_name(SYBASE_SHM_PREFIX, '-');
-        let writer = ShmArrowBatchWriter::create(
+        let writer = ThresholdArrowBatchWriter::create(
             &shm_name,
             DEFAULT_SYBASE_ARROW_SHM_CAPACITY,
-            schema.as_ref(),
+            &schema,
+            threshold_rows,
         )
         .map_err(SybaseError::protocol)?;
 
@@ -463,12 +469,11 @@ impl SybaseArrowStreamExporter {
         Ok(())
     }
 
-    /// Flush any remaining rows, append the Arrow IPC EOS marker, and return `(shm_name, byte_len, row_count, region)`.
-    pub fn finish(mut self) -> Result<ShmArrowBatchPart, SybaseError> {
+    /// Flush any remaining rows, append the Arrow IPC EOS marker, and return the inline bytes or
+    /// the shared-memory segment.
+    pub fn finish(mut self) -> Result<ArrowIpcDelivery, SybaseError> {
         self.flush_buffered_rows()?;
-        self.writer
-            .finish_unregistered()
-            .map_err(SybaseError::protocol)
+        self.writer.finish().map_err(SybaseError::protocol)
     }
 }
 
@@ -505,9 +510,17 @@ mod tests {
             col("label", SybaseTypeId::VarChar, true),
             col("flag", SybaseTypeId::Bit, false),
         ];
-        let exporter = SybaseArrowStreamExporter::new(&cols, 1024).expect("new exporter");
-        let (name, byte_len, row_count, region) = exporter.finish().expect("finish");
-        assert!(name.starts_with("/vtb-sy-"));
+        let exporter = SybaseArrowStreamExporter::new(&cols, 1024, 0).expect("new exporter");
+        let ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } = exporter.finish().expect("finish")
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
+        assert!(shm_name.starts_with("/vtb-sy-"));
         assert_eq!(row_count, 0);
         assert!(byte_len > 0);
 
@@ -588,14 +601,22 @@ mod tests {
     #[test]
     fn streaming_five_rows_with_batch_size_two_writes_three_batches() {
         let cols = vec![col("n", SybaseTypeId::Int4, false)];
-        let mut exporter = SybaseArrowStreamExporter::new(&cols, 2).expect("exporter");
+        let mut exporter = SybaseArrowStreamExporter::new(&cols, 2, 0).expect("exporter");
         for i in 1..=5_i64 {
             exporter
                 .push_row(vec![SybaseCellValue::Int64(i)])
                 .expect("push row");
             assert!(exporter.row_buffer.len() < 2);
         }
-        let (_name, byte_len, row_count, region) = exporter.finish().expect("finish");
+        let ArrowIpcDelivery::Shm {
+            byte_len,
+            row_count,
+            region,
+            ..
+        } = exporter.finish().expect("finish")
+        else {
+            panic!("threshold_rows=0 must always use shared memory");
+        };
         assert_eq!(row_count, 5);
 
         // SAFETY: `region` was finalized and holds `16 + byte_len` valid bytes.
@@ -609,7 +630,7 @@ mod tests {
     #[test]
     fn zero_batch_size_returns_interface_error() {
         let cols = vec![col("n", SybaseTypeId::Int4, false)];
-        let err = SybaseArrowStreamExporter::new(&cols, 0)
+        let err = SybaseArrowStreamExporter::new(&cols, 0, 0)
             .err()
             .expect("zero batch size must fail");
         assert_eq!(err.kind, SybaseErrorKind::Interface);

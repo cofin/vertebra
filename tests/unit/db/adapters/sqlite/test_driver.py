@@ -1250,7 +1250,6 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
         "busy_timeout_ms": 5000,
         "max_readers": 8,
         "foreign_keys": True,
-        "enable_jsonb": True,
     }
 
     loose = SQLiteConfig(
@@ -1259,7 +1258,6 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
         busy_timeout_ms=cast("Any", 2500.0),
         wal_mode=cast("Any", 0),
         foreign_keys=cast("Any", 1),
-        enable_jsonb=cast("Any", 0),
     )
     driver_cls(loose)
     assert captured[-1] == {
@@ -1270,14 +1268,12 @@ def test_sqlite_driver_open_in_memory_and_loose_config_coercion(
         "busy_timeout_ms": 2500,
         "max_readers": 4,
         "foreign_keys": True,
-        "enable_jsonb": False,
     }
     assert type(captured[-1]["mmap_size"]) is int
     assert type(captured[-1]["max_readers"]) is int
     assert type(captured[-1]["busy_timeout_ms"]) is int
     assert captured[-1]["wal_mode"] is False
     assert captured[-1]["foreign_keys"] is True
-    assert captured[-1]["enable_jsonb"] is False
 
     bad = SQLiteConfig(mmap_size=cast("Any", "not-an-int"))
     with pytest.raises(ValueError, match="invalid literal for int"):
