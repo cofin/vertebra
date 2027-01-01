@@ -23,7 +23,9 @@ hide:
   </div>
 </div>
 
-Vertebra is a monorepo of interconnected Python and Rust packages: standalone database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server for ASGI, WSGI, and RSGI apps, core runtime patterns, frontend tooling, and an optional web framework. Every package works on its own with minimal dependencies, and they share one runtime when you combine them.
+Vertebra is a monorepo of interconnected packages: database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server for ASGI, WSGI, and RSGI apps, core runtime patterns, frontend tooling, and a web framework.
+
+Everything is optional. Install only the packages you need with minimal dependencies, or combine them on one shared runtime.
 
 ## Packages
 
