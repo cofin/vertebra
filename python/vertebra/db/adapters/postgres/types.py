@@ -8,8 +8,6 @@ from uuid import UUID
 
 import msgspec
 
-from vertebra.db.arrow import is_shm_arrow_buffer
-
 __all__ = [
     "PG_UNCHANGED_TOAST",
     "PgArray",
@@ -132,7 +130,11 @@ class PostgresArrowResult(msgspec.Struct, frozen=True):
         elif (
             self.buffer is None
             or isinstance(self.buffer, (bytes, bytearray, memoryview))
-            or not is_shm_arrow_buffer(self.buffer)
+            or not (
+                hasattr(self.buffer, "shm_name")
+                and hasattr(self.buffer, "byte_len")
+                and hasattr(self.buffer, "buffer_view")
+            )
         ):
             msg = "PostgresArrowResult.buffer must be a native SHM ArrowCursor when used_shm is True"
             raise TypeError(msg)

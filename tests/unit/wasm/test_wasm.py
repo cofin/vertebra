@@ -185,7 +185,7 @@ _PRODUCTION_POLICY = WASMSandboxPolicy(
     epoch_timeout_ms=250,
     allow_network=False,
 )
-_requires_wasmtime = pytest.mark.skipif(wasm_mod._wasmtime is None, reason="wasmtime extra is not installed")
+_requires_wasmtime = pytest.mark.skipif(wasm_mod._get_wasmtime() is None, reason="wasmtime extra is not installed")
 
 
 _UNSET: Any = object()
@@ -585,7 +585,7 @@ def test_wasm_security_widening_policy_fails_closed_on_exports(
     runtime: str,
 ) -> None:
     """Verify exports-mode registration rejects each widening field by name, whatever runtime is installed."""
-    if runtime == "installed" and wasm_mod._wasmtime is None:
+    if runtime == "installed" and wasm_mod._get_wasmtime() is None:
         pytest.skip("wasmtime extra is not installed")
     if runtime != "installed":
         monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if runtime == "minimal" else None)

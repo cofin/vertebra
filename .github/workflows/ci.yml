@@ -959,11 +959,16 @@ jobs:
           wheel-packages: "core,server"
       - name: Install Litestar main (pre-release)
         run: >-
+          uv pip uninstall --python .venv/bin/python litestar-mcp litestar-security &&
           uv pip install --python .venv/bin/python --prerelease=if-necessary
           "litestar @ git+https://github.com/litestar-org/litestar.git@main"
           "httpx<1"
       - name: Run Litestar extension tests against Litestar main
-        run: uv run --no-sync pytest tests/unit/extensions/litestar -W error::litestar.exceptions.LitestarDeprecationWarning -q
+        run: >-
+          uv run --no-sync pytest tests/unit/extensions/litestar
+          --ignore=tests/unit/extensions/litestar/test_mcp.py
+          --ignore=tests/unit/extensions/litestar/test_security.py
+          -W error::litestar.exceptions.LitestarDeprecationWarning -q
 
   ci-required:
     runs-on: ubuntu-slim

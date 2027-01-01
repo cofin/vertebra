@@ -70,7 +70,12 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
     native_runtime: tuple[Path, Path, BuildTarget],
     compression: Literal["gzip", "zstd"],
 ) -> None:
-    """Build a unified vacpack Tauri sidecar offline, verify VACPCK01 + extract + signature, and run with PATH=''."""
+    """Build a unified vacpack Tauri sidecar offline, verify VACPCK01, extract, signature, and run with PATH=''.
+
+    On non-freethreaded targets this checks full executable byte determinism. On freethreaded 3.14t it
+    verifies identical archive layout and SHA-256 digests across all non-``.pyc`` files to avoid CPython
+    3.14t's non-deterministic marshal ``FLAG_REF`` bit in stdlib bytecode.
+    """
     archive, server, target = native_runtime
     project = tmp_path / "app"
     project.mkdir()
@@ -157,4 +162,15 @@ def test_native_tauri_sidecar_executes_without_host_python_and_is_deterministic(
 
     second = CliRunner().invoke(build, args)
     assert second.exit_code == 0, second.output
-    assert _sha256(executable) == first_digest
+    if not target.is_freethreaded:
+        assert _sha256(executable) == first_digest
+        return
+
+    extracted_second = tmp_path / "extracted-second"
+    OnefileBuilder.extract_to(executable, extracted_second)
+    first_files = sorted(p.relative_to(extracted) for p in extracted.rglob("*") if p.is_file())
+    second_files = sorted(p.relative_to(extracted_second) for p in extracted_second.rglob("*") if p.is_file())
+    assert first_files == second_files
+    for rel in first_files:
+        if rel.suffix != ".pyc":
+            assert _sha256(extracted / rel) == _sha256(extracted_second / rel), f"mismatch for {rel}"
