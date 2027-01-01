@@ -1,8 +1,9 @@
 """Shared SQLSpec Litestar session store base for Vertebra adapters."""
 
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, Final, Literal
+from typing import Any, ClassVar, Final, Literal, cast
 
 import msgspec
 from sqlspec.extensions.litestar.store import (
@@ -126,11 +127,11 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return
         if self._is_async_config():
             statements = self._create_table_statements()
-            async with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
+            async with self._open_session_async(self._ddl_session_kwargs()) as (driver, owned):
                 await self._prepare_driver_async(driver)
                 for stmt in statements:
                     await (driver.execute_script(stmt) if self._create_uses_script else driver.execute(stmt))
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     await driver.commit()
             if self._log_writes:
                 self._log_table_created()
@@ -147,14 +148,14 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         select_sql, select_params = self._get_query(key)
         try:
             if self._separate_write_session_on_get:
-                async with self._config.provide_session(**self._read_session_kwargs()) as driver:
+                async with self._open_session_async(self._read_session_kwargs()) as (driver, _):
                     await self._prepare_driver_async(driver)
                     row = await driver.select_one_or_none(select_sql, *select_params)
-                return await self._finalize_get_async(key, row, renew_for, now, active_driver=None)
-            async with self._config.provide_session(**self._read_session_kwargs()) as driver:
+                return await self._finalize_get_async(key, row, renew_for, now, active_driver=None, owned=False)
+            async with self._open_session_async(self._read_session_kwargs()) as (driver, owned):
                 await self._prepare_driver_async(driver)
                 row = await driver.select_one_or_none(select_sql, *select_params)
-                return await self._finalize_get_async(key, row, renew_for, now, active_driver=driver)
+                return await self._finalize_get_async(key, row, renew_for, now, active_driver=driver, owned=owned)
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -169,13 +170,13 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         encoded_exp = self._encode_expires_at(self._calculate_expires_at(expires_in))
         sql, params = self._set_query(key, data, encoded_exp)
         delete_first = self._sql is not None and self._sql.templates.delete_before_set
-        async with self._config.provide_session(**self._write_session_kwargs()) as driver:
+        async with self._open_session_async(self._write_session_kwargs()) as (driver, owned):
             await self._prepare_driver_async(driver)
             if delete_first:
                 del_sql, del_params = self._delete_query(key)
                 await driver.execute(del_sql, *del_params)
             await driver.execute(sql, *params)
-            if self._commit_after_write:
+            if owned and self._commit_after_write:
                 await driver.commit()
 
     async def delete(self, key: str) -> None:
@@ -185,10 +186,10 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return
         sql, params = self._delete_query(key)
         try:
-            async with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            async with self._open_session_async(self._write_session_kwargs()) as (driver, owned):
                 await self._prepare_driver_async(driver)
                 await driver.execute(sql, *params)
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     await driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):
@@ -202,10 +203,10 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return
         sql, params = self._delete_all_query()
         try:
-            async with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            async with self._open_session_async(self._write_session_kwargs()) as (driver, owned):
                 await self._prepare_driver_async(driver)
                 await driver.execute(sql, *params)
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     await driver.commit()
             if self._log_writes:
                 self._log_delete_all()
@@ -221,7 +222,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         sql, params = self._exists_query(key)
         now = datetime.now(UTC)
         try:
-            async with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            async with self._open_session_async(self._read_session_kwargs()) as (driver, _):
                 await self._prepare_driver_async(driver)
                 if self._uses_select_value:
                     return await driver.select_value_or_none(sql, *params) is not None
@@ -238,7 +239,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return await self._dispatch_sync(self._expires_in_sync, key)
         sql, params = self._expires_in_query(key)
         try:
-            async with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            async with self._open_session_async(self._read_session_kwargs()) as (driver, _):
                 await self._prepare_driver_async(driver)
                 if self._uses_select_value:
                     raw = await driver.select_value_or_none(sql, *params)
@@ -257,13 +258,13 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return await self._dispatch_sync(self._delete_expired_sync)
         sql, params = self._delete_expired_query(datetime.now(UTC))
         try:
-            async with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            async with self._open_session_async(self._write_session_kwargs()) as (driver, owned):
                 await self._prepare_driver_async(driver)
                 if self._delete_expired_uses_select:
                     count = len(await driver.select(sql, *params))
                 else:
                     count = _extract_affected_count(await driver.execute(sql, *params))
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     await driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):
@@ -389,8 +390,38 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return compiled.delete_expired, (self._encode_expires_at(now),)
         return compiled.delete_expired, ()
 
+    def _should_use_threadpool_for_sync(self) -> bool:
+        """Return whether synchronous store operations should run on a worker thread."""
+        return self._use_threadpool_for_sync
+
+    @asynccontextmanager
+    async def _open_session_async(self, session_kwargs: dict[str, Any]) -> AsyncGenerator[tuple[Any, bool]]:
+        store_session = getattr(self, "_store_session", None)
+        if not session_kwargs and store_session is not None:
+            open_fn = cast("Callable[[], Any]", store_session)
+            async with open_fn() as leased:
+                yield leased.session, bool(leased.owned)
+            return
+        async with self._config.provide_session(**session_kwargs) as driver:
+            yield driver, True
+
+    @contextmanager
+    def _open_session_sync(self, session_kwargs: dict[str, Any]) -> Generator[tuple[Any, bool]]:
+        store_session = getattr(self, "_store_session_sync", None)
+        if not session_kwargs and store_session is not None:
+            open_fn = cast("Callable[[], Any]", store_session)
+            with open_fn() as leased:
+                yield leased.session, bool(leased.owned)
+            return
+        with self._config.provide_session(**session_kwargs) as driver:
+            yield driver, True
+
     async def _dispatch_sync[T](self, fn: Callable[..., T], *args: Any) -> T:
-        if self._use_threadpool_for_sync:
+        if self._should_use_threadpool_for_sync():
+            run_sync_fn = getattr(self, "_run_sync", None)
+            if run_sync_fn is not None:
+                runner = cast("Callable[..., Any]", run_sync_fn)
+                return cast("T", await runner(fn, *args))
             return await async_(fn)(*args)
         return fn(*args)
 
@@ -411,26 +442,42 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             return None
         return max(0, int((expires_dt - datetime.now(UTC)).total_seconds()))
 
-    async def _execute_write_async(self, driver: Any | None, sql: str, params: tuple[Any, ...]) -> None:
+    async def _execute_write_async(
+        self,
+        driver: Any | None,
+        sql: str,
+        params: tuple[Any, ...],
+        *,
+        owned: bool = True,
+    ) -> None:
         if driver is not None:
             await driver.execute(sql, *params)
-            if self._commit_after_write:
+            if owned and self._commit_after_write:
                 await driver.commit()
             return
-        async with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
+        async with self._open_session_async(self._write_session_kwargs()) as (w_driver, w_owned):
+            await self._prepare_driver_async(w_driver)
             await w_driver.execute(sql, *params)
-            if self._commit_after_write:
+            if w_owned and self._commit_after_write:
                 await w_driver.commit()
 
-    def _execute_write_sync(self, driver: Any | None, sql: str, params: tuple[Any, ...]) -> None:
+    def _execute_write_sync(
+        self,
+        driver: Any | None,
+        sql: str,
+        params: tuple[Any, ...],
+        *,
+        owned: bool = True,
+    ) -> None:
         if driver is not None:
             driver.execute(sql, *params)
-            if self._commit_after_write:
+            if owned and self._commit_after_write:
                 driver.commit()
             return
-        with self._config.provide_session(**self._write_session_kwargs()) as w_driver:
+        with self._open_session_sync(self._write_session_kwargs()) as (w_driver, w_owned):
+            self._prepare_driver_sync(w_driver)
             w_driver.execute(sql, *params)
-            if self._commit_after_write:
+            if w_owned and self._commit_after_write:
                 w_driver.commit()
 
     async def _finalize_get_async(
@@ -441,6 +488,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         now: datetime,
         *,
         active_driver: Any | None,
+        owned: bool = True,
     ) -> bytes | None:
         if row is None:
             return None
@@ -449,13 +497,13 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             expires_dt = self._decode_expires_at(expires_raw)
             if expires_dt is not None and expires_dt <= now:
                 del_sql, del_params = self._delete_query(key)
-                await self._execute_write_async(active_driver, del_sql, del_params)
+                await self._execute_write_async(active_driver, del_sql, del_params, owned=owned)
                 return None
-        if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
+        if renew_for is not None and expires_raw is not None:
             new_exp = self._calculate_expires_at(renew_for)
             if new_exp is not None:
                 upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                await self._execute_write_async(active_driver, upd_sql, upd_params)
+                await self._execute_write_async(active_driver, upd_sql, upd_params, owned=owned)
         return self._coerce_bytes(self._row_value(row, "data", 0))
 
     def _finalize_get_sync(
@@ -466,6 +514,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         now: datetime,
         *,
         active_driver: Any | None,
+        owned: bool = True,
     ) -> bytes | None:
         if row is None:
             return None
@@ -474,25 +523,25 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
             expires_dt = self._decode_expires_at(expires_raw)
             if expires_dt is not None and expires_dt <= now:
                 del_sql, del_params = self._delete_query(key)
-                self._execute_write_sync(active_driver, del_sql, del_params)
+                self._execute_write_sync(active_driver, del_sql, del_params, owned=owned)
                 return None
-        if renew_for is not None and (self._check_expiry_in_python or expires_raw is not None):
+        if renew_for is not None and expires_raw is not None:
             new_exp = self._calculate_expires_at(renew_for)
             if new_exp is not None:
                 upd_sql, upd_params = self._renew_query(key, self._encode_expires_at(new_exp))
-                self._execute_write_sync(active_driver, upd_sql, upd_params)
+                self._execute_write_sync(active_driver, upd_sql, upd_params, owned=owned)
         return self._coerce_bytes(self._row_value(row, "data", 0))
 
     def _create_table_sync(self) -> None:
         statements = self._create_table_statements()
-        with self._config.provide_session(**self._ddl_session_kwargs()) as driver:
+        with self._open_session_sync(self._ddl_session_kwargs()) as (driver, owned):
             self._prepare_driver_sync(driver)
             for stmt in statements:
                 if self._create_uses_script:
                     driver.execute_script(stmt)
                 else:
                     driver.execute(stmt)
-            if self._commit_after_write:
+            if owned and self._commit_after_write:
                 driver.commit()
         if self._log_writes:
             self._log_table_created()
@@ -502,14 +551,14 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         select_sql, select_params = self._get_query(key)
         try:
             if self._separate_write_session_on_get:
-                with self._config.provide_session(**self._read_session_kwargs()) as driver:
+                with self._open_session_sync(self._read_session_kwargs()) as (driver, _):
                     self._prepare_driver_sync(driver)
                     row = driver.select_one_or_none(select_sql, *select_params)
-                return self._finalize_get_sync(key, row, renew_for, now, active_driver=None)
-            with self._config.provide_session(**self._read_session_kwargs()) as driver:
+                return self._finalize_get_sync(key, row, renew_for, now, active_driver=None, owned=False)
+            with self._open_session_sync(self._read_session_kwargs()) as (driver, owned):
                 self._prepare_driver_sync(driver)
                 row = driver.select_one_or_none(select_sql, *select_params)
-                return self._finalize_get_sync(key, row, renew_for, now, active_driver=driver)
+                return self._finalize_get_sync(key, row, renew_for, now, active_driver=driver, owned=owned)
         except Exception as exc:
             if self._is_table_missing(exc):
                 return None
@@ -520,22 +569,22 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         encoded_exp = self._encode_expires_at(self._calculate_expires_at(expires_in))
         sql, params = self._set_query(key, data, encoded_exp)
         delete_first = self._sql is not None and self._sql.templates.delete_before_set
-        with self._config.provide_session(**self._write_session_kwargs()) as driver:
+        with self._open_session_sync(self._write_session_kwargs()) as (driver, owned):
             self._prepare_driver_sync(driver)
             if delete_first:
                 del_sql, del_params = self._delete_query(key)
                 driver.execute(del_sql, *del_params)
             driver.execute(sql, *params)
-            if self._commit_after_write:
+            if owned and self._commit_after_write:
                 driver.commit()
 
     def _delete_sync(self, key: str) -> None:
         sql, params = self._delete_query(key)
         try:
-            with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            with self._open_session_sync(self._write_session_kwargs()) as (driver, owned):
                 self._prepare_driver_sync(driver)
                 driver.execute(sql, *params)
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):
@@ -545,10 +594,10 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     def _delete_all_sync(self) -> None:
         sql, params = self._delete_all_query()
         try:
-            with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            with self._open_session_sync(self._write_session_kwargs()) as (driver, owned):
                 self._prepare_driver_sync(driver)
                 driver.execute(sql, *params)
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     driver.commit()
             if self._log_writes:
                 self._log_delete_all()
@@ -561,7 +610,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
         sql, params = self._exists_query(key)
         now = datetime.now(UTC)
         try:
-            with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            with self._open_session_sync(self._read_session_kwargs()) as (driver, _):
                 self._prepare_driver_sync(driver)
                 if self._uses_select_value:
                     return driver.select_value_or_none(sql, *params) is not None
@@ -575,7 +624,7 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     def _expires_in_sync(self, key: str) -> int | None:
         sql, params = self._expires_in_query(key)
         try:
-            with self._config.provide_session(**self._read_session_kwargs()) as driver:
+            with self._open_session_sync(self._read_session_kwargs()) as (driver, _):
                 self._prepare_driver_sync(driver)
                 if self._uses_select_value:
                     raw = driver.select_value_or_none(sql, *params)
@@ -591,13 +640,13 @@ class AdapterLitestarStore(BaseSQLSpecStore[Any]):
     def _delete_expired_sync(self) -> int:
         sql, params = self._delete_expired_query(datetime.now(UTC))
         try:
-            with self._config.provide_session(**self._write_session_kwargs()) as driver:
+            with self._open_session_sync(self._write_session_kwargs()) as (driver, owned):
                 self._prepare_driver_sync(driver)
                 if self._delete_expired_uses_select:
                     count = len(driver.select(sql, *params))
                 else:
                     count = _extract_affected_count(driver.execute(sql, *params))
-                if self._commit_after_write:
+                if owned and self._commit_after_write:
                     driver.commit()
         except Exception as exc:
             if self._is_table_missing(exc):

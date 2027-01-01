@@ -417,7 +417,9 @@ def create_alchemy_plugin(
             raise ValueError(msg)
         if storage_backend is not None:
             register_config_storage(storage_backend, storage_key)
-        native_cls = ensure_module("vertebra.extensions.alchemy.native").AlchemyPlugin
+        native_cls = ensure_module(
+            "vertebra.extensions.alchemy.native", package="vertebra-server", extra="server"
+        ).AlchemyPlugin
         cfg_arg: Any = configs[0] if len(configs) == 1 else list(configs)
         return cast("AlchemyPlugin", native_cls(cfg_arg, **kwargs))
     return cast(

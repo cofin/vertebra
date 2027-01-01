@@ -104,6 +104,7 @@ from vertebra.extensions.flask import (
     vite_asset,
     vite_hmr_client,
 )
+from vertebra.extensions.web.wsgi_fastpath import http_status_line
 from vertebra.framework.queues import (
     CronLease,
     DeadLetterEntry,
@@ -2003,3 +2004,67 @@ async def test_flask_cache_backend_set_many_ttl_kwarg_and_mget_length_check() ->
         timeout_backend.get_many("x", "y")
     with pytest.raises(RuntimeError, match="mget returned"):
         await timeout_backend.aget_many("x", "y")
+
+
+@pytest.mark.parametrize(
+    ("max_content_length", "payload_len"),
+    [
+        pytest.param(64, 65, id="app-max-content-length"),
+        pytest.param(None, 10 * 1024 * 1024 + 1, id="default-max-body-size"),
+    ],
+)
+def test_flask_fastpath_plain_wsgi_rejects_oversized_body_with_413(
+    max_content_length: int | None,
+    payload_len: int,
+) -> None:
+    """DirectRouteDispatcher.dispatch_wsgi returns 413 for oversized io.BytesIO bodies."""
+    app = Flask("flask_body_limit")
+    if max_content_length is not None:
+        app.config["MAX_CONTENT_LENGTH"] = max_content_length
+
+    @app.post("/upload")
+    @vertebra_route
+    def _upload(body: CreateOrderPayload) -> dict[str, Any]:
+        return {"sku": body.sku, "qty": body.qty}
+
+    dispatcher = DirectRouteDispatcher.from_app(app)
+    statuses: list[str] = []
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/upload",
+            "CONTENT_TYPE": "application/json",
+            "wsgi.input": io.BytesIO(b"x" * payload_len),
+        },
+        lambda s, _h: statuses.append(s),
+    )
+    assert chunks is not None
+    assert statuses == [http_status_line(413)]
+    assert decode_json(b"".join(chunks)) == {"detail": "Request body too large"}
+
+
+def test_flask_fastpath_plain_wsgi_decodes_pydantic_body() -> None:
+    """Plain WSGI dict carrying io.BytesIO decodes Pydantic request bodies on Flask fastpath routes."""
+    app = Flask("flask_pydantic_plain_wsgi")
+
+    @app.post("/orders")
+    @vertebra_route
+    def _orders(body: PydanticOrderPayload) -> dict[str, Any]:
+        return {"sku": body.sku, "qty": body.qty}
+
+    dispatcher = DirectRouteDispatcher.from_app(app)
+    raw = b'{"sku":"nut","qty":4}'
+    statuses: list[str] = []
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/orders",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(raw)),
+            "wsgi.input": io.BytesIO(raw),
+        },
+        lambda s, _h: statuses.append(s),
+    )
+    assert chunks is not None
+    assert statuses == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {"sku": "nut", "qty": 4}

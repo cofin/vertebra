@@ -4,6 +4,15 @@ import hashlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from vertebra.extensions.litestar._compat import (
+    is_empty_sentinel as is_empty_sentinel,
+)
+from vertebra.extensions.litestar._compat import (
+    rebuild_routing_trie,
+)
+from vertebra.extensions.litestar._compat import (
+    supports_v2_layer_resolution as supports_v2_layer_resolution,
+)
 from vertebra.extensions.litestar.router import unpack_route_handler_map_entry
 from vertebra.server import offload as server_offload
 from vertebra.server.offload import (
@@ -16,7 +25,6 @@ from vertebra.server.offload import (
     evaluate_openapi_cache_request,
     is_rust_offload_active,
 )
-from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import encode_json_bytes
 
 if TYPE_CHECKING:
@@ -115,18 +123,6 @@ def evaluate_cors_preflight(
     return (400, []) if result is None else result
 
 
-def supports_v2_layer_resolution(handler: Any) -> bool:
-    return hasattr(handler, "ownership_layers")
-
-
-def is_empty_sentinel(value: Any) -> bool:
-    if value is None:
-        return True
-    type_name = getattr(type(value), "__name__", "")
-    val_name = getattr(value, "name", "")
-    return type_name in ("EmptyType", "_EmptyEnum") or val_name == "EMPTY" or value.__class__.__name__ == "Empty"
-
-
 def _resolve_handler_layer_seq(handler: Any, attr: str, resolve_attr: str) -> tuple[Any, ...]:
     if supports_v2_layer_resolution(handler):
         resolve_fn = getattr(handler, resolve_attr, None)
@@ -164,24 +160,7 @@ def _get_app_or_state_config(app: Any, attr: str, state_key: str) -> Any:
 
 
 def _rebuild_litestar_routing_trie(app: Any) -> None:
-    asgi_router = getattr(app, "asgi_router", None)
-    if asgi_router is None:
-        return
-    for attr in ("_registered_routes", "_plain_routes", "_mount_routes"):
-        collection = getattr(asgi_router, attr, None)
-        if isinstance(collection, set | dict):
-            collection.clear()
-    trie_types = import_optional("litestar._asgi.routing_trie.types")
-    if trie_types is not None and hasattr(trie_types, "create_node"):
-        asgi_router.root_route_map_node = trie_types.create_node()
-    if hasattr(asgi_router, "_trie_initialized"):
-        asgi_router._trie_initialized = True
-    construct_fn = getattr(asgi_router, "construct_routing_trie", None)
-    if callable(construct_fn):
-        construct_fn()
-    create_handler = getattr(app, "_create_asgi_handler", None)
-    if callable(create_handler):
-        app.asgi_handler = create_handler()
+    rebuild_routing_trie(app)
 
 
 def _extract_compression_config(app: Any) -> CompressionOffloadSpec | None:
@@ -454,15 +433,20 @@ def _extract_openapi_schema_payload(app: Any) -> OpenApiOffloadSpec | None:
         return None
     base_path = str(getattr(openapi_cfg, "path", None) or "/schema").rstrip("/")
     schema_path = f"{base_path}/openapi.json"
-    for route in getattr(app, "routes", ()):
+    routes = tuple(getattr(app, "routes", ()))
+    found_schema_route = False
+    for route in routes:
         if getattr(route, "path", None) != schema_path:
             continue
+        found_schema_route = True
         handler_map = getattr(route, "route_handler_map", None)
         if isinstance(handler_map, dict):
             for raw_entry in handler_map.values():
                 handler, _ = unpack_route_handler_map_entry(raw_entry)
                 if get_handler_guards(handler) or get_handler_middleware(handler):
                     return None
+    if routes and not found_schema_route:
+        return None
     try:
         schema_obj = getattr(app, "openapi_schema", None)
         if schema_obj is None:

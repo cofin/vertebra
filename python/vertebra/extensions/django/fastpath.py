@@ -1,5 +1,6 @@
 """Zero-copy C-API fastpath, @vertebra_view decorator, and StructuredView for Django."""
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
@@ -9,15 +10,26 @@ import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions.django.router import RouteCompiler
-from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase, http_status_line
+from vertebra.extensions.web.wsgi_fastpath import (
+    InvalidRequestBodyError,
+    WsgiDirectRouteBase,
+    WsgiStreamResponse,
+    decode_typed_json_body,
+    http_status_line,
+    read_bounded_wsgi_input,
+)
 from vertebra.server.routing.compiled import (
     CompiledRouteBase,
     coerce_path_param,
     step_coro_sync,
 )
-from vertebra.server.routing.direct import serialize_fastpath_special_result
+from vertebra.server.routing.direct import (
+    DEFAULT_MAX_BODY_SIZE,
+    PayloadTooLargeError,
+    serialize_fastpath_special_result,
+)
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import (
     is_coroutine_callable,
     is_msgspec_struct_type,
@@ -34,7 +46,6 @@ __all__ = (
     "vertebra_view",
 )
 
-_DEFAULT_MAX_BODY_BYTES: int = 10 * 1024 * 1024
 _EMPTY_CONVERTERS_MAP: Final[Mapping[str, str]] = MappingProxyType({})
 
 
@@ -160,11 +171,11 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
         path_params: dict[str, str],
         *,
         allow_async: bool = False,
-    ) -> Response | Awaitable[Response | None] | None:
+    ) -> Response | WsgiStreamResponse | Awaitable[Response | WsgiStreamResponse | None] | None:
         """Execute a compiled Django view synchronously or within an ASGI event loop."""
         if allow_async:
             return _dispatch_django_async(compiled, request_or_environ, path_params)
-        return dispatch_django_direct(compiled, request_or_environ, path_params)
+        return _dispatch_django_sync_internal(compiled, request_or_environ, path_params)
 
 
 @overload
@@ -229,19 +240,19 @@ def dispatch_django_direct(
     """Execute a synchronous Django view directly using zero-copy body decoding.
 
     Returns ``None`` before invoking ``compiled.callback`` when ``compiled.is_async`` is
-    true so suspending async views with pre-await side effects never run twice.
+    true so suspending async views with pre-await side effects never run twice. Streaming
+    responses are buffered into a ``Response`` after invocation so the callback never runs twice.
     """
-    if compiled.is_async:
-        return None
-    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
-    if not invoked:
-        return early_response
-    if inspect.iscoroutine(result):
-        completed, stepped_val = step_coro_sync(result)
-        if not completed:
-            return None
-        result = stepped_val
-    return _serialize_django_result(result, compiled.status_code, request_id)
+    outcome = _dispatch_django_sync_internal(compiled, request_or_environ, path_params)
+    if isinstance(outcome, WsgiStreamResponse):
+        request_id = int(getattr(request_or_environ, "request_id", 0))
+        return Response(
+            status=outcome.status,
+            body=_collect_stream_bytes(outcome.chunks),
+            headers=outcome.headers,
+            request_id=request_id,
+        )
+    return outcome
 
 
 class _ViewDecorator(Protocol):
@@ -250,12 +261,51 @@ class _ViewDecorator(Protocol):
     def __call__[F: Callable[..., Any]](self, target: F) -> F: ...
 
 
-class _PayloadTooLargeError(Exception):
-    """Internal marker raised when a non-native WSGI body exceeds the configured limit."""
+async def _await_coro(coro: Any) -> Any:
+    """Await a coroutine returned by a synchronous Django view wrapper."""
+    return await coro
 
 
-class _InvalidRequestBodyError(Exception):
-    """Internal marker raised when JSON request body decoding fails."""
+def _collect_stream_bytes(chunks: Any) -> bytes:
+    """Buffer a synchronous chunk iterable into ``bytes`` and close it when supported."""
+    close_fn = getattr(chunks, "close", None)
+    try:
+        return b"".join(
+            chunk
+            if type(chunk) is bytes
+            else (bytes(chunk) if isinstance(chunk, (bytearray, memoryview)) else str(chunk).encode("utf-8"))
+            for chunk in chunks
+        )
+    finally:
+        if callable(close_fn):
+            close_fn()
+
+
+def _dispatch_django_sync_internal(
+    compiled: CompiledRoute,
+    request_or_environ: Request | WsgiEnviron | dict[str, Any],
+    path_params: dict[str, str],
+) -> Response | WsgiStreamResponse | None:
+    """Execute a synchronous Django view, driving suspending coroutines and preserving streaming responses."""
+    if compiled.is_async:
+        return None
+    invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
+    if not invoked:
+        return early_response
+    if inspect.iscoroutine(result):
+        completed, stepped_val = step_coro_sync(result)
+        if completed:
+            result = stepped_val
+        else:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                result = asyncio.run(_await_coro(result))
+            else:
+                result.close()
+                msg = "Async Django view suspended inside synchronous fastpath"
+                raise RuntimeError(msg)
+    return _serialize_django_outcome(result, compiled.status_code, request_id)
 
 
 def _resolve_max_body_bytes() -> int:
@@ -266,7 +316,7 @@ def _resolve_max_body_bytes() -> int:
         configured = getattr(settings_obj, "DATA_UPLOAD_MAX_MEMORY_SIZE", None)
         if isinstance(configured, int) and configured > 0:
             return configured
-    return _DEFAULT_MAX_BODY_BYTES
+    return DEFAULT_MAX_BODY_SIZE
 
 
 def _compile_single_callback(
@@ -354,13 +404,44 @@ def _compile_single_callback(
     )
 
 
-def _serialize_django_result(result: Any, default_status: int, request_id: int) -> Response | None:
-    """Convert a Django view return value into a Rust ``Response``, or ``None`` for streaming responses."""
+def _extract_django_response_headers(result: Any) -> list[tuple[str, str]]:
+    """Extract lowercase headers and ``Set-Cookie`` headers from a Django response object."""
+    headers: list[tuple[str, str]] = []
+    if hasattr(result, "headers") and hasattr(result.headers, "items"):
+        headers = [(str(k).lower(), str(v)) for k, v in result.headers.items()]
+    cookies = getattr(result, "cookies", None)
+    if cookies is not None and hasattr(cookies, "values"):
+        for morsel in cookies.values():
+            output_fn = getattr(morsel, "OutputString", None)
+            if callable(output_fn):
+                headers.append(("set-cookie", str(output_fn())))
+    return headers
+
+
+def _serialize_django_streaming(result: Any, default_status: int) -> WsgiStreamResponse:
+    """Convert a Django ``StreamingHttpResponse`` into a ``WsgiStreamResponse``."""
+    return WsgiStreamResponse(
+        status=int(getattr(result, "status_code", default_status)),
+        headers=_extract_django_response_headers(result),
+        chunks=result.streaming_content,
+    )
+
+
+def _serialize_django_outcome(
+    result: Any,
+    default_status: int,
+    request_id: int,
+) -> Response | WsgiStreamResponse:
+    """Convert a Django view return value into a ``Response`` or ``WsgiStreamResponse``."""
+    if hasattr(result, "streaming_content") and not hasattr(result, "content"):
+        return _serialize_django_streaming(result, default_status)
+    return _serialize_django_result(result, default_status, request_id)
+
+
+def _serialize_django_result(result: Any, default_status: int, request_id: int) -> Response:
+    """Convert a non-streaming Django view return value into a Rust ``Response``."""
     if isinstance(result, Response):
         return result
-
-    if hasattr(result, "streaming_content") and not hasattr(result, "content"):
-        return None
 
     special = serialize_fastpath_special_result(result, default_status=default_status)
     if special is not None:
@@ -372,15 +453,7 @@ def _serialize_django_result(result: Any, default_status: int, request_id: int) 
         status = int(result.status_code)
         raw_content = result.content
         body_bytes = raw_content if isinstance(raw_content, bytes) else str(raw_content).encode("utf-8")
-        headers: list[tuple[str, str]] = []
-        if hasattr(result, "headers") and hasattr(result.headers, "items"):
-            headers = [(str(k).lower(), str(v)) for k, v in result.headers.items()]
-        cookies = getattr(result, "cookies", None)
-        if cookies is not None and hasattr(cookies, "values"):
-            for morsel in cookies.values():
-                output_fn = getattr(morsel, "OutputString", None)
-                if callable(output_fn):
-                    headers.append(("set-cookie", str(output_fn())))
+        headers = _extract_django_response_headers(result)
         return Response(status=status, body=body_bytes, headers=headers, request_id=request_id)
 
     if isinstance(result, bytes):
@@ -415,26 +488,6 @@ def _serialize_django_result(result: Any, default_status: int, request_id: int) 
         headers=[("content-type", "application/json")],
         request_id=request_id,
     )
-
-
-def _read_bounded_wsgi_input(wsgi_inp: Any, environ: dict[str, Any]) -> bytes:
-    """Read a non-native ``wsgi.input`` stream bounded by ``CONTENT_LENGTH`` and maximum upload size."""
-    max_bytes = _resolve_max_body_bytes()
-    raw_len = environ.get("CONTENT_LENGTH")
-    if raw_len not in (None, ""):
-        try:
-            content_length = int(str(raw_len).strip())
-        except ValueError as exc:
-            raise _InvalidRequestBodyError from exc
-        if content_length < 0:
-            raise _InvalidRequestBodyError
-        if content_length > max_bytes:
-            raise _PayloadTooLargeError
-        return bytes(wsgi_inp.read(content_length))
-    data = bytes(wsgi_inp.read(max_bytes + 1))
-    if len(data) > max_bytes:
-        raise _PayloadTooLargeError
-    return data
 
 
 def _request_from_wsgi_dict(environ: dict[str, Any], path_params: dict[str, str], *, body: bytes = b"") -> Request:
@@ -506,13 +559,19 @@ def _prepare_django_kwargs(
                     else:
                         kwargs[compiled.body_param_name] = wsgi_inp.decode_msgspec(compiled.body_type)
                 elif wsgi_inp is not None and hasattr(wsgi_inp, "read"):
-                    raw_body = _read_bounded_wsgi_input(wsgi_inp, request_or_environ)
-                    if compiled.body_type is not None:
-                        kwargs[compiled.body_param_name] = decode_json(raw_body, type=compiled.body_type)
-                    else:
-                        kwargs[compiled.body_param_name] = decode_json(raw_body)
+                    raw_body = read_bounded_wsgi_input(
+                        wsgi_inp,
+                        request_or_environ,
+                        max_bytes=_resolve_max_body_bytes(),
+                    )
+                    kwargs[compiled.body_param_name] = decode_typed_json_body(
+                        raw_body,
+                        compiled.body_type,
+                        is_pydantic=compiled.body_is_pydantic,
+                        is_msgspec=compiled.body_is_msgspec,
+                    )
         except msgspec.DecodeError as exc:
-            raise _InvalidRequestBodyError from exc
+            raise InvalidRequestBodyError from exc
         if req_obj is None and compiled.accepts_request and isinstance(request_or_environ, dict):
             req_obj = _request_from_wsgi_dict(request_or_environ, path_params, body=raw_body)
     elif req_obj is None and compiled.accepts_request and isinstance(request_or_environ, dict):
@@ -529,7 +588,7 @@ def _invoke_django_view(
     request_id = int(getattr(request_or_environ, "request_id", 0))
     try:
         request_id, req_obj, kwargs = _prepare_django_kwargs(compiled, request_or_environ, path_params)
-    except _PayloadTooLargeError:
+    except PayloadTooLargeError:
         err = Response(
             status=413,
             headers=[("content-type", "application/json")],
@@ -537,7 +596,7 @@ def _invoke_django_view(
             request_id=request_id,
         )
         return False, request_id, None, err
-    except _InvalidRequestBodyError:
+    except InvalidRequestBodyError:
         err = Response(
             status=400,
             headers=[("content-type", "application/json")],
@@ -556,11 +615,11 @@ async def _dispatch_django_async(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
-) -> Response | None:
+) -> Response | WsgiStreamResponse | None:
     """Execute a synchronous or async Django view within an ASGI event loop."""
     invoked, request_id, result, early_response = _invoke_django_view(compiled, request_or_environ, path_params)
     if not invoked:
         return early_response
     if inspect.isawaitable(result):
         result = await result
-    return _serialize_django_result(result, compiled.status_code, request_id)
+    return _serialize_django_outcome(result, compiled.status_code, request_id)

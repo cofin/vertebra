@@ -1794,3 +1794,77 @@ def test_django_offload_ignores_substring_matching_custom_middleware(tmp_path: "
     assert plan.compression is None
     assert plan.cors is None
     assert custom_mw == cfg.MIDDLEWARE
+
+
+def test_django_fastpath_streaming_response_via_wrap_wsgi_runs_once() -> None:
+    """wrap_wsgi streams StreamingHttpResponse directly without invoking fallback or re-running the view."""
+    calls = 0
+
+    @vertebra_view(methods=("GET",))
+    def _stream_view(request: Request) -> StreamingHttpResponse:
+        nonlocal calls
+        _ = request
+        calls += 1
+        response = StreamingHttpResponse(iter([b"alpha-", b"beta"]), status=200)
+        response["X-Stream"] = "yes"
+        return response
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("stream-once/", _stream_view, name="stream_once")])
+    )
+    assert dispatcher is not None
+
+    fallback_calls = 0
+
+    def _fallback(_env: dict[str, Any], start_response: Any) -> list[bytes]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        start_response("500 Internal Server Error", [])
+        return [b"fallback"]
+
+    wrapped = dispatcher.wrap_wsgi(_fallback)
+    statuses: list[str] = []
+    headers_seen: list[list[tuple[str, str]]] = []
+
+    def _start_response(status: str, headers: list[tuple[str, str]]) -> None:
+        statuses.append(status)
+        headers_seen.append(headers)
+
+    chunks = wrapped({"REQUEST_METHOD": "GET", "PATH_INFO": "/stream-once/"}, _start_response)
+    assert b"".join(chunks) == b"alpha-beta"
+    assert calls == 1
+    assert fallback_calls == 0
+    assert statuses == ["200 OK"]
+    assert ("x-stream", "yes") in headers_seen[0]
+
+
+def test_django_fastpath_plain_wsgi_decodes_pydantic_body() -> None:
+    """Plain WSGI dict carrying io.BytesIO decodes Pydantic request bodies accurately."""
+
+    class _ItemModel(pydantic.BaseModel):
+        sku: str
+        qty: int
+
+    @vertebra_view(methods=("POST",))
+    def _create_item(body: _ItemModel) -> dict[str, Any]:
+        return {"sku": body.sku, "qty": body.qty}
+
+    dispatcher = DirectRouteDispatcher.from_app(
+        SimpleNamespace(urlpatterns=[_MockURLPattern("pydantic-items/", _create_item, name="pydantic_items")])
+    )
+    assert dispatcher is not None
+    raw = b'{"sku":"bolt","qty":7}'
+    statuses: list[str] = []
+    chunks = dispatcher.dispatch_wsgi(
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/pydantic-items/",
+            "CONTENT_TYPE": "application/json",
+            "CONTENT_LENGTH": str(len(raw)),
+            "wsgi.input": io.BytesIO(raw),
+        },
+        lambda s, _h: statuses.append(s),
+    )
+    assert chunks is not None
+    assert statuses == ["200 OK"]
+    assert decode_json(b"".join(chunks)) == {"sku": "bolt", "qty": 7}

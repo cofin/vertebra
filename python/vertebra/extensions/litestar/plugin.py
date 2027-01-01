@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.extensions.litestar import channels as litestar_channels
 from vertebra.extensions.litestar._bindings import resolve_dynamic_subclass
+from vertebra.extensions.litestar._compat import get_channels_plugin_backend, set_channels_plugin_backend
 from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.fastpath import (
@@ -90,7 +91,12 @@ def _resolve_litestar_cli_builder() -> "LitestarCliBuilder | None":
 
 
 class VertebraPlugin:
-    """Litestar plugin enabling zero-GIL Rust offload, direct handler dispatch, and CLI lifespans."""
+    """Litestar plugin enabling zero-GIL Rust offload, direct handler dispatch, and CLI lifespans.
+
+    Because Litestar plugin bases are bound dynamically when ``litestar.plugins`` is imported,
+    retrieve the active instance via ``app.plugins.get("VertebraPlugin")`` or
+    ``app.state["vertebra_plugin"]`` rather than ``app.plugins.get(VertebraPlugin)``.
+    """
 
     __slots__ = ("_compiled_routes", "_config", "_finalize_lock", "_finalized_app", "_offload_plan", "_router_table")
 
@@ -177,11 +183,10 @@ class VertebraPlugin:
             health_path = self._config.health_path
             litestar_get = _load_litestar_get()
 
-            @litestar_get(health_path, include_in_schema=False)
+            @litestar_get(health_path, include_in_schema=False, opt={"exclude_from_auth": True})
             async def _vertebra_health_probe() -> dict[str, str]:
                 return {"status": "ok"}
 
-            _vertebra_health_probe.opt["exclude_from_auth"] = True
             app_config.route_handlers.append(_vertebra_health_probe)
 
         if self._config.mcp_config is not None:
@@ -280,7 +285,7 @@ class VertebraPlugin:
         mem_mod = import_optional("litestar.channels.backends.memory")
         mem_backend_cls = getattr(mem_mod, "MemoryChannelsBackend", None) if mem_mod is not None else None
         for raw_plugin in configured_plugins:
-            backend = getattr(raw_plugin, "_backend", None)
+            backend = get_channels_plugin_backend(raw_plugin)
             if backend is None:
                 continue
             is_memory_backend = (
@@ -290,7 +295,7 @@ class VertebraPlugin:
             )
             if is_memory_backend:
                 history = int(getattr(backend, "_max_history_length", getattr(backend, "history", 0)) or 0)
-                raw_plugin._backend = litestar_channels.ChannelsBackend(history=history)
+                set_channels_plugin_backend(raw_plugin, litestar_channels.ChannelsBackend(history=history))
 
     def _finalize_app_acceleration(self, app: Any) -> None:
         rust_active = is_rust_offload_active()

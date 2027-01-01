@@ -273,30 +273,18 @@ def _wire_projection(
     return fetch
 
 
-def _map_cached_error(exc: Exception, custom_mapper: ExceptionMapper) -> Exception | None:
-    """Map native exceptions from cached executors while preserving existing SQLSpecError values."""
-    if isinstance(exc, SQLSpecError):
-        return None
-    return custom_mapper(exc) or map_native_database_exception(exc)
+def _raise_mapped_error(exc: Exception, custom_mapper: ExceptionMapper) -> None:
+    """Raise a mapped SQLSpec error chained from ``exc`` when a mapping applies."""
+    if not isinstance(exc, SQLSpecError):
+        mapped = custom_mapper(exc) or map_native_database_exception(exc)
+        if mapped is not None:
+            raise mapped from exc
 
 
-class BaseSyncDriver(SyncProjection):
-    """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
+class _DriverCommonMixin:
+    """Shared non-async driver helpers and class defaults for sync and async SQLSpec adapters."""
 
-    __slots__ = (
-        "__weakref__",
-        "_bound_connection",
-        "_data_dictionary",
-        "_driver_closed",
-        "_driver_finalizer",
-        "_exception_handler",
-        "_fetch_json_bytes_fn",
-        "_fetch_msgpack_bytes_fn",
-        "_fetch_raw_json_value_fn",
-        "_fetch_structs_fn",
-        "_native_projections_enabled",
-        "_shared_pool",
-    )
+    __slots__ = ()
 
     dialect: Any = "generic"
     _cache_hit_supports_list_names: ClassVar[bool] = False
@@ -314,6 +302,239 @@ class BaseSyncDriver(SyncProjection):
         "native_only",
         "batch_size",
         "arrow_schema",
+    )
+
+    if TYPE_CHECKING:
+        connection: Any
+        _data_dictionary: Any
+
+    @property
+    def native_driver(self) -> Any:
+        """Follow SQLSpec's connection lease, including its closed-session sentinel."""
+        return self.connection
+
+    @property
+    def data_dictionary(self) -> Any:
+        """Return adapter metadata dictionary or `None` when generic."""
+        cls = self._data_dictionary_cls
+        if cls is None:
+            return None
+        cached = self._data_dictionary
+        if cached is None:
+            cached = cls()
+            self._data_dictionary = cached
+        return cached
+
+    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
+        """Collect rows and column names from a native cursor for direct cache-hit paths."""
+        description = cursor.description
+        if description is None:
+            return [], [], 0
+        return fetched, [column[0] for column in description], len(fetched)
+
+    def resolve_rowcount(self, cursor: Any) -> int:
+        """Resolve affected row count from native driver cursor attributes."""
+        return self._normalize_rowcount(cursor.rowcount)
+
+    @staticmethod
+    def _build_statement_config(
+        dialect: str,
+        execution_style: ParameterStyle | None = None,
+        *,
+        default_style: ParameterStyle = ParameterStyle.QMARK,
+        supported_styles: Collection[ParameterStyle] | None = None,
+        supported_execution_styles: Collection[ParameterStyle] | None = None,
+        preserve_parameter_format: bool = True,
+        enable_caching: bool | None = None,
+    ) -> StatementConfig:
+        """Construct a default `StatementConfig` configured for the adapter's native bind syntax."""
+        return native_statement_config(
+            dialect,
+            execution_style,
+            default_style=default_style,
+            supported_styles=supported_styles,
+            supported_execution_styles=supported_execution_styles,
+            preserve_parameter_format=preserve_parameter_format,
+            enable_caching=enable_caching,
+        )
+
+    @staticmethod
+    def _is_google_api_exception(exc: BaseException) -> bool:
+        """Check whether `exc` originates from `google.api_core` or `google.cloud` without importing them."""
+        return is_google_api_exception(exc)
+
+    @staticmethod
+    def _map_native_database_exception(exc: BaseException) -> Exception | None:
+        """Map Vertebra native `DatabaseError` / `GoogleCloudError` hierarchy exceptions to `sqlspec.exceptions.*`."""
+        return map_native_database_exception(exc)
+
+    @staticmethod
+    def _coerce_arrow_payload(
+        arrow_table: Any,
+        *,
+        return_format: str,
+        batch_size: int | None,
+        arrow_schema: Any,
+        require_pyarrow: bool = False,
+    ) -> tuple[Any, int]:
+        """Format an Arrow table into the caller's requested `return_format`.
+
+        Returns:
+            The formatted payload and the row count of the materialized table, taken before the
+            table is wrapped into batches or a reader so the count stays accurate for every format.
+        """
+        pa = ensure_pyarrow() if require_pyarrow else import_optional("pyarrow")
+        table = arrow_table
+        if hasattr(table, "to_arrow_table"):
+            table = table.to_arrow_table()
+        elif hasattr(table, "read_all"):
+            table = table.read_all()
+
+        if require_pyarrow and pa is not None and not isinstance(table, pa.Table):
+            if hasattr(arrow_table, "to_arrow_ipc"):
+                ipc_bytes = arrow_table.to_arrow_ipc()
+                with pa.ipc.open_stream(ipc_bytes) as reader:
+                    table = reader.read_all()
+            else:
+                table = pa.Table.from_pylist(list(arrow_table or ()))
+
+        if arrow_schema is not None and pa is not None and hasattr(table, "cast"):
+            table = table.cast(arrow_schema)
+
+        row_count = _DriverCommonMixin._table_row_count(table)
+        if return_format == "table":
+            return table, row_count
+        if pa is None or not hasattr(table, "to_batches"):
+            return table, row_count
+
+        batches = table.to_batches(max_chunksize=batch_size) if batch_size is not None else table.to_batches()
+        if return_format == "batch":
+            if batches:
+                return batches[0], row_count
+            if require_pyarrow:
+                return table.slice(0, 0), row_count
+            return pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema), row_count
+        if return_format == "batches":
+            return list(batches), row_count
+        if return_format == "reader":
+            return pa.RecordBatchReader.from_batches(table.schema, batches), row_count
+        return table, row_count
+
+    @staticmethod
+    def _arrow_call_options(arrow_fn: Callable[..., Any], batch_size: int | None) -> dict[str, Any]:
+        """Return the keyword options to pass to a connection's native Arrow entry point.
+
+        `batch_size` is forwarded only when the entry point declares it as a named parameter, so
+        connections that fold unknown keywords into statement execution never receive it.
+        """
+        if batch_size is None:
+            return {}
+        return {"batch_size": batch_size} if _DriverCommonMixin._callable_accepts_param(arrow_fn, "batch_size") else {}
+
+    @staticmethod
+    def _callable_accepts_param(
+        fn: Callable[..., Any],
+        param_name: str,
+        *,
+        allow_var_keyword: bool = False,
+        on_error: bool = False,
+    ) -> bool:
+        """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
+        return callable_accepts_param(fn, param_name, allow_var_keyword=allow_var_keyword, on_error=on_error)
+
+    @staticmethod
+    def _table_row_count(table: Any) -> int:
+        """Extract row count from an Arrow table, batch, or sequence."""
+        if hasattr(table, "num_rows"):
+            return int(table.num_rows)
+        if hasattr(table, "__len__"):
+            return len(table)
+        return 0
+
+    def _map_exception(self, exc: BaseException) -> Exception | None:
+        """Override in engine drivers to apply engine-specific error code mappings before fallback."""
+        return None
+
+    @staticmethod
+    def _single_call_pair(
+        target: Any, fetch_name: str, dml_name: str
+    ) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        """Return the two bound single-call methods of `target`, or `None` when either is missing."""
+        fetch_rows = getattr(target, fetch_name, None)
+        run_dml = getattr(target, dml_name, None)
+        if not callable(fetch_rows) or not callable(run_dml):
+            return None
+        return fetch_rows, run_dml
+
+    @staticmethod
+    def _normalize_rowcount(value: Any) -> int:
+        """Return a non-negative integer row count, rejecting `bool` and non-integer sentinels."""
+        if isinstance(value, bool) or not isinstance(value, int):
+            return 0
+        return max(0, value)
+
+    @staticmethod
+    def _normalize_last_inserted_id(value: Any) -> int | str | None:
+        """Return a normalized `int` or non-empty `str` last inserted identifier, rejecting `bool`."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, str):
+            return value or None
+        if isinstance(value, int):
+            return value
+        return None
+
+    def _connection_in_transaction(self) -> bool:
+        """Report whether the wrapped native driver currently has an active transaction."""
+        return bool(getattr(self.connection, "in_transaction", False))
+
+    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        """Return the row fetch and statement run the cache-hit executor calls.
+
+        Returns:
+            The native driver's `execute_with_description` and `execute_dml`, or `None` to register no executor.
+        """
+        return self._single_call_pair(self.native_driver, "execute_with_description", "execute_dml")
+
+    @classmethod
+    def _default_statement_config(cls) -> StatementConfig:
+        """Build a default `StatementConfig` for this adapter."""
+        return cls._build_statement_config(str(cls.dialect or "generic"), cls._execution_parameter_style)
+
+    @staticmethod
+    def _hydrate_rows_schema(rows: list[Any], schema_type: type[Any] | None) -> list[Any]:
+        """Optionally convert hydrated dict rows into a target `schema_type`."""
+        if not rows or schema_type is None or schema_type is dict:
+            return rows
+        if is_typed_dict(schema_type):
+            return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
+        first = rows[0]
+        if isinstance(first, schema_type):
+            return rows
+        plan = TypeCodecRegistry.compile(schema_type)
+        if type(first) is dict or isinstance(first, dict):
+            return plan.hydrate_rows(rows)
+        if isinstance(first, Mapping):
+            return plan.hydrate_rows(rows, tuple(first.keys()))
+        return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
+
+
+class BaseSyncDriver(_DriverCommonMixin, SyncProjection):
+    """Base synchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
+
+    __slots__ = (
+        "__weakref__",
+        "_bound_connection",
+        "_data_dictionary",
+        "_driver_closed",
+        "_driver_finalizer",
+        "_exception_handler",
+        "_fetch_json_bytes_fn",
+        "_fetch_msgpack_bytes_fn",
+        "_fetch_raw_json_value_fn",
+        "_fetch_structs_fn",
+        "_native_projections_enabled",
+        "_shared_pool",
     )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -380,23 +601,6 @@ class BaseSyncDriver(SyncProjection):
                 self._raw_select_executor = BaseSyncDriver._run_raw_select
             if execute_many_fn is not None:
                 self._execute_many_hit_executor = BaseSyncDriver._run_cached_execute_many
-
-    @property
-    def native_driver(self) -> Any:
-        """Follow SQLSpec's connection lease, including its closed-session sentinel."""
-        return self.connection
-
-    @property
-    def data_dictionary(self) -> Any:
-        """Return adapter metadata dictionary or `None` when generic."""
-        cls = self._data_dictionary_cls
-        if cls is None:
-            return None
-        cached = self._data_dictionary
-        if cached is None:
-            cached = cls()
-            self._data_dictionary = cached
-        return cached
 
     def handle_database_exceptions(self) -> "_DeferredSyncExceptionHandler":
         """Return synchronous deferred exception handler compatible with SQLSpec's dispatcher."""
@@ -491,10 +695,8 @@ class BaseSyncDriver(SyncProjection):
         try:
             response: RawJsonResponse | None = fetch(sql, params, status=response_status)
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         if response is None:
             msg = "No rows found"
             raise NotFoundError(msg)
@@ -810,17 +1012,6 @@ class BaseSyncDriver(SyncProjection):
         if is_shared:
             SyncAdapterConfig._evict_closed_from_default_registry(native)
 
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        """Collect rows and column names from a native cursor for direct cache-hit paths."""
-        description = cursor.description
-        if description is None:
-            return [], [], 0
-        return fetched, [column[0] for column in description], len(fetched)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve affected row count from native driver cursor attributes."""
-        return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
-
     def _mark_closed(self) -> None:
         """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
         self._bound_connection = None
@@ -870,10 +1061,8 @@ class BaseSyncDriver(SyncProjection):
                 try:
                     response: RawJsonResponse | RawMsgPackResponse = fetch(sql, params, status=status)
                 except Exception as exc:
-                    mapped = _map_cached_error(exc, self._map_exception)
-                    if mapped is None:
-                        raise
-                    raise mapped from exc
+                    _raise_mapped_error(exc, self._map_exception)
+                    raise
                 return response
             return wire_response(result.get_data() if result.data else [], return_format, status)
 
@@ -891,10 +1080,8 @@ class BaseSyncDriver(SyncProjection):
             try:
                 rows, names = self.connection.execute_with_description(sql, seq_params or None, json_decode_mode="raw")
             except Exception as exc:
-                mapped = _map_cached_error(exc, self._map_exception)
-                if mapped is None:
-                    raise
-                raise mapped from exc
+                _raise_mapped_error(exc, self._map_exception)
+                raise
             return SQLResult.create_cached_select(
                 cast("str", statement),
                 self.statement_config,
@@ -913,10 +1100,8 @@ class BaseSyncDriver(SyncProjection):
         try:
             rows, names = self.connection.execute_with_description(sql, params, json_decode_mode="raw")
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         return SQLResult(
             statement=prepared,
             data=rows,
@@ -953,171 +1138,13 @@ class BaseSyncDriver(SyncProjection):
         try:
             rows = fetch(sql, params, schema_type, json_decode_mode=mode)
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         return single_row(rows, optional=optional) if one else rows
-
-    @staticmethod
-    def _build_statement_config(
-        dialect: str,
-        execution_style: ParameterStyle | None = None,
-        *,
-        default_style: ParameterStyle = ParameterStyle.QMARK,
-        supported_styles: Collection[ParameterStyle] | None = None,
-        supported_execution_styles: Collection[ParameterStyle] | None = None,
-        preserve_parameter_format: bool = True,
-        enable_caching: bool | None = None,
-    ) -> StatementConfig:
-        """Construct a default `StatementConfig` configured for the adapter's native bind syntax."""
-        return native_statement_config(
-            dialect,
-            execution_style,
-            default_style=default_style,
-            supported_styles=supported_styles,
-            supported_execution_styles=supported_execution_styles,
-            preserve_parameter_format=preserve_parameter_format,
-            enable_caching=enable_caching,
-        )
-
-    @staticmethod
-    def _is_google_api_exception(exc: BaseException) -> bool:
-        """Check whether `exc` originates from `google.api_core` or `google.cloud` without importing them."""
-        return is_google_api_exception(exc)
-
-    @staticmethod
-    def _map_native_database_exception(exc: BaseException) -> Exception | None:
-        """Map Vertebra native `DatabaseError` / `GoogleCloudError` hierarchy exceptions to `sqlspec.exceptions.*`."""
-        return map_native_database_exception(exc)
-
-    @staticmethod
-    def _coerce_arrow_payload(
-        arrow_table: Any,
-        *,
-        return_format: str,
-        batch_size: int | None,
-        arrow_schema: Any,
-        require_pyarrow: bool = False,
-    ) -> tuple[Any, int]:
-        """Format an Arrow table into the caller's requested `return_format`.
-
-        Returns:
-            The formatted payload and the row count of the materialized table, taken before the
-            table is wrapped into batches or a reader so the count stays accurate for every format.
-        """
-        pa = ensure_pyarrow() if require_pyarrow else import_optional("pyarrow")
-        table = arrow_table
-        if hasattr(table, "to_arrow_table"):
-            table = table.to_arrow_table()
-        elif hasattr(table, "read_all"):
-            table = table.read_all()
-
-        if require_pyarrow and pa is not None and not isinstance(table, pa.Table):
-            if hasattr(arrow_table, "to_arrow_ipc"):
-                ipc_bytes = arrow_table.to_arrow_ipc()
-                with pa.ipc.open_stream(ipc_bytes) as reader:
-                    table = reader.read_all()
-            else:
-                table = pa.Table.from_pylist(list(arrow_table or ()))
-
-        if arrow_schema is not None and pa is not None and hasattr(table, "cast"):
-            table = table.cast(arrow_schema)
-
-        row_count = BaseSyncDriver._table_row_count(table)
-        if return_format == "table":
-            return table, row_count
-        if pa is None or not hasattr(table, "to_batches"):
-            return table, row_count
-
-        batches = table.to_batches(max_chunksize=batch_size) if batch_size is not None else table.to_batches()
-        if return_format == "batch":
-            if batches:
-                return batches[0], row_count
-            if require_pyarrow:
-                return table.slice(0, 0), row_count
-            return pa.RecordBatch.from_pydict({name: [] for name in table.column_names}, schema=table.schema), row_count
-        if return_format == "batches":
-            return list(batches), row_count
-        if return_format == "reader":
-            return pa.RecordBatchReader.from_batches(table.schema, batches), row_count
-        return table, row_count
-
-    @staticmethod
-    def _arrow_call_options(arrow_fn: Callable[..., Any], batch_size: int | None) -> dict[str, Any]:
-        """Return the keyword options to pass to a connection's native Arrow entry point.
-
-        `batch_size` is forwarded only when the entry point declares it as a named parameter, so
-        connections that fold unknown keywords into statement execution never receive it.
-        """
-        if batch_size is None:
-            return {}
-        return {"batch_size": batch_size} if BaseSyncDriver._callable_accepts_param(arrow_fn, "batch_size") else {}
-
-    @staticmethod
-    def _callable_accepts_param(
-        fn: Callable[..., Any],
-        param_name: str,
-        *,
-        allow_var_keyword: bool = False,
-        on_error: bool = False,
-    ) -> bool:
-        """Return True when ``fn`` declares ``param_name`` in its signature using a cached lookup."""
-        return callable_accepts_param(fn, param_name, allow_var_keyword=allow_var_keyword, on_error=on_error)
-
-    @staticmethod
-    def _table_row_count(table: Any) -> int:
-        """Extract row count from an Arrow table, batch, or sequence."""
-        if hasattr(table, "num_rows"):
-            return int(table.num_rows)
-        if hasattr(table, "__len__"):
-            return len(table)
-        return 0
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        """Override in engine drivers to apply engine-specific error code mappings before fallback."""
-        return None
-
-    @staticmethod
-    def _single_call_pair(
-        target: Any, fetch_name: str, dml_name: str
-    ) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the two bound single-call methods of `target`, or `None` when either is missing."""
-        fetch_rows = getattr(target, fetch_name, None)
-        run_dml = getattr(target, dml_name, None)
-        if not callable(fetch_rows) or not callable(run_dml):
-            return None
-        return fetch_rows, run_dml
-
-    @staticmethod
-    def _normalize_rowcount(value: Any) -> int:
-        """Return a non-negative integer row count, rejecting `bool` and non-integer sentinels."""
-        if isinstance(value, bool) or not isinstance(value, int):
-            return 0
-        return max(0, value)
-
-    @staticmethod
-    def _normalize_last_inserted_id(value: Any) -> int | str | None:
-        """Return a normalized `int` or non-empty `str` last inserted identifier, rejecting `bool`."""
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, str):
-            return value or None
-        if isinstance(value, int):
-            return value
-        return None
 
     def _cache_hit_owner(self) -> type[SyncDriverAdapterBase]:
         """Return the driver class whose cache-hit hook identities guard executor registration."""
         return BaseSyncDriver
-
-    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the row fetch and statement run the cache-hit executor calls.
-
-        Returns:
-            The native driver's `execute_with_description` and `execute_dml`, or `None` to register no executor.
-        """
-        return self._single_call_pair(self.native_driver, "execute_with_description", "execute_dml")
 
     @staticmethod
     def _run_cached_statement(
@@ -1166,10 +1193,8 @@ class BaseSyncDriver(SyncProjection):
                 )
             rowcount, lastrowid = state[1](compiled_sql, params or ())
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         affected_rows = BaseSyncDriver._normalize_rowcount(rowcount)
         operation_type = cached.operation_type
         if operation_type != "INSERT" or affected_rows <= 0:
@@ -1196,10 +1221,8 @@ class BaseSyncDriver(SyncProjection):
                 else state[0](cached.compiled_sql, params or ())
             )
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         return (rows, names if type(names) is list else list(names), "tuple")
 
     @staticmethod
@@ -1226,15 +1249,9 @@ class BaseSyncDriver(SyncProjection):
         try:
             rowcount = execute_many_fn(cached.compiled_sql, parameter_sets)
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         return DMLResult(cached.operation_type, BaseSyncDriver._normalize_rowcount(rowcount), None)
-
-    def _connection_in_transaction(self) -> bool:
-        """Report whether the wrapped native driver currently has an active transaction."""
-        return bool(getattr(self.connection, "in_transaction", False))
 
     def _storage_pipeline(self) -> "SyncStoragePipeline":
         """Build a synchronous storage pipeline backed by `ObjectStoreRegistry`."""
@@ -1244,30 +1261,8 @@ class BaseSyncDriver(SyncProjection):
         storage = ensure_module("vertebra.extensions.sqlspec.storage")
         return cast("SyncStoragePipeline", storage.get_object_store_registry().sync_pipeline())
 
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build a default `StatementConfig` for this synchronous adapter."""
-        return cls._build_statement_config(str(cls.dialect or "generic"), cls._execution_parameter_style)
 
-    @staticmethod
-    def _hydrate_rows_schema(rows: list[Any], schema_type: type[Any] | None) -> list[Any]:
-        """Optionally convert hydrated dict rows into a target `schema_type`."""
-        if not rows or schema_type is None or schema_type is dict:
-            return rows
-        if is_typed_dict(schema_type):
-            return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
-        first = rows[0]
-        if isinstance(first, schema_type):
-            return rows
-        plan = TypeCodecRegistry.compile(schema_type)
-        if type(first) is dict or isinstance(first, dict):
-            return plan.hydrate_rows(rows)
-        if isinstance(first, Mapping):
-            return plan.hydrate_rows(rows, tuple(first.keys()))
-        return cast("list[Any]", msgspec.convert(rows, type=GenericAlias(list, (schema_type,))))
-
-
-class BaseAsyncDriver(AsyncProjection):
+class BaseAsyncDriver(_DriverCommonMixin, AsyncProjection):
     """Base asynchronous SQLSpec adapter implementing template-method execution over Vertebra drivers."""
 
     __slots__ = (
@@ -1283,24 +1278,6 @@ class BaseAsyncDriver(AsyncProjection):
         "_fetch_structs_fn",
         "_native_projections_enabled",
         "_shared_pool",
-    )
-
-    dialect: Any = "generic"
-    _cache_hit_supports_list_names: ClassVar[bool] = False
-    _data_dictionary_cls: ClassVar[type[Any] | None] = None
-    _enable_raw_select_executor: ClassVar[bool] = False
-    _execution_parameter_style: ClassVar[ParameterStyle | None] = None
-    _standard_dispatch: ClassVar[bool | None] = True
-    _SAVEPOINT_SQL: ClassVar[tuple[str, str, str]] = (
-        "SAVEPOINT {name}",
-        "RELEASE SAVEPOINT {name}",
-        "ROLLBACK TO SAVEPOINT {name}",
-    )
-    _arrow_execution_options: ClassVar[tuple[str, ...]] = (
-        "return_format",
-        "native_only",
-        "batch_size",
-        "arrow_schema",
     )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
@@ -1367,23 +1344,6 @@ class BaseAsyncDriver(AsyncProjection):
                 self._raw_select_executor = BaseAsyncDriver._run_raw_select
             if execute_many_fn is not None:
                 self._execute_many_hit_executor = BaseAsyncDriver._run_cached_execute_many
-
-    @property
-    def native_driver(self) -> Any:
-        """Follow SQLSpec's connection lease, including its closed-session sentinel."""
-        return self.connection
-
-    @property
-    def data_dictionary(self) -> Any:
-        """Return async adapter metadata dictionary or `None` when generic."""
-        cls = self._data_dictionary_cls
-        if cls is None:
-            return None
-        cached = self._data_dictionary
-        if cached is None:
-            cached = cls()
-            self._data_dictionary = cached
-        return cached
 
     def handle_database_exceptions(self) -> "_DeferredAsyncExceptionHandler":
         """Return asynchronous deferred exception handler compatible with SQLSpec's dispatcher."""
@@ -1478,10 +1438,8 @@ class BaseAsyncDriver(AsyncProjection):
         try:
             response: RawJsonResponse | None = await fetch(sql, params, status=response_status)
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         if response is None:
             msg = "No rows found"
             raise NotFoundError(msg)
@@ -1811,17 +1769,6 @@ class BaseAsyncDriver(AsyncProjection):
         if is_shared:
             AsyncAdapterConfig._evict_closed_from_default_registry(native)
 
-    def collect_rows(self, cursor: Any, fetched: list[Any]) -> tuple[list[Any], list[str], int]:
-        """Collect rows and column names from a native cursor for direct cache-hit paths."""
-        description = cursor.description
-        if description is None:
-            return [], [], 0
-        return fetched, [column[0] for column in description], len(fetched)
-
-    def resolve_rowcount(self, cursor: Any) -> int:
-        """Resolve affected row count from native driver cursor attributes."""
-        return BaseSyncDriver._normalize_rowcount(cursor.rowcount)
-
     def _mark_closed(self) -> None:
         """Clear bound native projection callables and replace ``connection`` with ``_CLOSED_CONNECTION``."""
         self._bound_connection = None
@@ -1871,10 +1818,8 @@ class BaseAsyncDriver(AsyncProjection):
                 try:
                     response: RawJsonResponse | RawMsgPackResponse = await fetch(sql, params, status=status)
                 except Exception as exc:
-                    mapped = _map_cached_error(exc, self._map_exception)
-                    if mapped is None:
-                        raise
-                    raise mapped from exc
+                    _raise_mapped_error(exc, self._map_exception)
+                    raise
                 return response
             return wire_response(result.get_data() if result.data else [], return_format, status)
 
@@ -1894,10 +1839,8 @@ class BaseAsyncDriver(AsyncProjection):
                     sql, seq_params or None, json_decode_mode="raw"
                 )
             except Exception as exc:
-                mapped = _map_cached_error(exc, self._map_exception)
-                if mapped is None:
-                    raise
-                raise mapped from exc
+                _raise_mapped_error(exc, self._map_exception)
+                raise
             return SQLResult.create_cached_select(
                 cast("str", statement),
                 self.statement_config,
@@ -1916,10 +1859,8 @@ class BaseAsyncDriver(AsyncProjection):
         try:
             rows, names = await self.connection.execute_with_description(sql, params, json_decode_mode="raw")
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         return SQLResult(
             statement=prepared,
             data=rows,
@@ -1958,27 +1899,13 @@ class BaseAsyncDriver(AsyncProjection):
         try:
             rows = await fetch(sql, params, schema_type, json_decode_mode=mode)
         except Exception as exc:
-            mapped = _map_cached_error(exc, self._map_exception)
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, self._map_exception)
+            raise
         return single_row(rows, optional=optional) if one else rows
-
-    def _map_exception(self, exc: BaseException) -> Exception | None:
-        """Override in engine drivers to apply engine-specific error code mappings before fallback."""
-        return None
 
     def _cache_hit_owner(self) -> type[AsyncDriverAdapterBase]:
         """Return the driver class whose cache-hit hook identities guard executor registration."""
         return BaseAsyncDriver
-
-    def _cache_hit_callables(self) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
-        """Return the row fetch and statement run the cache-hit executor awaits.
-
-        Returns:
-            The native driver's `execute_with_description` and `execute_dml`, or `None` to register no executor.
-        """
-        return BaseSyncDriver._single_call_pair(self.native_driver, "execute_with_description", "execute_dml")
 
     @staticmethod
     async def _run_cached_statement(
@@ -2027,10 +1954,8 @@ class BaseAsyncDriver(AsyncProjection):
                 )
             rowcount, lastrowid = await state[1](compiled_sql, params or ())
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         affected_rows = BaseSyncDriver._normalize_rowcount(rowcount)
         operation_type = cached.operation_type
         if operation_type != "INSERT" or affected_rows <= 0:
@@ -2057,10 +1982,8 @@ class BaseAsyncDriver(AsyncProjection):
                 else await state[0](cached.compiled_sql, params or ())
             )
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         return (rows, names if type(names) is list else list(names), "tuple")
 
     @staticmethod
@@ -2087,15 +2010,9 @@ class BaseAsyncDriver(AsyncProjection):
         try:
             rowcount = await cast("Awaitable[Any]", execute_many_fn(cached.compiled_sql, parameter_sets))
         except Exception as exc:
-            mapped = _map_cached_error(exc, state[2])
-            if mapped is None:
-                raise
-            raise mapped from exc
+            _raise_mapped_error(exc, state[2])
+            raise
         return DMLResult(cached.operation_type, BaseSyncDriver._normalize_rowcount(rowcount), None)
-
-    def _connection_in_transaction(self) -> bool:
-        """Report whether the wrapped async native driver currently has an active transaction."""
-        return bool(getattr(self.connection, "in_transaction", False))
 
     def _storage_pipeline(self) -> "AsyncStoragePipeline":
         """Build an asynchronous storage pipeline backed by `ObjectStoreRegistry`."""
@@ -2104,16 +2021,6 @@ class BaseAsyncDriver(AsyncProjection):
             return cast("AsyncStoragePipeline", factory())
         storage = ensure_module("vertebra.extensions.sqlspec.storage")
         return cast("AsyncStoragePipeline", storage.get_object_store_registry().async_pipeline())
-
-    @classmethod
-    def _default_statement_config(cls) -> StatementConfig:
-        """Build a default `StatementConfig` for this asynchronous adapter."""
-        return BaseSyncDriver._build_statement_config(str(cls.dialect or "generic"), cls._execution_parameter_style)
-
-    @staticmethod
-    def _hydrate_rows_schema(rows: list[Any], schema_type: type[Any] | None) -> list[Any]:
-        """Optionally convert hydrated dict rows into a target `schema_type`."""
-        return BaseSyncDriver._hydrate_rows_schema(rows, schema_type)
 
 
 type _CacheHitState = tuple[

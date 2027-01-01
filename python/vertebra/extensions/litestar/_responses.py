@@ -6,7 +6,8 @@ import inspect
 from collections.abc import AsyncGenerator, AsyncIterable, Generator, Iterable
 from typing import Any
 
-from vertebra.extensions.litestar.offload import is_default_local_filesystem, is_empty_sentinel
+from vertebra.extensions.litestar._compat import get_scope_connection_state, is_empty_sentinel
+from vertebra.extensions.litestar.offload import is_default_local_filesystem
 from vertebra.extensions.web.asgi_headers import set_content_length
 from vertebra.typing import Empty
 from vertebra.utils.serializers import encode_json_bytes
@@ -106,10 +107,7 @@ def serialize_litestar_response(
 
 def has_scope_upload_files(scope: Any) -> bool:
     """Synchronously check whether the Litestar connection state holds parsed form or upload data."""
-    state_obj = scope.get("state")
-    if state_obj is None or not hasattr(state_obj, "get"):
-        return False
-    conn_state = state_obj.get("_ls_connection_state")
+    conn_state = get_scope_connection_state(scope)
     if conn_state is None:
         return False
     return not (
@@ -119,10 +117,7 @@ def has_scope_upload_files(scope: Any) -> bool:
 
 async def close_scope_upload_files(scope: Any) -> None:
     """Close any parsed multipart upload files stored on the Litestar connection scope state."""
-    state_obj = scope.get("state")
-    if state_obj is None or not hasattr(state_obj, "get"):
-        return
-    conn_state = state_obj.get("_ls_connection_state")
+    conn_state = get_scope_connection_state(scope)
     if conn_state is None:
         return
 
@@ -152,12 +147,17 @@ async def close_scope_upload_files(scope: Any) -> None:
                         await res
 
 
-async def offload_sse_response(asgi_response: Any, send: Any) -> None:
+async def offload_sse_response(
+    asgi_response: Any,
+    send: Any,
+    *,
+    raw_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
     """Stream an ASGI SSE response through Vertebra's http.response.sse offload messages."""
     ping_interval = getattr(asgi_response, "_ping_interval", None)
-    raw_headers = asgi_response.encode_headers()
+    encoded_headers = asgi_response.encode_headers() if raw_headers is None else raw_headers
     headers: list[tuple[bytes, bytes]] = []
-    for k, v in raw_headers:
+    for k, v in encoded_headers:
         if k.lower() == b"x-vertebra-sse-ping-interval":
             if ping_interval is None:
                 with contextlib.suppress(ValueError, TypeError):

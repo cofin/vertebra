@@ -45,7 +45,6 @@ class PostgresLitestarStore(AdapterLitestarStore):
 
     __slots__ = ()
 
-    _use_threadpool_for_sync: ClassVar[bool] = False
     _templates: ClassVar[LitestarSQLTemplates | None] = _POSTGRES_TEMPLATES
     extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset(
         {"autovacuum_analyze_scale_factor", "autovacuum_vacuum_scale_factor", "fillfactor"}

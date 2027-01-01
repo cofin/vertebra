@@ -22,7 +22,6 @@ from vertebra.cli.run import preflight_colocated_workers
 from vertebra.extensions.litestar.plugin import register_litestar_cli_builder
 from vertebra.server.loops import LOOP_BACKEND_CHOICES
 from vertebra.supervisor import build_server_command, resolve_shutdown_timeout_ms, run_supervisor
-from vertebra.utils.module_loader import import_optional
 
 if TYPE_CHECKING:
     import contextlib
@@ -31,15 +30,6 @@ if TYPE_CHECKING:
     from vertebra.extensions.litestar.plugin import VertebraPlugin
 
 __all__ = ("build_litestar_run_command",)
-
-
-def _get_litestar_cli_helper(name: str) -> "Callable[..., object] | None":
-    """Return a public callable exported from ``litestar.cli``, or ``None`` when unavailable."""
-    cli_mod = sys.modules.get("litestar.cli") or import_optional("litestar.cli")
-    if cli_mod is None:
-        return None
-    candidate = getattr(cli_mod, name, None)
-    return candidate if callable(candidate) else None
 
 
 def _warn_if_readonly_debug_disabled(app: object) -> None:
@@ -282,40 +272,16 @@ def build_litestar_run_command(
                 env["VERTEBRA_FD"] = str(fd)
             if uds is not None:
                 env["VERTEBRA_UDS"] = str(uds)
-            resolved_cert = ssl_certfile
-            resolved_key = ssl_keyfile
-            created_ssl = False
-            if create_self_signed_cert and (resolved_cert or resolved_key):
-                create_ssl_fn = _get_litestar_cli_helper("create_ssl_files")
-                if create_ssl_fn is not None:
-                    try:
-                        ssl_pair = create_ssl_fn(resolved_cert, resolved_key)
-                    except (click.ClickException, OSError, RuntimeError, ValueError) as exc:
-                        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
-                    if isinstance(ssl_pair, tuple) and len(ssl_pair) == 2:
-                        resolved_cert, resolved_key = str(ssl_pair[0]), str(ssl_pair[1])
-                        created_ssl = True
-            elif resolved_cert or resolved_key:
-                validate_ssl_fn = _get_litestar_cli_helper("validate_ssl_file_paths")
-                if validate_ssl_fn is not None:
-                    try:
-                        ssl_pair = validate_ssl_fn(resolved_cert, resolved_key)
-                    except (click.ClickException, OSError, RuntimeError, ValueError) as exc:
-                        raise CLIError(str(exc), exit_code=EXIT_CONFIG_ERROR) from exc
-                    if isinstance(ssl_pair, tuple) and len(ssl_pair) == 2:
-                        cert_item, key_item = ssl_pair
-                        resolved_cert = None if cert_item is None else str(cert_item)
-                        resolved_key = None if key_item is None else str(key_item)
             export_tls_files(
                 env,
-                resolved_cert,
-                resolved_key,
+                ssl_certfile,
+                ssl_keyfile,
                 cert_option="--ssl-certfile",
                 key_option="--ssl-keyfile",
-                require_existing=created_ssl or not create_self_signed_cert,
+                require_existing=not create_self_signed_cert,
             )
             export_tls_profile(env, tls_profile, cert_option="--ssl-certfile", key_option="--ssl-keyfile")
-            if create_self_signed_cert and not created_ssl:
+            if create_self_signed_cert:
                 env["VERTEBRA_SELF_SIGNED_CERT"] = "1"
 
             server_cmd = resolve_server_command(build_server_command)
@@ -328,11 +294,6 @@ def build_litestar_run_command(
                     workers=wc or 1,
                     log_level=log_level,
                 )
-                isatty_fn = _get_litestar_cli_helper("isatty")
-                is_tty = bool(isatty_fn()) if isatty_fn is not None else sys.stdout.isatty()
-                show_app_info_fn = _get_litestar_cli_helper("show_app_info")
-                if is_tty and app is not None and show_app_info_fn is not None:
-                    show_app_info_fn(app)
 
             with enter_lifespan(app, app_path=str(app_path)):
                 state = getattr(app, "state", None)

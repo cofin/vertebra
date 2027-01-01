@@ -51,7 +51,6 @@ class OracleLitestarStore(AdapterLitestarStore):
 
     __slots__ = ()
 
-    _use_threadpool_for_sync: ClassVar[bool] = False
     _templates: ClassVar[LitestarSQLTemplates | None] = _ORACLE_TEMPLATES
     extension_config_options = BaseSQLSpecStore.extension_config_options | frozenset(
         {"compression", "in_memory", "table_options"}

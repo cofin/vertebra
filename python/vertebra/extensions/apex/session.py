@@ -1,6 +1,5 @@
 """Oracle APEX scoped session context manager, VPD context propagation, and auth handoff."""
 
-import asyncio
 import base64
 import binascii
 import hashlib
@@ -14,6 +13,7 @@ from typing import Any, Protocol
 
 import msgspec
 
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.text import validate_identifier
 
@@ -393,14 +393,7 @@ class OracleSessionManager:
                         cleanup_errors.extend(await cls._evict_or_close(conn))
                     return cleanup_errors
 
-                cleanup_task = asyncio.ensure_future(_cleanup())
-                cancelled_during_cleanup: asyncio.CancelledError | None = None
-                while not cleanup_task.done():
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError as cancel_exc:
-                        cancelled_during_cleanup = cancel_exc
-                cleanup_errors = cleanup_task.result()
+                cleanup_errors = await shield_cleanup(_cleanup())
 
                 if primary_exc is not None:
                     if cleanup_errors and primary_exc.__cause__ is None:
@@ -411,5 +404,3 @@ class OracleSessionManager:
                         raise cleanup_errors[0]
                     summary = ", ".join(type(err).__name__ for err in cleanup_errors[1:])
                     raise cleanup_errors[0] from RuntimeError(f"Oracle session secondary cleanup failed ({summary})")
-                elif cancelled_during_cleanup is not None:
-                    raise cancelled_during_cleanup

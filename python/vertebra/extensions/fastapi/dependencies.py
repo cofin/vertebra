@@ -490,89 +490,106 @@ def resolve_request_param_values(
 ) -> dict[str, str] | None:
     """Resolve scalar query, list query, header, and cookie parameters into ``kwargs``, recording 422 errors."""
     for q_name, converter, default_val in query_params:
-        if q_name in query_map:
-            raw_q = query_map[q_name]
-            try:
-                kwargs[q_name] = converter(raw_q)
-            except ValueError as exc:
-                errors.append(_value_error("query", q_name, exc, raw_q))
-        elif default_val is not UNSET_DEFAULT:
-            kwargs[q_name] = default_val
-        else:
-            errors.append(_missing_error("query", q_name))
+        _convert_scalar_param("query", q_name, q_name, query_map.get(q_name), converter, default_val, kwargs, errors)
 
     for lq_spec in list_query_params:
-        raw_values = query_multi_map.get(lq_spec.name)
-        if raw_values:
-            converted_list: list[Any] = []
-            had_error = False
-            for idx, raw_item in enumerate(raw_values):
-                try:
-                    converted_list.append(lq_spec.converter(raw_item))
-                except ValueError as exc:
-                    had_error = True
-                    errors.append(_value_error("query", lq_spec.name, exc, raw_item, idx))
-            if not had_error:
-                kwargs[lq_spec.name] = converted_list
-        elif lq_spec.default is not UNSET_DEFAULT:
-            kwargs[lq_spec.name] = list(lq_spec.default) if isinstance(lq_spec.default, list) else lq_spec.default
-        else:
-            errors.append(_missing_error("query", lq_spec.name))
+        _convert_list_param(
+            "query",
+            lq_spec.name,
+            lq_spec.name,
+            query_multi_map.get(lq_spec.name),
+            lq_spec.converter,
+            lq_spec.default,
+            kwargs,
+            errors,
+        )
 
-    for h_spec in header_params:
+    if len(header_params) > 1:
+        header_index: dict[bytes, list[Any]] = {}
+        for h_key, h_val in raw_headers or ():
+            key_bytes = h_key.lower() if isinstance(h_key, bytes) else str(h_key).lower().encode("latin-1")
+            bucket = header_index.get(key_bytes)
+            if bucket is None:
+                header_index[key_bytes] = [h_val]
+            else:
+                bucket.append(h_val)
+        for h_spec in header_params:
+            matched = header_index.get(h_spec.lookup_name)
+            if h_spec.is_list:
+                raw_list = [_decode_header_value(val) for val in matched] if matched else None
+                _convert_list_param(
+                    "header",
+                    h_spec.wire_name,
+                    h_spec.name,
+                    raw_list,
+                    h_spec.converter,
+                    h_spec.default,
+                    kwargs,
+                    errors,
+                )
+            else:
+                raw_scalar = _decode_header_value(matched[0]) if matched else None
+                _convert_scalar_param(
+                    "header",
+                    h_spec.wire_name,
+                    h_spec.name,
+                    raw_scalar,
+                    h_spec.converter,
+                    h_spec.default,
+                    kwargs,
+                    errors,
+                )
+    elif header_params:
+        h_spec = header_params[0]
         if h_spec.is_list:
             matched_headers: list[str] = []
             for h_key, h_val in raw_headers or ():
                 key_bytes = h_key.lower() if isinstance(h_key, bytes) else str(h_key).lower().encode("latin-1")
                 if key_bytes == h_spec.lookup_name:
-                    matched_headers.append(h_val.decode("latin-1") if isinstance(h_val, bytes) else str(h_val))
-            if matched_headers:
-                converted_hdrs: list[Any] = []
-                had_hdr_error = False
-                for idx, raw_item in enumerate(matched_headers):
-                    try:
-                        converted_hdrs.append(h_spec.converter(raw_item))
-                    except ValueError as exc:
-                        had_hdr_error = True
-                        errors.append(_value_error("header", h_spec.wire_name, exc, raw_item, idx))
-                if not had_hdr_error:
-                    kwargs[h_spec.name] = converted_hdrs
-            elif h_spec.default is not UNSET_DEFAULT:
-                kwargs[h_spec.name] = list(h_spec.default) if isinstance(h_spec.default, list) else h_spec.default
-            else:
-                errors.append(_missing_error("header", h_spec.wire_name))
+                    matched_headers.append(_decode_header_value(h_val))
+            _convert_list_param(
+                "header",
+                h_spec.wire_name,
+                h_spec.name,
+                matched_headers,
+                h_spec.converter,
+                h_spec.default,
+                kwargs,
+                errors,
+            )
         else:
             found_header: str | None = None
             for h_key, h_val in raw_headers or ():
                 key_bytes = h_key.lower() if isinstance(h_key, bytes) else str(h_key).lower().encode("latin-1")
                 if key_bytes == h_spec.lookup_name:
-                    found_header = h_val.decode("latin-1") if isinstance(h_val, bytes) else str(h_val)
+                    found_header = _decode_header_value(h_val)
                     break
-            if found_header is not None:
-                try:
-                    kwargs[h_spec.name] = h_spec.converter(found_header)
-                except ValueError as exc:
-                    errors.append(_value_error("header", h_spec.wire_name, exc, found_header))
-            elif h_spec.default is not UNSET_DEFAULT:
-                kwargs[h_spec.name] = h_spec.default
-            else:
-                errors.append(_missing_error("header", h_spec.wire_name))
+            _convert_scalar_param(
+                "header",
+                h_spec.wire_name,
+                h_spec.name,
+                found_header,
+                h_spec.converter,
+                h_spec.default,
+                kwargs,
+                errors,
+            )
 
     resolved_cookies = cookie_map
     if cookie_params:
         if resolved_cookies is None:
             resolved_cookies = parse_cookie_header(raw_headers)
         for c_spec in cookie_params:
-            if c_spec.wire_name in resolved_cookies:
-                raw_cookie = resolved_cookies[c_spec.wire_name]
-                try:
-                    kwargs[c_spec.name] = c_spec.converter(raw_cookie)
-                except ValueError as exc:
-                    errors.append(_value_error("cookie", c_spec.wire_name, exc, raw_cookie))
-            elif c_spec.default is not UNSET_DEFAULT:
-                kwargs[c_spec.name] = c_spec.default
-            else:
-                errors.append(_missing_error("cookie", c_spec.wire_name))
+            _convert_scalar_param(
+                "cookie",
+                c_spec.wire_name,
+                c_spec.name,
+                resolved_cookies.get(c_spec.wire_name),
+                c_spec.converter,
+                c_spec.default,
+                kwargs,
+                errors,
+            )
 
     return resolved_cookies
 
@@ -987,6 +1004,61 @@ def _parse_quoted_cookie_header(part: str, cookies: dict[str, str]) -> None:
                     cookies[k] = morsel.value
                 continue
         cookies[c_key] = chunk[eq_idx + 1 :].strip()
+
+
+def _decode_header_value(raw_val: Any) -> str:
+    """Decode a raw ASGI header value into a latin-1 string."""
+    return raw_val.decode("latin-1") if isinstance(raw_val, bytes) else str(raw_val)
+
+
+def _convert_scalar_param(
+    loc_kind: str,
+    wire_name: str,
+    target_name: str,
+    raw_value: str | None,
+    converter: Callable[[str], Any],
+    default_val: Any,
+    kwargs: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Convert one optional or required scalar request parameter into ``kwargs``."""
+    if raw_value is not None:
+        try:
+            kwargs[target_name] = converter(raw_value)
+        except ValueError as exc:
+            errors.append(_value_error(loc_kind, wire_name, exc, raw_value))
+    elif default_val is not UNSET_DEFAULT:
+        kwargs[target_name] = default_val
+    else:
+        errors.append(_missing_error(loc_kind, wire_name))
+
+
+def _convert_list_param(
+    loc_kind: str,
+    wire_name: str,
+    target_name: str,
+    raw_values: list[str] | None,
+    converter: Callable[[str], Any],
+    default_val: Any,
+    kwargs: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Convert one multi-value request parameter into ``kwargs``."""
+    if raw_values:
+        converted: list[Any] = []
+        had_error = False
+        for idx, raw_item in enumerate(raw_values):
+            try:
+                converted.append(converter(raw_item))
+            except ValueError as exc:
+                had_error = True
+                errors.append(_value_error(loc_kind, wire_name, exc, raw_item, idx))
+        if not had_error:
+            kwargs[target_name] = converted
+    elif default_val is not UNSET_DEFAULT:
+        kwargs[target_name] = list(default_val) if isinstance(default_val, list) else default_val
+    else:
+        errors.append(_missing_error(loc_kind, wire_name))
 
 
 def _missing_error(loc_kind: str, name: str) -> dict[str, Any]:

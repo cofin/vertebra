@@ -9,15 +9,15 @@ from vertebra.extensions.fastapi.fastpath import (
     DirectRouteDispatcher,
     compile_fastpath_routes,
 )
-from vertebra.extensions.web.asgi_headers import append_missing_byte_headers
 from vertebra.extensions.web.asgi_plugin import (
     BaseAsgiOffloadMiddleware,
     BaseAsgiPlugin,
-    TrackedAsgiSend,
     enter_asgi_server_lifespan,
     extract_fastapi_routes,
     is_asgi_send_started,
+    send_fastpath_buffered_response,
     wrap_asgi_lifespan,
+    wrap_fastpath_send,
 )
 from vertebra.extensions.web.asgi_plugin import (
     FastAPIConfig as VertebraConfig,
@@ -27,7 +27,7 @@ from vertebra.extensions.web.offload import offload_fastapi_middlewares
 from vertebra.extensions.web.state import ensure_app_state, get_state_item, set_state_item
 from vertebra.server.offload import evaluate_cors_response_headers, is_rust_offload_active
 from vertebra.server.routing.compiled import set_attached_fastpath
-from vertebra.server.routing.direct import resolve_relative_path, send_asgi_direct
+from vertebra.server.routing.direct import resolve_relative_path
 from vertebra.server.worker.lifespan import register_server_lifespan_hook
 
 if TYPE_CHECKING:
@@ -99,15 +99,19 @@ class FastAPIOffloadMiddleware(BaseAsgiOffloadMiddleware):
 
         already_attempted = scope.get(_FASTPATH_ATTEMPTED_KEY) == id(fastpath) if fastpath is not None else False
         if fastpath is not None and config.enable_fastpath_bypass and not already_attempted:
-            tracked_send = TrackedAsgiSend(send, cors_spec=cors_spec, raw_headers=raw_headers)
+            tracked_send = wrap_fastpath_send(send, cors_spec=cors_spec, raw_headers=raw_headers)
             result = await fastpath.dispatch(scope, receive, tracked_send)
             if result is not None:
                 status_code, resp_headers, resp_body = result
-                if cors_spec is not None:
-                    cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers)
-                    if cors_headers:
-                        resp_headers = append_missing_byte_headers(resp_headers, cors_headers)
-                await send_asgi_direct(send, status_code, resp_headers, resp_body)
+                cors_headers = evaluate_cors_response_headers(cors_spec, raw_headers) if cors_spec is not None else ()
+                await send_fastpath_buffered_response(
+                    send,
+                    status_code,
+                    resp_headers,
+                    resp_body,
+                    method=method,
+                    cors_headers=cors_headers,
+                )
                 return
             if is_asgi_send_started(tracked_send, send):
                 return
@@ -146,9 +150,8 @@ class VertebraPlugin(BaseAsgiPlugin):
             with contextlib.suppress(AttributeError, TypeError):
                 app.router.default_response_class = get_fastapi_json_response()
 
-        self._attach_base_bridges(app, register_vite_bridge=False)
-
         if not already_initialized:
+            self._attach_base_bridges(app, register_vite_bridge=False)
             wrap_asgi_lifespan(app, on_enter=self.ensure_finalized)
             set_state_item(state, "_vertebra_middleware_installed", _install_asgi_middleware(self, app))
             set_state_item(state, "_vertebra_initialized", True)

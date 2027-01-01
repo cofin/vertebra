@@ -14,6 +14,7 @@ from vertebra._vertebra import AsgiScope
 from vertebra.extensions.fastapi import (
     DirectRouteDispatcher,
     FastAPIOffloadMiddleware,
+    VertebraConfig,
     VertebraPlugin,
 )
 from vertebra.extensions.fastapi.dependencies import CompiledDependantNode, CompiledDependantPlan
@@ -277,3 +278,52 @@ async def test_fastapi_offload_middleware_skips_cors_eval_on_fallback_and_inject
     assert downstream_calls == 1
     assert eval_calls == 1
     assert dict(stream_sent[0]["headers"])[b"access-control-allow-origin"] == b"https://ui.example.com"
+
+
+async def test_fastapi_offload_middleware_strips_head_body_and_sets_content_length() -> None:
+    """FastAPIOffloadMiddleware strips HEAD bodies while preserving content-length on buffered fastpath responses."""
+    app = FastAPI()
+
+    @app.api_route("/status", methods=["GET", "HEAD"])
+    async def _status() -> dict[str, str]:
+        return {"status": "ok"}
+
+    plugin = VertebraPlugin(app)
+
+    async def _downstream(_scope: Any, _receive_fn: Any, _send_fn: Any) -> None:
+        pytest.fail("fastpath should handle HEAD /status directly")
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    sent: list[dict[str, Any]] = []
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    middleware = FastAPIOffloadMiddleware(_downstream, plugin=plugin)
+    scope = {
+        "type": "http",
+        "method": "HEAD",
+        "path": "/status",
+        "query_string": b"",
+        "headers": [],
+    }
+    await middleware(scope, _receive, _send)
+
+    start_msg = next(m for m in sent if m["type"] == "http.response.start")
+    body_msg = next(m for m in sent if m["type"] == "http.response.body")
+    headers = {k.lower(): v for k, v in start_msg["headers"]}
+    assert start_msg["status"] == 200
+    assert body_msg["body"] == b""
+    assert int(headers[b"content-length"]) == len(b'{"status":"ok"}')
+
+
+def test_fastapi_plugin_init_app_is_idempotent_for_health_endpoint() -> None:
+    """Calling VertebraPlugin.init_app twice registers only one /healthz route."""
+    app = FastAPI()
+    plugin = VertebraPlugin(config=VertebraConfig(enable_health_endpoint=True))
+    plugin.init_app(app)
+    plugin.init_app(app)
+    health_routes = [route for route in app.routes if getattr(route, "path", None) == "/healthz"]
+    assert len(health_routes) == 1

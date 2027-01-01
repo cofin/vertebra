@@ -26,6 +26,7 @@ from tests.unit.extensions._asgi_extension_contract import (
     dispatch_asgi_http,
 )
 from vertebra._vertebra import AsgiProtocol, AsgiScope
+from vertebra.extensions.litestar._handlers import handler_has_dependencies_or_dto
 from vertebra.extensions.litestar.channels import (
     ChannelsBackend,
     create_channels_plugin,
@@ -2766,7 +2767,7 @@ async def test_fastpath_v2_call_handler_function_contract() -> None:
             id="v3-skip-validation-from-path",
         ),
         pytest.param(True, "/search", {}, "limit", "skip_from_query", False, None, id="v3-skip-validation-from-query"),
-        pytest.param(True, "/search", {}, "data", "plain_int", True, None, id="v3-unmarked-data-is-query"),
+        pytest.param(True, "/search", {}, "data", "plain_int", False, None, id="v3-unmarked-data-requires-marker"),
         pytest.param(False, "/submit", {}, "data", "plain_int", True, "data", id="v2-unmarked-data-is-body"),
         pytest.param(
             True, "/submit", {}, "payload", "body_kwarg_constrained", False, None, id="v3-body-kwarg-constrained"
@@ -2860,3 +2861,190 @@ def test_litestar_direct_plan_v3_and_v2_parameter_markers(
             assert plan.path_param_names == (param_name,)
     else:
         assert plan is None
+
+
+@pytest.mark.parametrize(
+    ("ret_annotation", "expect_plan"),
+    [
+        pytest.param("Response[dict[str, bool]]", False, id="parameterized-response"),
+        pytest.param("dict[str, bool] | Response[dict[str, bool]]", False, id="union-response"),
+        pytest.param("Annotated[Response[dict[str, bool]], 'meta']", False, id="annotated-response"),
+        pytest.param("Any", True, id="any-runtime-fallback"),
+    ],
+)
+async def test_fastpath_response_cookie_executes_once_via_wrap_asgi(
+    ret_annotation: str,
+    expect_plan: bool,
+) -> None:
+    """POST handlers returning Response with cookies execute once and emit set-cookie across wrap_asgi."""
+    pytest.importorskip("litestar")
+    from litestar.datastructures import Cookie
+
+    call_count = 0
+
+    @post("/cookie-resp")
+    async def cookie_resp() -> Any:
+        nonlocal call_count
+        call_count += 1
+        return Response({"ok": True}, cookies=[Cookie(key="sid", value="1")])
+
+    ann_map: dict[str, Any] = {
+        "Response[dict[str, bool]]": Response[dict[str, bool]],
+        "dict[str, bool] | Response[dict[str, bool]]": dict[str, bool] | Response[dict[str, bool]],
+        "Annotated[Response[dict[str, bool]], 'meta']": Annotated[Response[dict[str, bool]], "meta"],
+        "Any": Any,
+    }
+    raw_fn = cast("Any", cookie_resp).fn
+    raw_fn.__annotations__["return"] = ann_map[ret_annotation]
+
+    app = Litestar(route_handlers=[cookie_resp])
+    fp = DirectRouteDispatcher.from_app(app)
+    entry = next(iter(fp.router_table.routes.values())) if fp.router_table is not None else None
+    assert entry is not None
+    assert (entry.handler_id in fp._direct_plans) is expect_plan
+
+    wrapped = fp.wrap_asgi(app)
+    proto = AsgiProtocol(b"")
+    scope = AsgiScope.from_parts(method="POST", path="/cookie-resp", body=b"")
+    await wrapped(scope, proto.receive, proto.send)
+    resp = proto.take_response()
+    assert call_count == 1
+    assert resp.status == 201
+    assert any(k.lower() == b"set-cookie" and b"sid=1" in v for k, v in resp.headers)
+
+
+@pytest.mark.parametrize(
+    ("returns_response", "expected_has_header"),
+    [
+        pytest.param(True, True, id="response-preserves-headers"),
+        pytest.param(False, False, id="non-response-empty-204"),
+    ],
+)
+async def test_fastpath_204_preserves_litestar_response_headers(
+    returns_response: bool,
+    expected_has_header: bool,
+) -> None:
+    """204 routes preserve custom headers on Litestar Response instances while keeping empty bodies for plain values."""
+    litestar_mod = pytest.importorskip("litestar")
+
+    def _delete_item(item_id: FromPath[int]) -> Any:
+        if returns_response:
+            return Response(None, status_code=204, headers={"x-id": str(item_id)})
+        return {"ignored": item_id}
+
+    _delete_item.__annotations__["return"] = None
+    delete_item = litestar_mod.delete("/items/{item_id:int}", status_code=204, sync_to_thread=False)(_delete_item)
+
+    app = Litestar(route_handlers=[delete_item])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    res = await fp.dispatch(AsgiScope.from_parts(method="DELETE", path="/items/7"), noop_receive, noop_send)
+    assert res is not None
+    status, headers, body = res
+    assert status == 204
+    assert body == b""
+    has_header = (b"x-id", b"7") in [(k.lower(), v) for k, v in headers]
+    assert has_header is expected_has_header
+
+
+@pytest.mark.parametrize(
+    ("attrs", "expected"),
+    [
+        pytest.param({"data_dto": object()}, True, id="v3-data-dto-only"),
+        pytest.param({"return_dto": object()}, True, id="v3-return-dto-only"),
+        pytest.param({"dependencies": {"dep": object()}}, True, id="v3-dependencies"),
+        pytest.param({"data_dto": None, "return_dto": None, "dependencies": None}, False, id="v3-none"),
+    ],
+)
+def test_handler_has_dependencies_or_dto_detects_v3_attrs(attrs: dict[str, Any], expected: bool) -> None:
+    """v3 handlers without ownership_layers or dto still trigger DTO/dependency checks."""
+    handler = SimpleNamespace(**attrs)
+    assert handler_has_dependencies_or_dto(handler) is expected
+
+
+def test_fastpath_disqualifies_handler_with_plugin_configs() -> None:
+    """Handlers declaring non-empty plugin_configs are disqualified from direct signature plans."""
+
+    def plain_handler() -> dict[str, bool]:
+        return {"ok": True}
+
+    handler_ns = SimpleNamespace(
+        fn=plain_handler,
+        plugin_configs=(object(),),
+        status_code=200,
+        media_type="application/json",
+        dependencies=None,
+        dto=None,
+        return_dto=None,
+        response_headers=None,
+        response_cookies=None,
+        type_encoders=None,
+        type_decoders=None,
+        etag=None,
+        cache_control=None,
+        background=None,
+        response_class=None,
+    )
+    entry = ExtractedRoute(
+        handler_id=808,
+        method="GET",
+        path_template="/plugin-cfg",
+        matchit_path="/plugin-cfg",
+        route=None,
+        route_handler=handler_ns,
+        param_types={},
+    )
+    compiled = CompiledRoute(
+        handler_id=808,
+        method="GET",
+        path_template="/plugin-cfg",
+        route=None,
+        route_handler=handler_ns,
+        kwargs_model=None,
+        request_class=None,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+        is_litestar_v3=True,
+    )
+    assert compile_direct_signature_plan(entry, compiled) is None
+
+
+async def test_fastpath_degrades_safely_when_scope_state_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """preseed_scope_body and dispatch_handler_direct return None when ScopeState is unavailable."""
+    monkeypatch.setattr(fastpath_mod, "_CACHED_SCOPE_STATE", None)
+    monkeypatch.setattr(fastpath_mod, "get_scope_state_cls", lambda: None)
+
+    scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/missing-scope-state", "headers": []}
+    assert preseed_scope_body(scope, b"payload") is None
+
+    compiled = CompiledRoute(
+        handler_id=909,
+        method="GET",
+        path_template="/missing-scope-state",
+        route=None,
+        route_handler=SimpleNamespace(),
+        kwargs_model=None,
+        request_class=SimpleNamespace,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+    )
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    assert await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send) is None

@@ -42,15 +42,14 @@ def build_docs_route_handlers(config: OpenAPIConfig | None = None) -> list[Any]:
             def _docs_portal() -> str:
                 return payload
 
-            handler = get_decorator(
+            _docs_portal.__name__ = f"docs_{route_path.strip('/').replace('/', '_') or 'root'}"
+            return get_decorator(
                 route_path,
                 media_type=media_type_html,
                 include_in_schema=False,
                 sync_to_thread=False,
                 opt={"exclude_from_auth": True},
             )(_docs_portal)
-            handler.fn.__name__ = f"docs_{route_path.strip('/').replace('/', '_') or 'root'}"
-            return handler
 
         handlers.append(_make_handler(path, html_doc))
     return handlers

@@ -78,7 +78,9 @@ __all__ = (
     "extract_route_entries",
     "extract_starlette_routes",
     "is_asgi_send_started",
+    "send_fastpath_buffered_response",
     "wrap_asgi_lifespan",
+    "wrap_fastpath_send",
 )
 
 _WRAPPED_LIFESPANS: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -132,12 +134,54 @@ class TrackedAsgiSend:
         await self._send(message)
 
 
-def is_asgi_send_started(tracked_send: TrackedAsgiSend, raw_send: Any) -> bool:
+def wrap_fastpath_send(
+    send: Any,
+    *,
+    cors_headers: "Sequence[tuple[str, str]] | None" = None,
+    cors_spec: CorsOffloadSpec | None = None,
+    raw_headers: Any = None,
+) -> Any:
+    """Return ``send`` unchanged when no CORS injection is needed and it tracks ``started``."""
+    if not cors_headers and cors_spec is None:
+        if hasattr(send, "started"):
+            return send
+        send_owner = getattr(send, "__self__", None)
+        if send_owner is not None and hasattr(send_owner, "started"):
+            return send
+    return TrackedAsgiSend(send, cors_headers=cors_headers, cors_spec=cors_spec, raw_headers=raw_headers)
+
+
+def is_asgi_send_started(tracked_send: Any, raw_send: Any) -> bool:
     """Return True when either ``tracked_send`` or the underlying ``raw_send`` has started sending."""
-    if tracked_send.started or bool(getattr(raw_send, "started", False)):
+    if bool(getattr(tracked_send, "started", False)) or bool(getattr(raw_send, "started", False)):
+        return True
+    tracked_owner = getattr(tracked_send, "__self__", None)
+    if tracked_owner is not None and getattr(tracked_owner, "started", False):
         return True
     send_owner = getattr(raw_send, "__self__", None)
     return bool(send_owner is not None and getattr(send_owner, "started", False))
+
+
+async def send_fastpath_buffered_response(
+    send: Any,
+    status: int,
+    headers: list[tuple[bytes, bytes]],
+    body: bytes | memoryview,
+    *,
+    method: str,
+    cors_headers: "Sequence[tuple[str, str]]" = (),
+) -> None:
+    """Send a buffered fastpath response, injecting CORS headers and stripping ``HEAD`` bodies."""
+    out_headers: list[tuple[bytes, bytes]] = (
+        append_missing_byte_headers(list(headers), cors_headers) if cors_headers else headers
+    )
+    out_body: bytes | memoryview = body
+    if method == "HEAD":
+        if out_headers is headers:
+            out_headers = list(headers)
+        set_content_length(out_headers, len(out_body))
+        out_body = b""
+    await send_asgi_direct(send, status, out_headers, out_body)
 
 
 class BaseAsgiOffloadMiddleware:
@@ -531,7 +575,7 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
 
         fastpath = self._plugin.fastpath
         if fastpath is not None:
-            tracked_send = TrackedAsgiSend(send, cors_headers=cors_headers or None)
+            tracked_send = wrap_fastpath_send(send, cors_headers=cors_headers or None)
             fast_res = await fastpath.dispatch(scope, receive, tracked_send)
             if fast_res is not None:
                 status, fast_headers, body_view = fast_res
@@ -549,12 +593,7 @@ class StarletteOffloadMiddleware(BaseAsgiOffloadMiddleware):
                     )
                 else:
                     out_body = body_view
-                if method == "HEAD":
-                    if out_headers is fast_headers:
-                        out_headers = list(fast_headers)
-                    set_content_length(out_headers, len(out_body))
-                    out_body = b""
-                await send_asgi_direct(send, status, out_headers, out_body)
+                await send_fastpath_buffered_response(send, status, out_headers, out_body, method=method)
                 return
             if is_asgi_send_started(tracked_send, send):
                 return

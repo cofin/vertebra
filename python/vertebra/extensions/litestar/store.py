@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from vertebra.cache import AsyncCacheStore
 from vertebra.cache.backends import ttl_seconds
 from vertebra.extensions.litestar._bindings import resolve_dynamic_subclass
+from vertebra.extensions.litestar._compat import get_store_entry, register_store
 from vertebra.extensions.web.host_bind import HostBindingSpec, make_host_binder
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.module_loader import ensure_module, import_optional
@@ -186,23 +187,20 @@ def swap_response_cache_store(
         return None
     cache_cfg = getattr(app, "response_cache_config", None)
     store_name = getattr(cache_cfg, "store", "response_cache") if cache_cfg is not None else "response_cache"
-    internal_dict = getattr(stores, "_stores", None)
-    if not isinstance(internal_dict, dict):
-        if isinstance(stores, dict):
-            internal_dict = stores
-        else:
-            return None
+    found, current = get_store_entry(stores, store_name)
+    if not found:
+        return None
 
     memory_store_cls = cast("type[MemoryStore]", __getattr__("MemoryStore"))
     mem_mod = import_optional("litestar.stores.memory")
     litestar_mem_cls = getattr(mem_mod, "MemoryStore", None) if mem_mod is not None else None
-    current = internal_dict.get(store_name)
     is_memory_store = (litestar_mem_cls is not None and isinstance(current, litestar_mem_cls)) or (
         type(current).__name__ == "MemoryStore" and not isinstance(current, memory_store_cls)
     )
     if is_memory_store or store is not None:
         replacement = store if store is not None else memory_store_cls()
-        internal_dict[store_name] = replacement
+        if not register_store(stores, store_name, replacement):
+            return None
         return replacement
     if isinstance(current, memory_store_cls):
         return current

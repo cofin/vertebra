@@ -1519,3 +1519,81 @@ async def test_session_broker_weak_conn_tracking_resolve_failure_and_offload_rel
         assert async_broker.in_use == before_async_in_use
     finally:
         transport.close()
+
+
+@pytest.mark.parametrize("broker_mode", ["sync", "async"])
+@pytest.mark.parametrize("close_raises", [False, True], ids=["close-ok", "close-raises"])
+async def test_session_broker_provide_session_order_and_invalidate(
+    broker_mode: str,
+    close_raises: bool,
+) -> None:
+    """Session brokers roll back, close, then release, even if close raises, and release invalidated conns."""
+    transport = SyncBrokerTransport(BrokerConfig(pool_size=2, max_overflow=0, acquire_timeout_ms=1000))
+    events: list[str] = []
+
+    class _OrderedSession:
+        def rollback(self) -> None:
+            events.append("rollback")
+
+        def close(self) -> None:
+            events.append("close")
+            if close_raises:
+                raise RuntimeError("close failure")
+
+    class _RecordingSyncBroker(SyncSessionBroker):
+        def release_lease(
+            self,
+            lease_or_slot: object = None,
+            generation: int | None = None,
+            *,
+            in_tx: bool = False,
+            pool_name: str | None = None,
+        ) -> bool:
+            events.append("release")
+            return super().release_lease(lease_or_slot, generation, in_tx=in_tx, pool_name=pool_name)
+
+    class _RecordingAsyncBroker(AsyncSessionBroker):
+        async def release_lease(
+            self,
+            lease_or_slot: object = None,
+            generation: int | None = None,
+            *,
+            in_tx: bool = False,
+            pool_name: str | None = None,
+        ) -> bool:
+            events.append("release")
+            return await super().release_lease(lease_or_slot, generation, in_tx=in_tx, pool_name=pool_name)
+
+    class _SlottedConn:
+        __slots__ = ()
+
+    try:
+        if broker_mode == "sync":
+            sync_broker = _RecordingSyncBroker(transport=transport, bind_key="order-sync")
+            with pytest.raises(RuntimeError, match="body boom"), sync_broker.provide_session(_OrderedSession):
+                raise RuntimeError("body boom")
+            assert events == ["rollback", "close", "release"]
+            assert sync_broker.in_use == 0
+
+            engine = create_engine("sqlite:///:memory:")
+            try:
+                sync_broker.attach_to_engine(engine)
+                assert event.contains(engine.pool, "invalidate", sync_broker._on_invalidate)
+                conn = _SlottedConn()
+                sync_broker.on_checkout(conn)
+                assert id(conn) in sync_broker._conn_leases
+                assert sync_broker.in_use == 1
+                engine.pool.dispatch.invalidate(conn, None, RuntimeError("broken pipe"))
+                assert id(conn) not in sync_broker._conn_leases
+                assert sync_broker.in_use == 0
+            finally:
+                engine.dispose()
+        else:
+            async_broker = _RecordingAsyncBroker(transport=transport, bind_key="order-async")
+            with pytest.raises(RuntimeError, match="body boom"):
+                async with async_broker.provide_session(_OrderedSession):
+                    raise RuntimeError("body boom")
+            assert events == ["rollback", "close", "release"]
+            assert async_broker.in_use == 0
+    finally:
+        transport.close()

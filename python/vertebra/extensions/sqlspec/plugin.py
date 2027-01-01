@@ -637,7 +637,7 @@ def create_sqlspec_plugin(
 
 def _load_native_sqlspec_plugin() -> type[Any]:
     """Lazily resolve native ``vertebra.extensions.sqlspec.native.SQLSpecPlugin`` without Litestar."""
-    mod = ensure_module("vertebra.extensions.sqlspec.native")
+    mod = ensure_module("vertebra.extensions.sqlspec.native", package="vertebra-server", extra="server")
     return cast("type[Any]", mod.SQLSpecPlugin)
 
 
@@ -649,7 +649,9 @@ def _load_litestar_sqlspec_plugin() -> type[Any]:
 
 def __getattr__(name: str) -> Any:
     if name == "BrokerPlugin":
-        return ensure_module("vertebra.extensions.broker.plugin").BrokerPlugin
+        return ensure_module(
+            "vertebra.extensions.broker.plugin", package="vertebra-server", extra="server"
+        ).BrokerPlugin
     if name == "SQLSpecPlugin":
         return _load_native_sqlspec_plugin()
     msg = f"module {__name__!r} has no attribute {name!r}"

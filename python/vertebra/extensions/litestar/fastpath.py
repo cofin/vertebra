@@ -8,11 +8,29 @@ import inspect
 import threading
 import types
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Union, cast, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    TypeAliasType,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from urllib.parse import parse_qsl
 
 import msgspec
 
+from vertebra.extensions.litestar._compat import (
+    call_handler_accepts_v3_args,
+    clear_handler_dependency_context,
+    get_scope_state_cls,
+    is_empty_sentinel,
+    supports_v2_layer_resolution,
+)
 from vertebra.extensions.litestar._handlers import (
     handler_has_custom_response_metadata,
     handler_has_dependencies_or_dto,
@@ -34,8 +52,6 @@ from vertebra.extensions.litestar.offload import (
     get_handler_guards,
     get_handler_middleware,
     get_handler_opt,
-    is_empty_sentinel,
-    supports_v2_layer_resolution,
 )
 from vertebra.extensions.litestar.router import (
     RouterTable,
@@ -62,17 +78,17 @@ from vertebra.server.routing.direct import (
     resolve_relative_path,
     serialize_fastpath_special_result,
 )
-from vertebra.typing import Empty
+from vertebra.typing import Empty, MissingDependencyError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.module_loader import ensure_module, import_optional
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.utils.serializers import decode_json, encode_json_bytes, get_default_json_serializer
 from vertebra.utils.serializers.pydantic import (
     get_pydantic_serializer,
     get_pydantic_type_adapter,
     get_pydantic_validator,
     is_pydantic_schema_type,
 )
-from vertebra.utils.type_guards import is_coroutine_callable
+from vertebra.utils.type_guards import is_coroutine_callable, unwrap_type_alias
 
 if TYPE_CHECKING:
     from litestar.response.base import ASGIResponse as ASGIResponse
@@ -96,7 +112,6 @@ _UNRESOLVED: Any = object()
 _LITESTAR_TYPES_LOCK = threading.Lock()
 _CACHED_ASGI_RESPONSE: type[Any] | None = None
 _CACHED_SCOPE_STATE: type[Any] | None = None
-_CACHED_LITESTAR_EMPTY: Any = _UNRESOLVED
 _RESERVED_CONNECTION_KWARGS: frozenset[str] = frozenset(
     {"request", "socket", "scope", "state", "headers", "cookies", "query", "body"}
 )
@@ -219,6 +234,8 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
                     receive=receive,
                     body=body,
                     preseed_body=preseed_scope_body,
+                    send=send,
+                    compiled=compiled,
                 )
             except Exception as exc:
                 if is_debug_or_pdb_enabled(self._app):
@@ -286,7 +303,12 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
 
 def preseed_scope_body(scope: Any, body: bytes) -> Any:
     """Pre-populate Litestar ScopeState.body on scope so await request.body() never calls AsgiReceive."""
-    connection_state = _get_scope_state_cls().from_scope(scope)
+    scope_state_cls = _get_scope_state_cls()
+    if scope_state_cls is None:
+        if import_optional("litestar") is None:
+            raise MissingDependencyError("litestar")
+        return None
+    connection_state = scope_state_cls.from_scope(scope)
     connection_state.body = body
     return connection_state
 
@@ -310,7 +332,8 @@ async def dispatch_handler_direct(
     send: Any,
 ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
     """Execute a middleware-free Litestar v2 or v3 HTTPRouteHandler and return (status, headers, body)."""
-    preseed_scope_body(scope, body)
+    if preseed_scope_body(scope, body) is None:
+        return None
     request = compiled.request_class(scope=scope, receive=receive, send=send)
     scope["connection"] = request
     raw_method = scope.get("method", "GET")
@@ -369,10 +392,7 @@ async def _call_v3_handler(
             await handler.authorize_connection(request)
         return await handler._call_handler_function(request, seeds, None)
     finally:
-        state = scope.get("state")
-        scope_state = state.get("_ls_connection_state") if state is not None and hasattr(state, "get") else None
-        if scope_state is not None and hasattr(scope_state, "handler_dependency_context"):
-            scope_state.handler_dependency_context = _get_litestar_empty()
+        clear_handler_dependency_context(scope)
 
 
 async def _invoke_compiled_handler(
@@ -440,12 +460,19 @@ async def _invoke_compiled_handler(
                 }
             )
             await send({"type": "http.response.pathsend", "path": str(file_path)})
-    elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse") and (
-        hasattr(asgi_response, "_ping_interval")
-        or any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in asgi_response.encode_headers())
-        or type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
-    ):
-        await offload_sse_response(asgi_response, send)
+    elif resp_cls_name in ("ASGIStreamingSSEResponse", "ASGIStreamingResponse"):
+        raw_headers: list[tuple[bytes, bytes]] | None = None
+        is_sse_offload = hasattr(asgi_response, "_ping_interval") or (
+            type(getattr(asgi_response, "iterator", None)).__name__ == "_ServerSentEventIterator"
+        )
+        if not is_sse_offload:
+            sse_raw_headers: list[tuple[bytes, bytes]] = asgi_response.encode_headers()
+            raw_headers = sse_raw_headers
+            is_sse_offload = any(k.lower() == b"x-vertebra-sse-ping-interval" for k, _ in sse_raw_headers)
+        if is_sse_offload:
+            await offload_sse_response(asgi_response, send, raw_headers=raw_headers)
+        else:
+            await asgi_response(scope, receive, send)
     else:
         await asgi_response(scope, receive, send)
 
@@ -473,46 +500,17 @@ def _get_asgi_response_cls() -> type[Any]:
         return resolved
 
 
-def _get_scope_state_cls() -> type[Any]:
-    global _CACHED_SCOPE_STATE
-    cached = _CACHED_SCOPE_STATE
-    if cached is not None:
-        return cached
-    with _LITESTAR_TYPES_LOCK:
-        cached = _CACHED_SCOPE_STATE
-        if cached is not None:
-            return cached
-        state_mod = ensure_module("litestar.utils.scope.state", package="litestar")
-        resolved: type[Any] = state_mod.ScopeState
-        _CACHED_SCOPE_STATE = resolved
+def _get_scope_state_cls() -> type[Any] | None:
+    if _CACHED_SCOPE_STATE is not None:
+        return _CACHED_SCOPE_STATE
+    resolved = get_scope_state_cls()
+    if resolved is not None:
         globals()["ScopeState"] = resolved
-        return resolved
-
-
-def _get_litestar_empty() -> Any:
-    global _CACHED_LITESTAR_EMPTY
-    cached = _CACHED_LITESTAR_EMPTY
-    if cached is not _UNRESOLVED:
-        return cached
-    with _LITESTAR_TYPES_LOCK:
-        cached = _CACHED_LITESTAR_EMPTY
-        if cached is not _UNRESOLVED:
-            return cached
-        types_mod = ensure_module("litestar.types", package="litestar")
-        resolved: Any = types_mod.Empty
-        _CACHED_LITESTAR_EMPTY = resolved
-        return resolved
+    return resolved
 
 
 def _call_handler_accepts_v3_args(handler: Any) -> bool:
-    call_fn = getattr(handler, "_call_handler_function", None)
-    if not callable(call_fn):
-        return False
-    try:
-        params = inspect.signature(call_fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "handler_context" in params or len(params) >= 3
+    return call_handler_accepts_v3_args(handler)
 
 
 def _compile_routes_from_table(
@@ -711,7 +709,7 @@ def _classify_direct_signature_params(
                 return None
             continue
 
-        ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter")
+        ok, ann = _unwrap_direct_param_annotation(raw_ann, "QueryParameter", require_marker=is_v3)
         if not ok:
             return None
         converter = resolve_scalar_query_converter(ann)
@@ -755,8 +753,11 @@ def compile_direct_signature_plan(
 ) -> CompiledHandlerPlan | None:
     """Compile a zero-Request direct invocation plan when the route signature is eligible."""
     handler = compiled.route_handler
+    raw_plugin_configs = getattr(handler, "plugin_configs", None)
+    has_plugin_configs = not is_empty_sentinel(raw_plugin_configs) and bool(raw_plugin_configs)
     if (
         compiled.after_response is not None
+        or has_plugin_configs
         or handler_has_dependencies_or_dto(handler)
         or handler_has_custom_response_metadata(handler)
     ):
@@ -792,7 +793,7 @@ def compile_direct_signature_plan(
         ret_hint = substitute_controller_type_params(ret_hint, typevar_map)
     if contains_unresolved_typevar(ret_hint):
         return None
-    if getattr(ret_hint, "__name__", "") in _CUSTOM_RESPONSE_RETURN_NAMES:
+    if _is_custom_response_return_hint(ret_hint):
         return None
 
     is_v3 = compiled.is_litestar_v3 or getattr(handler, "_injection_setup", None) is not None
@@ -876,6 +877,8 @@ async def execute_direct_signature_plan(
     receive: Any,
     body: bytes | None,
     preseed_body: Callable[[Any, bytes], Any] | None = None,
+    send: Any = None,
+    compiled: CompiledRoute | None = None,
 ) -> tuple[int, Sequence[tuple[bytes, bytes]], bytes | memoryview] | None:
     """Execute a compiled direct signature plan and encode the response tuple."""
     kwargs: dict[str, Any] = {}
@@ -936,7 +939,7 @@ async def execute_direct_signature_plan(
         if inspect.isawaitable(out):
             out = await out
 
-    if out is None or plan.status_code == 204:
+    if out is None:
         return (plan.status_code, (), b"")
     out_type = type(out)
     if isinstance(plan, _LitestarCompiledHandlerPlan):
@@ -945,7 +948,7 @@ async def execute_direct_signature_plan(
     else:
         response_encoder = None
         plain_struct_type = None
-    if (
+    if plan.status_code != 204 and (
         out_type in _PLAIN_JSON_TYPES
         or out_type is plain_struct_type
         or (isinstance(out, msgspec.Struct) and not hasattr(out_type, "to_fastpath_tuple"))
@@ -961,14 +964,19 @@ async def execute_direct_signature_plan(
             s_code, s_headers, s_body = special
             return (s_code, ensure_content_length_header(list(s_headers), len(s_body)), b"")
         return special
-    if type(out).__module__.startswith("litestar.response"):
-        litestar_resp = serialize_litestar_response(out, default_status=plan.status_code)
-        if litestar_resp is None:
-            return None
-        if method == "HEAD":
-            r_code, r_headers, r_body = litestar_resp
-            return (r_code, ensure_content_length_header(r_headers, len(r_body)), b"")
-        return litestar_resp
+    if out_type.__module__.startswith("litestar.response"):
+        return await _handle_litestar_response_result(
+            out,
+            default_status=plan.status_code,
+            scope=scope,
+            method=method,
+            path_params=path_params,
+            receive=receive,
+            send=send,
+            compiled=compiled,
+        )
+    if plan.status_code == 204:
+        return (204, (), b"")
     if isinstance(out, bytes):
         out_headers = plan.raw_bytes_headers
         out_body = out
@@ -1000,6 +1008,105 @@ class _PydanticBodyDecoder:
 
     def __init__(self, validate_json: Callable[[Any], Any]) -> None:
         self.decode = validate_json
+
+
+async def _handle_litestar_response_result(
+    out: Any,
+    *,
+    default_status: int,
+    scope: Any,
+    method: str,
+    path_params: dict[str, Any],
+    receive: Any,
+    send: Any,
+    compiled: CompiledRoute | None,
+) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
+    """Serialize a Litestar response directly or emit it on ``send`` to prevent double handler execution."""
+    litestar_resp = serialize_litestar_response(out, default_status=default_status)
+    if litestar_resp is not None:
+        if method == "HEAD":
+            r_code, r_headers, r_body = litestar_resp
+            return (r_code, ensure_content_length_header(r_headers, len(r_body)), b"")
+        return litestar_resp
+    if not callable(send):
+        return None
+    app_obj = scope.get("litestar_app") or scope.get("app")
+    if app_obj is None and compiled is not None:
+        layers = getattr(compiled.route_handler, "ownership_layers", ()) or ()
+        if layers and type(layers[0]).__name__ == "Litestar":
+            app_obj = layers[0]
+    if app_obj is not None:
+        scope["app"] = app_obj
+        scope["litestar_app"] = app_obj
+    scope["path_params"] = path_params
+    if compiled is not None:
+        scope["route_handler"] = compiled.route_handler
+        scope["path_template"] = compiled.path_template
+    to_asgi = getattr(out, "to_asgi_response", None)
+    if callable(to_asgi):
+        req_cls = compiled.request_class if compiled is not None and compiled.request_class is not None else None
+        if req_cls is None:
+            conn_mod = import_optional("litestar.connection")
+            req_cls = getattr(conn_mod, "Request", None) if conn_mod is not None else None
+        request = req_cls(scope=scope, receive=receive, send=send) if req_cls is not None else scope
+        if req_cls is not None:
+            scope["connection"] = request
+        resp_kwargs: dict[str, Any] = {
+            "status_code": getattr(out, "status_code", None) or default_status,
+            "is_head_response": method == "HEAD",
+        }
+        try:
+            params: Mapping[str, inspect.Parameter] = inspect.signature(to_asgi).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "app" in params:
+            asgi_resp = to_asgi(app=None, request=request, **resp_kwargs)
+        else:
+            asgi_resp = to_asgi(request=request, **resp_kwargs)
+        asgi_call = cast("Callable[..., Any]", asgi_resp)
+        await asgi_call(scope, receive, send)
+        return None
+    if callable(out):
+        out_call = cast("Callable[..., Any]", out)
+        await out_call(scope, receive, send)
+        return None
+    return None
+
+
+def _is_custom_response_return_hint(annotation: Any, _seen: set[int] | None = None) -> bool:
+    """Return True when ``annotation`` names, wraps, unions, or subclasses a Litestar response type."""
+    if (
+        annotation is None
+        or annotation is Any
+        or annotation is inspect.Parameter.empty
+        or annotation is inspect.Signature.empty
+    ):
+        return False
+    seen = _seen if _seen is not None else set()
+    obj_id = id(annotation)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+    if isinstance(annotation, TypeAliasType):
+        unwrapped = unwrap_type_alias(annotation)
+        if unwrapped is not annotation:
+            return _is_custom_response_return_hint(unwrapped, seen)
+        return False
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(annotation)
+        return bool(args) and _is_custom_response_return_hint(args[0], seen)
+    if origin in (Union, types.UnionType):
+        return any(_is_custom_response_return_hint(arg, seen) for arg in get_args(annotation))
+    target = origin if origin is not None else annotation
+    if getattr(target, "__name__", "") in _CUSTOM_RESPONSE_RETURN_NAMES:
+        return True
+    if isinstance(target, type):
+        return any(
+            base.__name__ in _CUSTOM_RESPONSE_RETURN_NAMES and base.__module__.startswith("litestar.response")
+            for base in target.__mro__
+        )
+    return False
 
 
 def _resolve_plain_struct_return_type(ret_hint: Any) -> type[msgspec.Struct] | None:
@@ -1118,9 +1225,11 @@ def _build_body_decoder(body_type: Any) -> Any:
                 return _PydanticBodyDecoder(validate_json)
         return _PydanticBodyDecoder(get_pydantic_type_adapter(body_type).validate_json)
     try:
-        return msgspec.json.Decoder(body_type)
+        decode_fn = get_default_json_serializer().get_decoder(body_type)
     except (TypeError, ValueError):
         return None
+    owner = getattr(decode_fn, "__self__", None)
+    return owner if owner is not None and callable(getattr(owner, "decode", None)) else _PydanticBodyDecoder(decode_fn)
 
 
 def _unwrap_direct_param_annotation(
@@ -1179,6 +1288,12 @@ def __getattr__(name: str) -> Any:
     if name == "ASGIResponse":
         return _get_asgi_response_cls()
     if name == "ScopeState":
-        return _get_scope_state_cls()
+        resolved = _get_scope_state_cls()
+        if resolved is None:
+            if import_optional("litestar") is None:
+                raise MissingDependencyError("litestar")
+            msg = "ScopeState is unavailable for the installed Litestar version"
+            raise AttributeError(msg)
+        return resolved
     msg = f"module {__name__!r} has no attribute {name!r}"
     raise AttributeError(msg)
