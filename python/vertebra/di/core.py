@@ -19,7 +19,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Union, cast, get_args, get_origin
 
 import msgspec
 from msgspec.inspect import is_struct_type
@@ -950,9 +950,8 @@ def inspect_callable_bindings(
     return _bindings_from_signature(sig, hints, skip_receiver=False, bound_partial=bound_partial)
 
 
-_T = TypeVar("_T")
-NamedDependency = Annotated[_T, Dependency(kind=ProviderKind.NAMED)]
-TypeDependency = Annotated[_T, Dependency(kind=ProviderKind.TYPE)]
+type NamedDependency[T] = Annotated[T, Dependency(kind=ProviderKind.NAMED)]
+type TypeDependency[T] = Annotated[T, Dependency(kind=ProviderKind.TYPE)]
 
 _BUILTIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
     {

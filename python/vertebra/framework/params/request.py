@@ -272,106 +272,58 @@ class RequestParams:
 
         is_single = len(ordered_field_names) == 1
         field0 = ordered_field_names[0]
-        getter: Callable[[Any], tuple[Any, ...]] = operator.attrgetter(*ordered_field_names)
 
-        path_fields = tuple(
-            (wire_name, field_name) for wire_name, _, field_name, _ in self._path_decls if field_name is not None
+        populator_tuple = _compile_raw_populators(
+            self._path_decls,
+            self._query_multi_decls,
+            self._query_decls,
+            self._header_decls,
+            self._cookie_decls,
         )
-        query_multi_fields = tuple(
-            (wire_name, field_name, is_seq)
-            for wire_name, _, field_name, _, is_seq in self._query_multi_decls
-            if field_name is not None
-        )
-        query_fields = tuple(
-            (wire_name, field_name) for wire_name, _, field_name, _ in self._query_decls if field_name is not None
-        )
-        header_fields = tuple(
-            (wire_name, field_name, is_seq)
-            for wire_name, _, field_name, _, is_seq in self._header_decls
-            if field_name is not None
-        )
-        cookie_fields = tuple(
-            (wire_name, field_name) for wire_name, _, field_name, _ in self._cookie_decls if field_name is not None
-        )
-        use_direct_headers = len(header_fields) <= _DIRECT_HEADER_LOOKUP_LIMIT
         field_keys_by_name = self._field_keys_by_name
         dec_hook = self._dec_hook
         convert = msgspec.convert
         validation_error = msgspec.ValidationError
+
+        if is_single:
+
+            def _extract_positional_single(
+                request: "Request",
+                path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
+            ) -> tuple[Any, ...]:
+                raw: dict[str, Any] = {}
+                for populate in populator_tuple:
+                    populate(raw, request, path_map)
+                try:
+                    validated_obj = (
+                        convert(raw, type=validation_struct, strict=False)
+                        if dec_hook is None
+                        else convert(raw, type=validation_struct, strict=False, dec_hook=dec_hook)
+                    )
+                except validation_error as exc:
+                    raise _build_param_validation_error(exc, field_keys_by_name) from exc
+                return (getattr(validated_obj, field0),)
+
+            return _extract_positional_single
+
+        multi_getter: Callable[[Any], tuple[Any, ...]] = operator.attrgetter(*ordered_field_names)
 
         def _extract_positional(
             request: "Request",
             path_map: "Mapping[str, Any]" = _EMPTY_MAPPING,
         ) -> tuple[Any, ...]:
             raw: dict[str, Any] = {}
-
-            if path_fields:
-                resolved_path: Mapping[str, Any] = path_map or request.path_params
-                for wire_name, field_name in path_fields:
-                    val = resolved_path.get(wire_name, _MISSING)
-                    if val is not _MISSING:
-                        raw[field_name] = val
-
-            if query_multi_fields:
-                raw_query = request.query
-                if raw_query:
-                    query_multi = _parse_query_multi_dict(raw_query)
-                    for wire_name, field_name, is_seq in query_multi_fields:
-                        values = query_multi.get(wire_name)
-                        if values is not None:
-                            raw[field_name] = values if is_seq else values[-1]
-            elif query_fields:
-                raw_query = request.query
-                if raw_query:
-                    query_dict = _parse_query_dict(raw_query)
-                    for wire_name, field_name in query_fields:
-                        val = query_dict.get(wire_name, _MISSING)
-                        if val is not _MISSING:
-                            raw[field_name] = val
-
-            if header_fields:
-                headers = request.headers
-                if use_direct_headers:
-                    for wire_name, field_name, is_seq in header_fields:
-                        if is_seq:
-                            values = headers.get_all(wire_name)
-                            if values:
-                                raw[field_name] = values
-                        else:
-                            header_val = headers.get_last(wire_name)
-                            if header_val is not None:
-                                raw[field_name] = header_val
-                else:
-                    header_dict = headers.as_dict()
-                    for wire_name, field_name, is_seq in header_fields:
-                        if is_seq:
-                            values = headers.get_all(wire_name)
-                            if values:
-                                raw[field_name] = values
-                        else:
-                            val = header_dict.get(wire_name, _MISSING)
-                            if val is not _MISSING:
-                                raw[field_name] = val
-
-            if cookie_fields:
-                cookies = parse_cookies(request.headers.get_all("cookie"))
-                if cookies:
-                    for wire_name, field_name in cookie_fields:
-                        val = cookies.get(wire_name, _MISSING)
-                        if val is not _MISSING:
-                            raw[field_name] = val
-
+            for populate in populator_tuple:
+                populate(raw, request, path_map)
             try:
-                if dec_hook is None:
-                    validated_obj = convert(raw, type=validation_struct, strict=False)
-                else:
-                    validated_obj = convert(raw, type=validation_struct, strict=False, dec_hook=dec_hook)
+                validated_obj = (
+                    convert(raw, type=validation_struct, strict=False)
+                    if dec_hook is None
+                    else convert(raw, type=validation_struct, strict=False, dec_hook=dec_hook)
+                )
             except validation_error as exc:
                 raise _build_param_validation_error(exc, field_keys_by_name) from exc
-
-            if is_single:
-                return (getattr(validated_obj, field0),)
-            return getter(validated_obj)
+            return multi_getter(validated_obj)
 
         return _extract_positional
 
@@ -482,6 +434,138 @@ _MISSING: Final[object] = object()
 _RAW_BUFFER_TYPES: Final[frozenset[type[Any]]] = frozenset({bytes, bytearray, memoryview})
 _PLAIN_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset({str, int, float, bool})
 _SYNTHETIC_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z0-9_]+)(.*)$")
+
+
+def _make_path_populator(
+    path_fields: tuple[tuple[str, str], ...],
+) -> "Callable[[dict[str, Any], Request, Mapping[str, Any]], None]":
+    def _populate(raw: dict[str, Any], request: "Request", path_map: "Mapping[str, Any]") -> None:
+        resolved_path: Mapping[str, Any] = path_map or request.path_params
+        for wire_name, field_name in path_fields:
+            val = resolved_path.get(wire_name, _MISSING)
+            if val is not _MISSING:
+                raw[field_name] = val
+
+    return _populate
+
+
+def _make_query_multi_populator(
+    query_multi_fields: tuple[tuple[str, str, bool], ...],
+) -> "Callable[[dict[str, Any], Request, Mapping[str, Any]], None]":
+    def _populate(raw: dict[str, Any], request: "Request", _path_map: "Mapping[str, Any]") -> None:
+        raw_query = request.query
+        if raw_query:
+            query_multi = _parse_query_multi_dict(raw_query)
+            for wire_name, field_name, is_seq in query_multi_fields:
+                values = query_multi.get(wire_name)
+                if values is not None:
+                    raw[field_name] = values if is_seq else values[-1]
+
+    return _populate
+
+
+def _make_query_populator(
+    query_fields: tuple[tuple[str, str], ...],
+) -> "Callable[[dict[str, Any], Request, Mapping[str, Any]], None]":
+    def _populate(raw: dict[str, Any], request: "Request", _path_map: "Mapping[str, Any]") -> None:
+        raw_query = request.query
+        if raw_query:
+            query_dict = _parse_query_dict(raw_query)
+            for wire_name, field_name in query_fields:
+                val = query_dict.get(wire_name, _MISSING)
+                if val is not _MISSING:
+                    raw[field_name] = val
+
+    return _populate
+
+
+def _make_header_populator(
+    header_fields: tuple[tuple[str, str, bool], ...],
+) -> "Callable[[dict[str, Any], Request, Mapping[str, Any]], None]":
+    if len(header_fields) <= _DIRECT_HEADER_LOOKUP_LIMIT:
+
+        def _populate_direct(raw: dict[str, Any], request: "Request", _path_map: "Mapping[str, Any]") -> None:
+            headers = request.headers
+            for wire_name, field_name, is_seq in header_fields:
+                if is_seq:
+                    values = headers.get_all(wire_name)
+                    if values:
+                        raw[field_name] = values
+                else:
+                    header_val = headers.get_last(wire_name)
+                    if header_val is not None:
+                        raw[field_name] = header_val
+
+        return _populate_direct
+
+    def _populate_dict(raw: dict[str, Any], request: "Request", _path_map: "Mapping[str, Any]") -> None:
+        headers = request.headers
+        header_dict = headers.as_dict()
+        for wire_name, field_name, is_seq in header_fields:
+            if is_seq:
+                values = headers.get_all(wire_name)
+                if values:
+                    raw[field_name] = values
+            else:
+                val = header_dict.get(wire_name, _MISSING)
+                if val is not _MISSING:
+                    raw[field_name] = val
+
+    return _populate_dict
+
+
+def _make_cookie_populator(
+    cookie_fields: tuple[tuple[str, str], ...],
+) -> "Callable[[dict[str, Any], Request, Mapping[str, Any]], None]":
+    def _populate(raw: dict[str, Any], request: "Request", _path_map: "Mapping[str, Any]") -> None:
+        cookies = parse_cookies(request.headers.get_all("cookie"))
+        if cookies:
+            for wire_name, field_name in cookie_fields:
+                val = cookies.get(wire_name, _MISSING)
+                if val is not _MISSING:
+                    raw[field_name] = val
+
+    return _populate
+
+
+def _compile_raw_populators(
+    path_decls: tuple[_CompiledParamDecl, ...],
+    query_multi_decls: tuple[_CompiledMultiDecl, ...],
+    query_decls: tuple[_CompiledParamDecl, ...],
+    header_decls: tuple[_CompiledMultiDecl, ...],
+    cookie_decls: tuple[_CompiledParamDecl, ...],
+) -> "tuple[Callable[[dict[str, Any], Request, Mapping[str, Any]], None], ...]":
+    """Assemble only the active per-source raw-dict populator callables at compile time."""
+    populators: list[Callable[[dict[str, Any], Request, Mapping[str, Any]], None]] = []
+    path_fields = tuple((wire_name, field_name) for wire_name, _, field_name, _ in path_decls if field_name is not None)
+    if path_fields:
+        populators.append(_make_path_populator(path_fields))
+    query_multi_fields = tuple(
+        (wire_name, field_name, is_seq)
+        for wire_name, _, field_name, _, is_seq in query_multi_decls
+        if field_name is not None
+    )
+    if query_multi_fields:
+        populators.append(_make_query_multi_populator(query_multi_fields))
+    else:
+        query_fields = tuple(
+            (wire_name, field_name) for wire_name, _, field_name, _ in query_decls if field_name is not None
+        )
+        if query_fields:
+            populators.append(_make_query_populator(query_fields))
+    header_fields = tuple(
+        (wire_name, field_name, is_seq)
+        for wire_name, _, field_name, _, is_seq in header_decls
+        if field_name is not None
+    )
+    if header_fields:
+        populators.append(_make_header_populator(header_fields))
+    cookie_fields = tuple(
+        (wire_name, field_name) for wire_name, _, field_name, _ in cookie_decls if field_name is not None
+    )
+    if cookie_fields:
+        populators.append(_make_cookie_populator(cookie_fields))
+    return tuple(populators)
 
 
 def _compile_body_decoder(

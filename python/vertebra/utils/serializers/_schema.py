@@ -2,6 +2,7 @@
 
 import enum
 import os
+import sys
 import threading
 import uuid as _uuid_mod
 from collections.abc import Callable, Iterable
@@ -9,16 +10,11 @@ from decimal import Decimal
 from typing import Any, ClassVar, Final, Literal, cast
 
 import msgspec
-import msgspec.inspect
 
 from vertebra import typing as vertebra_typing
 from vertebra.typing import (
     PYDANTIC_INSTALLED,
     UUID_UTILS_INSTALLED,
-    BaseStruct,
-    CamelizedBaseStruct,
-    FrozenBaseStruct,
-    FrozenCamelizedStruct,
 )
 from vertebra.utils.module_loader import import_optional_attr
 from vertebra.utils.serializers._numpy import numpy_array_enc_hook
@@ -29,12 +25,8 @@ from vertebra.utils.type_guards import (
 )
 
 __all__ = (
-    "BaseStruct",
-    "CamelizedBaseStruct",
     "DecimalFormat",
     "EncoderOrder",
-    "FrozenBaseStruct",
-    "FrozenCamelizedStruct",
     "JsonUuidFormat",
     "MsgPackUuidFormat",
     "get_thread_json_encoder",
@@ -158,6 +150,8 @@ def is_uuid_instance(value: Any) -> bool:
     """Return True when value is an instance of stdlib UUID or uuid_utils.UUID."""
     if isinstance(value, _uuid_mod.UUID):
         return True
+    if sys.modules.get("uuid_utils") is None:
+        return False
     uuid_type = resolve_uuid_utils_type()
     return uuid_type is not None and isinstance(value, uuid_type)
 
@@ -175,9 +169,9 @@ def normalize_fallback_value(value: Any, *, format_name: str) -> Any:
         return dataclass_to_dict(value)
     if is_attrs_instance(value):
         return vertebra_typing.attrs_asdict(value, recurse=True)
-    if msgspec.inspect.is_struct(value):
+    if isinstance(value, msgspec.Struct):
         return _dump_msgspec_fields(value)
-    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
+    if sys.modules.get("pydantic") is not None and PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
         return value.model_dump(mode="json")
     numpy_value = numpy_array_enc_hook(value)
     if numpy_value is not value:

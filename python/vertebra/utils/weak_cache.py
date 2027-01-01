@@ -4,15 +4,13 @@ import threading
 import types
 import weakref
 from collections.abc import Callable
-from typing import Any, Final, cast
+from typing import Any, Final
 
 __all__ = (
     "CopyOnWriteBoundedCache",
     "WeakIdentityCache",
     "callable_cache_target",
 )
-
-_MISSING: Final[object] = object()
 
 
 class CopyOnWriteBoundedCache[KeyT, ValueT]:
@@ -70,19 +68,18 @@ class CopyOnWriteBoundedCache[KeyT, ValueT]:
     def get_or_compute(self, key: KeyT, factory: Callable[[], ValueT]) -> ValueT:
         """Return the cached value for ``key`` or compute it outside the lock and store it."""
         try:
-            cached = self._entries.get(key, _MISSING)
+            return self._entries[key]
+        except KeyError:
+            pass
         except TypeError:
             return factory()
-        if cached is not _MISSING:
-            return cast("ValueT", cached)
         value = factory()
         if self._maxsize <= 0:
             return value
         with self._lock:
             current = self._entries
-            existing = current.get(key, _MISSING)
-            if existing is not _MISSING:
-                return cast("ValueT", existing)
+            if key in current:
+                return current[key]
             updated = dict(current)
             while len(updated) >= self._maxsize:
                 del updated[next(iter(updated))]

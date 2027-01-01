@@ -442,8 +442,8 @@ def _normalize_json_bytes_value(value: Any) -> Any:
     ):
         return msgspec.Raw(pydantic_ser.to_json(value))
     if (
-        PYDANTIC_INSTALLED
-        and hasattr(value_type, "__get_pydantic_core_schema__")
+        hasattr(value_type, "__get_pydantic_core_schema__")
+        and PYDANTIC_INSTALLED
         and not isinstance(value, (datetime.datetime, datetime.date, os.PathLike, decimal.Decimal, enum.Enum))
         and not is_uuid_instance(value)
     ):
@@ -454,13 +454,13 @@ def _normalize_json_bytes_value(value: Any) -> Any:
 def _normalize_supported_value(value: Any) -> Any:
     """Convert supported non-native values into JSON-compatible objects."""
     value_type = type(value)
-    if value_type is datetime.datetime or isinstance(value, datetime.datetime):
+    if isinstance(value, datetime.datetime):
         return convert_datetime_to_gmt_iso(value)
-    if value_type is datetime.date or isinstance(value, datetime.date):
+    if isinstance(value, datetime.date):
         return convert_date_to_iso(value)
     try:
         return normalize_fallback_value(value, format_name="JSON")
     except TypeError:
-        if PYDANTIC_INSTALLED and hasattr(value_type, "__get_pydantic_core_schema__"):
+        if hasattr(value_type, "__get_pydantic_core_schema__") and PYDANTIC_INSTALLED:
             return get_pydantic_type_adapter(value_type).dump_python(value, mode="json")
         raise

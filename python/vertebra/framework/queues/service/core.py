@@ -105,16 +105,22 @@ class QueueService:
         "_active_identities",
         "_app_di_context",
         "_backend",
+        "_cancel_task_backend",
         "_config",
         "_di_lock",
         "_di_registry",
         "_event_log",
         "_forever_identities",
+        "_get_stats_backend",
+        "_get_task_backend",
         "_identity_lock",
+        "_list_tasks_backend",
         "_max_results_cache",
         "_min_task_interval_seconds",
         "_owned_app_di_contexts",
+        "_purge_backend",
         "_results_cache",
+        "_retry_task_backend",
         "_running_contexts",
         "_running_tasks",
         "_scheduler",
@@ -140,6 +146,24 @@ class QueueService:
         self._tasks: dict[str, TaskDef] = {}
         self._min_task_interval_seconds: float | None = None
         self._backend: QueueBackend = backend or self._build_backend(self._config)
+        self._get_task_backend: QueueGetTaskCapable | None = (
+            self._backend if isinstance(self._backend, QueueGetTaskCapable) else None
+        )
+        self._list_tasks_backend: QueueListTasksCapable | None = (
+            self._backend if isinstance(self._backend, QueueListTasksCapable) else None
+        )
+        self._get_stats_backend: QueueStatisticsCapable | None = (
+            self._backend if isinstance(self._backend, QueueStatisticsCapable) else None
+        )
+        self._cancel_task_backend: QueueCancelTaskCapable | None = (
+            self._backend if isinstance(self._backend, QueueCancelTaskCapable) else None
+        )
+        self._retry_task_backend: QueueRetryTaskCapable | None = (
+            self._backend if isinstance(self._backend, QueueRetryTaskCapable) else None
+        )
+        self._purge_backend: QueuePurgeCapable | None = (
+            self._backend if isinstance(self._backend, QueuePurgeCapable) else None
+        )
         self._di_registry: DIRegistry | None = di_registry
         self._app_di_context: DIContext | None = app_di_context
         self._di_lock: threading.Lock = threading.Lock()
@@ -385,8 +409,8 @@ class QueueService:
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
         """Retrieve a ``TaskRecord`` snapshot for ``task_id`` from the backend or local result cache."""
-        if isinstance(self._backend, QueueGetTaskCapable):
-            raw = await self._backend.get_task(task_id)
+        if self._get_task_backend is not None:
+            raw = await self._get_task_backend.get_task(task_id)
             if raw is not None:
                 return coerce_task_record(raw)
         cached = self._get_cached_result(task_id)
@@ -429,8 +453,8 @@ class QueueService:
         offset: int = 0,
     ) -> TaskListPage:
         """List tasks with optional filtering and pagination."""
-        if isinstance(self._backend, QueueListTasksCapable):
-            raw_res = await self._backend.list_tasks(
+        if self._list_tasks_backend is not None:
+            raw_res = await self._list_tasks_backend.list_tasks(
                 status=status,
                 queue=queue,
                 lane=lane,
@@ -448,8 +472,8 @@ class QueueService:
 
     async def get_statistics(self, *, queue: str | None = None) -> QueueStatistics:
         """Return aggregated status and dead-letter queue statistics."""
-        if isinstance(self._backend, QueueStatisticsCapable):
-            raw = await self._backend.get_statistics(queue=queue)
+        if self._get_stats_backend is not None:
+            raw = await self._get_stats_backend.get_statistics(queue=queue)
             if isinstance(raw, QueueStatistics):
                 return raw
             if isinstance(raw, Mapping):
@@ -479,11 +503,11 @@ class QueueService:
     async def cancel_task(self, task_id: str, *, include_running: bool = False) -> bool:
         """Cancel a queued task and optionally signal/cancel a locally running task."""
         reason = "Cancelled via QueueService.cancel_task"
-        backend = self._backend
-        is_cancel_capable = isinstance(backend, QueueCancelTaskCapable)
+        cancel_backend = self._cancel_task_backend
+        is_cancel_capable = cancel_backend is not None
         backend_cancelled = False
-        if isinstance(backend, QueueCancelTaskCapable):
-            backend_cancelled = bool(await backend.cancel_task(task_id, include_running=include_running))
+        if cancel_backend is not None:
+            backend_cancelled = bool(await cancel_backend.cancel_task(task_id, include_running=include_running))
         ctx: Any = None
         running_task: Any = None
         if include_running:
@@ -532,8 +556,8 @@ class QueueService:
 
     async def retry_task(self, task_id: str) -> TaskEnvelope | None:
         """Retry a dead-lettered, failed, cancelled, or expired task."""
-        if isinstance(self._backend, QueueRetryTaskCapable):
-            replayed = await self._backend.retry_task(task_id)
+        if self._retry_task_backend is not None:
+            replayed = await self._retry_task_backend.retry_task(task_id)
         else:
             replayed = await self._backend.replay_dlq(task_id)
         if replayed is not None:
@@ -584,8 +608,8 @@ class QueueService:
             for tid, rec in list(self._results_cache.items()):
                 if rec.status in TERMINAL_STATUSES and rec.completed_at <= cutoff:
                     self._results_cache.pop(tid, None)
-        if isinstance(self._backend, QueuePurgeCapable):
-            return int(await self._backend.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))
+        if self._purge_backend is not None:
+            return int(await self._purge_backend.purge_terminal(older_than_seconds=older_than_seconds, limit=limit))
         return 0
 
     async def list_events(

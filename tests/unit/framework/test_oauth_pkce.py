@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import jwt
@@ -1508,3 +1508,53 @@ def test_apple_jwks_verifier_eviction_closes_idle_and_defers_in_use(monkeypatch:
         oauth_mod._APPLE_JWKS_VERIFIERS.clear()
         oauth_mod._APPLE_JWKS_IN_USE.clear()
         oauth_mod._APPLE_JWKS_EVICTED.clear()
+
+
+async def test_oauth_client_jwks_verifier_cache_bounds_fifo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OAuthClient._get_jwks_verifier bounds per-loop verifier cache size with FIFO eviction."""
+    created: list[Any] = []
+
+    class _FakeVerifier:
+        def __init__(self, config: Any, *, async_client: Any = None) -> None:
+            self.config = config
+            self.async_client = async_client
+            created.append(self)
+
+    monkeypatch.setattr(oauth_mod, "JWKSVerifier", _FakeVerifier)
+    monkeypatch.setattr(oauth_mod, "_APPLE_JWKS_CACHE_MAX", 2)
+
+    client = oauth_mod.OAuthClient(
+        {},
+        oauth_mod.MemoryOAuthTransactionStore(),
+        lambda _identity, _ctx: _async_noop(),
+        client=cast("Any", object()),
+    )
+
+    await client._get_jwks_verifier(
+        issuer="https://idp-1.example",
+        audiences=("aud-1",),
+        jwks_uri="https://idp-1.example/jwks",
+        algorithms=("RS256",),
+    )
+    await client._get_jwks_verifier(
+        issuer="https://idp-2.example",
+        audiences=("aud-2",),
+        jwks_uri="https://idp-2.example/jwks",
+        algorithms=("RS256",),
+    )
+    await client._get_jwks_verifier(
+        issuer="https://idp-3.example",
+        audiences=("aud-3",),
+        jwks_uri="https://idp-3.example/jwks",
+        algorithms=("RS256",),
+    )
+
+    loop_state = await client._loops.get()
+    assert len(loop_state.verifiers) <= 2
+    issuers = [key[0] for key in loop_state.verifiers]
+    assert issuers == ["https://idp-2.example", "https://idp-3.example"]
+    assert len(created) == 3
+
+
+async def _async_noop() -> None:
+    return None

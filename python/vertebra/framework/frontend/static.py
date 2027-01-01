@@ -21,7 +21,8 @@ from vertebra.framework.frontend.assets import (
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.routing.negotiation import rank_accepted_encodings
 from vertebra.framework.routing.router import Route
-from vertebra.server.offload import StaticMountOffloadSpec, register_middleware_stream_response
+from vertebra.server.offload import PENDING_STREAM, StaticMountOffloadSpec, register_middleware_stream_response
+from vertebra.utils.concurrency import run_sync
 from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
@@ -601,7 +602,23 @@ def _format_etag(file_size: int, mtime_secs: int, content_encoding: str | None) 
     return f'W/"{file_size:x}-{mtime_secs:x}"'
 
 
-def _build_file_response(
+def _finalize_stream_response(
+    result: "Response | tuple[int, list[tuple[str, str]], Iterator[bytes]]",
+    request_id: int,
+) -> Response:
+    """Register a deferred file stream on the event loop or return an already-built ``Response``."""
+    if isinstance(result, Response):
+        return result
+    status_code, headers, stream = result
+    try:
+        return register_middleware_stream_response(status_code, headers, stream, request_id)
+    except BaseException:
+        if isinstance(stream, _FileRangeStream):
+            stream.close()
+        raise
+
+
+def _prepare_file_response(
     request: Request,
     logical_path: Path,
     real_path: Path,
@@ -612,8 +629,9 @@ def _build_file_response(
     allow_immutable: bool = True,
     cache_small_body: bool = False,
     vary_accept: bool = False,
-) -> Response:
-    """Build a 200, 206, 304, or 416 HTTP response for a resolved static asset.
+    defer_stream: bool = False,
+) -> "Response | tuple[int, list[tuple[str, str]], Iterator[bytes]]":
+    """Perform blocking stat/open/seek/cache work and either return a ``Response`` or a deferred stream tuple.
 
     Raises:
         NotFoundException: The asset disappears before it can be stat-ed or read.
@@ -738,10 +756,13 @@ def _build_file_response(
         stream = _stream_file_range(served_path, range_start, stream_length)
     except OSError as exc:
         raise NotFoundException from exc
+    header_list = list(header_map.items())
+    if defer_stream:
+        return status_code, header_list, stream
     try:
         return register_middleware_stream_response(
             status_code,
-            list(header_map.items()),
+            header_list,
             stream,
             request.request_id,
         )
@@ -776,7 +797,8 @@ def _serve_disk_spa_index(
     request: Request,
     directories: tuple[Path, ...],
     config: "SPAConfig",
-) -> Response | None:
+    defer_stream: bool = False,
+) -> "Response | tuple[int, list[tuple[str, str]], Iterator[bytes]] | None":
     """Resolve and serve the configured disk SPA index file using the non-nonce shell cache."""
     try:
         index_resolved = _resolve_safe_file(
@@ -791,7 +813,7 @@ def _serve_disk_spa_index(
     if index_resolved is None:
         return None
     logical_path, real_path, resolved_rel, canonical_root = index_resolved
-    return _build_file_response(
+    return _prepare_file_response(
         request,
         logical_path,
         real_path,
@@ -801,6 +823,7 @@ def _serve_disk_spa_index(
         allow_immutable=False,
         cache_small_body=True,
         vary_accept=True,
+        defer_stream=defer_stream,
     )
 
 
@@ -837,6 +860,18 @@ class _StaticFilesMiddleware:
             return await call_next(request)
         normalized_rel, _ = matched
 
+        defer_stream = PENDING_STREAM.get() is not None
+        prepared = await run_sync(self._resolve_and_prepare, request, normalized_rel, defer_stream)
+        if prepared is None:
+            return await call_next(request)
+        return _finalize_stream_response(prepared, request.request_id)
+
+    def _resolve_and_prepare(
+        self,
+        request: Request,
+        normalized_rel: str,
+        defer_stream: bool,
+    ) -> "Response | tuple[int, list[tuple[str, str]], Iterator[bytes]] | None":
         try:
             resolved = _resolve_safe_file(
                 self._directories,
@@ -859,16 +894,17 @@ class _StaticFilesMiddleware:
             raise NotFoundException from exc
 
         if resolved is None:
-            return await call_next(request)
+            return None
 
         logical_path, real_path, resolved_rel, canonical_root = resolved
-        return _build_file_response(
+        return _prepare_file_response(
             request,
             logical_path,
             real_path,
             resolved_rel,
             config=self._config,
             canonical_root=canonical_root,
+            defer_stream=defer_stream,
         )
 
 
@@ -1076,31 +1112,11 @@ class _SPAMiddleware:
             return await call_next(request)
         cleaned, canonical_path = matched
 
-        try:
-            if cleaned and not (self._manifest is not None and cleaned == self._config.index_file):
-                resolved = _resolve_safe_file(
-                    self._directories,
-                    cleaned,
-                    follow_symlinks=self._config.follow_symlinks,
-                    allow_dotfiles=self._config.allow_dotfiles,
-                    pre_resolved=True,
-                    pre_validated=True,
-                )
-            else:
-                resolved = None
-        except _BlockedStaticPath as exc:
-            raise NotFoundException from exc
-
-        if resolved is not None:
-            logical_path, real_path, resolved_rel, canonical_root = resolved
-            return _build_file_response(
-                request,
-                logical_path,
-                real_path,
-                resolved_rel,
-                config=self._config,
-                canonical_root=canonical_root,
-            )
+        defer_stream = PENDING_STREAM.get() is not None
+        if cleaned and not (self._manifest is not None and cleaned == self._config.index_file):
+            prepared = await run_sync(self._resolve_and_prepare, request, cleaned, defer_stream)
+            if prepared is not None:
+                return _finalize_stream_response(prepared, request.request_id)
 
         response = await call_next(request)
         if not self._offloads_html:
@@ -1114,8 +1130,46 @@ class _SPAMiddleware:
         ):
             return response
 
-        index_response = _serve_disk_spa_index(request, self._directories, self._config)
-        return index_response if index_response is not None else response
+        index_prepared = await run_sync(
+            _serve_disk_spa_index,
+            request,
+            self._directories,
+            self._config,
+            defer_stream,
+        )
+        if index_prepared is None:
+            return response
+        return _finalize_stream_response(index_prepared, request.request_id)
+
+    def _resolve_and_prepare(
+        self,
+        request: Request,
+        cleaned: str,
+        defer_stream: bool,
+    ) -> "Response | tuple[int, list[tuple[str, str]], Iterator[bytes]] | None":
+        try:
+            resolved = _resolve_safe_file(
+                self._directories,
+                cleaned,
+                follow_symlinks=self._config.follow_symlinks,
+                allow_dotfiles=self._config.allow_dotfiles,
+                pre_resolved=True,
+                pre_validated=True,
+            )
+        except _BlockedStaticPath as exc:
+            raise NotFoundException from exc
+        if resolved is None:
+            return None
+        logical_path, real_path, resolved_rel, canonical_root = resolved
+        return _prepare_file_response(
+            request,
+            logical_path,
+            real_path,
+            resolved_rel,
+            config=self._config,
+            canonical_root=canonical_root,
+            defer_stream=defer_stream,
+        )
 
     def _matches_registered_mount(self, request: Request, req_path: str, canonical_path: str) -> bool:
         """Return True when ``req_path`` or ``canonical_path`` falls under any registered app mount."""
@@ -1308,4 +1362,4 @@ class SPAPlugin(InitPlugin):
         index_response = _serve_disk_spa_index(request, self._canonical_dirs, self._config)
         if index_response is None:
             raise NotFoundException
-        return index_response
+        return _finalize_stream_response(index_response, request.request_id)

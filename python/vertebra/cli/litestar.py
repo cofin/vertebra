@@ -32,6 +32,16 @@ if TYPE_CHECKING:
 __all__ = ("build_litestar_run_command",)
 
 
+def _apply_litestar_debug_pdb_env(*, debug: bool, pdb: bool) -> None:
+    """Export Litestar debug and PDB environment flags when enabled."""
+    if debug:
+        os.environ["LITESTAR_DEBUG"] = "1"
+        os.environ["LITESTAR_FORCE_DEBUG"] = "1"
+    if pdb:
+        os.environ["LITESTAR_PDB"] = "1"
+        os.environ["LITESTAR_FORCE_PDB"] = "1"
+
+
 def _warn_if_readonly_debug_disabled(app: object) -> None:
     """Warn when a pre-created Litestar app exposes a read-only ``debug`` property stuck at ``False``."""
     if app is None or getattr(app, "debug", None) is not False:
@@ -197,12 +207,7 @@ def build_litestar_run_command(
         )
         _saved_env = {key: os.environ.get(key) for key in _env_keys}
         try:
-            if debug:
-                os.environ["LITESTAR_DEBUG"] = "1"
-                os.environ["LITESTAR_FORCE_DEBUG"] = "1"
-            if pdb:
-                os.environ["LITESTAR_PDB"] = "1"
-                os.environ["LITESTAR_FORCE_PDB"] = "1"
+            _apply_litestar_debug_pdb_env(debug=debug, pdb=pdb)
 
             raw_env = active_ctx.obj if active_ctx is not None else None
             if callable(raw_env):
@@ -220,12 +225,7 @@ def build_litestar_run_command(
 
             env_debug = bool(getattr(raw_env, "debug", False))
             env_pdb = bool(getattr(raw_env, "pdb", False))
-            if env_debug:
-                os.environ["LITESTAR_DEBUG"] = "1"
-                os.environ["LITESTAR_FORCE_DEBUG"] = "1"
-            if env_pdb:
-                os.environ["LITESTAR_PDB"] = "1"
-                os.environ["LITESTAR_FORCE_PDB"] = "1"
+            _apply_litestar_debug_pdb_env(debug=env_debug, pdb=env_pdb)
             if debug or env_debug:
                 _warn_if_readonly_debug_disabled(app)
 

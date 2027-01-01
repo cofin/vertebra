@@ -4,6 +4,8 @@ import decimal
 import enum
 import functools
 import gc
+import subprocess
+import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -1540,3 +1542,85 @@ def test_json_serializer_isolates_thread_local_default_encoders() -> None:
         b'{"path":"p:/tmp/item-0"}',
         b'{"path":"p:/tmp/item-1"}',
     ]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param(
+            """
+import datetime
+import decimal
+import sys
+
+from vertebra.utils.serializers import encode_json_bytes, to_json_builtins
+from vertebra.utils.type_guards import is_attrs_instance, is_pydantic_model, is_schema
+
+assert is_pydantic_model(42) is False
+assert is_attrs_instance(42) is False
+assert is_schema("x") is False
+payload = {"d": decimal.Decimal("1"), "t": datetime.datetime.now(datetime.UTC)}
+assert b'"d":"1"' in encode_json_bytes(payload)
+assert to_json_builtins(payload)["d"] == "1"
+
+forbidden = ("pydantic", "numpy", "attrs", "uuid_utils")
+loaded = [name for name in forbidden if name in sys.modules]
+assert not loaded, f"Unexpectedly loaded: {loaded}"
+
+import attrs
+import pydantic
+
+class RealModel(pydantic.BaseModel):
+    x: int
+
+@attrs.define
+class RealAttrs:
+    y: int
+
+m = RealModel(x=1)
+a = RealAttrs(y=2)
+assert is_pydantic_model(m) is True
+assert is_attrs_instance(a) is True
+assert is_schema(m) is True
+assert is_schema(a) is True
+assert encode_json_bytes(m) == b'{"x":1}'
+assert encode_json_bytes(a) == b'{"y":2}'
+""",
+            id="guards-and-json-keep-optionals-unloaded",
+        ),
+        pytest.param(
+            """
+import sys
+
+import vertebra.framework.routing.router
+assert "vertebra.framework.routing.procedures" not in sys.modules
+assert "vertebra.framework.routing.websocket" not in sys.modules
+
+import vertebra.wasm
+import vertebra.framework.frontend.inertia
+from vertebra import Vertebra, get
+
+assert Vertebra is not None
+assert callable(get)
+forbidden = (
+    "wasmtime",
+    "vertebra.build._native",
+    "vertebra.framework.routing.websocket",
+)
+loaded = [name for name in forbidden if name in sys.modules]
+assert not loaded, f"Unexpectedly loaded: {loaded}"
+""",
+            id="lazy-wasm-inertia-and-router-imports",
+        ),
+    ],
+)
+def test_cold_subprocess_optional_and_lazy_imports(script: str) -> None:
+    """Verify guards, JSON encoding, wasm, inertia, and core router leave optional modules unloaded."""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

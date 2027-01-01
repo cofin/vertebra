@@ -8,11 +8,11 @@ import itertools
 import logging
 import signal
 import time
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
+from vertebra.framework._app_introspection import get_state_attr
 from vertebra.framework.queues.base import (
     QUEUE_SERVICE_STATE_KEY,
     JobCancelledError,
@@ -527,17 +527,7 @@ class WorkerRunner:
         if isinstance(target, queue_service_cls):
             return target
 
-        state = getattr(target, "state", None)
-        candidate: Any = None
-        if isinstance(state, Mapping):
-            candidate = state.get(QUEUE_SERVICE_STATE_KEY)
-        elif state is not None:
-            get_fn = getattr(state, "get", None)
-            if callable(get_fn):
-                with contextlib.suppress(Exception):
-                    candidate = get_fn(QUEUE_SERVICE_STATE_KEY)
-            if candidate is None:
-                candidate = getattr(state, QUEUE_SERVICE_STATE_KEY, None)
+        candidate = get_state_attr(target, QUEUE_SERVICE_STATE_KEY, unwrap_app=True)
 
         if candidate is not None:
             if not isinstance(candidate, queue_service_cls):
@@ -746,9 +736,11 @@ class WorkerRunner:
         if self._last_scheduler_tick_at > 0.0 and (now - self._last_scheduler_tick_at) < interval:
             return 0
         self._last_scheduler_tick_at = now
-        with contextlib.suppress(Exception):
+        try:
             return int(await self._scheduler.tick())
-        return 0
+        except Exception:
+            log.exception("WorkerRunner scheduler tick failed")
+            return 0
 
     def _resolve_heartbeat_target(
         self,

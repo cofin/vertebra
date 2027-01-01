@@ -10,9 +10,15 @@ from urllib.parse import unquote
 import msgspec
 
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
-from vertebra.storage.config import AzureConfig, GCSConfig, OCIConfig, R2Config, S3Config, StorageConfig
-from vertebra.typing import MissingDependencyError
-from vertebra.utils.module_loader import import_optional
+from vertebra.storage.config import (
+    AzureConfig,
+    GCSConfig,
+    OCIConfig,
+    R2Config,
+    S3Config,
+    StorageConfig,
+    ensure_native_module,
+)
 
 if TYPE_CHECKING:
     from vertebra.storage._common import BaseObjectStore
@@ -108,16 +114,6 @@ class SigningConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
 
 
 _OCI_PAR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(https?://[^/]+)/p/([^/]+)/n/([^/]+)/b/([^/]+)/o/?$")
-
-
-def ensure_native_module() -> Any:
-    """Import and return the native `vertebra.storage._native` extension or raise MissingDependencyError."""
-    native_mod = import_optional("vertebra.storage._native")
-    if native_mod is None:
-        raise MissingDependencyError(
-            "vertebra.storage._native", install_package="vertebra-core[storage]", extra="storage"
-        )
-    return native_mod
 
 
 def derive_signing_from_config(config: StorageConfig) -> SigningConfig | None:

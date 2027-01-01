@@ -3,12 +3,12 @@
 import dataclasses
 import hashlib
 import math
+import sys
 from collections.abc import Mapping
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
-import msgspec.inspect
 
 from vertebra import typing as vertebra_typing
 from vertebra.framework.queues.base import TaskIdentityError, TaskIdentityTooLargeError
@@ -54,7 +54,7 @@ def _normalize_identity_value(value: Any) -> Any:
             return set(normalized_items)
         except TypeError:
             return sorted(normalized_items, key=encode_json_sorted)
-    if msgspec.inspect.is_struct(value):
+    if isinstance(value, msgspec.Struct):
         return {
             field_name: _normalize_identity_value(field_value)
             for field_name in value.__struct_fields__
@@ -69,7 +69,7 @@ def _normalize_identity_value(value: Any) -> Any:
         }
     if is_attrs_instance(value):
         return _normalize_identity_value(vertebra_typing.attrs_asdict(value, recurse=False))
-    if PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
+    if sys.modules.get("pydantic") is not None and PYDANTIC_INSTALLED and isinstance(value, vertebra_typing.BaseModel):
         return _normalize_identity_value(value.model_dump())
     return value
 

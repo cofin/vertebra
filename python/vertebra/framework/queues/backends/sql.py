@@ -182,6 +182,8 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
 
     __slots__ = (
         "_auto_create_schema",
+        "_caps_store",
+        "_caps_sync_store",
         "_claim_id",
         "_config",
         "_owns_store",
@@ -190,8 +192,16 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
         "_schema_ready",
         "_schema_sync_lock",
         "_store",
+        "_store_has_ensure_schema",
+        "_store_has_has_identity",
+        "_store_has_list_dlq",
+        "_store_has_pop_dead_letter",
+        "_store_has_release",
+        "_store_has_renew_lease",
+        "_store_has_replay_dlq",
         "_sync_store",
         "_sync_store_factory",
+        "_sync_store_has_ensure_schema",
         "_sync_store_lock",
     )
 
@@ -238,9 +248,10 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     async def ensure_schema(self) -> None:
         """Ensure backing queue tables and indexes exist."""
         store = self._require_store()
+        self._ensure_store_caps(store)
         async with self._schema_async_locks.get():
-            if isinstance(store, _EnsureSchemaCapable):
-                await maybe_await(store.ensure_schema())
+            if self._store_has_ensure_schema:
+                await maybe_await(cast("_EnsureSchemaCapable", store).ensure_schema())
             self._schema_ready = True
 
     def enqueue_sync(self, envelope: TaskEnvelope) -> TaskEnvelope:
@@ -348,7 +359,7 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     async def release(self, envelope: TaskEnvelope, *, delay_seconds: float | None = None) -> bool:
         """Return a claimed task to ready status without incrementing attempt."""
         store: Any = await self._ensure_ready()
-        if isinstance(store, AsyncQueueReleaseCapable):
+        if self._store_has_release:
             return bool(
                 await store.release(
                     envelope.task_id,
@@ -416,7 +427,7 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     async def list_dlq(self, *, limit: int = 100) -> list[DeadLetterEntry]:
         """Fetch dead-letter entries from the backing native queue store."""
         store: Any = await self._ensure_ready()
-        if isinstance(store, _ListDlqCapable):
+        if self._store_has_list_dlq:
             rows: Sequence[Any] = await maybe_await(store.list_dlq(limit=limit))
             entries: list[DeadLetterEntry] = []
             for row in rows:
@@ -454,13 +465,16 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     async def replay_dlq(self, dlq_id: str) -> TaskEnvelope | None:
         """Replay a dead-letter task by re-enqueuing it with reset attempt count."""
         store: Any = await self._ensure_ready()
-        if isinstance(store, _ReplayDlqCapable):
+        if self._store_has_replay_dlq:
             payload = await maybe_await(store.replay_dlq(dlq_id))
             if payload is None:
                 return None
             env = decode_envelope_bytes(payload)
             return msgspec.structs.replace(env, attempt=1, scheduled_at=None, receipt_handle=None)
-        entry = await pop_dead_letter_entry(store, dlq_id)
+        if self._store_has_pop_dead_letter:
+            entry = cast("QueueEntry | None", await maybe_await(store.pop_dead_letter(dlq_id)))
+        else:
+            entry = await store.get_entry(dlq_id)
         if entry is None:
             return None
         env = decode_entry_envelope(entry, attempt_override=1)
@@ -489,7 +503,7 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     ) -> CronLease | None:
         """Renew lease matching active owner."""
         store: Any = await self._ensure_ready()
-        if isinstance(store, _RenewLeaseCapable):
+        if self._store_has_renew_lease:
             if bool(await maybe_await(store.renew_lease(lease_key, owner_id=owner_id, ttl_seconds=ttl_seconds))):
                 return CronLease(
                     lease_key=lease_key,
@@ -703,7 +717,7 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
     async def has_identity(self, key: str) -> bool:
         """Return whether a reservation is active in the backing store."""
         store: Any = await self._ensure_ready()
-        if isinstance(store, _HasIdentityCapable):
+        if self._store_has_has_identity:
             return bool(await maybe_await(store.has_identity(key)))
         return await store.get_reservation(key) is not None
 
@@ -752,6 +766,34 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
         self._schema_ready = not self._auto_create_schema
         self._schema_sync_lock = threading.Lock()
         self._schema_async_locks = SyncLoopShardedResource(asyncio.Lock)
+        self._caps_store: Any = None
+        self._caps_sync_store: Any = None
+        self._store_has_ensure_schema = False
+        self._store_has_list_dlq = False
+        self._store_has_replay_dlq = False
+        self._store_has_renew_lease = False
+        self._store_has_has_identity = False
+        self._store_has_release = False
+        self._store_has_pop_dead_letter = False
+        self._sync_store_has_ensure_schema = False
+
+    def _ensure_store_caps(self, store: AsyncStoreT) -> None:
+        if store is self._caps_store:
+            return
+        self._caps_store = store
+        self._store_has_ensure_schema = isinstance(store, _EnsureSchemaCapable)
+        self._store_has_list_dlq = isinstance(store, _ListDlqCapable)
+        self._store_has_replay_dlq = isinstance(store, _ReplayDlqCapable)
+        self._store_has_renew_lease = isinstance(store, _RenewLeaseCapable)
+        self._store_has_has_identity = isinstance(store, _HasIdentityCapable)
+        self._store_has_release = isinstance(store, AsyncQueueReleaseCapable)
+        self._store_has_pop_dead_letter = isinstance(store, _DeadLetterPopCapable)
+
+    def _ensure_sync_store_caps(self, sync_store: SyncStoreT) -> None:
+        if sync_store is self._caps_sync_store:
+            return
+        self._caps_sync_store = sync_store
+        self._sync_store_has_ensure_schema = isinstance(sync_store, _EnsureSchemaCapable)
 
     def _bind_remote_backend(
         self,
@@ -928,21 +970,23 @@ class SqlQueueBackendBase[AsyncStoreT, SyncStoreT](NackMixin):
 
     async def _ensure_ready(self) -> AsyncStoreT:
         store = self._require_store()
+        self._ensure_store_caps(store)
         if not self._schema_ready:
             async with self._schema_async_locks.get():
                 if not self._schema_ready:
-                    if isinstance(store, _EnsureSchemaCapable):
-                        await maybe_await(store.ensure_schema())
+                    if self._store_has_ensure_schema:
+                        await maybe_await(cast("_EnsureSchemaCapable", store).ensure_schema())
                     self._schema_ready = True
         return store
 
     def _ensure_ready_sync(self) -> SyncStoreT:
         sync_store = self._require_sync_store()
+        self._ensure_sync_store_caps(sync_store)
         if not self._schema_ready:
             with self._schema_sync_lock:
                 if not self._schema_ready:
-                    if isinstance(sync_store, _EnsureSchemaCapable):
-                        sync_store.ensure_schema()
+                    if self._sync_store_has_ensure_schema:
+                        cast("_EnsureSchemaCapable", sync_store).ensure_schema()
                     self._schema_ready = True
         return sync_store
 

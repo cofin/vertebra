@@ -2,16 +2,16 @@
 
 import asyncio
 import base64
-import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
 
 from vertebra import _vertebra
 from vertebra._vertebra import AsyncHttpClient, HttpClientError, SyncHttpClient
 from vertebra.framework.exceptions import NotAuthorizedException, ServiceUnavailableException
+from vertebra.framework.security.primitives import is_finite_numeric
 from vertebra.framework.security.principal import JWKSUnavailableError, principal_from_claims
 from vertebra.framework.security.revocation import (
     AccessTokenRevocationStore,
@@ -592,7 +592,7 @@ class JWKSVerifier:
         if self._config.max_lifetime_seconds is not None:
             iat = claims.get("iat")
             exp = claims.get("exp")
-            if not _is_finite_numeric(iat) or not _is_finite_numeric(exp):
+            if not is_finite_numeric(iat) or not is_finite_numeric(exp):
                 msg = "JWT verification failed: missing numeric iat or exp claim"
                 raise ValueError(msg)
             lifetime = float(exp) - float(iat)
@@ -634,11 +634,6 @@ def _audience_matches(audience_claim: Any, allowed: tuple[str, ...]) -> bool:
     if isinstance(audience_claim, list | tuple):
         return any(item in allowed for item in audience_claim)
     return False
-
-
-def _is_finite_numeric(value: Any) -> TypeGuard[int | float]:
-    """Return True when ``value`` is a non-bool integer or finite float."""
-    return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
 
 def _require_jti_claim(claims: "Mapping[str, Any]") -> str:

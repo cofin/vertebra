@@ -5,13 +5,13 @@ import os
 from collections.abc import Buffer, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import unquote, urlsplit
 
 import msgspec
 
-from vertebra.typing import ImproperConfigurationError, MissingDependencyError
-from vertebra.utils.module_loader import ensure_module, import_optional
+from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
     from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
@@ -619,12 +619,8 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     @staticmethod
     def chunk_uniform_parts(data: Buffer, part_size: int = 8 * 1024 * 1024) -> list[bytes]:
         """Split a payload into uniform-sized parts for Cloudflare R2 multipart uploads."""
-        raw = memoryview(data).cast("B").tobytes()
-        native_mod = import_optional("vertebra.storage._native")
-        if native_mod is None:
-            raise MissingDependencyError(
-                "vertebra.storage._native", install_package="vertebra-storage", extra="storage"
-            )
+        raw = data if type(data) is bytes else memoryview(data).cast("B").tobytes()
+        native_mod = ensure_native_module()
         return [bytes(part) for part in native_mod.chunk_r2_uniform_parts(raw, part_size)]
 
     def resolved_endpoint(self) -> str:
@@ -771,6 +767,11 @@ class ArtifactReference(msgspec.Struct, frozen=True):
     """Optional UTC timestamp recording when this version was stored."""
     signed_url: str | None = None
     """Optional time-bounded presigned URL for reading the artifact."""
+
+
+def ensure_native_module() -> Any:
+    """Import and return the native `vertebra.storage._native` extension or raise MissingDependencyError."""
+    return ensure_module("vertebra.storage._native", extra="storage")
 
 
 def _normalize_tls_profile(

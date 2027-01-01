@@ -195,10 +195,11 @@ class SyncEmbeddedSSRClient:
     __slots__ = ("_pool",)
 
     def __init__(self, bundle_path: str, pool_size: int = 4, timeout_ms: int = 1000) -> None:
-        if _bundler is None:
+        bundler = _get_bundler()
+        if bundler is None:
             msg = "vertebra.build._native native extension is required for SyncEmbeddedSSRClient"
             raise ImportError(msg)
-        self._pool = _bundler.SSRPool(bundle_path, pool_size, timeout_ms)
+        self._pool = bundler.SSRPool(bundle_path, pool_size, timeout_ms)
 
     @staticmethod
     def from_config(config: SSRConfig) -> "SyncEmbeddedSSRClient | None":
@@ -966,4 +967,16 @@ class AsyncSidecarSSRClient(_BaseSidecarSSRClient):
                     client.close()
 
 
-_bundler = import_optional("vertebra.build._native")
+_UNLOADED_BUNDLER: object = object()
+_BUNDLER_LOCK = threading.Lock()
+_bundler: Any = _UNLOADED_BUNDLER
+
+
+def _get_bundler() -> Any | None:
+    """Lazily import and cache ``vertebra.build._native`` on first native SSR pool creation."""
+    global _bundler
+    if _bundler is _UNLOADED_BUNDLER:
+        with _BUNDLER_LOCK:
+            if _bundler is _UNLOADED_BUNDLER:
+                _bundler = import_optional("vertebra.build._native")
+    return _bundler

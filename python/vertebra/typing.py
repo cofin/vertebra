@@ -33,6 +33,7 @@ from vertebra._typing import (
     VertebraError,
     attrs_asdict_stub,
     dependency_flag,
+    is_initialized_module,
     module_available,
     reset_dependency_cache,
 )
@@ -94,6 +95,7 @@ __all__ = (
     "attrs_asdict_stub",
     "attrs_has",
     "dependency_flag",
+    "is_initialized_module",
     "module_available",
     "ndarray",
     "reset_dependency_cache",

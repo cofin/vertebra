@@ -50,6 +50,7 @@ __all__ = (
     "handle_exception_async",
     "handle_exception_sync",
     "has_async_direct_before_send",
+    "is_awaitable_fast",
     "is_observation_before_send",
     "log",
     "log_exception_event",
@@ -70,15 +71,19 @@ _PREPARED_COERCERS: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
 _DIRECT_COERCER_CACHE: Final[WeakIdentityCache[bool, bool]] = WeakIdentityCache()
 _NONE_TYPE: Final[type[None]] = type(None)
 _COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
+_NON_AWAITABLE_TYPES: Final[frozenset[type[Any]]] = frozenset(
+    (bool, _NONE_TYPE, Response, bytes, str, dict, list, int, float),
+)
 _IN_EXCEPTION_DISPATCH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_vertebra_in_exception_dispatch",
     default=False,
 )
 
 
-def _is_awaitable_fast(value: Any) -> bool:
+def is_awaitable_fast(value: Any) -> bool:
+    """Return True when ``value`` is awaitable, fast-pathing common non-awaitable types."""
     val_type = type(value)
-    if val_type is Response or val_type is _NONE_TYPE or val_type is bytes:
+    if val_type in _NON_AWAITABLE_TYPES:
         return False
     if val_type is _COROUTINE_TYPE:
         return True
@@ -131,17 +136,23 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
     has_observation_before_send: bool = False
     has_header_emitting_observation_before_send: bool = False
     has_async_observation_before_send: bool = False
+    direct_submit_hooks: tuple[Callable[..., Any], ...] = ()
 
     def __post_init__(self) -> None:
         mutating: list[BeforeSendHookHandler] = []
         observation: list[BeforeSendHookHandler] = []
+        direct_submit: list[Callable[..., Any]] = []
         for hook in self.before_send:
             if is_observation_before_send(hook):
                 observation.append(hook)
             else:
                 mutating.append(hook)
+            on_direct = getattr(hook, "on_direct_submit", None)
+            if callable(on_direct):
+                direct_submit.append(cast("Callable[..., Any]", on_direct))
         mutating_tuple = tuple(mutating)
         observation_tuple = tuple(observation)
+        direct_submit_tuple = tuple(direct_submit)
         has_mutating = bool(mutating_tuple)
         has_observation = bool(observation_tuple)
         has_header_emitting_obs = any(
@@ -172,6 +183,7 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
         msgspec.structs.force_setattr(self, "has_observation_before_send", has_observation)
         msgspec.structs.force_setattr(self, "has_header_emitting_observation_before_send", has_header_emitting_obs)
         msgspec.structs.force_setattr(self, "has_async_observation_before_send", has_async_obs)
+        msgspec.structs.force_setattr(self, "direct_submit_hooks", direct_submit_tuple)
         msgspec.structs.force_setattr(self, "has_async_before_send", async_before)
         msgspec.structs.force_setattr(self, "has_async_exception_hooks", async_exc)
         msgspec.structs.force_setattr(self, "has_custom_pipeline", custom)
@@ -287,7 +299,7 @@ def apply_before_send_sync(
     for hook in hooks:
         current_req_id, current_status = _extract_before_send_meta(current, req_id)
         updated = hook(current, request)
-        if _is_awaitable_fast(updated):
+        if is_awaitable_fast(updated):
             updated = _resolve_sync_awaitable(updated, "before_send hook")
         current = _finalize_before_send_step(current, updated, current_req_id, current_status)
     return current
@@ -306,7 +318,7 @@ async def apply_before_send_async(
     for hook in hooks:
         current_req_id, current_status = _extract_before_send_meta(current, req_id)
         updated = hook(current, request)
-        if _is_awaitable_fast(updated):
+        if is_awaitable_fast(updated):
             updated = await updated
         current = _finalize_before_send_step(current, updated, current_req_id, current_status)
     return current
@@ -346,14 +358,14 @@ def apply_direct_before_send_sync(
         direct_headers = getattr(hook, "on_direct_headers", None)
         if direct_headers is not None:
             updated = direct_headers(current, request)
-            if _is_awaitable_fast(updated):
+            if is_awaitable_fast(updated):
                 updated = _resolve_sync_awaitable(updated, "before_send hook")
             current = _finalize_before_send_step(current, updated, current_req_id, current_status)
             continue
         if getattr(hook, "on_direct_submit", None) is not None:
             continue
         updated = hook(current, request)
-        if _is_awaitable_fast(updated):
+        if is_awaitable_fast(updated):
             updated = _resolve_sync_awaitable(updated, "before_send hook")
         current = _finalize_before_send_step(current, updated, current_req_id, current_status)
     return current
@@ -374,14 +386,14 @@ async def apply_direct_before_send_async(
         direct_headers = getattr(hook, "on_direct_headers", None)
         if direct_headers is not None:
             updated = direct_headers(current, request)
-            if _is_awaitable_fast(updated):
+            if is_awaitable_fast(updated):
                 updated = await updated
             current = _finalize_before_send_step(current, updated, current_req_id, current_status)
             continue
         if getattr(hook, "on_direct_submit", None) is not None:
             continue
         updated = hook(current, request)
-        if _is_awaitable_fast(updated):
+        if is_awaitable_fast(updated):
             updated = await updated
         current = _finalize_before_send_step(current, updated, current_req_id, current_status)
     return current
@@ -405,7 +417,7 @@ def apply_observation_before_send_sync(
         result = cast("Any", hook).on_direct_submit(request, status)
         if result is None:
             continue
-        if _is_awaitable_fast(result):
+        if is_awaitable_fast(result):
             result = _resolve_sync_awaitable(result, "before_send observation hook")
         if isinstance(result, bytes) and result:
             if single_header is None:
@@ -437,7 +449,7 @@ async def apply_observation_before_send_async(
         result = cast("Any", hook).on_direct_submit(request, status)
         if result is None:
             continue
-        if _is_awaitable_fast(result):
+        if is_awaitable_fast(result):
             result = await result
         if isinstance(result, bytes) and result:
             if single_header is None:
@@ -475,7 +487,7 @@ def handle_exception_sync(
         if prepared.selected_handler is not None:
             try:
                 raw_response = prepared.selected_handler(request, prepared.effective_exc)
-                if _is_awaitable_fast(raw_response):
+                if is_awaitable_fast(raw_response):
                     raw_response = _resolve_sync_awaitable(raw_response, prepared.handler_label)
                 if raw_response is not None:
                     effective_matched = prepared.selected_handler
@@ -504,7 +516,7 @@ def handle_exception_sync(
             for hook in resolved_ctx.after_exception:
                 try:
                     hook_result = hook(prepared.effective_exc, request)
-                    if _is_awaitable_fast(hook_result):
+                    if is_awaitable_fast(hook_result):
                         _resolve_sync_awaitable(hook_result, "after_exception hook")
                 except Exception:
                     logger.exception("after_exception hook failed for request %s", prepared.req_id)
@@ -545,7 +557,7 @@ async def handle_exception_async(
         if prepared.selected_handler is not None:
             try:
                 raw_response = prepared.selected_handler(request, prepared.effective_exc)
-                if _is_awaitable_fast(raw_response):
+                if is_awaitable_fast(raw_response):
                     raw_response = await raw_response
                 if raw_response is not None:
                     effective_matched = prepared.selected_handler
@@ -574,7 +586,7 @@ async def handle_exception_async(
             for hook in resolved_ctx.after_exception:
                 try:
                     hook_result = hook(prepared.effective_exc, request)
-                    if _is_awaitable_fast(hook_result):
+                    if is_awaitable_fast(hook_result):
                         await hook_result
                 except Exception:
                     logger.exception("after_exception hook failed for request %s", prepared.req_id)

@@ -1382,3 +1382,81 @@ def test_format_text_record_escapes_crlf_and_control_characters(raw_value: str, 
     assert "\x1b" not in formatted
     assert "\x7f" not in formatted
     assert expected_substr in formatted
+
+
+def test_telemetry_logs_otel_and_eviction_failures_without_breaking_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TelemetryPlugin logs failing OTel finalization and eviction callbacks without breaking responses."""
+
+    class _FailingSpan:
+        def set_attribute(self, _key: str, _value: Any) -> None:
+            raise RuntimeError("set_attribute boom")
+
+        def end(self, *, end_time: int | None = None) -> None:
+            del end_time
+            raise RuntimeError("span end boom")
+
+    class _FailingOtel:
+        def provider_ready(self) -> bool:
+            return True
+
+        def meter_ready(self) -> bool:
+            return False
+
+        def start_server_span(self, _name: str, _parent: Any, _start_ns: int) -> Any:
+            return _FailingSpan()
+
+        def to_native_context(self, _span_context: Any) -> Any:
+            return None
+
+        def finish_server_span(self, span: Any, **_kwargs: Any) -> None:
+            span.end()
+
+        def dec_active_requests(self, _method: str) -> None:
+            raise RuntimeError("dec_active boom")
+
+    def _bad_evicted(_key: int, _info: Any) -> None:
+        raise RuntimeError("eviction hook boom")
+
+    plugin = TelemetryPlugin(
+        TelemetryConfig(record_http_spans=True, propagate_trace_headers=True),
+        on_open_span_evicted=_bad_evicted,
+    )
+    plugin._otel = cast("Any", _FailingOtel())
+
+    app = Vertebra(plugins=[plugin])
+
+    @app.get("/boom")
+    def boom() -> str:
+        return "ok"
+
+    handler_id = next(info.handler_id for info in app.handler_index.values() if info.path == "/boom")
+    spec = compile_handler_spec(app._handlers[handler_id])
+    req = Request.from_parts("GET", "/boom", b"", handler_id=handler_id)
+    stale_req = Request.from_parts("GET", "/boom", b"", handler_id=handler_id)
+    plugin._open_request_span(stale_req)
+    plugin._open_spans[id(stale_req)].sdk_span = _FailingSpan()
+    plugin._open_spans[id(stale_req)].active_counted = True
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.framework.telemetry"):
+        raw = spec.invoker(req)
+        plugin._open_spans[id(req)].sdk_span = _FailingSpan()
+        plugin._open_spans[id(req)].active_counted = True
+        assert spec.exception_context is not None
+        resp = Response(200, str(raw).encode("utf-8"), [], req.request_id)
+        for hook in spec.exception_context.observation_before_send:
+            hook(resp, req)
+        plugin._flush_open_spans()
+
+    assert resp.status == 200
+    assert resp.body == b"ok"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("Failed to finish OpenTelemetry server span" in msg for msg in messages)
+    assert any("Failed to decrement active request counter" in msg for msg in messages)
+    assert any("Failed to end evicted OpenTelemetry span" in msg for msg in messages)
+    assert any("Open-span eviction callback failed" in msg for msg in messages)
+    eviction_records = [r for r in caplog.records if "Open-span eviction callback failed" in r.getMessage()]
+    assert eviction_records
+    assert eviction_records[0].levelno == logging.WARNING
+    assert eviction_records[0].exc_info is not None

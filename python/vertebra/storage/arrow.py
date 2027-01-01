@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from vertebra.utils.concurrency import SyncPool
-from vertebra.utils.module_loader import ensure_module
+from vertebra.utils.module_loader import ensure_module, ensure_pyarrow
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -150,7 +150,7 @@ def read_table_sync(
     ``options`` may override it.
     """
     _validate_format(file_format)
-    ensure_module("pyarrow", package="pyarrow")
+    ensure_pyarrow()
     with store.open_reader(key) as source:
         return _read_table(source, file_format, options)
 
@@ -168,7 +168,7 @@ async def read_table_async(
     ``options`` may override it.
     """
     _validate_format(file_format)
-    ensure_module("pyarrow", package="pyarrow")
+    ensure_pyarrow()
     backing = store.open_reader(key, size=(await store.head(key)).size)
     bridge = _CodecBridge()
     source = _RangeFile(backing, bridge)
@@ -581,7 +581,7 @@ class _BatchWriter:
         Serialized IPC streams given as ``pyarrow.Buffer`` or any buffer-protocol
         object decode through ``pyarrow.py_buffer`` without copying the payload.
         """
-        pa = ensure_module("pyarrow", package="pyarrow")
+        pa = ensure_pyarrow()
         self._batch_size = batch_size
         self._parquet = file_format == "parquet"
         if isinstance(data, pa.Table):
@@ -669,7 +669,7 @@ def _validate_format(file_format: str) -> None:
 
 
 def _validate_batch_size(batch_size: int) -> None:
-    ensure_module("pyarrow", package="pyarrow")
+    ensure_pyarrow()
     if batch_size < 1:
         msg = "batch_size must be >= 1"
         raise ValueError(msg)
@@ -803,7 +803,7 @@ def _read_table(source: "SyncReadableFile | _RangeFile", file_format: str, optio
     if file_format == "csv":
         pacsv = ensure_module("pyarrow.csv", package="pyarrow")
         return pacsv.read_csv(source, **_csv_read_options(kwargs))
-    pa = ensure_module("pyarrow", package="pyarrow")
+    pa = ensure_pyarrow()
     columns = kwargs.pop("columns", None)
     kwargs.pop("arrow_schema", None)
     ipc_kwargs = _ipc_options(kwargs, pa.ipc.IpcReadOptions)

@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import importlib
+import importlib.util
 import os
 import sys
 import threading
@@ -32,6 +34,7 @@ from vertebra.storage import (
     parse_byte_range,
 )
 from vertebra.storage._native import StorageBuffer
+from vertebra.storage.config import ensure_native_module
 from vertebra.typing import (
     ImproperConfigurationError,
     IntegrityError,
@@ -584,6 +587,36 @@ def test_fail_closed_missing_storage_extension_raises_missing_dependency(
     finally:
         monkeypatch.undo()
         reset_dependency_cache()
+
+
+def test_broken_storage_extension_propagates_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When vertebra.storage._native has an import spec, ImportError propagates instead of MissingDependencyError."""
+    original_find_spec = importlib.util.find_spec
+    original_import_module = importlib.import_module
+    broken_error = ImportError("libssl.so.3: cannot open shared object file")
+
+    def fake_find_spec(name: str, package: str | None = None) -> Any:
+        if name == "vertebra.storage._native":
+            return importlib.machinery.ModuleSpec(name, loader=None)
+        return original_find_spec(name, package)
+
+    def fake_import_module(name: str, package: str | None = None) -> Any:
+        if name == "vertebra.storage._native":
+            raise broken_error
+        return original_import_module(name, package)
+
+    monkeypatch.delitem(sys.modules, "vertebra.storage._native", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(importlib, "import_module", fake_import_module)
+    reset_dependency_cache("vertebra.storage._native")
+    try:
+        with pytest.raises(ImportError) as exc_info:
+            ensure_native_module()
+        assert exc_info.value is broken_error
+        assert not isinstance(exc_info.value, MissingDependencyError)
+    finally:
+        monkeypatch.undo()
+        reset_dependency_cache("vertebra.storage._native")
 
 
 async def test_explicit_memory_config_and_to_async_share_rust_in_memory_backend() -> None:

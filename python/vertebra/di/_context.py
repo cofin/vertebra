@@ -12,9 +12,10 @@ import queue
 import sys
 import threading
 import weakref
+from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Generator, Mapping, Sequence
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Self, cast, overload
 
 import msgspec
 
@@ -47,11 +48,6 @@ __all__ = ("DIContext", "PreparedDIContext")
 _logger = logging.getLogger(__name__)
 _IS_PY_313_PLUS: Final[bool] = sys.version_info >= (3, 13)
 
-_T = TypeVar("_T")
-_T1 = TypeVar("_T1")
-_T2 = TypeVar("_T2")
-_T3 = TypeVar("_T3")
-
 type _CacheKey = tuple[Provider, frozenset[Provider]]
 type _TeardownCallback = Callable[["DIContext", BaseException | None], Any]
 
@@ -69,6 +65,8 @@ _EMPTY_SEEDS_MAP: Final[dict[DependencyKey, Any]] = {}
 _EMPTY_SEEDS_VIEW: Final[MappingProxyType[DependencyKey, Any]] = MappingProxyType(_EMPTY_SEEDS_MAP)
 _EMPTY_PARAMS: Final[Mapping[Any, Any]] = MappingProxyType({})
 _LOCK_INIT_GUARDS: Final[tuple[threading.Lock, ...]] = tuple(threading.Lock() for _ in range(64))
+_CHILD_SHARD_COUNT: Final[int] = 64
+_CHILD_SHARD_MASK: Final[int] = _CHILD_SHARD_COUNT - 1
 
 
 class PreparedDIContext:
@@ -170,6 +168,7 @@ class DIContext:
     __slots__ = (
         "_attachments",
         "_cells",
+        "_child_shards",
         "_children",
         "_closed",
         "_declared_seeds",
@@ -207,6 +206,7 @@ class DIContext:
     _response_status: int | None
     _teardown_callbacks: list[tuple[_TeardownCallback, bool]] | None
     _children: "set[DIContext] | None"
+    _child_shards: "tuple[tuple[threading.Lock, set[DIContext]], ...] | None"
     _entered: bool
     _entered_at: int
     _closed: bool
@@ -400,7 +400,7 @@ class DIContext:
 
     def add_teardown(self, callback: _TeardownCallback, *, is_async: bool = False) -> None:
         """Run a callback with this scope and body exception when the scope closes."""
-        with self._scope_guard():
+        with self._ensure_lock():
             self._raise_if_closed()
             if self._teardown_callbacks is None:
                 self._teardown_callbacks = []
@@ -408,7 +408,7 @@ class DIContext:
 
     def seed(self, seeds: Mapping[DependencyKey, Any]) -> None:
         """Atomically supply lazy seed values declared for this context's scope."""
-        with self._scope_guard():
+        with self._ensure_lock():
             self._raise_if_closed()
             declared = self._registry._seeds_by_scope.get(self._scope, {})
             for key in seeds:
@@ -431,7 +431,7 @@ class DIContext:
         """Merge additional validated request parameters into this context."""
         if not params:
             return
-        with self._scope_guard():
+        with self._ensure_lock():
             self._raise_if_closed()
             if not self._request_params:
                 self._request_params = dict(params)
@@ -607,20 +607,20 @@ class DIContext:
     def get(self, key: str) -> Any: ...
 
     @overload
-    def get(self, key: "TypeForm[_T]") -> _T: ...
+    def get[T](self, key: "TypeForm[T]") -> T: ...
 
-    def get(self, key: "str | TypeForm[Any]") -> Any:
+    def get(self, key: Any) -> Any:
         """Return the previously solved or seeded value of ``key`` without invoking providers."""
         self._check_usable(allow_running_inside_provider=True)
-        dep_key = cast("DependencyKey", key)
-        provider = self._registry._providers.get(dep_key)
+        provider = self._registry._providers.get(key)
         if provider is not None:
             owner = self._get_context_for_scope(provider.scope)
             if owner is not None:
                 if provider.is_seed:
-                    if dep_key in owner._seeds:
+                    seed_value = owner._seeds.get(key, _MISSING)
+                    if seed_value is not _MISSING:
                         owner._raise_if_closed()
-                        return owner._seeds[dep_key]
+                        return seed_value
                 else:
                     cache_key: _CacheKey = (provider, self._registry._predecessors[provider])
                     values = owner._values
@@ -636,7 +636,7 @@ class DIContext:
                         return cell._value
 
         msg = (
-            f"Cannot statically get {format_key(dep_key)}. It has not been resolved in "
+            f"Cannot statically get {format_key(key)}. It has not been resolved in "
             f"{self!r} or any of its parents. entered scopes: {format_scope_chain(self._entered_scopes)}"
         )
         raise DIResolutionError(msg)
@@ -670,13 +670,13 @@ class DIContext:
     async def solve(self, key: str) -> Any: ...
 
     @overload
-    async def solve(self, key: "TypeForm[_T]") -> _T: ...
+    async def solve[T](self, key: "TypeForm[T]") -> T: ...
 
-    async def solve(self, key: "str | TypeForm[Any]") -> Any:
+    async def solve(self, key: Any) -> Any:
         """Resolve ``key`` asynchronously within this context or its owning enclosing scope."""
         self._check_usable(for_method="solve")
         registry = self._registry
-        plan = registry.get_plan(cast("DependencyKey", key))
+        plan = registry.get_plan(key)
         return await self._resolve_plan_async(plan, registry)
 
     @overload
@@ -691,34 +691,35 @@ class DIContext:
     ) -> tuple[Any, ...]: ...
 
     @overload
-    async def solve_many(self, key1: "TypeForm[_T1]", /) -> tuple[_T1]: ...
+    async def solve_many[T1](self, key1: "TypeForm[T1]", /) -> tuple[T1]: ...
 
     @overload
-    async def solve_many(self, key1: "TypeForm[_T1]", key2: "TypeForm[_T2]", /) -> tuple[_T1, _T2]: ...
+    async def solve_many[T1, T2](self, key1: "TypeForm[T1]", key2: "TypeForm[T2]", /) -> tuple[T1, T2]: ...
 
     @overload
-    async def solve_many(
-        self, key1: "TypeForm[_T1]", key2: "TypeForm[_T2]", key3: "TypeForm[_T3]", /
-    ) -> tuple[_T1, _T2, _T3]: ...
+    async def solve_many[T1, T2, T3](
+        self, key1: "TypeForm[T1]", key2: "TypeForm[T2]", key3: "TypeForm[T3]", /
+    ) -> tuple[T1, T2, T3]: ...
 
     @overload
     async def solve_many(self, *keys: DependencyKey) -> tuple[Any, ...]: ...
 
-    async def solve_many(self, *keys: "str | TypeForm[Any]") -> tuple[Any, ...]:
+    async def solve_many(self, *keys: Any) -> tuple[Any, ...]:
         """Resolve zero or more dependency keys asynchronously in argument order."""
         self._check_usable(for_method="solve_many")
         if not keys:
             return ()
+        registry = self._registry
         if len(keys) == 1:
-            return (await self.solve(cast("DependencyKey", keys[0])),)
+            return (await self._resolve_plan_async(registry.get_plan(keys[0]), registry),)
         if len(keys) == 2:
             return (
-                await self.solve(cast("DependencyKey", keys[0])),
-                await self.solve(cast("DependencyKey", keys[1])),
+                await self._resolve_plan_async(registry.get_plan(keys[0]), registry),
+                await self._resolve_plan_async(registry.get_plan(keys[1]), registry),
             )
         results: list[Any] = [None] * len(keys)
-        for idx, key in enumerate(cast("tuple[DependencyKey, ...]", keys)):
-            results[idx] = await self.solve(key)
+        for idx, key in enumerate(keys):
+            results[idx] = await self._resolve_plan_async(registry.get_plan(key), registry)
         return tuple(results)
 
     async def solve_arguments(
@@ -794,24 +795,24 @@ class DIContext:
         return resolved
 
     @overload
-    async def inject(
+    async def inject[T](
         self,
-        fn: Callable[..., Awaitable[_T]],
+        fn: Callable[..., Awaitable[T]],
         args: tuple[Any, ...] = (),
         kwargs: Mapping[str, Any] | None = None,
         *,
         sync_to_thread: bool | None = None,
-    ) -> _T: ...
+    ) -> T: ...
 
     @overload
-    async def inject(
+    async def inject[T](
         self,
-        fn: Callable[..., _T],
+        fn: Callable[..., T],
         args: tuple[Any, ...] = (),
         kwargs: Mapping[str, Any] | None = None,
         *,
         sync_to_thread: bool | None = None,
-    ) -> _T: ...
+    ) -> T: ...
 
     async def inject(
         self,
@@ -921,6 +922,9 @@ class DIContext:
         self._response_status = None
         self._teardown_callbacks = None
         self._children = None
+        self._child_shards = (
+            None if self._is_single_request else tuple((threading.Lock(), set()) for _ in range(_CHILD_SHARD_COUNT))
+        )
         self._entered = False
         self._entered_at = 0
         self._closed = False
@@ -940,10 +944,21 @@ class DIContext:
         self._entered_at = next(REGISTRY_SEQUENCE)
         parent = self._parent
         if parent is not None:
-            with parent._ensure_lock():
-                if parent._children is None:
-                    parent._children = set()
-                parent._children.add(self)
+            shards = parent._child_shards
+            if shards is not None:
+                shard_lock, shard_set = shards[(id(self) >> 4) & _CHILD_SHARD_MASK]
+                with shard_lock:
+                    shard_set.add(self)
+            elif parent._is_single_request:
+                children = parent._children
+                if children is None:
+                    children = parent._children = set()
+                children.add(self)
+            else:
+                with parent._ensure_lock():
+                    if parent._children is None:
+                        parent._children = set()
+                    parent._children.add(self)
 
     def _ensure_lock(self) -> threading.Lock:
         lock = self._lock
@@ -959,14 +974,14 @@ class DIContext:
     def _ensure_values(self) -> dict[_CacheKey, Any]:
         values = self._values
         if values is None:
-            with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
-                values = self._values
-                if values is None:
-                    values = self._values = {}
+            if self._is_single_request and self._lock is None:
+                values = self._values = {}
+            else:
+                with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
+                    values = self._values
+                    if values is None:
+                        values = self._values = {}
         return values
-
-    def _scope_guard(self) -> threading.Lock:
-        return self._ensure_lock()
 
     def _raise_if_closed(self) -> None:
         if self._closed:
@@ -1137,7 +1152,7 @@ class DIContext:
             return cell
 
     def _append_teardown(self, entry: "_TeardownEntry") -> None:
-        with self._scope_guard():
+        with self._ensure_lock():
             self._raise_if_closed()
             teardown = self._teardown
             if teardown is None:
@@ -1404,7 +1419,7 @@ class DIContext:
                 gen_ctx = initial_gen_ctx if initial_gen_ctx is not None else contextvars.copy_context()
                 loop = asyncio.get_running_loop()
 
-                executor, executor_pooled = _checkout_sync_gen_executor()
+                executor, executor_pooled = await _acquire_sync_gen_executor_async()
                 try:
                     entering = loop.run_in_executor(
                         executor,
@@ -1487,6 +1502,14 @@ class DIContext:
     ) -> "tuple[Sequence[tuple[_TeardownCallback, bool]], Sequence[_TeardownEntry]] | None":
         lock = self._lock
         if lock is None:
+            if self._is_single_request:
+                if self._closed:
+                    return None
+                self._closed = True
+                values, self._values = self._values, None
+                del values
+                self._clear_scope_data()
+                return (), ()
             with _LOCK_INIT_GUARDS[(id(self) >> 4) & 63]:
                 lock = self._lock
                 if lock is None:
@@ -1512,16 +1535,38 @@ class DIContext:
             return (), ()
         return callbacks or (), entries or ()
 
+    def _collect_unclosed_children(self) -> list["DIContext"]:
+        unclosed: list[DIContext] = []
+        if self._children:
+            unclosed.extend(self._children)
+        shards = self._child_shards
+        if shards is not None:
+            for shard_lock, shard_set in shards:
+                with shard_lock:
+                    if shard_set:
+                        unclosed.extend(shard_set)
+        return unclosed
+
     def _detach_and_check_close_order(self) -> None:
         parent = self._parent
         if parent is not None:
-            with parent._ensure_lock():
+            shards = parent._child_shards
+            if shards is not None:
+                shard_lock, shard_set = shards[(id(self) >> 4) & _CHILD_SHARD_MASK]
+                with shard_lock:
+                    shard_set.discard(self)
+            elif parent._is_single_request:
                 if parent._children is not None:
                     parent._children.discard(self)
-        if self._children:
-            not_closed = ", ".join(repr(child) for child in self._children)
+            else:
+                with parent._ensure_lock():
+                    if parent._children is not None:
+                        parent._children.discard(self)
+        unclosed = self._collect_unclosed_children()
+        if unclosed:
+            not_closed = ", ".join(repr(child) for child in unclosed)
             msg = (
-                f"{self!r} was closed while {len(self._children)} nested context(s) under "
+                f"{self!r} was closed while {len(unclosed)} nested context(s) under "
                 f"it had not yet been closed: {not_closed}. DIContexts must close in reverse order."
             )
             raise DIScopeError(msg)
@@ -1732,57 +1777,133 @@ class _SingleThreadDaemonExecutor(concurrent.futures.Executor):
             self._thread.join()
 
 
-_MAX_SYNC_GEN_POOL_SIZE: Final[int] = 32
+_MAX_SYNC_GEN_POOL_SIZE: int = 32
+_MAX_SYNC_GEN_OVERFLOW_SIZE: int = 128
 _SYNC_GEN_POOL_LOCK = threading.Lock()
+_SYNC_GEN_POOL_COND = threading.Condition(_SYNC_GEN_POOL_LOCK)
 _SYNC_GEN_IDLE_EXECUTORS: list[_SingleThreadDaemonExecutor] = []
+_SYNC_GEN_ASYNC_WAITERS: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = deque()
 _SYNC_GEN_ACTIVE_POOL_COUNT = 0
+_SYNC_GEN_ACTIVE_OVERFLOW_COUNT = 0
 _SYNC_GEN_ATEXIT_REGISTERED = False
 _SYNC_GEN_POOL_SHUTDOWN = False
 
 
 def _shutdown_sync_gen_pool() -> None:
     global _SYNC_GEN_POOL_SHUTDOWN
-    with _SYNC_GEN_POOL_LOCK:
+    with _SYNC_GEN_POOL_COND:
         _SYNC_GEN_POOL_SHUTDOWN = True
         idle = list(_SYNC_GEN_IDLE_EXECUTORS)
         _SYNC_GEN_IDLE_EXECUTORS.clear()
+        _SYNC_GEN_POOL_COND.notify_all()
     for executor in idle:
         executor.shutdown(wait=False)
 
 
-def _checkout_sync_gen_executor() -> tuple[_SingleThreadDaemonExecutor, bool]:
-    global _SYNC_GEN_ACTIVE_POOL_COUNT, _SYNC_GEN_ATEXIT_REGISTERED
-    reserved_pooled = False
-    with _SYNC_GEN_POOL_LOCK:
-        if not _SYNC_GEN_ATEXIT_REGISTERED:
-            atexit.register(_shutdown_sync_gen_pool)
-            _SYNC_GEN_ATEXIT_REGISTERED = True
-        if not _SYNC_GEN_POOL_SHUTDOWN:
-            if _SYNC_GEN_IDLE_EXECUTORS:
-                _SYNC_GEN_ACTIVE_POOL_COUNT += 1
-                return _SYNC_GEN_IDLE_EXECUTORS.pop(), True
-            if _SYNC_GEN_ACTIVE_POOL_COUNT < _MAX_SYNC_GEN_POOL_SIZE:
-                _SYNC_GEN_ACTIVE_POOL_COUNT += 1
-                reserved_pooled = True
-    if reserved_pooled:
+def _set_sync_gen_waiter_ready(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+    else:
+        _notify_sync_gen_waiters()
+
+
+def _notify_sync_gen_waiters() -> None:
+    while True:
+        waiter_to_wake: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = None
+        with _SYNC_GEN_POOL_COND:
+            _SYNC_GEN_POOL_COND.notify()
+            if _SYNC_GEN_ASYNC_WAITERS:
+                waiter_to_wake = _SYNC_GEN_ASYNC_WAITERS.popleft()
+        if waiter_to_wake is None:
+            return
+        waiter_loop, waiter_fut = waiter_to_wake
         try:
-            return _SingleThreadDaemonExecutor(), True
-        except BaseException:
-            with _SYNC_GEN_POOL_LOCK:
+            waiter_loop.call_soon_threadsafe(_set_sync_gen_waiter_ready, waiter_fut)
+        except RuntimeError:
+            continue
+        return
+
+
+def _try_reserve_sync_gen_slot_locked() -> tuple[str, _SingleThreadDaemonExecutor | None] | None:
+    global _SYNC_GEN_ACTIVE_POOL_COUNT, _SYNC_GEN_ACTIVE_OVERFLOW_COUNT, _SYNC_GEN_ATEXIT_REGISTERED
+    if not _SYNC_GEN_ATEXIT_REGISTERED:
+        atexit.register(_shutdown_sync_gen_pool)
+        _SYNC_GEN_ATEXIT_REGISTERED = True
+    if not _SYNC_GEN_POOL_SHUTDOWN:
+        if _SYNC_GEN_IDLE_EXECUTORS:
+            _SYNC_GEN_ACTIVE_POOL_COUNT += 1
+            return "idle", _SYNC_GEN_IDLE_EXECUTORS.pop()
+        if _SYNC_GEN_ACTIVE_POOL_COUNT < _MAX_SYNC_GEN_POOL_SIZE:
+            _SYNC_GEN_ACTIVE_POOL_COUNT += 1
+            return "pooled", None
+    if _SYNC_GEN_ACTIVE_OVERFLOW_COUNT < _MAX_SYNC_GEN_OVERFLOW_SIZE:
+        _SYNC_GEN_ACTIVE_OVERFLOW_COUNT += 1
+        return "overflow", None
+    return None
+
+
+def _materialize_sync_gen_executor(
+    slot: tuple[str, _SingleThreadDaemonExecutor | None],
+) -> tuple[_SingleThreadDaemonExecutor, bool]:
+    global _SYNC_GEN_ACTIVE_POOL_COUNT, _SYNC_GEN_ACTIVE_OVERFLOW_COUNT
+    kind, existing = slot
+    if kind == "idle" and existing is not None:
+        return existing, True
+    pooled = kind == "pooled"
+    try:
+        return _SingleThreadDaemonExecutor(), pooled
+    except BaseException:
+        with _SYNC_GEN_POOL_COND:
+            if pooled:
                 _SYNC_GEN_ACTIVE_POOL_COUNT = max(0, _SYNC_GEN_ACTIVE_POOL_COUNT - 1)
+            else:
+                _SYNC_GEN_ACTIVE_OVERFLOW_COUNT = max(0, _SYNC_GEN_ACTIVE_OVERFLOW_COUNT - 1)
+        _notify_sync_gen_waiters()
+        raise
+
+
+async def _acquire_sync_gen_executor_async() -> tuple[_SingleThreadDaemonExecutor, bool]:
+    """Acquire a pooled or bounded-overflow sync generator executor without blocking the event loop."""
+    loop = asyncio.get_running_loop()
+    while True:
+        fut: asyncio.Future[None] | None = None
+        waiter: tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None = None
+        with _SYNC_GEN_POOL_COND:
+            slot = _try_reserve_sync_gen_slot_locked()
+            if slot is None:
+                fut = loop.create_future()
+                waiter = (loop, fut)
+                _SYNC_GEN_ASYNC_WAITERS.append(waiter)
+        if slot is not None:
+            return _materialize_sync_gen_executor(slot)
+        if fut is None or waiter is None:
+            continue
+        try:
+            await fut
+        except BaseException:
+            re_wake = False
+            with _SYNC_GEN_POOL_COND:
+                try:
+                    _SYNC_GEN_ASYNC_WAITERS.remove(waiter)
+                except ValueError:
+                    re_wake = True
+            if re_wake:
+                _notify_sync_gen_waiters()
             raise
-    return _SingleThreadDaemonExecutor(), False
 
 
 def _release_sync_gen_executor(executor: _SingleThreadDaemonExecutor, *, pooled: bool) -> None:
-    global _SYNC_GEN_ACTIVE_POOL_COUNT
+    global _SYNC_GEN_ACTIVE_POOL_COUNT, _SYNC_GEN_ACTIVE_OVERFLOW_COUNT
     should_shutdown = True
-    with _SYNC_GEN_POOL_LOCK:
+    with _SYNC_GEN_POOL_COND:
         if pooled:
             _SYNC_GEN_ACTIVE_POOL_COUNT = max(0, _SYNC_GEN_ACTIVE_POOL_COUNT - 1)
             if not _SYNC_GEN_POOL_SHUTDOWN and len(_SYNC_GEN_IDLE_EXECUTORS) < _MAX_SYNC_GEN_POOL_SIZE:
                 _SYNC_GEN_IDLE_EXECUTORS.append(executor)
                 should_shutdown = False
+        else:
+            _SYNC_GEN_ACTIVE_OVERFLOW_COUNT = max(0, _SYNC_GEN_ACTIVE_OVERFLOW_COUNT - 1)
+    _notify_sync_gen_waiters()
     if should_shutdown:
         executor.shutdown(wait=False)
 
@@ -2036,8 +2157,11 @@ async def _exit_sync_generator_dedicated(
     executor_pooled: bool = False,
 ) -> tuple[BaseException | None, asyncio.CancelledError | None]:
     """Tear down a sync generator on its dedicated single-thread executor and return or stop that worker."""
-    active_executor = executor if executor is not None else _SingleThreadDaemonExecutor()
-    pooled = executor_pooled if executor is not None else False
+    if executor is None:
+        active_executor, pooled = await _acquire_sync_gen_executor_async()
+    else:
+        active_executor = executor
+        pooled = executor_pooled
     loop = asyncio.get_running_loop()
 
     try:

@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     from vertebra.server.loops import EventLoopPool
 
 __all__ = ("submit_response", "submit_response_raw")
+_log = logging.getLogger(__name__)
 _RETURN_KIND_RESPONSE = 1
 
 _RETURN_KIND_BYTES = 2
@@ -182,7 +183,7 @@ async def observe_native_coro(
         try:
             apply_observation_before_send_sync(request, status, hooks)
         except Exception:
-            logging.getLogger(__name__).exception(
+            _log.exception(
                 "Observation before_send hook failed while handling error for request %s",
                 request.request_id,
             )
@@ -708,11 +709,11 @@ async def _submit_background_response_async(
     bg_tasks = raw.iter_tasks()
     effective_status = raw.status_code if raw.status_code is not None else status_code
     if ctx.before_send and runs_before_send(raw.content):
-        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+        resolved_target = _resolve_err_target(err_target, request_id, err_method, err_path)
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(await _run_before_send_async(response, resolved_target, ctx))
     elif raw.headers is None and not isinstance(raw.content, Response) and is_potential_special_return(raw.content):
-        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+        resolved_target = _resolve_err_target(err_target, request_id, err_method, err_path)
         if ctx.before_send:
             status_box = [direct_submit_status(raw.content, effective_status)]
             on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
@@ -760,7 +761,7 @@ async def _submit_background_response_async(
         response = _materialize_background_response(raw, request_id, status_code, ctx.type_encoders)
         active_submit(response)
         if ctx.before_send:
-            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            resolved_target = _resolve_err_target(err_target, request_id, err_method, err_path)
             await notify_direct_submit_async(ctx, resolved_target, response.status)
     if bg_tasks:
         await run_background_tasks_async(bg_tasks)
@@ -864,6 +865,18 @@ def submit_coerced(
     invoke_on_complete(on_complete, scheduler=scheduler)
 
 
+def _resolve_err_target(
+    err_target: Request | AsyncErrorStub | None,
+    request_id: int,
+    err_method: str,
+    err_path: str,
+) -> Request | AsyncErrorStub:
+    """Return ``err_target`` when provided, otherwise build an ``AsyncErrorStub``."""
+    if err_target is not None:
+        return err_target
+    return AsyncErrorStub(request_id, err_method, err_path)
+
+
 async def await_async_item(
     coro: Coroutine[Any, Any, Any],
     request_id: int,
@@ -898,20 +911,24 @@ async def await_async_item(
                 )
                 header_bytes = JSON_CONTENT_TYPE_COMPACT
                 if obs_hooks:
-                    resolved_target = (
-                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+                    obs_headers = await apply_observation_before_send_async(
+                        _resolve_err_target(err_target, request_id, err_method, err_path),
+                        status_code,
+                        obs_hooks,
                     )
-                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                     if obs_headers is not None:
                         header_bytes = header_bytes + obs_headers
                 active_submit_raw(request_id, status_code, encoded, header_bytes)
                 return
             if obs_hooks:
-                resolved_target = (
-                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
-                )
                 response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
-                active_submit(await _run_before_send_async(response, resolved_target, ctx))
+                active_submit(
+                    await _run_before_send_async(
+                        response,
+                        _resolve_err_target(err_target, request_id, err_method, err_path),
+                        ctx,
+                    )
+                )
                 return
             active_submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
             return
@@ -931,67 +948,72 @@ async def await_async_item(
         if (has_mutating or active_submit_raw is None) and content_type is not None and content_type.raw is not None:
             raw = apply_content_type(raw, request_id, status_code, content_type, ctx.type_encoders)
         if has_mutating and runs_before_send(raw):
-            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
             response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
-            active_submit(await _run_before_send_async(response, resolved_target, ctx))
+            active_submit(
+                await _run_before_send_async(
+                    response,
+                    _resolve_err_target(err_target, request_id, err_method, err_path),
+                    ctx,
+                )
+            )
             return
         if isinstance(raw, Response):
             if raw.request_id == 0:
                 raw.request_id = request_id
             if obs_hooks:
-                resolved_target = (
-                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+                active_submit(
+                    await _run_before_send_async(
+                        raw,
+                        _resolve_err_target(err_target, request_id, err_method, err_path),
+                        ctx,
+                    )
                 )
-                active_submit(await _run_before_send_async(raw, resolved_target, ctx))
                 return
             active_submit(raw)
             return
         if active_submit_raw is not None:
-            if isinstance(raw, RAW_BUFFER_TYPES):
+            is_str = isinstance(raw, str)
+            if is_str or isinstance(raw, RAW_BUFFER_TYPES):
                 obs_headers = None
                 if obs_hooks:
-                    resolved_target = (
-                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+                    obs_headers = await apply_observation_before_send_async(
+                        _resolve_err_target(err_target, request_id, err_method, err_path),
+                        status_code,
+                        obs_hooks,
                     )
-                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                 combined_hdr = _combine_raw_headers(
                     content_type.raw_header if content_type is not None else None,
                     obs_headers,
                 )
+                payload: Buffer = raw.encode("utf-8") if is_str else raw
                 if combined_hdr is not None:
-                    active_submit_raw(request_id, status_code, raw, combined_hdr)
+                    active_submit_raw(request_id, status_code, payload, combined_hdr)
                 else:
-                    active_submit_raw(request_id, status_code, raw)
+                    active_submit_raw(request_id, status_code, payload)
                 return
-            if isinstance(raw, str):
-                obs_headers = None
-                if obs_hooks:
-                    resolved_target = (
-                        err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
-                    )
-                    obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
-                combined_hdr = _combine_raw_headers(
-                    content_type.raw_header if content_type is not None else None,
-                    obs_headers,
-                )
-                encoded_str = raw.encode("utf-8")
-                if combined_hdr is not None:
-                    active_submit_raw(request_id, status_code, encoded_str, combined_hdr)
-                else:
-                    active_submit_raw(request_id, status_code, encoded_str)
-                return
-        if obs_hooks and is_potential_special_return(raw) and runs_before_send(raw):
-            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+        is_special = is_potential_special_return(raw)
+        if obs_hooks and is_special and runs_before_send(raw):
             response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
-            active_submit(await _run_before_send_async(response, resolved_target, ctx))
+            active_submit(
+                await _run_before_send_async(
+                    response,
+                    _resolve_err_target(err_target, request_id, err_method, err_path),
+                    ctx,
+                )
+            )
             return
         if ctx.before_send:
-            resolved_special_target: Request | AsyncErrorStub | None = (
-                err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+            resolved_special_target: Request | AsyncErrorStub | None = _resolve_err_target(
+                err_target, request_id, err_method, err_path
             )
-            status_box = [direct_submit_status(raw, status_code)]
-            on_status: Callable[[int], None] | None = functools.partial(set_status_box, status_box)
             before_send_ctx: ExceptionDispatchContext | None = ctx
+            if ctx.direct_submit_hooks and is_special:
+                box = [direct_submit_status(raw, status_code)]
+                status_box: list[int] | None = box
+                on_status: Callable[[int], None] | None = functools.partial(set_status_box, box)
+            else:
+                status_box = None
+                on_status = None
         else:
             resolved_special_target = None
             status_box = None
@@ -1031,26 +1053,41 @@ async def await_async_item(
             )
             base_hdr = content_type.encoded_header if content_type is not None else JSON_CONTENT_TYPE_COMPACT
             if obs_hooks:
-                resolved_target = (
-                    err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
+                obs_headers = await apply_observation_before_send_async(
+                    _resolve_err_target(err_target, request_id, err_method, err_path),
+                    status_code,
+                    obs_hooks,
                 )
-                obs_headers = await apply_observation_before_send_async(resolved_target, status_code, obs_hooks)
                 if obs_headers is not None:
                     base_hdr = base_hdr + obs_headers
             active_submit_raw(request_id, status_code, encoded, base_hdr)
             return
         if obs_hooks:
-            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
             response = materialize_response(raw, request_id, status_code, ctx.type_encoders)
-            active_submit(await _run_before_send_async(response, resolved_target, ctx))
+            active_submit(
+                await _run_before_send_async(
+                    response,
+                    _resolve_err_target(err_target, request_id, err_method, err_path),
+                    ctx,
+                )
+            )
             return
         active_submit(coerce_response(raw, request_id, status_code=status_code, type_encoders=ctx.type_encoders))
-        if ctx.before_send:
-            resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
-            await notify_direct_submit_async(ctx, resolved_target, direct_submit_status(raw, status_code))
+        if ctx.direct_submit_hooks:
+            await notify_direct_submit_async(
+                ctx,
+                _resolve_err_target(err_target, request_id, err_method, err_path),
+                direct_submit_status(raw, status_code),
+            )
     except Exception as exc:
-        resolved_target = err_target if err_target is not None else AsyncErrorStub(request_id, err_method, err_path)
-        active_submit(await handle_exception_async(exc, resolved_target, ctx, coerce_response=coerce_response))
+        active_submit(
+            await handle_exception_async(
+                exc,
+                _resolve_err_target(err_target, request_id, err_method, err_path),
+                ctx,
+                coerce_response=coerce_response,
+            )
+        )
 
 
 def runs_before_send(raw: Any) -> bool:

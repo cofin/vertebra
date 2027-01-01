@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import msgspec
 
+from vertebra.framework._app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.app import Vertebra
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import is_loaded_instance
@@ -130,29 +131,7 @@ def enter_app_server_lifespan(
 
 
 def _collect_app_plugins(app: Any) -> list[Any]:
-    collected: list[Any] = []
-    plugins_attr = getattr(app, "plugins", None)
-    if plugins_attr is not None:
-        cli_plugins = getattr(plugins_attr, "cli", None)
-        if cli_plugins is not None:
-            collected.extend(cli_plugins)
-        else:
-            raw = getattr(plugins_attr, "plugins", plugins_attr)
-            if isinstance(raw, (list, tuple, set, frozenset)):
-                collected.extend(raw)
-
-    state = getattr(app, "state", None)
-    state_plugin = _get_state_attr(state, "vertebra_plugin")
-    if state_plugin is not None and state_plugin not in collected:
-        collected.append(state_plugin)
-
-    mounts = getattr(app, "mounts", None)
-    if isinstance(mounts, (list, tuple)):
-        for entry in mounts:
-            if isinstance(entry, tuple) and len(entry) >= 2 and not isinstance(entry[1], str):
-                collected.extend(_collect_app_plugins(entry[1]))
-
-    return collected
+    return iter_app_plugins(app, include_state_plugin=True, recurse_mounts=True)
 
 
 def _ensure_litestar_integration(app: Any, *, native: bool) -> None:
@@ -162,7 +141,7 @@ def _ensure_litestar_integration(app: Any, *, native: bool) -> None:
     plugin_cls = plugin_mod.VertebraPlugin
 
     state = getattr(app, "state", None)
-    plugin = _get_state_attr(state, "vertebra_plugin")
+    plugin = get_state_attr(state, "vertebra_plugin")
     if not isinstance(plugin, plugin_cls):
         for candidate in _collect_app_plugins(app):
             if isinstance(candidate, plugin_cls):
@@ -184,7 +163,7 @@ def _ensure_asgi_plugin_integration(app: Any, module_name: str, *, native: bool)
     if plugin_mod is None:
         return
     plugin_cls = plugin_mod.VertebraPlugin
-    plugin = _get_state_attr(getattr(app, "state", None), "vertebra_plugin")
+    plugin = get_state_attr(getattr(app, "state", None), "vertebra_plugin")
     if isinstance(plugin, plugin_cls):
         plugin.ensure_finalized(app)
     else:
@@ -409,7 +388,7 @@ def extract_offload_config_json(app: Any) -> str | None:
         return None
 
     state = getattr(app, "state", None)
-    offload_json = _get_state_attr(state, "vertebra_offload_config_json")
+    offload_json = get_state_attr(state, "vertebra_offload_config_json")
     if isinstance(offload_json, str) and offload_json:
         return offload_json
 
@@ -437,19 +416,6 @@ def extract_offload_config_json(app: Any) -> str | None:
             return rendered
 
     return None
-
-
-def _get_state_attr(state: Any, key: str) -> Any:
-    if state is None:
-        return None
-    if isinstance(state, dict):
-        return state.get(key)
-    if hasattr(state, "get"):
-        with contextlib.suppress(Exception):
-            val = state.get(key)
-            if val is not None:
-                return val
-    return getattr(state, key, None)
 
 
 def _set_state_attr(state: Any, key: str, value: Any) -> None:

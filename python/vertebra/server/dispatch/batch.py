@@ -1,11 +1,10 @@
 """Vertebra request batch partitioning and dispatch execution."""
 
 import asyncio
-import contextvars
 import functools
 import inspect
 import types
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
 
@@ -33,6 +32,7 @@ from vertebra.server.dispatch.exceptions import (
 )
 from vertebra.server.dispatch.handlers import (
     HandlerSpec,
+    _bind_context_call,
     clone_request_for_path,
     compile_handler_spec,
     is_middleware_awaitable,
@@ -251,6 +251,56 @@ def _dispatch_sync_item(
         submit_exception(exc, req, ctx, submit_response, scheduler)
 
 
+def _resolve_effective_ctx(
+    base_ctx: ExceptionDispatchContext,
+    spec: HandlerSpec,
+    *,
+    contexts_premerged: bool,
+) -> ExceptionDispatchContext:
+    """Resolve the effective exception dispatch context for ``spec``."""
+    route_ctx = spec.exception_context
+    if route_ctx is None:
+        return base_ctx
+    return route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx)
+
+
+def _dispatch_sync_items(
+    items: Iterable[tuple[Request, HandlerSpec]],
+    dispatch_ctx: ExceptionDispatchContext,
+    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]],
+    scheduler: "EventLoopPool | None",
+    *,
+    contexts_premerged: bool,
+) -> None:
+    """Invoke synchronous native handlers and append raw results or flush on error."""
+    submit = submit_response
+    submit_raw = submit_response_raw
+    submit_batch = submit_batch_raw
+    dispatch_sync = dispatch_sync_native_result
+    for request, spec in items:
+        effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+        try:
+            raw = spec.invoker(request)
+            dispatch_sync(
+                raw,
+                request,
+                request.request_id,
+                spec.status_code,
+                spec.content_type,
+                effective_ctx,
+                raw_batch,
+                scheduler,
+                submit=submit,
+                submit_raw=submit_raw,
+                submit_batch=submit_batch,
+            )
+        except Exception as exc:
+            if raw_batch:
+                submit_batch(raw_batch)
+                raw_batch.clear()
+            submit_exception(exc, request, effective_ctx, submit, scheduler)
+
+
 def dispatch_sync_native_batch(
     batch: RequestBatch | Sequence[Request],
     handlers: Mapping[int, HandlerSpec],
@@ -276,40 +326,18 @@ def dispatch_sync_native_batch(
             return False
         append_resolved((request, spec))
     dispatch_ctx = exception_context if exception_context is not None else DEFAULT_EXCEPTION_CONTEXT
+    if not resolved:
+        return True
     raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
-    submit = submit_response
-    submit_raw = submit_response_raw
-    submit_batch = submit_batch_raw
-    dispatch_sync = dispatch_sync_native_result
-    for request, spec in resolved:
-        route_ctx = spec.exception_context
-        effective_ctx = (
-            dispatch_ctx
-            if route_ctx is None
-            else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-        )
-        try:
-            raw = spec.invoker(request)
-            dispatch_sync(
-                raw,
-                request,
-                request.request_id,
-                spec.status_code,
-                spec.content_type,
-                effective_ctx,
-                raw_batch,
-                scheduler,
-                submit=submit,
-                submit_raw=submit_raw,
-                submit_batch=submit_batch,
-            )
-        except Exception as exc:
-            if raw_batch:
-                submit_batch(raw_batch)
-                raw_batch.clear()
-            submit_exception(exc, request, effective_ctx, submit, scheduler)
+    _dispatch_sync_items(
+        resolved,
+        dispatch_ctx,
+        raw_batch,
+        scheduler,
+        contexts_premerged=contexts_premerged,
+    )
     if raw_batch:
-        submit_batch(raw_batch)
+        submit_batch_raw(raw_batch)
     return True
 
 
@@ -328,7 +356,7 @@ def dispatch_batch(
     """Dispatch a partitioned batch to native handlers and mounts."""
     dispatch_ctx = exception_context if exception_context is not None else DEFAULT_EXCEPTION_CONTEXT
 
-    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] = []
+    raw_batch: list[tuple[int, int, Any] | tuple[int, int, Any, bytes]] | None = None
 
     if app_middleware_pipeline is not None or app_middleware:
         partitioned = _dispatch_app_middleware_partition(
@@ -342,49 +370,20 @@ def dispatch_batch(
         )
 
     if partitioned.sync_native:
-        submit = submit_response
-        submit_raw = submit_response_raw
-        submit_batch = submit_batch_raw
-        dispatch_sync = dispatch_sync_native_result
-        for _idx, request, spec in partitioned.sync_native:
-            req_id = request.request_id
-            route_ctx = spec.exception_context
-            effective_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-            )
-            try:
-                raw = spec.invoker(request)
-                dispatch_sync(
-                    raw,
-                    request,
-                    req_id,
-                    spec.status_code,
-                    spec.content_type,
-                    effective_ctx,
-                    raw_batch,
-                    scheduler,
-                    submit=submit,
-                    submit_raw=submit_raw,
-                    submit_batch=submit_batch,
-                )
-            except Exception as exc:
-                if raw_batch:
-                    submit_batch(raw_batch)
-                    raw_batch.clear()
-                submit_exception(exc, request, effective_ctx, submit, scheduler)
+        raw_batch = []
+        _dispatch_sync_items(
+            ((request, spec) for _idx, request, spec in partitioned.sync_native),
+            dispatch_ctx,
+            raw_batch,
+            scheduler,
+            contexts_premerged=contexts_premerged,
+        )
 
     if partitioned.sync_thread:
         active_exec = executor or get_worker_executor()
         submit_thread = active_exec.submit
         for _idx, request, spec in partitioned.sync_thread:
-            route_ctx = spec.exception_context
-            thread_ctx = (
-                dispatch_ctx
-                if route_ctx is None
-                else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-            )
+            thread_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
             submit_thread(_dispatch_sync_item, request, spec, thread_ctx, scheduler)
 
     if partitioned.async_native:
@@ -393,98 +392,56 @@ def dispatch_batch(
             and not dispatch_ctx.has_header_emitting_observation_before_send
             and (scheduler is None or scheduler.size == 1)
         )
-        precomputed_async: list[tuple[Request, HandlerSpec, ExceptionDispatchContext, bool]] | None = None
         if scheduler is None:
-            precomputed_async = []
-            for _idx, request, spec in partitioned.async_native:
-                route_ctx = spec.exception_context
-                effective_ctx = (
-                    dispatch_ctx
-                    if route_ctx is None
-                    else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-                )
-                use_default_native = (
+            for _idx, _request, spec in partitioned.async_native:
+                effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+                if not (
                     native_eligible
                     and not effective_ctx.has_custom_pipeline
                     and not effective_ctx.has_header_emitting_observation_before_send
                     and not effective_ctx.type_encoders
-                )
-                if not use_default_native:
+                ):
                     msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
                     raise RuntimeError(msg)
-                precomputed_async.append((request, spec, effective_ctx, use_default_native))
-        native_items: list[
-            tuple[int, Any, int, Request] | tuple[int, Any, int, Request, bytes | None, ResponseContentType]
-        ] = []
-        async_coros: list[Coroutine[Any, Any, None]] = []
-        if precomputed_async is not None:
-            for request, spec, effective_ctx, use_default_native in precomputed_async:
-                req_id = request.request_id
-                try:
-                    coro = spec.invoker(request)
-                except Exception as exc:
-                    submit_exception(exc, request, effective_ctx, submit_response, scheduler)
-                    continue
-                if use_default_native:
-                    if effective_ctx.observation_before_send:
-                        coro = observe_native_coro(
-                            coro, request, spec.status_code, effective_ctx.observation_before_send
-                        )
-                    native_items.append(
-                        make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type)
-                    )
-                    continue
-                async_coros.append(
-                    make_async_item_coro(
-                        coro,
-                        req_id,
-                        request,
-                        spec,
-                        effective_ctx,
-                        submit=submit_response,
-                        submit_raw=submit_response_raw,
-                    )
+        native_items: (
+            list[tuple[int, Any, int, Request] | tuple[int, Any, int, Request, bytes | None, ResponseContentType]]
+            | None
+        ) = None
+        async_coros: list[Coroutine[Any, Any, None]] | None = None
+        for _idx, request, spec in partitioned.async_native:
+            req_id = request.request_id
+            effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+            try:
+                coro = spec.invoker(request)
+            except Exception as exc:
+                submit_exception(exc, request, effective_ctx, submit_response, scheduler)
+                continue
+            use_default_native = (
+                native_eligible
+                and not effective_ctx.has_custom_pipeline
+                and not effective_ctx.has_header_emitting_observation_before_send
+                and not effective_ctx.type_encoders
+            )
+            if use_default_native:
+                if effective_ctx.observation_before_send:
+                    coro = observe_native_coro(coro, request, spec.status_code, effective_ctx.observation_before_send)
+                if native_items is None:
+                    native_items = []
+                native_items.append(make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type))
+                continue
+            if async_coros is None:
+                async_coros = []
+            async_coros.append(
+                make_async_item_coro(
+                    coro,
+                    req_id,
+                    request,
+                    spec,
+                    effective_ctx,
+                    submit=submit_response,
+                    submit_raw=submit_response_raw,
                 )
-        else:
-            for _idx, request, spec in partitioned.async_native:
-                req_id = request.request_id
-                route_ctx = spec.exception_context
-                effective_ctx = (
-                    dispatch_ctx
-                    if route_ctx is None
-                    else (route_ctx if contexts_premerged else dispatch_ctx.merge_route(route_ctx))
-                )
-                try:
-                    coro = spec.invoker(request)
-                except Exception as exc:
-                    submit_exception(exc, request, effective_ctx, submit_response, scheduler)
-                    continue
-                use_default_native = (
-                    native_eligible
-                    and not effective_ctx.has_custom_pipeline
-                    and not effective_ctx.has_header_emitting_observation_before_send
-                    and not effective_ctx.type_encoders
-                )
-                if use_default_native:
-                    if effective_ctx.observation_before_send:
-                        coro = observe_native_coro(
-                            coro, request, spec.status_code, effective_ctx.observation_before_send
-                        )
-                    native_items.append(
-                        make_native_async_item(req_id, coro, spec.status_code, request, spec.content_type)
-                    )
-                    continue
-                async_coros.append(
-                    make_async_item_coro(
-                        coro,
-                        req_id,
-                        request,
-                        spec,
-                        effective_ctx,
-                        submit=submit_response,
-                        submit_raw=submit_response_raw,
-                    )
-                )
+            )
         if native_items:
             if raw_batch:
                 submit_batch_raw(raw_batch)
@@ -493,10 +450,7 @@ def dispatch_batch(
                 native_items,
                 loop_obj=scheduler.primary_loop if scheduler is not None else None,
             )
-        if async_coros:
-            if scheduler is None:
-                msg = "dispatch_batch requires an EventLoopPool scheduler for async handlers or RSGI mounts"
-                raise RuntimeError(msg)
+        if async_coros and scheduler is not None:
             schedule_coros(scheduler, async_coros)
 
     if partitioned.discovery:
@@ -506,7 +460,7 @@ def dispatch_batch(
         resolved_lookup = mount_lookup or {prefix: (adapter, protocol) for prefix, adapter, protocol in mount_runners}
         for prefix, entries in partitioned.mounts.items():
             adapter, protocol = resolved_lookup[prefix]
-            if protocol == "asgi":
+            if protocol in {"asgi", "wsgi"}:
                 adapter.spawn_batch([req for _idx, req in entries])
             elif protocol == "rsgi":
                 adapter.spawn_batch(
@@ -518,10 +472,10 @@ def dispatch_batch(
                     msg = "dispatch_batch requires an EventLoopPool scheduler for mounted Vertebra apps"
                     raise RuntimeError(msg)
                 schedule_coros(scheduler, [adapter.run(req, submit_response) for _idx, req in entries])
-            elif protocol == "wsgi":
-                adapter.spawn_batch([req for _idx, req in entries])
 
     if partitioned.unmatched:
+        if raw_batch is None:
+            raw_batch = []
         _dispatch_unmatched_items(
             partitioned.unmatched,
             dispatch_ctx=dispatch_ctx,
@@ -722,7 +676,7 @@ def compile_worker_middleware_pipeline(
                 active_exec = executor or get_worker_executor()
                 raw = await asyncio.get_running_loop().run_in_executor(
                     active_exec,
-                    functools.partial(contextvars.copy_context().run, spec.invoker, request),
+                    _bind_context_call(spec.invoker, request),
                 )
             else:
                 raw = spec.invoker(request)

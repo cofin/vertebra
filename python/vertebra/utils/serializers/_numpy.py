@@ -3,6 +3,7 @@
 Aligned with vtb.
 """
 
+import sys
 import threading
 from typing import Any, ClassVar, Final, cast
 
@@ -44,7 +45,7 @@ def _resolve_numpy_types() -> tuple[type[Any], type[Any]] | None:
 
 def numpy_array_enc_hook(value: Any) -> Any:
     """Encode NumPy arrays and scalars to JSON-compatible values."""
-    if not NUMPY_INSTALLED:
+    if sys.modules.get("numpy") is None or not NUMPY_INSTALLED:
         return value
     numpy_types = _resolve_numpy_types()
     if numpy_types is None:

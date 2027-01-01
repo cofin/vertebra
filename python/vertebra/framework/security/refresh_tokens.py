@@ -38,6 +38,7 @@ from vertebra.framework.security.primitives import (
     new_event_id,
     new_id,
     utc_now,
+    valid_security_epoch,
 )
 from vertebra.framework.security.principal import AssuranceTrait, AuthenticationEvidence, Principal
 from vertebra.framework.security.sessions import SET_COOKIES_STATE_KEY
@@ -564,7 +565,7 @@ class TokenPairService:
                 return VerificationUnavailable()
         elif isinstance(principal_or_account, Principal):
             raw_epoch = principal_or_account.claims.get("se")
-            effective_epoch = raw_epoch if type(raw_epoch) is int and 0 <= raw_epoch <= _MAX_SECURITY_EPOCH else 0
+            effective_epoch = raw_epoch if valid_security_epoch(raw_epoch) else 0
         else:
             effective_epoch = principal_or_account.security_epoch
 
@@ -878,7 +879,6 @@ class TokenPairService:
         return revoked_count
 
 
-_MAX_SECURITY_EPOCH: Final[int] = 9_223_372_036_854_775_807
 _OUTCOME_ROTATED: Final[str] = "rotated"
 _OUTCOME_REPLAY_DETECTED: Final[str] = "replay_detected"
 _OUTCOME_REVOKED: Final[str] = "revoked"

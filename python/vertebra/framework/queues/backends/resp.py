@@ -1,5 +1,6 @@
 """Shared RESP3 Streams and Lua script queue backend and durable queue store primitives."""
 
+import functools
 import hashlib
 import inspect
 import logging
@@ -37,7 +38,7 @@ from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
 __all__ = (
     "REDIS_QUEUE_DIALECT",
@@ -278,19 +279,36 @@ class RESPStreamQueueBackend(NackMixin):
     """Shared distributed task queue backend powered by RESP3 Streams and Sorted Sets."""
 
     __slots__ = (
+        "_caps_client",
         "_claim_id",
         "_client",
         "_config",
+        "_consumer_group",
         "_created_groups",
+        "_default_lane",
+        "_delete_fn",
+        "_dlq_max_len",
         "_entry_locations",
+        "_has_ack_cleanup",
+        "_has_evalsha",
+        "_has_pipeline",
+        "_has_pipeline_commands",
+        "_has_script_load",
+        "_has_xclaim",
         "_last_autoclaim_at",
         "_last_promote_at",
         "_next_scheduled_due",
         "_notification_source",
         "_prefix",
         "_script_shas",
+        "_store",
+        "_store_cancel_claimed",
+        "_store_is_resp",
+        "_store_renew_claims",
+        "_store_request_cancel",
         "_sync_client",
         "_sync_notification_source",
+        "_visibility_timeout_seconds",
     )
 
     _DIALECT: ClassVar[RESPQueueDialect]
@@ -314,6 +332,21 @@ class RESPStreamQueueBackend(NackMixin):
         self._config = config or QueueConfig()
         self._claim_id = make_claim_id(self._config.consumer_name)
         self._prefix = getattr(self._config, "stream_prefix", self._DIALECT.default_key_prefix)
+        self._consumer_group: str = getattr(self._config, "consumer_group", "vertebra-workers")
+        self._default_lane: str = str(getattr(self._config, "default_lane", "io"))
+        self._visibility_timeout_seconds: float = float(getattr(self._config, "visibility_timeout_seconds", 60.0))
+        self._dlq_max_len: int = int(getattr(self._config, "dlq_max_len", 10_000) or 0)
+        store = getattr(self._config, "store", None)
+        self._store: Any = store
+        self._store_is_resp: bool = isinstance(store, RESPQueueStoreBase)
+        renew_fn: Any = getattr(store, "renew_claims", None) if self._store_is_resp else None
+        self._store_renew_claims: Callable[..., Any] | None = renew_fn if callable(renew_fn) else None
+        req_cancel_fn: Any = getattr(store, "request_cancel", None) if self._store_is_resp else None
+        self._store_request_cancel: Callable[..., Any] | None = req_cancel_fn if callable(req_cancel_fn) else None
+        cancel_claimed_fn: Any = getattr(store, "cancel_claimed", None) if self._store_is_resp else None
+        self._store_cancel_claimed: Callable[..., Any] | None = (
+            cancel_claimed_fn if callable(cancel_claimed_fn) else None
+        )
         self._notification_source = notification_source
         self._sync_notification_source = sync_notification_source
         self._client: AsyncRESPStreamClient = client if client is not None else self._build_client(self._config)
@@ -324,6 +357,8 @@ class RESPStreamQueueBackend(NackMixin):
         self._next_scheduled_due: float | None = None
         self._last_autoclaim_at: dict[str, float] = {}
         self._script_shas: dict[str, str] = {}
+        self._caps_client: Any = None
+        self._cache_client_caps(self._client)
 
     @property
     def claim_id(self) -> str:
@@ -461,39 +496,31 @@ class RESPStreamQueueBackend(NackMixin):
             await self.promote_scheduled()
             self._last_promote_at = mono_now
 
-        min_idle_ms = int(self._config.visibility_timeout_seconds * 1000)
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        min_idle_ms = int(self._visibility_timeout_seconds * 1000)
+        consumer_group = self._consumer_group
+        client = self._client
+        stream_keys = tuple(f"{self._prefix}:lane:{lane}" for lane in lanes)
         claimed: list[TaskEnvelope] = []
 
-        for lane in lanes:
+        for stream_key in stream_keys:
             if len(claimed) >= batch_size:
                 break
-            stream_key = f"{self._prefix}:lane:{lane}"
             await self._ensure_group(stream_key, consumer_group)
 
             last_claim = self._last_autoclaim_at.get(stream_key, 0.0)
             if last_claim == 0.0 or interval <= 0.0 or (mono_now - last_claim) >= interval:
                 remaining = batch_size - len(claimed)
-                try:
-                    _, recovered_entries, _ = await self._client.xautoclaim(
+                _, recovered_entries, _ = await self._retry_on_nogroup(
+                    (stream_key,),
+                    functools.partial(
+                        client.xautoclaim,
                         stream_key,
                         consumer_group,
                         self._claim_id,
                         min_idle_ms,
                         count=remaining,
-                    )
-                except DatabaseError as exc:
-                    if not _is_nogroup_error(exc):
-                        raise
-                    self._created_groups.discard((stream_key, consumer_group))
-                    await self._ensure_group(stream_key, consumer_group)
-                    _, recovered_entries, _ = await self._client.xautoclaim(
-                        stream_key,
-                        consumer_group,
-                        self._claim_id,
-                        min_idle_ms,
-                        count=remaining,
-                    )
+                    ),
+                )
                 self._last_autoclaim_at[stream_key] = mono_now
                 for entry_id, fields in recovered_entries:
                     envelope = self._decode_envelope(fields, entry_id)
@@ -506,38 +533,22 @@ class RESPStreamQueueBackend(NackMixin):
                     claimed.append(reclaimed_env)
 
         if len(claimed) < batch_size:
-            read_streams = {f"{self._prefix}:lane:{lane}": ">" for lane in lanes}
+            read_streams = dict.fromkeys(stream_keys, ">")
             block_ms = int(timeout_seconds * 1000) if timeout_seconds > 0 else None
             remaining = batch_size - len(claimed)
-            try:
-                read_results = await self._client.xreadgroup(
+            read_results = await self._retry_on_nogroup(
+                stream_keys,
+                lambda: client.xreadgroup(
                     consumer_group,
                     self._claim_id,
                     read_streams,
                     count=remaining,
                     block=block_ms,
-                )
-            except DatabaseError as exc:
-                if not _is_nogroup_error(exc):
-                    raise
-                for stream_key in read_streams:
-                    self._created_groups.discard((stream_key, consumer_group))
-                    await self._ensure_group(stream_key, consumer_group)
-                read_results = await self._client.xreadgroup(
-                    consumer_group,
-                    self._claim_id,
-                    read_streams,
-                    count=remaining,
-                    block=block_ms,
-                )
+                ),
+            )
             for stream_name, entries in read_results:
                 resolved_stream = _decode_str(stream_name) if stream_name else ""
-                for item in entries:
-                    if isinstance(item, (list, tuple)) and len(item) >= 2:
-                        entry_id = item[0].decode("utf-8") if isinstance(item[0], bytes) else str(item[0])
-                        fields = item[1]
-                    else:
-                        continue
+                for entry_id, fields in _decode_stream_entries(entries):
                     env = self._decode_envelope(fields, entry_id)
                     self._remember_entry(
                         env.task_id,
@@ -556,7 +567,7 @@ class RESPStreamQueueBackend(NackMixin):
         """Acknowledge completed stream entry via XACK and pipelined cleanup."""
         if not envelope.receipt_handle:
             return False
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        consumer_group = self._consumer_group
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
         acked = await self._client.xack(
             stream_key,
@@ -578,7 +589,7 @@ class RESPStreamQueueBackend(NackMixin):
         """Release a claimed stream entry back to ready or scheduled status without incrementing attempt."""
         if not envelope.receipt_handle:
             return False
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        consumer_group = self._consumer_group
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
         now = time.time()
         has_delay = delay_seconds is not None and delay_seconds > 0.0
@@ -653,25 +664,19 @@ class RESPStreamQueueBackend(NackMixin):
         if not task_ids:
             return QueueHeartbeatResult()
 
-        effective_lease = (
-            lease_seconds
-            if lease_seconds is not None
-            else float(getattr(self._config, "visibility_timeout_seconds", 60.0))
-        )
+        effective_lease = lease_seconds if lease_seconds is not None else self._visibility_timeout_seconds
         if isinstance(effective_lease, bool) or not math.isfinite(effective_lease) or effective_lease <= 0.0:
             msg = "lease_seconds must be > 0"
             raise ImproperConfigurationError(msg)
 
-        store = getattr(self._config, "store", None)
-        if isinstance(store, RESPQueueStoreBase):
-            renew_fn: Callable[..., Any] | None = getattr(store, "renew_claims", None)
-            if callable(renew_fn):
-                res = renew_fn(task_ids, worker_id=self._claim_id, lease_seconds=effective_lease)
-                if inspect.isawaitable(res):
-                    return cast("QueueHeartbeatResult", await res)
-                return cast("QueueHeartbeatResult", res)
+        if self._store_renew_claims is not None:
+            res = self._store_renew_claims(task_ids, worker_id=self._claim_id, lease_seconds=effective_lease)
+            if inspect.isawaitable(res):
+                return cast("QueueHeartbeatResult", await res)
+            return cast("QueueHeartbeatResult", res)
 
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        client = self._ensure_client_caps()
+        consumer_group = self._consumer_group
         if isinstance(envelope_or_ids, TaskEnvelope) and envelope_or_ids.receipt_handle:
             locations: dict[str, tuple[str, str]] = {
                 envelope_or_ids.task_id: (
@@ -693,12 +698,12 @@ class RESPStreamQueueBackend(NackMixin):
                 loc = locations.get(tid)
                 if loc is not None:
                     commands.append(["XCLAIM", loc[0], consumer_group, self._claim_id, "0", loc[1], "JUSTID"])
-            if isinstance(self._client, _PipelineCommandsCapable):
-                raw_results = await self._client.pipeline_commands(commands)
+            if self._has_pipeline_commands:
+                raw_results = await cast("_PipelineCommandsCapable", client).pipeline_commands(commands)
                 if isinstance(raw_results, list | tuple) and len(raw_results) == len(commands):
                     pipelined_results = list(raw_results)
-            elif isinstance(self._client, _PipelineCapable):
-                pipe = self._client.pipeline()
+            elif self._has_pipeline:
+                pipe = cast("_PipelineCapable", client).pipeline()
                 if isinstance(pipe, _CommandResultsPipeline):
                     for command in commands:
                         pipe.execute_command(command)
@@ -756,18 +761,15 @@ class RESPStreamQueueBackend(NackMixin):
 
     async def request_cancel(self, task_id: str) -> bool:
         """Flag an active task with a short-TTL cancel marker in RESP or forward to bound store."""
-        store = getattr(self._config, "store", None)
-        if isinstance(store, RESPQueueStoreBase):
-            req_fn: Callable[..., Any] | None = getattr(store, "request_cancel", None)
-            if callable(req_fn):
-                res = req_fn(task_id)
-                return bool(await res if inspect.isawaitable(res) else res)
+        if self._store_request_cancel is not None:
+            res = self._store_request_cancel(task_id)
+            return bool(await res if inspect.isawaitable(res) else res)
         if not task_id:
             return False
         locations = await self._locate_entries((task_id,), verify_cached=True)
         if task_id not in locations:
             return False
-        ttl_seconds = max(60.0, float(getattr(self._config, "visibility_timeout_seconds", 60.0)) * 2.0)
+        ttl_seconds = max(60.0, self._visibility_timeout_seconds * 2.0)
         await self._client.set(self._cancel_key(task_id), "1", px=max(1, int(ttl_seconds * 1000)))
         return True
 
@@ -780,7 +782,7 @@ class RESPStreamQueueBackend(NackMixin):
         send_to_dlq: bool = False,
     ) -> tuple[bool, DeadLetterEntry | None]:
         """Nack task envelope and report whether the claim settlement succeeded."""
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        consumer_group = self._consumer_group
         err_type = type(error).__name__ if isinstance(error, Exception) else "TaskExecutionError"
         err_msg = str(error)
         result: DeadLetterEntry | None = None
@@ -806,7 +808,7 @@ class RESPStreamQueueBackend(NackMixin):
             )
             dlq_payload = encode_json_bytes(dlq_entry).decode("utf-8")
             dest_key = dlq_key
-            dest_maxlen = int(getattr(self._config, "dlq_max_len", 10_000) or 0)
+            dest_maxlen = self._dlq_max_len
             dest_fields = ("payload", dlq_payload, "dlq_id", dlq_id)
             result = dlq_entry
         else:
@@ -1091,8 +1093,8 @@ class RESPStreamQueueBackend(NackMixin):
 
     async def cancel_task(self, task_id: str, include_running: bool = False) -> bool:
         """Cancel a queued task in a lane stream and record cancelled result metadata."""
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
-        default_lane = str(getattr(self._config, "default_lane", "io"))
+        consumer_group = self._consumer_group
+        default_lane = self._default_lane
         for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
             stream_key = f"{self._prefix}:lane:{lane}"
             for entry_id, fields in await self._collect_stream_entries(stream_key):
@@ -1116,20 +1118,17 @@ class RESPStreamQueueBackend(NackMixin):
 
     async def cancel_claimed(self, envelope: TaskEnvelope, *, error: str | None = None) -> bool:
         """Cancel an active claimed entry fenced on current consumer ownership."""
-        store = getattr(self._config, "store", None)
-        if isinstance(store, RESPQueueStoreBase):
-            cancel_fn: Callable[..., Any] | None = getattr(store, "cancel_claimed", None)
-            if callable(cancel_fn):
-                res = cancel_fn(
-                    envelope.task_id,
-                    attempt=envelope.attempt,
-                    worker_id=self._claim_id,
-                    error=error,
-                )
-                return bool(await res if inspect.isawaitable(res) else res)
+        if self._store_cancel_claimed is not None:
+            res = self._store_cancel_claimed(
+                envelope.task_id,
+                attempt=envelope.attempt,
+                worker_id=self._claim_id,
+                error=error,
+            )
+            return bool(await res if inspect.isawaitable(res) else res)
         if not envelope.receipt_handle:
             return False
-        consumer_group = getattr(self._config, "consumer_group", "vertebra-workers")
+        consumer_group = self._consumer_group
         stream_key = f"{self._prefix}:lane:{envelope.lane}"
         cancelled = await self._eval_lua(
             _CANCEL_CLAIMED_STREAM_LUA,
@@ -1214,9 +1213,9 @@ class RESPStreamQueueBackend(NackMixin):
             current_str = current.decode("utf-8") if isinstance(current, bytes) else str(current)
             if current_str != expected_task_id:
                 return False
-        delete_fn: Callable[..., Any] | None = getattr(self._client, "delete", None)
-        if callable(delete_fn):
-            deleted = await delete_fn(ident_key)
+        self._ensure_client_caps()
+        if self._delete_fn is not None:
+            deleted = await self._delete_fn(ident_key)
             return bool(deleted)
         result = await self._eval_lua(_DEL_KEY_LUA, 1, ident_key)
         return bool(result)
@@ -1238,8 +1237,40 @@ class RESPStreamQueueBackend(NackMixin):
         if self._next_scheduled_due is None or due_at < self._next_scheduled_due:
             self._next_scheduled_due = due_at
 
+    def _cache_client_caps(self, client: AsyncRESPStreamClient) -> None:
+        self._caps_client = client
+        self._has_evalsha = isinstance(client, _EvalShaCapable)
+        self._has_script_load = isinstance(client, _ScriptLoadCapable)
+        self._has_ack_cleanup = isinstance(client, _AckCleanupCapable)
+        self._has_pipeline_commands = isinstance(client, _PipelineCommandsCapable)
+        self._has_pipeline = isinstance(client, _PipelineCapable)
+        self._has_xclaim = isinstance(client, _XClaimCapable)
+        delete_fn: Any = getattr(client, "delete", None)
+        self._delete_fn: Callable[..., Any] | None = delete_fn if callable(delete_fn) else None
+
+    def _ensure_client_caps(self) -> AsyncRESPStreamClient:
+        client = self._client
+        if client is not self._caps_client:
+            self._cache_client_caps(client)
+        return client
+
+    async def _retry_on_nogroup[T](
+        self,
+        stream_keys: Sequence[str],
+        operation: "Callable[[], Awaitable[T]]",
+    ) -> T:
+        try:
+            return await operation()
+        except DatabaseError as exc:
+            if not _is_nogroup_error(exc):
+                raise
+            for stream_key in stream_keys:
+                self._created_groups.discard((stream_key, self._consumer_group))
+                await self._ensure_group(stream_key, self._consumer_group)
+            return await operation()
+
     def _maintenance_interval(self) -> float:
-        vis = float(self._config.visibility_timeout_seconds)
+        vis = self._visibility_timeout_seconds
         if vis <= 0.25:
             return 0.0
         return min(1.0, vis / 4.0)
@@ -1261,32 +1292,32 @@ class RESPStreamQueueBackend(NackMixin):
         self._created_groups.add(pair)
 
     async def _eval_lua(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
-        client = self._client
-        if isinstance(client, _EvalShaCapable):
+        client = self._ensure_client_caps()
+        if self._has_evalsha:
             sha = self._script_shas.get(script)
             if sha is None:
                 sha = hashlib.sha1(script.encode("utf-8"), usedforsecurity=False).hexdigest()
                 self._script_shas[script] = sha
             try:
-                return await client.evalsha(sha, numkeys, *keys_and_args)
+                return await cast("_EvalShaCapable", client).evalsha(sha, numkeys, *keys_and_args)
             except DatabaseError as exc:
                 if "NOSCRIPT" not in str(exc):
                     raise
-                if isinstance(client, _ScriptLoadCapable):
-                    loaded_sha = _decode_str(await client.script_load(script))
+                if self._has_script_load:
+                    loaded_sha = _decode_str(await cast("_ScriptLoadCapable", client).script_load(script))
                     if loaded_sha:
                         self._script_shas[script] = loaded_sha
-                        return await client.evalsha(loaded_sha, numkeys, *keys_and_args)
+                        return await cast("_EvalShaCapable", client).evalsha(loaded_sha, numkeys, *keys_and_args)
         return await client.eval(script, numkeys, *keys_and_args)
 
     async def _cleanup_acked_entry(self, stream_key: str, entry_id: str, task_id: str) -> None:
         cancel_key = self._cancel_key(task_id)
-        client = self._client
-        if isinstance(client, _AckCleanupCapable):
-            await client.ack_cleanup(stream_key, entry_id, cancel_key)
+        client = self._ensure_client_caps()
+        if self._has_ack_cleanup:
+            await cast("_AckCleanupCapable", client).ack_cleanup(stream_key, entry_id, cancel_key)
             return
-        if isinstance(client, _PipelineCapable):
-            pipe = client.pipeline()
+        if self._has_pipeline:
+            pipe = cast("_PipelineCapable", client).pipeline()
             if isinstance(pipe, _StreamDeletePipeline):
                 pipe.xdel(stream_key, entry_id)
                 pipe.delete(cancel_key)
@@ -1354,8 +1385,9 @@ class RESPStreamQueueBackend(NackMixin):
         self._entry_locations.pop(task_id, None)
 
     async def _xclaim_pel_entry(self, stream_key: str, consumer_group: str, entry_id: str) -> bool:
-        if isinstance(self._client, _XClaimCapable):
-            claimed = await self._client.xclaim(
+        client = self._ensure_client_caps()
+        if self._has_xclaim:
+            claimed = await cast("_XClaimCapable", client).xclaim(
                 stream_key,
                 consumer_group,
                 self._claim_id,
@@ -1398,7 +1430,7 @@ class RESPStreamQueueBackend(NackMixin):
         if not missing:
             return found
 
-        default_lane = str(getattr(self._config, "default_lane", "io"))
+        default_lane = self._default_lane
         for lane in dict.fromkeys(("cpu", "io", "agent", default_lane)):
             if not missing:
                 break
@@ -1471,9 +1503,9 @@ class RESPStreamQueueBackend(NackMixin):
 
     async def _clear_cancel_marker(self, task_id: str) -> None:
         cancel_key = self._cancel_key(task_id)
-        delete_fn: Callable[..., Any] | None = getattr(self._client, "delete", None)
-        if callable(delete_fn):
-            await delete_fn(cancel_key)
+        self._ensure_client_caps()
+        if self._delete_fn is not None:
+            await self._delete_fn(cancel_key)
             return
         result = await self._eval_lua(_DEL_KEY_LUA, 1, cancel_key)
         if result is None:

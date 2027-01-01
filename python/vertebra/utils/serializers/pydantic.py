@@ -106,9 +106,11 @@ def has_pydantic_core_schema(target_type: Any) -> bool:
 
 def is_pydantic_schema_type(target_type: Any) -> bool:
     """Return True when ``target_type`` is a Pydantic schema class, compound annotation, or custom core-schema type."""
-    if not PYDANTIC_INSTALLED:
-        return False
-    return _is_pydantic_schema_type_inner(target_type, set())
+    if isinstance(target_type, type):
+        if target_type in NON_PYDANTIC_FAST_TYPES:
+            return False
+        return any(hasattr(target_type, attr) for attr in _PYDANTIC_CLASS_ATTRS) and bool(PYDANTIC_INSTALLED)
+    return _is_pydantic_schema_type_inner(target_type, set()) and bool(PYDANTIC_INSTALLED)
 
 
 def _is_pydantic_schema_type_inner(target_type: Any, seen: set[int]) -> bool:

@@ -6,17 +6,16 @@ import inspect
 import logging
 import sys
 import threading
-import types
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, Final, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from vertebra._vertebra import (
     Request,
     Response,
 )
 from vertebra.framework.exceptions import AsyncErrorStub
-from vertebra.server.dispatch.exceptions import ExceptionDispatchContext
+from vertebra.server.dispatch.exceptions import ExceptionDispatchContext, is_awaitable_fast
 from vertebra.server.loops import spawn_loop_task
 from vertebra.server.responses.media import to_str_header_pairs
 from vertebra.typing import UnsupportedBackendError
@@ -28,24 +27,16 @@ if TYPE_CHECKING:
 __all__ = ("get_worker_executor", "shutdown_worker_executor")
 log = logging.getLogger(__name__)
 _EXECUTOR_LOCK = threading.Lock()
-_NONE_TYPE: Final[type[None]] = type(None)
-_COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
 
 _WORKER_EXECUTOR: ThreadPoolExecutor | None = None
-
-
-def _is_awaitable_fast(value: Any) -> bool:
-    val_type = type(value)
-    if val_type is _NONE_TYPE or val_type is Response or val_type is bytes:
-        return False
-    if val_type is _COROUTINE_TYPE:
-        return True
-    return inspect.isawaitable(value)
 
 
 def get_worker_executor(min_workers: int = 32) -> ThreadPoolExecutor:
     """Return the lazily initialized worker-scoped ThreadPoolExecutor."""
     global _WORKER_EXECUTOR
+    pool = _WORKER_EXECUTOR
+    if pool is not None:
+        return pool
     with _EXECUTOR_LOCK:
         if _WORKER_EXECUTOR is None:
             _WORKER_EXECUTOR = ThreadPoolExecutor(
@@ -150,7 +141,7 @@ async def run_background_tasks_async(
         task_ctx = base_ctx.copy()
         try:
             result = task_ctx.run(task)
-            if _is_awaitable_fast(result):
+            if is_awaitable_fast(result):
                 await _run_awaitable_in_context(result, task_ctx)
         except Exception:
             log.exception("Background task %r failed after response submission", task)
@@ -195,7 +186,7 @@ def run_background_tasks_sync(
                     continue
             else:
                 result = task_ctx.run(task)
-            if _is_awaitable_fast(result):
+            if is_awaitable_fast(result):
                 coro = _run_background_tail_async(
                     result,
                     task,
@@ -216,8 +207,9 @@ def run_background_tasks_sync(
 
 async def _notify_direct_submit_tail_async(
     first_awaitable: Any,
-    first_hook: Any,
-    remaining_hooks: Sequence[Any],
+    first_hook: Callable[..., Any],
+    ctx: ExceptionDispatchContext,
+    start_index: int,
     request: Request | AsyncErrorStub,
     status_code: int,
 ) -> None:
@@ -226,34 +218,26 @@ async def _notify_direct_submit_tail_async(
         await first_awaitable
     except Exception:
         log.exception("on_direct_submit hook %r failed for request %s", first_hook, request.request_id)
-    for hook in remaining_hooks:
-        on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is None:
-            continue
-        try:
-            result = on_direct(request, status_code)
-            if _is_awaitable_fast(result):
-                await result
-        except Exception:
-            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+    if start_index < len(ctx.direct_submit_hooks):
+        await notify_direct_submit_async(ctx, request, status_code, _start_index=start_index)
 
 
 async def notify_direct_submit_async(
     ctx: ExceptionDispatchContext,
     request: Request | AsyncErrorStub,
     status_code: int,
+    *,
+    _start_index: int = 0,
 ) -> None:
     """Notify ``before_send`` hooks on direct-submit completion, awaiting async hooks cleanly."""
-    for hook in ctx.before_send:
-        on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is None:
-            continue
+    hooks = ctx.direct_submit_hooks
+    for on_direct in hooks[_start_index:] if _start_index else hooks:
         try:
             result = on_direct(request, status_code)
-            if _is_awaitable_fast(result):
+            if is_awaitable_fast(result):
                 await result
         except Exception:
-            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+            log.exception("on_direct_submit hook %r failed for request %s", on_direct, request.request_id)
 
 
 def notify_direct_submit(
@@ -265,17 +249,16 @@ def notify_direct_submit(
     coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
 ) -> None:
     """Notify ``before_send`` hooks that opt into direct-submit completion cleanup."""
-    for idx, hook in enumerate(ctx.before_send):
-        on_direct = getattr(hook, "on_direct_submit", None)
-        if on_direct is None:
-            continue
+    hooks = ctx.direct_submit_hooks
+    for idx, on_direct in enumerate(hooks):
         try:
             result = on_direct(request, status_code)
-            if _is_awaitable_fast(result):
+            if is_awaitable_fast(result):
                 coro = _notify_direct_submit_tail_async(
                     result,
-                    hook,
-                    ctx.before_send[idx + 1 :],
+                    on_direct,
+                    ctx,
+                    idx + 1,
                     request,
                     status_code,
                 )
@@ -287,24 +270,12 @@ def notify_direct_submit(
                     run_or_schedule_coro(coro)
                 return
         except Exception:
-            log.exception("on_direct_submit hook %r failed for request %s", hook, request.request_id)
+            log.exception("on_direct_submit hook %r failed for request %s", on_direct, request.request_id)
 
 
 def set_status_box(box: list[int], status_code: int) -> None:
     """Update a mutable single-item status box for deferred direct-submit completion."""
     box[0] = status_code
-
-
-def notify_direct_submit_from_box(
-    ctx: ExceptionDispatchContext,
-    request: Request | AsyncErrorStub,
-    status_box: list[int],
-    *,
-    scheduler: "EventLoopPool | None" = None,
-    coro_runner: Callable[[Coroutine[Any, Any, Any]], Any] | None = None,
-) -> None:
-    """Invoke ``_notify_direct_submit`` using the final observed status stored in ``status_box``."""
-    notify_direct_submit(ctx, request, status_box[0], scheduler=scheduler, coro_runner=coro_runner)
 
 
 class DirectSubmitCallback:
@@ -381,7 +352,7 @@ def invoke_on_complete(
         on_complete(scheduler=scheduler)
         return
     res = on_complete()
-    if _is_awaitable_fast(res):
+    if is_awaitable_fast(res):
         coro = _await_coro_discard(res)
         if scheduler is not None:
             schedule_coros(scheduler, [coro])
@@ -395,7 +366,7 @@ async def _invoke_on_complete_async(on_complete: Callable[[], Any]) -> None:
         await on_complete.notify_async()
         return
     res = on_complete()
-    if _is_awaitable_fast(res):
+    if is_awaitable_fast(res):
         await res
 
 

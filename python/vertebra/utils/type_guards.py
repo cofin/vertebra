@@ -3,6 +3,7 @@
 import functools
 import inspect
 import operator
+import sys
 import types
 from collections.abc import Mapping
 from dataclasses import Field
@@ -22,7 +23,6 @@ from typing import (
 )
 
 import msgspec
-from msgspec.inspect import is_struct, is_struct_type
 
 from vertebra import typing as vertebra_typing
 from vertebra.typing import (
@@ -172,7 +172,7 @@ def is_pydantic_model(obj: Any) -> TypeGuard["BaseModel"]:
     target = obj if isinstance(obj, type) else type(obj)
     if hasattr(target, "__pydantic_validator__"):
         return True
-    if not PYDANTIC_INSTALLED:
+    if sys.modules.get("pydantic") is None or not PYDANTIC_INSTALLED:
         return False
     base_model = vertebra_typing.BaseModel
     if isinstance(obj, type):
@@ -189,7 +189,7 @@ def is_pydantic_model_type(obj: Any) -> TypeGuard[type["BaseModel"]]:
         return False
     if hasattr(obj, "__pydantic_validator__"):
         return True
-    if not PYDANTIC_INSTALLED:
+    if sys.modules.get("pydantic") is None or not PYDANTIC_INSTALLED:
         return False
     try:
         return issubclass(obj, vertebra_typing.BaseModel)
@@ -199,12 +199,12 @@ def is_pydantic_model_type(obj: Any) -> TypeGuard[type["BaseModel"]]:
 
 def is_msgspec_struct(obj: Any) -> TypeGuard[msgspec.Struct]:
     """Check if a value is a ``msgspec.Struct`` class or instance."""
-    return is_struct(obj) or is_struct_type(obj)
+    return isinstance(obj, msgspec.Struct) or (isinstance(obj, type) and issubclass(obj, msgspec.Struct))
 
 
 def is_msgspec_struct_type(obj: Any) -> TypeGuard[type[msgspec.Struct]]:
     """Check if ``obj`` is a ``msgspec.Struct`` subclass rather than an instance."""
-    return is_struct_type(obj)
+    return isinstance(obj, type) and issubclass(obj, msgspec.Struct)
 
 
 def is_coroutine_callable(obj: Any) -> bool:
@@ -236,16 +236,23 @@ def is_generator_callable(obj: Any) -> bool:
 
 def is_attrs_instance(obj: Any) -> bool:
     """Check if a value is an ``attrs`` class instance."""
-    if isinstance(obj, type) or not ATTRS_INSTALLED:
+    if isinstance(obj, type):
         return False
-    return bool(vertebra_typing.attrs_has(obj.__class__))
+    target = obj.__class__
+    if hasattr(target, "__attrs_attrs__"):
+        return True
+    if sys.modules.get("attrs") is None or not ATTRS_INSTALLED:
+        return False
+    return bool(vertebra_typing.attrs_has(target))
 
 
 def is_attrs_schema(obj: Any) -> bool:
     """Check if a value is an ``attrs`` class or instance."""
-    if not ATTRS_INSTALLED:
-        return False
     target = obj if isinstance(obj, type) else obj.__class__
+    if hasattr(target, "__attrs_attrs__"):
+        return True
+    if sys.modules.get("attrs") is None or not ATTRS_INSTALLED:
+        return False
     return bool(vertebra_typing.attrs_has(target))
 
 
@@ -289,11 +296,12 @@ def extract_dataclass_fields(
             continue
         if exclude is not None and field.name in exclude:
             continue
-        value = getattr(obj, field.name)
-        if exclude_none and value is None:
-            continue
-        if exclude_empty and (value is Empty or value is UNSET):
-            continue
+        if exclude_none or exclude_empty:
+            value = getattr(obj, field.name)
+            if exclude_none and value is None:
+                continue
+            if exclude_empty and (value is Empty or value is UNSET):
+                continue
         selected.append(field)
     return tuple(selected)
 
@@ -305,13 +313,16 @@ def dataclass_to_dict(
     convert_nested: bool = True,
 ) -> dict[str, Any]:
     """Convert a dataclass instance to a dictionary."""
+    if not is_dataclass_instance(obj):
+        msg = f"Expected a dataclass instance, got {type(obj)!r}"
+        raise TypeError(msg)
     ret: dict[str, Any] = {}
-    for field in extract_dataclass_fields(
-        obj,
-        exclude_none=exclude_none,
-        exclude_empty=exclude_empty,
-    ):
+    for field in dataclasses_fields(obj):
         value = getattr(obj, field.name)
+        if exclude_none and value is None:
+            continue
+        if exclude_empty and (value is Empty or value is UNSET):
+            continue
         if is_dataclass_instance(value) and convert_nested:
             ret[field.name] = dataclass_to_dict(value, exclude_none=exclude_none, exclude_empty=exclude_empty)
         else:

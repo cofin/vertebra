@@ -2,7 +2,7 @@
 
 import inspect
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
 import msgspec
 
@@ -18,7 +18,6 @@ from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.params import ParamKey
 from vertebra.framework.routing.router import Route
 from vertebra.framework.security import (
-    Guard,
     PermissionDeniedError,
     Principal,
     SecurityContext,
@@ -45,6 +44,7 @@ from vertebra.server.dispatch.arguments import (
     bind_request_seed_builder,
     name_invoker,
 )
+from vertebra.server.dispatch.exceptions import is_awaitable_fast
 from vertebra.server.responses.coercion import direct_submit_status
 
 if TYPE_CHECKING:
@@ -218,7 +218,7 @@ def _reject_sync_guard_result(guard: Callable[..., Any], res: Any) -> None:
     """
     if res is False:
         _raise_guard_rejected(guard)
-    if inspect.isawaitable(res):
+    if is_awaitable_fast(res):
         if inspect.iscoroutine(res):
             res.close()
         guard_name = getattr(guard, "__name__", repr(guard))
@@ -255,17 +255,17 @@ def enforce_guards_sync(
     sec_ctx: SecurityContext | None = None
     seed_ctx = req_ctx if req_ctx is not None else app_ctx
     for plan in plans:
-        guard = plan.guard
+        guard: Any = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
                 sec_ctx = _resolve_security_context_sync(seed_ctx)
-            sec_ctx.enforce(cast("Guard", guard))
+            sec_ctx.enforce(guard)
             continue
         if plan.is_authorization_predicate:
             if sec_ctx is None:
                 sec_ctx = _resolve_security_context_sync(seed_ctx)
             _enforce_authorization_predicate(
-                cast("AuthorizationPredicate", guard),
+                guard,
                 sec_ctx,
                 request=request,
                 route=plan.bound_route,
@@ -320,19 +320,22 @@ async def enforce_guards_async(
     sec_ctx: SecurityContext | None = None
     seed_ctx = req_ctx if req_ctx is not None else app_ctx
     for plan in plans:
-        guard = plan.guard
+        guard: Any = plan.guard
         if plan.is_security_guard:
             if sec_ctx is None:
                 sec_ctx = await _resolve_security_context_async(seed_ctx)
-            sec_ctx.enforce(cast("Guard", guard))
+            sec_ctx.enforce(guard)
             continue
         if plan.is_authorization_predicate:
+            if request is None:
+                msg = "AuthorizationPredicate guard requires a Request"
+                raise DIScopeError(msg)
             if sec_ctx is None:
                 sec_ctx = await _resolve_security_context_async(seed_ctx)
             _enforce_authorization_predicate(
-                cast("AuthorizationPredicate", guard),
+                guard,
                 sec_ctx,
-                request=cast("Request", request),
+                request=request,
                 route=plan.bound_route,
             )
             continue
@@ -371,7 +374,7 @@ async def enforce_guards_async(
                 else:
                     call_args.append(_resolve_guard_static_arg(arg, guard, request, validated, seed_ctx))
             res = plan.invoke_with_keywords(call_args) if plan.keyword_names else guard(*call_args)
-        if inspect.isawaitable(res):
+        if res is not True and res is not None and is_awaitable_fast(res):
             res = await res
         if res is False:
             _raise_guard_rejected(guard, target=target)
@@ -664,7 +667,7 @@ def _build_async_scoped_guarded_req(
                 validated = _post(request, validated, cached_path, req_ctx)
                 async with DIContext._create_fast(_reg, "handler", _h_idx, parent=req_ctx) as handler_ctx:
                     result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
-                    if _h_is_async or inspect.isawaitable(result):
+                    if _h_is_async or is_awaitable_fast(result):
                         result = await result
                     if _capture:
                         req_ctx.response_status = direct_submit_status(result, _status)
@@ -699,7 +702,7 @@ def _build_async_scoped_guarded_req(
             await enforce_guards_async(_guards, request, req_ctx, validated, _app_ctx)
             validated = _post(request, validated, cached_path, req_ctx)
             result = _h(*(await assemble_async_args(_plans, request, validated, req_ctx)))
-            if _h_is_async or inspect.isawaitable(result):
+            if _h_is_async or is_awaitable_fast(result):
                 result = await result
             if _capture:
                 req_ctx.response_status = direct_submit_status(result, _status)
@@ -751,7 +754,7 @@ def build_async_scoped_guarded(plan: "CompiledHandlerPlan") -> Callable[[Any], A
                 _reg, "handler", _h_idx, parent=_app_ctx, request_params=validated
             ) as handler_ctx:
                 result = _h(*(await assemble_async_args(_plans, request, validated, handler_ctx)))
-                return await result if _h_is_async or inspect.isawaitable(result) else result
+                return await result if _h_is_async or is_awaitable_fast(result) else result
 
         return name_invoker(_invoke_handler_only, "_invoke_compiled_async")
 
@@ -797,6 +800,6 @@ def build_async_scoped_guarded(plan: "CompiledHandlerPlan") -> Callable[[Any], A
             else assemble_sync_args(_plans, request, validated, _app_ctx)
         )
         result = _h(*call_args)
-        return await result if _h_is_async or inspect.isawaitable(result) else result
+        return await result if _h_is_async or is_awaitable_fast(result) else result
 
     return name_invoker(_invoke_unscoped, "_invoke_compiled_async")

@@ -24,6 +24,7 @@ from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import is_litestar_mcp_app
+from vertebra.framework._app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.security import JWKSConfig
 from vertebra.typing import MissingDependencyError, VertebraError
 from vertebra.utils.concurrency import TaskGroup, run_async, shield_cleanup
@@ -394,28 +395,21 @@ def resolve_a2a_card_url(url: str) -> str:
 
 
 def state_attr(target: Any, key: str) -> Any:
-    state = getattr(target, "state", None)
-    if state is None:
-        return None
-    if isinstance(state, Mapping):
-        return state.get(key)
-    return getattr(state, key, None)
+    """Read ``key`` from ``target.state`` whether it is a mapping or attribute container."""
+    return get_state_attr(target, key, unwrap_app=True)
 
 
 def _discover_mcp_bindings(app: Any, core: MCPCore) -> MCPBindingsConfig | None:
-    plugins_attr = getattr(app, "plugins", None)
-    raw_plugins = getattr(plugins_attr, "plugins", plugins_attr) if plugins_attr is not None else ()
-    if isinstance(raw_plugins, (list, tuple, set, frozenset)):
-        for plugin in raw_plugins:
-            handler = getattr(plugin, "mcp_http_handler", None)
-            if handler is not None and getattr(handler, "service", None) is core:
-                bindings: MCPBindingsConfig | None = getattr(handler, "bindings", None)
-                if bindings is not None:
-                    return bindings
-            cfg = getattr(plugin, "config", None)
-            cfg_bindings: MCPBindingsConfig | None = getattr(cfg, "mcp_bindings", None)
-            if cfg_bindings is not None and getattr(plugin, "mcp_service", None) is core:
-                return cfg_bindings
+    for plugin in iter_app_plugins(app):
+        handler = getattr(plugin, "mcp_http_handler", None)
+        if handler is not None and getattr(handler, "service", None) is core:
+            bindings: MCPBindingsConfig | None = getattr(handler, "bindings", None)
+            if bindings is not None:
+                return bindings
+        cfg = getattr(plugin, "config", None)
+        cfg_bindings: MCPBindingsConfig | None = getattr(cfg, "mcp_bindings", None)
+        if cfg_bindings is not None and getattr(plugin, "mcp_service", None) is core:
+            return cfg_bindings
     return None
 
 
@@ -494,9 +488,18 @@ async def _verify_slack(
     auth_mode: str,
     dev_loop_supported: bool,
 ) -> BotVerificationStatus:
-    config = getattr(adapter, "config", None)
-    signing_secret = getattr(config, "signing_secret", "")
-    bot_token = getattr(config, "bot_token", "")
+    config: Any = getattr(adapter, "config", None)
+    if config is None:
+        return _status(
+            "slack",
+            adapter.webhook_path,
+            auth_mode,
+            ok=False,
+            detail="SlackBotConfig requires a non-blank signing_secret",
+            dev_loop_supported=dev_loop_supported,
+        )
+    signing_secret = config.signing_secret
+    bot_token = config.bot_token
     if not isinstance(signing_secret, str) or not signing_secret.strip():
         return _status(
             "slack",
@@ -578,8 +581,17 @@ async def _verify_discord(
     auth_mode: str,
     dev_loop_supported: bool,
 ) -> BotVerificationStatus:
-    config = getattr(adapter, "config", None)
-    raw_key = getattr(config, "public_key", "")
+    config: Any = getattr(adapter, "config", None)
+    if config is None:
+        return _status(
+            "discord",
+            adapter.webhook_path,
+            auth_mode,
+            ok=False,
+            detail="DiscordBotConfig requires a 32-byte hex public_key",
+            dev_loop_supported=dev_loop_supported,
+        )
+    raw_key = config.public_key
     key_ok = False
     if isinstance(raw_key, str):
         cleaned = raw_key.strip()
@@ -658,12 +670,18 @@ async def _verify_gchat(
     auth_mode: str,
     dev_loop_supported: bool,
 ) -> BotVerificationStatus:
-    config = getattr(adapter, "config", None)
-    audience = getattr(config, "audience", "")
-    jwks_url = getattr(config, "jwks_url", "")
-    issuer = getattr(config, "issuer", None)
-    timeout_s = getattr(config, "request_timeout_s", 15.0)
-    allow_loopback_http = bool(getattr(config, "allow_loopback_http", False))
+    config: Any = getattr(adapter, "config", None)
+    if config is None:
+        return _status(
+            "gchat",
+            adapter.webhook_path,
+            auth_mode,
+            ok=False,
+            detail="GoogleChatBotConfig requires a non-blank audience",
+            dev_loop_supported=dev_loop_supported,
+        )
+    audience = config.audience
+    jwks_url = config.jwks_url
     if not isinstance(audience, str) or not audience.strip():
         return _status(
             "gchat",
@@ -682,6 +700,9 @@ async def _verify_gchat(
             detail="GoogleChatBotConfig requires a non-blank jwks_url",
             dev_loop_supported=dev_loop_supported,
         )
+    issuer = config.issuer
+    timeout_s = config.request_timeout_s
+    allow_loopback_http = bool(config.allow_loopback_http)
     try:
         JWKSConfig(
             jwks_url=jwks_url,

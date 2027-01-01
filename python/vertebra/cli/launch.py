@@ -425,12 +425,26 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
     def to_environ(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """Assemble environment variables dictionary while preserving omitted runtime overrides."""
         env = dict(base) if base is not None else os.environ.copy()
-        env["VERTEBRA_SERVER_ACTIVE"] = "1"
-        env["VERTEBRA_APP"] = self.app_path
-        env["LITESTAR_APP"] = self.app_path
-        env["VERTEBRA_PYTHON_APP"] = self.app_path
-        env["VERTEBRA_PYTHON_BIN"] = sys.executable
+        env.update(
+            {
+                "VERTEBRA_SERVER_ACTIVE": "1",
+                "VERTEBRA_APP": self.app_path,
+                "LITESTAR_APP": self.app_path,
+                "VERTEBRA_PYTHON_APP": self.app_path,
+                "VERTEBRA_PYTHON_BIN": sys.executable,
+                "PYTHONPATH": self._build_pythonpath(env.get("PYTHONPATH", "")),
+                "VERTEBRA_HOST": self.host,
+                "VERTEBRA_PORT": str(self.port),
+                "VERTEBRA_NATIVE": "1" if self.native else "0",
+            }
+        )
+        self._apply_logging_env(env)
+        self._apply_runtime_env(env)
+        self._apply_feature_env(env)
+        return env
 
+    def _build_pythonpath(self, existing: str) -> str:
+        """Build deduplicated ``PYTHONPATH`` from ``app_dir``, cwd, site-packages, and inherited entries."""
         cwd = str(Path.cwd())
         path_entries: list[str] = []
         if self.app_dir is not None:
@@ -441,15 +455,28 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
             candidate = sysconfig.get_path(key)
             if candidate and candidate not in path_entries:
                 path_entries.append(candidate)
-        existing = env.get("PYTHONPATH", "")
         if existing:
             for item in existing.split(os.pathsep):
                 if item and item not in path_entries:
                     path_entries.append(item)
-        env["PYTHONPATH"] = os.pathsep.join(path_entries)
+        return os.pathsep.join(path_entries)
 
-        env["VERTEBRA_HOST"] = self.host
-        env["VERTEBRA_PORT"] = str(self.port)
+    def _resolve_topology(self, env: Mapping[str, str]) -> str:
+        """Resolve ``VERTEBRA_TOPOLOGY`` from explicit config, environment, worker count, and GIL mode."""
+        raw_topology = (self.topology or env.get("VERTEBRA_TOPOLOGY") or "auto").strip().lower()
+        if raw_topology not in {"", "auto"}:
+            return raw_topology
+        effective_workers = self.workers
+        if effective_workers is None:
+            raw_workers = env.get("VERTEBRA_WORKERS", "").strip()
+            worker_digits = raw_workers.removeprefix("-")
+            if worker_digits.isascii() and worker_digits.isdigit():
+                effective_workers = int(raw_workers)
+        if effective_workers is not None and effective_workers > 1 and not is_free_threaded_runtime():
+            return "shm"
+        return "embedded"
+
+    def _apply_logging_env(self, env: dict[str, str]) -> None:
         resolved_log_level = (self.log_level or env.get("VERTEBRA_LOG_LEVEL") or "info").strip().lower()
         env["VERTEBRA_LOG_LEVEL"] = resolved_log_level or "info"
         resolved_log_format = (self.log_format or env.get("VERTEBRA_LOG_FORMAT") or "auto").strip().lower()
@@ -458,51 +485,30 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
             env["VERTEBRA_ACCESS_LOG"] = "1"
         elif self.access_log is False:
             env["VERTEBRA_ACCESS_LOG"] = "0"
-        if self.access_log_format is not None:
-            trimmed_access_log_format = self.access_log_format.strip()
-            if trimmed_access_log_format:
-                env["VERTEBRA_ACCESS_LOG_FORMAT"] = trimmed_access_log_format
-        env["VERTEBRA_NATIVE"] = "1" if self.native else "0"
+        self._set_trimmed_env(env, "VERTEBRA_ACCESS_LOG_FORMAT", self.access_log_format)
+
+    def _apply_runtime_env(self, env: dict[str, str]) -> None:
         raw_loop = (self.loop if self.loop is not None else env.get("VERTEBRA_LOOP") or "auto").strip()
         resolved_loop = raw_loop if ":" in raw_loop else raw_loop.lower()
         env["VERTEBRA_LOOP"] = resolved_loop or "auto"
-
-        raw_topology = (self.topology or env.get("VERTEBRA_TOPOLOGY") or "auto").strip().lower()
-        effective_workers = self.workers
-        if effective_workers is None:
-            raw_workers = env.get("VERTEBRA_WORKERS", "").strip()
-            worker_digits = raw_workers.removeprefix("-")
-            if worker_digits.isascii() and worker_digits.isdigit():
-                effective_workers = int(raw_workers)
-
-        if raw_topology in {"", "auto"}:
-            if effective_workers is not None and effective_workers > 1 and not is_free_threaded_runtime():
-                resolved_topology = "shm"
-            else:
-                resolved_topology = "embedded"
-        else:
-            resolved_topology = raw_topology
-
+        resolved_topology = self._resolve_topology(env)
         env["VERTEBRA_TOPOLOGY"] = resolved_topology
-
         if self.workers is not None:
             env["VERTEBRA_WORKERS"] = str(self.workers)
-        elif "VERTEBRA_WORKERS" not in env or not env["VERTEBRA_WORKERS"].strip():
+        elif not env.get("VERTEBRA_WORKERS", "").strip():
             env["VERTEBRA_WORKERS"] = "1" if resolved_topology == "shm" else "0"
-
         if self.threads is not None:
             env["VERTEBRA_THREADS"] = str(self.threads)
-        elif "VERTEBRA_THREADS" not in env or not env["VERTEBRA_THREADS"].strip():
+        elif not env.get("VERTEBRA_THREADS", "").strip():
             env["VERTEBRA_THREADS"] = str(CgroupQuota.effective_cpu_count())
-
         if self.jit is True:
             env["PYTHON_JIT"] = "1"
         elif self.jit is False:
             env["PYTHON_JIT"] = "0"
 
+    def _apply_feature_env(self, env: dict[str, str]) -> None:
         if self.dev:
             env["VERTEBRA_DEV"] = "1"
-
         if self.with_workers:
             env["VERTEBRA_WITH_WORKERS"] = "1"
             queues_csv = ",".join(q for q in self.worker_queues if q) or "default"
@@ -511,24 +517,21 @@ class ServerLaunchEnv(msgspec.Struct, frozen=True):
                 env["VERTEBRA_WORKER_LANE_CONCURRENCY"] = ",".join(
                     f"{k}={v}" for k, v in self.worker_lane_concurrency.items()
                 )
-
         if self.zpages:
             env["VERTEBRA_ZPAGES_ENABLED"] = "1"
-
-        if self.zpages_token is not None:
-            trimmed_zpages_token = self.zpages_token.strip()
-            if trimmed_zpages_token:
-                env["VERTEBRA_ZPAGES_TOKEN"] = trimmed_zpages_token
-
+        self._set_trimmed_env(env, "VERTEBRA_ZPAGES_TOKEN", self.zpages_token)
         if self.mounts:
             env["VERTEBRA_MOUNTS"] = serialize_mount_specs(self.mounts)
         if self.base_app_path:
             env["VERTEBRA_BASE_APP"] = self.base_app_path
         if self.stream_queue_depth is not None:
             env["VERTEBRA_STREAM_QUEUE_DEPTH"] = str(self.stream_queue_depth)
-        if self.bot_loops is not None:
-            trimmed_bot_loops = self.bot_loops.strip()
-            if trimmed_bot_loops:
-                env["VERTEBRA_BOT_LOOPS"] = trimmed_bot_loops
+        self._set_trimmed_env(env, "VERTEBRA_BOT_LOOPS", self.bot_loops)
 
-        return env
+    @staticmethod
+    def _set_trimmed_env(env: dict[str, str], key: str, value: str | None) -> None:
+        """Write ``value.strip()`` to ``env[key]`` when non-empty."""
+        if value is not None:
+            trimmed = value.strip()
+            if trimmed:
+                env[key] = trimmed
