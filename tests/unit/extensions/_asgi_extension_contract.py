@@ -142,6 +142,7 @@ async def assert_asgi_lifespan_contract(
     *,
     events: list[str] | None = None,
     expected_events: tuple[str, ...] = ("startup", "shutdown"),
+    during_lifespan: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Drive ASGI lifespan startup and shutdown and verify completion and hook ordering."""
     inbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -171,6 +172,8 @@ async def assert_asgi_lifespan_contract(
     try:
         inbound.put_nowait({"type": "lifespan.startup"})
         await wait_for("lifespan.startup.complete")
+        if during_lifespan is not None:
+            await during_lifespan()
         inbound.put_nowait({"type": "lifespan.shutdown"})
         await wait_for("lifespan.shutdown.complete")
         await asyncio.wait_for(task, timeout=5.0)
@@ -258,38 +261,44 @@ async def assert_asgi_session_di_contract(
 
 async def assert_asgi_extension_contract(spec: AsgiExtensionContractSpec) -> None:
     """Verify every configured lifespan, JSON, error, streaming, and DI session contract."""
+
+    async def _run_http_checks() -> None:
+        await assert_asgi_json_response(
+            spec.app,
+            spec.json_path,
+            spec.expected_json,
+            root_path=spec.root_path,
+        )
+        await assert_asgi_error_status(
+            spec.app,
+            spec.error_path,
+            spec.expected_error_status,
+            root_path=spec.root_path,
+        )
+        if spec.stream_path is not None:
+            await assert_asgi_streaming_response(
+                spec.app,
+                spec.stream_path,
+                spec.expected_stream_chunks,
+                root_path=spec.root_path,
+            )
+        if spec.session_path is not None and spec.session_close_counter is not None:
+            await assert_asgi_session_di_contract(
+                spec.app,
+                spec.session_path,
+                spec.session_close_counter,
+                root_path=spec.root_path,
+            )
+
     if spec.lifespan_events is not None:
         await assert_asgi_lifespan_contract(
             spec.app,
             events=spec.lifespan_events,
             expected_events=spec.expected_lifespan_events,
+            during_lifespan=_run_http_checks,
         )
-    await assert_asgi_json_response(
-        spec.app,
-        spec.json_path,
-        spec.expected_json,
-        root_path=spec.root_path,
-    )
-    await assert_asgi_error_status(
-        spec.app,
-        spec.error_path,
-        spec.expected_error_status,
-        root_path=spec.root_path,
-    )
-    if spec.stream_path is not None:
-        await assert_asgi_streaming_response(
-            spec.app,
-            spec.stream_path,
-            spec.expected_stream_chunks,
-            root_path=spec.root_path,
-        )
-    if spec.session_path is not None and spec.session_close_counter is not None:
-        await assert_asgi_session_di_contract(
-            spec.app,
-            spec.session_path,
-            spec.session_close_counter,
-            root_path=spec.root_path,
-        )
+    else:
+        await _run_http_checks()
 
 
 def write_sample_vite_manifest(tmp_path: Path) -> AssetManifest:

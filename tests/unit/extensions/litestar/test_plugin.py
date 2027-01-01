@@ -3,6 +3,7 @@
 import abc
 import asyncio
 import contextlib
+import inspect
 import os
 import subprocess
 import sys
@@ -805,7 +806,10 @@ async def test_static_object_store_reader_and_routes() -> None:
         ObjectStoreFileSystemAdapter(storage, base_path="../public")
     with pytest.raises(FileNotFoundError):
         await adapter.info("missing")
-    routes = create_static_files_router(path="/assets", directories=["/"], file_system=adapter, resolve_symlinks=False)
+    static_router_kwargs: dict[str, Any] = {"path": "/assets", "directories": ["/"], "file_system": adapter}
+    if "resolve_symlinks" in inspect.signature(create_static_files_router).parameters:
+        static_router_kwargs["resolve_symlinks"] = False
+    routes = create_static_files_router(**static_router_kwargs)
     async with AsyncTestClient(Litestar(route_handlers=[routes])) as client:
         response = await client.get("/assets/app.js")
         assert response.status_code == 200
@@ -980,10 +984,17 @@ async def test_swap_memory_channels_before_lifespan_regardless_of_plugin_order()
     assert isinstance(channels_plugin._backend, ChannelsBackend)
 
     async with AsyncTestClient(app=app) as client:
-        with await client.websocket_connect("/events") as ws:
-            resp = await client.post("/publish")
-            assert resp.status_code == 201
-            assert ws.receive_json() == {"event": "order_created"}
+        ws_ctx: Any = await client.websocket_connect("/events")
+        if hasattr(ws_ctx, "__aenter__"):
+            async with ws_ctx as ws:
+                resp = await client.post("/publish")
+                assert resp.status_code == 201
+                assert await ws.receive_json() == {"event": "order_created"}
+        else:
+            with ws_ctx as ws:
+                resp = await client.post("/publish")
+                assert resp.status_code == 201
+                assert ws.receive_json() == {"event": "order_created"}
 
 
 @pytest.mark.parametrize(
@@ -1459,6 +1470,8 @@ def test_a2a_missing_sdk_hints_pin_1_4_1(monkeypatch: pytest.MonkeyPatch, target
         with pytest.raises(MissingDependencyError) as exc_info:
             plugin._build_a2a_handler(service)
     else:
+        if _LITESTAR_MCP_MOD is None:
+            pytest.skip("litestar-mcp is not installed")
         monkeypatch.setitem(sys.modules, "litestar_mcp.a2a.plugin", None)
         card = ProtoAgentCard(
             name="host-agent",

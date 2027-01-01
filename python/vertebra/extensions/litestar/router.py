@@ -239,9 +239,9 @@ def resolve_handler_callable_and_controller(
 ) -> tuple["Callable[..., Any] | None", "Callable[..., Any] | None", type[Any] | None]:
     """Resolve the bound execution callable, signature inspection callable, and Controller class for ``handler``."""
     raw_fn = getattr(handler, "fn", None)
-    fn = getattr(raw_fn, "value", raw_fn)
+    fn = _unwrap_litestar_async_callable(getattr(raw_fn, "value", raw_fn))
     raw_bound_fn = getattr(handler, "bound_fn", None)
-    bound_fn = getattr(raw_bound_fn, "value", raw_bound_fn)
+    bound_fn = _unwrap_litestar_async_callable(getattr(raw_bound_fn, "value", raw_bound_fn))
     owner = getattr(handler, "owner", None)
 
     bound_self = getattr(bound_fn, "__self__", None) if callable(bound_fn) else None
@@ -349,3 +349,14 @@ def claim_autowire_plugins(target: Any) -> "Iterator[tuple[Any, Callable[[Any], 
 
 def unpack_route_handler_map_entry(entry: Any) -> tuple[Any, Any]:
     return entry if isinstance(entry, tuple) else (entry, None)
+
+
+def _unwrap_litestar_async_callable(fn: Any) -> Any:
+    if fn is None:
+        return None
+    fn_type = type(fn)
+    if fn_type.__name__ == "AsyncCallable" and fn_type.__module__.startswith("litestar."):
+        inner = getattr(fn, "func", None)
+        if callable(inner):
+            return inner
+    return fn

@@ -956,7 +956,7 @@ jobs:
           wheel-artifact: "ci-wheels-3.14"
           ts-artifact: "ts-bundle"
           install-wheels: "true"
-          wheel-packages: "core,server"
+          wheel-packages: "core,server,storage,sqlite,valkey,redis"
       - name: Install Litestar main (pre-release)
         run: >-
           uv pip uninstall --python .venv/bin/python litestar-mcp litestar-security &&

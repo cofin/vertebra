@@ -86,7 +86,10 @@ def resolve_sync_to_thread(handler: Any) -> bool:
             resolved = resolve_fn()
             if not is_empty_sentinel(resolved):
                 return bool(resolved)
-    return False
+    raw_fn = getattr(handler, "fn", None)
+    unwrapped_fn = getattr(raw_fn, "value", raw_fn)
+    unwrapped_type = type(unwrapped_fn)
+    return unwrapped_type.__name__ == "AsyncCallable" and unwrapped_type.__module__.startswith("litestar.")
 
 
 def is_debug_or_pdb_enabled(app: Any) -> bool:
