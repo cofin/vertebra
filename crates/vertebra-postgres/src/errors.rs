@@ -2,10 +2,15 @@
 
 use std::fmt;
 
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyOSError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyTuple, PyType};
+#[cfg(feature = "pyo3")]
 use vertebra_db::errors::classify_sqlstate;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{
     DbPyExceptionTypes, instantiate_db_exc_str_vendor, resolve_db_exceptions,
 };
@@ -130,10 +135,12 @@ impl PostgresError {
     }
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn resolve_py_exceptions(py: Python<'_>) -> PyResult<&'static DbPyExceptionTypes> {
     resolve_db_exceptions(py)
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn instantiate_exc(
     py: Python<'_>,
     ty: &Py<PyType>,
@@ -148,6 +155,7 @@ pub(crate) fn instantiate_exc(
     err
 }
 
+#[cfg(feature = "pyo3")]
 fn attach_server_diagnostics(py: Python<'_>, inst: &Bound<'_, PyAny>, srv: &ServerError) {
     let _ = inst.setattr(pyo3::intern!(py, "severity"), srv.severity.as_str());
     let set_opt = |attr: &Bound<'_, pyo3::types::PyString>, tag: u8| {
@@ -178,6 +186,7 @@ fn attach_server_diagnostics(py: Python<'_>, inst: &Bound<'_, PyAny>, srv: &Serv
 }
 
 /// Convert a [`PostgresError`] into a canonical `vertebra._vertebra` Python exception.
+#[cfg(feature = "pyo3")]
 pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
     let types = match resolve_py_exceptions(py) {
         Ok(types) => types,
@@ -272,12 +281,14 @@ pub fn postgres_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
     }
 }
 
+#[cfg(feature = "pyo3")]
 struct PipelineAbortedParts {
     first_error: PostgresError,
     failing_index: usize,
     outcomes: Vec<crate::pipeline::PipelineOutcome>,
 }
 
+#[cfg(feature = "pyo3")]
 impl From<crate::pipeline::PipelineFailure> for PipelineAbortedParts {
     fn from(f: crate::pipeline::PipelineFailure) -> Self {
         Self {

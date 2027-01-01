@@ -3,50 +3,73 @@
 pub mod arrow_ipc;
 pub mod client;
 pub mod codec;
+#[cfg(feature = "pyo3")]
 pub mod cursor;
 pub mod errors;
 
+#[cfg(any(feature = "pyo3", test))]
 use std::collections::HashMap;
+#[cfg(feature = "pyo3")]
 use std::sync::Arc;
 
+#[cfg(feature = "pyo3")]
 use bytes::Bytes;
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::{PyTypeError, PyValueError};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::pybacked::PyBackedBytes;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyBytes, PyDict, PyList};
+#[cfg(feature = "pyo3")]
 use vertebra_core::TlsProfile;
+#[cfg(feature = "pyo3")]
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
+#[cfg(feature = "pyo3")]
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+#[cfg(feature = "pyo3")]
 use vertebra_db::gcp::extract_token_cache_handle;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, raw_status,
-    spawn_rust_db_task_with_attr,
+    TaskAwaitable, block_on_db, construct_py_arrow_cursor, raw_status, spawn_rust_db_task_with_attr,
 };
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_bytes::copy_contiguous_buffer;
+#[cfg(any(feature = "pyo3", test))]
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, check_mp_len,
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, WireResult, check_mp_len,
     encode_wire_result, extract_raw_json_value, stream_json_to_msgpack, write_json_cell,
     write_mp_array_hdr, write_mp_bin_checked, write_mp_f64, write_mp_i64, write_mp_map_hdr,
     write_mp_str_checked,
 };
 
-use crate::client::{
-    BigQueryClient as NativeBigQueryClient, BigQueryClientConfig, parse_tls_profile,
-};
+#[cfg(any(feature = "pyo3", test))]
+use crate::client::BigQueryClientConfig;
+#[cfg(feature = "pyo3")]
+use crate::client::{BigQueryClient as NativeBigQueryClient, parse_tls_profile};
+#[cfg(feature = "pyo3")]
 use crate::codec::{
-    BigQueryAppendResult, BigQueryArrowCompression, BigQueryCellValue, BigQueryDryRunResult,
-    BigQueryFieldSchema, BigQueryQueryOptions, BigQueryQueryResult, parse_query_parameters_json,
+    BigQueryAppendResult, BigQueryArrowCompression, BigQueryDryRunResult, BigQueryFieldSchema,
+    parse_query_parameters_json,
 };
+#[cfg(any(feature = "pyo3", test))]
+use crate::codec::{BigQueryCellValue, BigQueryQueryOptions, BigQueryQueryResult};
+#[cfg(feature = "pyo3")]
 use crate::cursor::{
     AsyncBigQueryCursor, CursorQueryOptions, SyncBigQueryCursor, cursor_interface_err,
     cursor_not_supported_err, extract_labels,
 };
+#[cfg(feature = "pyo3")]
 use crate::errors::bigquery_error_to_py;
 
+#[cfg(feature = "pyo3")]
 pub(crate) const BIGQUERY_COMPLETION_DRAINER_ATTR: &str = "_vertebra_bigquery_completion_drainer";
 
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn cell_to_py(py: Python<'_>, cell: &BigQueryCellValue) -> PyResult<Py<PyAny>> {
     match cell {
         BigQueryCellValue::Null => Ok(py.None()),
@@ -74,6 +97,7 @@ pub(crate) fn cell_to_py(py: Python<'_>, cell: &BigQueryCellValue) -> PyResult<P
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn field_schema_to_py(py: Python<'_>, field: &BigQueryFieldSchema) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("name", &field.name)?;
@@ -89,6 +113,7 @@ fn field_schema_to_py(py: Python<'_>, field: &BigQueryFieldSchema) -> PyResult<P
     Ok(dict.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 fn query_result_to_py(py: Python<'_>, res: BigQueryQueryResult) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("columns", res.columns)?;
@@ -119,6 +144,7 @@ fn query_result_to_py(py: Python<'_>, res: BigQueryQueryResult) -> PyResult<Py<P
     Ok(dict.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 fn dry_run_result_to_py(py: Python<'_>, res: BigQueryDryRunResult) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("total_bytes_processed", res.total_bytes_processed)?;
@@ -134,6 +160,7 @@ fn dry_run_result_to_py(py: Python<'_>, res: BigQueryDryRunResult) -> PyResult<P
     Ok(dict.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 fn append_result_to_py(py: Python<'_>, res: BigQueryAppendResult) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("appended_rows", res.appended_rows)?;
@@ -141,11 +168,13 @@ fn append_result_to_py(py: Python<'_>, res: BigQueryAppendResult) -> PyResult<Py
     Ok(dict.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 enum BigQueryArrowSource {
     Ffi(ArrowFfiInput),
     IpcBytes(Bytes),
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_arrow_append_source(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
@@ -158,6 +187,7 @@ fn extract_arrow_append_source(
     )?))
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_arrow_ipc_bytes(arrow_ipc_bytes: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(backed) = arrow_ipc_bytes.extract::<PyBackedBytes>() {
         return Ok(Bytes::from_owner(backed));
@@ -181,6 +211,7 @@ fn extract_arrow_ipc_bytes(arrow_ipc_bytes: &Bound<'_, PyAny>) -> PyResult<Bytes
     Ok(Bytes::from(bytes))
 }
 
+#[cfg(feature = "pyo3")]
 struct BigQueryClientInitArgs {
     project_id: String,
     dataset_id: Option<String>,
@@ -198,6 +229,7 @@ struct BigQueryClientInitArgs {
     tls_profile: TlsProfile,
 }
 
+#[cfg(feature = "pyo3")]
 fn build_bigquery_config(args: BigQueryClientInitArgs) -> BigQueryClientConfig {
     let mut cfg = BigQueryClientConfig::new(args.project_id);
     cfg.dataset_id = args.dataset_id.filter(|s| !s.trim().is_empty());
@@ -224,6 +256,7 @@ fn build_bigquery_config(args: BigQueryClientInitArgs) -> BigQueryClientConfig {
     cfg
 }
 
+#[cfg(feature = "pyo3")]
 macro_rules! impl_bigquery_client_pymethods {
     (
         $client:ident,
@@ -553,6 +586,7 @@ macro_rules! impl_bigquery_client_pymethods {
 }
 
 /// Synchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra.db.adapters.bigquery._native.SyncBigQueryClient`).
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncBigQueryClient",
     module = "vertebra.db.adapters.bigquery._native",
@@ -564,10 +598,12 @@ pub struct SyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
+#[cfg(any(feature = "pyo3", test))]
 struct BigQueryResultWireEncoder<'a> {
     result: &'a BigQueryQueryResult,
 }
 
+#[cfg(any(feature = "pyo3", test))]
 impl BigQueryResultWireEncoder<'_> {
     fn encode_row_with<S: WireCellSink + ?Sized>(
         &self,
@@ -581,6 +617,7 @@ impl BigQueryResultWireEncoder<'_> {
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 impl RowWireEncoder for BigQueryResultWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &self.result.columns
@@ -599,6 +636,7 @@ impl RowWireEncoder for BigQueryResultWireEncoder<'_> {
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn write_bigquery_nested(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> Result<(), String> {
     match cell {
         BigQueryCellValue::Array(items) => {
@@ -629,6 +667,7 @@ fn write_bigquery_nested(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> Result<
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn emit_bigquery_cell(
     cell: &BigQueryCellValue,
     write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
@@ -652,6 +691,7 @@ fn emit_bigquery_cell(
     write(wc)
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn extract_bigquery_raw_json_value(
     result: &BigQueryQueryResult,
 ) -> Result<Option<Vec<u8>>, String> {
@@ -667,6 +707,7 @@ fn extract_bigquery_raw_json_value(
     )
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn write_bigquery_msgpack_cell(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> Result<(), String> {
     match cell {
         BigQueryCellValue::Null => out.push(0xc0),
@@ -698,6 +739,7 @@ fn write_bigquery_msgpack_cell(out: &mut Vec<u8>, cell: &BigQueryCellValue) -> R
     Ok(())
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn encode_bigquery_rows_msgpack(result: &BigQueryQueryResult) -> Result<Vec<u8>, String> {
     let rows = result.rows.len();
     let col_count = result.columns.len();
@@ -732,6 +774,7 @@ fn encode_bigquery_rows_msgpack(result: &BigQueryQueryResult) -> Result<Vec<u8>,
     Ok(out)
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn encode_bigquery_wire(result: &BigQueryQueryResult, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result
@@ -763,6 +806,7 @@ fn encode_bigquery_wire(result: &BigQueryQueryResult, query: WireQuery) -> WireR
     })
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn build_wire_query_options(
     config: &BigQueryClientConfig,
     session_id: Option<String>,
@@ -787,6 +831,7 @@ fn build_wire_query_options(
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncBigQueryClient {
     fn fetch_wire(
         &self,
@@ -815,6 +860,7 @@ impl SyncBigQueryClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl_bigquery_client_pymethods!(
     SyncBigQueryClient,
     cursor = SyncBigQueryCursor,
@@ -966,6 +1012,7 @@ impl_bigquery_client_pymethods!(
 );
 
 /// Asynchronous pure-Rust Google Cloud BigQuery client exposed to Python (`vertebra.db.adapters.bigquery._native.AsyncBigQueryClient`).
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncBigQueryClient",
     module = "vertebra.db.adapters.bigquery._native",
@@ -977,6 +1024,7 @@ pub struct AsyncBigQueryClient {
     inner: Arc<NativeBigQueryClient>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncBigQueryClient {
     fn fetch_wire(
         &self,
@@ -1008,6 +1056,7 @@ impl AsyncBigQueryClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl_bigquery_client_pymethods!(
     AsyncBigQueryClient,
     cursor = AsyncBigQueryCursor,
@@ -1182,6 +1231,7 @@ impl_bigquery_client_pymethods!(
     }
 );
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

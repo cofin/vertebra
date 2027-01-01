@@ -13,8 +13,9 @@ name = "_storage"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-core/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -30,7 +31,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 md-5 = "0.11"
 object_store = { version = "0.14.3", features = ["aws", "gcp", "azure", "http"] }
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 serde.workspace = true
@@ -39,7 +40,7 @@ sha2 = { workspace = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "fs"] }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "pyo3", "outbound-http", "tls-client"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "outbound-http", "runtime", "tls-client"] }
 webpki-root-certs = { workspace = true }
 
 [build-dependencies]

@@ -1004,11 +1004,13 @@ impl ObjectStoreEngine {
     }
 
     /// Validate an object path using the engine's normalization rules.
+    #[cfg(feature = "pyo3")]
     pub(crate) fn validate_path(path: &str) -> Result<(), StorageError> {
         validate_object_path(path).map(|_| ())
     }
 
     /// Validate `path` and verify `bytes` against `expected_sha256`.
+    #[cfg(feature = "pyo3")]
     pub(crate) fn verify_sha256(
         path: &str,
         bytes: Bytes,

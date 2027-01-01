@@ -234,6 +234,7 @@ pub fn verify_oci_par_url(
         & constant_time_eq(key.as_bytes(), encoded_key.as_bytes()))
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn extract_oci_par_object_key(
     url: &str,
     config: &OciParConfig,

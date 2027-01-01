@@ -427,6 +427,7 @@ async fn test_local_conditional_put_if_none_match_and_traversal_rejection() {
     );
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_pyo3_sync_and_async_streaming_multipart_conditional_pagination_and_rename() {
     use pyo3::ffi::c_str;

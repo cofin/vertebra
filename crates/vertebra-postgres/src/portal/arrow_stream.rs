@@ -223,6 +223,7 @@ impl ArrowPortalStream {
         self.portal.as_ref().map(Portal::session)
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn portal_identity(&self) -> Option<(String, TransactionOwner)> {
         self.portal
             .as_ref()

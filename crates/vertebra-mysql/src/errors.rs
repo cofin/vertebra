@@ -1,9 +1,12 @@
 //! MySQL and MariaDB error classification and Python `vertebra.db.exceptions` mapping.
 
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyRuntimeError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use thiserror::Error;
 use vertebra_db::errors::{DbErrorClass, SqlStateCategory, classify_sqlstate};
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for a MySQL or MariaDB failure.
@@ -191,6 +194,7 @@ impl MySQLError {
     }
 
     /// Converts this [`MySQLError`] into a Python `vertebra.db.driver` / `vertebra.typing` exception instance.
+    #[cfg(feature = "pyo3")]
     pub fn to_py_err(&self, py: Python<'_>) -> PyErr {
         let Ok(types) = resolve_db_exceptions(py) else {
             return PyRuntimeError::new_err(self.message.clone());
@@ -248,6 +252,7 @@ impl From<mysql_async::Error> for MySQLError {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl From<MySQLError> for PyErr {
     fn from(err: MySQLError) -> Self {
         Python::attach(|py| err.to_py_err(py))
@@ -256,6 +261,7 @@ impl From<MySQLError> for PyErr {
 
 /// Maps a MySQL `errno`, optional `sqlstate`, and error message onto a `vertebra.db.exceptions`
 /// exception object without raising it.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (errno, sqlstate=None, message="MySQL error"))]
 pub fn map_mysql_error(

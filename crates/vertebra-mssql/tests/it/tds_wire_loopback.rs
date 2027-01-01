@@ -12,9 +12,12 @@ use std::time::Duration;
 
 use _mssql::client::MssqlClient;
 use _mssql::config::{MssqlClientConfig, MssqlEncryptionMode};
-use _mssql::errors::{MssqlErrorKind, mssql_error_to_py};
+use _mssql::errors::MssqlErrorKind;
+#[cfg(feature = "pyo3")]
+use _mssql::errors::mssql_error_to_py;
 use _mssql::params::MssqlParam;
 use _mssql::transport::MssqlSession;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -554,6 +557,7 @@ async fn tds_attention_cancellation_and_server_error_hierarchy_mapping() {
         ),
     ];
 
+    #[cfg(feature = "pyo3")]
     Python::initialize();
     for (code, expected_kind, expected_py_class) in error_cases {
         let err = client
@@ -563,12 +567,15 @@ async fn tds_attention_cancellation_and_server_error_hierarchy_mapping() {
         assert_eq!(err.kind, expected_kind);
         assert_eq!(err.vendor_code, Some(code as i64));
 
+        #[cfg(feature = "pyo3")]
         Python::attach(|py| {
             let py_err = mssql_error_to_py(py, err);
             let exc_val = py_err.value(py);
             let cls_name = exc_val.get_type().name().expect("type name").to_string();
             assert_eq!(cls_name, expected_py_class);
         });
+        #[cfg(not(feature = "pyo3"))]
+        let _ = expected_py_class;
     }
 }
 

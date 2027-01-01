@@ -3,6 +3,7 @@
 pub mod arrow;
 pub mod client;
 pub mod config;
+#[cfg(feature = "pyo3")]
 pub mod cursor;
 pub mod dialer;
 pub mod errors;
@@ -16,7 +17,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use url::Url;
 use vertebra_core::broker::DIALECT_TAG_ORACLE;
@@ -25,28 +28,38 @@ use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
+#[cfg(feature = "pyo3")]
+use vertebra_db::new_broker_engine_pycapsule;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
-    new_broker_engine_pycapsule, normalize_placeholders,
+    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle, normalize_placeholders,
 };
 
+#[cfg(feature = "pyo3")]
 use crate::client::{
-    AsyncOracleClient, BindArgs, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OracleBreakHandle,
-    OraclePipelineOutcome, OracleWorkerHandle, OutBindSpec, SyncOracleClient, WorkerCommand,
-    WorkerReply,
+    AsyncOracleClient, ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED, OraclePipelineOutcome,
+    SyncOracleClient,
+};
+use crate::client::{
+    BindArgs, OracleBreakHandle, OracleWorkerHandle, OutBindSpec, WorkerCommand, WorkerReply,
 };
 use crate::config::{OracleClientConfig, RawOracleOptions};
+#[cfg(feature = "pyo3")]
 use crate::cursor::OracleOutBindVar;
 use crate::errors::{OracleError, OracleErrorKind, classify_oracle_error};
+#[cfg(feature = "pyo3")]
 use crate::notify::{AsyncOracleListener, OracleNotification, SyncOracleListener};
-use crate::pool::{
-    AsyncOraclePool, OracleCheckoutRequest, OraclePoolCore, OraclePoolOptions, SyncOraclePool,
-};
-use crate::types::{OracleCellValue, OracleColumn, OracleQueryResult};
+#[cfg(feature = "pyo3")]
+use crate::pool::{AsyncOraclePool, SyncOraclePool};
+use crate::pool::{OracleCheckoutRequest, OraclePoolCore, OraclePoolOptions};
+use crate::types::OracleCellValue;
+#[cfg(feature = "pyo3")]
+use crate::types::{OracleColumn, OracleQueryResult};
 
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
 /// Whether this extension requires the Python GIL (`false` for free-threaded safety).
+#[cfg(feature = "pyo3")]
 pub const GIL_USED: bool = false;
 
 fn parse_oracle_broker_dsn(dsn: &str) -> Result<OracleClientConfig, String> {
@@ -671,11 +684,13 @@ impl BrokerPoolBackend for OracleBrokerBackend {
 }
 
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for Oracle (`DIALECT_TAG_ORACLE = 4`).
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(OracleBrokerBackend::new()))
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _oracle(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

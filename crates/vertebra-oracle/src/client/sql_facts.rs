@@ -1,5 +1,7 @@
+#[cfg(any(feature = "pyo3", test))]
 use std::sync::LazyLock;
 
+#[cfg(any(feature = "pyo3", test))]
 use vertebra_db::plan_cache::{DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache};
 
 use crate::errors::OracleError;
@@ -146,6 +148,7 @@ pub(super) fn strip_leading_sql_comments(sql: &str) -> &str {
 }
 
 /// High-level Oracle statement kind used by the worker and native cursor.
+#[cfg(any(feature = "pyo3", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StatementKind {
     Query,
@@ -153,6 +156,7 @@ pub(crate) enum StatementKind {
 }
 
 /// Cached per-SQL-text classification facts computed without Python scanning.
+#[cfg(any(feature = "pyo3", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct StatementFacts {
     pub kind: StatementKind,
@@ -170,11 +174,13 @@ pub(super) fn is_plsql_block(sql: &str) -> bool {
         || head.eq_ignore_ascii_case("CALL")
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn compute_statement_facts(sql: &str) -> StatementFacts {
     let trimmed = strip_leading_sql_comments(sql);
     let kind = if starts_with_ascii_ci(trimmed, "SELECT") || starts_with_ascii_ci(trimmed, "WITH") {
@@ -192,10 +198,12 @@ fn compute_statement_facts(sql: &str) -> StatementFacts {
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 static STATEMENT_FACTS_CACHE: LazyLock<ShardedPlanCache<StatementFacts>> =
     LazyLock::new(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY));
 
 /// Return cached [`StatementFacts`] for `sql`, computing and caching on a miss (LRU capacity 512).
+#[cfg(any(feature = "pyo3", test))]
 pub(crate) fn statement_facts(sql: &str) -> StatementFacts {
     if let Some(hit) = STATEMENT_FACTS_CACHE.get(sql) {
         return hit;

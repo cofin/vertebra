@@ -6,11 +6,13 @@
 //! `QueryCancelledError`, `SerializationFailure`, `IntegrityError`, `InternalError`,
 //! `ProgrammingError`, `NotSupportedError`) with `.sqlstate`, `.vendor_code`, and `.is_transient`.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use tiberius::error::{Error as TiberiusError, IoErrorKind, TokenError};
 use vertebra_core::broker::BrokerError;
 use vertebra_db::TransportError;
 use vertebra_db::errors::DbErrorClass;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for an MSSQL failure.
@@ -323,6 +325,7 @@ impl From<TiberiusError> for MssqlError {
 
 /// Convert a native [`MssqlError`] into a Python exception from the `vertebra._vertebra` hierarchy
 /// with `.sqlstate`, `.vendor_code`, and `.is_transient` populated.
+#[cfg(feature = "pyo3")]
 pub fn mssql_error_to_py(py: Python<'_>, err: MssqlError) -> PyErr {
     let types = match resolve_db_exceptions(py) {
         Ok(t) => t,
@@ -349,32 +352,34 @@ mod tests {
 
     #[test]
     fn tds_error_number_classification_maps_to_canonical_hierarchy() {
+        #[cfg(feature = "pyo3")]
         Python::initialize();
-        Python::attach(|py| {
-            let types = resolve_db_exceptions(py).expect("exception types");
 
-            for (code, class, expected_kind, expected_sqlstate, expected_transient) in [
-                (2601_u32, 14_u8, MssqlErrorKind::Integrity, "23505", false),
-                (2627, 14, MssqlErrorKind::Integrity, "23505", false),
-                (547, 16, MssqlErrorKind::Integrity, "23503", false),
-                (515, 16, MssqlErrorKind::Integrity, "23502", false),
-                (
-                    1205,
-                    13,
-                    MssqlErrorKind::SerializationFailure,
-                    "40001",
-                    true,
-                ),
-                (18456, 14, MssqlErrorKind::ConnectionFailure, "28000", false),
-                (8152, 16, MssqlErrorKind::Data, "22001", false),
-                (208, 16, MssqlErrorKind::Programming, "42P01", false),
-            ] {
-                let err = MssqlError::from_tds_code(code, class, 1, "simulated tds error");
-                assert_eq!(err.kind, expected_kind);
-                assert_eq!(err.sqlstate.as_deref(), Some(expected_sqlstate));
-                assert_eq!(err.vendor_code, Some(i64::from(code)));
-                assert_eq!(err.is_transient, expected_transient);
+        for (code, class, expected_kind, expected_sqlstate, expected_transient) in [
+            (2601_u32, 14_u8, MssqlErrorKind::Integrity, "23505", false),
+            (2627, 14, MssqlErrorKind::Integrity, "23505", false),
+            (547, 16, MssqlErrorKind::Integrity, "23503", false),
+            (515, 16, MssqlErrorKind::Integrity, "23502", false),
+            (
+                1205,
+                13,
+                MssqlErrorKind::SerializationFailure,
+                "40001",
+                true,
+            ),
+            (18456, 14, MssqlErrorKind::ConnectionFailure, "28000", false),
+            (8152, 16, MssqlErrorKind::Data, "22001", false),
+            (208, 16, MssqlErrorKind::Programming, "42P01", false),
+        ] {
+            let err = MssqlError::from_tds_code(code, class, 1, "simulated tds error");
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(err.sqlstate.as_deref(), Some(expected_sqlstate));
+            assert_eq!(err.vendor_code, Some(i64::from(code)));
+            assert_eq!(err.is_transient, expected_transient);
 
+            #[cfg(feature = "pyo3")]
+            Python::attach(|py| {
+                let types = resolve_db_exceptions(py).expect("exception types");
                 let py_err = mssql_error_to_py(py, err);
                 let val = py_err.value(py);
                 assert_eq!(
@@ -403,7 +408,7 @@ mod tests {
                     py_err.is_instance(py, types.database.bind(py))
                         || val.getattr("sqlstate").is_ok()
                 );
-            }
-        });
+            });
+        }
     }
 }

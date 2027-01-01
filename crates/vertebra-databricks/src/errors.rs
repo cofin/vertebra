@@ -1,7 +1,10 @@
 //! Native Databricks error taxonomy, secret redaction, and canonical `vertebra._vertebra` exception mapping.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyType;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
 
 /// Error returned by Databricks REST v2.0, Thrift over HTTP, Arrow SHM, and token operations.
@@ -148,6 +151,7 @@ pub fn sanitize_secret_text(input: &str) -> String {
     redact_secret_query_params(&without_bearer)
 }
 
+#[cfg(feature = "pyo3")]
 fn classify_sqlstate<'a>(
     types: &'a DbPyExceptionTypes,
     sqlstate: Option<&str>,
@@ -170,6 +174,7 @@ fn classify_sqlstate<'a>(
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn classify_thrift_message<'a>(
     types: &'a DbPyExceptionTypes,
     message: &str,
@@ -187,12 +192,14 @@ fn classify_thrift_message<'a>(
     }
 }
 
+#[cfg(feature = "pyo3")]
 enum ErrorCodeAttr {
     None,
     Str(String),
     Int(i32),
 }
 
+#[cfg(feature = "pyo3")]
 fn attach_databricks_attrs(
     py: Python<'_>,
     err: PyErr,
@@ -220,6 +227,7 @@ fn attach_databricks_attrs(
     err
 }
 
+#[cfg(feature = "pyo3")]
 fn databricks_error_with(
     py: Python<'_>,
     types: &DbPyExceptionTypes,
@@ -343,6 +351,7 @@ fn databricks_error_with(
 }
 
 /// Convert a [`DatabricksError`] into a canonical `vertebra._vertebra` Python exception.
+#[cfg(feature = "pyo3")]
 pub fn databricks_error_to_py(py: Python<'_>, err: DatabricksError) -> PyErr {
     match resolve_db_exceptions(py) {
         Ok(types) => databricks_error_with(py, types, err),
@@ -352,10 +361,14 @@ pub fn databricks_error_to_py(py: Python<'_>, err: DatabricksError) -> PyErr {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use pyo3::prelude::*;
+    #[cfg(feature = "pyo3")]
     use vertebra_db::py_errors::resolve_db_exceptions;
 
-    use super::{DatabricksError, databricks_error_to_py, sanitize_secret_text};
+    use super::sanitize_secret_text;
+    #[cfg(feature = "pyo3")]
+    use super::{DatabricksError, databricks_error_to_py};
 
     #[test]
     fn sanitize_redacts_bearer_tokens_and_url_signatures() {
@@ -383,6 +396,7 @@ mod tests {
         assert!(sanitized.contains("&part=1"));
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn maps_every_error_variant_and_sets_attributes() {
         Python::initialize();
@@ -669,6 +683,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn thrift_transient_classification_and_sqlstate_precedence() {
         Python::initialize();

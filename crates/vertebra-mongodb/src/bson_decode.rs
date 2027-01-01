@@ -11,24 +11,7 @@ use crate::bson_markers::{
 use crate::bson_types::{Decimal128, Int32, Int64, ObjectId};
 use crate::error::MongoError;
 
-/// Options controlling how BSON primitives decode into Python objects.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DecodeOptions {
-    pub preserve_int_types: bool,
-    pub preserve_binary: bool,
-    pub uuid_standard: bool,
-}
-
-/// Parse the `uuid_representation` string option into `uuid_standard: bool`.
-pub fn parse_uuid_representation(raw: &str) -> Result<bool, MongoError> {
-    match raw {
-        "standard" => Ok(true),
-        "unspecified" => Ok(false),
-        other => Err(MongoError::config(format!(
-            "unsupported uuid_representation {other:?}; expected \"standard\" or \"unspecified\""
-        ))),
-    }
-}
+pub use crate::config::{DecodeOptions, parse_uuid_representation};
 
 fn bson_datetime_to_py<'py>(py: Python<'py>, dt: bson::DateTime) -> PyResult<Bound<'py, PyAny>> {
     let millis = dt.timestamp_millis();

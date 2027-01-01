@@ -13,7 +13,7 @@ use super::statements::{self, StatementKey};
 use super::{CommandBudget, ExchangeState, PostgresConnection, TransactionStatus};
 
 /// State of a cached extended query driven directly from the Python event-loop thread.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pyo3"))]
 pub(crate) struct LoopCachedExchange {
     pub(crate) clean_oneshot_sql: bool,
     collector: Option<crate::extended::ExtendedQueryCollector>,
@@ -22,7 +22,7 @@ pub(crate) struct LoopCachedExchange {
 }
 
 /// Outcome of preparing a cached named-statement exchange for loop-driven non-blocking I/O.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pyo3"))]
 pub(crate) enum LoopPrepareOutcome {
     Ready {
         fd: std::os::fd::RawFd,
@@ -32,7 +32,7 @@ pub(crate) enum LoopPrepareOutcome {
 }
 
 /// Outcome of attempting a single non-blocking write for a prepared loop-driven query.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pyo3"))]
 pub(crate) enum LoopWriteOutcome {
     SentAll,
     WouldBlock,
@@ -41,7 +41,7 @@ pub(crate) enum LoopWriteOutcome {
 }
 
 /// Step result from draining socket reads inside an `asyncio` reader callback.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pyo3"))]
 pub(crate) enum LoopReadStep {
     Pending,
     Done(Result<crate::result::QueryResult, PostgresError>),
@@ -869,7 +869,7 @@ impl PostgresConnection {
     /// Prepare a cached named-statement exchange for loop-driven non-blocking I/O on a plain socket.
     ///
     /// Leaves the connection completely untouched when returning [`LoopPrepareOutcome::Fallback`].
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn prepare_loop_cached_query(
         &mut self,
         sql: &str,
@@ -953,7 +953,7 @@ impl PostgresConnection {
     }
 
     /// Perform a non-blocking write of the buffer encoded by [`Self::prepare_loop_cached_query`].
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn try_write_prepared_loop_query(&mut self) -> LoopWriteOutcome {
         loop {
             match self.stream.try_write_plain(&self.write_buf) {
@@ -995,7 +995,7 @@ impl PostgresConnection {
     }
 
     /// Apply one decoded backend frame to an in-flight [`LoopCachedExchange`].
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     fn apply_loop_cached_message(
         &mut self,
         msg: Message,
@@ -1092,7 +1092,7 @@ impl PostgresConnection {
     }
 
     /// Drain readable socket bytes and advance an in-flight [`LoopCachedExchange`] without blocking.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn drive_loop_cached_read(
         &mut self,
         exchange: &mut LoopCachedExchange,
@@ -1146,7 +1146,7 @@ impl PostgresConnection {
     }
 
     /// Finish flushing and reading an in-flight cached exchange on Tokio after a partial write.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) async fn finish_partial_loop_cached_query(
         &mut self,
         mut exchange: LoopCachedExchange,
@@ -1553,8 +1553,8 @@ where
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
+#[cfg(all(test, unix, feature = "pyo3"))]
+mod loop_tests {
     use bytes::{BufMut, BytesMut};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1727,6 +1727,15 @@ mod tests {
         }
         srv.await.unwrap();
     }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use bytes::BytesMut;
+
+    use crate::codecs::CodecContext;
+    use crate::config::RawPostgresOptions;
+    use crate::result::{Format, PgValue};
 
     #[tokio::test]
     async fn negotiate_described_formats_forces_text_for_pgvalue_text_against_uuid_and_jsonb() {

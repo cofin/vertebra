@@ -40,17 +40,19 @@ pub use self::connection::{
     AsyncConnectionIo, BackendKey, ExchangeState, NotificationEvent, PostgresConnection,
     TransactionStatus,
 };
-#[cfg(unix)]
+#[cfg(all(unix, feature = "pyo3"))]
 pub(crate) use self::connection_query::{
     LoopCachedExchange, LoopPrepareOutcome, LoopReadStep, LoopWriteOutcome,
 };
 pub(crate) use self::copy_sql::validate_single_copy_sql;
 pub use self::deadline::{CommandBudget, CommandDeadlineGuard};
 pub use self::handle::SessionHandle;
+#[cfg(feature = "pyo3")]
+pub(crate) use self::state::CopyTaskCleanupGuard;
 pub use self::state::SessionBacking;
 pub(crate) use self::state::{
-    CancelDialHook, CloseAction, CopySessionLease, CopyTaskCleanupGuard, OperationMeta,
-    SessionAccess, SessionInner, SessionOperationGuard, SessionShared,
+    CancelDialHook, CloseAction, CopySessionLease, OperationMeta, SessionAccess, SessionInner,
+    SessionOperationGuard, SessionShared,
 };
 
 /// Default maximum materialized result / portal chunk byte budget (`64 MiB`).

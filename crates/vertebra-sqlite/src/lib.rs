@@ -2,20 +2,29 @@
 
 pub mod arrow_bridge;
 mod broker;
+#[cfg(feature = "pyo3")]
 mod client;
 pub mod config;
+#[cfg(feature = "pyo3")]
 mod cursor;
 pub mod errors;
 pub mod value;
 pub mod worker;
 
-pub use broker::{SqliteBrokerBackend, broker_engine_capsule};
+pub use broker::SqliteBrokerBackend;
+#[cfg(feature = "pyo3")]
+pub use broker::broker_engine_capsule;
+#[cfg(feature = "pyo3")]
 pub use client::{AsyncSQLiteClient, SyncSQLiteClient};
+#[cfg(feature = "pyo3")]
 pub use cursor::{AsyncSQLiteCursor, SyncSQLiteCursor};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
 /// Extension module initialization.
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let max_blocking = std::thread::available_parallelism()
@@ -55,6 +64,7 @@ fn _sqlite(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use super::*;
 
     #[test]
@@ -64,6 +74,9 @@ mod tests {
             "SQLite bundled version must be >= 3.45.0, got {}",
             rusqlite::version_number()
         );
-        const { assert!(!FREE_THREADED || cfg!(Py_GIL_DISABLED)) };
+        #[cfg(feature = "pyo3")]
+        const {
+            assert!(!FREE_THREADED || cfg!(Py_GIL_DISABLED))
+        };
     }
 }

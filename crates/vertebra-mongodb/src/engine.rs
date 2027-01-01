@@ -9,7 +9,7 @@ use bson::{Bson, Document, RawDocumentBuf, doc};
 use mongodb::Client;
 use tokio::sync::OnceCell;
 
-use crate::bson_decode::DecodeOptions;
+use crate::config::DecodeOptions;
 use crate::config::{MongoClientConfig, redact_uri};
 use crate::cursor::MongoCursorHandle;
 use crate::error::MongoError;
@@ -258,6 +258,7 @@ impl MongoEngine {
 
     /// Run an already-validated raw BSON cursor-producing command and return a raw-BSON
     /// [`MongoCursorHandle`].
+    #[cfg(feature = "pyo3")]
     pub(crate) async fn run_raw_cursor_command(
         &self,
         database: Option<&str>,

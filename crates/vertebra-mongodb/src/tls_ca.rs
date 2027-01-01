@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use vertebra_db::TempSecretFile;
 
@@ -43,6 +44,7 @@ impl TempCaFile {
 ///
 /// Resolving at runtime keeps `vertebra-mongodb` isolated from `vertebra-db/dialer` (and its
 /// transitive `rcgen`/`ring` dependency graph).
+#[cfg(feature = "pyo3")]
 pub fn resolve_bundled_aws_rds_ca_pem(py: Python<'_>) -> Result<String, MongoError> {
     let module = py.import("vertebra._vertebra").map_err(|err| {
         MongoError::config(format!(
@@ -119,6 +121,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_resolve_bundled_aws_rds_ca_pem() {
         Python::attach(|py| {

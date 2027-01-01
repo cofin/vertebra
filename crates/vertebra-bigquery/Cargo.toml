@@ -13,8 +13,9 @@ name = "_bigquery"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -25,7 +26,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 google-cloud-bigquery = { workspace = true }
 google-cloud-gax = { workspace = true }
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
@@ -33,7 +34,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp", "pyo3"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

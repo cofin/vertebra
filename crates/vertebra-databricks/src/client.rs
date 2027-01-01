@@ -3,10 +3,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(any(feature = "pyo3", test))]
 use base64::Engine as _;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use url::Url;
 use vertebra_core::shm::ShmRegion;
+#[cfg(feature = "pyo3")]
 use vertebra_db::{LeaseGuard, LeaseSlot};
 
 use crate::arrow_rows::{arrow_streams_to_rows, write_inline_result_to_shm};
@@ -76,6 +79,7 @@ pub(crate) struct WorkspaceTls {
     strict: bool,
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn validate_pem_blocks(
     text: &str,
     expected_match: impl Fn(&str) -> bool,
@@ -150,6 +154,7 @@ fn validate_pem_blocks(
     found_expected && !in_block
 }
 
+#[cfg(any(feature = "pyo3", test))]
 const INVALID_TLS_IDENTITY_MSG: &str =
     "invalid Databricks client TLS certificate or private key PEM";
 
@@ -165,6 +170,7 @@ impl WorkspaceTls {
     }
 
     /// Validate optional PEM client identity material and `tls_profile`.
+    #[cfg(any(feature = "pyo3", test))]
     pub(crate) fn from_options(
         client_cert_pem: Option<&[u8]>,
         client_key_pem: Option<&[u8]>,
@@ -343,6 +349,7 @@ pub struct DatabricksClient {
     closed: AtomicBool,
     active_rest_id: Arc<Mutex<Option<String>>>,
     active_thrift_op: Arc<Mutex<Option<TOperationHandle>>>,
+    #[cfg(feature = "pyo3")]
     lease: LeaseSlot,
 }
 
@@ -455,6 +462,7 @@ impl DatabricksClient {
             closed: AtomicBool::new(false),
             active_rest_id: Arc::new(Mutex::new(None)),
             active_thrift_op: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "pyo3")]
             lease: LeaseSlot::new(),
         })
     }
@@ -502,16 +510,19 @@ impl DatabricksClient {
     }
 
     /// Attach a connection-scoped broker [`LeaseGuard`], releasing any previously held lease.
+    #[cfg(feature = "pyo3")]
     pub fn attach_lease(&self, py: Python<'_>, guard: LeaseGuard) {
         self.lease.attach(py, guard);
     }
 
     /// Release any held connection-scoped broker lease outside the internal mutex lock.
+    #[cfg(feature = "pyo3")]
     pub fn release_lease(&self, py: Python<'_>) {
         self.lease.release(py);
     }
 
     /// Return `true` while a broker lease guard is held on this client.
+    #[cfg(feature = "pyo3")]
     #[must_use]
     pub fn has_lease(&self) -> bool {
         self.lease.is_held()
@@ -761,8 +772,10 @@ impl DatabricksClient {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(feature = "pyo3")]
     use pyo3::types::{PyCFunction, PyTuple};
 
     use super::*;
@@ -771,6 +784,7 @@ mod tests {
         TokenSource::from_static("test-token-placeholder".to_string()).expect("token")
     }
 
+    #[cfg(feature = "pyo3")]
     fn counting_callable(py: Python<'_>, counter: Arc<AtomicUsize>) -> Py<PyAny> {
         PyCFunction::new_closure(py, None, None, move |_args: &Bound<'_, PyTuple>, _| {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -887,6 +901,7 @@ mod tests {
         client.close_async().await.expect("second close idempotent");
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn attach_lease_delegates_to_lease_slot_on_replace_release_and_drop() {
         Python::initialize();

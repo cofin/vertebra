@@ -1242,6 +1242,7 @@ impl SqlitePool {
 
     /// Collect declared JSON types only for projections that use this metadata, and optionally
     /// cap how many rows are materialized while still stepping the statement to completion.
+    #[cfg(feature = "pyo3")]
     pub(crate) fn run_with_json_columns(
         &self,
         op: Option<&OpCancel>,

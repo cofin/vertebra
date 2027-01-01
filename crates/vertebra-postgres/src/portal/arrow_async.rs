@@ -675,6 +675,7 @@ impl PendingArrowBatchGuard {
         }
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn into_py_cursor(
         mut self,
         py: pyo3::Python<'_>,

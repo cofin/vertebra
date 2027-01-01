@@ -1,8 +1,11 @@
 //! Sybase TDS 5.0 temporal codecs, full column value dispatch, and Python object conversion.
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyBytes;
 
 use crate::codecs::numeric;
@@ -257,6 +260,7 @@ pub fn decode_column_value(
     }
 }
 
+#[cfg(feature = "pyo3")]
 struct PyCodecImporters {
     decimal_cls: Py<PyAny>,
     date_cls: Py<PyAny>,
@@ -265,8 +269,10 @@ struct PyCodecImporters {
     utc_tz: Py<PyAny>,
 }
 
+#[cfg(feature = "pyo3")]
 static PY_CODEC_IMPORTERS: PyOnceLock<PyCodecImporters> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn codec_importers(py: Python<'_>) -> PyResult<&'static PyCodecImporters> {
     PY_CODEC_IMPORTERS.get_or_try_init(py, || {
         let decimal_mod = py.import("decimal")?;
@@ -283,6 +289,7 @@ fn codec_importers(py: Python<'_>) -> PyResult<&'static PyCodecImporters> {
 }
 
 /// Convert a [`SybaseCellValue`] into its canonical Python object representation.
+#[cfg(feature = "pyo3")]
 pub fn cell_to_py(py: Python<'_>, val: &SybaseCellValue) -> PyResult<Py<PyAny>> {
     match val {
         SybaseCellValue::Null => Ok(py.None()),
@@ -338,6 +345,7 @@ pub fn cell_to_py(py: Python<'_>, val: &SybaseCellValue) -> PyResult<Py<PyAny>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pyo3")]
     use crate::codecs::SybaseDecimal;
     use crate::errors::SybaseErrorKind;
 
@@ -403,6 +411,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn cell_to_py_decimal_and_temporal_values() {
         Python::initialize();

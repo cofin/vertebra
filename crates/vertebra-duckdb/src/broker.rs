@@ -9,7 +9,9 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::InterruptHandle;
 use duckdb::types::Value as DuckValue;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::shm::ShmRegion;
@@ -19,9 +21,10 @@ use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
+#[cfg(feature = "pyo3")]
+use vertebra_db::new_broker_engine_pycapsule;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
-    new_broker_engine_pycapsule, normalize_placeholders,
+    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle, normalize_placeholders,
 };
 
 use crate::errors::DuckDBClientError;
@@ -795,6 +798,7 @@ impl BrokerPoolBackend for DuckDBBrokerBackend {
 }
 
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for DuckDB (`DIALECT_TAG_DUCKDB = 6`).
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(DuckDBBrokerBackend::new()))

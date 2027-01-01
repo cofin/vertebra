@@ -1,25 +1,35 @@
 //! Bearer token source with Rust-side TTL caching for Python refresh callbacks.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+#[cfg(feature = "pyo3")]
+use std::sync::{Mutex, PoisonError};
+#[cfg(feature = "pyo3")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
-use crate::errors::{DatabricksError, sanitize_secret_text};
+use crate::errors::DatabricksError;
+#[cfg(feature = "pyo3")]
+use crate::errors::sanitize_secret_text;
 
 /// Default TTL for tokens cached from a Python callback.
+#[cfg(feature = "pyo3")]
 pub const DEFAULT_CALLBACK_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Default pre-expiry safety margin triggering a callback refresh before TTL elapses.
+#[cfg(feature = "pyo3")]
 pub const DEFAULT_CALLBACK_EXPIRY_MARGIN: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "pyo3")]
 struct CachedToken {
     token: Arc<str>,
     expires_at: Instant,
 }
 
 /// Rust-side cache wrapping a Python bearer-token refresh callback.
+#[cfg(feature = "pyo3")]
 pub struct CallbackTokenSource {
     callback: Arc<Py<PyAny>>,
     cache: Mutex<Option<CachedToken>>,
@@ -31,6 +41,7 @@ pub struct CallbackTokenSource {
 #[derive(Clone)]
 pub enum TokenSource {
     Static(Arc<str>),
+    #[cfg(feature = "pyo3")]
     Callback(Arc<CallbackTokenSource>),
     Custom(Arc<dyn Fn(bool) -> Result<String, DatabricksError> + Send + Sync>),
 }
@@ -39,6 +50,7 @@ impl fmt::Debug for TokenSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Static(_) => f.write_str("TokenSource::Static([REDACTED])"),
+            #[cfg(feature = "pyo3")]
             Self::Callback(_) => f.write_str("TokenSource::Callback"),
             Self::Custom(_) => f.write_str("TokenSource::Custom"),
         }
@@ -68,6 +80,7 @@ impl TokenSource {
     }
 
     /// Construct a callback token source cached in Rust with default TTL and expiry margin.
+    #[cfg(feature = "pyo3")]
     pub fn from_py_callback(callback: Py<PyAny>) -> Self {
         Self::from_py_callback_with_ttl(
             callback,
@@ -76,6 +89,7 @@ impl TokenSource {
         )
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn from_py_callback_with_ttl(
         callback: Py<PyAny>,
         ttl: Duration,
@@ -103,6 +117,7 @@ impl TokenSource {
                 let token = provider(force_refresh)?;
                 validate_token(&token)
             }
+            #[cfg(feature = "pyo3")]
             Self::Callback(cb) => {
                 if !force_refresh {
                     let cached = {
@@ -152,16 +167,21 @@ impl TokenSource {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use std::ffi::CString;
     use std::sync::Arc;
+    #[cfg(feature = "pyo3")]
     use std::time::Duration;
 
+    #[cfg(feature = "pyo3")]
     use pyo3::prelude::*;
+    #[cfg(feature = "pyo3")]
     use pyo3::types::PyModule;
 
     use super::TokenSource;
     use crate::errors::DatabricksError;
 
+    #[cfg(feature = "pyo3")]
     fn make_py_callback(code: &str, attr: &str) -> Py<PyAny> {
         Python::initialize();
         Python::attach(|py| {
@@ -196,6 +216,7 @@ mod tests {
         assert!(matches!(err, DatabricksError::Auth(_)));
     }
 
+    #[cfg(feature = "pyo3")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn callback_caches_in_rust_and_refreshes_on_force_or_expiry() {
         let cb = make_py_callback(
@@ -226,6 +247,7 @@ mod tests {
         assert_eq!(expired, "tok-3-False");
     }
 
+    #[cfg(feature = "pyo3")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn callback_rejects_empty_and_sanitizes_python_errors() {
         let empty_cb = make_py_callback("def get_tok(_force):\n    return ''\n", "get_tok");

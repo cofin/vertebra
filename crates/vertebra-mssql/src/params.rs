@@ -1,7 +1,11 @@
 //! Parameter extraction, `@P1` placeholder rewriting, and `tiberius::ToSql` binding for `vertebra-mssql`.
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+#[cfg(feature = "pyo3")]
+use chrono::Timelike;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
 };
@@ -12,6 +16,7 @@ use tiberius::ToSql;
 use tiberius::numeric::Numeric;
 use tiberius::xml::XmlData;
 use uuid::Uuid;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_bytes::copy_bytes_like;
 use vertebra_db::rewrite_mssql_placeholders;
 
@@ -153,6 +158,7 @@ impl MssqlParam {
 }
 
 /// Extract a single [`MssqlParam`] from an arbitrary Python object.
+#[cfg(feature = "pyo3")]
 pub fn py_any_to_mssql_param(obj: &Bound<'_, PyAny>) -> Result<MssqlParam, MssqlError> {
     if obj.is_none() {
         return Ok(MssqlParam::null());
@@ -290,6 +296,7 @@ pub fn py_any_to_mssql_param(obj: &Bound<'_, PyAny>) -> Result<MssqlParam, Mssql
     Ok(MssqlParam::String(fallback))
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_py_datetime(obj: &Bound<'_, PyAny>) -> Result<MssqlParam, MssqlError> {
     let year: i32 = obj
         .getattr("year")
@@ -352,6 +359,7 @@ fn extract_py_datetime(obj: &Bound<'_, PyAny>) -> Result<MssqlParam, MssqlError>
     Ok(MssqlParam::DateTime(naive))
 }
 
+#[cfg(feature = "pyo3")]
 fn positional_params<'py>(
     sql: &str,
     len: usize,
@@ -365,6 +373,7 @@ fn positional_params<'py>(
     Ok((rewritten, out))
 }
 
+#[cfg(feature = "pyo3")]
 fn named_params(
     sql: &str,
     dict: &Bound<'_, PyDict>,
@@ -386,6 +395,7 @@ fn named_params(
 
 /// Rewrite SQL placeholders (`?`, `$1`, `:name`, `@name`) into TDS `@P1, @P2, ...` and align
 /// Python positional or named parameters accordingly.
+#[cfg(feature = "pyo3")]
 pub fn prepare_sql_and_params(
     sql: &str,
     params: Option<&Bound<'_, PyAny>>,
@@ -448,6 +458,7 @@ pub fn prepare_sql_and_params(
 }
 
 /// Extract a batch of parameter sets for `execute_many`.
+#[cfg(feature = "pyo3")]
 pub fn prepare_many_sql_and_params(
     sql: &str,
     param_sets: &Bound<'_, PyAny>,
@@ -941,6 +952,7 @@ mod tests {
         assert_eq!(params.len(), 2);
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn prepare_sql_and_params_exact_containers_and_empty_inputs() {
         Python::initialize();

@@ -13,18 +13,22 @@ use _postgres::codecs::{
 };
 use _postgres::config::{PostgresConfig, RawPostgresOptions};
 use _postgres::errors::PostgresError;
+#[cfg(feature = "pyo3")]
 use _postgres::python_values::{extract_parameters, extract_pg_value};
 use _postgres::replication::pgoutput::{
     DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RELATIONS, PgOutputColumn, PgOutputDecoder,
     PgOutputFrame, PgOutputRelationSchema, PgOutputTupleValue,
 };
+use _postgres::replication::{PostgresReplicationConnection, VerifiedReplicationIdentity};
+#[cfg(feature = "pyo3")]
 use _postgres::replication::{
-    PostgresReplicationConnection, VerifiedReplicationIdentity, pgoutput_tuple_to_python_dict,
-    pgoutput_tuple_value_to_python, verified_identity_to_python,
+    pgoutput_tuple_to_python_dict, pgoutput_tuple_value_to_python, verified_identity_to_python,
 };
 use _postgres::result::{PgValue, VectorKind};
 use _postgres::types::{CompositeField, TypeCatalog, TypeInfo, TypeKind};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyDict, PyList, PyTuple};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,6 +43,7 @@ use crate::common::{
     row_description_with_fmts,
 };
 
+#[cfg(feature = "pyo3")]
 fn import_postgres_types<'py>(py: Python<'py>) -> Option<Bound<'py, PyModule>> {
     if let Ok(sys) = py.import("sys")
         && let Ok(path_any) = sys.getattr("path")
@@ -273,93 +278,97 @@ fn pgoutput_four_state_tuple_fidelity_omits_dropped_and_hydrates_python_toast() 
     );
     decoder.finish_clean_eof().expect("clean EOF");
 
-    let _py_lock = crate::support::lock_python_test();
-    Python::initialize();
-    Python::attach(|py| {
-        let Some(types_mod) = import_postgres_types(py) else {
-            return;
-        };
-        let toast_singleton = types_mod
-            .getattr("PG_UNCHANGED_TOAST")
-            .expect("PG_UNCHANGED_TOAST");
-        let toast_cls = types_mod
-            .getattr("PgUnchangedToast")
-            .expect("PgUnchangedToast");
+    #[cfg(feature = "pyo3")]
+    {
+        let _py_lock = crate::support::lock_python_test();
+        Python::initialize();
+        Python::attach(|py| {
+            let Some(types_mod) = import_postgres_types(py) else {
+                return;
+            };
+            let toast_singleton = types_mod
+                .getattr("PG_UNCHANGED_TOAST")
+                .expect("PG_UNCHANGED_TOAST");
+            let toast_cls = types_mod
+                .getattr("PgUnchangedToast")
+                .expect("PgUnchangedToast");
 
-        let single_toast = pgoutput_tuple_value_to_python(py, &PgOutputTupleValue::UnchangedToast)
-            .expect("hydrate UnchangedToast");
-        assert!(single_toast.bind(py).is(&toast_singleton));
-        assert!(
-            single_toast
-                .bind(py)
-                .is_instance(&toast_cls)
-                .expect("isinstance")
-        );
+            let single_toast =
+                pgoutput_tuple_value_to_python(py, &PgOutputTupleValue::UnchangedToast)
+                    .expect("hydrate UnchangedToast");
+            assert!(single_toast.bind(py).is(&toast_singleton));
+            assert!(
+                single_toast
+                    .bind(py)
+                    .is_instance(&toast_cls)
+                    .expect("isinstance")
+            );
 
-        let py_dict =
-            pgoutput_tuple_to_python_dict(py, &ins_rel, &tuple).expect("hydrate row dict");
-        let bound_dict = py_dict.bind(py);
-        assert_eq!(bound_dict.len(), 6);
-        assert!(!bound_dict.contains("dropped_legacy_col").expect("contains"));
-        assert_eq!(
-            bound_dict
-                .get_item("id")
+            let py_dict =
+                pgoutput_tuple_to_python_dict(py, &ins_rel, &tuple).expect("hydrate row dict");
+            let bound_dict = py_dict.bind(py);
+            assert_eq!(bound_dict.len(), 6);
+            assert!(!bound_dict.contains("dropped_legacy_col").expect("contains"));
+            assert_eq!(
+                bound_dict
+                    .get_item("id")
+                    .expect("get")
+                    .expect("id")
+                    .extract::<i64>()
+                    .expect("i64"),
+                42
+            );
+            let bio = bound_dict.get_item("bio").expect("get").expect("bio");
+            assert!(bio.is(&toast_singleton));
+            let meta = bound_dict.get_item("meta").expect("get").expect("meta");
+            assert!(meta.is_none());
+            let amount = bound_dict.get_item("amount").expect("get").expect("amount");
+            let amount_str: String = amount.str().expect("str").extract().expect("string");
+            assert_eq!(amount_str, "1.2300");
+            let exp: i32 = amount
+                .call_method0("as_tuple")
+                .expect("as_tuple")
+                .getattr("exponent")
+                .expect("exponent")
+                .extract()
+                .expect("i32 exp");
+            assert_eq!(exp, -4);
+            let raw_blob: Vec<u8> = bound_dict
+                .get_item("raw_blob")
                 .expect("get")
-                .expect("id")
-                .extract::<i64>()
-                .expect("i64"),
-            42
-        );
-        let bio = bound_dict.get_item("bio").expect("get").expect("bio");
-        assert!(bio.is(&toast_singleton));
-        let meta = bound_dict.get_item("meta").expect("get").expect("meta");
-        assert!(meta.is_none());
-        let amount = bound_dict.get_item("amount").expect("get").expect("amount");
-        let amount_str: String = amount.str().expect("str").extract().expect("string");
-        assert_eq!(amount_str, "1.2300");
-        let exp: i32 = amount
-            .call_method0("as_tuple")
-            .expect("as_tuple")
-            .getattr("exponent")
-            .expect("exponent")
-            .extract()
-            .expect("i32 exp");
-        assert_eq!(exp, -4);
-        let raw_blob: Vec<u8> = bound_dict
-            .get_item("raw_blob")
-            .expect("get")
-            .expect("raw_blob")
-            .extract()
-            .expect("bytes");
-        assert!(raw_blob.is_empty());
-        let note: String = bound_dict
-            .get_item("note")
-            .expect("get")
-            .expect("note")
-            .extract()
-            .expect("str");
-        assert_eq!(note, "");
+                .expect("raw_blob")
+                .extract()
+                .expect("bytes");
+            assert!(raw_blob.is_empty());
+            let note: String = bound_dict
+                .get_item("note")
+                .expect("get")
+                .expect("note")
+                .extract()
+                .expect("str");
+            assert_eq!(note, "");
 
-        let direct_err = extract_pg_value(py, &toast_singleton, Some(TEXT_OID))
-            .expect_err("PG_UNCHANGED_TOAST must fail SQL bind extraction");
-        assert!(matches!(direct_err, PostgresError::Data(_)));
+            let direct_err = extract_pg_value(py, &toast_singleton, Some(TEXT_OID))
+                .expect_err("PG_UNCHANGED_TOAST must fail SQL bind extraction");
+            assert!(matches!(direct_err, PostgresError::Data(_)));
 
-        let params_tup = PyTuple::new(py, [&toast_singleton]).expect("tuple");
-        let param_err = extract_parameters(py, params_tup.as_any(), None)
-            .expect_err("PG_UNCHANGED_TOAST parameter list must fail preflight");
-        assert!(matches!(param_err, PostgresError::Data(_)));
+            let params_tup = PyTuple::new(py, [&toast_singleton]).expect("tuple");
+            let param_err = extract_parameters(py, params_tup.as_any(), None)
+                .expect_err("PG_UNCHANGED_TOAST parameter list must fail preflight");
+            assert!(matches!(param_err, PostgresError::Data(_)));
 
-        let nested_list = PyList::new(py, [&toast_singleton]).expect("list");
-        let nested_err = extract_pg_value(py, nested_list.as_any(), None)
-            .expect_err("nested PG_UNCHANGED_TOAST must fail SQL bind extraction");
-        assert!(matches!(nested_err, PostgresError::Data(_)));
+            let nested_list = PyList::new(py, [&toast_singleton]).expect("list");
+            let nested_err = extract_pg_value(py, nested_list.as_any(), None)
+                .expect_err("nested PG_UNCHANGED_TOAST must fail SQL bind extraction");
+            assert!(matches!(nested_err, PostgresError::Data(_)));
 
-        let pg_param_cls = types_mod.getattr("PgParameter").expect("PgParameter");
-        assert!(pg_param_cls.call1((&toast_singleton, TEXT_OID)).is_err());
-        let pg_json_cls = types_mod.getattr("PgJSON").expect("PgJSON");
-        assert!(pg_json_cls.call1((&toast_singleton,)).is_err());
-        assert!(pgoutput_tuple_to_python_dict(py, &ins_rel, &tuple[..2]).is_err());
-    });
+            let pg_param_cls = types_mod.getattr("PgParameter").expect("PgParameter");
+            assert!(pg_param_cls.call1((&toast_singleton, TEXT_OID)).is_err());
+            let pg_json_cls = types_mod.getattr("PgJSON").expect("PgJSON");
+            assert!(pg_json_cls.call1((&toast_singleton,)).is_err());
+            assert!(pgoutput_tuple_to_python_dict(py, &ins_rel, &tuple[..2]).is_err());
+        });
+    }
 }
 
 #[test]
@@ -775,176 +784,181 @@ fn pgoutput_type_frame_retains_matching_custom_types_invalidates_mismatches_and_
         PgOutputTupleValue::Value(PgValue::Bytes(vec![0xAA, 0xBB]))
     );
 
-    let _py_lock = crate::support::lock_python_test();
-    Python::initialize();
-    Python::attach(|py| {
-        let gc = py.import("gc").expect("import gc");
-        let Some(types_mod) = import_postgres_types(py) else {
-            return;
-        };
-        let py_row1 = pgoutput_tuple_to_python_dict(py, rel1, tup1).expect("hydrate rich row");
-        let addr_obj = py_row1
-            .bind(py)
-            .get_item("addr")
-            .expect("get")
-            .expect("addr");
-        assert_eq!(
-            addr_obj
-                .getattr("type_oid")
-                .expect("oid")
-                .extract::<u32>()
-                .expect("u32"),
-            comp_oid
-        );
-        let emb_obj = py_row1.bind(py).get_item("emb").expect("get").expect("emb");
-        assert_eq!(
-            emb_obj
-                .getattr("kind")
-                .expect("kind")
-                .extract::<String>()
-                .expect("str"),
-            "vector"
-        );
-
-        let rec_cls = types_mod
-            .getattr("PostgresReplicationRecord")
-            .expect("PostgresReplicationRecord");
-        let id_cls = types_mod
-            .getattr("PostgresReplicationIdentity")
-            .expect("PostgresReplicationIdentity");
-        let toast_cls = types_mod
-            .getattr("PgUnchangedToast")
-            .expect("PgUnchangedToast");
-        let toast_singleton = types_mod
-            .getattr("PG_UNCHANGED_TOAST")
-            .expect("PG_UNCHANGED_TOAST");
-
-        let payload = PyDict::new(py);
-        payload.set_item("row", py_row1).expect("set row");
-        let rec = rec_cls
-            .call1(("insert", &payload, (1_u128 << 64) - 1, 7_u64))
-            .expect("construct record");
-        assert!(
-            gc.call_method1("is_tracked", (&rec,))
-                .expect("gc.is_tracked")
-                .extract::<bool>()
-                .expect("bool"),
-            "PostgresReplicationRecord MUST remain GC-tracked because payload holds mutable containers"
-        );
-        // Form an explicit reference cycle through `payload` and verify `gc.collect()` reclaims it cleanly.
-        payload.set_item("cycle_back", &rec).expect("create cycle");
-        drop(payload);
-        drop(rec);
-        let _ = gc.call_method0("collect").expect("gc.collect");
-
-        assert!(
-            !gc.call_method1("is_tracked", (&toast_singleton,))
-                .expect("gc.is_tracked")
-                .extract::<bool>()
-                .expect("bool")
-        );
-        let fresh_toast = toast_cls.call0().expect("PgUnchangedToast()");
-        assert!(
-            !gc.call_method1("is_tracked", (&fresh_toast,))
-                .expect("gc.is_tracked")
-                .extract::<bool>()
-                .expect("bool")
-        );
-
-        let rust_id = VerifiedReplicationIdentity {
-            system_identifier: "7345678901234567890".to_string(),
-            timeline: 2,
-            database: "appdb".to_string(),
-            slot: "vertebra_slot".to_string(),
-            publication_fingerprint: "ab".repeat(32),
-            confirmed_flush_lsn: 0x100,
-            restart_lsn: 0x80,
-        };
-        let py_id = verified_identity_to_python(py, &rust_id).expect("hydrate identity");
-        assert!(
-            !gc.call_method1("is_tracked", (py_id.bind(py),))
-                .expect("gc.is_tracked")
-                .extract::<bool>()
-                .expect("bool")
-        );
-        let id_key: (String, String, String, String) = py_id
-            .bind(py)
-            .getattr("identity_key")
-            .expect("identity_key")
-            .extract()
-            .expect("tuple4");
-        assert_eq!(
-            id_key,
-            (
-                "7345678901234567890".to_string(),
-                "appdb".to_string(),
-                "vertebra_slot".to_string(),
-                "ab".repeat(32),
-            )
-        );
-
-        // Validate PostgresReplicationIdentity rejections.
-        assert!(id_cls.call1(("", "db", "slot", "fp")).is_err());
-        assert!(id_cls.call1(("sys", "   ", "slot", "fp")).is_err());
-        assert!(id_cls.call1(("sys", "db", "bad\0slot", "fp")).is_err());
-        assert!(id_cls.call1((123, "db", "slot", "fp")).is_err());
-
-        // Validate PostgresReplicationRecord valid forms & invalid bounds/types.
-        for valid_kind in [
-            "control", "begin", "insert", "update", "delete", "truncate", "message", "commit",
-        ] {
-            let d = PyDict::new(py);
-            let ok_rec = rec_cls.call1((valid_kind, d)).expect("valid kind");
-            assert!(ok_rec.getattr("commit_end_lsn").expect("lsn").is_none());
+    #[cfg(not(feature = "pyo3"))]
+    let _ = rel1;
+    #[cfg(feature = "pyo3")]
+    {
+        let _py_lock = crate::support::lock_python_test();
+        Python::initialize();
+        Python::attach(|py| {
+            let gc = py.import("gc").expect("import gc");
+            let Some(types_mod) = import_postgres_types(py) else {
+                return;
+            };
+            let py_row1 = pgoutput_tuple_to_python_dict(py, rel1, tup1).expect("hydrate rich row");
+            let addr_obj = py_row1
+                .bind(py)
+                .get_item("addr")
+                .expect("get")
+                .expect("addr");
             assert_eq!(
-                ok_rec
-                    .getattr("generation")
-                    .expect("gen")
+                addr_obj
+                    .getattr("type_oid")
+                    .expect("oid")
+                    .extract::<u32>()
+                    .expect("u32"),
+                comp_oid
+            );
+            let emb_obj = py_row1.bind(py).get_item("emb").expect("get").expect("emb");
+            assert_eq!(
+                emb_obj
+                    .getattr("kind")
+                    .expect("kind")
+                    .extract::<String>()
+                    .expect("str"),
+                "vector"
+            );
+
+            let rec_cls = types_mod
+                .getattr("PostgresReplicationRecord")
+                .expect("PostgresReplicationRecord");
+            let id_cls = types_mod
+                .getattr("PostgresReplicationIdentity")
+                .expect("PostgresReplicationIdentity");
+            let toast_cls = types_mod
+                .getattr("PgUnchangedToast")
+                .expect("PgUnchangedToast");
+            let toast_singleton = types_mod
+                .getattr("PG_UNCHANGED_TOAST")
+                .expect("PG_UNCHANGED_TOAST");
+
+            let payload = PyDict::new(py);
+            payload.set_item("row", py_row1).expect("set row");
+            let rec = rec_cls
+                .call1(("insert", &payload, (1_u128 << 64) - 1, 7_u64))
+                .expect("construct record");
+            assert!(
+                gc.call_method1("is_tracked", (&rec,))
+                    .expect("gc.is_tracked")
+                    .extract::<bool>()
+                    .expect("bool"),
+                "PostgresReplicationRecord MUST remain GC-tracked because payload holds mutable containers"
+            );
+            // Form an explicit reference cycle through `payload` and verify `gc.collect()` reclaims it cleanly.
+            payload.set_item("cycle_back", &rec).expect("create cycle");
+            drop(payload);
+            drop(rec);
+            let _ = gc.call_method0("collect").expect("gc.collect");
+
+            assert!(
+                !gc.call_method1("is_tracked", (&toast_singleton,))
+                    .expect("gc.is_tracked")
+                    .extract::<bool>()
+                    .expect("bool")
+            );
+            let fresh_toast = toast_cls.call0().expect("PgUnchangedToast()");
+            assert!(
+                !gc.call_method1("is_tracked", (&fresh_toast,))
+                    .expect("gc.is_tracked")
+                    .extract::<bool>()
+                    .expect("bool")
+            );
+
+            let rust_id = VerifiedReplicationIdentity {
+                system_identifier: "7345678901234567890".to_string(),
+                timeline: 2,
+                database: "appdb".to_string(),
+                slot: "vertebra_slot".to_string(),
+                publication_fingerprint: "ab".repeat(32),
+                confirmed_flush_lsn: 0x100,
+                restart_lsn: 0x80,
+            };
+            let py_id = verified_identity_to_python(py, &rust_id).expect("hydrate identity");
+            assert!(
+                !gc.call_method1("is_tracked", (py_id.bind(py),))
+                    .expect("gc.is_tracked")
+                    .extract::<bool>()
+                    .expect("bool")
+            );
+            let id_key: (String, String, String, String) = py_id
+                .bind(py)
+                .getattr("identity_key")
+                .expect("identity_key")
+                .extract()
+                .expect("tuple4");
+            assert_eq!(
+                id_key,
+                (
+                    "7345678901234567890".to_string(),
+                    "appdb".to_string(),
+                    "vertebra_slot".to_string(),
+                    "ab".repeat(32),
+                )
+            );
+
+            // Validate PostgresReplicationIdentity rejections.
+            assert!(id_cls.call1(("", "db", "slot", "fp")).is_err());
+            assert!(id_cls.call1(("sys", "   ", "slot", "fp")).is_err());
+            assert!(id_cls.call1(("sys", "db", "bad\0slot", "fp")).is_err());
+            assert!(id_cls.call1((123, "db", "slot", "fp")).is_err());
+
+            // Validate PostgresReplicationRecord valid forms & invalid bounds/types.
+            for valid_kind in [
+                "control", "begin", "insert", "update", "delete", "truncate", "message", "commit",
+            ] {
+                let d = PyDict::new(py);
+                let ok_rec = rec_cls.call1((valid_kind, d)).expect("valid kind");
+                assert!(ok_rec.getattr("commit_end_lsn").expect("lsn").is_none());
+                assert_eq!(
+                    ok_rec
+                        .getattr("generation")
+                        .expect("gen")
+                        .extract::<u64>()
+                        .expect("u64"),
+                    0
+                );
+            }
+            let zero_lsn = rec_cls
+                .call1(("commit", PyDict::new(py), 0_u64, 0_u64))
+                .expect("zero commit_end_lsn");
+            assert_eq!(
+                zero_lsn
+                    .getattr("commit_end_lsn")
+                    .expect("lsn")
                     .extract::<u64>()
                     .expect("u64"),
                 0
             );
-        }
-        let zero_lsn = rec_cls
-            .call1(("commit", PyDict::new(py), 0_u64, 0_u64))
-            .expect("zero commit_end_lsn");
-        assert_eq!(
-            zero_lsn
-                .getattr("commit_end_lsn")
-                .expect("lsn")
-                .extract::<u64>()
-                .expect("u64"),
-            0
-        );
 
-        assert!(rec_cls.call1(("drop", PyDict::new(py))).is_err());
-        assert!(rec_cls.call1((42, PyDict::new(py))).is_err());
-        assert!(rec_cls.call1(("begin", PyList::empty(py))).is_err());
-        assert!(rec_cls.call1(("begin", PyDict::new(py), true, 0)).is_err());
-        assert!(
-            rec_cls
-                .call1(("begin", PyDict::new(py), py.None(), false))
-                .is_err()
-        );
-        assert!(
-            rec_cls
-                .call1(("begin", PyDict::new(py), -1_i64, 0))
-                .is_err()
-        );
-        assert!(
-            rec_cls
-                .call1(("begin", PyDict::new(py), 1_u128 << 64, 0))
-                .is_err()
-        );
-        assert!(
-            rec_cls
-                .call1(("begin", PyDict::new(py), py.None(), -1_i64))
-                .is_err()
-        );
-        let bad_key_dict = PyDict::new(py);
-        bad_key_dict.set_item(1_i32, "val").expect("set int key");
-        assert!(rec_cls.call1(("insert", bad_key_dict)).is_err());
-    });
+            assert!(rec_cls.call1(("drop", PyDict::new(py))).is_err());
+            assert!(rec_cls.call1((42, PyDict::new(py))).is_err());
+            assert!(rec_cls.call1(("begin", PyList::empty(py))).is_err());
+            assert!(rec_cls.call1(("begin", PyDict::new(py), true, 0)).is_err());
+            assert!(
+                rec_cls
+                    .call1(("begin", PyDict::new(py), py.None(), false))
+                    .is_err()
+            );
+            assert!(
+                rec_cls
+                    .call1(("begin", PyDict::new(py), -1_i64, 0))
+                    .is_err()
+            );
+            assert!(
+                rec_cls
+                    .call1(("begin", PyDict::new(py), 1_u128 << 64, 0))
+                    .is_err()
+            );
+            assert!(
+                rec_cls
+                    .call1(("begin", PyDict::new(py), py.None(), -1_i64))
+                    .is_err()
+            );
+            let bad_key_dict = PyDict::new(py);
+            bad_key_dict.set_item(1_i32, "val").expect("set int key");
+            assert!(rec_cls.call1(("insert", bad_key_dict)).is_err());
+        });
+    }
 }
 
 #[test]
@@ -3010,6 +3024,7 @@ fn pgoutput_v2_decode_next_frame_tracks_streaming_segment_state() {
     assert_eq!(decoder.streaming_xid(), Some(20));
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn replication_stream_event_to_python_projects_v2_streaming_records() {
     use _postgres::replication::{

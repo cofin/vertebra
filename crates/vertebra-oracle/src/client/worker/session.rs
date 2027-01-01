@@ -130,7 +130,7 @@ fn generate_sessionless_txid() -> Vec<u8> {
     hasher.finalize()[..16].to_vec()
 }
 
-pub(crate) enum WorkerCommand {
+pub enum WorkerCommand {
     Connect,
     Ping,
     Begin,
@@ -192,7 +192,7 @@ pub(crate) enum WorkerCommand {
     Close,
 }
 
-pub(crate) enum WorkerReply {
+pub enum WorkerReply {
     Unit,
     Bytes(Vec<u8>),
     RowCount(usize),

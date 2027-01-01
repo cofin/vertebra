@@ -1,11 +1,13 @@
 //! Native IBM Db2 LUW (DRDA) error classification, SQLSTATE/SQLCODE mapping, and canonical
 //! Python `DatabaseError` exception translation.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use vertebra_core::broker::BrokerError;
 use vertebra_db::errors::{
     DbErrorClass, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
 };
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for a Db2 failure.
@@ -321,6 +323,7 @@ impl From<std::io::Error> for Db2Error {
 
 /// Convert a [`Db2Error`] into its canonical Python `vertebra._vertebra` exception instance
 /// populated with `.sqlstate`, `.vendor_code`, and `.is_transient`.
+#[cfg(feature = "pyo3")]
 pub fn db2_error_to_py(py: Python<'_>, err: Db2Error) -> PyErr {
     let types = match resolve_db_exceptions(py) {
         Ok(types) => types,
@@ -506,6 +509,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_db2_error_to_py_sets_attributes() {
         Python::initialize();

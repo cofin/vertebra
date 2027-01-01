@@ -13,8 +13,9 @@ name = "_postgres"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-core/pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -29,7 +30,7 @@ fallible-iterator = "=0.2.0"
 half = { workspace = true }
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-platform", "tz-system", "tzdb-zoneinfo"] }
 postgres-protocol = "=0.6.13"
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { workspace = true }
@@ -40,8 +41,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { workspace = true }
 url = { workspace = true }
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "pyo3", "rustls-provider"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-pg", "dialer", "pyo3", "transport"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-pg", "dialer", "runtime", "transport"] }
 x509-parser = { version = "=0.18.1", default-features = false }
 
 [build-dependencies]

@@ -9,32 +9,35 @@ pub use vertebra_resp::{
     transport,
 };
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
 /// Event-loop attribute key storing this extension's independent `AsyncCompletionQueue` drainer.
+#[cfg(feature = "pyo3")]
 pub const VALKEY_COMPLETION_DRAINER_ATTR: &str = "_vertebra_valkey_completion_drainer";
 
 /// Compute CRC-16/XMODEM checksum matching Valkey Cluster slot hashing.
-#[pyfunction]
+#[cfg_attr(feature = "pyo3", pyfunction)]
 #[must_use]
 pub fn crc16_xmodem(data: &[u8]) -> u16 {
     vertebra_resp::crc16_xmodem(data)
 }
 
 /// Compute the 14-bit Valkey Cluster hash slot (`0..16384`) respecting `{hash_tag}`.
-#[pyfunction]
+#[cfg_attr(feature = "pyo3", pyfunction)]
 #[must_use]
 pub fn valkey_hash_slot(key: &[u8]) -> u16 {
     vertebra_resp::hash_slot(key)
 }
 
 /// Parse a Valkey cluster redirection error (`MOVED <slot> <host>:<port>` or `ASK <slot> <host>:<port>`).
-#[pyfunction]
+#[cfg_attr(feature = "pyo3", pyfunction)]
 #[must_use]
 pub fn parse_cluster_redirect(message: &str) -> Option<(String, u16, String, u16)> {
     vertebra_resp::parse_cluster_redirect(message)
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _valkey(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

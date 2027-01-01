@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mysql_async::consts::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use rsa::PrivateKey;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
@@ -105,7 +106,10 @@ struct ServerSharedState {
 /// Real TCP MySQL v10 wire server speaking `HandshakeV10`, `caching_sha2_password` /
 /// `mysql_native_password`, `COM_QUERY`, `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` /
 /// `COM_STMT_CLOSE`, binary result sets, transactions/savepoints, and `KILL QUERY <conn_id>`.
-#[pyclass(module = "vertebra.db.adapters.mysql._native", frozen, immutable_type)]
+#[cfg_attr(
+    feature = "pyo3",
+    pyclass(module = "vertebra.db.adapters.mysql._native", frozen, immutable_type)
+)]
 pub struct MySQLWireTestServer {
     addr: std::net::SocketAddr,
     shared: Arc<ServerSharedState>,
@@ -191,8 +195,50 @@ impl MySQLWireTestServer {
 
         Ok(Self { addr, shared })
     }
+
+    pub fn host(&self) -> &str {
+        "127.0.0.1"
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn dsn(&self) -> String {
+        format!(
+            "mysql://vtb:{}@127.0.0.1:{}/vtb?ssl_mode=disable",
+            self.shared.expected_password,
+            self.addr.port()
+        )
+    }
+
+    pub fn prepare_count(&self) -> usize {
+        self.shared.prepare_count.load(Ordering::Acquire)
+    }
+
+    pub fn execute_count(&self) -> usize {
+        self.shared.execute_count.load(Ordering::Acquire)
+    }
+
+    pub fn close_stmt_count(&self) -> usize {
+        self.shared.close_stmt_count.load(Ordering::Acquire)
+    }
+
+    pub fn kill_query_count(&self) -> usize {
+        self.shared.kill_query_count.load(Ordering::Acquire)
+    }
+
+    pub fn query_count(&self) -> usize {
+        self.shared.query_count.load(Ordering::Acquire)
+    }
+
+    pub fn close(&self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.shutdown_notify.notify_waiters();
+    }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl MySQLWireTestServer {
     #[new]
@@ -213,53 +259,49 @@ impl MySQLWireTestServer {
         Ok(server)
     }
 
-    #[getter]
-    pub fn host(&self) -> &str {
-        "127.0.0.1"
+    #[getter(host)]
+    fn py_host(&self) -> &str {
+        self.host()
     }
 
-    #[getter]
-    pub fn port(&self) -> u16 {
-        self.addr.port()
+    #[getter(port)]
+    fn py_port(&self) -> u16 {
+        self.port()
     }
 
-    #[getter]
-    pub fn dsn(&self) -> String {
-        format!(
-            "mysql://vtb:{}@127.0.0.1:{}/vtb?ssl_mode=disable",
-            self.shared.expected_password,
-            self.addr.port()
-        )
+    #[getter(dsn)]
+    fn py_dsn(&self) -> String {
+        self.dsn()
     }
 
-    #[getter]
-    pub fn prepare_count(&self) -> usize {
-        self.shared.prepare_count.load(Ordering::Acquire)
+    #[getter(prepare_count)]
+    fn py_prepare_count(&self) -> usize {
+        self.prepare_count()
     }
 
-    #[getter]
-    pub fn execute_count(&self) -> usize {
-        self.shared.execute_count.load(Ordering::Acquire)
+    #[getter(execute_count)]
+    fn py_execute_count(&self) -> usize {
+        self.execute_count()
     }
 
-    #[getter]
-    pub fn close_stmt_count(&self) -> usize {
-        self.shared.close_stmt_count.load(Ordering::Acquire)
+    #[getter(close_stmt_count)]
+    fn py_close_stmt_count(&self) -> usize {
+        self.close_stmt_count()
     }
 
-    #[getter]
-    pub fn kill_query_count(&self) -> usize {
-        self.shared.kill_query_count.load(Ordering::Acquire)
+    #[getter(kill_query_count)]
+    fn py_kill_query_count(&self) -> usize {
+        self.kill_query_count()
     }
 
-    #[getter]
-    pub fn query_count(&self) -> usize {
-        self.shared.query_count.load(Ordering::Acquire)
+    #[getter(query_count)]
+    fn py_query_count(&self) -> usize {
+        self.query_count()
     }
 
-    pub fn close(&self) {
-        self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.shutdown_notify.notify_waiters();
+    #[pyo3(name = "close")]
+    fn py_close(&self) {
+        self.close();
     }
 }
 

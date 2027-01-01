@@ -676,11 +676,13 @@ impl Drop for CopySessionLease {
 
 /// Generation-fenced RAII tracker keeping [`SessionHandle`] cleanup/close barriers engaged while a
 /// non-aborted background COPY close/abort/cancelled step finishes draining or retiring its lease.
+#[cfg(feature = "pyo3")]
 pub(crate) struct CopyTaskCleanupGuard {
     pub(super) session: Arc<SessionHandle>,
     pub(super) armed: bool,
 }
 
+#[cfg(feature = "pyo3")]
 impl CopyTaskCleanupGuard {
     pub(crate) async fn finish(mut self) {
         if !self.armed {
@@ -691,6 +693,7 @@ impl CopyTaskCleanupGuard {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for CopyTaskCleanupGuard {
     fn drop(&mut self) {
         if !self.armed {

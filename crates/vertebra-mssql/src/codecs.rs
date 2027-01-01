@@ -8,9 +8,14 @@
 //! - `UNIQUEIDENTIFIER` (`uuid::Uuid`)
 //! - Variable-length and PLP streaming strings/bytes (`NVARCHAR(MAX)`, `VARCHAR(MAX)`, `VARBINARY(MAX)`, `XML`, `JSON`)
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+#[cfg(feature = "pyo3")]
+use chrono::{Datelike, Timelike};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyBytes;
 use tiberius::numeric::Numeric;
 use tiberius::xml::XmlData;
@@ -210,6 +215,7 @@ fn decode_column_cell(
     }
 }
 
+#[cfg(feature = "pyo3")]
 struct PyCodecImporters {
     decimal_cls: Py<PyAny>,
     uuid_cls: Py<PyAny>,
@@ -220,8 +226,10 @@ struct PyCodecImporters {
     timedelta_cls: Py<PyAny>,
 }
 
+#[cfg(feature = "pyo3")]
 static PY_CODEC_IMPORTERS: PyOnceLock<PyCodecImporters> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn codec_importers(py: Python<'_>) -> PyResult<&'static PyCodecImporters> {
     PY_CODEC_IMPORTERS.get_or_try_init(py, || {
         let decimal_mod = py.import("decimal")?;
@@ -240,6 +248,7 @@ fn codec_importers(py: Python<'_>) -> PyResult<&'static PyCodecImporters> {
 }
 
 /// Convert an [`MssqlCellValue`] into its canonical Python object representation.
+#[cfg(feature = "pyo3")]
 pub fn cell_to_py(py: Python<'_>, cell: &MssqlCellValue) -> PyResult<Py<PyAny>> {
     match cell {
         MssqlCellValue::Null => Ok(py.None()),
@@ -317,6 +326,7 @@ pub fn cell_to_py(py: Python<'_>, cell: &MssqlCellValue) -> PyResult<Py<PyAny>> 
 }
 
 /// Convert an [`MssqlQueryResult`] into a Python `list[dict[str, Any]]`.
+#[cfg(feature = "pyo3")]
 pub fn rows_to_py_dicts(py: Python<'_>, res: &MssqlQueryResult) -> PyResult<Py<PyAny>> {
     vertebra_db::py_cursor::rows_to_dicts(
         py,
@@ -327,7 +337,7 @@ pub fn rows_to_py_dicts(py: Python<'_>, res: &MssqlQueryResult) -> PyResult<Py<P
     .map(|list| list.into_any().unbind())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use super::*;
     use crate::params::parse_decimal_numeric;

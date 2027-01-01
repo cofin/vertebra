@@ -13,15 +13,17 @@ use crate::transaction::{
     TransactionDisposition, TransactionOwner, TransactionScope, TransactionScopeKind,
 };
 
+#[cfg(feature = "pyo3")]
+use super::CopyTaskCleanupGuard;
 use super::cancel::{CancelDisposition, OperationGeneration, PostgresCancelHandle};
 use super::connection_query::setup_named_portal_on_conn;
 use super::state::{ActiveOpState, InFlightDropGuard, SessionState};
 use super::statements::PoolerMode;
 use super::{
     ClientBeginConnect, ClientConnectAttempt, CloseAction, CommandBudget, ConnectAttempt,
-    CopySessionLease, CopyTaskCleanupGuard, DEFAULT_MAX_RESULT_BYTES, ExchangeState, OperationMeta,
-    PendingSession, PostgresConnection, SessionAccess, SessionBacking, SessionInner,
-    SessionOperationGuard, SessionShared, TransactionStatus, validate_single_copy_sql,
+    CopySessionLease, DEFAULT_MAX_RESULT_BYTES, ExchangeState, OperationMeta, PendingSession,
+    PostgresConnection, SessionAccess, SessionBacking, SessionInner, SessionOperationGuard,
+    SessionShared, TransactionStatus, validate_single_copy_sql,
 };
 
 enum TxDispositionCommand {
@@ -285,6 +287,7 @@ impl SessionHandle {
             .max(base.saturating_add(Duration::from_millis(250)))
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn begin_copy_task_cleanup(
         self: &Arc<Self>,
         op_gen: OperationGeneration,
@@ -305,6 +308,7 @@ impl SessionHandle {
         })
     }
 
+    #[cfg(feature = "pyo3")]
     fn take_close_backing_on_last_copy_cleanup(&self) -> (bool, Option<SessionBacking>) {
         let mut guard = self.lock_inner();
         guard.copy_cleanup_tasks = guard.copy_cleanup_tasks.saturating_sub(1);
@@ -341,6 +345,7 @@ impl SessionHandle {
         (true, None)
     }
 
+    #[cfg(feature = "pyo3")]
     pub(super) async fn finish_copy_task_cleanup_async(&self) {
         let (last_done, close_backing) = self.take_close_backing_on_last_copy_cleanup();
         if let Some(b) = close_backing {
@@ -353,6 +358,7 @@ impl SessionHandle {
         }
     }
 
+    #[cfg(feature = "pyo3")]
     pub(super) fn finish_copy_task_cleanup_sync(&self) {
         let (last_done, close_backing) = self.take_close_backing_on_last_copy_cleanup();
         if let Some(b) = close_backing {

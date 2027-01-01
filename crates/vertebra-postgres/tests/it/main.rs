@@ -32,6 +32,7 @@ mod postgres_pgoutput;
 mod postgres_replication_wire;
 mod postgres_tls_wire;
 mod postgres_wire;
+#[cfg(feature = "pyo3")]
 mod python_value_contract;
 mod query_protocol;
 mod result_contract;

@@ -1,23 +1,41 @@
 //! Native Oracle AQ / TxEventQ notification listener and publisher (`vertebra.db.adapters.oracle._native`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "pyo3")]
+use std::sync::Arc;
+#[cfg(feature = "pyo3")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(feature = "pyo3", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "pyo3", test))]
+use std::sync::{Condvar, Mutex};
+#[cfg(feature = "pyo3")]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(feature = "pyo3", test))]
+use std::time::{Duration, Instant};
+#[cfg(feature = "pyo3")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyBytes;
+#[cfg(feature = "pyo3")]
 use tokio::sync::oneshot;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
 
+#[cfg(feature = "pyo3")]
 use crate::client::{
     BindArgs, ORACLE_COMPLETION_DRAINER_ATTR, OracleBreakHandle, OracleWorkerHandle, OutBindSpec,
     OutBindsPayload, WorkerCommand, WorkerReply,
 };
+#[cfg(feature = "pyo3")]
 use crate::config::OracleClientConfig;
+#[cfg(feature = "pyo3")]
 use crate::dialer::connect_oracledb;
 use crate::errors::{OracleError, extract_ora_code};
+#[cfg(feature = "pyo3")]
 use crate::types::OracleCellValue;
 
 /// Validate an Oracle AQ queue or consumer identifier against `^[A-Za-z_][A-Za-z0-9_$#]{0,127}$`.
@@ -54,24 +72,25 @@ pub fn is_idle_dequeue_timeout(err: &OracleError) -> bool {
 }
 
 /// Immutable AQ / TxEventQ notification frame delivered by [`AsyncOracleListener`].
-#[pyclass(
-    name = "OracleNotification",
-    module = "vertebra.db.adapters.oracle._native",
-    frozen,
-    immutable_type
+#[cfg_attr(
+    feature = "pyo3",
+    pyclass(
+        name = "OracleNotification",
+        module = "vertebra.db.adapters.oracle._native",
+        frozen,
+        immutable_type
+    )
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OracleNotification {
-    #[pyo3(get)]
     pub queue_name: String,
-    #[pyo3(get)]
     pub consumer_name: Option<String>,
     pub msg_id_bytes: Vec<u8>,
     pub payload_bytes: Vec<u8>,
-    #[pyo3(get)]
     pub enqueued_at_epoch_ms: Option<i64>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl OracleNotification {
     #[new]
@@ -90,6 +109,21 @@ impl OracleNotification {
             payload_bytes: payload,
             enqueued_at_epoch_ms,
         }
+    }
+
+    #[getter]
+    pub fn queue_name(&self) -> &str {
+        &self.queue_name
+    }
+
+    #[getter]
+    pub fn consumer_name(&self) -> Option<&str> {
+        self.consumer_name.as_deref()
+    }
+
+    #[getter]
+    pub fn enqueued_at_epoch_ms(&self) -> Option<i64> {
+        self.enqueued_at_epoch_ms
     }
 
     #[getter]
@@ -156,35 +190,45 @@ impl ListenerRingBuffer {
     }
 }
 
+#[cfg(feature = "pyo3")]
 type WaiterSender = oneshot::Sender<Result<Option<OracleNotification>, OracleError>>;
+#[cfg(feature = "pyo3")]
 type WaiterReceiver = oneshot::Receiver<Result<Option<OracleNotification>, OracleError>>;
 
+#[cfg(feature = "pyo3")]
 enum PollNotification {
     Ready(Option<OracleNotification>),
     Wait(WaiterReceiver),
     Fatal(OracleError),
 }
 
+#[cfg(any(feature = "pyo3", test))]
 struct ListenerLockedState {
     ring: ListenerRingBuffer,
+    #[cfg(feature = "pyo3")]
     waiters: VecDeque<WaiterSender>,
     fatal_error: Option<OracleError>,
 }
 
+#[cfg(any(feature = "pyo3", test))]
 pub(crate) struct ListenerSharedState {
     closed: AtomicBool,
+    #[cfg(feature = "pyo3")]
     dropped_count: AtomicUsize,
     inner: Mutex<ListenerLockedState>,
     wake_cvar: Condvar,
 }
 
+#[cfg(any(feature = "pyo3", test))]
 impl ListenerSharedState {
     fn new(max_buffered: usize) -> Self {
         Self {
             closed: AtomicBool::new(false),
+            #[cfg(feature = "pyo3")]
             dropped_count: AtomicUsize::new(0),
             inner: Mutex::new(ListenerLockedState {
                 ring: ListenerRingBuffer::new(max_buffered),
+                #[cfg(feature = "pyo3")]
                 waiters: VecDeque::new(),
                 fatal_error: None,
             }),
@@ -196,6 +240,7 @@ impl ListenerSharedState {
         self.closed.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "pyo3")]
     fn dropped_count(&self) -> usize {
         self.dropped_count.load(Ordering::Acquire)
     }
@@ -205,6 +250,7 @@ impl ListenerSharedState {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "pyo3")]
         while let Some(tx) = guard.waiters.pop_front() {
             if !tx.is_closed() {
                 if let Err(Ok(Some(returned))) = tx.send(Ok(Some(frame))) {
@@ -217,6 +263,7 @@ impl ListenerSharedState {
             }
         }
         guard.ring.push(frame);
+        #[cfg(feature = "pyo3")]
         self.dropped_count
             .store(guard.ring.dropped_count(), Ordering::Release);
         self.wake_cvar.notify_all();
@@ -224,23 +271,34 @@ impl ListenerSharedState {
 
     pub(crate) fn record_fatal_error(&self, err: OracleError) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.fatal_error = Some(err.clone());
-        while let Some(tx) = guard.waiters.pop_front() {
-            let _ = tx.send(Err(err.clone()));
+        #[cfg(feature = "pyo3")]
+        {
+            guard.fatal_error = Some(err.clone());
+            while let Some(tx) = guard.waiters.pop_front() {
+                let _ = tx.send(Err(err.clone()));
+            }
+        }
+        #[cfg(not(feature = "pyo3"))]
+        {
+            guard.fatal_error = Some(err);
         }
         self.wake_cvar.notify_all();
     }
 
     fn mark_closed(&self) -> bool {
         let was_closed = self.closed.swap(true, Ordering::AcqRel);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while let Some(tx) = guard.waiters.pop_front() {
-            let _ = tx.send(Ok(None));
+        #[cfg(feature = "pyo3")]
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(tx) = guard.waiters.pop_front() {
+                let _ = tx.send(Ok(None));
+            }
         }
         self.wake_cvar.notify_all();
         !was_closed
     }
 
+    #[cfg(feature = "pyo3")]
     fn poll_or_register_waiter(&self) -> PollNotification {
         if self.is_closed() {
             return PollNotification::Ready(None);
@@ -261,6 +319,7 @@ impl ListenerSharedState {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn dequeue_plsql_sql() -> &'static str {
     concat!(
         "DECLARE ",
@@ -288,6 +347,7 @@ fn dequeue_plsql_sql() -> &'static str {
     )
 }
 
+#[cfg(feature = "pyo3")]
 fn enqueue_plsql_sql() -> &'static str {
     concat!(
         "DECLARE ",
@@ -311,18 +371,22 @@ fn enqueue_plsql_sql() -> &'static str {
     )
 }
 
+#[cfg(any(feature = "pyo3", test))]
 trait LoopClock {
     fn now(&self) -> Instant;
 }
 
+#[cfg(feature = "pyo3")]
 struct SystemLoopClock;
 
+#[cfg(feature = "pyo3")]
 impl LoopClock for SystemLoopClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 trait AqDequeueSession {
     fn dequeue_slice(
         &mut self,
@@ -336,6 +400,7 @@ trait AqDequeueSession {
     fn close_session(self: Box<Self>);
 }
 
+#[cfg(feature = "pyo3")]
 struct LiveAqSession {
     conn: oracledb::Connection,
     break_handle: Arc<OracleBreakHandle>,
@@ -343,6 +408,7 @@ struct LiveAqSession {
     out_payload_buf: Vec<u8>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AqDequeueSession for LiveAqSession {
     fn dequeue_slice(
         &mut self,
@@ -417,6 +483,7 @@ impl AqDequeueSession for LiveAqSession {
     }
 }
 
+#[cfg(any(feature = "pyo3", test))]
 fn run_aq_loop(
     mut session: Box<dyn AqDequeueSession>,
     queue_name: &str,
@@ -471,6 +538,7 @@ fn run_aq_loop(
     session.close_session();
 }
 
+#[cfg(feature = "pyo3")]
 fn run_live_aq_worker(
     config: Arc<OracleClientConfig>,
     queue_name: String,
@@ -512,6 +580,7 @@ fn run_live_aq_worker(
 }
 
 /// Dedicated AQ / TxEventQ listener owning an isolated worker thread and bounded 1024-frame ring buffer.
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncOracleListener",
     module = "vertebra.db.adapters.oracle._native",
@@ -527,6 +596,7 @@ pub struct AsyncOracleListener {
     join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncOracleListener {
     /// Spawn a new [`AsyncOracleListener`] on a dedicated `"vtb-ora-aq"` thread.
     pub fn spawn(
@@ -581,6 +651,7 @@ impl AsyncOracleListener {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl AsyncOracleListener {
     #[getter]
@@ -681,6 +752,7 @@ impl AsyncOracleListener {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for AsyncOracleListener {
     fn drop(&mut self) {
         self.state.mark_closed();
@@ -696,6 +768,7 @@ impl Drop for AsyncOracleListener {
 }
 
 /// Dedicated AQ / TxEventQ synchronous listener owning an isolated worker thread and bounded ring buffer.
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncOracleListener",
     module = "vertebra.db.adapters.oracle._native",
@@ -711,6 +784,7 @@ pub struct SyncOracleListener {
     join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncOracleListener {
     /// Spawn a new [`SyncOracleListener`] on a dedicated `"vtb-ora-aq-sync"` thread.
     pub fn spawn(
@@ -765,6 +839,7 @@ impl SyncOracleListener {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl SyncOracleListener {
     #[getter]
@@ -883,6 +958,7 @@ impl SyncOracleListener {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for SyncOracleListener {
     fn drop(&mut self) {
         self.state.mark_closed();
@@ -893,6 +969,7 @@ impl Drop for SyncOracleListener {
 }
 
 /// Synchronously enqueue an AQ / TxEventQ notification on `worker`.
+#[cfg(feature = "pyo3")]
 pub(crate) fn enqueue_notification_sync(
     worker: &OracleWorkerHandle,
     queue_name: &str,

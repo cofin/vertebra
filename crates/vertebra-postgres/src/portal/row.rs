@@ -11,6 +11,7 @@ use crate::errors::PostgresError;
 use crate::protocol::read_message;
 use crate::query::{parse_command_tag_affected_rows, parse_error_response};
 use crate::result::{Column, PgValue, QueryResult, TransactionStatus};
+#[cfg(feature = "pyo3")]
 use crate::session::cancel::OperationGeneration;
 use crate::session::{ExchangeState, PostgresConnection, SessionHandle};
 use crate::transaction::{TransactionScope, TransactionScopeKind};
@@ -454,6 +455,7 @@ impl Portal {
     /// Fetch up to `max_rows` rows under a fenced [`OperationGeneration`] so Python `asyncio`
     /// cancellation emits `CancelRequest`, drains/retires the physical socket boundedly under
     /// `connect_timeout`, and marks the portal closed without prematurely releasing any pool slot.
+    #[cfg(feature = "pyo3")]
     pub(crate) async fn fetch_with_generation(
         &mut self,
         op_gen: OperationGeneration,
@@ -658,6 +660,7 @@ impl Drop for Portal {
     }
 }
 
+#[cfg(feature = "pyo3")]
 async fn execute_portal_batch_on_conn(
     conn: &mut PostgresConnection,
     portal_name: &str,

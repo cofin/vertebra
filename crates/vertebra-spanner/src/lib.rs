@@ -3,22 +3,30 @@
 pub mod arrow_ipc;
 pub mod client;
 pub mod codec;
+#[cfg(feature = "pyo3")]
 pub mod cursor;
 pub mod errors;
+#[cfg(feature = "pyo3")]
 mod py_client;
 pub mod rw_tx;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "pyo3")]
 pub(crate) use py_client::spanner_val_to_py;
+#[cfg(feature = "pyo3")]
 pub use py_client::{
     AsyncSpannerClient, AsyncSpannerReadWriteTransaction, SyncSpannerClient,
     SyncSpannerReadWriteTransaction,
 };
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
+#[cfg(feature = "pyo3")]
 pub(crate) const SPANNER_COMPLETION_DRAINER_ATTR: &str = "_vertebra_spanner_completion_drainer";
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _spanner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

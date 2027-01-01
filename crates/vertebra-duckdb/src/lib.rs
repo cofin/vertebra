@@ -7,30 +7,43 @@
 //! Arrow IPC cursors, and native `duckdb::Appender` bulk ingestion.
 
 mod broker;
+#[cfg(feature = "pyo3")]
 mod client;
+#[cfg(feature = "pyo3")]
 mod cursor;
 pub mod errors;
 mod exec;
 mod inner;
 mod sql;
+#[cfg(feature = "pyo3")]
 mod values;
+#[cfg(any(feature = "pyo3", test))]
 pub(crate) mod wire_encode;
 mod worker_slot;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
-pub use crate::broker::{DuckDBBrokerBackend, broker_engine_capsule};
+pub use crate::broker::DuckDBBrokerBackend;
+#[cfg(feature = "pyo3")]
+pub use crate::broker::broker_engine_capsule;
+#[cfg(feature = "pyo3")]
 pub use crate::client::{AsyncDuckDBClient, SyncDuckDBClient};
+#[cfg(feature = "pyo3")]
 pub use crate::cursor::{AsyncDuckDBCursor, SyncDuckDBCursor};
 pub use crate::inner::{
-    ArrowResultPayload, BoundParams, BulkLoadSource, DuckDBInner, QueryResultSet,
-    STATEMENT_FACTS_CAPACITY, ShmArrowPayload, StatementFacts, StatementOutcome,
+    ArrowResultPayload, BoundParams, BulkLoadSource, CancelFlag, ColumnHint,
+    DEFAULT_STATEMENT_CACHE_SIZE, DuckDBInner, PointColumnMode, PointQueryResult, PointRow,
+    QueryResultSet, STATEMENT_FACTS_CAPACITY, ShmArrowPayload, StatementFacts, StatementOutcome,
 };
 pub use crate::sql::{normalize_named_sql, validate_sql_identifier};
 
+#[cfg(feature = "pyo3")]
 pub(crate) const DUCKDB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_duckdb_completion_drainer";
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 fn evict_idle_readers_after_seconds(
     py: Python<'_>,
@@ -51,6 +64,7 @@ fn evict_idle_readers_after_seconds(
     Ok(())
 }
 
+#[cfg(feature = "pyo3")]
 fn register_testing_helpers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     let testing = PyModule::new(py, "vertebra.db.adapters.duckdb._native._testing")?;
@@ -64,6 +78,7 @@ fn register_testing_helpers(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// Native `vertebra.db.adapters.duckdb._native` Python extension module.
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let max_blocking = std::thread::available_parallelism()

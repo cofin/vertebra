@@ -1,8 +1,10 @@
 //! Error taxonomy for `vertebra-duckdb`, mapping DuckDB engine failures into
 //! `vertebra.db.DatabaseError` subclasses resolved from `vertebra._vertebra`.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use thiserror::Error;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Classified error emitted by the native DuckDB client.
@@ -207,6 +209,7 @@ impl DuckDBClientError {
     }
 
     /// Convert this error into a Python `DatabaseError` subclass instance.
+    #[cfg(feature = "pyo3")]
     #[must_use]
     pub fn into_py_err(self, py: Python<'_>) -> PyErr {
         let msg = self.to_string();

@@ -1,16 +1,20 @@
 //! `vertebra-redis` — Standalone PyO3 extension (`vertebra.db.adapters.redis._native`) backed by `vertebra-resp`.
 
 pub mod pubsub;
+#[cfg(feature = "pyo3")]
 pub mod py_client;
 
 pub use vertebra_resp::{
     TlsProfile, client, cluster, codec, config, error, sentinel, streams, tracking, transport,
 };
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "pyo3")]
 pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
 
+#[cfg(feature = "pyo3")]
 fn with_str_or_bytes<R>(
     obj: &Bound<'_, PyAny>,
     name: &str,
@@ -28,24 +32,28 @@ fn with_str_or_bytes<R>(
 }
 
 /// Compute CRC16-XMODEM for Redis Cluster keys.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn crc16_xmodem(data: Bound<'_, PyAny>) -> PyResult<u16> {
     with_str_or_bytes(&data, "data", vertebra_resp::crc16_xmodem)
 }
 
 /// Compute Redis Cluster hash slot (`0..16383`) supporting `{hash_tag}` extraction.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn hash_slot(key: Bound<'_, PyAny>) -> PyResult<u16> {
     with_str_or_bytes(&key, "key", vertebra_resp::hash_slot)
 }
 
 /// Alias for `hash_slot`.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn redis_hash_slot(key: Bound<'_, PyAny>) -> PyResult<u16> {
     hash_slot(key)
 }
 
 /// Parse a Redis Cluster `MOVED` or `ASK` redirection error into `(kind, slot, host, port)`.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn parse_cluster_redirect(
     err_msg: Bound<'_, PyAny>,
@@ -62,6 +70,7 @@ pub fn parse_cluster_redirect(
     Ok(vertebra_resp::parse_cluster_redirect(&s))
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _redis(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

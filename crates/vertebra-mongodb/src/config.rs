@@ -7,12 +7,32 @@ use std::time::Duration;
 
 use bson::Bson;
 use mongodb::options::{AuthMechanism, ClientOptions, Credential, Tls, TlsOptions};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
-use crate::bson_decode::DecodeOptions;
 use crate::error::{MongoError, redact_uri_credentials};
+#[cfg(feature = "pyo3")]
 use crate::oidc::build_machine_callback;
 use crate::tls_ca::TempCaFile;
+
+/// Options controlling how BSON primitives decode into Python objects.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeOptions {
+    pub preserve_int_types: bool,
+    pub preserve_binary: bool,
+    pub uuid_standard: bool,
+}
+
+/// Parse the `uuid_representation` string option into `uuid_standard: bool`.
+pub fn parse_uuid_representation(raw: &str) -> Result<bool, MongoError> {
+    match raw {
+        "standard" => Ok(true),
+        "unspecified" => Ok(false),
+        other => Err(MongoError::config(format!(
+            "unsupported uuid_representation {other:?}; expected \"standard\" or \"unspecified\""
+        ))),
+    }
+}
 
 /// Default server selection timeout in milliseconds (`5_000`).
 pub const DEFAULT_SERVER_SELECTION_TIMEOUT_MS: u64 = 5_000;
@@ -35,6 +55,7 @@ pub struct MongoClientConfig {
     pub gssapi_service_name: Option<String>,
     pub gssapi_service_realm: Option<String>,
     pub gssapi_canonicalize_host_name: Option<String>,
+    #[cfg(feature = "pyo3")]
     pub oidc_callback: Option<Arc<Py<PyAny>>>,
     pub server_selection_timeout_ms: u64,
     pub connect_timeout_ms: Option<u64>,
@@ -69,6 +90,7 @@ impl Default for MongoClientConfig {
             gssapi_service_name: None,
             gssapi_service_realm: None,
             gssapi_canonicalize_host_name: None,
+            #[cfg(feature = "pyo3")]
             oidc_callback: None,
             server_selection_timeout_ms: DEFAULT_SERVER_SELECTION_TIMEOUT_MS,
             connect_timeout_ms: Some(DEFAULT_CONNECT_TIMEOUT_MS),
@@ -94,6 +116,10 @@ impl Default for MongoClientConfig {
 
 impl fmt::Debug for MongoClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "pyo3")]
+        let has_oidc_callback = self.oidc_callback.is_some();
+        #[cfg(not(feature = "pyo3"))]
+        let has_oidc_callback = false;
         f.debug_struct("MongoClientConfig")
             .field("uri", &redact_uri(&self.uri))
             .field("default_database", &self.default_database)
@@ -108,7 +134,7 @@ impl fmt::Debug for MongoClientConfig {
                 "gssapi_canonicalize_host_name",
                 &self.gssapi_canonicalize_host_name,
             )
-            .field("has_oidc_callback", &self.oidc_callback.is_some())
+            .field("has_oidc_callback", &has_oidc_callback)
             .field(
                 "server_selection_timeout_ms",
                 &self.server_selection_timeout_ms,
@@ -352,6 +378,7 @@ impl MongoClientConfig {
             Some(raw) => Some(parse_auth_mechanism(raw)?),
             None => None,
         };
+        #[cfg(feature = "pyo3")]
         if self.oidc_callback.is_some()
             && let Some(ref mech) = parsed_mech
             && *mech != AuthMechanism::MongoDbOidc
@@ -432,11 +459,15 @@ impl MongoClientConfig {
             .as_ref()
             .and_then(|cred| cred.mechanism.as_ref())
             .is_some_and(is_gssapi_mechanism);
+        #[cfg(feature = "pyo3")]
+        let has_oidc_callback = self.oidc_callback.is_some();
+        #[cfg(not(feature = "pyo3"))]
+        let has_oidc_callback = false;
         let has_cred_override = self.username.is_some()
             || self.password.is_some()
             || self.auth_source.is_some()
             || self.auth_mechanism.is_some()
-            || self.oidc_callback.is_some()
+            || has_oidc_callback
             || has_gssapi_options
             || uri_uses_gssapi;
         if has_cred_override {
@@ -453,6 +484,7 @@ impl MongoClientConfig {
             if let Some(ref raw_mech) = self.auth_mechanism {
                 cred.mechanism = Some(parse_auth_mechanism(raw_mech)?);
             }
+            #[cfg(feature = "pyo3")]
             if let Some(ref cb) = self.oidc_callback {
                 cred.mechanism = Some(AuthMechanism::MongoDbOidc);
                 cred.oidc_callback = build_machine_callback(Arc::clone(cb));

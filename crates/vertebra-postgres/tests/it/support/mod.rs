@@ -6,12 +6,18 @@
 )]
 
 use std::net::SocketAddr;
+#[cfg(feature = "pyo3")]
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(feature = "pyo3")]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyModuleNotFoundError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyList, PyListMethods, PyTracebackMethods};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -47,11 +53,13 @@ where
     (addr, accepts, handle)
 }
 
+#[cfg(feature = "pyo3")]
 static PYTHON_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serialize embedded-Python integration tests that mutate shared interpreter state (`sys.path`,
 /// `ArrowCursor` attributes). Always acquire before `Python::attach` so lock order stays strictly
 /// ahead of the GIL.
+#[cfg(feature = "pyo3")]
 pub fn lock_python_test() -> MutexGuard<'static, ()> {
     PYTHON_TEST_LOCK
         .lock()
@@ -60,6 +68,7 @@ pub fn lock_python_test() -> MutexGuard<'static, ()> {
 
 /// Format a [`PyErr`] with its traceback without calling `PyErr::print` (which terminates the
 /// process via `Py_Exit` on `SystemExit`).
+#[cfg(feature = "pyo3")]
 pub fn format_py_err(py: Python<'_>, err: &PyErr) -> String {
     match err.traceback(py).and_then(|tb| tb.format().ok()) {
         Some(tb) => format!("{tb}{err}"),
@@ -69,11 +78,13 @@ pub fn format_py_err(py: Python<'_>, err: &PyErr) -> String {
 
 /// RAII guard that snapshots `sys.path`, adds the repository `.venv` site-packages and `python`,
 /// and restores `sys.path` in place on drop.
+#[cfg(feature = "pyo3")]
 pub struct SysPathGuard<'py> {
     path_list: Bound<'py, PyList>,
     saved: Bound<'py, PyList>,
 }
 
+#[cfg(feature = "pyo3")]
 impl<'py> SysPathGuard<'py> {
     pub fn with_repo_paths(py: Python<'py>) -> Self {
         let sys = py
@@ -129,6 +140,7 @@ impl<'py> SysPathGuard<'py> {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for SysPathGuard<'_> {
     fn drop(&mut self) {
         let len = self.path_list.len();
@@ -136,6 +148,7 @@ impl Drop for SysPathGuard<'_> {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn is_missing_module(py: Python<'_>, err: &PyErr, module_name: &str) -> bool {
     err.is_instance_of::<PyModuleNotFoundError>(py)
         && err
@@ -153,6 +166,7 @@ fn is_missing_module(py: Python<'_>, err: &PyErr, module_name: &str) -> bool {
 /// `VERTEBRA_REQUIRE_NATIVE_EXT` is not `"1"` (CI `test-rust` runs without staging the
 /// `vertebra._vertebra` extension). Any other import error—or missing `vertebra._vertebra` when
 /// `VERTEBRA_REQUIRE_NATIVE_EXT=1`—panics with the formatted Python traceback.
+#[cfg(feature = "pyo3")]
 pub fn require_embedded_arrow_runtime(py: Python<'_>, test_name: &str) -> bool {
     let require_native = std::env::var("VERTEBRA_REQUIRE_NATIVE_EXT").as_deref() == Ok("1");
     if let Err(err) = py.import("vertebra._vertebra") {

@@ -2,16 +2,20 @@
 
 pub mod arrow_ipc;
 pub mod arrow_rows;
+#[cfg(feature = "pyo3")]
 pub mod async_client;
+#[cfg(feature = "pyo3")]
 pub mod async_cursor;
 pub mod client;
 pub mod codec;
+#[cfg(feature = "pyo3")]
 pub mod cursor;
 pub mod download;
 pub mod errors;
 pub mod rest_client;
 pub mod rest_models;
 pub mod rest_results;
+#[cfg(feature = "pyo3")]
 pub mod sync_client;
 pub mod thrift_client;
 pub mod thrift_decode;
@@ -20,13 +24,17 @@ pub mod thrift_proto;
 pub mod thrift_types;
 pub mod token;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "pyo3")]
 pub(crate) const DATABRICKS_COMPLETION_DRAINER_ATTR: &str =
     "_vertebra_databricks_completion_drainer";
 
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _databricks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

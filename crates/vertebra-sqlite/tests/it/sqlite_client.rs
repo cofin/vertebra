@@ -16,6 +16,7 @@ use arrow_array::builder::{
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use tempfile::NamedTempFile;
 
@@ -920,6 +921,7 @@ fn test_run_in_memory_looks_facts_up_only_for_changes() {
     assert_eq!(pool.statement_facts_len(), 1);
 }
 
+#[cfg(feature = "pyo3")]
 fn with_python(test: impl FnOnce(Python<'_>)) {
     // Warm the ABCs before concurrent PyMapping and PySequence type checks
     // race the first import of collections in this embedded interpreter.
@@ -933,6 +935,7 @@ fn with_python(test: impl FnOnce(Python<'_>)) {
     Python::attach(test);
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_bound_params_exact_containers() {
     with_python(|py| {
@@ -962,6 +965,7 @@ fn test_bound_params_exact_containers() {
     });
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_bound_params_empty_containers_are_empty() {
     with_python(|py| {
@@ -982,6 +986,7 @@ fn test_bound_params_empty_containers_are_empty() {
     });
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_bound_params_subclasses_and_mappings_use_fallback() {
     with_python(|py| {
@@ -1031,6 +1036,7 @@ fn test_bound_params_subclasses_and_mappings_use_fallback() {
     });
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_bound_params_rejects_generator_and_non_str_key() {
     with_python(|py| {
@@ -1060,6 +1066,7 @@ fn test_bound_params_rejects_generator_and_non_str_key() {
     });
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_sqlite_value_conversion_order() {
     with_python(|py| {
