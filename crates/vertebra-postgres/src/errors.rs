@@ -5,8 +5,9 @@ use std::fmt;
 use pyo3::exceptions::PyOSError;
 use pyo3::prelude::*;
 use pyo3::types::{PyTuple, PyType};
+use vertebra_db::errors::classify_sqlstate;
 use vertebra_db::py_errors::{
-    DbPyExceptionTypes, classify_sqlstate, instantiate_db_exc_str_vendor, resolve_db_exceptions,
+    DbPyExceptionTypes, instantiate_db_exc_str_vendor, resolve_db_exceptions,
 };
 
 /// Sanitized PostgreSQL backend `ErrorResponse` record retaining 5-byte ASCII SQLSTATE and raw diagnostics.

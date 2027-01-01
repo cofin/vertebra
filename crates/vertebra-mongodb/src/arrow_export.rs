@@ -12,7 +12,7 @@ use arrow_schema::Schema;
 use bson::{Bson, Document, RawBsonRef, RawDocument, RawDocumentBuf};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::ShmArrowStreamWriter;
-use vertebra_db::py_broker::next_shm_name;
+use vertebra_db::arrow_shm::next_shm_name;
 
 use crate::arrow_schema::{
     ArrowColumnType, ArrowFieldSpec, arrow_schema_for, lookup_dotted_raw_field,

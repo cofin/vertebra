@@ -369,7 +369,7 @@ impl SessionHandle {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(cleanup);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+                vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
             }
         } else if last_done {
             self.shared.inflight_done_notify.notify_waiters();
@@ -533,7 +533,7 @@ impl SessionHandle {
             let config = self.shared.config.clone();
             let connector = Arc::clone(&self.shared.cloud_connector);
             let deadline = Instant::now() + config.connect_timeout;
-            vertebra_db::py_async::db_runtime_handle().spawn(async move {
+            vertebra_db::runtime::db_runtime_handle().spawn(async move {
                 let _ = super::cancel::send_cancel_request_until(
                     &config, &connector, &key, deadline, hook,
                 )

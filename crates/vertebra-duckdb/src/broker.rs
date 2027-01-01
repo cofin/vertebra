@@ -13,12 +13,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{ShmArrowBatchWriter, require_named_arrow_region};
 use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
-use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
     new_broker_engine_pycapsule, normalize_placeholders,

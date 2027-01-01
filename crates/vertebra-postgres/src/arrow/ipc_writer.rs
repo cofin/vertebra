@@ -7,9 +7,9 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyTuple, PyType};
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader, ShmArrowStreamWriter};
 use vertebra_db::py_async::construct_py_arrow_cursor;
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::PostgresError;
 

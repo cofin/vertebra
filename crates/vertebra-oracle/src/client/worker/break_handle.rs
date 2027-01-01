@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 
 use crate::config::OracleClientConfig;
 use crate::dialer::connect_oracledb;

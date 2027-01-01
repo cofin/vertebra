@@ -10,7 +10,8 @@ use pyo3::prelude::*;
 use tiberius::error::{Error as TiberiusError, IoErrorKind, TokenError};
 use vertebra_core::broker::BrokerError;
 use vertebra_db::TransportError;
-use vertebra_db::py_errors::{DbErrorClass, instantiate_db_exc, resolve_db_exceptions};
+use vertebra_db::errors::DbErrorClass;
+use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for an MSSQL failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

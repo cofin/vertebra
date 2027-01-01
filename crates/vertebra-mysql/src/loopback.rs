@@ -163,7 +163,7 @@ impl MySQLWireTestServer {
         });
 
         let shared_bg = Arc::clone(&shared);
-        let rt = vertebra_db::py_async::db_runtime_handle();
+        let rt = vertebra_db::runtime::db_runtime_handle();
         rt.spawn(async move {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
                 return;

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use vertebra_core::gcp_auth::{DEFAULT_GCP_SCOPES, GcpTokenCache};
 use vertebra_db::oracle::tns::{OracleConnectDescriptor, parse_tnsnames_ora, resolve_tns_alias};
-use vertebra_db::py_async::block_on_db;
+use vertebra_db::runtime::block_on_db;
 
 use crate::config::{DEFAULT_ORACLE_DSN, OracleAuthMode, OracleClientConfig, OracleProtocol};
 use crate::errors::OracleError;

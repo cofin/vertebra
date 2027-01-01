@@ -25,8 +25,8 @@ use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
-use vertebra_db::py_async::block_on_db;
 pub use vertebra_db::py_broker::FREE_THREADED;
+use vertebra_db::runtime::block_on_db;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
     new_broker_engine_pycapsule,

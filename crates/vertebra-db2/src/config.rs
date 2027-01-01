@@ -7,7 +7,7 @@ use std::sync::Arc;
 use url::Url;
 use vertebra_core::TlsProfile;
 use vertebra_core::util::percent_decode_strict;
-use vertebra_db::py_cursor::DEFAULT_PLAN_CACHE_CAPACITY;
+use vertebra_db::plan_cache::DEFAULT_PLAN_CACHE_CAPACITY;
 
 use crate::errors::Db2Error;
 

@@ -187,7 +187,7 @@ impl AsyncArrowPortalShared {
     fn spawn_stream_cleanup_detached(self: &Arc<Self>, mut cleanup: DetachedPortalCleanup) {
         let session = Arc::clone(&self.session);
         let shared = Arc::clone(self);
-        vertebra_db::py_async::db_runtime_handle().spawn(async move {
+        vertebra_db::runtime::db_runtime_handle().spawn(async move {
             let _ = cleanup
                 .stream
                 .close_with_generation(cleanup.close_gen)
@@ -258,7 +258,7 @@ impl AsyncArrowPortalShared {
                                 *guard = AsyncArrowPortalState::Closing {
                                     active_op_gen: None,
                                 };
-                                vertebra_db::py_async::db_runtime_handle().spawn(async move {
+                                vertebra_db::runtime::db_runtime_handle().spawn(async move {
                                     session.finish_portal_drop_cleanup(&pname, powner).await;
                                     {
                                         let mut g =

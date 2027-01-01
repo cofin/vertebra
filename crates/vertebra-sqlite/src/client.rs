@@ -7,12 +7,11 @@ use arrow_schema::{DataType, TimeUnit};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
 use vertebra_db::arrow_ffi::{ArrowInputPayload, try_extract_arrow_payload};
-use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::arrow_shm::{next_shm_name, write_shm_arrow_region_unregistered};
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status,
     spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::py_cursor::{JsonDecodeMode, names_to_py_list, names_to_py_tuple, rows_to_dicts};
 use vertebra_db::wire_encode::{RowWireEncoder, WireOutputFormat, WireQuery, encode_rows};
 

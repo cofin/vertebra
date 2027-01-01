@@ -19,7 +19,7 @@ use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, MAX_INLINE_ARROW_IPC_BYTES, ThresholdArrowBatchWriter,
 };
 use vertebra_db::civil::format_iso_date_ymd;
-use vertebra_db::py_broker::next_shm_name;
+use vertebra_db::arrow_shm::next_shm_name;
 
 use crate::errors::OracleError;
 use crate::types::{OracleCellValue, OracleColumn};

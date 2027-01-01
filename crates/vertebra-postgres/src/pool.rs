@@ -346,7 +346,7 @@ impl PostgresPool {
             }
         }
         for mut stale in expired_to_close {
-            vertebra_db::py_async::db_runtime_handle().spawn(async move {
+            vertebra_db::runtime::db_runtime_handle().spawn(async move {
                 detach_reader_slot(stale.loop_reader.take()).await;
                 let _ = stale.conn.close().await;
             });
@@ -491,7 +491,7 @@ impl OneshotCancelToken {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(task);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(task);
+                vertebra_db::runtime::db_runtime_handle().spawn(task);
             }
         }
     }
@@ -1275,7 +1275,7 @@ impl PooledConnection {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(task);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(task);
+                vertebra_db::runtime::db_runtime_handle().spawn(task);
             }
         } else {
             pool.slot_notify.notify_one();
@@ -1324,7 +1324,7 @@ impl Drop for PooledConnection {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(task);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(task);
+            vertebra_db::runtime::db_runtime_handle().spawn(task);
         }
     }
 }

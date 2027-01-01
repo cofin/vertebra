@@ -3,10 +3,10 @@
 
 use pyo3::prelude::*;
 use vertebra_core::broker::BrokerError;
-use vertebra_db::py_errors::{
+use vertebra_db::errors::{
     DbErrorClass, SqlStateCategory, classify_sqlstate as classify_shared_sqlstate,
-    instantiate_db_exc, resolve_db_exceptions,
 };
+use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for a Db2 failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

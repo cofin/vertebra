@@ -11,7 +11,7 @@ use duckdb::{AccessMode, Config, Connection, InterruptHandle, Statement, params_
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::duckdb::DuckdbConfig;
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 
 use crate::errors::DuckDBClientError;
 use crate::exec::{

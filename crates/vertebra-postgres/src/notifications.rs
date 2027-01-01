@@ -1152,5 +1152,5 @@ async fn close_conn_bounded(conn: &mut PostgresConnection, timeout: Duration) {
 
 fn runtime_handle() -> tokio::runtime::Handle {
     tokio::runtime::Handle::try_current()
-        .unwrap_or_else(|_| vertebra_db::py_async::db_runtime_handle().clone())
+        .unwrap_or_else(|_| vertebra_db::runtime::db_runtime_handle().clone())
 }

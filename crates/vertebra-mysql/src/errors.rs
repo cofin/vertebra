@@ -3,9 +3,8 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use thiserror::Error;
-use vertebra_db::py_errors::{
-    DbErrorClass, SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
-};
+use vertebra_db::errors::{DbErrorClass, SqlStateCategory, classify_sqlstate};
+use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for a MySQL or MariaDB failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

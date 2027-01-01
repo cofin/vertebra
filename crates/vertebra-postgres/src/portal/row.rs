@@ -653,7 +653,7 @@ impl Drop for Portal {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(cleanup);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+            vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
         }
     }
 }

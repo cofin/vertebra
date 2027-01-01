@@ -27,11 +27,11 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
 use vertebra_db::arrow_shm::ShmArrowBatchWriter;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::civil::{
     days_from_civil as shared_days_from_civil, format_iso_date, format_iso_time_us,
     format_iso_timestamp_us,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue};

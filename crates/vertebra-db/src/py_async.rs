@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
 use crate::arrow_shm::ArrowIpcDelivery;
+pub use crate::runtime::{
+    RuntimeConfig, block_on_db, configure_runtime, db_runtime_handle, set_embedded_runtime_handle,
+};
 use crate::wire_encode::WireOutputFormat;
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -22,10 +25,9 @@ use pyo3::types::{PyBytes, PyDict, PyTuple};
 pub use vertebra_core::blocking_lane;
 pub use vertebra_core::py_async::{
     CompletedTask as CompletedDbTask, CompletionDrainer as DbCompletionDrainer,
-    ManualTaskCompletion, OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, RuntimeConfig,
-    TaskAwaitable, TaskHandle, block_on_runtime as block_on_db, configure_runtime,
-    create_manual_task_awaitable, ready_err, ready_ok, runtime_handle as db_runtime_handle,
-    spawn_blocking_completion, spawn_blocking_completion_with_cancel,
+    ManualTaskCompletion, OutcomeProducer as DbOutcomeProducer, ReadyAwaitable, TaskAwaitable,
+    TaskHandle, create_manual_task_awaitable, ready_err, ready_ok, spawn_blocking_completion,
+    spawn_blocking_completion_with_cancel,
     spawn_rust_task_with_attr as spawn_rust_db_task_with_attr,
     spawn_rust_task_with_attr_and_cancel as spawn_rust_db_task_with_attr_and_cancel,
     spawn_rust_task_with_attr_and_future as spawn_rust_db_task_with_attr_and_future,

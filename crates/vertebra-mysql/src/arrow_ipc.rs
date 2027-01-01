@@ -27,11 +27,11 @@ use mysql_async::Value;
 use mysql_async::consts::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowBatchWriter, ThresholdArrowBatchWriter};
 use vertebra_db::civil::{
     civil_from_days, days_from_civil as shared_days_from_civil, format_iso_date_ymd,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::DecodedCell;
 use crate::errors::MySQLError;

@@ -13,7 +13,7 @@ use rusqlite::backup::Backup;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 
 use crate::arrow_bridge::{
     ArrowResultPayload, execute_load_from_arrow, execute_load_from_arrow_input,

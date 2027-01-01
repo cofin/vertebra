@@ -9,7 +9,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
-use vertebra_db::py_cursor::ShardedPlanCache;
+use vertebra_db::plan_cache::ShardedPlanCache;
 
 use crate::errors::{PostgresError, postgres_error_to_py};
 

@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
-pub use vertebra_core::py_async::{block_on_runtime as block_on_storage, runtime_handle};
+pub use vertebra_core::runtime::{block_on_runtime as block_on_storage, runtime_handle};
 use vertebra_core::util::{percent_decode_strict, url_is_local_endpoint};
 
 use crate::oci::{OciCavageCredentials, OciObjectStore};
@@ -2207,7 +2207,7 @@ mod tests {
     fn sync_and_async_operations_share_the_core_runtime() {
         assert!(std::ptr::eq(
             runtime_handle(),
-            vertebra_core::py_async::runtime_handle()
+            vertebra_core::runtime::runtime_handle()
         ));
     }
 

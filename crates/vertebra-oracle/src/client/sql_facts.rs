@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache};
+use vertebra_db::plan_cache::{DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache};
 
 use crate::errors::OracleError;
 
@@ -206,7 +206,7 @@ pub(crate) fn statement_facts(sql: &str) -> StatementFacts {
 
 #[cfg(test)]
 mod tests {
-    use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache};
+    use vertebra_db::plan_cache::{DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache};
 
     use super::{
         StatementFacts, StatementKind, compute_statement_facts, statement_facts,

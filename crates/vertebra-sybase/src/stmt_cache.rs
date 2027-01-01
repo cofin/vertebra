@@ -1,6 +1,6 @@
 //! Bounded per-session LRU cache mapping SQL text to Sybase `TDS_DYNAMIC` statement ids.
 
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 
 /// Bounded LRU prepared-statement cache tracking server-side `TDS_DYNAMIC` ids per session.
 #[derive(Debug)]

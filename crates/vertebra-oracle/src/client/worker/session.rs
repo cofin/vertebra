@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::arrow_ffi::{ArrowInputPayload, resolve_column_indices};
 use vertebra_db::oracle::OracleSessionAttrs;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 
 use super::break_handle::{OracleBreakHandle, spawn_cancel_sql_callback};
 use crate::client::sql_facts::{

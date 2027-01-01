@@ -18,7 +18,7 @@ name = "vtb"
 path = "src/bin/vtb.rs"
 
 [dependencies]
-vertebra-core = { path = "../vertebra-core", default-features = false, features = ["multipart"] }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["multipart", "runtime"] }
 _vertebra = { path = "../vertebra-py", package = "vertebra-py", optional = true }
 
 # HTTP stack

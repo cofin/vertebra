@@ -34,6 +34,8 @@ pub mod py_async;
 pub mod py_buffer;
 pub mod realtime;
 pub mod router;
+#[cfg(feature = "runtime")]
+pub mod runtime;
 pub mod shm;
 pub mod sigv4;
 pub mod sse_control;

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use vertebra_db::arrow_shm::ArrowIpcDelivery;
-use vertebra_db::py_async::db_runtime_handle;
+use vertebra_db::runtime::db_runtime_handle;
 
 use crate::arrow_export::{
     Db2ColumnBuilder, Db2RowStream, ShmArrowBatchPart, append_upstream_value, build_arrow_schema,

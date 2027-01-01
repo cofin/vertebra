@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::oracle::OracleSessionAttrs;
 use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 
 use super::break_handle::OracleBreakHandle;
 use super::session::{

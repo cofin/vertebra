@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::prelude::*;
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_shm::ArrowIpcDelivery;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 use vertebra_db::{LeaseGuard, LeaseSlot};
 
 use crate::arrow_export::SybaseArrowStreamExporter;
@@ -741,7 +741,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use tokio::net::TcpListener;
     use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
-    use vertebra_db::py_cursor::lock_state;
+    use vertebra_db::sync_util::lock_state;
 
     use super::*;
     use crate::codecs::SybaseTypeId;

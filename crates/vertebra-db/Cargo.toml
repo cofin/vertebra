@@ -88,7 +88,8 @@ gcp = [
     "dep:webpki-root-certs",
     "vertebra-core/gcp-auth",
 ]
-pyo3 = ["dep:pyo3", "dep:tokio", "vertebra-core/pyo3"]
+runtime = ["vertebra-core/runtime"]
+pyo3 = ["dep:pyo3", "dep:tokio", "runtime", "vertebra-core/pyo3"]
 rustls-provider = ["dep:rustls", "vertebra-core/tls-client"]
 transport = [
     "dialer",

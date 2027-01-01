@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 
 use super::{
     OracleBreakHandle, OracleWorkerHandle, PendingSessionless, ReplyChannel, WorkerCommand,

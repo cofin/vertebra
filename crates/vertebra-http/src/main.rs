@@ -1480,9 +1480,8 @@ fn run() -> Result<(), BoxError> {
     }
 
     let rt = build_tokio_runtime(config.worker_threads)?;
-    #[cfg(feature = "python")]
     if config.worker_threads > 1 {
-        vertebra_core::py_async::set_embedded_runtime_handle(rt.handle().clone());
+        vertebra_core::runtime::set_embedded_runtime_handle(rt.handle().clone());
     }
     rt.block_on(run_server(config))
 }
