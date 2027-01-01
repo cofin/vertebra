@@ -485,13 +485,13 @@ async def _dispatch_to_thread[ReturnT](
     while True:
         try:
             result = await asyncio.shield(task)
-            break
         except asyncio.CancelledError as exc:
             cancelled = exc
             if task.done():
                 if not task.cancelled():
                     task.exception()
                 raise
-    if cancelled is not None:
-        raise cancelled
-    return result
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result

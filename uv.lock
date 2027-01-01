@@ -5237,6 +5237,7 @@ test = [
 ]
 test-core = [
     { name = "click" },
+    { name = "httpx2" },
     { name = "hypothesis" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -5281,7 +5282,6 @@ test-integrations = [
     { name = "zuvloop", marker = "python_full_version >= '3.14'" },
 ]
 test-litestar-plugins = [
-    { name = "httpx2" },
     { name = "litestar-asyncapi" },
     { name = "litestar-autowire" },
     { name = "litestar-email" },
@@ -5516,6 +5516,7 @@ test = [
 ]
 test-core = [
     { name = "click" },
+    { name = "httpx2" },
     { name = "hypothesis" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -5560,7 +5561,6 @@ test-integrations = [
     { name = "zuvloop", marker = "python_full_version >= '3.14'" },
 ]
 test-litestar-plugins = [
-    { name = "httpx2" },
     { name = "litestar-asyncapi" },
     { name = "litestar-autowire" },
     { name = "litestar-email" },

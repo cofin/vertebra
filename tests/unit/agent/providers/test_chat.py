@@ -1187,7 +1187,7 @@ async def test_t03_chat_keyless_local_hosted_keys_limits_and_tool_call_ids(
         "local-model",
         profile="openai",
         base_url="http://127.0.0.1:8000/v1",
-        client=local_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", local_client),
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
         timeout_s=4.0,
@@ -1215,7 +1215,7 @@ async def test_t03_chat_keyless_local_hosted_keys_limits_and_tool_call_ids(
         "gpt-4o",
         profile="openai",
         base_url="https://api.openai.com:443/v1",
-        client=hosted_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", hosted_client),
     )
     with pytest.raises(ValueError, match="API key"):
         _ = [b async for b in hosted.stream_chat_batches((AgentMessage(role="user", content="hi"),), (), "")]
@@ -1225,7 +1225,7 @@ async def test_t03_chat_keyless_local_hosted_keys_limits_and_tool_call_ids(
     openrouter = OpenRouterProvider(
         "openai/gpt-4o",
         api_key="or-key",
-        client=or_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", or_client),
         max_frame_bytes=2048,
         max_buffered_bytes=4096,
         timeout_s=2.0,

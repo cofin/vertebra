@@ -18,8 +18,6 @@ _IMPORT_HELPER_CALLEES: frozenset[str] = frozenset(
     }
 )
 
-_MODULE_TO_EXTRA: tuple[tuple[str, str], ...] = ()
-
 _MODULE_TO_DIST = {
     "grpc_health": "grpcio-health-checking",
     "grpc_reflection": "grpcio-reflection",
@@ -476,10 +474,6 @@ def _resolve_module_target(module_name: str) -> tuple[str | None, str | None] | 
         or _is_app_provided_module(module_name)
     ):
         return None
-
-    for prefix, mapped_extra in _MODULE_TO_EXTRA:
-        if module_name == prefix or module_name.startswith(f"{prefix}."):
-            return mapped_extra, None
 
     return None, _normalize_dist_name(_MODULE_TO_DIST.get(top_level, top_level))
 

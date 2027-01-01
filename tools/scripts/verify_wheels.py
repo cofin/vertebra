@@ -670,6 +670,19 @@ def run_core_cli_smoke(core_wheel: Path) -> None:
         if probe.returncode == 0 or "vertebra-server" not in probe.stderr:
             msg = "Expected `vertebra.main_cli()` to fail loudly when vertebra-server is not installed"
             raise RuntimeError(msg)
+        _assert_modules_absent(py_bin, ("click", "rich", "rich_click"), label="vertebra-core")
+
+
+def _assert_modules_absent(py_bin: Path, modules: "Sequence[str]", *, label: str) -> None:
+    code = (
+        "import importlib.util, sys; "
+        f"found = [m for m in {tuple(modules)!r} if importlib.util.find_spec(m) is not None]; "
+        "sys.exit(0 if not found else f'unexpected modules: {found}')"
+    )
+    probe = subprocess.run([str(py_bin), "-I", "-c", code], capture_output=True, text=True, check=False)
+    if probe.returncode != 0:
+        msg = f"Expected `{label}` bare install to omit optional CLI modules: {probe.stderr.strip()}"
+        raise RuntimeError(msg)
 
 
 def run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> None:
@@ -688,6 +701,7 @@ def run_vtb_smoke(repo_root: Path, core_wheel: Path, server_wheel: Path) -> None
             cwd=repo_root,
             check=True,
         )
+        _assert_modules_absent(py_bin, ("rich", "rich_click"), label="vertebra-server")
         subprocess.run(
             [
                 sys.executable,

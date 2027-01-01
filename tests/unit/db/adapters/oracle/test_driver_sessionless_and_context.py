@@ -808,6 +808,7 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
     )
 
     pool: SyncOraclePool | AsyncOraclePool | None = None
+    raw_pool: StubSyncOraclePool | StubAsyncOraclePool | None = None
     client: StubSyncOracleClient | StubAsyncOracleClient
     driver: SyncOracleDriver | AsyncOracleDriver
 
@@ -816,7 +817,7 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
             raw_sync = StubSyncOraclePool(min_size=0, max_size=2)
             pool = SyncOraclePool(cfg, native_pool=raw_sync)
             driver = SyncOracleDriver(cfg, pool=pool)
-            raw_pool: StubSyncOraclePool | StubAsyncOraclePool = raw_sync
+            raw_pool = raw_sync
         else:
             raw_async = StubAsyncOraclePool(min_size=0, max_size=2)
             pool = AsyncOraclePool(cfg, native_pool=raw_async)
@@ -840,9 +841,11 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
         )
     else:
         assert pool is not None
+        assert raw_pool is not None
         assert len(raw_pool.created_clients) == 0
 
     if use_pool:
+        assert raw_pool is not None
         assert await settle(mode, driver.execute("UPDATE items SET n = 1")) == 1
         target_client = raw_pool.created_clients[0]
     else:

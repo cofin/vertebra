@@ -70,5 +70,4 @@ exclude = [
     "**/python/vertebra/server/**",
     "**/python/vertebra/db/**",
     "**/python/vertebra/storage/**",
-    "**/python/vertebra/build/packaging/_tauri_launcher/**",
 ]

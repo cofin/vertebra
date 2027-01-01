@@ -837,19 +837,21 @@ class _PinnablePostgresAsyncDriver:
         if lazy_begin and not self.pinned:
             raise InterfaceError("lazy_begin needs a session; this driver is pooled")
 
+        outer = self
+
         class _Cursor:
             description = (("v",),)
             rowcount = 1
             closed = False
 
-            async def execute(self_cursor: Any, sql: str, params: Any = None) -> None:  # noqa: N805
-                self.executed.append((sql, params))
+            async def execute(self, sql: str, params: Any = None) -> None:
+                outer.executed.append((sql, params))
 
-            async def fetchall(self_cursor: Any) -> list[tuple[int]]:  # noqa: N805
+            async def fetchall(self) -> list[tuple[int]]:
                 return [(1,)]
 
-            async def close(self_cursor: Any) -> None:  # noqa: N805
-                self_cursor.closed = True
+            async def close(self) -> None:
+                self.closed = True
 
         return _Cursor()
 

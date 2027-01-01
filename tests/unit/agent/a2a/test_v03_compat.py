@@ -832,6 +832,7 @@ async def test_v03_primed_stream_aclose_tears_down_watcher_and_spans_synchronous
     dispatcher = V03CompatDispatcher(handler)
     caller = _caller()
     try:
+        task_id: str | None = None
         if kind in ("rpc_sub", "rest_sub"):
             seed_status, _, seed_body = await dispatcher.handle_rpc(
                 "seed",
@@ -863,6 +864,7 @@ async def test_v03_primed_stream_aclose_tears_down_watcher_and_spans_synchronous
                 {},
             )
         elif kind == "rpc_sub":
+            assert task_id is not None
             status, _, stream = await dispatcher.handle_rpc(
                 "td-2",
                 False,
@@ -887,6 +889,7 @@ async def test_v03_primed_stream_aclose_tears_down_watcher_and_spans_synchronous
                 {},
             )
         else:
+            assert task_id is not None
             status, _, stream = await dispatcher.handle_rest(
                 "SubscribeToTask",
                 {"A2A-Version": "0.3"},

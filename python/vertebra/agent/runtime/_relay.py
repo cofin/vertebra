@@ -522,7 +522,7 @@ class TurnState:
                     state=delta.provider_metadata,
                 )
         event_type = delta.event_type
-        if (event_type == "delta" or event_type == "thought") and delta.text:  # noqa: PLR1714
+        if event_type in {"delta", "thought"} and delta.text:
             if event_type == "delta":
                 self.step_text.append(delta.text)
             relay = self.relay

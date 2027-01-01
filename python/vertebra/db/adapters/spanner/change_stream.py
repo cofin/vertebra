@@ -568,7 +568,7 @@ class AsyncSpannerChangeStreamSource(_BaseSpannerChangeStreamSource["_AsyncSelec
                 await asyncio.sleep(interval)
 
 
-class _SyncSelectDriver(Protocol):  # noqa: PYI046
+class _SyncSelectDriver(Protocol):
     """Synchronous row selection supported by Spanner drivers and snapshots."""
 
     def select(

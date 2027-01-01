@@ -1,12 +1,15 @@
 """Verify every published package declares the metadata PyPI renders on its project page."""
 
 import argparse
+import json
+import re
 import sys
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
 REQUIRED_URLS: tuple[str, ...] = ("Homepage", "Documentation", "Source", "Issues", "Changelog")
+_VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
 def iter_package_pyprojects(repo_root: Path) -> list[Path]:
@@ -68,14 +71,88 @@ def find_metadata_problems(pyproject_path: Path) -> list[str]:
     return problems
 
 
+def find_parity_problems(repo_root: Path, *, expected_version: str | None = None) -> list[str]:
+    """Return cross-package version, pin, Python floor, and extras parity problems.
+
+    Args:
+        repo_root: Repository root containing ``pyproject.toml`` and ``crates``.
+        expected_version: Optional version or ``v``-prefixed release tag to enforce.
+
+    Returns:
+        Problem descriptions, empty when all manifests and workspace files agree.
+    """
+    root_path = repo_root / "pyproject.toml"
+    root_data = tomllib.loads(root_path.read_text(encoding="utf-8"))
+    root_project = root_data.get("project", {})
+    cleaned_expected = (expected_version or "").strip().removeprefix("v")
+    expected = cleaned_expected or str(root_project.get("version", ""))
+    expected_python = root_project.get("requires-python")
+    problems: list[str] = []
+
+    for pyproject_path in iter_package_pyprojects(repo_root):
+        rel = pyproject_path.relative_to(repo_root)
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        project = data.get("project", {})
+        version = project.get("version")
+        if version != expected:
+            problems.append(f"{rel}: version {version!r} does not match expected {expected!r}")
+        if project.get("requires-python") != expected_python:
+            problems.append(
+                f"{rel}: requires-python {project.get('requires-python')!r} does not match root {expected_python!r}"
+            )
+        if pyproject_path != root_path:
+            pin = f"vertebra-core=={expected}"
+            deps = project.get("dependencies", [])
+            if pin not in deps:
+                problems.append(f"{rel}: dependencies missing exact pin {pin!r} (found {deps!r})")
+
+    server_path = repo_root / "crates" / "vertebra-http" / "pyproject.toml"
+    if server_path.is_file():
+        root_extras = dict(root_project.get("optional-dependencies", {}))
+        root_extras.pop("server", None)
+        server_data = tomllib.loads(server_path.read_text(encoding="utf-8"))
+        server_extras = dict(server_data.get("project", {}).get("optional-dependencies", {}))
+        if server_extras != root_extras:
+            missing = sorted(set(root_extras) - set(server_extras))
+            extra = sorted(set(server_extras) - set(root_extras))
+            differing = sorted(k for k in set(root_extras) & set(server_extras) if root_extras[k] != server_extras[k])
+            problems.append(
+                "crates/vertebra-http/pyproject.toml: optional-dependencies drift from root "
+                f"(missing={missing}, extra={extra}, differing={differing})"
+            )
+
+    init_path = repo_root / "python" / "vertebra" / "__init__.py"
+    init_match = _VERSION_RE.search(init_path.read_text(encoding="utf-8"))
+    init_version = init_match.group(1) if init_match else "<missing>"
+    if init_version != expected:
+        problems.append(f"python/vertebra/__init__.py: __version__ {init_version!r} does not match {expected!r}")
+
+    cargo_path = repo_root / "Cargo.toml"
+    cargo_version = tomllib.loads(cargo_path.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    if cargo_version != expected:
+        problems.append(f"Cargo.toml: workspace version {cargo_version!r} does not match {expected!r}")
+
+    ts_path = repo_root / "js" / "vertebra-client" / "package.json"
+    ts_version = json.loads(ts_path.read_text(encoding="utf-8"))["version"]
+    if ts_version != expected:
+        problems.append(f"js/vertebra-client/package.json: version {ts_version!r} does not match {expected!r}")
+
+    return problems
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint verifying README and project URL metadata for every published package."""
+    """CLI entrypoint verifying metadata and cross-package parity for every published package."""
     parser = argparse.ArgumentParser(description="Verify PyPI-facing metadata for every published package.")
     parser.add_argument(
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
         help="Repository root containing pyproject.toml and crates",
+    )
+    parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Optional version or v-prefixed release tag that every package must match",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     repo_root = args.repo_root.resolve()
@@ -84,6 +161,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         for problem in find_metadata_problems(pyproject_path):
             sys.stderr.write(f"{pyproject_path.relative_to(repo_root)}: {problem}\n")
             failures += 1
+    for problem in find_parity_problems(repo_root, expected_version=args.expected_version):
+        sys.stderr.write(f"{problem}\n")
+        failures += 1
     return 1 if failures else 0
 
 

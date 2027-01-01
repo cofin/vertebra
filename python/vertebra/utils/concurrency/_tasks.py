@@ -139,18 +139,15 @@ async def shield_cleanup[T](
                     raise TimeoutError
             try:
                 if remaining is None:
-                    result = await asyncio.shield(task)
-                else:
-                    result = await _await_with_timer(asyncio.shield(task), remaining, loop=loop)
-                break
+                    return await asyncio.shield(task)
+                return await _await_with_timer(asyncio.shield(task), remaining, loop=loop)
             except asyncio.CancelledError as exc:
                 cancelled_exc = exc
                 if task.cancelled():
                     propagating_cancel = True
                     raise
                 if task.done():
-                    result = task.result()
-                    break
+                    return task.result()
             except TimeoutError:
                 cancelled_exc = await _cancel_and_drain_shielded(task, cancelled_exc)
                 raise
@@ -164,7 +161,6 @@ async def shield_cleanup[T](
         if cancelled_exc is not None and not propagating_cancel and current is not None:
             current.uncancel()
             current.cancel(*cancelled_exc.args)
-    return result
 
 
 class CancelScope:

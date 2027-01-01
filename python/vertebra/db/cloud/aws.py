@@ -1060,7 +1060,7 @@ def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _Resolve
         msg = "AWS STS XML response must not contain DTD or ENTITY declarations"
         raise ImproperConfigurationError(msg)
     try:
-        root = ET.fromstring(raw_xml)  # noqa: S314
+        root = ET.fromstring(raw_xml)
     except ET.ParseError as exc:
         msg = f"Malformed AWS STS {action_label} XML response"
         raise ImproperConfigurationError(msg) from exc

@@ -861,7 +861,10 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, AsyncNotifyPumpMixin):
             q_mem = self._queues.get(channel)
             if q_mem:
                 wire_envelope = q_mem.popleft()
-                break
+                event_id_str, message = self._hydrate_feed_event(channel, wire_envelope)
+                self._unacked[event_id_str] = (channel, wire_envelope)
+                self._event_channels[event_id_str] = channel
+                return message
             if poll_interval <= 0:
                 return None
             remaining = deadline - time.monotonic()
@@ -870,10 +873,6 @@ class ChangeFeedAsyncEventsBackend(_ChangeFeedEventsBase, AsyncNotifyPumpMixin):
             ev = self._queue_events.setdefault(channel, asyncio.Event())
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(ev.wait(), timeout=remaining)
-        event_id_str, message = self._hydrate_feed_event(channel, wire_envelope)
-        self._unacked[event_id_str] = (channel, wire_envelope)
-        self._event_channels[event_id_str] = channel
-        return message
 
     async def ack(self, event_id: str) -> None:
         """Acknowledge successful event processing and persist checkpoint if configured."""

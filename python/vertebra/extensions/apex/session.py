@@ -298,7 +298,7 @@ class OracleSessionManager:
                 continue
             try:
                 await _call_maybe_async(fn)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(exc)
             else:
                 return errors
@@ -312,12 +312,12 @@ class OracleSessionManager:
                 continue
             try:
                 setattr(conn, attr_name, None)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(exc)
         if callable(set_attrs_fn := getattr(conn, "set_session_attrs", None)):
             try:
                 await _call_maybe_async(set_attrs_fn, client_identifier="", module="", action="", ecid="")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append(exc)
         return errors
 
@@ -382,7 +382,7 @@ class OracleSessionManager:
                                 )
                             else:
                                 await conn.execute(detach_spec)
-                        except Exception as exc:  # noqa: BLE001
+                        except Exception as exc:
                             needs_evict = True
                             cleanup_errors.append(exc)
                     reset_errors = await cls._reset_connection_attrs(conn)
