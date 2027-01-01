@@ -517,24 +517,24 @@ def test_v2_inplace_resolve_opts_and_v3_zstd_compress_level_extraction() -> None
 def test_is_default_local_filesystem_rejects_non_local_adapters() -> None:
     """FileSystemAdapter wrapping non-local filesystems must never be treated as a default local filesystem."""
     from litestar import file_system as fs_mod
+    from litestar.file_system import BaseLocalFileSystem
 
     from vertebra.extensions.litestar.offload import is_default_local_filesystem
     from vertebra.extensions.litestar.store import ObjectStoreFileSystemAdapter
 
-    base_local_cls: Any = fs_mod.BaseLocalFileSystem
     fs_adapter_cls: Any = getattr(fs_mod, "FileSystemAdapter", None)
 
     assert is_default_local_filesystem(None) is True
-    assert is_default_local_filesystem(base_local_cls()) is True
+    assert is_default_local_filesystem(BaseLocalFileSystem()) is True
     if fs_adapter_cls is not None:
-        assert is_default_local_filesystem(fs_adapter_cls(base_local_cls())) is True
+        assert is_default_local_filesystem(fs_adapter_cls(BaseLocalFileSystem())) is True
 
     obj_fs = ObjectStoreFileSystemAdapter("memory://")
     assert is_default_local_filesystem(obj_fs) is False
     if fs_adapter_cls is not None:
         assert is_default_local_filesystem(fs_adapter_cls(cast("Any", obj_fs))) is False
 
-    class _CustomSubFS(base_local_cls):
+    class _CustomSubFS(BaseLocalFileSystem):
         pass
 
     assert is_default_local_filesystem(_CustomSubFS()) is False
