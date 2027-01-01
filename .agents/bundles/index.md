@@ -56,7 +56,8 @@ Root index for **Vertebra** — a Rust-backed Python and TypeScript web runtime 
   - [ADR-012: Keep External Asyncio Event Loops and Defer a Custom Loop](knowledge/decisions/adr-012-custom-event-loop-decision.md)
   - [ADR-013: Flat Repository Layout with One Shared Python Tree](knowledge/decisions/adr-013-flat-repository-layout.md)
 
-## 3. Research & Activity Log
+## 3. Specifications, Research & Activity Log
 
+- **[Active Specifications](specs/index.md)** — Active specs catalog, currently tracking [Vertebra Data Platform Stacked PRs (#718–#737)](specs/vdp-stacked-prs/spec.md).
 - **[Custom Rust Event Loop vs Runtime Bridge Unification](research/custom_event_loop_20261223.md)** — Research dossier backing [ADR-012](knowledge/decisions/adr-012-custom-event-loop-decision.md) and `hot-path-debloat`.
 - **[Bundle Activity Log](log.md)** — Chronological log of bundle initialization, syntheses, and archived flows. (`specs/` and `research/` are lazy and materialized only when active specifications or open research briefs exist.)
