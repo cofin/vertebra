@@ -73,13 +73,12 @@ impl DevAssetProxy {
         let (mut response, mut mime) = match forwarded {
             Ok(Some(response)) => response,
             _ => {
+                let mut response = Response::new(AssetBody::Bytes(Bytes::from_static(
+                    b"Frontend development server unavailable",
+                )));
+                *response.status_mut() = StatusCode::BAD_GATEWAY;
                 return Some(StaticAssetResponse {
-                    response: Response::builder()
-                        .status(StatusCode::BAD_GATEWAY)
-                        .body(AssetBody::Bytes(Bytes::from_static(
-                            b"Frontend development server unavailable",
-                        )))
-                        .unwrap(),
+                    response,
                     mime: "text/plain",
                 });
             }

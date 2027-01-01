@@ -4,15 +4,14 @@
 //! Each document carries its own content type, `ETag`, response headers, and optional
 //! preflight reply. The full `HeaderMap` is built once at registration.
 
-use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use fnv::FnvHasher;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 #[cfg(any(unix, windows))]
@@ -127,8 +126,8 @@ pub enum DiscoveryOutcome {
 }
 
 pub struct WellKnownDiscoveryCache {
-    entries: DashMap<String, CachedDiscoveryDoc, BuildHasherDefault<FnvHasher>>,
-    withdrawn_paths: DashMap<String, (), BuildHasherDefault<FnvHasher>>,
+    entries: DashMap<String, CachedDiscoveryDoc, FxBuildHasher>,
+    withdrawn_paths: DashMap<String, (), FxBuildHasher>,
     /// Count of paths in `entries ∪ withdrawn_paths` under `/.well-known/`.
     well_known_paths: AtomicUsize,
     /// Count of paths in `entries ∪ withdrawn_paths` outside `/.well-known/`.

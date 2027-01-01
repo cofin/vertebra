@@ -31,7 +31,7 @@ use spill::{
 };
 use storage::{
     MAX_RECORD_KEY_BYTES, MappedRing, RING_FLAG_INLINE, RING_FLAG_SPILLED, SLOT_FLAG_INLINE,
-    SLOT_FLAG_SPILLED, ShmMutex, open_existing_ring_for_unlink, open_or_create_ring,
+    SLOT_FLAG_SPILLED, ShmMutex, ShmMutexGuard, open_existing_ring_for_unlink, open_or_create_ring,
     validate_record_key,
 };
 #[cfg(windows)]
@@ -155,6 +155,7 @@ enum CasAction<'a> {
 
 fn write_cas_replacement(
     ring: &MappedRing,
+    lock_guard: &mut ShmMutexGuard<'_>,
     idx: usize,
     data: Option<&[u8]>,
     prepared_spill: &mut Option<PreparedSpillGuard<'_>>,
@@ -163,20 +164,29 @@ fn write_cas_replacement(
         Some(new_data) => {
             if let Some(guard) = prepared_spill.as_mut() {
                 let encoded = guard.encoded();
-                ring.record_payload_mut(idx)[..encoded.len()].copy_from_slice(encoded);
-                let slot_meta = ring.record_meta_mut(idx);
+                // SAFETY: `record_lock` is held via `lock_guard` and no aliasing slot reference exists.
+                let slot_meta = unsafe {
+                    ring.record_payload_mut(lock_guard, idx)[..encoded.len()]
+                        .copy_from_slice(encoded);
+                    ring.record_meta_mut(lock_guard, idx)
+                };
                 slot_meta.data_len = encoded.len() as u32;
                 slot_meta.flags = SLOT_FLAG_SPILLED;
                 guard.disarm();
             } else {
-                ring.record_payload_mut(idx)[..new_data.len()].copy_from_slice(new_data);
-                let slot_meta = ring.record_meta_mut(idx);
+                // SAFETY: `record_lock` is held via `lock_guard` and no aliasing slot reference exists.
+                let slot_meta = unsafe {
+                    ring.record_payload_mut(lock_guard, idx)[..new_data.len()]
+                        .copy_from_slice(new_data);
+                    ring.record_meta_mut(lock_guard, idx)
+                };
                 slot_meta.data_len = new_data.len() as u32;
                 slot_meta.flags = SLOT_FLAG_INLINE;
             }
         }
         None => {
-            let slot_meta = ring.record_meta_mut(idx);
+            // SAFETY: `record_lock` is held via `lock_guard` and no aliasing slot reference exists.
+            let slot_meta = unsafe { ring.record_meta_mut(lock_guard, idx) };
             slot_meta.occupied = 0;
             slot_meta.flags = SLOT_FLAG_INLINE;
             ring.shrink_record_hwm();
@@ -559,7 +569,7 @@ impl SharedQueue {
         };
         let hdr = ring.header();
         let depth = {
-            let _guard = ShmMutex(&hdr.ring_lock).lock();
+            let mut lock_guard = ShmMutex(&hdr.ring_lock).lock();
             if ring.closed.load(Ordering::Acquire) {
                 return Err(PyRuntimeError::new_err("SharedQueue is closed"));
             }
@@ -571,15 +581,23 @@ impl SharedQueue {
             let idx = (tail as usize) % ring.layout.capacity;
             if let Some(ref guard) = prepared_spill {
                 let encoded = guard.encoded();
-                let meta = ring.ring_meta_mut(idx);
-                meta.len = encoded.len() as u32;
-                meta.flags = RING_FLAG_SPILLED;
-                ring.ring_payload_mut(idx)[..encoded.len()].copy_from_slice(encoded);
+                // SAFETY: `ring_lock` is held via `lock_guard` and no aliasing slot reference exists.
+                unsafe {
+                    let meta = ring.ring_meta_mut(&mut lock_guard, idx);
+                    meta.len = encoded.len() as u32;
+                    meta.flags = RING_FLAG_SPILLED;
+                    ring.ring_payload_mut(&mut lock_guard, idx)[..encoded.len()]
+                        .copy_from_slice(encoded);
+                }
             } else {
-                let meta = ring.ring_meta_mut(idx);
-                meta.len = payload.len() as u32;
-                meta.flags = RING_FLAG_INLINE;
-                ring.ring_payload_mut(idx)[..payload.len()].copy_from_slice(payload);
+                // SAFETY: `ring_lock` is held via `lock_guard` and no aliasing slot reference exists.
+                unsafe {
+                    let meta = ring.ring_meta_mut(&mut lock_guard, idx);
+                    meta.len = payload.len() as u32;
+                    meta.flags = RING_FLAG_INLINE;
+                    ring.ring_payload_mut(&mut lock_guard, idx)[..payload.len()]
+                        .copy_from_slice(payload);
+                }
             }
             let new_tail = tail + 1;
             hdr.tail.store(new_tail, Ordering::Release);
@@ -664,7 +682,7 @@ impl SharedQueue {
         let key_hash = vertebra_core::broker::stable_hash64(key_bytes);
         let hdr = ring.header();
         let old_spill = {
-            let _guard = ShmMutex(&hdr.record_lock).lock();
+            let mut lock_guard = ShmMutex(&hdr.record_lock).lock();
             if ring.closed.load(Ordering::Acquire) {
                 return Err(PyRuntimeError::new_err("SharedQueue is closed"));
             }
@@ -683,6 +701,7 @@ impl SharedQueue {
                 };
             if let Some(ref mut guard) = prepared_spill {
                 ring.write_record_slot(
+                    &mut lock_guard,
                     slot_idx,
                     key_bytes,
                     key_hash,
@@ -691,7 +710,14 @@ impl SharedQueue {
                 );
                 guard.disarm();
             } else {
-                ring.write_record_slot(slot_idx, key_bytes, key_hash, data, SLOT_FLAG_INLINE);
+                ring.write_record_slot(
+                    &mut lock_guard,
+                    slot_idx,
+                    key_bytes,
+                    key_hash,
+                    data,
+                    SLOT_FLAG_INLINE,
+                );
             }
             old_spill
         };
@@ -731,7 +757,7 @@ impl SharedQueue {
             let action = {
                 let ring = self.ring()?;
                 let hdr = ring.header();
-                let _guard = ShmMutex(&hdr.record_lock).lock();
+                let mut lock_guard = ShmMutex(&hdr.record_lock).lock();
                 let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
                 let existing = ring.find_record_slot(key_bytes, key_hash, hwm);
 
@@ -750,6 +776,7 @@ impl SharedQueue {
                         }
                         if let Some(ref mut guard) = prepared_spill {
                             ring.write_record_slot(
+                                &mut lock_guard,
                                 free,
                                 key_bytes,
                                 key_hash,
@@ -759,6 +786,7 @@ impl SharedQueue {
                             guard.disarm();
                         } else {
                             ring.write_record_slot(
+                                &mut lock_guard,
                                 free,
                                 key_bytes,
                                 key_hash,
@@ -770,7 +798,8 @@ impl SharedQueue {
                     }
                     (Some(idx), None, None) => {
                         let prev = self.record_slot_spill(&ring, idx)?;
-                        let meta = ring.record_meta_mut(idx);
+                        // SAFETY: `record_lock` is held via `lock_guard` and no aliasing slot ref exists.
+                        let meta = unsafe { ring.record_meta_mut(&mut lock_guard, idx) };
                         meta.occupied = 0;
                         meta.flags = SLOT_FLAG_INLINE;
                         ring.shrink_record_hwm();
@@ -790,7 +819,13 @@ impl SharedQueue {
                         } else if &ring.record_payload(idx)[..cur_len] != exp {
                             CasAction::Done(false, None)
                         } else {
-                            write_cas_replacement(&ring, idx, maybe_new, &mut prepared_spill);
+                            write_cas_replacement(
+                                &ring,
+                                &mut lock_guard,
+                                idx,
+                                maybe_new,
+                                &mut prepared_spill,
+                            );
                             CasAction::Done(true, None)
                         }
                     }
@@ -806,13 +841,19 @@ impl SharedQueue {
                     }
                     let ring = self.ring()?;
                     let hdr = ring.header();
-                    let _guard = ShmMutex(&hdr.record_lock).lock();
+                    let mut lock_guard = ShmMutex(&hdr.record_lock).lock();
                     let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
                     let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm) else {
                         break (false, None);
                     };
                     if self.record_slot_spill(&ring, idx)?.as_ref() == Some(&ptr) {
-                        write_cas_replacement(&ring, idx, data, &mut prepared_spill);
+                        write_cas_replacement(
+                            &ring,
+                            &mut lock_guard,
+                            idx,
+                            data,
+                            &mut prepared_spill,
+                        );
                         break (true, Some(ptr));
                     }
                     // The slot was replaced while reading `spill`; retry so a replacement with
@@ -858,13 +899,14 @@ impl SharedQueue {
         let key_hash = vertebra_core::broker::stable_hash64(key_bytes);
         let hdr = ring.header();
         let old_spill = {
-            let _guard = ShmMutex(&hdr.record_lock).lock();
+            let mut lock_guard = ShmMutex(&hdr.record_lock).lock();
             let hwm = hdr.record_hwm.load(Ordering::Acquire) as usize;
             let Some(idx) = ring.find_record_slot(key_bytes, key_hash, hwm) else {
                 return Ok(false);
             };
             let prev = self.record_slot_spill(&ring, idx)?;
-            let meta = ring.record_meta_mut(idx);
+            // SAFETY: `record_lock` is held via `lock_guard` and no aliasing slot ref exists.
+            let meta = unsafe { ring.record_meta_mut(&mut lock_guard, idx) };
             meta.occupied = 0;
             meta.flags = SLOT_FLAG_INLINE;
             ring.shrink_record_hwm();
@@ -980,7 +1022,7 @@ impl SharedQueue {
             return Ok(None);
         }
         let hdr = ring.header();
-        let Some(_guard) = ShmMutex(&hdr.ring_lock).try_lock() else {
+        let Some(mut lock_guard) = ShmMutex(&hdr.ring_lock).try_lock() else {
             return Ok(None);
         };
         if ring.closed.load(Ordering::Acquire) {
@@ -992,14 +1034,17 @@ impl SharedQueue {
             return Err(PyOverflowError::new_err("SharedQueue is full"));
         }
         let idx = (tail as usize) % ring.layout.capacity;
-        let meta = ring.ring_meta_mut(idx);
-        meta.len = payload.len() as u32;
-        meta.flags = RING_FLAG_INLINE;
-        ring.ring_payload_mut(idx)[..payload.len()].copy_from_slice(payload);
+        // SAFETY: `ring_lock` is held via `lock_guard` and no aliasing slot reference exists.
+        unsafe {
+            let meta = ring.ring_meta_mut(&mut lock_guard, idx);
+            meta.len = payload.len() as u32;
+            meta.flags = RING_FLAG_INLINE;
+            ring.ring_payload_mut(&mut lock_guard, idx)[..payload.len()].copy_from_slice(payload);
+        }
         let new_tail = tail + 1;
         hdr.tail.store(new_tail, Ordering::Release);
         let depth = new_tail.saturating_sub(head) as usize;
-        drop(_guard);
+        drop(lock_guard);
         hdr.notify_epoch.fetch_add(1, Ordering::AcqRel);
         #[cfg(windows)]
         {

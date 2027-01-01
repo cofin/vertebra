@@ -308,7 +308,6 @@ pub struct AsgiScope {
     root_path: Arc<str>,
     cached: [MaybeUninit<Py<PyAny>>; KNOWN_KEYS.len()],
     populated_mask: u32,
-    state_cache: Option<Py<PyDict>>,
     lifespan_state: Option<Py<PyDict>>,
     deleted_known: u32,
     extras: Option<HashMap<String, Py<PyAny>>>,
@@ -359,7 +358,6 @@ impl AsgiScope {
             root_path,
             cached: [const { MaybeUninit::uninit() }; KNOWN_KEYS.len()],
             populated_mask: 0,
-            state_cache: None,
             lifespan_state: None,
             deleted_known,
             extras: None,
@@ -418,25 +416,13 @@ impl AsgiScope {
     }
 
     fn get_known_value(&mut self, py: Python<'_>, idx: usize) -> PyResult<Py<PyAny>> {
-        if idx == IDX_STATE {
-            if let Some(ref d) = self.state_cache {
-                return Ok(d.clone_ref(py).into_any());
-            }
-            if let Some(c) = self.get_cached(idx) {
-                return Ok(c.clone_ref(py));
-            }
-            let val = self.build_known(py, idx)?;
-            self.lifespan_state = None;
-            if let Ok(d) = val.bind(py).clone().cast_into::<PyDict>() {
-                self.state_cache = Some(d.unbind());
-            }
-            self.set_cached(idx, val.clone_ref(py));
-            return Ok(val);
-        }
         if let Some(c) = self.get_cached(idx) {
             return Ok(c.clone_ref(py));
         }
         let val = self.build_known(py, idx)?;
+        if idx == IDX_STATE {
+            self.lifespan_state = None;
+        }
         self.set_cached(idx, val.clone_ref(py));
         Ok(val)
     }
@@ -637,23 +623,21 @@ impl AsgiScope {
         }
     }
 
-    fn __setitem__(&mut self, py: Python<'_>, key: String, value: Py<PyAny>) {
-        if let Some(idx) = known_key_index(&key) {
+    fn __setitem__(&mut self, key: &str, value: Py<PyAny>) {
+        if let Some(idx) = known_key_index(key) {
             self.deleted_known &= !(1u32 << idx);
             if idx == IDX_STATE {
                 self.lifespan_state = None;
-                let bound = value.bind(py);
-                if let Ok(dict) = bound.cast::<PyDict>() {
-                    self.state_cache = Some(dict.clone().unbind());
-                } else {
-                    self.state_cache = None;
-                }
             }
             self.set_cached(idx, value);
             return;
         }
         let extras = self.extras.get_or_insert_with(HashMap::new);
-        extras.insert(key, value);
+        if let Some(slot) = extras.get_mut(key) {
+            *slot = value;
+        } else {
+            extras.insert(key.to_owned(), value);
+        }
     }
 
     fn __delitem__(&mut self, _py: Python<'_>, key: &str) -> PyResult<()> {
@@ -664,7 +648,6 @@ impl AsgiScope {
             self.deleted_known |= 1u32 << idx;
             self.clear_cached(idx);
             if idx == IDX_STATE {
-                self.state_cache = None;
                 self.lifespan_state = None;
             }
             return Ok(());
@@ -746,14 +729,11 @@ impl AsgiScope {
     fn setdefault(
         &mut self,
         py: Python<'_>,
-        key: String,
+        key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         if key == "state" {
             if !self.is_known_deleted(IDX_STATE) {
-                if let Some(ref cached_state) = self.state_cache {
-                    return Ok(cached_state.clone_ref(py).into_any());
-                }
                 if let Some(existing) = self.get_cached(IDX_STATE) {
                     return Ok(existing.clone_ref(py));
                 }
@@ -762,28 +742,19 @@ impl AsgiScope {
                 }
             }
             if let Some(def_val) = default {
-                let bound = def_val.bind(py);
-                if let Ok(dict) = bound.cast::<PyDict>() {
-                    let stored_dict = dict.clone().unbind();
-                    let any_ref = stored_dict.clone_ref(py).into_any();
-                    let ret_ref = stored_dict.clone_ref(py).into_any();
-                    self.deleted_known &= !(1u32 << IDX_STATE);
-                    self.lifespan_state = None;
-                    self.state_cache = Some(stored_dict);
-                    self.set_cached(IDX_STATE, any_ref);
-                    return Ok(ret_ref);
-                }
                 let clone = def_val.clone_ref(py);
-                self.__setitem__(py, key, def_val);
+                self.deleted_known &= !(1u32 << IDX_STATE);
+                self.lifespan_state = None;
+                self.set_cached(IDX_STATE, def_val);
                 return Ok(clone);
             }
         }
-        match self.get_item_opt(py, &key)? {
+        match self.get_item_opt(py, key)? {
             Some(v) => Ok(v),
             None => {
                 let val = default.unwrap_or_else(|| py.None());
                 let clone = val.clone_ref(py);
-                self.__setitem__(py, key, val);
+                self.__setitem__(key, val);
                 Ok(clone)
             }
         }
@@ -908,7 +879,7 @@ impl AsgiScope {
             if let Ok(dict) = src.cast::<PyDict>() {
                 for (k, v) in dict.iter() {
                     let key: String = k.extract()?;
-                    self.__setitem__(py, key, v.unbind());
+                    self.__setitem__(&key, v.unbind());
                 }
             } else if src.hasattr(pyo3::intern!(py, "keys"))? {
                 let keys = src.call_method0(pyo3::intern!(py, "keys"))?;
@@ -916,25 +887,25 @@ impl AsgiScope {
                     let k = k?;
                     let v = src.get_item(&k)?;
                     let key: String = k.extract()?;
-                    self.__setitem__(py, key, v.unbind());
+                    self.__setitem__(&key, v.unbind());
                 }
             } else if src.hasattr(pyo3::intern!(py, "items"))? {
                 let items = src.call_method0(pyo3::intern!(py, "items"))?;
                 for item in items.try_iter()? {
                     let (key, val) = unpack_update_pair(&item?)?;
-                    self.__setitem__(py, key, val);
+                    self.__setitem__(&key, val);
                 }
             } else {
                 for item in src.try_iter()? {
                     let (key, val) = unpack_update_pair(&item?)?;
-                    self.__setitem__(py, key, val);
+                    self.__setitem__(&key, val);
                 }
             }
         }
         if let Some(kw) = kwargs {
             for (k, v) in kw.iter() {
                 let key: String = k.extract()?;
-                self.__setitem__(py, key, v.unbind());
+                self.__setitem__(&key, v.unbind());
             }
         }
         Ok(())
@@ -990,7 +961,6 @@ impl AsgiScope {
                 visit.call(val)?;
             }
         }
-        visit.call(&self.state_cache)?;
         visit.call(&self.lifespan_state)?;
         if let Some(ref extras) = self.extras {
             for val in extras.values() {
@@ -1003,7 +973,6 @@ impl AsgiScope {
     fn __clear__(&mut self) {
         let mut mask = self.populated_mask;
         self.populated_mask = 0;
-        let state_cache = self.state_cache.take();
         let lifespan_state = self.lifespan_state.take();
         let extras = self.extras.take();
         while mask != 0 {
@@ -1016,7 +985,7 @@ impl AsgiScope {
                 self.cached[idx].assume_init_drop();
             }
         }
-        drop((state_cache, lifespan_state, extras));
+        drop((lifespan_state, extras));
     }
 }
 

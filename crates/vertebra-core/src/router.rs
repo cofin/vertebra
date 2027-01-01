@@ -6,12 +6,11 @@
 //! beside the matchit trees and resolve by specificity, supporting both static
 //! and typed parameterized mount prefixes.
 
-use fnv::FnvHasher;
+use crate::util::{FNV_OFFSET_BASIS, FNV_PRIME, fnv1a_64_extend};
 use matchit::Router as MatchitRouter;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 
 /// Syntax error returned by [`normalize_typed_path`] or invalid mount prefix parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,14 +105,14 @@ pub fn standard_method_tag(method: &str) -> u8 {
 /// Compute a stable `HandlerId` for a (method, path_pattern) pair matching Python `make_handler_id`.
 #[inline]
 pub fn handler_id(method: &str, path: &str) -> HandlerId {
-    let mut h = FnvHasher::default();
+    let mut hash = FNV_OFFSET_BASIS;
     for b in method.bytes() {
-        h.write_u8(b.to_ascii_uppercase());
+        hash ^= u64::from(b.to_ascii_uppercase());
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
-    h.write_u8(0xff);
-    b' '.hash(&mut h);
-    path.hash(&mut h);
-    h.finish()
+    hash = fnv1a_64_extend(hash, &[0xff, b' ']);
+    hash = fnv1a_64_extend(hash, path.as_bytes());
+    fnv1a_64_extend(hash, &[0xff])
 }
 
 /// Collapse any run of two or more `/` characters into a single `/`.
@@ -1620,11 +1619,18 @@ mod tests {
             ("pAtCh", "/v1/users"),
             ("custom-verb", "/dav/{item}"),
         ] {
-            let mut expected = FnvHasher::default();
-            method.to_ascii_uppercase().hash(&mut expected);
-            b' '.hash(&mut expected);
-            path.hash(&mut expected);
-            assert_eq!(handler_id(method, path), expected.finish());
+            let mut raw = Vec::new();
+            raw.extend_from_slice(method.to_ascii_uppercase().as_bytes());
+            raw.push(0xff);
+            raw.push(b' ');
+            raw.extend_from_slice(path.as_bytes());
+            raw.push(0xff);
+            let mut expected: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in raw {
+                expected ^= u64::from(b);
+                expected = expected.wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!(handler_id(method, path), expected);
         }
     }
 }

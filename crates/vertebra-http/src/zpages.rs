@@ -53,12 +53,16 @@ pub struct ZPagesEndpoint {
     bind_is_loopback: bool,
 }
 
+const HDR_X_FORWARDED_FOR: http::header::HeaderName =
+    http::header::HeaderName::from_static("x-forwarded-for");
+const HDR_X_REAL_IP: http::header::HeaderName = http::header::HeaderName::from_static("x-real-ip");
+
 /// Return `true` when any reverse-proxy forwarding header is present on the request.
 #[inline]
 pub fn has_forwarded_header(headers: &HeaderMap) -> bool {
-    headers.contains_key("x-forwarded-for")
+    headers.contains_key(&HDR_X_FORWARDED_FOR)
         || headers.contains_key(http::header::FORWARDED)
-        || headers.contains_key("x-real-ip")
+        || headers.contains_key(&HDR_X_REAL_IP)
 }
 
 /// Map an exact z-page path to its `'static` canonical slice.

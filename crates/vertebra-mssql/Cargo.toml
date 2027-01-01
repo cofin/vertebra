@@ -26,7 +26,7 @@ rustls = { workspace = true }
 thiserror = { workspace = true }
 tiberius = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }
 uuid = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-mssql", "pyo3", "transport"] }

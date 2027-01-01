@@ -65,6 +65,8 @@ impl MpmcSlotView {
             return;
         }
         self.released = true;
+        self.length = 0;
+        self.data_ptr = core::ptr::NonNull::dangling().as_ptr();
         self.ring
             .sequence(self.slot_index)
             .store(self.release_sequence, Ordering::Release);
@@ -98,11 +100,7 @@ impl AsRef<[u8]> for MpmcSlotView {
 pub struct MpmcRing {
     /// Keeps the shared memory region alive for the lifetime of the ring.
     /// Not accessed directly after construction, but the Arc prevents deallocation.
-    #[allow(
-        dead_code,
-        reason = "Arc<ShmRegion> is retained to keep the shared memory mapping alive for the ring lifetime"
-    )]
-    region: Arc<ShmRegion>,
+    _region: Arc<ShmRegion>,
     header: *mut ShmHeader,
     sequences: *mut CacheLine<AtomicU64>,
     data: *mut u8,
@@ -231,7 +229,7 @@ impl MpmcRing {
         // SAFETY: `validate_region_for_layout` verified `ring_offset + ring_size <= region.len()`.
         let data = unsafe { region.as_ptr().add(layout.ring_offset()) };
         Ok(Self {
-            region,
+            _region: region,
             header,
             sequences,
             data,
@@ -255,7 +253,7 @@ impl MpmcRing {
     /// Get the underlying shared memory region's handle (FD on Unix, HANDLE on Windows).
     #[cfg(any(unix, windows))]
     pub fn region_handle(&self) -> Option<crate::shm::ShmHandle> {
-        self.region.handle()
+        self._region.handle()
     }
 
     pub fn stats(&self) -> RingStats {

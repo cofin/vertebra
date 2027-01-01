@@ -179,7 +179,8 @@ impl BatchSnapshot {
         raw: &[u8],
         depth: u8,
     ) -> Result<Option<(usize, String)>, TransportError> {
-        let flags = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let flags = crate::util::read_u32_le(raw, 0)
+            .ok_or(TransportError::CorruptSegment("overflow header too short"))?;
         if flags != REQUEST_OVERFLOW_MAGIC {
             return Ok(None);
         }
@@ -190,9 +191,13 @@ impl BatchSnapshot {
         }
         #[cfg(any(unix, windows))]
         {
-            let total_len = usize::try_from(u64::from_le_bytes(raw[4..12].try_into().unwrap()))
+            let total_len_u64 = crate::util::read_u64_le(raw, 4)
+                .ok_or(TransportError::CorruptSegment("overflow header too short"))?;
+            let total_len = usize::try_from(total_len_u64)
                 .map_err(|_| TransportError::CorruptSegment("overflow length overflow"))?;
-            let name_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            let name_len = crate::util::read_u32_le(raw, 12)
+                .ok_or(TransportError::CorruptSegment("overflow header too short"))?
+                as usize;
             let expected_len =
                 16usize
                     .checked_add(name_len)
@@ -295,9 +300,14 @@ impl BatchSnapshot {
             }
         }
 
-        let flags = u32::from_le_bytes(data[0..4].try_into().unwrap());
-        let node_count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-        let slab_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        let flags = crate::util::read_u32_le(data, 0)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?;
+        let node_count = crate::util::read_u32_le(data, 4)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?
+            as usize;
+        let slab_len = crate::util::read_u32_le(data, 8)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?
+            as usize;
 
         let node_size = core::mem::size_of::<TransportNode>();
         let node_bytes = node_count
@@ -1028,9 +1038,14 @@ impl BatchSnapshot {
             }
         }
 
-        let flags = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-        let node_count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-        let slab_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let flags = crate::util::read_u32_le(raw, 0)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?;
+        let node_count = crate::util::read_u32_le(raw, 4)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?
+            as usize;
+        let slab_len = crate::util::read_u32_le(raw, 8)
+            .ok_or(TransportError::DeserializeFailed("batch header too short"))?
+            as usize;
         // raw[12..16] is padding
 
         let node_size = core::mem::size_of::<TransportNode>();

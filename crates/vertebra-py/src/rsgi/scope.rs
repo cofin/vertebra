@@ -112,6 +112,18 @@ impl RsgiServerMeta {
         None
     }
 
+    #[inline]
+    pub(crate) fn shared_or_new(
+        proto: &str,
+        scheme: &str,
+        server: &str,
+        client: &str,
+        mount_prefix: &str,
+    ) -> Arc<Self> {
+        Self::shared_default(proto, scheme, server, client, mount_prefix)
+            .unwrap_or_else(|| Arc::new(Self::new(proto, scheme, server, client, mount_prefix)))
+    }
+
     pub(crate) fn new(
         proto: &str,
         scheme: &str,
@@ -180,16 +192,7 @@ impl RsgiScope {
         client: &str,
         mount_prefix: &str,
     ) -> Self {
-        let meta = RsgiServerMeta::shared_default(proto, scheme, server, client, mount_prefix)
-            .unwrap_or_else(|| {
-                Arc::new(RsgiServerMeta::new(
-                    proto,
-                    scheme,
-                    server,
-                    client,
-                    mount_prefix,
-                ))
-            });
+        let meta = RsgiServerMeta::shared_or_new(proto, scheme, server, client, mount_prefix);
         Self::from_batch_with_meta(batch, index, meta)
     }
 

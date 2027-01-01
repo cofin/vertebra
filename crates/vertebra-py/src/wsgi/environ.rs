@@ -1046,15 +1046,18 @@ impl WsgiEnviron {
         }
     }
 
-    pub fn __setitem__(&mut self, key: String, value: Py<PyAny>) {
-        if let Some(bit) = fixed_key_bit(&key) {
+    pub fn __setitem__(&mut self, key: &str, value: Py<PyAny>) {
+        if let Some(bit) = fixed_key_bit(key) {
             self.deleted_static &= !bit;
         } else if let Some(ref mut deleted) = self.deleted {
-            deleted.remove(&key);
+            deleted.remove(key);
         }
-        self.extras
-            .get_or_insert_with(HashMap::new)
-            .insert(key, value);
+        let extras = self.extras.get_or_insert_with(HashMap::new);
+        if let Some(slot) = extras.get_mut(key) {
+            *slot = value;
+        } else {
+            extras.insert(key.to_owned(), value);
+        }
     }
 
     pub fn __delitem__(&mut self, key: &str) -> PyResult<()> {
@@ -1246,10 +1249,10 @@ impl WsgiEnviron {
     pub fn setdefault(
         &mut self,
         py: Python<'_>,
-        key: String,
+        key: &str,
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        match self.get_item_opt(py, &key)? {
+        match self.get_item_opt(py, key)? {
             Some(v) => Ok(v),
             None => {
                 let val = default.unwrap_or_else(|| py.None());
@@ -1300,7 +1303,7 @@ impl WsgiEnviron {
         if let Ok(dict) = other.cast::<PyDict>() {
             for (k, v) in dict.iter() {
                 let key: String = k.extract()?;
-                self.__setitem__(key, v.unbind());
+                self.__setitem__(&key, v.unbind());
             }
         } else if other.hasattr(pyo3::intern!(py, "keys"))? {
             let keys = other.call_method0(pyo3::intern!(py, "keys"))?;
@@ -1308,18 +1311,18 @@ impl WsgiEnviron {
                 let k = k?;
                 let v = other.get_item(&k)?;
                 let key: String = k.extract()?;
-                self.__setitem__(key, v.unbind());
+                self.__setitem__(&key, v.unbind());
             }
         } else if other.hasattr(pyo3::intern!(py, "items"))? {
             let items = other.call_method0(pyo3::intern!(py, "items"))?;
             for item in items.try_iter()? {
                 let (key, val) = crate::asgi::scope::unpack_update_pair(&item?)?;
-                self.__setitem__(key, val);
+                self.__setitem__(&key, val);
             }
         } else {
             for item in other.try_iter()? {
                 let (key, val) = crate::asgi::scope::unpack_update_pair(&item?)?;
-                self.__setitem__(key, val);
+                self.__setitem__(&key, val);
             }
         }
         Ok(())
@@ -1530,7 +1533,7 @@ mod tests {
             assert_eq!(env.__len__(), env.collect_keys().len());
 
             env.__setitem__(
-                "REQUEST_METHOD".to_string(),
+                "REQUEST_METHOD",
                 PyString::new(py, "PUT").into_any().unbind(),
             );
             assert!(env.__contains__("REQUEST_METHOD"));

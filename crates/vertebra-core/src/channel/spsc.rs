@@ -84,6 +84,8 @@ impl SlotView {
             return;
         }
         self.released = true;
+        self.length = 0;
+        self.data_ptr = core::ptr::NonNull::dangling().as_ptr();
 
         // Advance read head to release the slot
         let next = self.slot_index.wrapping_add(1) & self.ring.mask;
@@ -115,11 +117,7 @@ impl AsRef<[u8]> for SlotView {
 pub struct SpscRing {
     /// Keeps the shared memory region alive for the lifetime of the ring.
     /// Not accessed directly after construction, but the Arc prevents deallocation.
-    #[allow(
-        dead_code,
-        reason = "Arc<ShmRegion> is retained to keep the shared memory mapping alive for the ring lifetime"
-    )]
-    region: Arc<ShmRegion>,
+    _region: Arc<ShmRegion>,
     header: *mut ShmHeader,
     data: *mut u8,
     layout: RingLayout,
@@ -246,7 +244,7 @@ impl SpscRing {
             }
         };
         Ok(Self {
-            region,
+            _region: region,
             header,
             data,
             layout,
@@ -271,7 +269,7 @@ impl SpscRing {
     /// Used for handle inheritance across process boundaries.
     #[cfg(any(unix, windows))]
     pub fn region_handle(&self) -> Option<crate::shm::ShmHandle> {
-        self.region.handle()
+        self._region.handle()
     }
 
     pub fn stats(&self) -> RingStats {

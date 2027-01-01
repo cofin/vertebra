@@ -276,69 +276,116 @@ impl MappedRing {
         unsafe { &*self.ptr.as_ptr().cast::<RingHeader>() }
     }
 
+    #[inline]
+    fn assert_slot_in_bounds(&self, idx: usize) {
+        assert!(
+            idx < self.layout.capacity,
+            "queue_ring slot index {idx} out of bounds (capacity {})",
+            self.layout.capacity
+        );
+    }
+
+    #[inline]
+    fn assert_lock_guard(&self, guard: &ShmMutexGuard<'_>, expected: &AtomicU32, label: &str) {
+        assert!(
+            core::ptr::eq(guard.0, expected),
+            "queue_ring guard does not match {label}"
+        );
+    }
+
     pub(super) fn ring_meta(&self, idx: usize) -> &RingSlotMeta {
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.ring_meta_off + idx * core::mem::size_of::<RingSlotMeta>();
-        // SAFETY: `idx < self.layout.capacity`, so `off` is within the mapped region and 8-byte aligned.
+        // SAFETY: `assert_slot_in_bounds` verified `idx < self.layout.capacity`, so `off` is
+        // within the mapped region and 8-byte aligned.
         unsafe { &*(self.ptr.as_ptr().add(off).cast::<RingSlotMeta>()) }
     }
 
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "shared-memory slot mutation is externally synchronized by ring_lock"
-    )]
-    pub(super) fn ring_meta_mut(&self, idx: usize) -> &mut RingSlotMeta {
+    /// Return an exclusive reference to ring slot `idx` metadata.
+    ///
+    /// # Safety
+    /// Caller must not hold a concurrent shared reference to slot `idx` metadata.
+    pub(super) unsafe fn ring_meta_mut<'g>(
+        &'g self,
+        guard: &'g mut ShmMutexGuard<'_>,
+        idx: usize,
+    ) -> &'g mut RingSlotMeta {
+        self.assert_lock_guard(guard, &self.header().ring_lock, "ring_lock");
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.ring_meta_off + idx * core::mem::size_of::<RingSlotMeta>();
-        // SAFETY: Caller holds `ring_lock`, ensuring exclusive mutable access to ring slot metadata.
+        // SAFETY: `ring_lock` is held via `guard`, `idx` is in bounds, and caller guarantees no aliasing ref.
         unsafe { &mut *(self.ptr.as_ptr().add(off).cast::<RingSlotMeta>()) }
     }
 
     pub(super) fn ring_payload(&self, idx: usize) -> &[u8] {
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.ring_payload_off + idx * self.layout.aligned_slot_bytes;
-        // SAFETY: `idx < self.layout.capacity`, and caller holds `ring_lock`.
+        // SAFETY: `assert_slot_in_bounds` verified `idx < self.layout.capacity`, and caller holds `ring_lock`.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(off), self.layout.slot_bytes) }
     }
 
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "shared-memory slot payload mutation is externally synchronized by ring_lock"
-    )]
-    pub(super) fn ring_payload_mut(&self, idx: usize) -> &mut [u8] {
+    /// Return an exclusive reference to ring slot `idx` payload bytes.
+    ///
+    /// # Safety
+    /// Caller must not hold a concurrent shared reference to slot `idx` payload.
+    pub(super) unsafe fn ring_payload_mut<'g>(
+        &'g self,
+        guard: &'g mut ShmMutexGuard<'_>,
+        idx: usize,
+    ) -> &'g mut [u8] {
+        self.assert_lock_guard(guard, &self.header().ring_lock, "ring_lock");
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.ring_payload_off + idx * self.layout.aligned_slot_bytes;
-        // SAFETY: `idx < self.layout.capacity`, and caller holds `ring_lock`.
+        // SAFETY: `ring_lock` is held via `guard`, `idx` is in bounds, and caller guarantees no aliasing ref.
         unsafe {
             core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), self.layout.slot_bytes)
         }
     }
 
     pub(super) fn record_meta(&self, idx: usize) -> &RecordSlotMeta {
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.record_meta_off + idx * core::mem::size_of::<RecordSlotMeta>();
-        // SAFETY: `idx < self.layout.capacity`, so `off` is within the mapped region and 8-byte aligned.
+        // SAFETY: `assert_slot_in_bounds` verified `idx < self.layout.capacity`, so `off` is
+        // within the mapped region and 8-byte aligned.
         unsafe { &*(self.ptr.as_ptr().add(off).cast::<RecordSlotMeta>()) }
     }
 
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "shared-memory record metadata mutation is externally synchronized by record_lock"
-    )]
-    pub(super) fn record_meta_mut(&self, idx: usize) -> &mut RecordSlotMeta {
+    /// Return an exclusive reference to record slot `idx` metadata.
+    ///
+    /// # Safety
+    /// Caller must not hold a concurrent shared reference to slot `idx` metadata.
+    pub(super) unsafe fn record_meta_mut<'g>(
+        &'g self,
+        guard: &'g mut ShmMutexGuard<'_>,
+        idx: usize,
+    ) -> &'g mut RecordSlotMeta {
+        self.assert_lock_guard(guard, &self.header().record_lock, "record_lock");
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.record_meta_off + idx * core::mem::size_of::<RecordSlotMeta>();
-        // SAFETY: Caller holds `record_lock`, ensuring exclusive mutable access to record slot metadata.
+        // SAFETY: `record_lock` is held via `guard`, `idx` is in bounds, and caller guarantees no aliasing ref.
         unsafe { &mut *(self.ptr.as_ptr().add(off).cast::<RecordSlotMeta>()) }
     }
 
     pub(super) fn record_payload(&self, idx: usize) -> &[u8] {
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.record_payload_off + idx * self.layout.aligned_slot_bytes;
-        // SAFETY: `idx < self.layout.capacity`, and caller holds `record_lock`.
+        // SAFETY: `assert_slot_in_bounds` verified `idx < self.layout.capacity`, and caller holds `record_lock`.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().add(off), self.layout.slot_bytes) }
     }
 
-    #[allow(
-        clippy::mut_from_ref,
-        reason = "shared-memory record payload mutation is externally synchronized by record_lock"
-    )]
-    pub(super) fn record_payload_mut(&self, idx: usize) -> &mut [u8] {
+    /// Return an exclusive reference to record slot `idx` payload bytes.
+    ///
+    /// # Safety
+    /// Caller must not hold a concurrent shared reference to slot `idx` payload.
+    pub(super) unsafe fn record_payload_mut<'g>(
+        &'g self,
+        guard: &'g mut ShmMutexGuard<'_>,
+        idx: usize,
+    ) -> &'g mut [u8] {
+        self.assert_lock_guard(guard, &self.header().record_lock, "record_lock");
+        self.assert_slot_in_bounds(idx);
         let off = self.layout.record_payload_off + idx * self.layout.aligned_slot_bytes;
-        // SAFETY: `idx < self.layout.capacity`, and caller holds `record_lock`.
+        // SAFETY: `record_lock` is held via `guard`, `idx` is in bounds, and caller guarantees no aliasing ref.
         unsafe {
             core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), self.layout.slot_bytes)
         }
@@ -379,14 +426,18 @@ impl MappedRing {
 
     pub(super) fn write_record_slot(
         &self,
+        guard: &mut ShmMutexGuard<'_>,
         idx: usize,
         key_bytes: &[u8],
         key_hash: u64,
         data: &[u8],
         flags: u8,
     ) {
-        self.record_payload_mut(idx)[..data.len()].copy_from_slice(data);
-        let meta = self.record_meta_mut(idx);
+        // SAFETY: `record_lock` is held via `guard` and no aliasing slot references exist here.
+        let meta = unsafe {
+            self.record_payload_mut(guard, idx)[..data.len()].copy_from_slice(data);
+            self.record_meta_mut(guard, idx)
+        };
         meta.key_hash = key_hash;
         meta.key_len = key_bytes.len() as u16;
         meta.data_len = data.len() as u32;

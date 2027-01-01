@@ -168,6 +168,7 @@ fn monotonic_coarse_ms() -> Option<u64> {
     // `CLOCK_MONOTONIC_COARSE` is a read-only kernel clock query; `assume_init()` runs only on `0`.
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, ts.as_mut_ptr()) };
     if rc == 0 {
+        // SAFETY: `clock_gettime` returned 0, guaranteeing `ts` is fully initialized.
         let ts = unsafe { ts.assume_init() };
         let secs = u64::try_from(ts.tv_sec).ok()?;
         let nanos = u64::try_from(ts.tv_nsec).ok()?;

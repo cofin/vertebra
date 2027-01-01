@@ -41,7 +41,8 @@ use runtime::{
 
 pub use awaitable::{
     CompletedTask, ManualTaskCompletion, OutcomeProducer, ReadyAwaitable, TaskAwaitIter,
-    TaskAwaitable, TaskHandle, create_manual_task_awaitable, ready_err, ready_ok,
+    TaskAwaitable, TaskHandle, create_manual_task_awaitable, ensure_gc_tracked, new_gc_tracked,
+    ready_err, ready_ok,
 };
 pub use drainer::CompletionDrainer;
 pub use runtime::{

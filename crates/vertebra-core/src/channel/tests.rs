@@ -999,3 +999,40 @@ fn mpmc_try_recv_batch_zero_alloc_on_empty_and_exact_payloads() {
         std::alloc::dealloc(ptr, alloc_layout);
     }
 }
+
+#[test]
+fn slot_view_release_clears_slice_and_len() {
+    let layout = RingLayout::new(128, 4, ChannelMode::Spsc);
+    let alloc_layout = std::alloc::Layout::from_size_align(layout.total_size, 64).expect("align");
+    // SAFETY: `alloc_layout` has non-zero size and 64-byte alignment; freed below.
+    let ptr = unsafe { std::alloc::alloc_zeroed(alloc_layout) };
+    assert!(!ptr.is_null());
+    // SAFETY: `ptr` spans `layout.total_size` bytes and outlives `region`.
+    let region = Arc::new(unsafe { ShmRegion::from_raw(ptr, layout.total_size) });
+    // SAFETY: Exclusive initialization of fresh `region` matching `layout`.
+    let spsc =
+        Arc::new(unsafe { SpscRing::initialize(Arc::clone(&region), layout, 0, 0).unwrap() });
+    spsc.send(b"hello", 0).expect("send spsc");
+    let mut view = spsc.try_recv_view().expect("recv spsc");
+    assert_eq!(view.as_slice(), b"hello");
+    view.release();
+    assert_eq!(view.len(), 0);
+    assert!(view.is_empty());
+    assert!(view.as_slice().is_empty());
+    drop(view);
+    drop(spsc);
+    drop(region);
+    // SAFETY: All handles dropped.
+    unsafe {
+        std::alloc::dealloc(ptr, alloc_layout);
+    }
+
+    let mpmc = Arc::new(MpmcRing::new(128, 4).expect("mpmc"));
+    mpmc.try_send(b"world", 0).expect("send mpmc");
+    let mut mview = mpmc.try_recv_view().expect("recv mpmc");
+    assert_eq!(mview.as_slice(), b"world");
+    mview.release();
+    assert_eq!(mview.len(), 0);
+    assert!(mview.is_empty());
+    assert!(mview.as_slice().is_empty());
+}

@@ -174,6 +174,30 @@ impl FlushedProtocolResponse {
 pub struct ResponseSubmitter;
 
 impl ResponseSubmitter {
+    fn submit_shm_raw(
+        py: Python<'_>,
+        transport: &Transport,
+        request_id: u64,
+        status: u16,
+        headers_raw: &[u8],
+        body: &[u8],
+    ) -> PyResult<()> {
+        let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
+        let mut pending = false;
+        send_shm_response_inline_or_detached(
+            py,
+            transport,
+            &mut pending,
+            request_id,
+            status,
+            headers_raw,
+            body,
+        )
+        .map_err(map_shm_submit_err)?;
+        flush_shm_response_notification(transport, &mut pending)
+            .map_err(|e| map_shm_submit_err((true, e)))
+    }
+
     pub fn submit_raw_inner(
         py: Python<'_>,
         request_id: u64,
@@ -191,21 +215,7 @@ impl ResponseSubmitter {
             return Ok(());
         }
         if let Some(transport) = SHM_TRANSPORT.get() {
-            let _shm_guard = SHM_RESPONSE_LOCK.acquire(py);
-            let mut pending = false;
-            send_shm_response_inline_or_detached(
-                py,
-                transport,
-                &mut pending,
-                request_id,
-                status,
-                headers_raw,
-                body,
-            )
-            .map_err(map_shm_submit_err)?;
-            flush_shm_response_notification(transport, &mut pending)
-                .map_err(|e| map_shm_submit_err((true, e)))?;
-            return Ok(());
+            return Self::submit_shm_raw(py, transport, request_id, status, headers_raw, body);
         }
 
         let bridge = BatchBridge::get().ok_or_else(|| {
@@ -235,9 +245,10 @@ impl ResponseSubmitter {
             sink.record([response]);
             return Ok(());
         }
-        if SHM_TRANSPORT.get().is_some() {
-            return Self::submit_raw_inner(
+        if let Some(transport) = SHM_TRANSPORT.get() {
+            return Self::submit_shm_raw(
                 py,
+                transport,
                 item.request_id,
                 item.status,
                 &item.headers_raw,
@@ -262,11 +273,11 @@ impl ResponseSubmitter {
                 .map_err(|e| PyRuntimeError::new_err(format!("failed to submit response: {e}")))?;
             return Ok(());
         }
-        let res = py.detach(|| bridge.submit_responses(vec![resp]));
+        let res = py.detach(|| bridge.submit_response(resp));
         if let Err(err) = res {
-            let msg = format!("failed to submit response: {err}");
-            drop(err);
-            return Err(PyRuntimeError::new_err(msg));
+            return Err(PyRuntimeError::new_err(format!(
+                "failed to submit response: {err}"
+            )));
         }
         Ok(())
     }
@@ -274,7 +285,7 @@ impl ResponseSubmitter {
     /// Submit owned flushed protocol responses, moving compact headers and owned bodies zero-copy on Embedded mode.
     pub(crate) fn submit_batch_flushed(
         py: Python<'_>,
-        items: Vec<FlushedProtocolResponse>,
+        mut items: Vec<FlushedProtocolResponse>,
     ) -> PyResult<()> {
         if items.is_empty() {
             return Ok(());
@@ -289,8 +300,10 @@ impl ResponseSubmitter {
             return Ok(());
         }
         if let Some(transport) = SHM_TRANSPORT.get() {
+            type FlushedResponseView<'a> = (u64, u16, &'a [u8], &'a [u8]);
             let mut total_bytes = 0usize;
-            let mut views: Vec<(u64, u16, &[u8], &[u8])> = Vec::with_capacity(items.len());
+            let mut views: smallvec::SmallVec<[FlushedResponseView<'_>; 64]> =
+                smallvec::SmallVec::with_capacity(items.len());
             for item in &items {
                 let hdrs = item.headers_raw.as_ref();
                 let body = item.body.as_slice(py);
@@ -305,6 +318,11 @@ impl ResponseSubmitter {
         let bridge = BatchBridge::get().ok_or_else(|| {
             PyRuntimeError::new_err("transport not initialized; call init_transport() first")
         })?;
+        if items.len() == 1
+            && let Some(only) = items.pop()
+        {
+            return Self::submit_bridge_response(py, bridge, only.into_bridge_response(py));
+        }
 
         let mut total_bytes = 0usize;
         let mut bridge_responses = Vec::with_capacity(items.len());

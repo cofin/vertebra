@@ -214,10 +214,6 @@ impl RingPair {
     /// All passed handles must be valid, open shared-memory or notifier
     /// handles initialized with layouts matching `config`.
     #[cfg(any(unix, windows))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each OS handle for the worker SHM ring pair is passed explicitly"
-    )]
     pub unsafe fn from_inherited(
         config: RingPairConfig,
         req_ring_fd: RingHandle,

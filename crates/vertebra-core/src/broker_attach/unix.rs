@@ -413,7 +413,8 @@ pub(super) fn recv_ack_and_fd(stream: &UnixStream) -> Result<(OwnedFd, usize), A
             received_fds.len()
         )));
     }
-    let shm_size_u64 = u64::from_le_bytes(payload[2..10].try_into().expect("8-byte slice"));
+    let shm_size_u64 = crate::util::read_u64_le(&payload, 2)
+        .ok_or_else(|| AttachError::Protocol("attach ack payload truncated".to_string()))?;
     let shm_size = usize::try_from(shm_size_u64)
         .map_err(|_| AttachError::Protocol("SHM size overflows usize".to_string()))?;
 

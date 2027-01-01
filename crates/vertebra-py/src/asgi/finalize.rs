@@ -17,7 +17,9 @@ use pyo3::types::{
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, push_compact_pair};
 
-use crate::response::{RawJsonResponse, RawMsgPackResponse, RawResponse, Response};
+#[cfg(test)]
+use crate::response::{RawJsonResponse, RawMsgPackResponse};
+use crate::response::{RawResponse, Response};
 use crate::transport::ResponseSubmitter;
 
 use super::protocol::AsgiProtocol;
@@ -152,6 +154,23 @@ static IS_DATACLASS_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static MSGSPEC_STRUCT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 static FORMAT_DEFAULT_NATIVE_ERROR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
+const TEXT_PLAIN_UTF8_COMPACT: &[u8] = b"\x0ccontent-type\x19\x00text/plain; charset=utf-8";
+const TEXT_HTML_UTF8_COMPACT: &[u8] = b"\x0ccontent-type\x18\x00text/html; charset=utf-8";
+const OCTET_STREAM_COMPACT: &[u8] = b"\x0ccontent-type\x18\x00application/octet-stream";
+const MSGPACK_CONTENT_TYPE_COMPACT: &[u8] = b"\x0ccontent-type\x13\x00application/msgpack";
+
+#[inline]
+fn static_media_type_header(media_type: &str) -> Option<Bytes> {
+    match media_type {
+        "application/json" => Some(Bytes::from_static(JSON_CONTENT_TYPE_COMPACT)),
+        "application/msgpack" => Some(Bytes::from_static(MSGPACK_CONTENT_TYPE_COMPACT)),
+        "text/plain; charset=utf-8" => Some(Bytes::from_static(TEXT_PLAIN_UTF8_COMPACT)),
+        "text/html; charset=utf-8" => Some(Bytes::from_static(TEXT_HTML_UTF8_COMPACT)),
+        "application/octet-stream" => Some(Bytes::from_static(OCTET_STREAM_COMPACT)),
+        _ => None,
+    }
+}
+
 #[inline]
 fn non_special_cache_index(ptr: usize) -> usize {
     (((ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> 58) as usize)
@@ -200,12 +219,14 @@ fn cache_non_special_type(raw_type: &Bound<'_, PyType>) {
 
 #[inline]
 fn copy_or_static_header_bytes(slice: &[u8]) -> Bytes {
-    if slice.is_empty() {
-        Bytes::new()
-    } else if slice == JSON_CONTENT_TYPE_COMPACT {
-        Bytes::from_static(JSON_CONTENT_TYPE_COMPACT)
-    } else {
-        Bytes::copy_from_slice(slice)
+    match slice {
+        b"" => Bytes::new(),
+        s if s == JSON_CONTENT_TYPE_COMPACT => Bytes::from_static(JSON_CONTENT_TYPE_COMPACT),
+        s if s == TEXT_PLAIN_UTF8_COMPACT => Bytes::from_static(TEXT_PLAIN_UTF8_COMPACT),
+        s if s == TEXT_HTML_UTF8_COMPACT => Bytes::from_static(TEXT_HTML_UTF8_COMPACT),
+        s if s == OCTET_STREAM_COMPACT => Bytes::from_static(OCTET_STREAM_COMPACT),
+        s if s == MSGPACK_CONTENT_TYPE_COMPACT => Bytes::from_static(MSGPACK_CONTENT_TYPE_COMPACT),
+        _ => Bytes::copy_from_slice(slice),
     }
 }
 
@@ -272,13 +293,14 @@ enum SpecialSubmitError {
     AfterSubmit(PyErr),
 }
 
+#[cfg(test)]
 fn try_submit_native_special_checked<'py>(
     py: Python<'py>,
     request_id: u64,
     default_status: u16,
     raw: &Bound<'py, PyAny>,
 ) -> Result<SpecialOutcome<'py>, SpecialSubmitError> {
-    if raw.is_none()
+    let is_common = raw.is_none()
         || raw.is_instance_of::<PyBytes>()
         || raw.is_instance_of::<PyString>()
         || raw.is_instance_of::<PyByteArray>()
@@ -290,10 +312,19 @@ fn try_submit_native_special_checked<'py>(
         || raw.is_instance_of::<PyInt>()
         || raw.is_instance_of::<PyFloat>()
         || raw.is_instance_of::<RawJsonResponse>()
-        || raw.is_instance_of::<RawMsgPackResponse>()
-    {
+        || raw.is_instance_of::<RawMsgPackResponse>();
+    if is_common {
         return Ok(SpecialOutcome::NotSpecial);
     }
+    try_submit_native_special_non_common(py, request_id, default_status, raw)
+}
+
+fn try_submit_native_special_non_common<'py>(
+    py: Python<'py>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'py, PyAny>,
+) -> Result<SpecialOutcome<'py>, SpecialSubmitError> {
     if let Ok(stream) = raw.cast::<crate::grpc::GrpcResponseStream>() {
         stream
             .get()
@@ -403,6 +434,22 @@ fn try_submit_native_special_checked<'py>(
                     .and_then(|v| v.is_truthy())
                     .map_err(SpecialSubmitError::BeforeSubmit)?;
                 if is_dataclass {
+                    let raw_type = raw.get_type();
+                    let has_special_hook = raw_type
+                        .hasattr(pyo3::intern!(py, "__aiter__"))
+                        .unwrap_or(true)
+                        || raw_type
+                            .hasattr(pyo3::intern!(py, "buffer_view"))
+                            .unwrap_or(true)
+                        || raw_type
+                            .hasattr(pyo3::intern!(py, "to_fastpath_tuple"))
+                            .unwrap_or(true)
+                        || raw_type
+                            .hasattr(pyo3::intern!(py, "iter_tasks"))
+                            .unwrap_or(true);
+                    if !has_special_hook {
+                        cache_non_special_type(&raw_type);
+                    }
                     return Ok(SpecialOutcome::NotSpecial);
                 }
             }
@@ -484,6 +531,7 @@ fn try_submit_native_special_checked<'py>(
     Ok(SpecialOutcome::StreamCoro(res))
 }
 
+#[cfg(test)]
 pub(super) fn try_submit_native_special<'py>(
     py: Python<'py>,
     request_id: u64,
@@ -491,7 +539,38 @@ pub(super) fn try_submit_native_special<'py>(
     raw: &Bound<'py, PyAny>,
     error_meta: Option<(&str, &str)>,
 ) -> PyResult<SpecialOutcome<'py>> {
-    match try_submit_native_special_checked(py, request_id, default_status, raw) {
+    finish_special_outcome(
+        py,
+        request_id,
+        error_meta,
+        try_submit_native_special_checked(py, request_id, default_status, raw),
+    )
+}
+
+#[inline]
+pub(super) fn try_submit_native_special_after_common<'py>(
+    py: Python<'py>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'py, PyAny>,
+    error_meta: Option<(&str, &str)>,
+) -> PyResult<SpecialOutcome<'py>> {
+    finish_special_outcome(
+        py,
+        request_id,
+        error_meta,
+        try_submit_native_special_non_common(py, request_id, default_status, raw),
+    )
+}
+
+#[inline]
+fn finish_special_outcome<'py>(
+    py: Python<'py>,
+    request_id: u64,
+    error_meta: Option<(&str, &str)>,
+    result: Result<SpecialOutcome<'py>, SpecialSubmitError>,
+) -> PyResult<SpecialOutcome<'py>> {
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(SpecialSubmitError::BeforeSubmit(err)) => Err(err),
         Err(SpecialSubmitError::AfterSubmit(err)) => {
@@ -566,73 +645,15 @@ fn encode_default_json<'py>(
     encode_fn.bind(py).call1((raw,))
 }
 
-pub(super) fn prepare_native_flushed_response(
+/// Encode a value that has already been ruled out as bytes/str/Response/RawResponse/buffer.
+#[inline]
+pub(super) fn encode_native_flushed_value(
     py: Python<'_>,
     request_id: u64,
     default_status: u16,
     raw: &Bound<'_, PyAny>,
-    raw_header: Option<&Bound<'_, PyBytes>>,
     content_type: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<FlushedProtocolResponse> {
-    if let Ok(py_b) = raw.cast::<PyBytes>() {
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: raw_header_to_bytes(raw_header),
-            body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
-        });
-    }
-    if let Ok(py_s) = raw.cast::<PyString>() {
-        let _ = py_s.to_str()?;
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: raw_header_to_bytes(raw_header),
-            body: PreparedRawBody::PyString(py_s.clone().unbind()),
-        });
-    }
-    if let Ok(resp) = raw.cast::<Response>() {
-        return Ok(FlushedProtocolResponse::from_response(
-            &resp.borrow(),
-            request_id,
-        ));
-    }
-    if let Some(response) = RawResponse::extract(raw) {
-        let mut headers_raw = encode_headers_compact(&response.headers);
-        if !response
-            .headers
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case(b"content-type"))
-        {
-            headers_raw.reserve_exact(3 + b"content-type".len() + response.media_type.len());
-            if !push_compact_pair(
-                &mut headers_raw,
-                b"content-type",
-                response.media_type.as_bytes(),
-            ) {
-                return Err(PyValueError::new_err("header exceeds compact wire limits"));
-            }
-        }
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: if response.status == 200 {
-                default_status
-            } else {
-                response.status
-            },
-            headers_raw: headers_raw.into(),
-            body: PreparedRawBody::Shared(response.payload.clone()),
-        });
-    }
-    if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
-        let owned = crate::response::extract_byte_buffer(py, raw)?;
-        return Ok(FlushedProtocolResponse {
-            request_id,
-            status: default_status,
-            headers_raw: raw_header_to_bytes(raw_header),
-            body: PreparedRawBody::Shared(owned),
-        });
-    }
     let (encoded_any, headers_raw) = if let Some(ct) = content_type {
         let encode_attr = ct.getattr(pyo3::intern!(py, "encode"))?;
         let encoded_header_any = ct.getattr(pyo3::intern!(py, "encoded_header"))?;
@@ -665,6 +686,120 @@ pub(super) fn prepare_native_flushed_response(
         headers_raw,
         body: PreparedRawBody::Shared(extracted),
     })
+}
+
+/// Fast single-pass preparation for common non-special native return values.
+#[inline]
+pub(super) fn try_prepare_common_native_response(
+    py: Python<'_>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'_, PyAny>,
+    raw_header: Option<&Bound<'_, PyBytes>>,
+    content_type: Option<&Bound<'_, PyAny>>,
+) -> Option<PyResult<FlushedProtocolResponse>> {
+    if raw.is_instance_of::<PyDict>()
+        || raw.is_instance_of::<PyList>()
+        || raw.is_none()
+        || raw.is_instance_of::<PyBool>()
+        || raw.is_instance_of::<PyInt>()
+        || raw.is_instance_of::<PyFloat>()
+    {
+        return Some(encode_native_flushed_value(
+            py,
+            request_id,
+            default_status,
+            raw,
+            content_type,
+        ));
+    }
+    if let Ok(py_s) = raw.cast::<PyString>() {
+        return Some(py_s.to_str().map(|_| FlushedProtocolResponse {
+            request_id,
+            status: default_status,
+            headers_raw: raw_header_to_bytes(raw_header),
+            body: PreparedRawBody::PyString(py_s.clone().unbind()),
+        }));
+    }
+    if let Ok(py_b) = raw.cast::<PyBytes>() {
+        return Some(Ok(FlushedProtocolResponse {
+            request_id,
+            status: default_status,
+            headers_raw: raw_header_to_bytes(raw_header),
+            body: PreparedRawBody::PyBytes(py_b.clone().unbind()),
+        }));
+    }
+    if let Ok(resp) = raw.cast::<Response>() {
+        return Some(Ok(FlushedProtocolResponse::from_response(
+            &resp.borrow(),
+            request_id,
+        )));
+    }
+    if let Some(response) = RawResponse::extract(raw) {
+        let headers_raw: Bytes = if response.headers.is_empty()
+            && let Some(static_hdr) = static_media_type_header(response.media_type)
+        {
+            static_hdr
+        } else {
+            let mut buf = encode_headers_compact(&response.headers);
+            if !response
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(b"content-type"))
+            {
+                buf.reserve_exact(3 + b"content-type".len() + response.media_type.len());
+                if !push_compact_pair(&mut buf, b"content-type", response.media_type.as_bytes()) {
+                    return Some(Err(PyValueError::new_err(
+                        "header exceeds compact wire limits",
+                    )));
+                }
+            }
+            buf.into()
+        };
+        return Some(Ok(FlushedProtocolResponse {
+            request_id,
+            status: if response.status == 200 {
+                default_status
+            } else {
+                response.status
+            },
+            headers_raw,
+            body: PreparedRawBody::Shared(response.payload.clone()),
+        }));
+    }
+    if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
+        return Some(crate::response::extract_byte_buffer(py, raw).map(|owned| {
+            FlushedProtocolResponse {
+                request_id,
+                status: default_status,
+                headers_raw: raw_header_to_bytes(raw_header),
+                body: PreparedRawBody::Shared(owned),
+            }
+        }));
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn prepare_native_flushed_response(
+    py: Python<'_>,
+    request_id: u64,
+    default_status: u16,
+    raw: &Bound<'_, PyAny>,
+    raw_header: Option<&Bound<'_, PyBytes>>,
+    content_type: Option<&Bound<'_, PyAny>>,
+) -> PyResult<FlushedProtocolResponse> {
+    if let Some(res) = try_prepare_common_native_response(
+        py,
+        request_id,
+        default_status,
+        raw,
+        raw_header,
+        content_type,
+    ) {
+        return res;
+    }
+    encode_native_flushed_value(py, request_id, default_status, raw, content_type)
 }
 
 pub(super) fn prepare_native_error_response(
@@ -820,57 +955,70 @@ impl ProtocolFinalizer {
                 raw_header,
                 content_type,
             } => {
-                let special = match try_submit_native_special_checked(
+                let raw_header_bound = raw_header.as_ref().map(|h| h.bind(py));
+                let content_type_bound = content_type.as_ref().map(|c| c.bind(py));
+                let flushed_res = if let Some(common) = try_prepare_common_native_response(
                     py,
                     *request_id,
                     *default_status,
                     ret_val,
+                    raw_header_bound,
+                    content_type_bound,
                 ) {
-                    Ok(outcome) => outcome,
-                    Err(SpecialSubmitError::AfterSubmit(err)) => {
-                        let (method, path) = error_meta
-                            .as_ref()
-                            .map_or((None, None), |(m, p)| (Some(m.as_ref()), Some(p.as_str())));
-                        log_app_exception(
-                            py,
-                            "Native",
-                            &err,
-                            AppExceptionContext {
-                                method,
-                                path,
-                                request_id: Some(*request_id),
-                            },
-                        );
-                        return Ok(None);
-                    }
-                    Err(SpecialSubmitError::BeforeSubmit(err)) => {
-                        if let Some((method, path)) = error_meta {
-                            let flushed = prepare_native_error_response_logged(
+                    common
+                } else {
+                    let special = match try_submit_native_special_non_common(
+                        py,
+                        *request_id,
+                        *default_status,
+                        ret_val,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(SpecialSubmitError::AfterSubmit(err)) => {
+                            let (method, path) =
+                                error_meta.as_ref().map_or((None, None), |(m, p)| {
+                                    (Some(m.as_ref()), Some(p.as_str()))
+                                });
+                            log_app_exception(
                                 py,
-                                *request_id,
+                                "Native",
                                 &err,
-                                method.as_ref(),
-                                path.as_str(),
+                                AppExceptionContext {
+                                    method,
+                                    path,
+                                    request_id: Some(*request_id),
+                                },
                             );
-                            flushed.submit_raw(py)?;
                             return Ok(None);
                         }
-                        return Err(err);
+                        Err(SpecialSubmitError::BeforeSubmit(err)) => {
+                            if let Some((method, path)) = error_meta {
+                                let flushed = prepare_native_error_response_logged(
+                                    py,
+                                    *request_id,
+                                    &err,
+                                    method.as_ref(),
+                                    path.as_str(),
+                                );
+                                flushed.submit_raw(py)?;
+                                return Ok(None);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    match special {
+                        SpecialOutcome::SubmittedInline => return Ok(None),
+                        SpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
+                        SpecialOutcome::NotSpecial => encode_native_flushed_value(
+                            py,
+                            *request_id,
+                            *default_status,
+                            ret_val,
+                            content_type_bound,
+                        ),
                     }
                 };
-                match special {
-                    SpecialOutcome::SubmittedInline => return Ok(None),
-                    SpecialOutcome::StreamCoro(coro) => return Ok(Some(coro.unbind())),
-                    SpecialOutcome::NotSpecial => {}
-                }
-                let flushed = match prepare_native_flushed_response(
-                    py,
-                    *request_id,
-                    *default_status,
-                    ret_val,
-                    raw_header.as_ref().map(|h| h.bind(py)),
-                    content_type.as_ref().map(|c| c.bind(py)),
-                ) {
+                let flushed = match flushed_res {
                     Ok(flushed) => flushed,
                     Err(err) => {
                         if let Some((method, path)) = error_meta {

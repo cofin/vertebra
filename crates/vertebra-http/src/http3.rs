@@ -597,10 +597,6 @@ where
 /// in `Topology::Embedded` or `ShmDispatcher` in `Topology::Shm` (responding `501 Not Implemented`
 /// when no handler or worker is available).
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "HTTP/3 bridge entrypoint binds QUIC endpoint, config, dispatcher, and shutdown watch"
-)]
 pub async fn serve_http3_with_bridge<F, Fut, B>(
     endpoint: quinn::Endpoint,
     alt_svc_port: u16,
@@ -640,10 +636,6 @@ where
 /// Internal HTTP/3 server entrypoint threading mTLS peer identity, shared connection limits,
 /// header/body timeouts, and ingress security policies into both HTTP/3 and WebTransport.
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "HTTP/3 server entrypoint wires endpoint, limits, dispatcher, and shutdown watch"
-)]
 pub(crate) async fn serve_http3_with_state<F, Fut, B>(
     endpoint: quinn::Endpoint,
     alt_svc_port: u16,
@@ -739,10 +731,6 @@ where
 }
 
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal HTTP/3 accept loop receives endpoint, limits, dispatchers, and shutdown watch"
-)]
 async fn serve_http3_inner<F, Fut, B, W>(
     endpoint: quinn::Endpoint,
     alt_svc_port: u16,
@@ -964,10 +952,6 @@ async fn accept_next_h3_event(
 }
 
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "per-connection HTTP/3 loop binds QUIC connection, limits, dispatchers, and shutdown watch"
-)]
 async fn serve_h3_connection<F, Fut, B, W>(
     quic_conn: quinn::Connection,
     alt_svc_port: u16,
@@ -1225,10 +1209,6 @@ async fn send_wt_error_response(
 }
 
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "CONNECT handler wires HTTP/3 stream, registry, dispatcher, ingress policy, and peer socket coordinates"
-)]
 async fn handle_webtransport_connect<W>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -1585,10 +1565,6 @@ async fn send_h3_text_error(
 }
 
 #[cfg(feature = "http3")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "per-stream HTTP/3 handler receives connection close monitors and peer identity directly"
-)]
 async fn handle_h3_request_with_peer<F, Fut, B>(
     req: Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,

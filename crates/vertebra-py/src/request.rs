@@ -62,38 +62,7 @@ pub(crate) fn intern_http_version<'py>(py: Python<'py>, ver: &str) -> Bound<'py,
 
 static NEXT_SYNTHETIC_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Ensure a freelist-recycled GC-capable PyO3 instance is tracked by CPython's cyclic GC.
-///
-/// Under GIL-enabled builds (`not(Py_GIL_DISABLED)`), instances recycled through PyO3's
-/// freelist start untracked (`PyObject_Init`). Calling this before exposing or retaining
-/// outgoing Python references guarantees CPython's cyclic GC discovers reference cycles.
-/// Free-threaded builds have no freelist, so every instance is already tracked there.
-#[inline]
-pub(crate) fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
-    #[cfg(not(Py_GIL_DISABLED))]
-    // SAFETY: `obj` is a live GC-capable `#[pyclass]` instance in this module (`__traverse__`
-    // sets `Py_TPFLAGS_HAVE_GC`) attached to the GIL. Checking `PyObject_GC_IsTracked` before
-    // `PyObject_GC_Track` avoids double-tracking already-tracked instances.
-    unsafe {
-        if ffi::PyObject_GC_IsTracked(obj.as_ptr()) == 0 {
-            ffi::PyObject_GC_Track(obj.as_ptr().cast());
-        }
-    }
-    #[cfg(Py_GIL_DISABLED)]
-    let _ = obj;
-}
-
-/// Allocate a GC-capable `#[pyclass]` instance and ensure freelist-recycled slots are tracked.
-#[inline]
-pub(crate) fn new_gc_tracked<T>(py: Python<'_>, value: T) -> PyResult<Bound<'_, T>>
-where
-    T: pyo3::PyClass,
-    pyo3::PyClassInitializer<T>: From<T>,
-{
-    let bound = Bound::new(py, value)?;
-    ensure_gc_tracked(&bound);
-    Ok(bound)
-}
+pub(crate) use vertebra_core::py_async::{ensure_gc_tracked, new_gc_tracked};
 
 pub type MultipartPartPyTuple = (String, Option<String>, Option<String>, Py<PyAny>, bool);
 
@@ -237,10 +206,6 @@ impl SyntheticRequest {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "builder mirrors TransportNode fields directly across standalone request tests and scopes"
-    )]
     pub fn build(
         method: &str,
         path: &str,
@@ -268,10 +233,6 @@ impl SyntheticRequest {
 
     /// Build a one-node batch carrying optional router path parameters
     /// ([`vertebra_core::transport::encode_path_params`] format) and optional peer address.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "builder mirrors TransportNode fields directly without allocating an options wrapper"
-    )]
     pub fn build_with_path_params(
         method: &str,
         path: &str,

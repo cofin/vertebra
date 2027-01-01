@@ -145,10 +145,6 @@ fn build_base_row_plan(
 }
 
 #[inline]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Flat internal hot-path helper avoids allocating an options struct per row"
-)]
 // SAFETY: `py` witnesses the attached GIL and `item_ptr` is a valid non-null borrowed
 // `PyObject*` kept alive by the caller for the hydration call; returns a fresh owned `PyObject*`.
 unsafe fn hydrate_single_item<'py>(

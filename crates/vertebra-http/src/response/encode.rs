@@ -4,7 +4,7 @@ use crate::access_log::{
     AccessLogEntry, AccessLogger, StructuredLogContext, extract_request_id, extract_trace_context,
 };
 use crate::batcher::PendingResponse;
-use crate::compression::CompressionOffloadConfig;
+use crate::compression::CompiledCompressionOffload;
 use crate::cors::CompiledCorsOffload;
 use crate::grpc::{
     GRPC_HEADER_LEN, GrpcError, GrpcStatus, GrpcWireFormat, build_grpc_trailers_only_response,
@@ -23,9 +23,7 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Instant;
 use tracing::warn;
-use vertebra_core::transport::{
-    encode_headers_compact, encode_headers_compact_iter, iter_raw_headers,
-};
+use vertebra_core::transport::{encode_headers_compact, iter_raw_headers, push_compact_pair};
 
 struct StackText<const N: usize> {
     buf: [u8; N],
@@ -631,34 +629,48 @@ pub fn encode_header_map_compact(headers: &HeaderMap) -> Bytes {
     if headers.is_empty() {
         return Bytes::new();
     }
-    Bytes::from(encode_header_map_compact_vec(headers))
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| {
+            let k = name.as_str().len();
+            let v = value.as_bytes().len();
+            if k <= u8::MAX as usize && v <= u16::MAX as usize {
+                3 + k + v
+            } else {
+                0
+            }
+        })
+        .sum();
+    let mut buf = Vec::with_capacity(total);
+    for (name, value) in headers {
+        let _ = push_compact_pair(&mut buf, name.as_str().as_bytes(), value.as_bytes());
+    }
+    Bytes::from(buf)
 }
 
-pub(super) fn encode_header_map_compact_vec(headers: &HeaderMap) -> Vec<u8> {
-    encode_headers_compact_iter(
-        headers
-            .iter()
-            .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())),
-    )
-}
-
-/// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
-pub fn build_response(resp: PendingResponse) -> HttpResponse {
+#[inline]
+fn init_response_from_pending(status: u16, headers_mp: &Bytes) -> HttpResponse {
     let mut response = Response::new(full_body(Bytes::new()));
     *response.status_mut() =
-        StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
-    if !resp.headers_mp.is_empty() {
+    if !headers_mp.is_empty() {
         let headers = response.headers_mut();
-        for (name, value) in iter_raw_headers(&resp.headers_mp) {
+        for (name, value) in iter_raw_headers(headers_mp) {
             if let (Ok(hname), Ok(hval)) = (
                 http::HeaderName::from_bytes(name),
-                HeaderValue::from_bytes(value),
+                HeaderValue::from_maybe_shared(headers_mp.slice_ref(value)),
             ) {
                 headers.append(hname, hval);
             }
         }
     }
+    response
+}
+
+/// Build an `HttpResponse` from a `PendingResponse`, taking the streaming branch when `stream_rx` is present.
+pub fn build_response(resp: PendingResponse) -> HttpResponse {
+    let mut response = init_response_from_pending(resp.status, &resp.headers_mp);
 
     match resp.stream_rx {
         Some(stream_rx) => *response.body_mut() = Either::Right(stream_rx),
@@ -673,25 +685,11 @@ pub(super) async fn build_response_with_offloads(
     is_head: bool,
     cors: Option<&CompiledCorsOffload>,
     cors_origin: Option<&HeaderValue>,
-    compression: Option<&CompressionOffloadConfig>,
+    compression: Option<&CompiledCompressionOffload>,
     req_path: Option<&str>,
     accept_encoding: Option<&HeaderValue>,
 ) -> HttpResponse {
-    let mut response = Response::new(full_body(Bytes::new()));
-    *response.status_mut() =
-        StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-    if !resp.headers_mp.is_empty() {
-        let headers = response.headers_mut();
-        for (name, value) in iter_raw_headers(&resp.headers_mp) {
-            if let (Ok(hname), Ok(hval)) = (
-                http::HeaderName::from_bytes(name),
-                HeaderValue::from_bytes(value),
-            ) {
-                headers.append(hname, hval);
-            }
-        }
-    }
+    let mut response = init_response_from_pending(resp.status, &resp.headers_mp);
 
     if let (Some(cors_engine), Some(origin_val)) = (cors, cors_origin)
         && let Ok(origin_str) = origin_val.to_str()

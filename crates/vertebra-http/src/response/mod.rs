@@ -216,10 +216,6 @@ pub(crate) fn has_valid_inbound_host(
     true
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal ingress dispatch forwards per-connection metadata without extra allocation"
-)]
 async fn dispatch_request(
     mut parts: http::request::Parts,
     body: RequestBodySource,
@@ -231,7 +227,8 @@ async fn dispatch_request(
     state: Arc<ServerState>,
 ) -> Result<HttpResponse, Infallible> {
     let inbound_host_valid = has_valid_inbound_host(&parts.headers, parts.uri.authority());
-    let had_forwarded_header = crate::zpages::has_forwarded_header(&parts.headers);
+    let had_forwarded_header =
+        state.zpages_endpoint.is_enabled() && crate::zpages::has_forwarded_header(&parts.headers);
     if inbound_host_valid {
         let outcome = crate::tls::apply_ingress_proxy_headers(
             &mut parts.headers,
@@ -329,6 +326,7 @@ async fn dispatch_routed_request(
     routed: RoutedMeta,
     permit: Option<AdmissionPermit<'_>>,
     state: &ServerState,
+    normalized_path: Option<&str>,
 ) -> HttpResponse {
     let body_bytes = match body {
         RequestBodySource::Incoming(inc) if inc.size_hint().exact() == Some(0) => {
@@ -362,15 +360,6 @@ async fn dispatch_routed_request(
         return resp;
     }
 
-    let cors_origin = state
-        .cors
-        .as_ref()
-        .and_then(|_| parts.headers.get(header::ORIGIN).cloned());
-    let accept_encoding = state
-        .compression
-        .as_ref()
-        .and_then(|_| parts.headers.get(header::ACCEPT_ENCODING).cloned());
-
     // Synthesize `host` from HTTP/2 or HTTP/3 `:authority` when absent, then encode headers.
     if !parts.headers.contains_key(header::HOST)
         && let Some(authority) = parts.uri.authority()
@@ -397,13 +386,9 @@ async fn dispatch_routed_request(
         .path_and_query()
         .cloned()
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
-    let req_path = state.compression.as_ref().map(|_| {
-        let path = parts.uri.path();
-        if path.is_empty() {
-            std::borrow::Cow::Borrowed("/")
-        } else {
-            vertebra_core::router::collapse_repeated_slashes(path)
-        }
+    let req_path = state.compiled_compression.as_ref().map(|_| {
+        let path = normalized_path.unwrap_or_else(|| parts.uri.path());
+        if path.is_empty() { "/" } else { path }
     });
 
     let peer_addr = routed.peer_addr;
@@ -434,14 +419,22 @@ async fn dispatch_routed_request(
     }
     let hyper_resp = match reply_rx.await {
         Ok(resp) => {
+            let cors_origin = state
+                .cors
+                .as_ref()
+                .and_then(|_| parts.headers.get(header::ORIGIN));
+            let accept_encoding = state
+                .compiled_compression
+                .as_ref()
+                .and_then(|_| parts.headers.get(header::ACCEPT_ENCODING));
             build_response_with_offloads(
                 resp,
                 is_head,
                 state.cors.as_ref(),
-                cors_origin.as_ref(),
-                state.compression.as_ref(),
-                req_path.as_deref(),
-                accept_encoding.as_ref(),
+                cors_origin,
+                state.compiled_compression.as_ref(),
+                req_path,
+                accept_encoding,
             )
             .await
         }
@@ -463,10 +456,6 @@ async fn dispatch_routed_request(
     hyper_resp
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal ingress dispatch forwards per-request flags without heap allocation"
-)]
 async fn dispatch_request_inner(
     parts: &mut http::request::Parts,
     body: RequestBodySource,
@@ -563,7 +552,10 @@ async fn dispatch_request_inner(
             } else {
                 None
             };
-            drop(norm_path_cow);
+            let owned_norm_path = match norm_path_cow {
+                std::borrow::Cow::Owned(s) if state.compiled_compression.is_some() => Some(s),
+                _ => None,
+            };
             let routed = RoutedMeta {
                 handler_id: DISCOVERY_HANDLER_ID,
                 path_params: Bytes::new(),
@@ -573,7 +565,15 @@ async fn dispatch_request_inner(
                 collector_shard,
                 secure,
             };
-            return dispatch_routed_request(parts, body, routed, permit, state).await;
+            return dispatch_routed_request(
+                parts,
+                body,
+                routed,
+                permit,
+                state,
+                owned_norm_path.as_deref(),
+            )
+            .await;
         }
         DiscoveryOutcome::Miss => {}
     }
@@ -642,7 +642,10 @@ async fn dispatch_request_inner(
     };
     let is_mcp = req_path == "/mcp" || req_path.starts_with("/mcp/");
     debug!(handler_id, method = %parts.method, path = req_path, "routed request");
-    drop(norm_path_cow);
+    let owned_norm_path = match norm_path_cow {
+        std::borrow::Cow::Owned(s) if state.compiled_compression.is_some() => Some(s),
+        _ => None,
+    };
 
     let routed = RoutedMeta {
         handler_id,
@@ -653,7 +656,15 @@ async fn dispatch_request_inner(
         collector_shard,
         secure,
     };
-    dispatch_routed_request(parts, body, routed, permit, state).await
+    dispatch_routed_request(
+        parts,
+        body,
+        routed,
+        permit,
+        state,
+        owned_norm_path.as_deref(),
+    )
+    .await
 }
 
 fn unauthorized_jwks_response(
@@ -666,12 +677,16 @@ fn unauthorized_jwks_response(
         "detail": detail,
     })
     .to_string();
-    let mut resp = Response::builder()
-        .status(StatusCode::UNAUTHORIZED)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"")
-        .body(full_body(Bytes::from(body)))
-        .unwrap();
+    let mut resp = Response::new(full_body(Bytes::from(body)));
+    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer error=\"invalid_token\""),
+    );
     if let Some(ref cors) = state.cors
         && let Some(origin) = parts
             .headers

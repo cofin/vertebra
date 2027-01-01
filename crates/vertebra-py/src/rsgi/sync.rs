@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use pyo3::exceptions::{PyConnectionResetError, PyIOError, PyRuntimeError, PyValueError};
+#[cfg(test)]
+use pyo3::exceptions::PyIOError;
+use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -14,7 +16,7 @@ use vertebra_core::transport::{BatchSnapshot, decode_headers_raw};
 use crate::asgi::finalize::log_snapshot_exception;
 use crate::asgi::protocol::AsgiBodySource;
 use crate::asgi::{FlushedProtocolResponse, PreparedRawBody, collect_batch_targets};
-use crate::response::{Response, read_file_range_sync};
+use crate::response::Response;
 use crate::rsgi::http::{ExtractedRsgiBody, encode_rsgi_headers};
 use crate::rsgi::scope::RsgiServerMeta;
 use crate::rsgi::{RSGIProtocolClosed, RSGIProtocolError, RSGIReadError};
@@ -364,14 +366,7 @@ impl RsgiSyncHttpProtocol {
             return Ok(());
         }
         let headers_raw = encode_rsgi_headers(py, headers)?;
-        let (start, end, err_prefix) = match range {
-            Some((s, e)) => (Some(s), Some(e), "failed to read range from"),
-            None => (None, None, "failed to read file"),
-        };
-        let path_owned = file.clone();
-        let body_bytes = py
-            .detach(|| read_file_range_sync(&path_owned, start, end))
-            .map_err(|e| PyIOError::new_err(format!("{err_prefix} {file}: {e}")))?;
+        let body_bytes = super::common::read_rsgi_file_payload(py, &file, range)?;
 
         let immediate = {
             let mut st = self.lock_state()?;
@@ -396,7 +391,13 @@ impl RsgiSyncHttpProtocol {
             }
         };
         if let Some((hdrs, payload)) = immediate {
-            ResponseSubmitter::submit_raw_inner(py, self.request_id, status, &hdrs, &payload)?;
+            super::common::submit_rsgi_immediate(
+                py,
+                self.request_id,
+                status,
+                hdrs,
+                PreparedRawBody::Shared(payload),
+            )?;
         }
         Ok(())
     }
@@ -946,21 +947,15 @@ impl RsgiSyncHttpProtocol {
             });
         }
 
-        let body_bytes = if let Some(py_b) = st.single_body_py.take() {
-            Bytes::copy_from_slice(py_b.bind(py).as_bytes())
-        } else if let Some(shared) = st.body_bytes.take() {
-            shared
-        } else {
-            Bytes::from(std::mem::take(&mut st.body))
-        };
-        let headers = decode_headers_raw(&st.headers_raw);
-        st.headers_raw.clear();
-        Ok(Response {
-            status: st.status,
-            body: body_bytes,
-            headers,
-            request_id: self.request_id,
-        })
+        Ok(super::common::build_unary_rsgi_response(
+            py,
+            self.request_id,
+            st.status,
+            st.single_body_py.take(),
+            st.body_bytes.take(),
+            std::mem::take(&mut st.body),
+            &mut st.headers_raw,
+        ))
     }
 }
 
@@ -1020,10 +1015,6 @@ pub(crate) fn execute_single_rsgi_sync_item(
         indices=None
     )
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 signature exposes flat keyword-only hot-path arguments without wrapper allocation"
-)]
 pub fn drive_rsgi_sync_batch(
     py: Python<'_>,
     app: &Bound<'_, PyAny>,
@@ -1039,18 +1030,15 @@ pub fn drive_rsgi_sync_batch(
         return Ok(0);
     }
 
-    let target_callable = match app.getattr(pyo3::intern!(py, "__rsgi__")) {
-        Ok(rsgi_fn) => rsgi_fn,
-        Err(_) => app.clone(),
-    };
+    let target_callable = super::common::resolve_rsgi_callable(app)?;
     let items = targets_to_wsgi_items(targets);
-    let shared_meta = Arc::new(RsgiServerMeta::new(
+    let shared_meta = RsgiServerMeta::shared_or_new(
         "http",
         scheme,
         server,
         client,
         root_path.trim_end_matches('/'),
-    ));
+    );
     global_wsgi_executor(py).dispatch_rsgi_sync_batch(py, &target_callable, items, shared_meta)
 }
 

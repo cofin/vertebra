@@ -17,6 +17,10 @@ use crate::body::PendingResponse;
 
 pub(super) const CORRELATION_SHARDS: usize = 8;
 pub(super) const CORRELATION_SHARD_MASK: usize = CORRELATION_SHARDS - 1;
+pub(super) type ClosedAndExpired = (
+    Vec<(CorrelationId, u32)>,
+    Vec<(oneshot::Sender<PendingResponse>, u32)>,
+);
 
 /// Packed 64-bit correlation identifier encoding shard (8 bits), slot index (24 bits),
 /// and generation counter (32 bits).
@@ -181,18 +185,66 @@ impl InFlightRequests {
 
     /// Reclaim pending entries whose reply receiver has already been dropped.
     pub fn take_closed_with_worker(&mut self, shard: u8) -> Vec<(CorrelationId, u32)> {
+        let mut remaining = self.in_flight();
         let mut closed = Vec::new();
+        if remaining == 0 {
+            return closed;
+        }
         for index in 0..self.capacity {
-            let is_closed = self.slots[index]
-                .as_ref()
-                .is_some_and(|entry| entry.reply.is_closed());
-            if is_closed && let Some(entry) = self.slots[index].take() {
+            let Some(entry) = &self.slots[index] else {
+                continue;
+            };
+            remaining -= 1;
+            if entry.reply.is_closed()
+                && let Some(entry) = self.slots[index].take()
+            {
                 let cid = CorrelationId::encode(shard, index as u32, self.generations[index]);
                 self.free_list.push(index as u32);
                 closed.push((cid, entry.worker_id));
             }
+            if remaining == 0 {
+                break;
+            }
         }
         closed
+    }
+
+    /// Reclaim both closed-receiver and expired entries in a single scan using one `now`.
+    pub(super) fn take_closed_and_expired_with_worker(
+        &mut self,
+        shard: u8,
+        now: Instant,
+        timeout: Duration,
+    ) -> ClosedAndExpired {
+        let mut remaining = self.in_flight();
+        let mut closed = Vec::new();
+        let mut expired = Vec::new();
+        if remaining == 0 {
+            return (closed, expired);
+        }
+        for index in 0..self.capacity {
+            let Some(entry) = &self.slots[index] else {
+                continue;
+            };
+            remaining -= 1;
+            let is_closed = entry.reply.is_closed();
+            let is_expired = !is_closed && now.duration_since(entry.created_at) >= timeout;
+            if (is_closed || is_expired)
+                && let Some(entry) = self.slots[index].take()
+            {
+                self.free_list.push(index as u32);
+                if is_closed {
+                    let cid = CorrelationId::encode(shard, index as u32, self.generations[index]);
+                    closed.push((cid, entry.worker_id));
+                } else {
+                    expired.push((entry.reply, entry.worker_id));
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        (closed, expired)
     }
 
     /// Complete a correlation by sending the response through the oneshot.
@@ -210,22 +262,37 @@ impl InFlightRequests {
         &mut self,
         timeout: Duration,
     ) -> Vec<(oneshot::Sender<PendingResponse>, u32)> {
-        let now = Instant::now();
+        if self.in_flight() == 0 {
+            return Vec::new();
+        }
+        self.take_expired_with_worker_at(Instant::now(), timeout)
+    }
+
+    pub(super) fn take_expired_with_worker_at(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<(oneshot::Sender<PendingResponse>, u32)> {
+        let mut remaining = self.in_flight();
         let mut expired = Vec::new();
-
+        if remaining == 0 {
+            return expired;
+        }
         for index in 0..self.capacity {
-            let is_expired = if let Some(entry) = &self.slots[index] {
-                now.duration_since(entry.created_at) >= timeout
-            } else {
-                false
+            let Some(entry) = &self.slots[index] else {
+                continue;
             };
-
-            if is_expired && let Some(entry) = self.slots[index].take() {
+            remaining -= 1;
+            if now.duration_since(entry.created_at) >= timeout
+                && let Some(entry) = self.slots[index].take()
+            {
                 self.free_list.push(index as u32);
                 expired.push((entry.reply, entry.worker_id));
             }
+            if remaining == 0 {
+                break;
+            }
         }
-
         expired
     }
 
@@ -257,21 +324,26 @@ impl InFlightRequests {
         &mut self,
         dead_worker_id: u32,
     ) -> Vec<oneshot::Sender<PendingResponse>> {
+        let mut remaining = self.in_flight();
         let mut targets = Vec::new();
-
+        if remaining == 0 {
+            return targets;
+        }
         for index in 0..self.capacity {
-            let is_target = if let Some(entry) = &self.slots[index] {
-                entry.worker_id == dead_worker_id
-            } else {
-                false
+            let Some(entry) = &self.slots[index] else {
+                continue;
             };
-
-            if is_target && let Some(entry) = self.slots[index].take() {
+            remaining -= 1;
+            if entry.worker_id == dead_worker_id
+                && let Some(entry) = self.slots[index].take()
+            {
                 self.free_list.push(index as u32);
                 targets.push(entry.reply);
             }
+            if remaining == 0 {
+                break;
+            }
         }
-
         targets
     }
 
@@ -441,32 +513,46 @@ impl CorrelationTable {
         let all_same_shard = responses[1..].iter().all(|item| {
             (CorrelationId::from_raw(get_id(item)).shard() & CORRELATION_SHARD_MASK) == first_shard
         });
-        if all_same_shard {
-            let mut ready = Vec::with_capacity(responses.len());
-            self.drain_shard_bucket(
-                first_shard,
-                responses
-                    .drain(..)
-                    .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
-                &mut ready,
-                &mut on_flush,
-            );
-            return;
-        }
-
-        let mut buckets: [Vec<(CorrelationId, PendingResponse)>; CORRELATION_SHARDS] =
-            std::array::from_fn(|_| Vec::new());
-        for item in responses.drain(..) {
-            let cid = CorrelationId::from_raw(get_id(&item));
-            buckets[cid.shard() & CORRELATION_SHARD_MASK].push((cid, into_resp(item)));
-        }
-
-        let mut ready = Vec::new();
-        for (shard_idx, bucket) in buckets.into_iter().enumerate() {
-            if !bucket.is_empty() {
-                self.drain_shard_bucket(shard_idx, bucket, &mut ready, &mut on_flush);
+        COMPLETE_MANY_SCRATCH.with(|cell| {
+            let mut scratch_guard = cell.try_borrow_mut().ok();
+            let mut fallback;
+            let scratch = match scratch_guard.as_deref_mut() {
+                Some(s) => s,
+                None => {
+                    fallback = CompleteManyScratch::default();
+                    &mut fallback
+                }
+            };
+            if all_same_shard {
+                self.drain_shard_bucket(
+                    first_shard,
+                    responses
+                        .drain(..)
+                        .map(|item| (CorrelationId::from_raw(get_id(&item)), into_resp(item))),
+                    &mut scratch.ready,
+                    &mut on_flush,
+                );
+                scratch.trim();
+                return;
             }
-        }
+
+            for item in responses.drain(..) {
+                let cid = CorrelationId::from_raw(get_id(&item));
+                scratch.buckets[cid.shard() & CORRELATION_SHARD_MASK].push((cid, into_resp(item)));
+            }
+
+            for (shard_idx, bucket) in scratch.buckets.iter_mut().enumerate() {
+                if !bucket.is_empty() {
+                    self.drain_shard_bucket(
+                        shard_idx,
+                        bucket.drain(..),
+                        &mut scratch.ready,
+                        &mut on_flush,
+                    );
+                }
+            }
+            scratch.trim();
+        });
     }
 
     pub(super) fn sweep_expired(
@@ -474,11 +560,15 @@ impl CorrelationTable {
         timeout: Duration,
         mut on_expired: impl FnMut(Vec<(oneshot::Sender<PendingResponse>, u32)>),
     ) -> usize {
+        if self.active_requests.0.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let now = Instant::now();
         let mut total = 0usize;
         for shard in &self.shards {
             let expired = {
                 let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
-                slab.take_expired_with_worker(timeout)
+                slab.take_expired_with_worker_at(now, timeout)
             };
             if !expired.is_empty() {
                 total += expired.len();
@@ -488,6 +578,68 @@ impl CorrelationTable {
         }
         total
     }
+
+    pub(super) fn sweep_closed_and_expired(
+        &self,
+        timeout: Duration,
+        mut on_shard: impl FnMut(
+            Vec<(CorrelationId, u32)>,
+            Vec<(oneshot::Sender<PendingResponse>, u32)>,
+        ),
+    ) -> usize {
+        if self.active_requests.0.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let now = Instant::now();
+        let mut total_expired = 0usize;
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let (closed, expired) = {
+                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                slab.take_closed_and_expired_with_worker(shard_idx as u8, now, timeout)
+            };
+            let removed = closed.len() + expired.len();
+            if removed > 0 {
+                total_expired += expired.len();
+                self.sub_active(removed);
+                on_shard(closed, expired);
+            }
+        }
+        total_expired
+    }
+}
+
+struct CompleteManyScratch {
+    ready: Vec<(oneshot::Sender<PendingResponse>, PendingResponse, u32)>,
+    buckets: [Vec<(CorrelationId, PendingResponse)>; CORRELATION_SHARDS],
+}
+
+impl Default for CompleteManyScratch {
+    fn default() -> Self {
+        Self {
+            ready: Vec::new(),
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+impl CompleteManyScratch {
+    fn trim(&mut self) {
+        self.ready.clear();
+        if self.ready.capacity() > 4096 {
+            self.ready.shrink_to(256);
+        }
+        for bucket in &mut self.buckets {
+            bucket.clear();
+            if bucket.capacity() > 4096 {
+                bucket.shrink_to(256);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COMPLETE_MANY_SCRATCH: std::cell::RefCell<CompleteManyScratch> =
+        std::cell::RefCell::new(CompleteManyScratch::default());
 }
 
 #[cfg(test)]

@@ -607,7 +607,10 @@ impl ShmRegion {
             .store(SHM_INIT_PENDING, Ordering::Release);
         existing.len = req_user_len;
         existing.owner_header_offset = Some(trailer_off);
-        *existing.unlink_state.get_mut().expect("unlink_state mutex") =
+        *existing
+            .unlink_state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(WindowsUnlinkTarget::Section {
                 reg_name: name.to_owned(),
             });

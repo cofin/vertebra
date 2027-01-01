@@ -1050,10 +1050,12 @@ impl BrokerAttachClient {
             }
         }
 
-        let shm_size_u64 = u64::from_le_bytes(payload[2..10].try_into().expect("8-byte slice"));
+        let shm_size_u64 = crate::util::read_u64_le(&payload, 2)
+            .ok_or_else(|| AttachError::Protocol("attach ack payload truncated".to_string()))?;
         let shm_size = usize::try_from(shm_size_u64)
             .map_err(|_| AttachError::Protocol("SHM size overflows usize".to_string()))?;
-        let raw_handle_u64 = u64::from_le_bytes(payload[10..18].try_into().expect("8-byte slice"));
+        let raw_handle_u64 = crate::util::read_u64_le(&payload, 10)
+            .ok_or_else(|| AttachError::Protocol("attach ack payload truncated".to_string()))?;
         let raw_handle_usize = usize::try_from(raw_handle_u64)
             .map_err(|_| AttachError::Protocol("SHM handle overflows usize".to_string()))?;
         let raw_handle = raw_handle_usize as RawHandle;

@@ -48,14 +48,13 @@ pub enum PubSubMessageError {
 /// shared-memory broker channel (pass [`crate::broker::CHAN_MAX_PAYLOAD_BYTES`]). Refuses a topic
 /// or idempotency key over `u16::MAX` bytes and a message over `max_len`, which the reader would
 /// drop.
-pub fn encode_pubsub_message(
-    topic: &str,
-    payload: &[u8],
-    idempotency_key: Option<&str>,
+#[inline]
+fn validated_pubsub_len(
+    topic_bytes: &[u8],
+    key_bytes: &[u8],
+    payload_len: usize,
     max_len: usize,
-) -> Result<Vec<u8>, PubSubMessageError> {
-    let topic_bytes = topic.as_bytes();
-    let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
+) -> Result<usize, PubSubMessageError> {
     if topic_bytes.len() > u16::MAX as usize {
         return Err(PubSubMessageError::FieldTooLong(topic_bytes.len()));
     }
@@ -65,19 +64,38 @@ pub fn encode_pubsub_message(
     let total = 4usize
         .saturating_add(topic_bytes.len())
         .saturating_add(key_bytes.len())
-        .saturating_add(payload.len());
+        .saturating_add(payload_len);
     if total > max_len {
         return Err(PubSubMessageError::TooLarge {
             len: total,
             max: max_len,
         });
     }
-    let mut message = Vec::with_capacity(total);
-    message.extend_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
-    message.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
-    message.extend_from_slice(topic_bytes);
-    message.extend_from_slice(key_bytes);
-    message.extend_from_slice(payload);
+    Ok(total)
+}
+
+#[inline]
+fn write_pubsub_message(dst: &mut [u8], topic_bytes: &[u8], key_bytes: &[u8], payload: &[u8]) {
+    dst[0..2].copy_from_slice(&(topic_bytes.len() as u16).to_le_bytes());
+    dst[2..4].copy_from_slice(&(key_bytes.len() as u16).to_le_bytes());
+    let topic_end = 4 + topic_bytes.len();
+    dst[4..topic_end].copy_from_slice(topic_bytes);
+    let key_end = topic_end + key_bytes.len();
+    dst[topic_end..key_end].copy_from_slice(key_bytes);
+    dst[key_end..].copy_from_slice(payload);
+}
+
+pub fn encode_pubsub_message(
+    topic: &str,
+    payload: &[u8],
+    idempotency_key: Option<&str>,
+    max_len: usize,
+) -> Result<Vec<u8>, PubSubMessageError> {
+    let topic_bytes = topic.as_bytes();
+    let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
+    let total = validated_pubsub_len(topic_bytes, key_bytes, payload.len(), max_len)?;
+    let mut message = vec![0u8; total];
+    write_pubsub_message(&mut message, topic_bytes, key_bytes, payload);
     Ok(message)
 }
 
@@ -108,21 +126,30 @@ pub fn encode_shm_pubsub_channel_frame(
     payload: &[u8],
     idempotency_key: Option<&str>,
 ) -> Result<Vec<u8>, PubSubMessageError> {
-    let encoded = encode_pubsub_message(topic, payload, idempotency_key, MAX_PUBSUB_MESSAGE_BYTES)?;
-    if encoded.len() <= crate::broker::CHAN_MAX_PAYLOAD_BYTES {
-        return Ok(encoded);
+    let topic_bytes = topic.as_bytes();
+    let key_bytes = idempotency_key.map(str::as_bytes).unwrap_or(&[]);
+    let total = validated_pubsub_len(
+        topic_bytes,
+        key_bytes,
+        payload.len(),
+        MAX_PUBSUB_MESSAGE_BYTES,
+    )?;
+    if total <= crate::broker::CHAN_MAX_PAYLOAD_BYTES {
+        let mut message = vec![0u8; total];
+        write_pubsub_message(&mut message, topic_bytes, key_bytes, payload);
+        return Ok(message);
     }
 
     #[cfg(any(unix, windows))]
     {
-        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("ps", encoded.len())
+        let (name, mut region) = crate::shm::ShmRegion::create_overflow_region("ps", total)
             .map_err(|_| PubSubMessageError::OverflowFailed)?;
         let name_bytes = name.as_bytes();
         let frame_len = SHM_PUBSUB_OVERFLOW_HEADER_BYTES.saturating_add(name_bytes.len());
         if name_bytes.is_empty()
             || name_bytes.len() > u16::MAX as usize
             || frame_len > crate::broker::CHAN_MAX_PAYLOAD_BYTES
-            || encoded.len() > u32::MAX as usize
+            || total > u32::MAX as usize
         {
             drop(region);
             let _ = crate::shm::shm_unlink_named(&name);
@@ -131,13 +158,18 @@ pub fn encode_shm_pubsub_channel_frame(
                 max: crate::broker::CHAN_MAX_PAYLOAD_BYTES,
             });
         }
-        // SAFETY: `region` was just created exclusively with at least `encoded.len()` bytes.
+        // SAFETY: `region` was just created exclusively with at least `total` bytes.
         unsafe {
-            region.as_mut_slice()[..encoded.len()].copy_from_slice(&encoded);
+            write_pubsub_message(
+                &mut region.as_mut_slice()[..total],
+                topic_bytes,
+                key_bytes,
+                payload,
+            );
         }
         let mut frame = Vec::with_capacity(frame_len);
         frame.extend_from_slice(SHM_PUBSUB_OVERFLOW_MAGIC);
-        frame.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(total as u32).to_le_bytes());
         frame.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         frame.extend_from_slice(name_bytes);
         Ok(frame)
@@ -146,7 +178,7 @@ pub fn encode_shm_pubsub_channel_frame(
     #[cfg(not(any(unix, windows)))]
     {
         Err(PubSubMessageError::TooLarge {
-            len: encoded.len(),
+            len: total,
             max: crate::broker::CHAN_MAX_PAYLOAD_BYTES,
         })
     }

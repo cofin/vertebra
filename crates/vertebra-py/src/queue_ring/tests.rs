@@ -295,8 +295,12 @@ fn prepared_spill_guard_cleans_up_on_early_errors() {
 
     {
         let mapped = ring.ring().expect("mapped");
-        mapped.record_meta_mut(0).flags = SLOT_FLAG_SPILLED;
-        mapped.record_payload_mut(0)[..4].copy_from_slice(b"BAD!");
+        let mut guard = ShmMutex(&mapped.header().record_lock).lock();
+        // SAFETY: `record_lock` is held and no aliasing slot reference exists.
+        unsafe {
+            mapped.record_meta_mut(&mut guard, 0).flags = SLOT_FLAG_SPILLED;
+            mapped.record_payload_mut(&mut guard, 0)[..4].copy_from_slice(b"BAD!");
+        }
     }
     assert!(ring.put_record_inner("r0", &big).is_err());
     assert_eq!(std::fs::read_dir(&spill_root).expect("dir").count(), 0);

@@ -319,7 +319,7 @@ const MIN_JWT_SECRET_BYTES: usize = 32;
 #[pyclass(name = "JWTGuard", frozen, immutable_type)]
 pub struct JWTGuard {
     decoding_key: jsonwebtoken::DecodingKey,
-    leeway_secs: u64,
+    validation: jsonwebtoken::Validation,
 }
 
 #[pymethods]
@@ -339,9 +339,14 @@ impl JWTGuard {
         }
         let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret)
             .map_err(|e| PyValueError::new_err(format!("invalid JWT secret: {e}")))?;
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+        validation.leeway = leeway_secs;
+        validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.validate_aud = false;
         Ok(Self {
             decoding_key,
-            leeway_secs,
+            validation,
         })
     }
 
@@ -350,13 +355,8 @@ impl JWTGuard {
     /// The `aud` and `iss` claims are returned unchecked; the caller compares them with the
     /// audience and issuer it expects.
     pub fn validate(&self, token: &str) -> PyResult<String> {
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.leeway = self.leeway_secs;
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        validation.validate_aud = false;
         let token_data =
-            jsonwebtoken::decode::<serde_json::Value>(token, &self.decoding_key, &validation)
+            jsonwebtoken::decode::<serde_json::Value>(token, &self.decoding_key, &self.validation)
                 .map_err(|e| PyValueError::new_err(format!("invalid JWT: {e}")))?;
         serde_json::to_string(&token_data.claims)
             .map_err(|e| PyRuntimeError::new_err(format!("failed to serialize claims: {e}")))
