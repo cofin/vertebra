@@ -1886,6 +1886,102 @@ async def test_async_redis_notify_detach_reader_propagates_unexpected_errors() -
         await source.aclose()
 
 
+def test_build_redis_client_kwargs_uses_effective_tracking_enabled() -> None:
+    """build_redis_client_kwargs enables client-side caching when enable_client_tracking is True."""
+    cfg = RedisConfig(enable_client_tracking=True)
+    assert redis_core_mod.build_redis_client_kwargs(cfg)["enable_client_side_caching"] is True
+
+
+async def test_async_redis_notification_source_pauses_and_resumes_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AsyncRedisNotificationSource pauses fd reads at max_queue_size and resumes below low water."""
+    monkeypatch.setattr(redis_notify_mod, "ensure_module", lambda *_args, **_kwargs: object())
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+
+    class _BackpressureListener:
+        def __init__(self) -> None:
+            self.closed = False
+            self._next_op_id = 0
+            self._completions: collections.deque[tuple[int, bool, str | None]] = collections.deque()
+            self._messages: collections.deque[tuple[str, str, bytes, str | None]] = collections.deque()
+
+        def notifier_fd(self) -> int:
+            return r_fd
+
+        def submit_subscribe(self, _channels: list[str]) -> int:
+            self._next_op_id += 1
+            self._completions.append((self._next_op_id, True, None))
+            os.write(w_fd, b"\x01")
+            return self._next_op_id
+
+        def drain_completions(self) -> list[tuple[int, bool, str | None]]:
+            items = list(self._completions)
+            self._completions.clear()
+            return items
+
+        def drain_messages(self) -> list[tuple[str, str, bytes, str | None]]:
+            items = list(self._messages)
+            self._messages.clear()
+            return items
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _BackpressureClient:
+        def __init__(self, listener: _BackpressureListener) -> None:
+            self._listener = listener
+
+        def listener(self) -> _BackpressureListener:
+            return self._listener
+
+    loop = asyncio.get_running_loop()
+    orig_add_reader = loop.add_reader
+    orig_remove_reader = loop.remove_reader
+    reader_events: list[str] = []
+
+    def _spy_add(fd: int, callback: Callable[..., Any], *args: Any) -> None:
+        if fd == r_fd:
+            reader_events.append("add")
+        orig_add_reader(fd, callback, *args)
+
+    def _spy_remove(fd: int) -> bool:
+        if fd == r_fd:
+            reader_events.append("remove")
+        return orig_remove_reader(fd)
+
+    monkeypatch.setattr(loop, "add_reader", _spy_add)
+    monkeypatch.setattr(loop, "remove_reader", _spy_remove)
+
+    listener = _BackpressureListener()
+    source = AsyncRedisNotificationSource(
+        config=RedisNotifyConfig(channels=("jobs",), timeout_ms=25),
+        client=cast("Any", _BackpressureClient(listener)),
+        max_queue_size=4,
+    )
+    try:
+        stream = source.listen()
+        listener._messages.extend(("message", "jobs", f"m-{idx}".encode(), None) for idx in range(4))
+        ev1 = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+        assert ev1.payload == b"m-0"
+        assert source._reader_paused is True
+        assert reader_events == ["add", "remove"]
+
+        ev2 = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+        assert ev2.payload == b"m-1"
+        assert source._reader_paused is True
+
+        ev3 = await asyncio.wait_for(stream.__anext__(), timeout=1.0)
+        assert ev3.payload == b"m-2"
+        assert not cast("Any", source)._reader_paused
+        assert reader_events == ["add", "remove", "add"]
+        await source.aclose()
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
 def _read_resp_array(conn: socket.socket, buf: bytearray) -> list[bytes] | None:
     """Read and decode a single RESP multibulk array frame from a blocking TCP socket."""
     while True:

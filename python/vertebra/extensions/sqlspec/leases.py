@@ -1,6 +1,5 @@
 """Shared broker lease acquisition, coordinate extraction, quarantine, and release helpers."""
 
-import inspect
 import os
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
@@ -15,6 +14,7 @@ from vertebra.extensions.broker import (
     SyncConnectionLease,
 )
 from vertebra.utils.concurrency import SyncPool
+from vertebra.utils.type_guards import is_async_callable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -143,7 +143,7 @@ async def acquire_lease_async(
         return await broker.acquire(bind_key=pool_name, worker_id=pid)
     if isinstance(broker, SyncBrokerTransport):
         return await SyncPool.default().submit_async(broker.acquire, bind_key=pool_name, worker_id=pid)
-    if _is_async_callable(broker.acquire):
+    if is_async_callable(broker.acquire):
         return await cast("AsyncBrokerLeaseSource", broker).acquire(bind_key=pool_name, worker_id=pid)
     acquire: Callable[..., Any] = broker.acquire
     res: Any = await SyncPool.default().submit_async(acquire, bind_key=pool_name, worker_id=pid)
@@ -202,7 +202,7 @@ async def quarantine_lease_async(
             await broker.quarantine(lease_arg)
         elif isinstance(broker, SyncBrokerTransport):
             await SyncPool.default().submit_async(broker.quarantine, lease_arg)
-        elif _is_async_callable(broker.quarantine):
+        elif is_async_callable(broker.quarantine):
             await cast("AsyncBrokerLeaseSource", broker).quarantine(lease_arg)
         else:
             res = await SyncPool.default().submit_async(broker.quarantine, lease_arg)
@@ -278,7 +278,7 @@ async def release_lease_async(
         await SyncPool.default().submit_async(lease.release)
         return
     release_fn: Any = getattr(lease, "release", None)
-    if callable(release_fn) and _is_async_callable(release_fn):
+    if callable(release_fn) and is_async_callable(release_fn):
         await cast("Any", release_fn)()
         return
     release_sync_fn: Any = getattr(lease, "release_sync", None)
@@ -297,11 +297,6 @@ async def release_lease_async(
         return
     if isinstance(broker, SyncBrokerTransport):
         await SyncPool.default().submit_async(broker.release, f"{slot_idx}:{generation}")
-
-
-def _is_async_callable(fn: Any) -> bool:
-    """Return True when ``fn`` is a coroutine function or callable with an async ``__call__``."""
-    return inspect.iscoroutinefunction(fn) or (callable(fn) and inspect.iscoroutinefunction(type(fn).__call__))
 
 
 def _is_lease_quarantined(lease: Any) -> bool:

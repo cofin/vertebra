@@ -40,6 +40,7 @@ __all__ = (
     "dataclass_to_dict",
     "expand_type_alias",
     "extract_dataclass_fields",
+    "is_async_callable",
     "is_async_generator_callable",
     "is_attrs_instance",
     "is_attrs_schema",
@@ -205,6 +206,16 @@ def is_msgspec_struct(obj: Any) -> TypeGuard[msgspec.Struct]:
 def is_msgspec_struct_type(obj: Any) -> TypeGuard[type[msgspec.Struct]]:
     """Check if ``obj`` is a ``msgspec.Struct`` subclass rather than an instance."""
     return isinstance(obj, type) and issubclass(obj, msgspec.Struct)
+
+
+def is_async_callable(fn: Any) -> bool:
+    """Return True when ``fn`` (or its ``__call__`` method) is a coroutine function after unwrapping."""
+    unwrapped = inspect.unwrap(fn)
+    if inspect.iscoroutinefunction(unwrapped):
+        return True
+    if not isinstance(unwrapped, type) and callable(unwrapped):
+        return inspect.iscoroutinefunction(inspect.unwrap(cast("Any", type(unwrapped)).__call__))
+    return False
 
 
 def is_coroutine_callable(obj: Any) -> bool:

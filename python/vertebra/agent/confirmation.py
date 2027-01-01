@@ -15,6 +15,7 @@ from msgspec.inspect import is_struct
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
+from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.typing import VertebraError
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, to_json_builtins
@@ -104,13 +105,7 @@ class CacheConfirmationStore:
         self._store: SyncCacheStore = (
             store if store is not None else SyncCacheStore(cache_url, key_prefix=key_prefix, default_ttl=default_ttl)
         )
-        store_prefix = self._store.key_prefix
-        if self._owns_store or store_prefix == key_prefix:
-            self._relative_prefix = ""
-        elif store_prefix and key_prefix.startswith(store_prefix):
-            self._relative_prefix = key_prefix.removeprefix(store_prefix)
-        else:
-            self._relative_prefix = key_prefix
+        self._relative_prefix = resolve_relative_key_prefix(self._store, key_prefix, owns_store=self._owns_store)
 
     def put(self, token: str, record: bytes, ttl_seconds: float) -> None:
         """Store a serialized confirmation ticket record for ``ttl_seconds``."""
@@ -139,7 +134,7 @@ class CacheConfirmationStore:
 
     async def aclose(self) -> None:
         """Close the backing ``SyncCacheStore`` asynchronously when owned by this store."""
-        self.close()
+        await run_sync(self.close)
 
     def _ticket_key(self, token: str) -> str:
         return f"{self._relative_prefix}{token}"
@@ -475,8 +470,8 @@ class SyncConfirmationGate:
             )
         if is_struct(left):
             return all(
-                SyncConfirmationGate.arguments_equal(getattr(left, field.name), getattr(right, field.name))
-                for field in msgspec.structs.fields(left)
+                SyncConfirmationGate.arguments_equal(getattr(left, field_name), getattr(right, field_name))
+                for field_name in type(left).__struct_fields__
             )
         if dataclasses.is_dataclass(left) and not isinstance(left, type):
             return all(

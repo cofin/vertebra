@@ -64,12 +64,12 @@ from vertebra.agent.mcp import (
     mcp_resource,
     mcp_tool,
 )
+from vertebra.agent.mcp._skills_export import _EXPORT_SOURCE_MAX_SKILL_MD_BYTES
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
 from vertebra.agent.mcp.protocol import CLIENT_CAPABILITIES_META, MCP_HTTP_ACCEPT, stateless_request_meta
 from vertebra.agent.mcp.routes import build_well_known_mcp_document
 from vertebra.agent.mcp.sessions import CacheMCPSessionStore
 from vertebra.agent.mcp.skills import (
-    _EXPORT_SOURCE_MAX_SKILL_MD_BYTES,
     SKILL_EXPORT_MAX_ARCHIVE_BYTES,
     SKILL_EXPORT_MAX_DESCRIPTION_LEN,
     SKILL_EXPORT_MAX_FILES,

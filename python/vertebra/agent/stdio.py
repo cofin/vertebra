@@ -1,9 +1,13 @@
 """Unified stdio runner dispatching ACP and MCP frames by inspecting the client's first frame."""
 
+import asyncio
 import contextlib
 import io
+import logging
+import os
 import sys
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections import deque
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Final, Protocol, TextIO, cast
 
 import msgspec
@@ -11,15 +15,99 @@ import msgspec
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.services import AgentServices
 from vertebra.typing import ImproperConfigurationError
-from vertebra.utils.concurrency import run_sync
+from vertebra.utils.concurrency import run_sync, shield_cleanup
 from vertebra.utils.module_loader import ensure_module, import_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 type RequestIdKey = tuple[type[str | int], str | int]
 
 _TRUNCATED: Final[object] = object()
+_logger = logging.getLogger(__name__)
 
-__all__ = ("RequestIdKey", "is_acp_initialize_frame", "is_litestar_mcp_app", "run_agent_stdio")
+DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+)
+
+__all__ = (
+    "DEFAULT_ENV_ALLOWLIST",
+    "RequestIdKey",
+    "build_allowlisted_env",
+    "drain_bounded_stderr",
+    "is_acp_initialize_frame",
+    "is_litestar_mcp_app",
+    "run_agent_stdio",
+    "terminate_subprocess",
+)
+
+
+def build_allowlisted_env(
+    overrides: Mapping[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    inherit_env: bool = False,
+    allowlist: Sequence[str] = DEFAULT_ENV_ALLOWLIST,
+) -> dict[str, str]:
+    """Construct a child process environment from ``base_env``, full env, or ``allowlist``."""
+    if base_env is not None:
+        merged = dict(base_env)
+    elif inherit_env:
+        merged = os.environ.copy()
+    else:
+        merged = {key: value for key in allowlist if (value := os.environ.get(key)) is not None}
+    if overrides is not None:
+        merged.update({str(key): str(value) for key, value in overrides.items()})
+    return merged
+
+
+async def drain_bounded_stderr(
+    stream: asyncio.StreamReader,
+    chunks: deque[bytes],
+    *,
+    max_bytes: int = 65_536,
+    read_size: int = 4096,
+    log: logging.Logger | None = None,
+    label: str = "Subprocess",
+) -> None:
+    """Drain ``stream`` into ``chunks``, retaining at most the trailing ``max_bytes``."""
+    total_bytes = sum(len(chunk) for chunk in chunks)
+    try:
+        while True:
+            chunk = await stream.read(read_size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_bytes += len(chunk)
+            while total_bytes > max_bytes and chunks:
+                dropped = chunks.popleft()
+                total_bytes -= len(dropped)
+    except OSError:
+        (log or _logger).debug("%s stderr stream closed with OSError", label, exc_info=True)
+
+
+async def terminate_subprocess(proc: asyncio.subprocess.Process, *, timeout_s: float) -> None:
+    """Close stdin and terminate ``proc`` via SIGTERM with SIGKILL escalation after ``timeout_s``."""
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError, RuntimeError):
+            proc.stdin.close()
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await shield_cleanup(proc.wait(), timeout=timeout_s)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(OSError, ProcessLookupError):
+                await shield_cleanup(proc.wait())
 
 
 def is_acp_initialize_frame(frame: bytes) -> bool:

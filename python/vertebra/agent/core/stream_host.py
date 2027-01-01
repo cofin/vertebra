@@ -13,8 +13,26 @@ __all__ = (
     "decode_asgi_headers",
     "handle_asgi_lifespan",
     "read_asgi_body",
+    "scope_raw_path",
     "send_asgi_sse_stream",
 )
+
+
+def scope_raw_path(scope: Mapping[str, Any]) -> str | None:
+    """Extract a non-empty ASCII wire path from an ASGI/native scope, falling back to ``path``."""
+    raw = scope.get("raw_path")
+    decoded: str | None = None
+    if isinstance(raw, bytes):
+        try:
+            decoded = raw.decode("ascii")
+        except UnicodeDecodeError:
+            decoded = None
+    elif isinstance(raw, str):
+        decoded = raw
+    if decoded:
+        return decoded
+    path = scope.get("path")
+    return path if isinstance(path, str) and path else None
 
 
 def decode_asgi_headers(raw_headers: Any) -> list[tuple[str, str]]:

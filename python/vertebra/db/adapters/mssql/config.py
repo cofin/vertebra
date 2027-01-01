@@ -1,8 +1,10 @@
 """SQL Server (TDS 7.4) configuration."""
 
+import functools
 import hashlib
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
-from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import msgspec
 
@@ -18,7 +20,14 @@ from vertebra.db.cloud._common import (
     validate_connector_retry_config,
 )
 from vertebra.db.cloud.gcp import CloudSQLConfig
-from vertebra.db.driver._common import BaseDatabaseConfig, build_dialer_driver
+from vertebra.db.driver._common import (
+    BaseDatabaseConfig,
+    build_dialer_driver,
+    redact_dsn,
+    reject_nul_bytes,
+    validate_pem_bytes,
+    validate_port,
+)
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -49,11 +58,51 @@ def _validate_instance_name(raw: object) -> str:
     return trimmed
 
 
-def _validate_port(port: object) -> None:
-    """Validate an explicit TCP port as a non-boolean integer in `1..=65535`."""
-    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
-        msg = f"MSSQLConfig.port must be in 1..=65535 (got {port})"
+def _parse_bool_flag(raw: str) -> bool:
+    """Parse a truthy URL query flag matching `1`, `true`, or `yes`."""
+    return raw.lower() in {"1", "true", "yes"}
+
+
+def _parse_readonly_intent(raw: str) -> bool:
+    """Parse a SQL Server `ApplicationIntent` query value for read-only routing."""
+    return raw.lower() in {"readonly", "read_only"}
+
+
+def _first_query_param(query_params: Mapping[str, str], keys: tuple[str, ...]) -> str | None:
+    """Return the first present value in `query_params` matching `keys` in priority order."""
+    for key in keys:
+        if key in query_params:
+            return query_params[key]
+    return None
+
+
+def _resolve_url_instance(authority_instance: str | None, query_params: Mapping[str, str]) -> str | None:
+    """Resolve and cross-validate named instance values from URL authority and query parameters."""
+    raw_query_instance_name = query_params.get("instance_name")
+    raw_query_instance = query_params.get("instance")
+    if raw_query_instance_name is not None and raw_query_instance is not None:
+        v1 = _validate_instance_name(raw_query_instance_name)
+        v2 = _validate_instance_name(raw_query_instance)
+        if v1.lower() != v2.lower():
+            msg = f"Conflicting MSSQL instance query parameters: {v1!r} and {v2!r}"
+            raise ImproperConfigurationError(msg)
+        query_instance: str | None = v1
+    elif raw_query_instance_name is not None:
+        query_instance = _validate_instance_name(raw_query_instance_name)
+    elif raw_query_instance is not None:
+        query_instance = _validate_instance_name(raw_query_instance)
+    else:
+        query_instance = None
+
+    if query_instance is None:
+        return authority_instance
+    if authority_instance is not None and authority_instance.lower() != query_instance.lower():
+        msg = (
+            f"Conflicting MSSQL instance names in URL: authority specifies {authority_instance!r} "
+            f"and query specifies {query_instance!r}"
+        )
         raise ImproperConfigurationError(msg)
+    return authority_instance if authority_instance is not None else query_instance
 
 
 def _split_host_instance(raw_host: str) -> tuple[str, str | None]:
@@ -196,9 +245,8 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             ("application_name", self.application_name),
             ("server_name", self.server_name),
         ):
-            if value is not None and "\x00" in value:
-                msg = f"MSSQLConfig.{field_name} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
+            if value is not None:
+                reject_nul_bytes(value, f"MSSQLConfig.{field_name}")
         host_part, host_instance = _split_host_instance(self.host)
         if host_instance is not None:
             msgspec.structs.force_setattr(self, "host", host_part)
@@ -222,7 +270,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             if self.instance_name is None:
                 msgspec.structs.force_setattr(self, "port", _DEFAULT_MSSQL_PORT)
         else:
-            _validate_port(self.port)
+            validate_port(self.port, label="MSSQLConfig.port")
         if self.encryption.strip().lower() not in _VALID_ENCRYPTION_MODES:
             msg = f"Unsupported MSSQLConfig.encryption mode: {self.encryption!r}"
             raise ImproperConfigurationError(msg)
@@ -231,17 +279,15 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         normalized_ca = self._normalize_pem_bytes(self.ca_pem, "ca_pem")
         if normalized_ca is not None and (type(self.ca_pem) is not bytes or normalized_ca != self.ca_pem):
             msgspec.structs.force_setattr(self, "ca_pem", normalized_ca)
-        self._validate_pem_bytes(self.client_cert_pem, "client_cert_pem")
-        self._validate_pem_bytes(self.client_key_pem, "client_key_pem")
+        validate_pem_bytes(self.client_cert_pem, "client_cert_pem", config_name="MSSQLConfig")
+        validate_pem_bytes(self.client_key_pem, "client_key_pem", config_name="MSSQLConfig")
         validate_connector_retry_config(
             self.connector_retry_count,
             self.connector_retry_delay,
             self.connector_retry_max_delay,
         )
         if self.aad_token is not None:
-            if "\x00" in self.aad_token:
-                msg = "MSSQLConfig.aad_token must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
+            reject_nul_bytes(self.aad_token, "MSSQLConfig.aad_token")
             trimmed_token = self.aad_token.strip()
             if not trimmed_token:
                 msg = "MSSQLConfig.aad_token must not be empty or whitespace"
@@ -300,33 +346,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         if parsed_host:
             kwargs["host"] = parsed_host
         kwargs["port"] = explicit_port
-
-        query_instance: str | None = None
-        raw_query_instance_name = query_params.get("instance_name")
-        raw_query_instance = query_params.get("instance")
-        if raw_query_instance_name is not None and raw_query_instance is not None:
-            v1 = _validate_instance_name(raw_query_instance_name)
-            v2 = _validate_instance_name(raw_query_instance)
-            if v1.lower() != v2.lower():
-                msg = f"Conflicting MSSQL instance query parameters: {v1!r} and {v2!r}"
-                raise ImproperConfigurationError(msg)
-            query_instance = v1
-        elif raw_query_instance_name is not None:
-            query_instance = _validate_instance_name(raw_query_instance_name)
-        elif raw_query_instance is not None:
-            query_instance = _validate_instance_name(raw_query_instance)
-
-        resolved_instance: str | None = authority_instance
-        if query_instance is not None:
-            if resolved_instance is not None and resolved_instance.lower() != query_instance.lower():
-                msg = (
-                    f"Conflicting MSSQL instance names in URL: authority specifies {resolved_instance!r} "
-                    f"and query specifies {query_instance!r}"
-                )
-                raise ImproperConfigurationError(msg)
-            if resolved_instance is None:
-                resolved_instance = query_instance
-        kwargs["instance_name"] = resolved_instance
+        kwargs["instance_name"] = _resolve_url_instance(authority_instance, query_params)
         db_name = parsed.path.lstrip("/") if parsed.path else ""
         if db_name:
             kwargs["database"] = db_name
@@ -334,56 +354,10 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             kwargs["user"] = parsed.username
         if parsed.password is not None:
             kwargs["password"] = parsed.password
-        if "application_name" in query_params:
-            kwargs["application_name"] = query_params["application_name"]
-        elif "appname" in query_params:
-            kwargs["application_name"] = query_params["appname"]
-        if "encryption" in query_params:
-            kwargs["encryption"] = query_params["encryption"]
-        elif "encrypt" in query_params:
-            kwargs["encryption"] = query_params["encrypt"]
-        if "trust_server_certificate" in query_params:
-            raw_trust = query_params["trust_server_certificate"].lower()
-            kwargs["trust_server_certificate"] = raw_trust in {"1", "true", "yes"}
-        elif "TrustServerCertificate" in query_params:
-            raw_trust = query_params["TrustServerCertificate"].lower()
-            kwargs["trust_server_certificate"] = raw_trust in {"1", "true", "yes"}
-        if "tls_profile" in query_params:
-            kwargs["tls_profile"] = query_params["tls_profile"]
-        if "ca_pem" in query_params:
-            kwargs["ca_pem"] = query_params["ca_pem"]
-        if "aad_token" in query_params:
-            kwargs["aad_token"] = query_params["aad_token"]
-        if "application_intent" in query_params:
-            raw_intent = query_params["application_intent"].lower()
-            kwargs["read_only_intent"] = raw_intent in {"readonly", "read_only"}
-        elif "ApplicationIntent" in query_params:
-            raw_intent = query_params["ApplicationIntent"].lower()
-            kwargs["read_only_intent"] = raw_intent in {"readonly", "read_only"}
-        if "connect_timeout_ms" in query_params:
-            kwargs["connect_timeout_ms"] = int(query_params["connect_timeout_ms"])
-        if "query_timeout_ms" in query_params:
-            kwargs["query_timeout_ms"] = int(query_params["query_timeout_ms"])
-        if "cloud_sql_instance" in query_params:
-            kwargs["cloud_sql_instance"] = query_params["cloud_sql_instance"]
-        elif "cloudsql_instance" in query_params:
-            kwargs["cloud_sql_instance"] = query_params["cloudsql_instance"]
-        if "cloudsql_ip_type" in query_params:
-            kwargs["cloudsql_ip_type"] = query_params["cloudsql_ip_type"]
-        if "cloudsql_auth_type" in query_params:
-            kwargs["cloudsql_auth_type"] = query_params["cloudsql_auth_type"]
-        if "cloudsql_proxy_addr" in query_params:
-            kwargs["cloudsql_proxy_addr"] = query_params["cloudsql_proxy_addr"]
-        if "connector_retry_count" in query_params:
-            kwargs["connector_retry_count"] = parse_connector_retry_count(query_params["connector_retry_count"])
-        if "connector_retry_delay" in query_params:
-            kwargs["connector_retry_delay"] = parse_connector_retry_delay(
-                query_params["connector_retry_delay"], field_name="connector_retry_delay"
-            )
-        if "connector_retry_max_delay" in query_params:
-            kwargs["connector_retry_max_delay"] = parse_connector_retry_delay(
-                query_params["connector_retry_max_delay"], field_name="connector_retry_max_delay"
-            )
+        for target_field, aliases, parser in _URL_QUERY_MAPPINGS:
+            raw_val = _first_query_param(query_params, aliases)
+            if raw_val is not None:
+                kwargs[target_field] = parser(raw_val) if parser is not None else raw_val
         url_provider_kwargs, url_auth_modes = cls._extract_url_entra_params(query_params)
         clean_overrides = dict(overrides)
         synthesized_provider = cls._resolve_entra_token_provider(
@@ -463,22 +437,7 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
     @staticmethod
     def _redact_dsn(dsn: str) -> str:
         """Return `dsn` with any embedded URI password or secret query parameter replaced by `[REDACTED]`."""
-        parsed = urlparse(dsn)
-        redacted_query = parsed.query
-        if parsed.query:
-            pairs = parse_qsl(parsed.query, keep_blank_values=True)
-            if any(k.lower() in _REDACTED_QUERY_KEYS for k, _ in pairs):
-                redacted_pairs = [(k, "[REDACTED]" if k.lower() in _REDACTED_QUERY_KEYS else v) for k, v in pairs]
-                redacted_query = urlencode(redacted_pairs)
-        if parsed.password is None:
-            if redacted_query == parsed.query:
-                return dsn
-            return urlunparse(parsed._replace(query=redacted_query))
-        host_part = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
-        if parsed.port is not None:
-            host_part = f"{host_part}:{parsed.port}"
-        user_part = f"{parsed.username}:[REDACTED]@" if parsed.username is not None else ":[REDACTED]@"
-        return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}", query=redacted_query))
+        return redact_dsn(dsn, redacted_query_keys=_REDACTED_QUERY_KEYS)
 
     def _validate_tls_profile_encryption(self) -> None:
         """Reject the strict TLS profile unless verified TLS is established before the TDS handshake.
@@ -558,15 +517,6 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
         return pem_bytes
 
     @staticmethod
-    def _validate_pem_bytes(pem: object, field_name: str) -> None:
-        """Validate that optional PEM bytes contain PEM header and footer markers."""
-        if pem is None:
-            return
-        if not isinstance(pem, (bytes, bytearray, memoryview)) or b"-----BEGIN " not in pem or b"-----END " not in pem:
-            msg = f"Invalid PEM bundle in MSSQLConfig.{field_name}: missing PEM header/footer"
-            raise ImproperConfigurationError(msg)
-
-    @staticmethod
     def _extract_url_entra_params(query_params: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         """Extract Entra provider arguments and `fedauth`/`authentication` modes from URL query params."""
         provider_kwargs: dict[str, Any] = {}
@@ -574,14 +524,12 @@ class MSSQLConfig(BaseDatabaseConfig, frozen=True):
             if key in query_params:
                 provider_kwargs[key] = query_params[key]
         auth_modes: dict[str, Any] = {}
-        if "fedauth" in query_params:
-            auth_modes["fedauth"] = query_params["fedauth"]
-        elif "FedAuth" in query_params:
-            auth_modes["fedauth"] = query_params["FedAuth"]
-        if "authentication" in query_params:
-            auth_modes["authentication"] = query_params["authentication"]
-        elif "Authentication" in query_params:
-            auth_modes["authentication"] = query_params["Authentication"]
+        fedauth = _first_query_param(query_params, ("fedauth", "FedAuth"))
+        if fedauth is not None:
+            auth_modes["fedauth"] = fedauth
+        authentication = _first_query_param(query_params, ("authentication", "Authentication"))
+        if authentication is not None:
+            auth_modes["authentication"] = authentication
         return provider_kwargs, auth_modes
 
     @staticmethod
@@ -778,4 +726,30 @@ _REDACTED_QUERY_KEYS: Final[frozenset[str]] = frozenset(
         "client_secret",
         "password",
     }
+)
+_URL_QUERY_MAPPINGS: Final[tuple[tuple[str, tuple[str, ...], "Callable[[str], Any] | None"], ...]] = (
+    ("application_name", ("application_name", "appname"), None),
+    ("encryption", ("encryption", "encrypt"), None),
+    ("trust_server_certificate", ("trust_server_certificate", "TrustServerCertificate"), _parse_bool_flag),
+    ("tls_profile", ("tls_profile",), None),
+    ("ca_pem", ("ca_pem",), None),
+    ("aad_token", ("aad_token",), None),
+    ("read_only_intent", ("application_intent", "ApplicationIntent"), _parse_readonly_intent),
+    ("connect_timeout_ms", ("connect_timeout_ms",), int),
+    ("query_timeout_ms", ("query_timeout_ms",), int),
+    ("cloud_sql_instance", ("cloud_sql_instance", "cloudsql_instance"), None),
+    ("cloudsql_ip_type", ("cloudsql_ip_type",), None),
+    ("cloudsql_auth_type", ("cloudsql_auth_type",), None),
+    ("cloudsql_proxy_addr", ("cloudsql_proxy_addr",), None),
+    ("connector_retry_count", ("connector_retry_count",), parse_connector_retry_count),
+    (
+        "connector_retry_delay",
+        ("connector_retry_delay",),
+        functools.partial(parse_connector_retry_delay, field_name="connector_retry_delay"),
+    ),
+    (
+        "connector_retry_max_delay",
+        ("connector_retry_max_delay",),
+        functools.partial(parse_connector_retry_delay, field_name="connector_retry_max_delay"),
+    ),
 )

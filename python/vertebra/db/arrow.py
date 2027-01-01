@@ -22,6 +22,7 @@ __all__ = (
     "ArrowCursor",
     "ArrowStreamView",
     "is_arrow_bulk_input",
+    "is_shm_arrow_buffer",
     "prepare_arrow_bulk_payload",
     "read_arrow_shm",
     "validate_arrow_load_target",
@@ -29,6 +30,11 @@ __all__ = (
 )
 
 ARROW_SHM_THRESHOLD_ROWS: Final[int] = 256
+
+
+def is_shm_arrow_buffer(obj: Any) -> bool:
+    """Return True when ``obj`` exposes the native SHM Arrow cursor buffer attributes."""
+    return hasattr(obj, "shm_name") and hasattr(obj, "byte_len") and hasattr(obj, "buffer_view")
 
 
 class ArrowCursor:
@@ -67,12 +73,7 @@ class ArrowCursor:
         shm_anchor: Any = None,
         row_count: int | None = None,
     ) -> None:
-        if (
-            shm_cursor is None
-            and hasattr(buffer, "shm_name")
-            and hasattr(buffer, "byte_len")
-            and hasattr(buffer, "buffer_view")
-        ):
+        if shm_cursor is None and is_shm_arrow_buffer(buffer):
             shm_cursor = buffer
             used_shm = True
         row_list = list(rows)
@@ -86,10 +87,11 @@ class ArrowCursor:
             if row_list and row_count != len(row_list):
                 msg = f"row_count={row_count} conflicts with len(rows)={len(row_list)}"
                 raise ValueError(msg)
-            if shm_cursor is not None and hasattr(shm_cursor, "row_count"):
-                native_rc = shm_cursor.row_count
+            if shm_cursor is not None:
+                native_rc = getattr(shm_cursor, "row_count", None)
                 if (
-                    not isinstance(native_rc, bool)
+                    native_rc is not None
+                    and not isinstance(native_rc, bool)
                     and isinstance(native_rc, int)
                     and native_rc > 0
                     and row_count != native_rc
@@ -115,10 +117,12 @@ class ArrowCursor:
         self._check_not_released()
         if self._columns:
             return list(self._columns)
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "columns"):
-            cols = list(self._shm_cursor.columns)
-            self._columns = tuple(cols)
-            return cols
+        if self._shm_cursor is not None:
+            raw_cols = getattr(self._shm_cursor, "columns", None)
+            if raw_cols is not None:
+                cols = list(raw_cols)
+                self._columns = tuple(cols)
+                return cols
         if self._rows:
             return [f"col_{i}" for i in range(len(self._rows[0]))]
         pa = import_optional("pyarrow")
@@ -158,15 +162,19 @@ class ArrowCursor:
     @property
     def shm_name(self) -> str:
         """Return the POSIX shared-memory segment name when backed by a native `VTBARROW` cursor."""
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "shm_name"):
-            return str(self._shm_cursor.shm_name)
+        if self._shm_cursor is not None:
+            raw_name = getattr(self._shm_cursor, "shm_name", None)
+            if raw_name is not None:
+                return str(raw_name)
         return ""
 
     @property
     def byte_len(self) -> int:
         """Return the byte length of the serialized Arrow IPC payload."""
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "byte_len"):
-            return int(self._shm_cursor.byte_len)
+        if self._shm_cursor is not None:
+            raw_len = getattr(self._shm_cursor, "byte_len", None)
+            if raw_len is not None:
+                return int(raw_len)
         return len(self.buffer_view())
 
     @property
@@ -184,17 +192,22 @@ class ArrowCursor:
             return len(self._rows)
         if self._row_count is not None:
             return self._row_count
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "row_count"):
-            native_rc = self._shm_cursor.row_count
+        if self._shm_cursor is not None:
+            native_rc = getattr(self._shm_cursor, "row_count", None)
             if not isinstance(native_rc, bool) and isinstance(native_rc, int) and native_rc >= 0:
+                self._row_count = native_rc
                 return native_rc
         ipc_table = self._ipc_table()
         if ipc_table is not None:
-            return int(ipc_table.num_rows)
+            num_rows = int(ipc_table.num_rows)
+            self._row_count = num_rows
+            return num_rows
         if import_optional("pyarrow") is None:
             native_cur = self._try_native_ipc_cursor()
             if native_cur is not None:
-                return int(native_cur.row_count)
+                num_rows = int(native_cur.row_count)
+                self._row_count = num_rows
+                return num_rows
         return 0
 
     def __buffer__(self, flags: int, /) -> memoryview:
@@ -204,8 +217,10 @@ class ArrowCursor:
     def __arrow_c_schema__(self) -> Any:
         """Export the Arrow C Schema PyCapsule (`arrow_schema`) without decoding record batches."""
         self._check_not_released()
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_schema__"):
-            return self._shm_cursor.__arrow_c_schema__()
+        if self._shm_cursor is not None:
+            c_schema_fn = getattr(self._shm_cursor, "__arrow_c_schema__", None)
+            if callable(c_schema_fn):
+                return c_schema_fn()
         pa = import_optional("pyarrow")
         if pa is not None:
             ipc_cache = self._ipc_table_cache
@@ -220,8 +235,11 @@ class ArrowCursor:
                     raise DataError(msg) from exc
                 return schema.__arrow_c_schema__()
             tbl = self.to_arrow_table()
-            if tbl is not self and hasattr(tbl, "schema") and hasattr(tbl.schema, "__arrow_c_schema__"):
-                return tbl.schema.__arrow_c_schema__()
+            if tbl is not self:
+                tbl_schema = getattr(tbl, "schema", None)
+                c_schema_fn = getattr(tbl_schema, "__arrow_c_schema__", None)
+                if callable(c_schema_fn):
+                    return c_schema_fn()
         else:
             view = self._validated_buffer_view()
             if len(view) > 0:
@@ -231,13 +249,17 @@ class ArrowCursor:
     def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
         """Export the Arrow C Stream PyCapsule (`arrow_array_stream`) for zero-copy consumers."""
         self._check_not_released()
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "__arrow_c_stream__"):
-            return self._shm_cursor.__arrow_c_stream__(requested_schema=requested_schema)
+        if self._shm_cursor is not None:
+            c_stream_fn = getattr(self._shm_cursor, "__arrow_c_stream__", None)
+            if callable(c_stream_fn):
+                return c_stream_fn(requested_schema=requested_schema)
         pa = import_optional("pyarrow")
         if pa is not None:
             ipc_cache = self._ipc_table_cache
-            if ipc_cache is not None and hasattr(ipc_cache, "__arrow_c_stream__"):
-                return ipc_cache.__arrow_c_stream__(requested_schema=requested_schema)
+            if ipc_cache is not None:
+                c_stream_fn = getattr(ipc_cache, "__arrow_c_stream__", None)
+                if callable(c_stream_fn):
+                    return c_stream_fn(requested_schema=requested_schema)
             view = self._validated_buffer_view()
             if len(view) > 0:
                 try:
@@ -247,8 +269,10 @@ class ArrowCursor:
                     raise DataError(msg) from exc
                 return reader.__arrow_c_stream__(requested_schema=requested_schema)
             tbl = self.to_arrow_table()
-            if tbl is not self and hasattr(tbl, "__arrow_c_stream__"):
-                return tbl.__arrow_c_stream__(requested_schema=requested_schema)
+            if tbl is not self:
+                c_stream_fn = getattr(tbl, "__arrow_c_stream__", None)
+                if callable(c_stream_fn):
+                    return c_stream_fn(requested_schema=requested_schema)
         else:
             view = self._validated_buffer_view()
             if len(view) > 0:
@@ -269,9 +293,11 @@ class ArrowCursor:
             msg = "ArrowCursor has been released"
             raise BufferError(msg)
         shm_cursor = self._shm_cursor
-        if shm_cursor is not None and hasattr(shm_cursor, "buffer_view"):
-            view: memoryview = shm_cursor.buffer_view()
-            return view
+        if shm_cursor is not None:
+            buffer_view_fn: Callable[[], Any] | None = getattr(shm_cursor, "buffer_view", None)
+            if callable(buffer_view_fn):
+                view: memoryview = buffer_view_fn()
+                return view
         buf = self._buffer
         if buf is None:
             msg = "ArrowCursor has been released"
@@ -309,8 +335,9 @@ class ArrowCursor:
         self._check_not_released()
         if self._shm_cursor is not None:
             pl = ensure_module("polars", package="polars")
-            if hasattr(self._shm_cursor, "to_polars"):
-                return self._shm_cursor.to_polars()
+            to_polars_fn = getattr(self._shm_cursor, "to_polars", None)
+            if callable(to_polars_fn):
+                return to_polars_fn()
             return self._unnest_polars_arrow_result(pl, pl.from_arrow(self))
         view = self._validated_buffer_view()
         if len(view) > 0:
@@ -329,14 +356,17 @@ class ArrowCursor:
         if self._shm_cursor is not None:
             if pa is not None:
                 tbl = self.to_arrow_table()
-                if hasattr(tbl, "to_pylist"):
-                    res: list[dict[str, Any]] = tbl.to_pylist()
+                to_pylist_fn: Callable[[], Any] | None = getattr(tbl, "to_pylist", None)
+                if callable(to_pylist_fn):
+                    res: list[dict[str, Any]] = to_pylist_fn()
                     if res or not self._rows:
                         return res
-            elif hasattr(self._shm_cursor, "to_pylist"):
-                native_res: list[dict[str, Any]] = self._shm_cursor.to_pylist()
-                if native_res or not self._rows:
-                    return native_res
+            else:
+                native_to_pylist_fn: Callable[[], Any] | None = getattr(self._shm_cursor, "to_pylist", None)
+                if callable(native_to_pylist_fn):
+                    native_res: list[dict[str, Any]] = native_to_pylist_fn()
+                    if native_res or not self._rows:
+                        return native_res
         else:
             view = self._validated_buffer_view()
             if len(view) > 0:
@@ -422,9 +452,11 @@ class ArrowCursor:
         if native_ipc is not None:
             with contextlib.suppress(Exception):
                 released = bool(native_ipc.release()) or released
-        if shm_cursor is not None and hasattr(shm_cursor, "release"):
-            with contextlib.suppress(Exception):
-                released = bool(shm_cursor.release()) or released
+        if shm_cursor is not None:
+            release_fn = getattr(shm_cursor, "release", None)
+            if callable(release_fn):
+                with contextlib.suppress(Exception):
+                    released = bool(release_fn()) or released
         if mmap_obj is not None:
             mmap_obj.close()
             released = True
@@ -652,9 +684,11 @@ class ArrowCursor:
         pa = import_optional("pyarrow")
         if pa is None:
             return None
-        if self._shm_cursor is not None and hasattr(self._shm_cursor, "to_arrow_table"):
-            with contextlib.suppress(pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError):
-                return self._shm_cursor.to_arrow_table()
+        if self._shm_cursor is not None:
+            to_table_fn = getattr(self._shm_cursor, "to_arrow_table", None)
+            if callable(to_table_fn):
+                with contextlib.suppress(pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError):
+                    return to_table_fn()
         with contextlib.suppress(pa.ArrowException, TypeError, ValueError, OSError, RuntimeError, BufferError):
             view = self.buffer_view()
             if len(view) == 0:
@@ -734,7 +768,7 @@ def read_arrow_shm(region: Any, length: int | None = None) -> ArrowCursor:
     """
     if isinstance(region, ArrowCursor):
         return region
-    if hasattr(region, "shm_name") and hasattr(region, "byte_len") and hasattr(region, "buffer_view"):
+    if is_shm_arrow_buffer(region):
         return ArrowCursor(region, used_shm=True, shm_cursor=region)
     try:
         raw_view = memoryview(region).cast("B")

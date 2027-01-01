@@ -6,7 +6,7 @@ import hashlib
 import logging
 import secrets
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable
 from threading import Lock, RLock
 from typing import TYPE_CHECKING
@@ -15,6 +15,7 @@ import msgspec
 
 from vertebra.agent.a2a.models import A2ATaskUpdate, PushNotificationConfig
 from vertebra.agent.a2a.tasks import TASK_NOT_FOUND, task_not_found
+from vertebra.agent.core.cache import BoundedTTLCache
 from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCError, JSONRPCException
 from vertebra.agent.core.validation import (
     METADATA_HOSTNAMES,
@@ -107,8 +108,11 @@ class PushNotificationDispatcher:
         self._accepting = True
         self._dropped = 0
         self._last_drop_warning = 0.0
-        self._target_lock = Lock()
-        self._targets: OrderedDict[tuple[str, bool], tuple[float, _WebhookTarget | ValueError]] = OrderedDict()
+        self._targets: BoundedTTLCache[tuple[str, bool], _WebhookTarget | ValueError] = BoundedTTLCache(
+            max_size=_TARGET_CACHE_SIZE,
+            ttl_seconds=None,
+            clock=clock,
+        )
 
     @property
     def dropped(self) -> int:
@@ -384,15 +388,9 @@ class PushNotificationDispatcher:
             ValueError: If the URL was rejected within the failure window.
         """
         key = (url, self.allow_insecure_webhooks)
-        with self._target_lock:
-            entry = self._targets.get(key)
-            if entry is None:
-                return None
-            if entry[0] <= self._clock():
-                del self._targets[key]
-                return None
-            self._targets.move_to_end(key)
-        value = entry[1]
+        value = self._targets.get(key)
+        if value is None:
+            return None
         if isinstance(value, ValueError):
             raise ValueError(str(value))
         return value
@@ -400,11 +398,7 @@ class PushNotificationDispatcher:
     def _remember_target(self, key: tuple[str, bool], lifetime: float, value: "_WebhookTarget | ValueError") -> None:
         if lifetime <= 0:
             return
-        with self._target_lock:
-            self._targets[key] = (self._clock() + lifetime, value)
-            self._targets.move_to_end(key)
-            if len(self._targets) > _TARGET_CACHE_SIZE:
-                self._targets.popitem(last=False)
+        self._targets.set(key, value, ttl_seconds=lifetime)
 
     def _named_key(self, task_id: str, owner_id: str) -> str:
         digest = hashlib.sha256(encode_json_bytes([owner_id, task_id])).hexdigest()

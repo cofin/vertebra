@@ -16,7 +16,8 @@ from urllib.parse import urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import AsyncHttpClient, Request
-from vertebra.agent.core.stream_host import read_asgi_body
+from vertebra.agent.core.stream_host import handle_asgi_lifespan, read_asgi_body
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.auth import MCPAuthError, OAuthServerMetadata
 from vertebra.agent.mcp.models import MCPHttpResponse
 from vertebra.agent.mcp.oauth_proxy.models import (
@@ -44,7 +45,6 @@ from vertebra.agent.mcp.oauth_proxy.models import (
     extract_upstream_subject,
     format_basic_auth,
     generate_pkce_verifier,
-    handle_asgi_lifespan,
     json_error,
     load_pyjwt,
     looks_like_cimd_id,
@@ -100,6 +100,7 @@ class OAuthProxy:
         "_dns_resolver",
         "_dynamic_clients",
         "_lock",
+        "_max_body_bytes",
         "_metadata_path",
         "_native_public_client",
         "_owns_cache_store",
@@ -123,8 +124,10 @@ class OAuthProxy:
         preregistered_clients: Sequence[RegisteredOAuthClient] = (),
         cache_store: SyncCacheStore | AsyncCacheStore | None = None,
         cache_key_prefix: str = "vtb:oauth:",
+        max_body_bytes: int = 1_048_576,
     ) -> None:
         self._config = config
+        self._max_body_bytes = require_positive_int(max_body_bytes, "max_body_bytes")
         self._owns_client = client is None
         self._client, self._uses_native_client = build_requester(
             client,
@@ -540,14 +543,26 @@ class OAuthProxy:
     ) -> None:
         """Serve OAuth 2.1 proxy endpoints as a standalone ASGI 3.0 application."""
         if scope.get("type") == "lifespan":
-            await handle_asgi_lifespan(receive, send)
+            await handle_asgi_lifespan(receive, send, log=_logger, label="OAuthProxy")
             return
         method = str(scope.get("method", "GET")).upper()
         path = str(scope.get("path", "/"))
         raw_query = scope.get("query_string", b"")
         query_string = raw_query.decode("latin-1") if isinstance(raw_query, (bytes, bytearray)) else str(raw_query)
         headers = decode_asgi_headers(scope.get("headers", ()))
-        body = await read_asgi_body(receive)
+        raw_content_length = headers.get("content-length")
+        if raw_content_length is not None:
+            try:
+                declared_length = int(raw_content_length.strip())
+            except ValueError:
+                declared_length = -1
+            if declared_length > self._max_body_bytes:
+                await send_asgi_response(send, json_error(413, "invalid_request", "Payload Too Large"))
+                return
+        body = await read_asgi_body(receive, max_bytes=self._max_body_bytes, stop_on_disconnect=True)
+        if body is None:
+            await send_asgi_response(send, json_error(413, "invalid_request", "Payload Too Large"))
+            return
         response = await self.handle_request(method, path, query_string=query_string, headers=headers, body=body)
         await send_asgi_response(send, response)
 

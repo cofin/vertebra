@@ -661,6 +661,21 @@ async def test_memory_acp_session_index_enforces_per_owner_capacity() -> None:
     assert bob_ids == ["b4", "b3"]
 
 
+async def test_memory_acp_session_index_evicts_oldest_owner_at_global_limit() -> None:
+    """MemoryACPSessionIndex evicts globally oldest entries across owners and drops empty owner buckets."""
+    index = MemoryACPSessionIndex(max_sessions=4, max_total_sessions=2)
+    await index.put(ACPSessionMetadata(session_id="s1", owner="owner-1", cwd="/1", updated_at="2026-01-01T00:00:01Z"))
+    await index.put(ACPSessionMetadata(session_id="s2", owner="owner-2", cwd="/2", updated_at="2026-01-01T00:00:02Z"))
+    await index.put(ACPSessionMetadata(session_id="s1", owner="owner-1", cwd="/1", updated_at="2026-01-01T00:00:03Z"))
+    await index.put(ACPSessionMetadata(session_id="s3", owner="owner-3", cwd="/3", updated_at="2026-01-01T00:00:04Z"))
+
+    assert await index.get("owner-2", "s2") is None
+    assert "owner-2" not in index._entries_by_owner
+    assert await index.get("owner-1", "s1") is not None
+    assert await index.get("owner-3", "s3") is not None
+    assert len(index._global_order) == 2
+
+
 async def test_kv_acp_session_index_prunes_expired_ids_on_list_and_o1_put() -> None:
     """KVACPSessionIndex.put runs in O(1) without entry scans and list_sessions lazily prunes expired IDs."""
 

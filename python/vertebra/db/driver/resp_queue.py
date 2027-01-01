@@ -18,16 +18,26 @@ from vertebra.db.driver.capabilities import (
     SyncQueuePayloadCapable,
     SyncQueueStore,
 )
+from vertebra.db.driver.sql_queue import (
+    build_renewal_result,
+    compute_next_due_delay,
+    normalize_job_ids,
+    parse_headers,
+    parse_metadata,
+)
 from vertebra.utils.serializers import decode_json, encode_json
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
 __all__ = (
     "AsyncRESPQueueStore",
     "RESPQueueStoreBase",
     "SyncRESPQueueStore",
 )
+
+_LIST_CHUNK_SIZE: Final[int] = 500
+_REAP_CHUNK_SIZE: Final[int] = 500
 
 _STORE_ENQUEUE_LUA: Final[str] = """
 local jobs_key = KEYS[1]
@@ -47,14 +57,17 @@ local expires_at_ms = ARGV[7]
 local idem_key = ARGV[8]
 local seq = redis.call('INCR', seq_key)
 local data = cjson.decode(record_json)
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
 data.seq = seq
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 redis.call('ZADD', order_key, seq, job_id)
 if scheduled_at_ms ~= '' and tonumber(scheduled_at_ms) > now_ms then
     redis.call('ZADD', scheduled_key, tonumber(scheduled_at_ms), job_id)
+    redis.call('HINCRBY', stats_key, 'q:' .. queue .. ':scheduled', 1)
 else
     local score = (-priority * 1000000) + seq
     redis.call('ZADD', ready_key, score, job_id)
+    redis.call('HINCRBY', stats_key, 'q:' .. queue .. ':ready', 1)
 end
 if expires_at_ms ~= '' then
     redis.call('ZADD', expires_key, tonumber(expires_at_ms), job_id)
@@ -74,6 +87,7 @@ local limit = tonumber(ARGV[1])
 local worker_id = ARGV[2]
 local lease_until_ms = tonumber(ARGV[3])
 local now_ms = tonumber(ARGV[4])
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
 local claimed = {}
 for i = 4, #KEYS do
     local remaining = limit - #claimed
@@ -97,6 +111,11 @@ for i = 4, #KEYS do
                 redis.call('HSET', jobs_key, job_id, updated)
                 redis.call('ZREM', expires_key, job_id)
                 redis.call('ZADD', claimed_key, lease_until_ms, job_id)
+                local qprefix = 'q:' .. data.queue .. ':'
+                if redis.call('HINCRBY', stats_key, qprefix .. 'ready', -1) <= 0 then
+                    redis.call('HDEL', stats_key, qprefix .. 'ready')
+                end
+                redis.call('HINCRBY', stats_key, qprefix .. 'claimed', 1)
                 table.insert(claimed, updated)
             end
         end
@@ -138,6 +157,12 @@ redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 redis.call('ZREM', claimed_key, job_id)
 redis.call('ZREM', expires_key, job_id)
 redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+if redis.call('HINCRBY', stats_key, qprefix .. 'claimed', -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. 'claimed')
+end
+redis.call('HINCRBY', stats_key, qprefix .. 'completed', 1)
 return 1
 """
 
@@ -171,6 +196,11 @@ data.lease_until_ms = 0
 data.worker_id = cjson.null
 data.cancel_requested = false
 data.updated_at_ms = now_ms
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+if redis.call('HINCRBY', stats_key, qprefix .. 'claimed', -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. 'claimed')
+end
 if tonumber(data.attempt) >= tonumber(data.max_attempts) or retry_delay_ms == '' then
     local comp_ms = data.completed_at_ms
     if comp_ms == nil or comp_ms == cjson.null then
@@ -180,6 +210,7 @@ if tonumber(data.attempt) >= tonumber(data.max_attempts) or retry_delay_ms == ''
     data.completed_at_ms = comp_ms
     redis.call('ZREM', expires_key, job_id)
     redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+    redis.call('HINCRBY', stats_key, qprefix .. 'dead_letter', 1)
 else
     data.attempt = tonumber(data.attempt) + 1
     data.status = 'ready'
@@ -188,12 +219,14 @@ else
         local sched = now_ms + delay_val
         data.scheduled_at_ms = sched
         redis.call('ZADD', scheduled_key, sched, job_id)
+        redis.call('HINCRBY', stats_key, qprefix .. 'scheduled', 1)
     else
         data.scheduled_at_ms = cjson.null
         local prio = tonumber(data.priority or 0)
         local seq = tonumber(data.seq or 0)
         local ready_key = tag_prefix .. ':ready:' .. data.queue
         redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
+        redis.call('HINCRBY', stats_key, qprefix .. 'ready', 1)
     end
     if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
         redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
@@ -231,17 +264,24 @@ data.lease_until_ms = 0
 data.worker_id = cjson.null
 data.cancel_requested = false
 data.updated_at_ms = now_ms
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+if redis.call('HINCRBY', stats_key, qprefix .. 'claimed', -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. 'claimed')
+end
 local delay_val = tonumber(delay_ms)
 if delay_val and delay_val > 0 then
     local sched = now_ms + delay_val
     data.scheduled_at_ms = sched
     redis.call('ZADD', scheduled_key, sched, job_id)
+    redis.call('HINCRBY', stats_key, qprefix .. 'scheduled', 1)
 else
     data.scheduled_at_ms = cjson.null
     local prio = tonumber(data.priority or 0)
     local seq = tonumber(data.seq or 0)
     local ready_key = tag_prefix .. ':ready:' .. data.queue
     redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
+    redis.call('HINCRBY', stats_key, qprefix .. 'ready', 1)
 end
 if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
     redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
@@ -327,7 +367,9 @@ local terminal_key = KEYS[3]
 local expires_key = KEYS[4]
 local now_ms = tonumber(ARGV[1])
 local tag_prefix = ARGV[2]
-local stale = redis.call('ZRANGEBYSCORE', claimed_key, '-inf', now_ms)
+local limit = tonumber(ARGV[3]) or 500
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local stale = redis.call('ZRANGEBYSCORE', claimed_key, '-inf', now_ms, 'LIMIT', 0, limit)
 local reaped = 0
 for _, job_id in ipairs(stale) do
     redis.call('ZREM', claimed_key, job_id)
@@ -335,6 +377,10 @@ for _, job_id in ipairs(stale) do
     if raw then
         local data = cjson.decode(raw)
         if data.status == 'claimed' then
+            local qprefix = 'q:' .. data.queue .. ':'
+            if redis.call('HINCRBY', stats_key, qprefix .. 'claimed', -1) <= 0 then
+                redis.call('HDEL', stats_key, qprefix .. 'claimed')
+            end
             data.worker_id = cjson.null
             data.lease_until_ms = 0
             data.cancel_requested = false
@@ -351,6 +397,7 @@ for _, job_id in ipairs(stale) do
                 end
                 redis.call('ZREM', expires_key, job_id)
                 redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+                redis.call('HINCRBY', stats_key, qprefix .. 'dead_letter', 1)
             else
                 data.status = 'ready'
                 data.attempt = tonumber(data.attempt) + 1
@@ -361,6 +408,7 @@ for _, job_id in ipairs(stale) do
                 if data.expires_at_ms ~= nil and data.expires_at_ms ~= cjson.null then
                     redis.call('ZADD', expires_key, tonumber(data.expires_at_ms), job_id)
                 end
+                redis.call('HINCRBY', stats_key, qprefix .. 'ready', 1)
             end
             redis.call('HSET', jobs_key, job_id, cjson.encode(data))
             reaped = reaped + 1
@@ -376,6 +424,7 @@ local scheduled_key = KEYS[2]
 local now_ms = tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
 local tag_prefix = ARGV[3]
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
 local items = redis.call('ZRANGEBYSCORE', scheduled_key, '-inf', now_ms, 'LIMIT', 0, limit)
 local promoted = 0
 for _, job_id in ipairs(items) do
@@ -391,6 +440,11 @@ for _, job_id in ipairs(items) do
             local ready_key = tag_prefix .. ':ready:' .. data.queue
             redis.call('ZADD', ready_key, (-prio * 1000000) + seq, job_id)
             redis.call('HSET', jobs_key, job_id, cjson.encode(data))
+            local qprefix = 'q:' .. data.queue .. ':'
+            if redis.call('HINCRBY', stats_key, qprefix .. 'scheduled', -1) <= 0 then
+                redis.call('HDEL', stats_key, qprefix .. 'scheduled')
+            end
+            redis.call('HINCRBY', stats_key, qprefix .. 'ready', 1)
             promoted = promoted + 1
         end
     end
@@ -424,9 +478,16 @@ data.completed_at_ms = comp_ms
 data.updated_at_ms = now_ms
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 redis.call('ZREM', tag_prefix .. ':ready:' .. data.queue, job_id)
-redis.call('ZREM', scheduled_key, job_id)
+local was_sched = redis.call('ZREM', scheduled_key, job_id)
 redis.call('ZREM', expires_key, job_id)
 redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+local from_bucket = was_sched == 1 and 'scheduled' or 'ready'
+if redis.call('HINCRBY', stats_key, qprefix .. from_bucket, -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. from_bucket)
+end
+redis.call('HINCRBY', stats_key, qprefix .. 'cancelled', 1)
 return 1
 """
 
@@ -469,6 +530,12 @@ redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 redis.call('ZREM', claimed_key, job_id)
 redis.call('ZREM', expires_key, job_id)
 redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+if redis.call('HINCRBY', stats_key, qprefix .. 'claimed', -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. 'claimed')
+end
+redis.call('HINCRBY', stats_key, qprefix .. 'cancelled', 1)
 return 1
 """
 
@@ -488,10 +555,21 @@ else
     items = redis.call('ZRANGEBYSCORE', terminal_key, '-inf', '(' .. before_ms)
 end
 local deleted = 0
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
 for _, job_id in ipairs(items) do
     local raw = redis.call('HGET', jobs_key, job_id)
     if raw then
         local data = cjson.decode(raw)
+        local bucket = data.status
+        if bucket == 'interrupted' then
+            bucket = 'cancelled'
+        end
+        if bucket then
+            local stat_field = 'q:' .. data.queue .. ':' .. bucket
+            if redis.call('HINCRBY', stats_key, stat_field, -1) <= 0 then
+                redis.call('HDEL', stats_key, stat_field)
+            end
+        end
         if type(data.headers) == 'table' then
             local k1 = data.headers.key
             local k2 = data.headers.idempotency_key
@@ -654,6 +732,7 @@ local data = cjson.decode(raw)
 if data.status ~= 'ready' and data.status ~= 'claimed' then
     return 0
 end
+local prev_status = data.status
 local comp_ms = data.completed_at_ms
 if comp_ms == nil or comp_ms == cjson.null then
     comp_ms = now_ms
@@ -669,9 +748,21 @@ end
 redis.call('HSET', jobs_key, job_id, cjson.encode(data))
 redis.call('ZREM', tag_prefix .. ':ready:' .. data.queue, job_id)
 redis.call('ZREM', claimed_key, job_id)
-redis.call('ZREM', scheduled_key, job_id)
+local was_sched = redis.call('ZREM', scheduled_key, job_id)
 redis.call('ZREM', expires_key, job_id)
 redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
+local qprefix = 'q:' .. data.queue .. ':'
+local from_bucket = 'ready'
+if prev_status == 'claimed' then
+    from_bucket = 'claimed'
+elseif was_sched == 1 then
+    from_bucket = 'scheduled'
+end
+if redis.call('HINCRBY', stats_key, qprefix .. from_bucket, -1) <= 0 then
+    redis.call('HDEL', stats_key, qprefix .. from_bucket)
+end
+redis.call('HINCRBY', stats_key, qprefix .. 'cancelled', 1)
 return 1
 """
 
@@ -690,6 +781,7 @@ else
     items = redis.call('ZRANGEBYSCORE', expires_key, '-inf', now_ms)
 end
 local expired = 0
+local stats_key = string.sub(jobs_key, 1, -5) .. 'stats'
 for _, job_id in ipairs(items) do
     local raw = redis.call('HGET', jobs_key, job_id)
     if raw then
@@ -706,9 +798,15 @@ for _, job_id in ipairs(items) do
             data.updated_at_ms = now_ms
             redis.call('HSET', jobs_key, job_id, cjson.encode(data))
             redis.call('ZREM', tag_prefix .. ':ready:' .. data.queue, job_id)
-            redis.call('ZREM', scheduled_key, job_id)
+            local was_sched = redis.call('ZREM', scheduled_key, job_id)
             redis.call('ZREM', expires_key, job_id)
             redis.call('ZADD', terminal_key, tonumber(comp_ms), job_id)
+            local qprefix = 'q:' .. data.queue .. ':'
+            local from_bucket = was_sched == 1 and 'scheduled' or 'ready'
+            if redis.call('HINCRBY', stats_key, qprefix .. from_bucket, -1) <= 0 then
+                redis.call('HDEL', stats_key, qprefix .. from_bucket)
+            end
+            redis.call('HINCRBY', stats_key, qprefix .. 'expired', 1)
             expired = expired + 1
         end
     end
@@ -750,9 +848,8 @@ return 1
 """
 
 _STORE_GET_STATISTICS_LUA: Final[str] = """
-local jobs_key = KEYS[1]
+local stats_key = KEYS[1]
 local queue_filter = ARGV[1]
-local now_ms = tonumber(ARGV[2])
 local ready = 0
 local scheduled = 0
 local claimed = 0
@@ -760,35 +857,39 @@ local completed = 0
 local dead_letter = 0
 local cancelled = 0
 local expired = 0
-local total = 0
-local vals = redis.call('HVALS', jobs_key)
-for _, raw in ipairs(vals) do
-    local data = cjson.decode(raw)
-    if queue_filter == '' or data.queue == queue_filter then
-        total = total + 1
-        local st = data.status
+local entries = redis.call('HGETALL', stats_key)
+local prefix = ''
+if queue_filter ~= '' then
+    prefix = 'q:' .. queue_filter .. ':'
+end
+for i = 1, #entries, 2 do
+    local field = entries[i]
+    local count = tonumber(entries[i + 1]) or 0
+    if count > 0 then
+        local st = nil
+        if queue_filter == '' then
+            st = string.match(field, ':([^:]+)$')
+        elseif string.sub(field, 1, #prefix) == prefix then
+            st = string.sub(field, #prefix + 1)
+        end
         if st == 'ready' then
-            local sched = data.scheduled_at_ms
-            if sched ~= nil and sched ~= cjson.null and tonumber(sched) > now_ms then
-                scheduled = scheduled + 1
-            else
-                ready = ready + 1
-            end
+            ready = ready + count
         elseif st == 'scheduled' then
-            scheduled = scheduled + 1
+            scheduled = scheduled + count
         elseif st == 'claimed' then
-            claimed = claimed + 1
+            claimed = claimed + count
         elseif st == 'completed' then
-            completed = completed + 1
+            completed = completed + count
         elseif st == 'dead_letter' then
-            dead_letter = dead_letter + 1
-        elseif st == 'cancelled' or st == 'interrupted' then
-            cancelled = cancelled + 1
+            dead_letter = dead_letter + count
+        elseif st == 'cancelled' then
+            cancelled = cancelled + count
         elseif st == 'expired' then
-            expired = expired + 1
+            expired = expired + count
         end
     end
 end
+local total = ready + scheduled + claimed + completed + dead_letter + cancelled + expired
 return {ready, scheduled, claimed, completed, dead_letter, cancelled, expired, total}
 """
 
@@ -818,7 +919,32 @@ return 0
 class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNotificationSource]:
     """Shared RESP key-space, Lua script preparation, and record serialization for Redis and Valkey queue stores."""
 
-    __slots__ = ("_driver", "_notification_source", "_prefix", "_tag")
+    __slots__ = (
+        "_ack_keys",
+        "_by_key_hash",
+        "_cancel_keys",
+        "_claimed_key",
+        "_cleanup_keys",
+        "_driver",
+        "_enqueue_base_keys",
+        "_expire_keys",
+        "_expires_key",
+        "_jobs_claimed_keys",
+        "_jobs_key",
+        "_jobs_only_keys",
+        "_jobs_scheduled_keys",
+        "_nack_keys",
+        "_notification_source",
+        "_order_key",
+        "_prefix",
+        "_release_keys",
+        "_scheduled_key",
+        "_seq_key",
+        "_stats_key",
+        "_stats_keys",
+        "_tag",
+        "_terminal_key",
+    )
 
     def __init__(
         self,
@@ -827,43 +953,66 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
         notification_source: NotificationSourceT | None = None,
         key_prefix: str = "vtb:queue",
     ) -> None:
-        """Initialize shared RESP queue store state."""
+        """Initialize shared RESP queue store state and precompute key strings and script tuples."""
         self._driver = driver
         self._notification_source: NotificationSourceT | None = notification_source
         self._prefix = key_prefix.strip(":") or "vtb:queue"
         self._tag = f"{{{self._prefix}}}"
-
-    @property
-    def _jobs_key(self) -> str:
-        return f"{self._tag}:jobs"
-
-    @property
-    def _order_key(self) -> str:
-        return f"{self._tag}:order"
-
-    @property
-    def _seq_key(self) -> str:
-        return f"{self._tag}:seq"
-
-    @property
-    def _scheduled_key(self) -> str:
-        return f"{self._tag}:scheduled"
-
-    @property
-    def _claimed_key(self) -> str:
-        return f"{self._tag}:claimed"
-
-    @property
-    def _expires_key(self) -> str:
-        return f"{self._tag}:expires"
-
-    @property
-    def _terminal_key(self) -> str:
-        return f"{self._tag}:terminal"
-
-    @property
-    def _by_key_hash(self) -> str:
-        return f"{self._tag}:by_key"
+        self._jobs_key = f"{self._tag}:jobs"
+        self._order_key = f"{self._tag}:order"
+        self._seq_key = f"{self._tag}:seq"
+        self._scheduled_key = f"{self._tag}:scheduled"
+        self._claimed_key = f"{self._tag}:claimed"
+        self._expires_key = f"{self._tag}:expires"
+        self._terminal_key = f"{self._tag}:terminal"
+        self._by_key_hash = f"{self._tag}:by_key"
+        self._stats_key = f"{self._tag}:stats"
+        self._jobs_only_keys: tuple[str, ...] = (self._jobs_key,)
+        self._jobs_claimed_keys: tuple[str, ...] = (self._jobs_key, self._claimed_key)
+        self._jobs_scheduled_keys: tuple[str, ...] = (self._jobs_key, self._scheduled_key)
+        self._enqueue_base_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._order_key,
+            self._seq_key,
+            self._scheduled_key,
+            self._expires_key,
+            self._by_key_hash,
+        )
+        self._ack_keys: tuple[str, ...] = (self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key)
+        self._nack_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._claimed_key,
+            self._scheduled_key,
+            self._terminal_key,
+            self._expires_key,
+        )
+        self._release_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._claimed_key,
+            self._scheduled_key,
+            self._expires_key,
+        )
+        self._cancel_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._scheduled_key,
+            self._terminal_key,
+            self._expires_key,
+        )
+        self._expire_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._expires_key,
+            self._scheduled_key,
+            self._terminal_key,
+        )
+        self._cleanup_keys: tuple[str, ...] = (
+            self._jobs_key,
+            self._order_key,
+            self._terminal_key,
+            self._expires_key,
+            self._claimed_key,
+            self._by_key_hash,
+        )
+        self._stats_keys: tuple[str, ...] = (self._stats_key,)
 
     def _ready_key(self, queue: str) -> str:
         return f"{self._tag}:ready:{queue}"
@@ -877,7 +1026,7 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
     def _lease_key(self, lease_key: str) -> str:
         return f"{self._tag}:lease:{lease_key}"
 
-    def _build_enqueue_args(self, entry: QueueEntry, now_ms: int) -> tuple[list[str], list[Any], str]:
+    def _build_enqueue_args(self, entry: QueueEntry, now_ms: int) -> tuple[tuple[str, ...], list[str], str]:
         jid = entry.job_id or uuid.uuid4().hex
         record = {
             "job_id": jid,
@@ -905,16 +1054,8 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
         idem_key = ""
         if entry.headers:
             idem_key = str(entry.headers.get("key") or entry.headers.get("idempotency_key") or "")
-        keys = [
-            self._jobs_key,
-            self._order_key,
-            self._seq_key,
-            self._scheduled_key,
-            self._expires_key,
-            self._by_key_hash,
-            self._ready_key(entry.queue),
-        ]
-        args: list[Any] = [
+        keys = (*self._enqueue_base_keys, self._ready_key(entry.queue))
+        args = [
             jid,
             entry.queue,
             encode_json(record),
@@ -926,7 +1067,118 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
         ]
         return keys, args, jid
 
-    def _decode_claimed_records(self, raw_items: Any) -> list[QueueEntry]:
+    def _prepare_enqueue_batch(
+        self,
+        entries: "Sequence[QueueEntry]",
+    ) -> tuple[list[str], list[tuple[tuple[str, ...], list[str]]], dict[str, str]]:
+        now_ms = int(time.time() * 1000)
+        jids: list[str] = []
+        prepared: list[tuple[tuple[str, ...], list[str]]] = []
+        wakeups: dict[str, str] = {}
+        for entry in entries:
+            keys, args, jid = self._build_enqueue_args(entry, now_ms)
+            jids.append(jid)
+            prepared.append((keys, args))
+            wakeups[entry.queue] = jid
+        return jids, prepared, wakeups
+
+    def _build_claim_call(
+        self,
+        queues: "Sequence[str]",
+        limit: int,
+        worker_id: str,
+        lease_seconds: float,
+    ) -> tuple[tuple[str, ...], list[str]]:
+        now_ms = int(time.time() * 1000)
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        keys = (self._jobs_key, self._claimed_key, self._expires_key, *(self._ready_key(q) for q in queues))
+        args = [str(limit), worker_id, str(lease_until_ms), str(now_ms)]
+        return keys, args
+
+    @staticmethod
+    def _build_ack_args(job_id: str, attempt: int, worker_id: str | None) -> list[str]:
+        return [job_id, str(attempt), str(int(time.time() * 1000)), worker_id or ""]
+
+    def _build_nack_args(
+        self,
+        job_id: str,
+        attempt: int,
+        error: str,
+        retry_delay_s: float | None,
+        worker_id: str | None,
+    ) -> list[str]:
+        delay_ms_str = str(int(retry_delay_s * 1000)) if retry_delay_s is not None else ""
+        return [job_id, str(attempt), error, delay_ms_str, str(int(time.time() * 1000)), self._tag, worker_id or ""]
+
+    def _build_release_args(
+        self,
+        job_id: str,
+        attempt: int,
+        worker_id: str | None,
+        delay_seconds: float | None,
+    ) -> list[str]:
+        delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
+        return [job_id, str(attempt), delay_ms_str, str(int(time.time() * 1000)), self._tag, worker_id or ""]
+
+    @staticmethod
+    def _build_heartbeat_args(job_ids: "Sequence[str]", worker_id: str, lease_seconds: float) -> list[str]:
+        now_ms = int(time.time() * 1000)
+        lease_until_ms = now_ms + int(lease_seconds * 1000)
+        return [worker_id, str(lease_until_ms), str(now_ms), *job_ids]
+
+    def _build_reap_args(self) -> list[str]:
+        return [str(int(time.time() * 1000)), self._tag, str(_REAP_CHUNK_SIZE)]
+
+    def _build_promote_args(self, limit: int) -> list[str]:
+        return [str(int(time.time() * 1000)), str(limit), self._tag]
+
+    def _build_cancel_args(self, job_id: str) -> list[str]:
+        return [job_id, str(int(time.time() * 1000)), self._tag]
+
+    @staticmethod
+    def _build_cancel_claimed_args(
+        job_id: str,
+        attempt: int,
+        worker_id: str | None,
+        error: str | None,
+    ) -> list[str]:
+        return [
+            job_id,
+            str(attempt),
+            "1" if error is not None else "0",
+            error or "",
+            str(int(time.time() * 1000)),
+            worker_id or "",
+        ]
+
+    @staticmethod
+    def _build_replace_payload_args(
+        job_id: str,
+        attempt: int,
+        expected: bytes,
+        payload: bytes,
+        status_scope: Literal["unfinished", "unclaimed", "claimed"],
+    ) -> list[str]:
+        return [
+            job_id,
+            str(attempt),
+            base64.b64encode(expected).decode("ascii"),
+            base64.b64encode(payload).decode("ascii"),
+            str(int(time.time() * 1000)),
+            status_scope,
+        ]
+
+    def _build_interrupt_args(self, job_id: str, error: str | None) -> list[str]:
+        return [
+            job_id,
+            "1" if error is not None else "0",
+            error or "",
+            str(int(time.time() * 1000)),
+            self._tag,
+        ]
+
+    @staticmethod
+    def _decode_claimed_records(raw_items: Any) -> list[QueueEntry]:
         if not raw_items:
             return []
         entries: list[QueueEntry] = []
@@ -936,17 +1188,24 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
                 entries.append(_record_to_entry(decoded))
         return entries
 
-    def _filter_entries(
-        self,
+    @staticmethod
+    def _decode_entry_or_none(raw: Any) -> QueueEntry | None:
+        decoded = _decode_json_value(raw)
+        if not isinstance(decoded, dict):
+            return None
+        return _record_to_entry(decoded)
+
+    @staticmethod
+    def _filter_entries_into(
+        matched: list[QueueEntry],
         raw_records: Any,
         *,
         queue: str | None,
         status: str | None,
         limit: int,
-    ) -> list[QueueEntry]:
+    ) -> None:
         if not raw_records:
-            return []
-        matched: list[QueueEntry] = []
+            return
         for raw in raw_records:
             if raw is None:
                 continue
@@ -959,10 +1218,24 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
                 continue
             matched.append(_record_to_entry(decoded))
             if len(matched) >= limit:
-                break
-        return matched
+                return
 
-    def _decode_reservation_if_active(self, raw: Any, now_ms: int) -> QueueReservation | None:
+    @staticmethod
+    def _slice_ordered_chunk[T](
+        items: list[T],
+        first_id: str,
+        offset: int,
+        chunk: int,
+        prev_first_id: str | None,
+    ) -> tuple[list[T], str, bool]:
+        if len(items) > chunk:
+            return items[offset : offset + chunk], first_id, False
+        if prev_first_id is not None and first_id == prev_first_id:
+            return [], prev_first_id, True
+        return items, first_id, len(items) < chunk
+
+    @staticmethod
+    def _decode_reservation_if_active(raw: Any, now_ms: int) -> QueueReservation | None:
         decoded = _decode_json_value(raw)
         if not isinstance(decoded, dict):
             return None
@@ -971,45 +1244,42 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
             return None
         return _record_to_reservation(decoded)
 
-    def _compute_next_due_delay(
-        self,
+    @staticmethod
+    def _first_due_delay_in_chunk(
         pairs: "Sequence[tuple[str, float]]",
         raw_records: Any,
-        queues: "Sequence[str]",
+        queue_set: frozenset[str],
         now_ms: int,
     ) -> float | None:
         if not pairs or not raw_records:
             return None
-        queue_set = set(queues)
-        min_sched: int | None = None
         for (_, score), raw in zip(pairs, raw_records, strict=False):
             if raw is None:
+                continue
+            sched_ms = int(score)
+            if sched_ms <= now_ms:
                 continue
             decoded = _decode_json_value(raw)
             if not isinstance(decoded, dict):
                 continue
             if decoded.get("status") != "ready" or decoded.get("queue") not in queue_set:
                 continue
-            sched_ms = int(score)
-            if sched_ms > now_ms and (min_sched is None or sched_ms < min_sched):
-                min_sched = sched_ms
-        if min_sched is None:
-            return None
-        return max(0.0, (min_sched - now_ms) / 1000.0)
+            return compute_next_due_delay(sched_ms, now_ms)
+        return None
 
-    def _build_renew_claims_result(self, requested_ids: "Sequence[str]", raw: Any) -> QueueHeartbeatResult:
+    @staticmethod
+    def _build_renew_claims_result(requested_ids: "Sequence[str]", raw: Any) -> QueueHeartbeatResult:
         touched_raw: Sequence[Any] = ()
         cancelled_raw: Sequence[Any] = ()
         if isinstance(raw, (list, tuple)) and len(raw) >= 2:
             touched_raw = raw[0] or ()
             cancelled_raw = raw[1] or ()
-        touched = frozenset(_decode_str(jid) for jid in touched_raw)
-        cancel_requested = frozenset(_decode_str(jid) for jid in cancelled_raw)
-        return QueueHeartbeatResult(
-            touched_job_ids=touched,
-            missed_job_ids=frozenset(requested_ids) - touched,
-            cancel_requested_job_ids=cancel_requested,
-        )
+        cancelled_set = {_decode_str(jid) for jid in cancelled_raw}
+        rows = [
+            {"job_id": jid, "cancel_requested": jid in cancelled_set}
+            for jid in (_decode_str(item) for item in touched_raw)
+        ]
+        return build_renewal_result(requested_ids, rows, id_column="job_id", cancel_column="cancel_requested")
 
     @staticmethod
     def _decode_statistics(raw: Any) -> dict[str, int]:
@@ -1051,8 +1321,24 @@ class SyncRESPQueueStore(
         return jid
 
     def enqueue_many(self, entries: "Sequence[QueueEntry]") -> list[str]:
-        """Bulk-enqueue job entries and return their assigned job_id values."""
-        return [self.enqueue(entry) for entry in entries]
+        """Bulk-enqueue job entries using pipelined EVAL chunks with deduplicated queue wakeups."""
+        if not entries:
+            return []
+        jids, prepared, wakeups = self._prepare_enqueue_batch(entries)
+        pipeline_fn: Callable[[list[tuple[Any, ...]]], Awaitable[Any]] | None = getattr(
+            self._driver, "execute_pipeline", None
+        )
+        if callable(pipeline_fn):
+            commands = [("EVAL", _STORE_ENQUEUE_LUA, len(keys), *keys, *args) for keys, args in prepared]
+            for start in range(0, len(commands), _LIST_CHUNK_SIZE):
+                pipeline_fn(commands[start : start + _LIST_CHUNK_SIZE])
+        else:
+            for keys, args in prepared:
+                self._driver.eval_script(_STORE_ENQUEUE_LUA, keys=keys, args=args)
+        if self._notification_source is not None:
+            for queue_name, last_jid in wakeups.items():
+                self._notification_source.publish(f"vtb:queue:{queue_name}", f"wakeup:{last_jid}")
+        return jids
 
     def claim(
         self,
@@ -1065,23 +1351,16 @@ class SyncRESPQueueStore(
         """Atomically claim up to limit ready jobs under a visibility lease."""
         if not queues or limit <= 0:
             return []
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        keys = [self._jobs_key, self._claimed_key, self._expires_key, *(self._ready_key(q) for q in queues)]
-        raw_items = self._driver.eval_script(
-            _STORE_CLAIM_LUA,
-            keys=keys,
-            args=[str(limit), worker_id, str(lease_until_ms), str(now_ms)],
-        )
+        keys, args = self._build_claim_call(queues, limit, worker_id, lease_seconds)
+        raw_items = self._driver.eval_script(_STORE_CLAIM_LUA, keys=keys, args=args)
         return self._decode_claimed_records(raw_items)
 
     def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_ACK_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(attempt), str(now_ms), worker_id or ""],
+            keys=self._ack_keys,
+            args=self._build_ack_args(job_id, attempt, worker_id),
         )
         return int(res or 0) > 0
 
@@ -1095,18 +1374,10 @@ class SyncRESPQueueStore(
         worker_id: str | None = None,
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
-        now_ms = int(time.time() * 1000)
-        delay_ms_str = str(int(retry_delay_s * 1000)) if retry_delay_s is not None else ""
         res = self._driver.eval_script(
             _STORE_NACK_LUA,
-            keys=[
-                self._jobs_key,
-                self._claimed_key,
-                self._scheduled_key,
-                self._terminal_key,
-                self._expires_key,
-            ],
-            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+            keys=self._nack_keys,
+            args=self._build_nack_args(job_id, attempt, error, retry_delay_s, worker_id),
         )
         return int(res or 0) > 0
 
@@ -1119,12 +1390,10 @@ class SyncRESPQueueStore(
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
-        now_ms = int(time.time() * 1000)
-        delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
         res = self._driver.eval_script(
             _STORE_RELEASE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._scheduled_key, self._expires_key],
-            args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+            keys=self._release_keys,
+            args=self._build_release_args(job_id, attempt, worker_id, delay_seconds),
         )
         return int(res or 0) > 0
 
@@ -1138,12 +1407,10 @@ class SyncRESPQueueStore(
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         res = self._driver.eval_script(
             _STORE_HEARTBEAT_LUA,
-            keys=[self._jobs_key, self._claimed_key],
-            args=[worker_id, str(lease_until_ms), str(now_ms), *job_ids],
+            keys=self._jobs_claimed_keys,
+            args=self._build_heartbeat_args(job_ids, worker_id, lease_seconds),
         )
         return int(res or 0)
 
@@ -1151,11 +1418,10 @@ class SyncRESPQueueStore(
         """Flag an active claimed job as cancel-requested without clearing its worker lease."""
         if not job_id:
             return False
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_REQUEST_CANCEL_LUA,
-            keys=[self._jobs_key],
-            args=[job_id, str(now_ms)],
+            keys=self._jobs_only_keys,
+            args=[job_id, str(int(time.time() * 1000))],
         )
         return int(res or 0) > 0
 
@@ -1167,46 +1433,43 @@ class SyncRESPQueueStore(
         lease_seconds: float,
     ) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = _normalize_job_ids(job_ids)
+        ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         res = self._driver.eval_script(
             _STORE_RENEW_CLAIMS_LUA,
-            keys=[self._jobs_key, self._claimed_key],
-            args=[worker_id, str(lease_until_ms), str(now_ms), *ids],
+            keys=self._jobs_claimed_keys,
+            args=self._build_heartbeat_args(ids, worker_id, lease_seconds),
         )
         return self._build_renew_claims_result(ids, res)
 
     def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
-        """Reap abandoned in-flight claims back into ready status."""
+        """Reap abandoned in-flight claims in bounded Lua chunks until drained."""
         _ = lease_seconds
-        now_ms = int(time.time() * 1000)
-        res = self._driver.eval_script(
-            _STORE_REAP_STALE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[str(now_ms), self._tag],
-        )
-        return int(res or 0)
+        args = self._build_reap_args()
+        total = 0
+        while True:
+            reaped = int(self._driver.eval_script(_STORE_REAP_STALE_LUA, keys=self._ack_keys, args=args) or 0)
+            total += reaped
+            if reaped < _REAP_CHUNK_SIZE:
+                break
+        return total
 
     def promote_scheduled(self, *, limit: int = 100) -> int:
         """Promote due scheduled jobs into ready status."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_PROMOTE_SCHEDULED_LUA,
-            keys=[self._jobs_key, self._scheduled_key],
-            args=[str(now_ms), str(limit), self._tag],
+            keys=self._jobs_scheduled_keys,
+            args=self._build_promote_args(limit),
         )
         return int(res or 0)
 
     def cancel(self, job_id: str) -> bool:
         """Cancel an enqueued or scheduled job."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_CANCEL_LUA,
-            keys=[self._jobs_key, self._scheduled_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(now_ms), self._tag],
+            keys=self._cancel_keys,
+            args=self._build_cancel_args(job_id),
         )
         return int(res or 0) > 0
 
@@ -1219,28 +1482,17 @@ class SyncRESPQueueStore(
         error: str | None = None,
     ) -> bool:
         """Cancel a claimed job fenced by attempt and optional worker identifier."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_CANCEL_CLAIMED_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[
-                job_id,
-                str(attempt),
-                "1" if error is not None else "0",
-                error or "",
-                str(now_ms),
-                worker_id or "",
-            ],
+            keys=self._ack_keys,
+            args=self._build_cancel_claimed_args(job_id, attempt, worker_id, error),
         )
         return int(res or 0) > 0
 
     def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
         raw = self._driver.execute_command("HGET", self._jobs_key, job_id)
-        decoded = _decode_json_value(raw)
-        if not isinstance(decoded, dict):
-            return None
-        return _record_to_entry(decoded)
+        return self._decode_entry_or_none(raw)
 
     def list_entries(
         self,
@@ -1249,23 +1501,48 @@ class SyncRESPQueueStore(
         status: str | None = None,
         limit: int = 100,
     ) -> list[QueueEntry]:
-        """List queue entries matching optional queue and status up to limit."""
+        """List queue entries matching optional queue and status up to limit using bounded chunks."""
         if limit <= 0:
             return []
-        ordered_ids = self._driver.execute_command("ZRANGE", self._order_key, 0, -1)
-        if not ordered_ids:
-            return []
-        str_ids = [_decode_str(jid) for jid in ordered_ids]
-        raw_records = self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
-        return self._filter_entries(raw_records, queue=queue, status=status, limit=limit)
+        matched: list[QueueEntry] = []
+        if queue is None and status is None:
+            ordered_ids = self._driver.execute_command("ZRANGE", self._order_key, 0, limit - 1)
+            if not ordered_ids:
+                return []
+            str_ids = [_decode_str(jid) for jid in ordered_ids[:limit]]
+            for start in range(0, len(str_ids), _LIST_CHUNK_SIZE):
+                chunk_ids = str_ids[start : start + _LIST_CHUNK_SIZE]
+                raw_records = self._driver.execute_command("HMGET", self._jobs_key, *chunk_ids)
+                self._filter_entries_into(matched, raw_records, queue=None, status=None, limit=limit)
+                if len(matched) >= limit:
+                    break
+            return matched
+
+        offset = 0
+        prev_first_id: str | None = None
+        while len(matched) < limit:
+            ordered_ids = self._driver.execute_command("ZRANGE", self._order_key, offset, offset + _LIST_CHUNK_SIZE - 1)
+            if not ordered_ids:
+                break
+            str_ids = [_decode_str(jid) for jid in ordered_ids]
+            batch_ids, prev_first_id, done = self._slice_ordered_chunk(
+                str_ids, str_ids[0], offset, _LIST_CHUNK_SIZE, prev_first_id
+            )
+            if not batch_ids:
+                break
+            raw_records = self._driver.execute_command("HMGET", self._jobs_key, *batch_ids)
+            self._filter_entries_into(matched, raw_records, queue=queue, status=status, limit=limit)
+            if done:
+                break
+            offset += _LIST_CHUNK_SIZE
+        return matched
 
     def get_statistics(self, queue: str | None = None) -> dict[str, int]:
-        """Return aggregated per-status, DLQ, and total counts."""
-        now_ms = int(time.time() * 1000)
+        """Return aggregated per-status, DLQ, and total counts from maintained counter hash."""
         res = self._driver.eval_script(
             _STORE_GET_STATISTICS_LUA,
-            keys=[self._jobs_key],
-            args=[queue or "", str(now_ms)],
+            keys=self._stats_keys,
+            args=[queue or "", str(int(time.time() * 1000))],
         )
         return self._decode_statistics(res)
 
@@ -1279,18 +1556,10 @@ class SyncRESPQueueStore(
         status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
     ) -> bool:
         """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_REPLACE_PAYLOAD_LUA,
-            keys=[self._jobs_key],
-            args=[
-                job_id,
-                str(attempt),
-                base64.b64encode(expected).decode("ascii"),
-                base64.b64encode(payload).decode("ascii"),
-                str(now_ms),
-                status_scope,
-            ],
+            keys=self._jobs_only_keys,
+            args=self._build_replace_payload_args(job_id, attempt, expected, payload, status_scope),
         )
         return int(res or 0) > 0
 
@@ -1298,14 +1567,7 @@ class SyncRESPQueueStore(
         """Delete terminal queue records completed before before_ms up to limit."""
         res = self._driver.eval_script(
             _STORE_CLEANUP_TERMINAL_LUA,
-            keys=[
-                self._jobs_key,
-                self._order_key,
-                self._terminal_key,
-                self._expires_key,
-                self._claimed_key,
-                self._by_key_hash,
-            ],
+            keys=self._cleanup_keys,
             args=[str(before_ms), str(limit) if limit is not None else "-1"],
         )
         return int(res or 0)
@@ -1331,7 +1593,7 @@ class SyncRESPQueueStore(
         ttl_ms = int(ttl_seconds * 1000) if ttl_seconds is not None else -1
         existing_raw = self._driver.eval_script(
             _STORE_RESERVE_IDENTITY_LUA,
-            keys=[self._res_key(key)],
+            keys=(self._res_key(key),),
             args=[key, job_id, task_name, str(now_ms), str(ttl_ms)],
         )
         if existing_raw is None:
@@ -1349,18 +1611,17 @@ class SyncRESPQueueStore(
         """Release an identity reservation, optionally fenced by expected_job_id."""
         res = self._driver.eval_script(
             _STORE_RESET_IDENTITY_LUA,
-            keys=[self._res_key(key)],
+            keys=(self._res_key(key),),
             args=[expected_job_id or ""],
         )
         return int(res or 0) > 0
 
     def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_ASSIGN_WORKER_LUA,
-            keys=[self._jobs_key],
-            args=[job_id, worker_id, str(attempt), str(now_ms)],
+            keys=self._jobs_only_keys,
+            args=[job_id, worker_id, str(attempt), str(int(time.time() * 1000))],
         )
         return int(res or 0) > 0
 
@@ -1368,11 +1629,10 @@ class SyncRESPQueueStore(
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_TOUCH_HEARTBEATS_LUA,
-            keys=[self._jobs_key],
-            args=[str(heartbeat_at_ms), str(now_ms), *job_ids],
+            keys=self._jobs_only_keys,
+            args=[str(heartbeat_at_ms), str(int(time.time() * 1000)), *job_ids],
         )
         return int(res or 0)
 
@@ -1380,27 +1640,19 @@ class SyncRESPQueueStore(
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_NULL_HEARTBEATS_LUA,
-            keys=[self._jobs_key],
-            args=[str(now_ms), *job_ids],
+            keys=self._jobs_only_keys,
+            args=[str(int(time.time() * 1000)), *job_ids],
         )
         return int(res or 0)
 
     def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
         """Interrupt a pending or running job with optional error detail."""
-        now_ms = int(time.time() * 1000)
         res = self._driver.eval_script(
             _STORE_INTERRUPT_TASK_LUA,
-            keys=[
-                self._jobs_key,
-                self._claimed_key,
-                self._scheduled_key,
-                self._terminal_key,
-                self._expires_key,
-            ],
-            args=[job_id, "1" if error is not None else "0", error or "", str(now_ms), self._tag],
+            keys=self._nack_keys,
+            args=self._build_interrupt_args(job_id, error),
         )
         return int(res or 0) > 0
 
@@ -1408,23 +1660,39 @@ class SyncRESPQueueStore(
         """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
         res = self._driver.eval_script(
             _STORE_EXPIRE_OVERDUE_LUA,
-            keys=[self._jobs_key, self._expires_key, self._scheduled_key, self._terminal_key],
+            keys=self._expire_keys,
             args=[str(now_ms), str(limit) if limit is not None else "-1", self._tag],
         )
         return int(res or 0)
 
     def next_due_delay(self, queues: "Sequence[str]") -> float | None:
-        """Return the delay in seconds until the next scheduled job is due, or None."""
+        """Return the delay in seconds until the next scheduled job is due, stopping on the first match."""
         if not queues:
             return None
+        queue_set = frozenset(queues)
         now_ms = int(time.time() * 1000)
-        zrange_raw = self._driver.execute_command("ZRANGE", self._scheduled_key, 0, -1, "WITHSCORES")
-        pairs = _parse_zrange_withscores(zrange_raw)
-        if not pairs:
-            return None
-        jids = [jid for jid, _ in pairs]
-        raw_records = self._driver.execute_command("HMGET", self._jobs_key, *jids)
-        return self._compute_next_due_delay(pairs, raw_records, queues, now_ms)
+        offset = 0
+        prev_first_id: str | None = None
+        while True:
+            zrange_raw = self._driver.execute_command(
+                "ZRANGE", self._scheduled_key, offset, offset + _LIST_CHUNK_SIZE - 1, "WITHSCORES"
+            )
+            pairs = _parse_zrange_withscores(zrange_raw)
+            if not pairs:
+                return None
+            batch_pairs, prev_first_id, done = self._slice_ordered_chunk(
+                pairs, pairs[0][0], offset, _LIST_CHUNK_SIZE, prev_first_id
+            )
+            if not batch_pairs:
+                return None
+            jids = [jid for jid, _ in batch_pairs]
+            raw_records = self._driver.execute_command("HMGET", self._jobs_key, *jids)
+            delay = self._first_due_delay_in_chunk(batch_pairs, raw_records, queue_set, now_ms)
+            if delay is not None:
+                return delay
+            if done:
+                return None
+            offset += _LIST_CHUNK_SIZE
 
     def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -1442,7 +1710,7 @@ class SyncRESPQueueStore(
         ttl_ms = max(1, int(ttl_seconds * 1000))
         res = self._driver.eval_script(
             _STORE_ACQUIRE_LEASE_LUA,
-            keys=[self._lease_key(lease_key)],
+            keys=(self._lease_key(lease_key),),
             args=[owner_id, str(ttl_ms)],
         )
         return int(res or 0) == 1
@@ -1451,7 +1719,7 @@ class SyncRESPQueueStore(
         """Release a held distributed leader lease."""
         res = self._driver.eval_script(
             _STORE_RELEASE_LEASE_LUA,
-            keys=[self._lease_key(lease_key)],
+            keys=(self._lease_key(lease_key),),
             args=[owner_id],
         )
         return int(res or 0) == 1
@@ -1485,8 +1753,24 @@ class AsyncRESPQueueStore(
         return jid
 
     async def enqueue_many(self, entries: "Sequence[QueueEntry]") -> list[str]:
-        """Bulk-enqueue job entries and return their assigned job_id values."""
-        return [await self.enqueue(entry) for entry in entries]
+        """Bulk-enqueue job entries using pipelined EVAL chunks with deduplicated queue wakeups."""
+        if not entries:
+            return []
+        jids, prepared, wakeups = self._prepare_enqueue_batch(entries)
+        pipeline_fn: Callable[[list[tuple[Any, ...]]], Awaitable[Any]] | None = getattr(
+            self._driver, "execute_pipeline", None
+        )
+        if callable(pipeline_fn):
+            commands = [("EVAL", _STORE_ENQUEUE_LUA, len(keys), *keys, *args) for keys, args in prepared]
+            for start in range(0, len(commands), _LIST_CHUNK_SIZE):
+                await pipeline_fn(commands[start : start + _LIST_CHUNK_SIZE])
+        else:
+            for keys, args in prepared:
+                await self._driver.eval_script(_STORE_ENQUEUE_LUA, keys=keys, args=args)
+        if self._notification_source is not None:
+            for queue_name, last_jid in wakeups.items():
+                await self._notification_source.publish(f"vtb:queue:{queue_name}", f"wakeup:{last_jid}")
+        return jids
 
     async def claim(
         self,
@@ -1499,23 +1783,16 @@ class AsyncRESPQueueStore(
         """Atomically claim up to limit ready jobs under a visibility lease."""
         if not queues or limit <= 0:
             return []
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
-        keys = [self._jobs_key, self._claimed_key, self._expires_key, *(self._ready_key(q) for q in queues)]
-        raw_items = await self._driver.eval_script(
-            _STORE_CLAIM_LUA,
-            keys=keys,
-            args=[str(limit), worker_id, str(lease_until_ms), str(now_ms)],
-        )
+        keys, args = self._build_claim_call(queues, limit, worker_id, lease_seconds)
+        raw_items = await self._driver.eval_script(_STORE_CLAIM_LUA, keys=keys, args=args)
         return self._decode_claimed_records(raw_items)
 
     async def ack(self, job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
         """Mark a fenced (job_id, attempt, worker_id) claim as completed."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_ACK_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(attempt), str(now_ms), worker_id or ""],
+            keys=self._ack_keys,
+            args=self._build_ack_args(job_id, attempt, worker_id),
         )
         return int(res or 0) > 0
 
@@ -1529,18 +1806,10 @@ class AsyncRESPQueueStore(
         worker_id: str | None = None,
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
-        now_ms = int(time.time() * 1000)
-        delay_ms_str = str(int(retry_delay_s * 1000)) if retry_delay_s is not None else ""
         res = await self._driver.eval_script(
             _STORE_NACK_LUA,
-            keys=[
-                self._jobs_key,
-                self._claimed_key,
-                self._scheduled_key,
-                self._terminal_key,
-                self._expires_key,
-            ],
-            args=[job_id, str(attempt), error, delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+            keys=self._nack_keys,
+            args=self._build_nack_args(job_id, attempt, error, retry_delay_s, worker_id),
         )
         return int(res or 0) > 0
 
@@ -1553,12 +1822,10 @@ class AsyncRESPQueueStore(
         delay_seconds: float | None = None,
     ) -> bool:
         """Return a claimed job to ready status without incrementing attempt."""
-        now_ms = int(time.time() * 1000)
-        delay_ms_str = str(int(delay_seconds * 1000)) if delay_seconds is not None and delay_seconds > 0 else ""
         res = await self._driver.eval_script(
             _STORE_RELEASE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._scheduled_key, self._expires_key],
-            args=[job_id, str(attempt), delay_ms_str, str(now_ms), self._tag, worker_id or ""],
+            keys=self._release_keys,
+            args=self._build_release_args(job_id, attempt, worker_id, delay_seconds),
         )
         return int(res or 0) > 0
 
@@ -1572,12 +1839,10 @@ class AsyncRESPQueueStore(
         """Extend the visibility lease for active (job_ids, worker_id) claims."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         res = await self._driver.eval_script(
             _STORE_HEARTBEAT_LUA,
-            keys=[self._jobs_key, self._claimed_key],
-            args=[worker_id, str(lease_until_ms), str(now_ms), *job_ids],
+            keys=self._jobs_claimed_keys,
+            args=self._build_heartbeat_args(job_ids, worker_id, lease_seconds),
         )
         return int(res or 0)
 
@@ -1585,11 +1850,10 @@ class AsyncRESPQueueStore(
         """Flag an active claimed job as cancel-requested without clearing its worker lease."""
         if not job_id:
             return False
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_REQUEST_CANCEL_LUA,
-            keys=[self._jobs_key],
-            args=[job_id, str(now_ms)],
+            keys=self._jobs_only_keys,
+            args=[job_id, str(int(time.time() * 1000))],
         )
         return int(res or 0) > 0
 
@@ -1601,46 +1865,43 @@ class AsyncRESPQueueStore(
         lease_seconds: float,
     ) -> QueueHeartbeatResult:
         """Renew leases for job_ids and report renewed, missed, and cancel-requested jobs."""
-        ids = _normalize_job_ids(job_ids)
+        ids = normalize_job_ids(job_ids)
         if not ids:
             return QueueHeartbeatResult()
-        now_ms = int(time.time() * 1000)
-        lease_until_ms = now_ms + int(lease_seconds * 1000)
         res = await self._driver.eval_script(
             _STORE_RENEW_CLAIMS_LUA,
-            keys=[self._jobs_key, self._claimed_key],
-            args=[worker_id, str(lease_until_ms), str(now_ms), *ids],
+            keys=self._jobs_claimed_keys,
+            args=self._build_heartbeat_args(ids, worker_id, lease_seconds),
         )
         return self._build_renew_claims_result(ids, res)
 
     async def reap_stale(self, *, lease_seconds: float = 300.0) -> int:
-        """Reap abandoned in-flight claims back into ready status."""
+        """Reap abandoned in-flight claims in bounded Lua chunks until drained."""
         _ = lease_seconds
-        now_ms = int(time.time() * 1000)
-        res = await self._driver.eval_script(
-            _STORE_REAP_STALE_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[str(now_ms), self._tag],
-        )
-        return int(res or 0)
+        args = self._build_reap_args()
+        total = 0
+        while True:
+            reaped = int(await self._driver.eval_script(_STORE_REAP_STALE_LUA, keys=self._ack_keys, args=args) or 0)
+            total += reaped
+            if reaped < _REAP_CHUNK_SIZE:
+                break
+        return total
 
     async def promote_scheduled(self, *, limit: int = 100) -> int:
         """Promote due scheduled jobs into ready status."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_PROMOTE_SCHEDULED_LUA,
-            keys=[self._jobs_key, self._scheduled_key],
-            args=[str(now_ms), str(limit), self._tag],
+            keys=self._jobs_scheduled_keys,
+            args=self._build_promote_args(limit),
         )
         return int(res or 0)
 
     async def cancel(self, job_id: str) -> bool:
         """Cancel an enqueued or scheduled job."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_CANCEL_LUA,
-            keys=[self._jobs_key, self._scheduled_key, self._terminal_key, self._expires_key],
-            args=[job_id, str(now_ms), self._tag],
+            keys=self._cancel_keys,
+            args=self._build_cancel_args(job_id),
         )
         return int(res or 0) > 0
 
@@ -1653,28 +1914,17 @@ class AsyncRESPQueueStore(
         error: str | None = None,
     ) -> bool:
         """Cancel a claimed job fenced by attempt and optional worker identifier."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_CANCEL_CLAIMED_LUA,
-            keys=[self._jobs_key, self._claimed_key, self._terminal_key, self._expires_key],
-            args=[
-                job_id,
-                str(attempt),
-                "1" if error is not None else "0",
-                error or "",
-                str(now_ms),
-                worker_id or "",
-            ],
+            keys=self._ack_keys,
+            args=self._build_cancel_claimed_args(job_id, attempt, worker_id, error),
         )
         return int(res or 0) > 0
 
     async def get_entry(self, job_id: str) -> QueueEntry | None:
         """Retrieve a specific queue entry by job_id."""
         raw = await self._driver.execute_command("HGET", self._jobs_key, job_id)
-        decoded = _decode_json_value(raw)
-        if not isinstance(decoded, dict):
-            return None
-        return _record_to_entry(decoded)
+        return self._decode_entry_or_none(raw)
 
     async def list_entries(
         self,
@@ -1683,23 +1933,50 @@ class AsyncRESPQueueStore(
         status: str | None = None,
         limit: int = 100,
     ) -> list[QueueEntry]:
-        """List queue entries matching optional queue and status up to limit."""
+        """List queue entries matching optional queue and status up to limit using bounded chunks."""
         if limit <= 0:
             return []
-        ordered_ids = await self._driver.execute_command("ZRANGE", self._order_key, 0, -1)
-        if not ordered_ids:
-            return []
-        str_ids = [_decode_str(jid) for jid in ordered_ids]
-        raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
-        return self._filter_entries(raw_records, queue=queue, status=status, limit=limit)
+        matched: list[QueueEntry] = []
+        if queue is None and status is None:
+            ordered_ids = await self._driver.execute_command("ZRANGE", self._order_key, 0, limit - 1)
+            if not ordered_ids:
+                return []
+            str_ids = [_decode_str(jid) for jid in ordered_ids[:limit]]
+            for start in range(0, len(str_ids), _LIST_CHUNK_SIZE):
+                chunk_ids = str_ids[start : start + _LIST_CHUNK_SIZE]
+                raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *chunk_ids)
+                self._filter_entries_into(matched, raw_records, queue=None, status=None, limit=limit)
+                if len(matched) >= limit:
+                    break
+            return matched
+
+        offset = 0
+        prev_first_id: str | None = None
+        while len(matched) < limit:
+            ordered_ids = await self._driver.execute_command(
+                "ZRANGE", self._order_key, offset, offset + _LIST_CHUNK_SIZE - 1
+            )
+            if not ordered_ids:
+                break
+            str_ids = [_decode_str(jid) for jid in ordered_ids]
+            batch_ids, prev_first_id, done = self._slice_ordered_chunk(
+                str_ids, str_ids[0], offset, _LIST_CHUNK_SIZE, prev_first_id
+            )
+            if not batch_ids:
+                break
+            raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *batch_ids)
+            self._filter_entries_into(matched, raw_records, queue=queue, status=status, limit=limit)
+            if done:
+                break
+            offset += _LIST_CHUNK_SIZE
+        return matched
 
     async def get_statistics(self, queue: str | None = None) -> dict[str, int]:
-        """Return aggregated per-status, DLQ, and total counts."""
-        now_ms = int(time.time() * 1000)
+        """Return aggregated per-status, DLQ, and total counts from maintained counter hash."""
         res = await self._driver.eval_script(
             _STORE_GET_STATISTICS_LUA,
-            keys=[self._jobs_key],
-            args=[queue or "", str(now_ms)],
+            keys=self._stats_keys,
+            args=[queue or "", str(int(time.time() * 1000))],
         )
         return self._decode_statistics(res)
 
@@ -1713,18 +1990,10 @@ class AsyncRESPQueueStore(
         status_scope: Literal["unfinished", "unclaimed", "claimed"] = "unfinished",
     ) -> bool:
         """Atomically replace a job's payload when status scope, attempt, and expected bytes match."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_REPLACE_PAYLOAD_LUA,
-            keys=[self._jobs_key],
-            args=[
-                job_id,
-                str(attempt),
-                base64.b64encode(expected).decode("ascii"),
-                base64.b64encode(payload).decode("ascii"),
-                str(now_ms),
-                status_scope,
-            ],
+            keys=self._jobs_only_keys,
+            args=self._build_replace_payload_args(job_id, attempt, expected, payload, status_scope),
         )
         return int(res or 0) > 0
 
@@ -1732,14 +2001,7 @@ class AsyncRESPQueueStore(
         """Delete terminal queue records completed before before_ms up to limit."""
         res = await self._driver.eval_script(
             _STORE_CLEANUP_TERMINAL_LUA,
-            keys=[
-                self._jobs_key,
-                self._order_key,
-                self._terminal_key,
-                self._expires_key,
-                self._claimed_key,
-                self._by_key_hash,
-            ],
+            keys=self._cleanup_keys,
             args=[str(before_ms), str(limit) if limit is not None else "-1"],
         )
         return int(res or 0)
@@ -1765,7 +2027,7 @@ class AsyncRESPQueueStore(
         ttl_ms = int(ttl_seconds * 1000) if ttl_seconds is not None else -1
         existing_raw = await self._driver.eval_script(
             _STORE_RESERVE_IDENTITY_LUA,
-            keys=[self._res_key(key)],
+            keys=(self._res_key(key),),
             args=[key, job_id, task_name, str(now_ms), str(ttl_ms)],
         )
         if existing_raw is None:
@@ -1783,18 +2045,17 @@ class AsyncRESPQueueStore(
         """Release an identity reservation, optionally fenced by expected_job_id."""
         res = await self._driver.eval_script(
             _STORE_RESET_IDENTITY_LUA,
-            keys=[self._res_key(key)],
+            keys=(self._res_key(key),),
             args=[expected_job_id or ""],
         )
         return int(res or 0) > 0
 
     async def assign_worker(self, job_id: str, *, worker_id: str, attempt: int) -> bool:
         """Record worker_id assignment for an active fenced claim."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_ASSIGN_WORKER_LUA,
-            keys=[self._jobs_key],
-            args=[job_id, worker_id, str(attempt), str(now_ms)],
+            keys=self._jobs_only_keys,
+            args=[job_id, worker_id, str(attempt), str(int(time.time() * 1000))],
         )
         return int(res or 0) > 0
 
@@ -1802,11 +2063,10 @@ class AsyncRESPQueueStore(
         """Update heartbeat_at_ms for active claimed jobs and return updated count."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_TOUCH_HEARTBEATS_LUA,
-            keys=[self._jobs_key],
-            args=[str(heartbeat_at_ms), str(now_ms), *job_ids],
+            keys=self._jobs_only_keys,
+            args=[str(heartbeat_at_ms), str(int(time.time() * 1000)), *job_ids],
         )
         return int(res or 0)
 
@@ -1814,27 +2074,19 @@ class AsyncRESPQueueStore(
         """Clear heartbeat_at_ms for the given job_ids and return updated count."""
         if not job_ids:
             return 0
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_NULL_HEARTBEATS_LUA,
-            keys=[self._jobs_key],
-            args=[str(now_ms), *job_ids],
+            keys=self._jobs_only_keys,
+            args=[str(int(time.time() * 1000)), *job_ids],
         )
         return int(res or 0)
 
     async def interrupt_task(self, job_id: str, *, error: str | None = None) -> bool:
         """Interrupt a pending or running job with optional error detail."""
-        now_ms = int(time.time() * 1000)
         res = await self._driver.eval_script(
             _STORE_INTERRUPT_TASK_LUA,
-            keys=[
-                self._jobs_key,
-                self._claimed_key,
-                self._scheduled_key,
-                self._terminal_key,
-                self._expires_key,
-            ],
-            args=[job_id, "1" if error is not None else "0", error or "", str(now_ms), self._tag],
+            keys=self._nack_keys,
+            args=self._build_interrupt_args(job_id, error),
         )
         return int(res or 0) > 0
 
@@ -1842,23 +2094,39 @@ class AsyncRESPQueueStore(
         """Mark overdue jobs with expires_at_ms <= now_ms as expired up to limit."""
         res = await self._driver.eval_script(
             _STORE_EXPIRE_OVERDUE_LUA,
-            keys=[self._jobs_key, self._expires_key, self._scheduled_key, self._terminal_key],
+            keys=self._expire_keys,
             args=[str(now_ms), str(limit) if limit is not None else "-1", self._tag],
         )
         return int(res or 0)
 
     async def next_due_delay(self, queues: "Sequence[str]") -> float | None:
-        """Return the delay in seconds until the next scheduled job is due, or None."""
+        """Return the delay in seconds until the next scheduled job is due, stopping on the first match."""
         if not queues:
             return None
+        queue_set = frozenset(queues)
         now_ms = int(time.time() * 1000)
-        zrange_raw = await self._driver.execute_command("ZRANGE", self._scheduled_key, 0, -1, "WITHSCORES")
-        pairs = _parse_zrange_withscores(zrange_raw)
-        if not pairs:
-            return None
-        jids = [jid for jid, _ in pairs]
-        raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *jids)
-        return self._compute_next_due_delay(pairs, raw_records, queues, now_ms)
+        offset = 0
+        prev_first_id: str | None = None
+        while True:
+            zrange_raw = await self._driver.execute_command(
+                "ZRANGE", self._scheduled_key, offset, offset + _LIST_CHUNK_SIZE - 1, "WITHSCORES"
+            )
+            pairs = _parse_zrange_withscores(zrange_raw)
+            if not pairs:
+                return None
+            batch_pairs, prev_first_id, done = self._slice_ordered_chunk(
+                pairs, pairs[0][0], offset, _LIST_CHUNK_SIZE, prev_first_id
+            )
+            if not batch_pairs:
+                return None
+            jids = [jid for jid, _ in batch_pairs]
+            raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *jids)
+            delay = self._first_due_delay_in_chunk(batch_pairs, raw_records, queue_set, now_ms)
+            if delay is not None:
+                return delay
+            if done:
+                return None
+            offset += _LIST_CHUNK_SIZE
 
     async def reserve_unique_key(self, key: str, *, ttl_seconds: float) -> bool:
         """Reserve an idempotency key for ttl_seconds."""
@@ -1876,7 +2144,7 @@ class AsyncRESPQueueStore(
         ttl_ms = max(1, int(ttl_seconds * 1000))
         res = await self._driver.eval_script(
             _STORE_ACQUIRE_LEASE_LUA,
-            keys=[self._lease_key(lease_key)],
+            keys=(self._lease_key(lease_key),),
             args=[owner_id, str(ttl_ms)],
         )
         return int(res or 0) == 1
@@ -1885,7 +2153,7 @@ class AsyncRESPQueueStore(
         """Release a held distributed leader lease."""
         res = await self._driver.eval_script(
             _STORE_RELEASE_LEASE_LUA,
-            keys=[self._lease_key(lease_key)],
+            keys=(self._lease_key(lease_key),),
             args=[owner_id],
         )
         return int(res or 0) == 1
@@ -1893,14 +2161,6 @@ class AsyncRESPQueueStore(
     async def aclose(self) -> None:
         """Close backing store connections and release resources."""
         await self._driver.close()
-
-
-def _normalize_job_ids(job_ids: "Sequence[str]") -> list[str]:
-    if isinstance(job_ids, str):
-        return [job_ids] if job_ids else []
-    ids = dict.fromkeys(job_ids)
-    ids.pop("", None)
-    return list(ids)
 
 
 def _decode_str(raw: Any) -> str:
@@ -1916,18 +2176,6 @@ def _decode_json_value(raw: Any) -> Any:
     return decode_json(raw_bytes)
 
 
-def _parse_headers_map(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): str(v) for k, v in raw.items()}
-
-
-def _parse_metadata_map(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): v for k, v in raw.items()}
-
-
 def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
     payload_b64 = rec.get("payload_b64")
     payload = base64.b64decode(payload_b64) if isinstance(payload_b64, str) else b""
@@ -1937,6 +2185,8 @@ def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
     exp = rec.get("expires_at_ms")
     comp = rec.get("completed_at_ms")
     hb = rec.get("heartbeat_at_ms")
+    worker_id = rec.get("worker_id")
+    error = rec.get("error")
     return QueueEntry(
         job_id=str(rec["job_id"]),
         queue=str(rec["queue"]),
@@ -1946,15 +2196,15 @@ def _record_to_entry(rec: dict[str, Any]) -> QueueEntry:
         max_attempts=int(rec.get("max_attempts", 3)),
         lease_until_ms=int(rec.get("lease_until_ms", 0)),
         scheduled_at_ms=int(sched) if sched is not None else None,
-        headers=_parse_headers_map(rec.get("headers")),
+        headers=parse_headers(rec.get("headers")),
         priority=int(rec.get("priority", 0)),
         expires_at_ms=int(exp) if exp is not None else None,
         completed_at_ms=int(comp) if comp is not None else None,
-        worker_id=str(rec["worker_id"]) if rec.get("worker_id") is not None else None,
+        worker_id=str(worker_id) if worker_id is not None else None,
         heartbeat_at_ms=int(hb) if hb is not None else None,
         result=result,
-        error=str(rec["error"]) if rec.get("error") is not None else None,
-        metadata=_parse_metadata_map(rec.get("metadata")),
+        error=str(error) if error is not None else None,
+        metadata=parse_metadata(rec.get("metadata")),
     )
 
 

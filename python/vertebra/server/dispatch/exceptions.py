@@ -32,6 +32,7 @@ from vertebra.telemetry.otel import TraceContext
 from vertebra.utils.concurrency import run_async
 from vertebra.utils.module_loader import import_module
 from vertebra.utils.serializers import encode_json_bytes
+from vertebra.utils.type_guards import is_async_callable
 from vertebra.utils.weak_cache import WeakIdentityCache
 
 if TYPE_CHECKING:
@@ -159,15 +160,15 @@ class ExceptionDispatchContext(msgspec.Struct, frozen=True):
             bool(getattr(hook, _OBSERVATION_EMITS_HEADERS_ATTR, False)) for hook in observation_tuple
         )
         has_async_obs = any(
-            _is_async_callable(getattr(hook, "on_direct_submit", hook)) or _is_async_callable(hook)
+            is_async_callable(getattr(hook, "on_direct_submit", hook)) or is_async_callable(hook)
             for hook in observation_tuple
         )
-        async_before = has_async_obs or any(_is_async_callable(hook) for hook in mutating_tuple)
+        async_before = has_async_obs or any(is_async_callable(hook) for hook in mutating_tuple)
         async_exc = (
             async_before
-            or any(_is_async_callable(handler) for handler in self.exception_handlers.values())
-            or any(_is_async_callable(hook) for hook in self.after_exception)
-            or (self.error_handler is not None and _is_async_callable(self.error_handler))
+            or any(is_async_callable(handler) for handler in self.exception_handlers.values())
+            or any(is_async_callable(hook) for hook in self.after_exception)
+            or (self.error_handler is not None and is_async_callable(self.error_handler))
         )
         custom = bool(
             self.exception_handlers
@@ -329,12 +330,12 @@ def has_async_direct_before_send(hooks: Sequence[BeforeSendHookHandler]) -> bool
     for hook in hooks:
         direct_headers = getattr(hook, "on_direct_headers", None)
         if direct_headers is not None:
-            if _is_async_callable(direct_headers):
+            if is_async_callable(direct_headers):
                 return True
             continue
         if getattr(hook, "on_direct_submit", None) is not None:
             continue
-        if _is_async_callable(hook):
+        if is_async_callable(hook):
             return True
     return False
 
@@ -648,15 +649,6 @@ def _claim_after_exception_notification(*exceptions: BaseException) -> bool:
             with contextlib.suppress(TypeError):
                 _NOTIFIED_EXCEPTIONS.add(item)
         return True
-
-
-def _is_async_callable(fn: Any) -> bool:
-    """Return True when fn is a coroutine function or callable instance with async __call__."""
-    if inspect.iscoroutinefunction(fn):
-        return True
-    if callable(fn) and not inspect.isclass(fn):
-        return inspect.iscoroutinefunction(type(fn).__call__)
-    return False
 
 
 _DEFAULT_CONTEXT: Final[ExceptionDispatchContext] = ExceptionDispatchContext()

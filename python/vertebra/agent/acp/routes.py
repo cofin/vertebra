@@ -19,6 +19,8 @@ from vertebra.agent.acp.models import (
 )
 from vertebra.agent.acp.service import ACPConnectionStateSnapshot, ACPService
 from vertebra.agent.core.context import AgentContext, CallerIdentity, LoweredHeaders
+from vertebra.agent.core.http import parse_accept_header
+from vertebra.agent.core.jsonrpc import INVALID_PARAMS, JSONRPCException, JSONRPCRequest, parse_request
 from vertebra.agent.core.sse import SseEventIdSequence, SseFrame, SseStreamBroker, StreamLimitExceededError
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.stream_host import (
@@ -170,7 +172,7 @@ class ACPMount:
             return
 
         raw_headers = scope.get("headers") or ()
-        headers = self._extract_headers(scope)
+        headers = LoweredHeaders.from_pairs(decode_asgi_headers(raw_headers))
 
         if "host" in headers.duplicates or not match_allowed_host(
             headers.get("host"), self.service.config.allowed_hosts
@@ -234,7 +236,7 @@ class ACPMount:
             )
             return
 
-        headers = self._extract_headers(scope)
+        headers = LoweredHeaders.from_pairs(decode_asgi_headers(scope.get("headers")))
         if "host" in headers.duplicates or not match_allowed_host(
             headers.get("host"), self.service.config.allowed_hosts
         ):
@@ -297,7 +299,7 @@ class ACPMount:
             await self._send_jsonrpc_error(send, 400, None, -32600, "Duplicate ACP-Session-Id header")
             return
 
-        raw_body = await self._read_http_body(receive, max_bytes=max_bytes)
+        raw_body = await read_asgi_body(receive, max_bytes=max_bytes, stop_on_disconnect=True)
         if raw_body is None:
             await self._send_json(
                 send,
@@ -306,109 +308,79 @@ class ACPMount:
             )
             return
 
-        frame = raw_body.strip()
-        if not frame:
-            await self._send_jsonrpc_error(send, 400, None, -32700, "Parse error")
+        parsed = self._parse_http_post_request(raw_body)
+        if not isinstance(parsed, JSONRPCRequest):
+            err_status, err_id, err_code, err_message = parsed
+            await self._send_jsonrpc_error(send, err_status, err_id, err_code, err_message)
             return
 
-        try:
-            decoded = decode_json(frame)
-        except msgspec.DecodeError:
-            await self._send_jsonrpc_error(send, 400, None, -32700, "Parse error")
+        params = dict(parsed.params) if isinstance(parsed.params, Mapping) else {}
+        resolved = await self._resolve_http_post_session(headers, context, parsed, send)
+        if resolved is None:
             return
+        session, created_new = resolved
+        await self._dispatch_http_post_request(session, parsed, params, created_new, send)
 
-        if isinstance(decoded, list):
-            await self._send_jsonrpc_error(send, 400, None, -32600, "JSON-RPC batch requests are not supported by ACP")
-            return
-
-        if not isinstance(decoded, Mapping):
-            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request")
-            return
-
-        if decoded.get("jsonrpc") != "2.0":
-            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request: jsonrpc must be '2.0'")
-            return
-
-        rpc_method = decoded.get("method")
-        if not isinstance(rpc_method, str) or not rpc_method:
-            await self._send_jsonrpc_error(send, 400, None, -32600, "Invalid Request: missing method")
-            return
-
-        is_notification = "id" not in decoded
-        req_id: str | int | None = None
-        if not is_notification:
-            raw_id = decoded["id"]
-            if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
-                await self._send_jsonrpc_error(
-                    send,
-                    400,
-                    None,
-                    -32600,
-                    "Invalid Request: request id must be a string or integer",
-                )
-                return
-            req_id = raw_id
-
-        raw_params = decoded.get("params")
-        if raw_params is None:
-            params: dict[str, Any] = {}
-        elif isinstance(raw_params, Mapping):
-            params = dict(raw_params)
-        else:
-            await self._send_jsonrpc_error(send, 400, req_id, -32602, "Invalid params: expected JSON object")
-            return
-
-        caller_owner = context.identity.owner_key()
+    async def _resolve_http_post_session(
+        self,
+        headers: LoweredHeaders,
+        context: AgentContext,
+        rpc_req: JSONRPCRequest,
+        send: _ASGISend,
+    ) -> "tuple[_HttpACPSession, bool] | None":
         header_session_id = (headers.get(_ACP_SESSION_HEADER) or "").strip()
-        session: _HttpACPSession | None = None
-        created_new = False
-
         if header_session_id:
             session = await self._get_http_session(header_session_id, context)
             if session is None:
                 await self._send_jsonrpc_error(
                     send,
                     404,
-                    req_id,
+                    rpc_req.id,
                     ACP_RESOURCE_NOT_FOUND,
                     f"ACP HTTP session not found: {header_session_id}",
                 )
-                return
-        elif is_notification:
+                return None
+            return session, False
+        if rpc_req.is_notification:
             await self._send_empty(send, 202)
-            return
-        elif rpc_method == "initialize":
-            with self._http_sessions_lock:
-                at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
-            if at_capacity:
-                await self._evict_expired_local_http_sessions()
-                with self._http_sessions_lock:
-                    at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
-            if at_capacity:
-                await self._send_json(
-                    send,
-                    503,
-                    {"error": "Service Unavailable", "detail": "ACP HTTP session capacity exceeded"},
-                )
-                return
-            session = self._create_http_session(context, caller_owner)
-            created_new = True
-        else:
+            return None
+        if rpc_req.method != "initialize":
             await self._send_jsonrpc_error(
                 send,
                 200,
-                req_id,
+                rpc_req.id,
                 -32600,
                 "ACP connection must be initialized before invoking session methods",
             )
-            return
+            return None
+        with self._http_sessions_lock:
+            at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
+        if at_capacity:
+            await self._evict_expired_local_http_sessions()
+            with self._http_sessions_lock:
+                at_capacity = len(self._http_sessions) >= _MAX_HTTP_SESSIONS
+        if at_capacity:
+            await self._send_json(
+                send,
+                503,
+                {"error": "Service Unavailable", "detail": "ACP HTTP session capacity exceeded"},
+            )
+            return None
+        return self._create_http_session(context, context.identity.owner_key()), True
 
+    async def _dispatch_http_post_request(
+        self,
+        session: "_HttpACPSession",
+        rpc_req: JSONRPCRequest,
+        params: dict[str, Any],
+        created_new: bool,
+        send: _ASGISend,
+    ) -> None:
         session_headers = [(_ACP_SESSION_HEADER_BYTES, session.session_token.encode("ascii"))]
-
-        if is_notification:
+        if rpc_req.is_notification:
             on_notification = session.connection._on_notification
             if on_notification is not None:
-                await on_notification(rpc_method, params)
+                await on_notification(rpc_req.method, params)
             await self._flush_shared_sse_broker()
             await self._send_empty(send, 202, extra_headers=session_headers)
             return
@@ -417,10 +389,10 @@ class ACPMount:
             await self._send_jsonrpc_error(
                 send,
                 200,
-                req_id,
+                rpc_req.id,
                 -32000,
                 "Too many concurrent ACP requests",
-                extra_headers=session_headers if not created_new else (),
+                extra_headers=() if created_new else session_headers,
             )
             return
 
@@ -431,23 +403,23 @@ class ACPMount:
             await self._send_jsonrpc_error(
                 send,
                 200,
-                req_id,
+                rpc_req.id,
                 -32601,
-                f"Method not found: {rpc_method}",
+                f"Method not found: {rpc_req.method}",
                 extra_headers=() if created_new else session_headers,
             )
             return
 
         session.in_flight += 1
         try:
-            result = await on_request(rpc_method, params)
+            result = await on_request(rpc_req.method, params)
         except ACPProtocolError as exc:
             if created_new:
                 await self._close_http_session(session)
             await self._send_jsonrpc_error(
                 send,
                 200,
-                req_id,
+                rpc_req.id,
                 exc.code,
                 exc.message,
                 data=exc.data,
@@ -455,13 +427,13 @@ class ACPMount:
             )
             return
         except Exception as exc:
-            logger.exception("Unhandled error in ACP HTTP request handler for %s", rpc_method)
+            logger.exception("Unhandled error in ACP HTTP request handler for %s", rpc_req.method)
             if created_new:
                 await self._close_http_session(session)
             await self._send_jsonrpc_error(
                 send,
                 200,
-                req_id,
+                rpc_req.id,
                 -32603,
                 f"Internal error: {type(exc).__name__}",
                 extra_headers=() if created_new else session_headers,
@@ -476,13 +448,40 @@ class ACPMount:
                 self._http_sessions[session.session_token] = session
 
         await self._flush_shared_sse_broker()
-
         await self._send_json(
             send,
             200,
-            {"jsonrpc": "2.0", "id": req_id, "result": result},
+            {"jsonrpc": "2.0", "id": rpc_req.id, "result": result},
             extra_headers=session_headers,
         )
+
+    @staticmethod
+    def _parse_http_post_request(raw_body: bytes) -> JSONRPCRequest | tuple[int, Any, int, str]:
+        frame = raw_body.strip()
+        if not frame:
+            return 400, None, -32700, "Parse error"
+        try:
+            decoded = decode_json(frame)
+        except msgspec.DecodeError:
+            return 400, None, -32700, "Parse error"
+        if isinstance(decoded, list):
+            return 400, None, -32600, "JSON-RPC batch requests are not supported by ACP"
+        if not isinstance(decoded, Mapping):
+            return 400, None, -32600, "Invalid Request"
+        try:
+            rpc_req = parse_request(decoded, require_object_params=True)
+        except JSONRPCException as exc:
+            if exc.error.code == INVALID_PARAMS:
+                return 400, exc.request_id, -32602, "Invalid params: expected JSON object"
+            if decoded.get("jsonrpc") != "2.0":
+                return 400, None, -32600, "Invalid Request: jsonrpc must be '2.0'"
+            raw_method = decoded.get("method")
+            if not isinstance(raw_method, str) or not raw_method:
+                return 400, None, -32600, "Invalid Request: missing method"
+            return 400, None, -32600, "Invalid Request: request id must be a string or integer"
+        if not rpc_req.is_notification and rpc_req.id is None:
+            return 400, None, -32600, "Invalid Request: request id must be a string or integer"
+        return rpc_req
 
     async def _handle_http_get(
         self,
@@ -491,7 +490,7 @@ class ACPMount:
         receive: _ASGIReceive,
         send: _ASGISend,
     ) -> None:
-        accept_types = _parse_accept_header(headers.get("accept"))
+        accept_types = parse_accept_header(headers.get("accept"))
         if "text/event-stream" not in accept_types:
             await self._send_json(
                 send,
@@ -825,14 +824,6 @@ class ACPMount:
             self._sse_broker.disconnect(session.session_token)
 
     @staticmethod
-    def _extract_headers(scope: Mapping[str, Any]) -> LoweredHeaders:
-        return LoweredHeaders.from_pairs(decode_asgi_headers(scope.get("headers")))
-
-    @staticmethod
-    async def _read_http_body(receive: _ASGIReceive, *, max_bytes: int) -> bytes | None:
-        return await read_asgi_body(receive, max_bytes=max_bytes, stop_on_disconnect=True)
-
-    @staticmethod
     async def _send_json(
         send: _ASGISend,
         status: int,
@@ -979,14 +970,3 @@ class _HttpACPSession:
         self.transport = transport
         self.in_flight = 0
         self.last_accessed = time.monotonic()
-
-
-def _parse_accept_header(raw_accept: str | None) -> tuple[str, ...]:
-    if not raw_accept:
-        return ()
-    media_types: list[str] = []
-    for part in raw_accept.split(","):
-        media = part.split(";", 1)[0].strip().lower()
-        if media:
-            media_types.append(media)
-    return tuple(media_types)

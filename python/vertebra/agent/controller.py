@@ -24,6 +24,7 @@ from vertebra.agent.core.schema import ToolCall
 from vertebra.agent.core.sse import SseFrame, SseStreamBroker
 from vertebra.agent.core.sse_cache import CacheSseStreamBroker
 from vertebra.agent.core.stream_host import StreamHostMixin
+from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.providers.types import ServiceTier
 from vertebra.agent.runtime import (
     GENERATION_OPTIONS_CONTEXT_KEY,
@@ -166,6 +167,7 @@ class AgentChatController(StreamHostMixin):
         turn_task_name: str = "vertebra.agent.turn",
         allow_client_dynamic_context: bool = False,
         workflow_engine: Any = None,
+        max_queued_turns: int = 10_000,
     ) -> None:
         self.runtime = runtime
         self.session_store = session_store if session_store is not None else MemorySessionStore()
@@ -174,6 +176,7 @@ class AgentChatController(StreamHostMixin):
         self.turn_task_name = turn_task_name
         self.allow_client_dynamic_context = bool(allow_client_dynamic_context)
         self.workflow_engine = workflow_engine
+        self._max_queued_turns = require_positive_int(max_queued_turns, "max_queued_turns")
         self._cache_store = cache_store
         self._configured_broker = stream_broker
         self._resolved_broker: SseStreamBroker | None = None
@@ -269,7 +272,7 @@ class AgentChatController(StreamHostMixin):
             if owner_store is not None:
                 await self._store_turn_owner(owner_store, turn_id, owner)
             if owner_store is None or not shared_broker:
-                self._queued_turns[turn_id] = _QueuedTurn(owner=owner)
+                self._record_queued_turn(turn_id, owner, schedule_expiry=True)
                 broker.open_topic(turn_id, owner_id=owner)
             elif isinstance(broker, HubStreamBroker):
                 broker.open_topic(turn_id, owner_id=owner)
@@ -289,8 +292,7 @@ class AgentChatController(StreamHostMixin):
                     await self._delete_turn_owner(owner_store, turn_id)
                 raise
         else:
-            queued = _QueuedTurn(owner=owner)
-            self._queued_turns[turn_id] = queued
+            queued = self._record_queued_turn(turn_id, owner)
             broker.open_topic(turn_id, owner_id=owner)
 
             async def _background_task() -> None:
@@ -326,8 +328,7 @@ class AgentChatController(StreamHostMixin):
         self._prune_streams()
         queued = self._queued_turns.get(turn_id)
         if queued is None:
-            queued = _QueuedTurn(owner=owner)
-            self._queued_turns[turn_id] = queued
+            queued = self._record_queued_turn(turn_id, owner)
         self.stream_broker.open_topic(turn_id, owner_id=owner)
         await self._run_turn_to_broker(
             request,
@@ -694,7 +695,7 @@ class AgentChatController(StreamHostMixin):
                 raise
             _LOGGER.warning("Agent turn %s failed (%s)", turn_id, type(exc).__name__)
         finally:
-            if self._replay_ttl_seconds is not None:
+            if self._replay_ttl_seconds is not None and self._queued_turns.get(turn_id) is queued:
                 queued.expires_at = time.monotonic() + self._replay_ttl_seconds
                 self._expiring_turns.append((queued.expires_at, turn_id))
 
@@ -764,6 +765,24 @@ class AgentChatController(StreamHostMixin):
             return None
         return raw.decode("utf-8")
 
+    def _record_queued_turn(
+        self,
+        turn_id: str,
+        owner: str,
+        *,
+        schedule_expiry: bool = False,
+    ) -> "_QueuedTurn":
+        queued = _QueuedTurn(owner=owner)
+        if schedule_expiry and self._replay_ttl_seconds is not None:
+            queued.expires_at = time.monotonic() + self._replay_ttl_seconds
+            self._expiring_turns.append((queued.expires_at, turn_id))
+        self._queued_turns[turn_id] = queued
+        while len(self._queued_turns) > self._max_queued_turns:
+            oldest_turn_id = next(iter(self._queued_turns))
+            self._queued_turns.pop(oldest_turn_id, None)
+            self.stream_broker.close_session(oldest_turn_id)
+        return queued
+
     def _prune_streams(self) -> None:
         """Close finished turn streams whose replay window has passed, oldest deadline first."""
         expiring = self._expiring_turns
@@ -771,9 +790,11 @@ class AgentChatController(StreamHostMixin):
             return
         now = time.monotonic()
         while expiring and expiring[0][0] <= now:
-            _, turn_id = expiring.popleft()
-            self._queued_turns.pop(turn_id, None)
-            self.stream_broker.close_session(turn_id)
+            deadline, turn_id = expiring.popleft()
+            queued = self._queued_turns.get(turn_id)
+            if queued is not None and queued.expires_at == deadline:
+                self._queued_turns.pop(turn_id, None)
+                self.stream_broker.close_session(turn_id)
 
     def _resolve_owner(self, context: AgentContext | None) -> str:
         ctx = context or AgentContext.current()

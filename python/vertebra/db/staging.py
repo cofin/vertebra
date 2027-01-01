@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
-from vertebra.db.arrow import ArrowCursor, write_arrow_shm
+from vertebra.db.arrow import ArrowCursor, is_shm_arrow_buffer, write_arrow_shm
 from vertebra.storage import AsyncObjectStore, SyncObjectStore
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
@@ -60,22 +60,27 @@ class ObjectStoreStaging:
         compression: str = "ZSTD",
     ) -> None:
         """Write `cursor` synchronously to an `ObjectStore`, `SQLSpecObjectStoreBackend`, or scheme-qualified URI."""
-        if store is not None and hasattr(store, "write_arrow_cursor_sync"):
+        write_arrow_cursor_fn: Callable[..., Any] | None = (
+            getattr(store, "write_arrow_cursor_sync", None) if store is not None else None
+        )
+        if callable(write_arrow_cursor_fn):
             object_key = cls._resolve_backend_path(store, destination_uri)
             file_fmt = cls._normalize_backend_file_format(format)
             if file_fmt in {"parquet", "arrow-ipc"}:
                 comp = cls._normalize_compression(compression)
                 if file_fmt == "parquet" and comp is not None:
-                    store.write_arrow_cursor_sync(object_key, cursor, file_format=file_fmt, compression=comp)
+                    write_arrow_cursor_fn(object_key, cursor, file_format=file_fmt, compression=comp)
                 else:
-                    store.write_arrow_cursor_sync(object_key, cursor, file_format=file_fmt)
+                    write_arrow_cursor_fn(object_key, cursor, file_format=file_fmt)
                 return
             payload = cls._serialize_cursor(cursor, format=format, compression=compression)
-            if hasattr(store, "write_bytes_sync"):
-                store.write_bytes_sync(object_key, payload)
+            write_bytes_fn: Callable[..., Any] | None = getattr(store, "write_bytes_sync", None)
+            if callable(write_bytes_fn):
+                write_bytes_fn(object_key, payload)
                 return
-            if hasattr(store, "write_text_sync"):
-                store.write_text_sync(object_key, payload.decode("utf-8"))
+            write_text_fn: Callable[..., Any] | None = getattr(store, "write_text_sync", None)
+            if callable(write_text_fn):
+                write_text_fn(object_key, payload.decode("utf-8"))
                 return
 
         resolved_store, object_key = cls.resolve_sync_store(store, destination_uri)
@@ -97,22 +102,27 @@ class ObjectStoreStaging:
         compression: str = "ZSTD",
     ) -> None:
         """Write `cursor` asynchronously to an `ObjectStore`, `SQLSpecObjectStoreBackend`, or scheme-qualified URI."""
-        if store is not None and hasattr(store, "write_arrow_cursor_async"):
+        write_arrow_cursor_fn: Callable[..., Any] | None = (
+            getattr(store, "write_arrow_cursor_async", None) if store is not None else None
+        )
+        if callable(write_arrow_cursor_fn):
             object_key = cls._resolve_backend_path(store, destination_uri)
             file_fmt = cls._normalize_backend_file_format(format)
             if file_fmt in {"parquet", "arrow-ipc"}:
                 comp = cls._normalize_compression(compression)
                 if file_fmt == "parquet" and comp is not None:
-                    await store.write_arrow_cursor_async(object_key, cursor, file_format=file_fmt, compression=comp)
+                    await write_arrow_cursor_fn(object_key, cursor, file_format=file_fmt, compression=comp)
                 else:
-                    await store.write_arrow_cursor_async(object_key, cursor, file_format=file_fmt)
+                    await write_arrow_cursor_fn(object_key, cursor, file_format=file_fmt)
                 return
             payload = cls._serialize_cursor(cursor, format=format, compression=compression)
-            if hasattr(store, "write_bytes_async"):
-                await store.write_bytes_async(object_key, payload)
+            write_bytes_fn: Callable[..., Any] | None = getattr(store, "write_bytes_async", None)
+            if callable(write_bytes_fn):
+                await write_bytes_fn(object_key, payload)
                 return
-            if hasattr(store, "write_text_async"):
-                await store.write_text_async(object_key, payload.decode("utf-8"))
+            write_text_fn: Callable[..., Any] | None = getattr(store, "write_text_async", None)
+            if callable(write_text_fn):
+                await write_text_fn(object_key, payload.decode("utf-8"))
                 return
 
         resolved_store, object_key = cls.resolve_async_store(store, destination_uri)
@@ -134,17 +144,22 @@ class ObjectStoreStaging:
         format: str,
     ) -> ArrowCursor:
         """Read an `ArrowCursor` synchronously from an `ObjectStore`, `SQLSpecObjectStoreBackend`, or URI."""
-        if store is not None and hasattr(store, "read_arrow_sync"):
+        read_arrow_fn: Callable[..., Any] | None = (
+            getattr(store, "read_arrow_sync", None) if store is not None else None
+        )
+        if callable(read_arrow_fn):
             object_key = cls._resolve_backend_path(store, uri)
             file_fmt = cls._normalize_backend_file_format(format)
             if file_fmt in {"parquet", "arrow-ipc"}:
-                res = store.read_arrow_sync(object_key, file_format=file_fmt)
+                res = read_arrow_fn(object_key, file_format=file_fmt)
                 return cls._coerce_arrow_result(res, format=format)
-            if hasattr(store, "read_bytes_sync"):
-                raw_bytes = bytes(store.read_bytes_sync(object_key))
+            read_bytes_fn: Callable[..., Any] | None = getattr(store, "read_bytes_sync", None)
+            if callable(read_bytes_fn):
+                raw_bytes = bytes(read_bytes_fn(object_key))
                 return cls._deserialize_bytes(raw_bytes, format=format)
-            if hasattr(store, "read_text_sync"):
-                raw_text = store.read_text_sync(object_key)
+            read_text_fn: Callable[..., Any] | None = getattr(store, "read_text_sync", None)
+            if callable(read_text_fn):
+                raw_text = read_text_fn(object_key)
                 return cls._deserialize_bytes(raw_text.encode("utf-8"), format=format)
 
         resolved_store, object_key = cls.resolve_sync_store(store, uri)
@@ -165,17 +180,22 @@ class ObjectStoreStaging:
         format: str,
     ) -> ArrowCursor:
         """Read an `ArrowCursor` asynchronously from an `ObjectStore`, `SQLSpecObjectStoreBackend`, or URI."""
-        if store is not None and hasattr(store, "read_arrow_async"):
+        read_arrow_fn: Callable[..., Any] | None = (
+            getattr(store, "read_arrow_async", None) if store is not None else None
+        )
+        if callable(read_arrow_fn):
             object_key = cls._resolve_backend_path(store, uri)
             file_fmt = cls._normalize_backend_file_format(format)
             if file_fmt in {"parquet", "arrow-ipc"}:
-                res = await store.read_arrow_async(object_key, file_format=file_fmt)
+                res = await read_arrow_fn(object_key, file_format=file_fmt)
                 return cls._coerce_arrow_result(res, format=format)
-            if hasattr(store, "read_bytes_async"):
-                raw_bytes = bytes(await store.read_bytes_async(object_key))
+            read_bytes_fn: Callable[..., Any] | None = getattr(store, "read_bytes_async", None)
+            if callable(read_bytes_fn):
+                raw_bytes = bytes(await read_bytes_fn(object_key))
                 return cls._deserialize_bytes(raw_bytes, format=format)
-            if hasattr(store, "read_text_async"):
-                raw_text = await store.read_text_async(object_key)
+            read_text_fn: Callable[..., Any] | None = getattr(store, "read_text_async", None)
+            if callable(read_text_fn):
+                raw_text = await read_text_fn(object_key)
                 return cls._deserialize_bytes(raw_text.encode("utf-8"), format=format)
 
         resolved_store, object_key = cls.resolve_async_store(store, uri)
@@ -332,7 +352,7 @@ class ObjectStoreStaging:
     def _coerce_arrow_result(cls, res: Any, *, format: str) -> ArrowCursor:
         if isinstance(res, ArrowCursor):
             return res
-        if hasattr(res, "shm_name") and hasattr(res, "byte_len") and hasattr(res, "buffer_view"):
+        if is_shm_arrow_buffer(res):
             return ArrowCursor(res)
         if isinstance(res, (bytes, bytearray, memoryview)):
             return cls._deserialize_bytes(bytes(res), format=format)

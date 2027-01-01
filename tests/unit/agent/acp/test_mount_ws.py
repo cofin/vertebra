@@ -1264,3 +1264,56 @@ async def test_acp_mount_evicts_expired_local_http_sessions_before_capacity_503(
         assert init_2.status_code == 200
         assert token_1 not in mount._http_sessions
         assert init_2.headers["acp-session-id"] in mount._http_sessions
+
+
+@pytest.mark.parametrize("accept_header", ["text/event-stream;q=0", "application/json, text/event-stream; q=0.0"])
+async def test_acp_mount_rejects_sse_accept_with_zero_quality(accept_header: str) -> None:
+    """ACPMount rejects GET SSE requests when text/event-stream has q=0."""
+    service = ACPService(
+        runtime=AgentRuntime(agent=Agent(name="q0-acp"), model_provider=_CountingProvider()),
+        config=ACPConfig(enable_http_transport=True),
+    )
+    mount = ACPMount(service)
+    app = Vertebra()
+    app.mount("/acp", mount, protocol="asgi")
+
+    async with AsyncTestClient(app) as client:
+        resp = await client.get("/acp", headers={"Accept": accept_header, "ACP-Session-Id": "missing"})
+        assert resp.status_code == 406
+
+
+@pytest.mark.parametrize(
+    ("raw_body", "expected_code", "expected_message"),
+    [
+        (b"", -32700, "Parse error"),
+        (b"[{", -32700, "Parse error"),
+        (b"[]", -32600, "JSON-RPC batch requests are not supported by ACP"),
+        (b'"str"', -32600, "Invalid Request"),
+        (b'{"jsonrpc":"1.0","id":1,"method":"initialize"}', -32600, "Invalid Request: jsonrpc must be '2.0'"),
+        (b'{"jsonrpc":"2.0","id":1}', -32600, "Invalid Request: missing method"),
+        (
+            b'{"jsonrpc":"2.0","id":null,"method":"initialize"}',
+            -32600,
+            "Invalid Request: request id must be a string or integer",
+        ),
+        (
+            b'{"jsonrpc":"2.0","id":true,"method":"initialize"}',
+            -32600,
+            "Invalid Request: request id must be a string or integer",
+        ),
+        (
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":[]}',
+            -32602,
+            "Invalid params: expected JSON object",
+        ),
+    ],
+)
+def test_acp_mount_parse_http_post_request_preserves_error_contracts(
+    raw_body: bytes,
+    expected_code: int,
+    expected_message: str,
+) -> None:
+    """ACPMount._parse_http_post_request preserves exact JSON-RPC error codes and messages."""
+    parsed = ACPMount._parse_http_post_request(raw_body)
+    assert isinstance(parsed, tuple)
+    assert parsed == (400, 1 if expected_code == -32602 else None, expected_code, expected_message)

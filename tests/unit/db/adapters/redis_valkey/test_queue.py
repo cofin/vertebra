@@ -89,6 +89,10 @@ class _ValkeyInMemoryRESPDriver:
         if cmd == "ZRANGE":
             zset = self.zsets[str(parts[1])]
             ordered = sorted(zset.items(), key=lambda pair: (pair[1], pair[0]))
+            if len(parts) >= 4 and isinstance(parts[2], int) and isinstance(parts[3], int):
+                start = max(0, int(parts[2]))
+                stop = int(parts[3])
+                ordered = ordered[start:] if stop < 0 else ordered[start : stop + 1]
             if "WITHSCORES" in parts:
                 out: list[Any] = []
                 for member, score in ordered:
@@ -97,6 +101,15 @@ class _ValkeyInMemoryRESPDriver:
             return [member for member, _ in ordered]
         msg = f"Unsupported command {cmd}"
         raise NotImplementedError(msg)
+
+    def _inc_stat(self, jobs_key: str, queue: str, bucket: str, delta: int = 1) -> None:
+        stats_key = f"{jobs_key[:-4]}stats"
+        field = f"q:{queue}:{bucket}"
+        new_val = int(self.hashes[stats_key].get(field, "0")) + delta
+        if new_val <= 0:
+            self.hashes[stats_key].pop(field, None)
+        else:
+            self.hashes[stats_key][field] = str(new_val)
 
     def eval_script(
         self,
@@ -115,8 +128,10 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[order_key][jid] = float(self.seq)
             if sched_s and int(sched_s) > int(now_ms_s):
                 self.zsets[sched_key][jid] = float(sched_s)
+                self._inc_stat(jobs_key, queue, "scheduled", 1)
             else:
                 self.zsets[ready_key][jid] = float((-int(prio_s) * 1_000_000) + self.seq)
+                self._inc_stat(jobs_key, queue, "ready", 1)
             if exp_s:
                 self.zsets[exp_key][jid] = float(exp_s)
             if idem_key:
@@ -153,6 +168,8 @@ class _ValkeyInMemoryRESPDriver:
                         self.hashes[jobs_key][jid] = encoded
                         self.zsets[exp_key].pop(jid, None)
                         self.zsets[claimed_key][jid] = float(lease_until_s)
+                        self._inc_stat(jobs_key, str(data["queue"]), "ready", -1)
+                        self._inc_stat(jobs_key, str(data["queue"]), "claimed", 1)
                         claimed.append(encoded)
             return claimed
 
@@ -177,6 +194,8 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[claimed_key].pop(jid, None)
             self.zsets[exp_key].pop(jid, None)
             self.zsets[terminal_key][jid] = float(comp_ms)
+            self._inc_stat(jobs_key, str(data["queue"]), "claimed", -1)
+            self._inc_stat(jobs_key, str(data["queue"]), "completed", 1)
             return 1
 
         if script is resp_queue_store_mod._STORE_NACK_LUA:
@@ -201,12 +220,14 @@ class _ValkeyInMemoryRESPDriver:
             data["worker_id"] = None
             data["cancel_requested"] = False
             data["updated_at_ms"] = now_ms
+            self._inc_stat(jobs_key, str(data["queue"]), "claimed", -1)
             if int(data["attempt"]) >= int(data["max_attempts"]) or delay_ms_s == "":
                 comp_ms = data.get("completed_at_ms") or now_ms
                 data["status"] = "dead_letter"
                 data["completed_at_ms"] = comp_ms
                 self.zsets[exp_key].pop(jid, None)
                 self.zsets[terminal_key][jid] = float(comp_ms)
+                self._inc_stat(jobs_key, str(data["queue"]), "dead_letter", 1)
             else:
                 data["attempt"] = int(data["attempt"]) + 1
                 data["status"] = "ready"
@@ -215,11 +236,13 @@ class _ValkeyInMemoryRESPDriver:
                     sched = now_ms + delay_val
                     data["scheduled_at_ms"] = sched
                     self.zsets[sched_key][jid] = float(sched)
+                    self._inc_stat(jobs_key, str(data["queue"]), "scheduled", 1)
                 else:
                     data["scheduled_at_ms"] = None
                     prio = int(data.get("priority") or 0)
                     seq = int(data.get("seq") or 0)
                     self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+                    self._inc_stat(jobs_key, str(data["queue"]), "ready", 1)
                 if data.get("expires_at_ms") is not None:
                     self.zsets[exp_key][jid] = float(data["expires_at_ms"])
             self.hashes[jobs_key][jid] = encode_json(data)
@@ -237,6 +260,11 @@ class _ValkeyInMemoryRESPDriver:
                 raw = self.hashes[jobs_key].pop(jid, None)
                 if raw:
                     data = decode_json(raw.encode("utf-8"))
+                    bucket = str(data.get("status") or "")
+                    if bucket == "interrupted":
+                        bucket = "cancelled"
+                    if bucket:
+                        self._inc_stat(jobs_key, str(data["queue"]), bucket, -1)
                     headers = data.get("headers") if isinstance(data.get("headers"), dict) else {}
                     for hk in (headers.get("key"), headers.get("idempotency_key")):
                         if hk:
@@ -319,9 +347,11 @@ class _ValkeyInMemoryRESPDriver:
                     data["updated_at_ms"] = now_ms
                     self.hashes[jobs_key][jid] = encode_json(data)
                     self.zsets[f"{tag}:ready:{data['queue']}"].pop(jid, None)
-                    self.zsets[sched_key].pop(jid, None)
+                    was_sched = self.zsets[sched_key].pop(jid, None) is not None
                     self.zsets[exp_key].pop(jid, None)
                     self.zsets[terminal_key][jid] = float(comp_ms)
+                    self._inc_stat(jobs_key, str(data["queue"]), "scheduled" if was_sched else "ready", -1)
+                    self._inc_stat(jobs_key, str(data["queue"]), "expired", 1)
                     expired += 1
             return expired
 
@@ -352,44 +382,123 @@ class _ValkeyInMemoryRESPDriver:
             return 1
 
         if script is resp_queue_store_mod._STORE_GET_STATISTICS_LUA:
-            jobs_key = keys[0]
-            queue_filter, now_ms = str(args[0]), int(args[1])
-            ready_cnt = scheduled_cnt = claimed_cnt = completed_cnt = 0
-            dead_letter_cnt = cancelled_cnt = expired_cnt = total_cnt = 0
-            for raw in self.hashes[jobs_key].values():
-                data = decode_json(raw.encode("utf-8"))
-                if queue_filter and data.get("queue") != queue_filter:
+            stats_key = keys[0]
+            queue_filter = str(args[0])
+            buckets: dict[str, int] = dict.fromkeys(
+                ("ready", "scheduled", "claimed", "completed", "dead_letter", "cancelled", "expired"),
+                0,
+            )
+            prefix = f"q:{queue_filter}:" if queue_filter else ""
+            for field, raw_val in self.hashes[stats_key].items():
+                count = int(raw_val)
+                if count <= 0:
                     continue
-                total_cnt += 1
-                st = data.get("status")
-                if st == "ready":
-                    sched = data.get("scheduled_at_ms")
-                    if sched is not None and int(sched) > now_ms:
-                        scheduled_cnt += 1
-                    else:
-                        ready_cnt += 1
-                elif st == "scheduled":
-                    scheduled_cnt += 1
-                elif st == "claimed":
-                    claimed_cnt += 1
-                elif st == "completed":
-                    completed_cnt += 1
-                elif st == "dead_letter":
-                    dead_letter_cnt += 1
-                elif st in ("cancelled", "interrupted"):
-                    cancelled_cnt += 1
-                elif st == "expired":
-                    expired_cnt += 1
+                if not queue_filter:
+                    st = field.rsplit(":", 1)[-1]
+                elif field.startswith(prefix):
+                    st = field[len(prefix) :]
+                else:
+                    continue
+                if st in buckets:
+                    buckets[st] += count
+            total_cnt = sum(buckets.values())
             return [
-                ready_cnt,
-                scheduled_cnt,
-                claimed_cnt,
-                completed_cnt,
-                dead_letter_cnt,
-                cancelled_cnt,
-                expired_cnt,
+                buckets["ready"],
+                buckets["scheduled"],
+                buckets["claimed"],
+                buckets["completed"],
+                buckets["dead_letter"],
+                buckets["cancelled"],
+                buckets["expired"],
                 total_cnt,
             ]
+
+        if script is resp_queue_store_mod._STORE_REAP_STALE_LUA:
+            jobs_key, claimed_key, terminal_key, exp_key = keys
+            now_ms, tag = int(args[0]), str(args[1])
+            limit = int(args[2]) if len(args) > 2 else 500
+            stale = [j for j, s in sorted(self.zsets[claimed_key].items(), key=lambda p: p[1]) if s <= now_ms][:limit]
+            reaped = 0
+            for jid in stale:
+                self.zsets[claimed_key].pop(jid, None)
+                raw = self.hashes[jobs_key].get(jid)
+                if not raw:
+                    continue
+                data = decode_json(raw.encode("utf-8"))
+                if data.get("status") != "claimed":
+                    continue
+                self._inc_stat(jobs_key, str(data["queue"]), "claimed", -1)
+                data["worker_id"] = None
+                data["lease_until_ms"] = 0
+                data["cancel_requested"] = False
+                data["updated_at_ms"] = now_ms
+                if int(data["attempt"]) >= int(data["max_attempts"]):
+                    comp_ms = data.get("completed_at_ms") or now_ms
+                    data["status"] = "dead_letter"
+                    data["completed_at_ms"] = comp_ms
+                    if data.get("error") is None:
+                        data["error"] = "Visibility lease expired"
+                    self.zsets[exp_key].pop(jid, None)
+                    self.zsets[terminal_key][jid] = float(comp_ms)
+                    self._inc_stat(jobs_key, str(data["queue"]), "dead_letter", 1)
+                else:
+                    data["status"] = "ready"
+                    data["attempt"] = int(data["attempt"]) + 1
+                    prio = int(data.get("priority") or 0)
+                    seq = int(data.get("seq") or 0)
+                    self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+                    if data.get("expires_at_ms") is not None:
+                        self.zsets[exp_key][jid] = float(data["expires_at_ms"])
+                    self._inc_stat(jobs_key, str(data["queue"]), "ready", 1)
+                self.hashes[jobs_key][jid] = encode_json(data)
+                reaped += 1
+            return reaped
+
+        if script is resp_queue_store_mod._STORE_PROMOTE_SCHEDULED_LUA:
+            jobs_key, sched_key = keys
+            now_ms, limit, tag = int(args[0]), int(args[1]), str(args[2])
+            items = [j for j, s in sorted(self.zsets[sched_key].items(), key=lambda p: p[1]) if s <= now_ms][:limit]
+            promoted = 0
+            for jid in items:
+                self.zsets[sched_key].pop(jid, None)
+                raw = self.hashes[jobs_key].get(jid)
+                if not raw:
+                    continue
+                data = decode_json(raw.encode("utf-8"))
+                if data.get("status") == "ready":
+                    data["scheduled_at_ms"] = None
+                    data["updated_at_ms"] = now_ms
+                    prio = int(data.get("priority") or 0)
+                    seq = int(data.get("seq") or 0)
+                    self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+                    self.hashes[jobs_key][jid] = encode_json(data)
+                    self._inc_stat(jobs_key, str(data["queue"]), "scheduled", -1)
+                    self._inc_stat(jobs_key, str(data["queue"]), "ready", 1)
+                    promoted += 1
+            return promoted
+
+        if script is resp_queue_store_mod._STORE_CANCEL_LUA:
+            jobs_key, sched_key, terminal_key, exp_key = keys
+            jid, now_ms, tag = str(args[0]), int(args[1]), str(args[2])
+            raw = self.hashes[jobs_key].get(jid)
+            if not raw:
+                return 0
+            data = decode_json(raw.encode("utf-8"))
+            if data.get("status") != "ready":
+                return 0
+            comp_ms = data.get("completed_at_ms") or now_ms
+            data["status"] = "cancelled"
+            data["lease_until_ms"] = 0
+            data["completed_at_ms"] = comp_ms
+            data["updated_at_ms"] = now_ms
+            self.hashes[jobs_key][jid] = encode_json(data)
+            self.zsets[f"{tag}:ready:{data['queue']}"].pop(jid, None)
+            was_sched = self.zsets[sched_key].pop(jid, None) is not None
+            self.zsets[exp_key].pop(jid, None)
+            self.zsets[terminal_key][jid] = float(comp_ms)
+            self._inc_stat(jobs_key, str(data["queue"]), "scheduled" if was_sched else "ready", -1)
+            self._inc_stat(jobs_key, str(data["queue"]), "cancelled", 1)
+            return 1
 
         if script is resp_queue_store_mod._STORE_ASSIGN_WORKER_LUA:
             jobs_key = keys[0]
@@ -452,6 +561,7 @@ class _ValkeyInMemoryRESPDriver:
             data = decode_json(raw.encode("utf-8"))
             if data.get("status") not in ("ready", "claimed"):
                 return 0
+            prev_status = str(data.get("status"))
             comp_ms = data.get("completed_at_ms") or now_ms
             data["status"] = "interrupted"
             data["lease_until_ms"] = 0
@@ -463,9 +573,12 @@ class _ValkeyInMemoryRESPDriver:
             self.hashes[jobs_key][jid] = encode_json(data)
             self.zsets[f"{tag}:ready:{data['queue']}"].pop(jid, None)
             self.zsets[claimed_key].pop(jid, None)
-            self.zsets[sched_key].pop(jid, None)
+            was_sched = self.zsets[sched_key].pop(jid, None) is not None
             self.zsets[exp_key].pop(jid, None)
             self.zsets[terminal_key][jid] = float(comp_ms)
+            from_bucket = "claimed" if prev_status == "claimed" else ("scheduled" if was_sched else "ready")
+            self._inc_stat(jobs_key, str(data["queue"]), from_bucket, -1)
+            self._inc_stat(jobs_key, str(data["queue"]), "cancelled", 1)
             return 1
 
         if script is resp_queue_store_mod._STORE_CANCEL_CLAIMED_LUA:
@@ -499,6 +612,8 @@ class _ValkeyInMemoryRESPDriver:
             self.zsets[claimed_key].pop(jid, None)
             self.zsets[exp_key].pop(jid, None)
             self.zsets[terminal_key][jid] = float(comp_ms)
+            self._inc_stat(jobs_key, str(data["queue"]), "claimed", -1)
+            self._inc_stat(jobs_key, str(data["queue"]), "cancelled", 1)
             return 1
 
         if script is resp_queue_store_mod._STORE_ACQUIRE_LEASE_LUA:
@@ -542,16 +657,19 @@ class _ValkeyInMemoryRESPDriver:
             data["worker_id"] = None
             data["cancel_requested"] = False
             data["updated_at_ms"] = now_ms
+            self._inc_stat(jobs_key, str(data["queue"]), "claimed", -1)
             delay_val = int(delay_ms_s) if delay_ms_s else 0
             if delay_val > 0:
                 sched = now_ms + delay_val
                 data["scheduled_at_ms"] = sched
                 self.zsets[sched_key][jid] = float(sched)
+                self._inc_stat(jobs_key, str(data["queue"]), "scheduled", 1)
             else:
                 data["scheduled_at_ms"] = None
                 prio = int(data.get("priority") or 0)
                 seq = int(data.get("seq") or 0)
                 self.zsets[f"{tag}:ready:{data['queue']}"][jid] = float((-prio * 1_000_000) + seq)
+                self._inc_stat(jobs_key, str(data["queue"]), "ready", 1)
             if data.get("expires_at_ms") is not None:
                 self.zsets[exp_key][jid] = float(data["expires_at_ms"])
             self.hashes[jobs_key][jid] = encode_json(data)
@@ -1009,3 +1127,180 @@ async def test_resp_queue_claim_removes_expires_key_and_release_restores_it(mode
         "claimed-earlier",
         "ready-later",
     ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_chunked_list_early_due_delay_reap_and_stats_transitions(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify chunked list_entries, early-exit next_due_delay, bounded reap_stale, and stats counter transitions."""
+    base_driver = _ValkeyInMemoryRESPDriver()
+    recorded_cmds: list[tuple[Any, ...]] = []
+    recorded_evals: list[tuple[str, Sequence[str], Sequence[Any]]] = []
+
+    class _TracingSyncDriver:
+        def execute_command(self, *parts: Any) -> Any:
+            recorded_cmds.append(parts)
+            return base_driver.execute_command(*parts)
+
+        def eval_script(self, script: str, keys: Sequence[str] = (), args: Sequence[Any] = ()) -> Any:
+            recorded_evals.append((script, keys, args))
+            return base_driver.eval_script(script, keys=keys, args=args)
+
+        def close(self) -> None:
+            base_driver.close()
+
+    class _TracingAsyncDriver:
+        async def execute_command(self, *parts: Any) -> Any:
+            recorded_cmds.append(parts)
+            return base_driver.execute_command(*parts)
+
+        async def eval_script(self, script: str, keys: Sequence[str] = (), args: Sequence[Any] = ()) -> Any:
+            recorded_evals.append((script, keys, args))
+            return base_driver.eval_script(script, keys=keys, args=args)
+
+        async def close(self) -> None:
+            base_driver.close()
+
+    driver: Any = _TracingSyncDriver() if mode == "sync" else _TracingAsyncDriver()
+    store_cls = resp_queue_store_mod.SyncRESPQueueStore if mode == "sync" else resp_queue_store_mod.AsyncRESPQueueStore
+    store: Any = store_cls(driver, key_prefix=f"chunk:{mode}")
+
+    assert store._jobs_key == f"{{chunk:{mode}}}:jobs"
+    assert store._stats_key == f"{{chunk:{mode}}}:stats"
+
+    now_ms = int(time.time() * 1000)
+    entries = [QueueEntry(job_id=f"j-{idx:04d}", queue="other", task_name="t", payload=b"x") for idx in range(520)]
+    entries.append(QueueEntry(job_id="target-1", queue="target", task_name="t", payload=b"y"))
+    await settle(mode, store.enqueue_many(entries))
+
+    recorded_cmds.clear()
+    unfiltered = await settle(mode, store.list_entries(limit=5))
+    assert [e.job_id for e in unfiltered] == [f"j-{idx:04d}" for idx in range(5)]
+    assert recorded_cmds[0][:4] == ("ZRANGE", store._order_key, 0, 4)
+
+    recorded_cmds.clear()
+    filtered = await settle(mode, store.list_entries(queue="target", limit=1))
+    assert [e.job_id for e in filtered] == ["target-1"]
+    zrange_cmds = [cmd for cmd in recorded_cmds if cmd[0] == "ZRANGE"]
+    assert len(zrange_cmds) == 2
+    assert zrange_cmds[0][:4] == ("ZRANGE", store._order_key, 0, 499)
+    assert zrange_cmds[1][:4] == ("ZRANGE", store._order_key, 500, 999)
+
+    sched_entries = [
+        QueueEntry(
+            job_id=f"s-{idx:04d}",
+            queue="due-first" if idx == 5 else "later",
+            task_name="t",
+            payload=b"s",
+            scheduled_at_ms=now_ms + 10_000 + idx,
+        )
+        for idx in range(600)
+    ]
+    await settle(mode, store.enqueue_many(sched_entries))
+
+    recorded_cmds.clear()
+    delay = await settle(mode, store.next_due_delay(["due-first"]))
+    assert delay is not None and delay > 0.0
+    due_zranges = [cmd for cmd in recorded_cmds if cmd[0] == "ZRANGE"]
+    assert len(due_zranges) == 1
+    assert due_zranges[0][:4] == ("ZRANGE", store._scheduled_key, 0, 499)
+
+    claimed = await settle(mode, store.claim(["other"], limit=505, worker_id="w-1", lease_seconds=0.0))
+    assert len(claimed) == 505
+    for jid in (c.job_id for c in claimed):
+        base_driver.zsets[store._claimed_key][jid] = float(now_ms - 10)
+    recorded_evals.clear()
+    assert await settle(mode, store.reap_stale()) == 505
+    reap_evals = [item for item in recorded_evals if item[0] is resp_queue_store_mod._STORE_REAP_STALE_LUA]
+    assert len(reap_evals) == 2
+    assert reap_evals[0][2][2] == "500"
+
+    assert await settle(mode, store.cancel("target-1")) is True
+    assert await settle(mode, store.promote_scheduled(limit=5)) == 0
+    base_driver.zsets[store._scheduled_key]["s-0000"] = float(now_ms - 1)
+    assert await settle(mode, store.promote_scheduled(limit=1)) == 1
+    stats = await settle(mode, store.get_statistics())
+    assert stats == {
+        "ready": 521,
+        "scheduled": 599,
+        "claimed": 0,
+        "completed": 0,
+        "dead_letter": 0,
+        "cancelled": 1,
+        "expired": 0,
+        "dlq": 0,
+        "total": 1121,
+    }
+    stats_evals = [item for item in recorded_evals if item[0] is resp_queue_store_mod._STORE_GET_STATISTICS_LUA]
+    assert stats_evals[-1][1] == (store._stats_key,)
+    assert "HVALS" not in resp_queue_store_mod._STORE_GET_STATISTICS_LUA
+    assert "cjson.decode" not in resp_queue_store_mod._STORE_GET_STATISTICS_LUA
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_resp_queue_enqueue_many_pipelines_and_deduplicates_wakeups(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify enqueue_many uses execute_pipeline when available and publishes one wakeup per unique queue."""
+    base_driver = _ValkeyInMemoryRESPDriver()
+    pipeline_batches: list[list[tuple[Any, ...]]] = []
+    published: list[tuple[str, str]] = []
+
+    class _PipelineSyncDriver:
+        def execute_pipeline(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+            batch = [tuple(cmd) for cmd in commands]
+            pipeline_batches.append(batch)
+            return [base_driver.eval_script(cmd[1], keys=cmd[3 : 3 + cmd[2]], args=cmd[3 + cmd[2] :]) for cmd in batch]
+
+        def eval_script(self, script: str, keys: Sequence[str] = (), args: Sequence[Any] = ()) -> Any:
+            return base_driver.eval_script(script, keys=keys, args=args)
+
+        def execute_command(self, *parts: Any) -> Any:
+            return base_driver.execute_command(*parts)
+
+        def close(self) -> None:
+            base_driver.close()
+
+    class _PipelineAsyncDriver:
+        async def execute_pipeline(self, commands: Sequence[Sequence[Any]]) -> list[Any]:
+            batch = [tuple(cmd) for cmd in commands]
+            pipeline_batches.append(batch)
+            return [base_driver.eval_script(cmd[1], keys=cmd[3 : 3 + cmd[2]], args=cmd[3 + cmd[2] :]) for cmd in batch]
+
+        async def eval_script(self, script: str, keys: Sequence[str] = (), args: Sequence[Any] = ()) -> Any:
+            return base_driver.eval_script(script, keys=keys, args=args)
+
+        async def execute_command(self, *parts: Any) -> Any:
+            return base_driver.execute_command(*parts)
+
+        async def close(self) -> None:
+            base_driver.close()
+
+    class _SyncNotifier:
+        def publish(self, channel: str, payload: str) -> None:
+            published.append((channel, payload))
+
+    class _AsyncNotifier:
+        async def publish(self, channel: str, payload: str) -> None:
+            published.append((channel, payload))
+
+    driver: Any = _PipelineSyncDriver() if mode == "sync" else _PipelineAsyncDriver()
+    notifier: Any = _SyncNotifier() if mode == "sync" else _AsyncNotifier()
+    store_cls = resp_queue_store_mod.SyncRESPQueueStore if mode == "sync" else resp_queue_store_mod.AsyncRESPQueueStore
+    store: Any = store_cls(driver, notification_source=notifier, key_prefix=f"pipe:{mode}")
+
+    jids = await settle(
+        mode,
+        store.enqueue_many(
+            [
+                QueueEntry(job_id="p-1", queue="q-a", task_name="t", payload=b"1"),
+                QueueEntry(job_id="p-2", queue="q-b", task_name="t", payload=b"2"),
+                QueueEntry(job_id="p-3", queue="q-a", task_name="t", payload=b"3"),
+            ]
+        ),
+    )
+    assert jids == ["p-1", "p-2", "p-3"]
+    assert len(pipeline_batches) == 1
+    assert len(pipeline_batches[0]) == 3
+    assert published == [("vtb:queue:q-a", "wakeup:p-3"), ("vtb:queue:q-b", "wakeup:p-2")]

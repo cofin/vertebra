@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import decimal
+import logging
 import sys
 import threading
 import time
@@ -1486,6 +1487,7 @@ async def test_duckdb_native_raw_json_value(mode: Literal["sync", "async"]) -> N
                 await settle(mode, client.fetch_raw_json_value(sql))
     finally:
         await settle(mode, client.close())
+
     with pytest.raises(ValueError, match="status"):
         await settle(mode, client.fetch_msgpack_bytes("invalid SQL", status=600))
     with pytest.raises(ValueError, match="json_decode_mode"):
@@ -1723,6 +1725,7 @@ async def test_duckdb_native_lazy_pool_startup_and_zero_background_threads(
         assert threading.active_count() == baseline_threads
     finally:
         await settle(mode, client.close())
+
     assert client.open_connections == 0
     assert threading.active_count() == baseline_threads
 
@@ -2939,3 +2942,59 @@ async def test_duckdb_native_load_from_arrow_requires_an_existing_table_by_defau
         assert await settle(mode, client.load_from_arrow("missing_items", table, create_if_missing=True)) == 2
     finally:
         await settle(mode, client.close())
+
+
+@pytest.mark.parametrize(
+    ("mode", "failure_stage"),
+    [
+        ("sync", "provider"),
+        ("sync", "execute"),
+        ("async", "provider"),
+    ],
+)
+async def test_duckdb_optional_secret_refresh_logs_debug_without_secret_value(
+    mode: Literal["sync", "async"],
+    failure_stage: Literal["provider", "execute"],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Optional secret refresh failures log at DEBUG with exc_info and never leak the secret value."""
+    secret_value = "super-secret-bearer-token-value-999"
+
+    def _provider() -> dict[str, str]:
+        if failure_stage == "provider":
+            msg = "provider unavailable"
+            raise RuntimeError(msg)
+        return {"bearer_token": secret_value}
+
+    secret = DuckDBSecretConfig(
+        name="opt_refresh_secret",
+        secret_type="http",
+        value_provider=_provider,
+        required=False,
+    )
+    raw_client: Any = _sync_duckdb_client(":memory:") if mode == "sync" else _async_duckdb_client(":memory:")
+
+    class _FailingExecuteClient:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(raw_client, name)
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            msg = "ddl failed"
+            raise RuntimeError(msg)
+
+    target_client: Any = _FailingExecuteClient() if failure_stage == "execute" else raw_client
+    driver_cls: Any = SyncDuckDBDriver if mode == "sync" else AsyncDuckDBDriver
+    with caplog.at_level(logging.DEBUG, logger="vertebra.db.adapters.duckdb.driver"):
+        driver = driver_cls(_duckdb_cfg(secrets=(secret,)), _client=target_client)
+        try:
+            await settle(mode, driver.connect())
+        finally:
+            await settle(mode, driver.close())
+
+    debug_records = [
+        rec
+        for rec in caplog.records
+        if rec.levelno == logging.DEBUG and "opt_refresh_secret" in rec.getMessage() and rec.exc_info is not None
+    ]
+    assert len(debug_records) >= 1
+    assert secret_value not in caplog.text

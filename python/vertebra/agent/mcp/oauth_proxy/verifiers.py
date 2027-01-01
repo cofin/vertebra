@@ -7,7 +7,6 @@ import math
 import secrets
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import urlencode, urlsplit
@@ -15,6 +14,7 @@ from urllib.parse import urlencode, urlsplit
 import msgspec
 
 from vertebra._vertebra import SyncHttpClient
+from vertebra.agent.core.cache import BoundedTTLCache
 from vertebra.agent.core.validation import resolve_os_host_ips
 from vertebra.agent.mcp.auth import MCPAuthError
 from vertebra.agent.mcp.oauth_proxy.models import (
@@ -731,7 +731,15 @@ class TokenInfoVerifier:
         self._dns_resolver = dns_resolver
         self._clock = clock
         self._lock = threading.Lock()
-        self._cache: OrderedDict[bytes, tuple[float, AuthenticatedPrincipal]] = OrderedDict()
+        self._cache: BoundedTTLCache[bytes, AuthenticatedPrincipal] | None = (
+            BoundedTTLCache(
+                max_size=max_cache_entries,
+                ttl_seconds=self._ttl_seconds,
+                clock=clock,
+            )
+            if self._ttl_seconds > 0
+            else None
+        )
 
     @property
     def endpoint(self) -> str:
@@ -826,11 +834,12 @@ class TokenInfoVerifier:
 
     def invalidate(self, token: str | None = None) -> None:
         """Evict one cached token by SHA-256 digest, or clear all cached entries."""
-        with self._lock:
-            if token is None:
-                self._cache.clear()
-            else:
-                self._cache.pop(sha256_digest(token), None)
+        if self._cache is None:
+            return
+        if token is None:
+            self._cache.clear()
+        else:
+            self._cache.delete(sha256_digest(token))
 
     def _validate_and_hash_token(self, token: str) -> bytes:
         if not token or contains_control_or_whitespace(token):
@@ -838,17 +847,9 @@ class TokenInfoVerifier:
         return sha256_digest(token)
 
     def _lookup_cache(self, digest: bytes, now: float) -> AuthenticatedPrincipal | None:
-        if self._ttl_seconds <= 0:
+        if self._cache is None:
             return None
-        with self._lock:
-            cached = self._cache.get(digest)
-            if cached is None:
-                return None
-            if cached[0] > now:
-                self._cache.move_to_end(digest)
-                return cached[1]
-            del self._cache[digest]
-            return None
+        return self._cache.get(digest, now=now)
 
     def _build_request(self, token: str) -> tuple[str, dict[str, str], bytes | None]:
         if self._use_bearer_header:
@@ -967,18 +968,10 @@ class TokenInfoVerifier:
             raise MCPAuthError("Verified token lacks required scopes")
 
         principal = AuthenticatedPrincipal(sub=sub, scopes=scopes, claims=normalized_claims)
-        if self._ttl_seconds > 0:
+        if self._cache is not None:
             effective_ttl = min(self._ttl_seconds, expires_at - now) if expires_at is not None else self._ttl_seconds
             if effective_ttl > 0:
-                with self._lock:
-                    self._cache.pop(digest, None)
-                    if len(self._cache) >= self._max_cache_entries:
-                        expired_keys = [key for key, (entry_exp, _) in self._cache.items() if entry_exp <= now]
-                        for key in expired_keys:
-                            del self._cache[key]
-                        while len(self._cache) >= self._max_cache_entries:
-                            self._cache.popitem(last=False)
-                    self._cache[digest] = (now + effective_ttl, principal)
+                self._cache.set(digest, principal, ttl_seconds=effective_ttl, now=now)
         return principal
 
     @staticmethod

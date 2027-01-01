@@ -268,7 +268,11 @@ class BaseDBAPIConnection[TDriver]:
         "_broker",
         "_config",
         "_driver",
+        "_driver_begin",
+        "_driver_close",
+        "_driver_commit",
         "_driver_cursor",
+        "_driver_rollback",
         "_in_transaction",
         "_owns_driver",
         "_share_pool",
@@ -350,12 +354,24 @@ class BaseDBAPIConnection[TDriver]:
             )
 
         self._driver_cursor: Callable[..., Any] | None = None
+        self._driver_begin: Callable[[], Any] | None = None
+        self._driver_commit: Callable[[], Any] | None = None
+        self._driver_rollback: Callable[[], Any] | None = None
+        self._driver_close: Callable[[], Any] | None = None
         if self._driver is not None:
             factory = getattr(self._driver, "cursor", None)
             if not callable(factory):
                 msg = f"{type(self._driver).__name__} does not provide cursor()"
                 raise InterfaceError(msg)
             self._driver_cursor = factory
+            begin_fn = getattr(self._driver, "begin", None)
+            commit_fn = getattr(self._driver, "commit", None)
+            rollback_fn = getattr(self._driver, "rollback", None)
+            close_fn = getattr(self._driver, "close", None)
+            self._driver_begin = begin_fn if callable(begin_fn) else None
+            self._driver_commit = commit_fn if callable(commit_fn) else None
+            self._driver_rollback = rollback_fn if callable(rollback_fn) else None
+            self._driver_close = close_fn if callable(close_fn) else None
         object.__setattr__(self, "cursor", self._bound_cursor())
         if autocommit is not None:
             self.autocommit = bool(autocommit)
@@ -519,16 +535,16 @@ class SyncDBAPIConnection(BaseDBAPIConnection[SyncSQLDriverProtocol]):
         if self._transaction_open():
             self._in_transaction = True
             return
-        if self._driver is not None and hasattr(self._driver, "begin"):
-            self._driver.begin()
+        if self._driver_begin is not None:
+            self._driver_begin()
             self._in_transaction = True
 
     def commit(self) -> None:
         """Commit the active transaction."""
         self._require_open()
         try:
-            if self._driver is not None and hasattr(self._driver, "commit"):
-                self._driver.commit()
+            if self._driver_commit is not None:
+                self._driver_commit()
         finally:
             self._in_transaction = False
 
@@ -536,8 +552,8 @@ class SyncDBAPIConnection(BaseDBAPIConnection[SyncSQLDriverProtocol]):
         """Roll back the active transaction."""
         self._require_open()
         try:
-            if self._driver is not None and hasattr(self._driver, "rollback"):
-                self._driver.rollback()
+            if self._driver_rollback is not None:
+                self._driver_rollback()
         finally:
             self._in_transaction = False
 
@@ -552,8 +568,8 @@ class SyncDBAPIConnection(BaseDBAPIConnection[SyncSQLDriverProtocol]):
                         self.rollback()
             finally:
                 self._in_transaction = False
-                if self._owns_driver and self._driver is not None and hasattr(self._driver, "close"):
-                    self._driver.close()
+                if self._owns_driver and self._driver_close is not None:
+                    self._driver_close()
                 self.closed = True
                 self.cursor = self._closed_cursor
 
@@ -590,8 +606,8 @@ class SyncDBAPIConnection(BaseDBAPIConnection[SyncSQLDriverProtocol]):
         try:
             return factory(lazy_begin=True)
         except InterfaceError:
-            begin_fn = getattr(self._driver, "begin", None)
-            if not callable(begin_fn) or inspect.iscoroutinefunction(begin_fn):
+            begin_fn = self._driver_begin
+            if begin_fn is None or inspect.iscoroutinefunction(begin_fn):
                 raise
             if self._in_transaction:
                 raise

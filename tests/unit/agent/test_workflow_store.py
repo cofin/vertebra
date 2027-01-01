@@ -902,3 +902,21 @@ async def test_cache_checkpoint_store_ownership_aclose_and_from_sync(tmp_path: P
     unsupported_sync = SyncCacheStore.from_sql_driver(SimpleNamespace(dialect="sqlite"))
     with pytest.raises(ValueError, match="without config"):
         CacheWorkflowCheckpointStore(unsupported_sync)
+
+
+async def test_memory_checkpoint_store_bounds_runs_and_expires_lazily() -> None:
+    """MemoryWorkflowCheckpointStore evicts least recently updated runs and drops expired runs on load."""
+    now = [100.0]
+    store = MemoryWorkflowCheckpointStore(clock=lambda: now[0], max_runs=2)
+    assert await store.compare_and_swap("owner", "r1", None, b"s1")
+    assert await store.compare_and_swap("owner", "r2", None, b"s2")
+    assert await store.compare_and_swap("owner", "r1", 1, b"s1-v2")
+    assert await store.compare_and_swap("owner", "r3", None, b"s3", ttl_seconds=10.0)
+
+    assert await store.load("owner", "r2") is None
+    assert (await store.load("owner", "r1")) == StoredCheckpoint(revision=2, state=b"s1-v2", outputs={}, plan=b"")
+    assert (await store.load("owner", "r3")) == StoredCheckpoint(revision=1, state=b"s3", outputs={}, plan=b"")
+
+    now[0] = 110.0
+    assert await store.load("owner", "r3") is None
+    assert await store.list_runs("owner") == ("r1",)

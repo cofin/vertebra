@@ -1,11 +1,10 @@
 """Composable bidirectional MCP middleware pipeline and built-in limiting and caching middleware."""
 
-import threading
 import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
+from vertebra.agent.core.cache import BoundedTTLCache
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.agent.mcp._core.base import CONFIRMATION_TOKEN_META_KEY
 from vertebra.utils.serializers import encode_json_bytes, encode_json_sorted
@@ -217,13 +216,15 @@ class ResponseCachingMiddleware(MCPMiddleware):
         self.cache_resources = cache_resources
         self.cache_prompts = cache_prompts
         self._clock = clock
-        self._lock = threading.Lock()
-        self._entries: OrderedDict[bytes, tuple[float, Any]] = OrderedDict()
+        self._entries: BoundedTTLCache[bytes, Any] = BoundedTTLCache(
+            max_size=self.max_entries,
+            ttl_seconds=self.ttl_seconds,
+            clock=clock,
+        )
 
     def clear(self) -> None:
         """Evict all cached responses."""
-        with self._lock:
-            self._entries.clear()
+        self._entries.clear()
 
     async def on_call_tool(
         self,
@@ -279,25 +280,14 @@ class ResponseCachingMiddleware(MCPMiddleware):
         if not _is_cacheable_request(params):
             return await call_next(context, params)
         cache_key = self._build_cache_key(method, context, params)
-        now = self._clock()
-        with self._lock:
-            stored = self._entries.get(cache_key)
-            if stored is not None:
-                expires_at, value = stored
-                if expires_at > now:
-                    self._entries.move_to_end(cache_key)
-                    return clone_json(value)
-                self._entries.pop(cache_key, None)
+        cached = self._entries.get(cache_key)
+        if cached is not None:
+            return clone_json(cached)
 
         result = await call_next(context, params)
         if _is_cacheable_result(result):
-            expires_at = self._clock() + self.ttl_seconds
             snapshot = clone_json(result)
-            with self._lock:
-                self._entries[cache_key] = (expires_at, snapshot)
-                self._entries.move_to_end(cache_key)
-                while len(self._entries) > self.max_entries:
-                    self._entries.popitem(last=False)
+            self._entries.set(cache_key, snapshot)
         return result
 
     @staticmethod

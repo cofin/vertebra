@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import logging
-import os
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -25,6 +24,7 @@ from vertebra.agent.acp.models import (
 )
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.validation import require_positive_int
+from vertebra.agent.stdio import build_allowlisted_env, drain_bounded_stderr, terminate_subprocess
 from vertebra.utils.concurrency import run_sync, shield_cleanup
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import to_json_builtins
@@ -173,7 +173,6 @@ class SubprocessACPTransport:
         self._capture_stderr = capture_stderr
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_chunks: deque[bytes] = deque()
-        self._stderr_bytes = 0
         self._stderr_task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -194,7 +193,7 @@ class SubprocessACPTransport:
             raise ACPTransportClosedError(msg)
         if self._proc is not None:
             return
-        resolved_env = os.environ.copy() if self._env is None else dict(self._env)
+        resolved_env = build_allowlisted_env(base_env=self._env, inherit_env=self._env is None)
         stderr_target = asyncio.subprocess.PIPE if self._capture_stderr else None
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
@@ -206,7 +205,15 @@ class SubprocessACPTransport:
             env=resolved_env,
         )
         if self._capture_stderr and self._proc.stderr is not None:
-            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+            self._stderr_task = asyncio.create_task(
+                drain_bounded_stderr(
+                    self._proc.stderr,
+                    self._stderr_chunks,
+                    max_bytes=self._STDERR_BUFFER_LIMIT,
+                    log=logger,
+                    label="Subprocess",
+                )
+            )
 
     async def send(self, payload: bytes) -> None:
         """Write one newline-delimited JSON-RPC frame to the subprocess stdin."""
@@ -242,19 +249,7 @@ class SubprocessACPTransport:
         proc, self._proc = self._proc, None
         stderr_task, self._stderr_task = self._stderr_task, None
         if proc is not None:
-            if proc.stdin is not None:
-                with contextlib.suppress(OSError, RuntimeError):
-                    proc.stdin.close()
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                try:
-                    await shield_cleanup(proc.wait(), timeout=self._shutdown_timeout_s)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    with contextlib.suppress(OSError, ProcessLookupError):
-                        await shield_cleanup(proc.wait())
+            await terminate_subprocess(proc, timeout_s=self._shutdown_timeout_s)
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
 
@@ -270,20 +265,6 @@ class SubprocessACPTransport:
 
     def _is_closed(self) -> bool:
         return self._closed
-
-    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
-        try:
-            while True:
-                chunk = await stream.read(4096)
-                if not chunk:
-                    break
-                self._stderr_chunks.append(chunk)
-                self._stderr_bytes += len(chunk)
-                while self._stderr_bytes > self._STDERR_BUFFER_LIMIT and self._stderr_chunks:
-                    dropped = self._stderr_chunks.popleft()
-                    self._stderr_bytes -= len(dropped)
-        except OSError:
-            logger.debug("Subprocess stderr stream closed with OSError", exc_info=True)
 
 
 class WebSocketACPTransport:

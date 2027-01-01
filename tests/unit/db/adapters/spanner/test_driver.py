@@ -1,5 +1,7 @@
 """Unit tests for Google Cloud Spanner sync and async drivers, Arrow scans, embedders, and DataFusion."""
 
+import contextvars
+import gc
 import sqlite3
 from collections.abc import Callable
 from typing import Any, Literal
@@ -1402,3 +1404,35 @@ async def test_spanner_pipeline_excludes_select_returning_dml_and_hinted_ddl_fro
         ]
     finally:
         await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_spanner_contextvar_does_not_grow_across_drivers(mode: Literal["sync", "async"]) -> None:
+    """Creating, mutating, and closing many Spanner drivers keeps contextvars HAMT size constant."""
+    driver_cls: Any = SyncSpannerDriver if mode == "sync" else AsyncSpannerDriver
+    client_cls: Any = FakeSpannerClient if mode == "sync" else FakeAsyncSpannerClient
+
+    warmup = driver_cls(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=client_cls())
+    warmup._active_transaction = object()
+    await settle(mode, warmup.close())
+    baseline_len = len(contextvars.copy_context())
+    assert driver_cls._active_tx_var.get() is None
+
+    for _ in range(1000):
+        driver = driver_cls(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=client_cls())
+        driver._active_transaction = object()
+        driver._active_transaction = None
+        await settle(mode, driver.close())
+
+    assert len(contextvars.copy_context()) == baseline_len
+    assert driver_cls._active_tx_var.get() is None
+
+    unclosed = driver_cls(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=client_cls())
+    unclosed._active_transaction = object()
+    del unclosed
+    gc.collect()
+    sweeper = driver_cls(SpannerConfig(project_id="p", instance_id="i", database_id="d"), client=client_cls())
+    sweeper._active_transaction = object()
+    assert len(driver_cls._active_tx_var.get() or {}) == 1
+    await settle(mode, sweeper.close())
+    assert driver_cls._active_tx_var.get() is None

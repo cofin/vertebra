@@ -13,25 +13,25 @@ from typing import TYPE_CHECKING, Any, cast
 import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron
-from vertebra.agent.a2a.routes import ResolvedIdentitySource, scope_raw_path
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
-from vertebra.agent.core.identity import resolve_caller_identity
+from vertebra.agent.core.identity import ResolvedIdentitySource, resolve_caller_identity
 from vertebra.agent.core.schema import Tool, ToolExposure, ToolSpec
 from vertebra.agent.core.stream_host import (
     decode_asgi_headers,
     handle_asgi_lifespan,
     read_asgi_body,
+    scope_raw_path,
     send_asgi_sse_stream,
 )
-from vertebra.agent.core.validation import cors_allow_origin
+from vertebra.agent.core.validation import cors_allow_origin, require_positive_int
 from vertebra.agent.mcp.auth import (
     extract_missing_scopes,
     format_bearer_challenge,
     insufficient_scope_response,
 )
-from vertebra.agent.mcp.client import MCP_NAME_FIELDS, decode_mcp_header_value
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION, MCPConfig, MCPHttpRequest, MCPHttpResponse
+from vertebra.agent.mcp.protocol import decode_mcp_header_value as decode_mcp_header_value
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.server_card import (
     AI_CATALOG_MEDIA_TYPE,
@@ -45,7 +45,7 @@ from vertebra.agent.mcp.webmcp import build_webmcp_manifest
 from vertebra.framework.routing.router import Route
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.concurrency import Portal, PortalProvider
-from vertebra.utils.module_loader import MissingDependencyError, import_optional
+from vertebra.utils.module_loader import MissingDependencyError, import_module, import_optional
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import FrozenDict, validate_https_url
 
@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from vertebra.agent.core.context import CallerIdentity
     from vertebra.agent.core.identity import IdentitySource
     from vertebra.agent.mcp.auth import MCPAuthPolicy
+    from vertebra.agent.mcp.client.models import MCP_NAME_FIELDS as MCP_NAME_FIELDS
     from vertebra.framework.app import Vertebra
     from vertebra.framework.realtime.streams import StreamBody
 
@@ -614,6 +615,7 @@ class AsgiMCPApp:
         on_startup: Callable[[], Awaitable[Any]] | None = None,
         on_shutdown: Callable[[], Awaitable[Any]] | None = None,
         expose_manifests: bool = False,
+        max_body_bytes: int = 4_194_304,
     ) -> None:
         core.require_python_streams()
         self.core = core
@@ -623,6 +625,7 @@ class AsgiMCPApp:
         self._on_startup = on_startup
         self._on_shutdown = on_shutdown
         self._expose_manifests = expose_manifests
+        self._max_body_bytes = require_positive_int(max_body_bytes, "max_body_bytes")
 
     def metadata_paths(self) -> tuple[str, ...]:
         """Return opted-in static discovery metadata routes from ``MCPBindingsConfig``."""
@@ -639,7 +642,8 @@ class AsgiMCPApp:
         send: Callable[..., Any],
     ) -> None:
         """Handle an ASGI HTTP request or lifespan event and write the response to ``send``."""
-        scope_type = scope.get("type") if hasattr(scope, "get") else None
+        scope_get = scope.get if hasattr(scope, "get") else None
+        scope_type = scope_get("type") if scope_get is not None else None
         if scope_type == "lifespan":
             await handle_asgi_lifespan(
                 receive,
@@ -650,9 +654,9 @@ class AsgiMCPApp:
                 label="AsgiMCPApp",
             )
             return
-        method = str(scope.get("method", "POST") if hasattr(scope, "get") else scope["method"]).upper()
-        path = str(scope.get("path", self.config.path) if hasattr(scope, "get") else scope["path"])
-        headers = self._extract_scope_headers(scope)
+        method = str(scope_get("method", "POST") if scope_get is not None else scope["method"]).upper()
+        path = str(scope_get("path", self.config.path) if scope_get is not None else scope["path"])
+        headers = self._extract_scope_headers(scope, scope_get=scope_get)
         norm_path = path.rstrip("/") or "/"
         if norm_path in self.handler._discovery and method in ("GET", "HEAD", "OPTIONS"):
             resp = self.handler.metadata_response(method, norm_path, headers.get("if-none-match", ""))
@@ -677,24 +681,33 @@ class AsgiMCPApp:
             )
             resp = MCPHttpResponse(status=status, headers=resp_headers, body=body)
         else:
-            body = await self._read_scope_body(scope, receive)
-            peer = self._scope_client_host(scope)
-            raw_path = scope_raw_path(scope)
-            identity_source = None if self.bindings.authorization is not None else self.config.identity_source
-            resolved = (
-                ResolvedIdentitySource(await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path))
-                if identity_source is not None
-                else None
-            )
-            context = AgentContext.from_headers(
-                headers,
-                identity_source=resolved,
-                peer=peer,
-                raw_path=raw_path,
-                user=self._scope_value(scope, "user"),
-                auth=self._scope_value(scope, "auth"),
-            )
-            resp = await self.handler.dispatch(method, path, headers, body, context, adopt_context=False)
+            declared_length = _parse_content_length(headers.get("content-length"))
+            if declared_length is not None and declared_length > self._max_body_bytes:
+                resp = _payload_too_large_response()
+            else:
+                req_body = await self._read_scope_body(scope, receive)
+                if req_body is None:
+                    resp = _payload_too_large_response()
+                else:
+                    peer = self._scope_client_host(scope_get)
+                    raw_path = scope_raw_path(scope)
+                    identity_source = None if self.bindings.authorization is not None else self.config.identity_source
+                    resolved = (
+                        ResolvedIdentitySource(
+                            await resolve_caller_identity(identity_source, headers, peer, raw_path=raw_path)
+                        )
+                        if identity_source is not None
+                        else None
+                    )
+                    context = AgentContext.from_headers(
+                        headers,
+                        identity_source=resolved,
+                        peer=peer,
+                        raw_path=raw_path,
+                        user=self._scope_value(scope_get, "user"),
+                        auth=self._scope_value(scope_get, "auth"),
+                    )
+                    resp = await self.handler.dispatch(method, path, headers, req_body, context, adopt_context=False)
         raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers.items()]
         if resp.stream is not None:
             await self._send_streaming_response(resp.status, raw_headers, python_stream(resp), receive, send)
@@ -809,26 +822,27 @@ class AsgiMCPApp:
         await send_asgi_sse_stream(status, raw_headers, stream, receive, send, log=_logger, label="MCP")
 
     @staticmethod
-    def _scope_value(scope: Any, key: str) -> Any:
+    def _scope_value(scope_get: Callable[..., Any] | None, key: str) -> Any:
         """Read authenticated scope state without evaluating request properties."""
-        return scope.get(key) if hasattr(scope, "get") else None
+        return scope_get(key) if scope_get is not None else None
 
     @staticmethod
-    def _scope_client_host(scope: Any) -> str | None:
+    def _scope_client_host(scope_get: Callable[..., Any] | None) -> str | None:
         """Read the immediate peer address supplied by the ASGI server."""
-        client = AsgiMCPApp._scope_value(scope, "client")
+        client = AsgiMCPApp._scope_value(scope_get, "client")
         return str(client[0]) if client else None
 
     @staticmethod
-    def _extract_scope_headers(scope: Any) -> LoweredHeaders:
-        raw = scope.get("headers") if hasattr(scope, "get") else None
+    def _extract_scope_headers(scope: Any, *, scope_get: Callable[..., Any] | None = None) -> LoweredHeaders:
+        getter = scope_get if scope_get is not None else (scope.get if hasattr(scope, "get") else None)
+        raw = getter("headers") if getter is not None else None
         return LoweredHeaders.from_pairs(decode_asgi_headers(raw))
 
-    @staticmethod
-    async def _read_scope_body(scope: Any, receive: Callable[..., Any]) -> bytes:
+    async def _read_scope_body(self, scope: Any, receive: Callable[..., Any]) -> bytes | None:
         if hasattr(scope, "body_bytes"):
-            return bytes(scope.body_bytes())
-        return await read_asgi_body(receive)
+            raw = bytes(scope.body_bytes())
+            return None if len(raw) > self._max_body_bytes else raw
+        return await read_asgi_body(receive, max_bytes=self._max_body_bytes, stop_on_disconnect=True)
 
 
 class WsgiMCPApp:
@@ -844,6 +858,7 @@ class WsgiMCPApp:
         *,
         portal: Portal | None = None,
         bindings: MCPBindingsConfig | None = None,
+        max_body_bytes: int = 4_194_304,
     ) -> None:
         core.require_python_streams()
         self.core = core
@@ -851,6 +866,7 @@ class WsgiMCPApp:
         self.handler = MCPHttpHandler(core, bindings=bindings)
         self.bindings: MCPBindingsConfig = self.handler.bindings
         self._portal = portal
+        self._max_body_bytes = require_positive_int(max_body_bytes, "max_body_bytes")
 
     def metadata_paths(self) -> tuple[str, ...]:
         """Return opted-in static discovery metadata routes from ``MCPBindingsConfig``."""
@@ -962,7 +978,14 @@ class WsgiMCPApp:
     ) -> Iterable[bytes]:
         """Handle a PEP 3333 WSGI request and invoke ``start_response``."""
         if isinstance(environ, WsgiEnviron):
-            resp, _ = self._dispatch_vertebra_http(environ.request())
+            req = environ.request()
+            if len(req.body or b"") > self._max_body_bytes:
+                start_response(
+                    "413 Payload Too Large",
+                    [("Content-Type", "text/plain"), ("Content-Length", "17")],
+                )
+                return [b"Payload Too Large"]
+            resp, _ = self._dispatch_vertebra_http(req)
             hdrs = list(resp.headers.items())
             status_line = f"{resp.status} OK" if resp.status < 400 else f"{resp.status} ERROR"
             start_response(status_line, hdrs)
@@ -973,8 +996,24 @@ class WsgiMCPApp:
         method = str(environ.get("REQUEST_METHOD", "POST") or "POST").upper()
         path = str(environ.get("PATH_INFO", self.config.path) or self.config.path)
         headers = self._extract_wsgi_headers(environ)
+        declared_length = _parse_content_length(headers.get("content-length"))
+        if declared_length is not None and declared_length > self._max_body_bytes:
+            start_response(
+                "413 Payload Too Large",
+                [("Content-Type", "text/plain"), ("Content-Length", "17")],
+            )
+            return [b"Payload Too Large"]
         wsgi_in = environ.get("wsgi.input")
-        raw = bytes(wsgi_in.read()) if wsgi_in is not None and hasattr(wsgi_in, "read") else b""
+        if wsgi_in is not None and hasattr(wsgi_in, "read"):
+            raw = bytes(wsgi_in.read(self._max_body_bytes + 1))
+            if len(raw) > self._max_body_bytes:
+                start_response(
+                    "413 Payload Too Large",
+                    [("Content-Type", "text/plain"), ("Content-Length", "17")],
+                )
+                return [b"Payload Too Large"]
+        else:
+            raw = b""
         identity_source = None if self.bindings.authorization is not None else self.config.identity_source
         context = AgentContext.from_headers(
             headers,
@@ -1126,6 +1165,32 @@ def python_stream(response: MCPHttpResponse) -> AsyncIterator[bytes]:
     if stream is None or not hasattr(stream, "__aiter__"):
         raise TypeError("TopicSubscription requires a native Vertebra route")
     return cast("AsyncIterator[bytes]", stream)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve client routing metadata to keep ``vertebra.agent.mcp.client.http`` unloaded."""
+    if name == "MCP_NAME_FIELDS":
+        return import_module("vertebra.agent.mcp.client.models").MCP_NAME_FIELDS
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def _parse_content_length(raw_value: str | None) -> int | None:
+    if raw_value is None:
+        return None
+    try:
+        parsed = int(raw_value.strip())
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _payload_too_large_response() -> MCPHttpResponse:
+    return MCPHttpResponse(
+        status=413,
+        headers={"Content-Type": "text/plain", "Content-Length": "17"},
+        body=b"Payload Too Large",
+    )
 
 
 class _WsgiStreamIterator:

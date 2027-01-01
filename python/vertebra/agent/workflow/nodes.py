@@ -31,6 +31,7 @@ from vertebra.agent.workflow.graph import (
     route_token,
 )
 from vertebra.utils.concurrency import run_sync
+from vertebra.utils.type_guards import is_async_callable
 
 __all__ = (
     "ClassifierNode",
@@ -78,7 +79,7 @@ class FunctionNode:
         self.retry_config: RetryConfig | None = retry_config
         self.timeout_seconds: float | None = validated_timeout
         self.description: str = description
-        self._is_async: bool = _is_async_callable(fn)
+        self._is_async: bool = is_async_callable(fn)
         self._accepts_input: bool = self._inspect_accepts_input(fn)
 
     async def run(self, ctx: WorkflowContext, node_input: Any = None) -> Any:
@@ -433,9 +434,3 @@ def _validate_node_name(name: object, owner: str) -> str:
         msg = f"{owner} name must be a non-empty string"
         raise ValueError(msg)
     return name
-
-
-def _is_async_callable(fn: Callable[..., Any]) -> bool:
-    if inspect.iscoroutinefunction(fn):
-        return True
-    return not inspect.isfunction(fn) and not inspect.ismethod(fn) and inspect.iscoroutinefunction(type(fn).__call__)

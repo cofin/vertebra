@@ -29,7 +29,7 @@ from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.hooks import RuntimeHook
-from vertebra.agent.mcp.controllers import PromptController, SkillController
+from vertebra.agent.mcp.controllers import PromptController, SkillController, is_mcp_decorated
 from vertebra.agent.mcp.models import MCPConfig, PromptEntry, ResourceEntry, ResourceTemplateEntry
 from vertebra.agent.mcp.registry import ToolRegistry
 from vertebra.agent.mcp.routes import MCPBindingsConfig, MCPHttpHandler
@@ -379,13 +379,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
 
     def receive_route(self, route: Route) -> None:
         """Inspect a native route handler for MCP decorators and register discovered capabilities."""
-        handler = route.handler
-        if (
-            hasattr(handler, "_mcp_tool_meta")
-            or hasattr(handler, "_mcp_resource")
-            or hasattr(handler, "_mcp_resource_template")
-            or hasattr(handler, "_mcp_prompt")
-        ):
+        if is_mcp_decorated(route.handler):
             self.mcp_registry.register_route_handler(route)
 
     def _populate_agent_state(self, app_config: Any) -> None:
@@ -654,10 +648,7 @@ class AgentPlugin(InitPlugin, ReceiveRoutePlugin):
             or "mcp_resource" in opt
             or "mcp_resource_template" in opt
             or "mcp_prompt" in opt
-            or hasattr(fn, "_mcp_tool_meta")
-            or hasattr(fn, "_mcp_resource")
-            or hasattr(fn, "_mcp_resource_template")
-            or hasattr(fn, "_mcp_prompt")
+            or is_mcp_decorated(fn)
         ):
             self.mcp_registry.register_route_handler(item, opt=opt)
 

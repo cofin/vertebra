@@ -8,7 +8,6 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 from urllib.parse import parse_qs
@@ -34,6 +33,7 @@ from vertebra.agent.bots.types import (
     BotWebhookResponse,
     encode_hitl_action_id,
 )
+from vertebra.agent.core.cache import BoundedDedupSet
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.utils.concurrency import CancelScope, TaskGroup
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
@@ -182,8 +182,10 @@ class SlackBotAdapter:
         self._ws_factory: Callable[[str], Any] | None = ws_factory
         self._signing_secret_bytes: bytes = config.signing_secret.encode("utf-8")
         self._api_base_url: str = config.api_base_url.rstrip("/")
-        self._seen_events: OrderedDict[str, float] = OrderedDict()
-        self._seen_events_lock = threading.Lock()
+        self._seen_events: BoundedDedupSet[str] = BoundedDedupSet(
+            max_size=_MAX_SEEN_EVENT_IDS,
+            ttl_seconds=max(config.timestamp_tolerance_s, 300.0),
+        )
         self._background_tasks: set[asyncio.Task[None]] = set()
 
     @property
@@ -436,22 +438,7 @@ class SlackBotAdapter:
         return json_webhook_response({"ok": False, "error": "unsupported_event_type"}, status_code=400)
 
     def _record_event_id(self, event_id: str) -> bool:
-        now = float(self._clock())
-        ttl = max(self.config.timestamp_tolerance_s, 300.0)
-        expired_cutoff = now - ttl
-        with self._seen_events_lock:
-            while self._seen_events:
-                _, oldest_ts = next(iter(self._seen_events.items()))
-                if oldest_ts < expired_cutoff:
-                    self._seen_events.popitem(last=False)
-                else:
-                    break
-            if event_id in self._seen_events:
-                return True
-            if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
-                self._seen_events.popitem(last=False)
-            self._seen_events[event_id] = now
-            return False
+        return self._seen_events.seen_or_add(event_id, now=float(self._clock()))
 
     async def _handle_event_callback(
         self,

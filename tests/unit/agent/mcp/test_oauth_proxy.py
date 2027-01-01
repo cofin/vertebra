@@ -2620,3 +2620,38 @@ async def test_oauth_proxy_cache_refresh_claim_ownership_timeout_and_clock_reche
     finally:
         await proxy.aclose()
         await store.aclose()
+
+
+@pytest.mark.parametrize("mode", ["content_length", "streaming_overflow"])
+async def test_oauth_proxy_asgi_rejects_oversized_body_with_413(mode: str) -> None:
+    """OAuthProxy returns 413 without dispatching when Content-Length or streamed bytes exceed max_body_bytes."""
+    proxy = OAuthProxy(_proxy_config(), client=_MockTransport(_upstream_token_handler()), max_body_bytes=16)
+    receive_calls = 0
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal receive_calls
+        receive_calls += 1
+        if receive_calls == 1:
+            return {"type": "http.request", "body": b"a" * 10, "more_body": True}
+        return {"type": "http.request", "body": b"b" * 10, "more_body": True}
+
+    sent: list[dict[str, Any]] = []
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/x-www-form-urlencoded")]
+    if mode == "content_length":
+        headers.append((b"content-length", b"17"))
+
+    await proxy(
+        {"type": "http", "method": "POST", "path": "/oauth/token", "query_string": b"", "headers": headers},
+        _receive,
+        _send,
+    )
+    assert sent[0]["status"] == 413
+    assert decode_json(sent[1]["body"])["error"] == "invalid_request"
+    if mode == "content_length":
+        assert receive_calls == 0
+    else:
+        assert receive_calls == 2

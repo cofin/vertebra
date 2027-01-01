@@ -1,6 +1,7 @@
 """Synchronous and asynchronous Oracle 26ai Thin drivers and connection pools."""
 
 import inspect
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
@@ -160,10 +161,16 @@ class _OracleClientShape(Protocol):
 class _OraclePoolBase[NativePoolT: _OraclePoolShape]:
     """Shared configuration, pool sizing properties, and callback inspection for Oracle pools."""
 
-    __slots__ = ("_config", "_pool")
+    __slots__ = ("_acquire_attr", "_config", "_pool", "_release_attr")
 
+    _acquire_attr: str
     _config: OracleConfig
     _pool: NativePoolT
+    _release_attr: str
+
+    def _bind_pool_hooks(self, pool: Any) -> None:
+        self._acquire_attr = "acquire_from_pool" if hasattr(pool, "acquire_from_pool") else "acquire"
+        self._release_attr = "release_to_pool" if hasattr(pool, "release_to_pool") else "release"
 
     @property
     def config(self) -> OracleConfig:
@@ -265,7 +272,7 @@ class _OraclePoolBase[NativePoolT: _OraclePoolShape]:
 
 
 class _OracleRequestState(msgspec.Struct, frozen=True):
-    """Per-context immutable Oracle request state isolated via a per-driver `ContextVar`."""
+    """Per-context immutable Oracle request state isolated via a shared weakref-keyed `ContextVar`."""
 
     last_out_binds: Any = None
     last_piggyback_frame: bytes | None = None
@@ -285,10 +292,16 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
     dialect: ClassVar[str] = "oracle"
     dialect_tag: ClassVar[int] = ORACLE_DIALECT_TAG
     _pinned_tx_var: ClassVar[ContextVar[dict[int, tuple[int, int | None, Any, bool]] | None]]
+    _request_state_var: ClassVar[ContextVar[dict[weakref.ref[Any], _OracleRequestState] | None]] = ContextVar(
+        "_oracle_request_state",
+        default=None,
+    )
 
+    _acquire_attr: str | None
     _client: ClientT
     _cursor_opts: dict[str, Any]
     _default_pending_session_attrs: OracleSessionAttrs | None
+    _default_request_state: _OracleRequestState
     _in_transaction: bool
     _last_pipeline_outcomes: tuple[Any, ...]
     _lease_at_checkout: bool
@@ -297,7 +310,8 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
     _pipeline_active: bool
     _pool: PoolT | NativePoolT | None
     _pool_target: NativePoolT | None
-    _request_state_var: ContextVar[_OracleRequestState | None]
+    _release_attr: str | None
+    _self_ref: weakref.ref[Any]
     _session_callback_ran: bool
     _tx_events: list[str]
 
@@ -323,9 +337,17 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         object.__setattr__(self, "_default_pending_session_attrs", default_pending)
         object.__setattr__(
             self,
-            "_request_state_var",
-            ContextVar(f"_oracle_request_state_{id(self)}", default=None),
+            "_default_request_state",
+            _OracleRequestState(pending_session_attrs=default_pending),
         )
+        object.__setattr__(self, "_self_ref", weakref.ref(self))
+        acquire_attr: str | None = None
+        release_attr: str | None = None
+        if pool is not None:
+            acquire_attr = "acquire_from_pool" if hasattr(pool, "acquire_from_pool") else "acquire"
+            release_attr = "release_to_pool" if hasattr(pool, "release_to_pool") else "release"
+        object.__setattr__(self, "_acquire_attr", acquire_attr)
+        object.__setattr__(self, "_release_attr", release_attr)
         object.__setattr__(self, "_pipe_savepoint_seq", 0)
         object.__setattr__(self, "_pipeline_active", False)
         object.__setattr__(self, "_last_pipeline_outcomes", ())
@@ -352,15 +374,51 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
         )
         object.__setattr__(self, "_session_callback_ran", False)
 
+    def _is_default_request_state(self, state: _OracleRequestState) -> bool:
+        return (
+            state.last_out_binds is None
+            and state.last_piggyback_frame is None
+            and state.pending_session_attrs == self._default_pending_session_attrs
+            and state.query_session_attrs is None
+            and state.pending_txn_priority is None
+            and not state.session_context
+        )
+
     def _current_request_state(self) -> _OracleRequestState:
-        state = self._request_state_var.get()
-        if state is None:
-            return _OracleRequestState(pending_session_attrs=self._default_pending_session_attrs)
-        return state
+        mapping = self._request_state_var.get()
+        if mapping:
+            state = mapping.get(self._self_ref)
+            if state is not None:
+                return state
+        return self._default_request_state
+
+    def _set_request_state(self, state: _OracleRequestState | None) -> None:
+        ref = self._self_ref
+        mapping = self._request_state_var.get()
+        if state is None or self._is_default_request_state(state):
+            if mapping is None:
+                return
+            if ref not in mapping:
+                alive = {k: v for k, v in mapping.items() if k() is not None}
+                if len(alive) != len(mapping):
+                    self._request_state_var.set(alive or None)
+                return
+            updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+            self._request_state_var.set(updated or None)
+            return
+        if mapping is None:
+            self._request_state_var.set({ref: state})
+            return
+        updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+        updated[ref] = state
+        self._request_state_var.set(updated)
 
     def _update_request_state(self, **changes: Any) -> _OracleRequestState:
-        updated = msgspec.structs.replace(self._current_request_state(), **changes)
-        self._request_state_var.set(updated)
+        prev = self._current_request_state()
+        updated = msgspec.structs.replace(prev, **changes)
+        if prev is self._default_request_state and self._is_default_request_state(updated):
+            return prev
+        self._set_request_state(updated)
         return updated
 
     @property
@@ -405,21 +463,9 @@ class _OracleDriverBase[PoolT: _OraclePoolBase[Any], NativePoolT, ClientT: _Orac
 
     @property
     def _session_context(self) -> dict[tuple[str, str], str]:
-        state = self._request_state_var.get()
-        if state is None:
-            ctx: dict[tuple[str, str], str] = {}
-            self._request_state_var.set(
-                _OracleRequestState(
-                    pending_session_attrs=self._default_pending_session_attrs,
-                    session_context=ctx,
-                )
-            )
-            return ctx
-        if state.session_context is None:
-            ctx = {}
-            self._request_state_var.set(msgspec.structs.replace(state, session_context=ctx))
-            return ctx
-        return state.session_context
+        """Return the current context's session context mapping without mutating context state on reads."""
+        state = self._current_request_state()
+        return state.session_context if state.session_context is not None else {}
 
     @_session_context.setter
     def _session_context(self, value: dict[tuple[str, str], str]) -> None:
@@ -693,6 +739,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
         else:
             mod = OracleCore.require_native_module()
             self._pool = mod.SyncOraclePool(**pool_kwargs)
+        self._bind_pool_hooks(self._pool)
 
     @classmethod
     def invoke_session_callback(
@@ -746,22 +793,20 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
 
     def acquire_from_pool(self, **kwargs: Any) -> "NativeSyncOracleClient":
         """Acquire a `SyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
-        acquire_method = (
-            self._pool.acquire_from_pool if hasattr(self._pool, "acquire_from_pool") else self._pool.acquire
-        )
+        acquire_method = getattr(self._pool, self._acquire_attr)
         if self._config.session_callback is None:
-            client = acquire_method(**kwargs)
+            client: NativeSyncOracleClient = acquire_method(**kwargs)
             self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
             return client
         base_kwargs, attr_overrides = self._split_session_attr_kwargs(kwargs)
-        client = acquire_method(**base_kwargs)
+        acquired: NativeSyncOracleClient = acquire_method(**base_kwargs)
         connection_tag = base_kwargs.get("connection_tag")
-        if self._will_run_checkout_session_callback(client, connection_tag):
-            self._stage_config_attrs_before_callback(client)
-        self._run_checkout_session_callback(client, connection_tag)
+        if self._will_run_checkout_session_callback(acquired, connection_tag):
+            self._stage_config_attrs_before_callback(acquired)
+        self._run_checkout_session_callback(acquired, connection_tag)
         if attr_overrides:
-            client.set_session_attrs(**attr_overrides)
-        return client
+            acquired.set_session_attrs(**attr_overrides)
+        return acquired
 
     def release(
         self,
@@ -775,10 +820,7 @@ class SyncOraclePool(_OraclePoolBase["NativeSyncOraclePool"]):
 
     def release_to_pool(self, client: "NativeSyncOracleClient", **kwargs: Any) -> None:
         """Release a borrowed `SyncOracleClient` lease back to the pool with tag or discard flags."""
-        if hasattr(self._pool, "release_to_pool"):
-            self._pool.release_to_pool(client, **kwargs)
-        else:
-            self._pool.release(client, **kwargs)
+        getattr(self._pool, self._release_attr)(client, **kwargs)
 
     def evict(self, client: "NativeSyncOracleClient") -> None:
         """Permanently evict and close a broken or poisoned `SyncOracleClient`."""
@@ -1070,35 +1112,38 @@ class SyncOracleDriver(
         was_in_tx = self._in_transaction
         self._closed = True
         self._in_transaction = False
-        entry = self._pop_pinned_entry()
-        if entry is not None:
-            _, _, active_client, from_pool = entry
-            if from_pool and self._pool is not None:
-                discard = False
-                if was_in_tx or getattr(active_client, "in_transaction", False):
-                    discard = True
+        try:
+            entry = self._pop_pinned_entry()
+            if entry is not None:
+                _, _, active_client, from_pool = entry
+                if from_pool and self._pool is not None:
+                    discard = False
+                    if was_in_tx or getattr(active_client, "in_transaction", False):
+                        discard = True
+                        with suppress(Exception):
+                            active_client.rollback()
+                            self._tx_events.append("ROLLBACK")
+                            discard = False
+                    with suppress(Exception):
+                        self._release_pool_client(active_client, discard=discard)
+                elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
+                    active_client, "closed", False
+                ):
                     with suppress(Exception):
                         active_client.rollback()
-                        self._tx_events.append("ROLLBACK")
-                        discard = False
-                with suppress(Exception):
-                    self._release_pool_client(active_client, discard=discard)
-            elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
-                active_client, "closed", False
+            elif (
+                self._pool is None
+                and (was_in_tx or getattr(self._client, "in_transaction", False))
+                and not getattr(self._client, "closed", False)
             ):
                 with suppress(Exception):
-                    active_client.rollback()
-        elif (
-            self._pool is None
-            and (was_in_tx or getattr(self._client, "in_transaction", False))
-            and not getattr(self._client, "closed", False)
-        ):
-            with suppress(Exception):
-                self._client.rollback()
-        if self._pool is None and self._lease_at_checkout:
-            with suppress(Exception):
-                self._client.release_lease()
-        self._client.close()
+                    self._client.rollback()
+            if self._pool is None and self._lease_at_checkout:
+                with suppress(Exception):
+                    self._client.release_lease()
+            self._client.close()
+        finally:
+            self._set_request_state(None)
 
     def enter_tenant_scope(
         self,
@@ -1360,7 +1405,8 @@ class SyncOracleDriver(
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query and materialize the result set as a zero-copy `ArrowCursor`."""
-        if force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS:
+        if force_shm is not None or threshold_rows in (ARROW_SHM_THRESHOLD_ROWS, 0):
+            effective_force_shm = True if force_shm is None and threshold_rows == 0 else force_shm
             coerced = OracleCore.coerce_parameters(parameters, features=self.config.driver_features)
             with self._checkout_client() as active_client:
                 self._track_session_context(sql, parameters)
@@ -1369,7 +1415,7 @@ class SyncOracleDriver(
                     sql,
                     coerced,
                     batch_size=effective_batch,
-                    force_shm=force_shm,
+                    force_shm=effective_force_shm,
                     enable_lowercase_column_names=self.config.driver_features.enable_lowercase_column_names,
                 )
                 if isinstance(raw_cursor, ArrowCursor):
@@ -1704,14 +1750,11 @@ class SyncOracleDriver(
             self._release_pool_client(lease, discard=discard)
 
     def _acquire_pool_client(self) -> "NativeSyncOracleClient":
-        if self._pool is None:
+        if self._pool is None or self._acquire_attr is None:
             raise InterfaceError("Oracle connection pool is not configured")
         attrs = self._prepare_pool_acquire_attrs()
         acquire_kwargs = OracleCore.build_session_attr_acquire_kwargs(attrs)
-        if hasattr(self._pool, "acquire_from_pool"):
-            client = self._pool.acquire_from_pool(**acquire_kwargs)
-        else:
-            client = self._pool.acquire(**acquire_kwargs)
+        client: NativeSyncOracleClient = getattr(self._pool, self._acquire_attr)(**acquire_kwargs)
         if self._lease_at_checkout:
             try:
                 self._attach_checkout_lease(client)
@@ -1721,17 +1764,14 @@ class SyncOracleDriver(
         return client
 
     def _release_pool_client(self, lease: "NativeSyncOracleClient", *, discard: bool = False) -> None:
-        if self._pool is None:
+        if self._pool is None or self._release_attr is None:
             return
         self._capture_piggyback(lease)
         if self._lease_at_checkout:
             with suppress(Exception):
                 lease.release_lease()
         effective_tag = lease.connection_tag
-        if hasattr(self._pool, "release_to_pool"):
-            self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard)
-        else:
-            self._pool.release(lease, connection_tag=effective_tag, discard=discard)
+        getattr(self._pool, self._release_attr)(lease, connection_tag=effective_tag, discard=discard)
 
     @contextmanager
     def _checkout_client(self) -> "Generator[NativeSyncOracleClient]":
@@ -1787,6 +1827,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
         else:
             mod = OracleCore.require_native_module()
             self._pool = mod.AsyncOraclePool(**pool_kwargs)
+        self._bind_pool_hooks(self._pool)
 
     @classmethod
     async def invoke_session_callback(
@@ -1837,22 +1878,20 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
 
     async def acquire_from_pool(self, **kwargs: Any) -> "NativeAsyncOracleClient":
         """Acquire an `AsyncOracleClient` lease from the pool with DRCP tag and TTC piggyback options."""
-        acquire_method = (
-            self._pool.acquire_from_pool if hasattr(self._pool, "acquire_from_pool") else self._pool.acquire
-        )
+        acquire_method = getattr(self._pool, self._acquire_attr)
         if self._config.session_callback is None:
-            client = await acquire_method(**kwargs)
+            client: NativeAsyncOracleClient = await acquire_method(**kwargs)
             await self._run_checkout_session_callback(client, kwargs.get("connection_tag"))
             return client
         base_kwargs, attr_overrides = self._split_session_attr_kwargs(kwargs)
-        client = await acquire_method(**base_kwargs)
+        acquired: NativeAsyncOracleClient = await acquire_method(**base_kwargs)
         connection_tag = base_kwargs.get("connection_tag")
-        if self._will_run_checkout_session_callback(client, connection_tag):
-            self._stage_config_attrs_before_callback(client)
-        await self._run_checkout_session_callback(client, connection_tag)
+        if self._will_run_checkout_session_callback(acquired, connection_tag):
+            self._stage_config_attrs_before_callback(acquired)
+        await self._run_checkout_session_callback(acquired, connection_tag)
         if attr_overrides:
-            client.set_session_attrs(**attr_overrides)
-        return client
+            acquired.set_session_attrs(**attr_overrides)
+        return acquired
 
     async def release(
         self,
@@ -1866,10 +1905,7 @@ class AsyncOraclePool(_OraclePoolBase["NativeAsyncOraclePool"]):
 
     async def release_to_pool(self, client: "NativeAsyncOracleClient", **kwargs: Any) -> None:
         """Release a borrowed `AsyncOracleClient` lease back to the pool with tag or discard flags."""
-        if hasattr(self._pool, "release_to_pool"):
-            await self._pool.release_to_pool(client, **kwargs)
-        else:
-            await self._pool.release(client, **kwargs)
+        await getattr(self._pool, self._release_attr)(client, **kwargs)
 
     async def evict(self, client: "NativeAsyncOracleClient") -> None:
         """Permanently evict and close a broken or poisoned `AsyncOracleClient`."""
@@ -2163,35 +2199,38 @@ class AsyncOracleDriver(
         was_in_tx = self._in_transaction
         self._closed = True
         self._in_transaction = False
-        entry = self._pop_pinned_entry()
-        if entry is not None:
-            _, _, active_client, from_pool = entry
-            if from_pool and self._pool is not None:
-                discard = False
-                if was_in_tx or getattr(active_client, "in_transaction", False):
-                    discard = True
+        try:
+            entry = self._pop_pinned_entry()
+            if entry is not None:
+                _, _, active_client, from_pool = entry
+                if from_pool and self._pool is not None:
+                    discard = False
+                    if was_in_tx or getattr(active_client, "in_transaction", False):
+                        discard = True
+                        with suppress(Exception):
+                            await active_client.rollback()
+                            self._tx_events.append("ROLLBACK")
+                            discard = False
+                    with suppress(Exception):
+                        await self._release_pool_client(active_client, discard=discard)
+                elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
+                    active_client, "closed", False
+                ):
                     with suppress(Exception):
                         await active_client.rollback()
-                        self._tx_events.append("ROLLBACK")
-                        discard = False
-                with suppress(Exception):
-                    await self._release_pool_client(active_client, discard=discard)
-            elif (was_in_tx or getattr(active_client, "in_transaction", False)) and not getattr(
-                active_client, "closed", False
+            elif (
+                self._pool is None
+                and (was_in_tx or getattr(self._client, "in_transaction", False))
+                and not getattr(self._client, "closed", False)
             ):
                 with suppress(Exception):
-                    await active_client.rollback()
-        elif (
-            self._pool is None
-            and (was_in_tx or getattr(self._client, "in_transaction", False))
-            and not getattr(self._client, "closed", False)
-        ):
-            with suppress(Exception):
-                await self._client.rollback()
-        if self._pool is None and self._lease_at_checkout:
-            with suppress(Exception):
-                self._client.release_lease()
-        await self._client.close()
+                    await self._client.rollback()
+            if self._pool is None and self._lease_at_checkout:
+                with suppress(Exception):
+                    self._client.release_lease()
+            await self._client.close()
+        finally:
+            self._set_request_state(None)
 
     async def enter_tenant_scope(
         self,
@@ -2466,7 +2505,8 @@ class AsyncOracleDriver(
         **kwargs: Any,
     ) -> ArrowCursor:
         """Execute a query asynchronously and return a zero-copy `ArrowCursor`."""
-        if force_shm is not None or threshold_rows == ARROW_SHM_THRESHOLD_ROWS:
+        if force_shm is not None or threshold_rows in (ARROW_SHM_THRESHOLD_ROWS, 0):
+            effective_force_shm = True if force_shm is None and threshold_rows == 0 else force_shm
             coerced = OracleCore.coerce_parameters(parameters, features=self.config.driver_features)
             async with self._checkout_client() as active_client:
                 self._track_session_context(sql, parameters)
@@ -2475,7 +2515,7 @@ class AsyncOracleDriver(
                     sql,
                     coerced,
                     batch_size=effective_batch,
-                    force_shm=force_shm,
+                    force_shm=effective_force_shm,
                     enable_lowercase_column_names=self.config.driver_features.enable_lowercase_column_names,
                 )
                 if isinstance(raw_cursor, ArrowCursor):
@@ -2818,14 +2858,11 @@ class AsyncOracleDriver(
             await self._release_pool_client(lease, discard=discard)
 
     async def _acquire_pool_client(self) -> "NativeAsyncOracleClient":
-        if self._pool is None:
+        if self._pool is None or self._acquire_attr is None:
             raise InterfaceError("Oracle connection pool is not configured")
         attrs = self._prepare_pool_acquire_attrs()
         acquire_kwargs = OracleCore.build_session_attr_acquire_kwargs(attrs)
-        if hasattr(self._pool, "acquire_from_pool"):
-            client = await self._pool.acquire_from_pool(**acquire_kwargs)
-        else:
-            client = await self._pool.acquire(**acquire_kwargs)
+        client: NativeAsyncOracleClient = await getattr(self._pool, self._acquire_attr)(**acquire_kwargs)
         if self._lease_at_checkout:
             try:
                 await self._attach_checkout_lease_async(client)
@@ -2835,17 +2872,16 @@ class AsyncOracleDriver(
         return client
 
     async def _release_pool_client(self, lease: "NativeAsyncOracleClient", *, discard: bool = False) -> None:
-        if self._pool is None:
+        if self._pool is None or self._release_attr is None:
             return
         self._capture_piggyback(lease)
         if self._lease_at_checkout:
             with suppress(Exception):
                 lease.release_lease()
         effective_tag = lease.connection_tag
-        if hasattr(self._pool, "release_to_pool"):
-            await shield_cleanup(self._pool.release_to_pool(lease, connection_tag=effective_tag, discard=discard))
-        else:
-            await shield_cleanup(self._pool.release(lease, connection_tag=effective_tag, discard=discard))
+        await shield_cleanup(
+            getattr(self._pool, self._release_attr)(lease, connection_tag=effective_tag, discard=discard)
+        )
 
     @asynccontextmanager
     async def _checkout_client(self) -> "AsyncGenerator[NativeAsyncOracleClient]":

@@ -29,13 +29,15 @@ from vertebra.agent.a2a.service import HUB_WIRE, A2AService, HubWireRequest
 from vertebra.agent.core.awaitables import aclose_quietly
 from vertebra.agent.core.context import (
     AgentContext,
-    CallerIdentity,
     LoweredHeaders,
     current_agent_context,
 )
-from vertebra.agent.core.identity import IdentityRequest, resolve_caller_identity
+from vertebra.agent.core.http import match_etag
+from vertebra.agent.core.identity import ResolvedIdentitySource as ResolvedIdentitySource
+from vertebra.agent.core.identity import resolve_caller_identity
 from vertebra.agent.core.jsonrpc import JSONRPCException
 from vertebra.agent.core.sse import SseFrame
+from vertebra.agent.core.stream_host import scope_raw_path as scope_raw_path
 from vertebra.framework.routing.router import Route
 from vertebra.server.discovery import DiscoveryDocument
 from vertebra.utils.module_loader import ensure_module
@@ -680,7 +682,7 @@ class A2AHttpHandler:
                 "Vary": _CARD_VARY,
                 **_VERSION_HEADER,
             }
-            if self._match_etag(lower.get("if-none-match"), entry.etag):
+            if match_etag(lower.get("if-none-match"), entry.etag):
                 return 304, metadata, b""
             return 200, {"Content-Type": "application/json", **metadata}, entry.body
         if self.request_handler is None:
@@ -1391,40 +1393,6 @@ class A2AHttpHandler:
             skill.setdefault("tags", [])
         payload.setdefault("capabilities", {})
         return payload
-
-    @staticmethod
-    def _match_etag(if_none_match: str | None, current_etag: str) -> bool:
-        """Compare an `If-None-Match` header with an ETag using weak comparison."""
-        if not if_none_match:
-            return False
-        normalized_current = current_etag.strip('"')
-        for raw_token in if_none_match.split(","):
-            token = raw_token.strip()
-            if token == "*":
-                return True
-            if token.removeprefix("W/").removeprefix("w/").strip('"') == normalized_current:
-                return True
-        return False
-
-
-def scope_raw_path(scope: Mapping[str, Any]) -> str | None:
-    """Extract a non-empty wire path from an ASGI/native scope, falling back to ``path``."""
-    decoded = AgentContext._decode_raw_path(scope.get("raw_path"))
-    if decoded:
-        return decoded
-    path = scope.get("path")
-    return path if isinstance(path, str) and path else None
-
-
-class ResolvedIdentitySource:
-    """IdentitySource wrapper returning a caller identity already resolved for one HTTP request."""
-
-    def __init__(self, source: CallerIdentity | None) -> None:
-        self._identity = source
-
-    def resolve(self, request: IdentityRequest) -> CallerIdentity | None:
-        """Return the pre-resolved caller identity."""
-        return self._identity
 
 
 _logger = logging.getLogger(__name__)

@@ -1773,7 +1773,7 @@ async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_
         assert initial_tx_conn is None
         initial_tenant_conn = driver._tenant_conn
         assert initial_tenant_conn is None
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
         async with AsyncTenantConnectionScope(driver, "tenant-b", cfg):
             tenant_conn_b = driver._tenant_conn
             assert tenant_conn_b is not None
@@ -1801,9 +1801,9 @@ async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_
     async def read_only_worker() -> None:
         await asyncio.wait_for(task_b_in_tx.wait(), timeout=5.0)
         assert driver.in_transaction is False
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
         assert await driver.select_value("SELECT 1") == 1
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
 
     try:
         t_a = asyncio.create_task(worker_a())
@@ -1823,7 +1823,7 @@ async def test_async_postgres_driver_isolates_tx_savepoint_and_tenant_state_per_
         assert len(pool.active) == 0
     finally:
         await driver.close()
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -1967,20 +1967,20 @@ async def test_postgres_session_state_child_task_cow_isolation() -> None:
             await driver.begin()
             assert driver.in_transaction is True
             await driver.rollback()
-            assert driver._state_var.get() is None
+            assert driver._get_session_state() is None
 
         await asyncio.create_task(_child_tx())
         assert driver.in_transaction is False
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
 
         await driver.begin()
-        parent_state = driver._state_var.get()
+        parent_state = driver._get_session_state()
         assert parent_state is not None
         assert parent_state.savepoint_tokens == ()
 
         async def _child_savepoint() -> tuple[int, ...]:
             token = await driver.savepoint()
-            child_state = driver._state_var.get()
+            child_state = driver._get_session_state()
             assert child_state is not None
             assert child_state is not parent_state
             assert child_state.savepoint_tokens == (token,)
@@ -1988,11 +1988,11 @@ async def test_postgres_session_state_child_task_cow_isolation() -> None:
 
         child_tokens = await asyncio.create_task(_child_savepoint())
         assert len(child_tokens) == 1
-        assert driver._state_var.get() is parent_state
+        assert driver._get_session_state() is parent_state
         assert parent_state.savepoint_tokens == ()
 
         await driver.rollback()
-        assert driver._state_var.get() is None
+        assert driver._get_session_state() is None
     finally:
         await driver.close()
         cluster.close()
@@ -2262,3 +2262,39 @@ async def test_postgres_select_one_raw_json_mode_and_execute_with_description_li
     finally:
         await settle(mode, driver.close())
         cluster.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_postgres_contextvar_does_not_grow_across_drivers(mode: Literal["sync", "async"]) -> None:
+    """Creating, mutating, and closing many PostgreSQL drivers keeps contextvars HAMT size constant."""
+    driver_cls: Any = SyncPostgreSQLDriver if mode == "sync" else AsyncPostgreSQLDriver
+
+    class _NoopPool:
+        closed = True
+
+    pool = _NoopPool()
+    warmup = driver_cls(PostgreSQLConfig(), pool=pool)
+    warmup._set_session_context_entry("app.tenant_id", "warmup")
+    await settle(mode, warmup.close())
+    baseline_len = len(contextvars.copy_context())
+    assert driver_cls._state_var.get() is None
+
+    for idx in range(1000):
+        driver = driver_cls(PostgreSQLConfig(), pool=pool)
+        driver._set_session_context_entry("app.tenant_id", f"t-{idx}")
+        driver._in_transaction = True
+        driver._in_transaction = False
+        await settle(mode, driver.close())
+
+    assert len(contextvars.copy_context()) == baseline_len
+    assert driver_cls._state_var.get() is None
+
+    unclosed = driver_cls(PostgreSQLConfig(), pool=pool)
+    unclosed._set_session_context_entry("app.tenant_id", "gc-me")
+    del unclosed
+    gc.collect()
+    sweeper = driver_cls(PostgreSQLConfig(), pool=pool)
+    sweeper._set_session_context_entry("app.tenant_id", "sweep")
+    assert len(driver_cls._state_var.get() or {}) == 1
+    await settle(mode, sweeper.close())
+    assert driver_cls._state_var.get() is None

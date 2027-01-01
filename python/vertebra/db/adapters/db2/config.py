@@ -4,7 +4,7 @@ import hashlib
 import math
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Self
-from urllib.parse import parse_qsl, unquote, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import msgspec
 
@@ -12,6 +12,10 @@ from vertebra.db.driver._common import (
     DB2_DIALECT_TAG,
     BaseDatabaseConfig,
     normalize_tls_profile,
+    redact_dsn,
+    reject_nul_bytes,
+    validate_pem_bytes,
+    validate_port,
 )
 from vertebra.typing import ImproperConfigurationError
 
@@ -219,9 +223,8 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
             ("server_name", self.server_name),
             ("krb_principal", self.krb_principal),
         ):
-            if value is not None and "\x00" in value:
-                msg = f"DB2Config.{field_name} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
+            if value is not None:
+                reject_nul_bytes(value, f"DB2Config.{field_name}")
 
         _reject_memory_target(self.dsn, "dsn")
         _reject_memory_target(self.host, "host")
@@ -235,7 +238,7 @@ class DB2Config(BaseDatabaseConfig, frozen=True):
             raise ImproperConfigurationError(msg)
 
         if self.port is not None:
-            _validate_port(self.port)
+            validate_port(self.port, label="DB2Config.port")
 
     def _validate_security_and_tls(self) -> None:
         """Validate IBM security options, SECMEC, TLS profile, CA PEM, and port 50000 TLS guard."""
@@ -399,18 +402,12 @@ def normalize_secmec(value: object) -> str:
     return normalized
 
 
-def _validate_port(value: object) -> None:
-    """Validate that a configured TCP port is an integer within ``1..=65535``."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > 65_535:
-        msg = f"DB2Config.port must be in 1..=65535 (got {value!r})"
-        raise ImproperConfigurationError(msg)
-
-
 def _validate_ca_pem(value: object) -> None:
     """Validate that ``ca_pem`` contains non-empty PEM certificate bytes."""
     if not isinstance(value, (bytes, bytearray, memoryview)) or len(value) == 0:
         msg = "DB2Config.ca_pem must be non-empty PEM bytes"
         raise ImproperConfigurationError(msg)
+    validate_pem_bytes(value, "ca_pem", config_name="DB2Config")
     ca_bytes = bytes(value)
     if b"-----BEGIN CERTIFICATE-----" not in ca_bytes or b"-----END CERTIFICATE-----" not in ca_bytes:
         msg = "DB2Config.ca_pem must contain a PEM certificate block (-----BEGIN CERTIFICATE-----)"
@@ -563,11 +560,4 @@ def _validate_override_downgrades(overrides: Mapping[str, Any], *, is_db2s: bool
 
 def _redact_dsn(dsn: str) -> str:
     """Return ``dsn`` with any embedded URI password replaced by ``[REDACTED]``."""
-    parsed = urlparse(dsn)
-    if parsed.password is None:
-        return dsn
-    host_part = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
-    if parsed.port is not None:
-        host_part = f"{host_part}:{parsed.port}"
-    user_part = f"{parsed.username}:[REDACTED]@" if parsed.username is not None else ":[REDACTED]@"
-    return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}"))
+    return redact_dsn(dsn)
