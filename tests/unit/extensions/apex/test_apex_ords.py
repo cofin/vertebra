@@ -673,3 +673,36 @@ async def test_apex_openapi_generator_duality_schema_isolation_and_falsy_transpo
     assert first_default is not second_default
     first_default["properties"]["id"]["description"] = "changed"
     assert second_default["properties"]["id"]["description"] == "Document identifier"
+
+
+def test_ords_openapi_resolves_percent_encoded_ref_fragments() -> None:
+    """Resolve percent-encoded local JSON Pointer $ref tokens per RFC 6901."""
+    doc: dict[str, Any] = {
+        "$defs": {
+            "Foo Bar": {
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+            }
+        },
+        "paths": {
+            "/items": {
+                "post": {
+                    "operationId": "create_item",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/$defs/Foo%20Bar"},
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    gen = ApexOpenAPIGenerator("https://ords.example.com/ords/hr")
+    discovered = gen.load_ords_openapi("hr", doc)
+    assert len(discovered) == 1
+    assert discovered[0].input_schema == {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+    }

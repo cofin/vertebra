@@ -28,8 +28,8 @@ __all__ = (
 DEFAULT_FALLBACK_STATUS_CODES: frozenset[int] = RETRYABLE_STATUS_CODES
 """HTTP status codes eligible for pre-delta failover, excluding request timeout 408."""
 
-_ACTIVE_INDICES: contextvars.ContextVar[dict[weakref.ref["FallbackModelProvider"], int] | None] = (
-    contextvars.ContextVar("vertebra_fallback_active_indices", default=None)
+_ACTIVE_INDICES: contextvars.ContextVar[dict[weakref.ref[Any], int] | None] = contextvars.ContextVar(
+    "vertebra_fallback_active_indices", default=None
 )
 
 

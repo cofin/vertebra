@@ -263,35 +263,6 @@ class RouteCollector:
             )
             for route, include_in_schema, opt_name, opted_in in selected_routes
         ]
-        ws_routes = getattr(app, "ws_routes", None) or getattr(app, "_ws_routes", None) or ()
-        for ws_route in ws_routes:
-            opt = getattr(ws_route, "opt", None)
-            if is_type_gen_disabled(opt):
-                continue
-            ws_include = getattr(ws_route, "include_in_schema", True)
-            is_schema_hidden = (not ws_include) or (isinstance(opt, Mapping) and bool(opt.get("exclude_from_schema")))
-            opt_name = extract_opt_route_name(opt)
-            opted_in = is_type_gen_opted_in(opt)
-            if is_schema_hidden and not opted_in:
-                continue
-            handler = getattr(ws_route, "handler", ws_route)
-            handler_name = getattr(handler, "__name__", getattr(handler, "__qualname__", "ws_handler"))
-            if handler_name in _INTERNAL_WS_HANDLER_NAMES:
-                continue
-            path = getattr(ws_route, "path", "/ws")
-            ws_name = getattr(ws_route, "name", None)
-            preferred_name = opt_name or ws_name
-            collected.append(
-                self._from_websocket_handler(
-                    path,
-                    handler,
-                    allocator=allocator,
-                    preferred_name=preferred_name,
-                    include_in_schema=not is_schema_hidden,
-                    explicit_name=bool(preferred_name),
-                    codegen_opt_in=opted_in,
-                )
-            )
         return collected
 
     def _collect_litestar(self, app: Any, allocator: ChannelKeyAllocator) -> list[RouteMetadata]:

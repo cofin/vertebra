@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use rustc_hash::FxHashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// HMR event types sent to connected clients
 #[derive(Clone, Debug)]
@@ -133,16 +133,34 @@ impl SourceWatcher {
     }
 }
 
-/// Drain deduplicated updated file paths from `rx`, optionally blocking up to `timeout_ms` for the first event.
+/// Drain deduplicated updated file paths from `rx`, optionally blocking up to `timeout_ms`
+/// for the first `HmrEvent::Update`.
+///
+/// `HmrEvent::Types` and `HmrEvent::Reload` events are ignored because the path-only
+/// `poll_events` API only returns changed file paths.
 pub(crate) fn drain_hmr_events(rx: &Receiver<HmrEvent>, timeout_ms: Option<u64>) -> Vec<String> {
     let mut paths = Vec::new();
     let mut seen = FxHashSet::default();
     if let Some(ms) = timeout_ms
         && ms > 0
-        && let Ok(HmrEvent::Update { path, .. }) = rx.recv_timeout(Duration::from_millis(ms))
-        && seen.insert(path.clone())
+        && let Some(deadline) = Instant::now().checked_add(Duration::from_millis(ms))
     {
-        paths.push(path);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(HmrEvent::Update { path, .. }) => {
+                    if seen.insert(path.clone()) {
+                        paths.push(path);
+                    }
+                    break;
+                }
+                Ok(HmrEvent::Types { .. } | HmrEvent::Reload) => continue,
+                Err(_) => break,
+            }
+        }
     }
     while let Ok(evt) = rx.try_recv() {
         if let HmrEvent::Update { path, .. } = evt
@@ -274,33 +292,38 @@ impl SourceWatcherHandle {
     #[new]
     #[pyo3(signature = (watch_dirs, extensions=None, debounce_ms=100))]
     pub fn py_new(
+        py: Python<'_>,
         watch_dirs: Vec<String>,
         extensions: Option<Vec<String>>,
         debounce_ms: u64,
     ) -> PyResult<Self> {
         let paths: Vec<PathBuf> = watch_dirs.into_iter().map(PathBuf::from).collect();
         let exts = extensions.unwrap_or_else(|| vec!["py".to_string(), "ts".to_string()]);
-        let state = WatcherState::new(paths, exts, debounce_ms)?;
+        let state = py.detach(|| WatcherState::new(paths, exts, debounce_ms))?;
         Ok(Self {
             state: Mutex::new(state),
         })
     }
 
-    pub fn start(&self) -> PyResult<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        state.start_saved()?;
+    pub fn start(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("watcher"))?;
+            state.start_saved()
+        })?;
         Ok(())
     }
 
-    pub fn stop(&self) -> PyResult<()> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        state.stop()?;
+    pub fn stop(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("watcher"))?;
+            state.stop()
+        })?;
         Ok(())
     }
 
@@ -321,21 +344,27 @@ impl SourceWatcherHandle {
         Ok(py.detach(|| drain_hmr_events(&rx, timeout_ms)))
     }
 
-    pub fn notify_type_change(&self, version: &str) -> PyResult<()> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        state.notify_type_change(version);
+    pub fn notify_type_change(&self, py: Python<'_>, version: &str) -> PyResult<()> {
+        py.detach(|| {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("watcher"))?;
+            state.notify_type_change(version);
+            Ok::<_, BundlerError>(())
+        })?;
         Ok(())
     }
 
-    pub fn notify_reload(&self) -> PyResult<()> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| BundlerError::Poisoned("watcher"))?;
-        state.notify_reload();
+    pub fn notify_reload(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| BundlerError::Poisoned("watcher"))?;
+            state.notify_reload();
+            Ok::<_, BundlerError>(())
+        })?;
         Ok(())
     }
 }
@@ -384,6 +413,38 @@ mod tests {
 
         let paths = drain_hmr_events(&rx, None);
         assert_eq!(paths, vec!["/src/app.ts", "/src/mod.wasm"]);
+    }
+
+    #[test]
+    fn test_drain_hmr_events_waits_past_ignored_events() {
+        let (tx, rx) = bounded(16);
+        let handle = std::thread::spawn(move || {
+            tx.send(HmrEvent::reload()).unwrap();
+            tx.send(HmrEvent::types("v1")).unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            tx.send(HmrEvent::update("/src/after.ts")).unwrap();
+        });
+
+        let paths = drain_hmr_events(&rx, Some(200));
+        handle.join().unwrap();
+        assert_eq!(paths, vec!["/src/after.ts"]);
+    }
+
+    #[test]
+    fn test_drain_hmr_events_returns_empty_on_deadline_or_disconnect() {
+        let (tx, rx) = bounded(16);
+        tx.send(HmrEvent::types("v1")).unwrap();
+        let start = Instant::now();
+        let timed_out = drain_hmr_events(&rx, Some(30));
+        assert!(timed_out.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        tx.send(HmrEvent::reload()).unwrap();
+        drop(tx);
+        let start = Instant::now();
+        let disconnected = drain_hmr_events(&rx, Some(500));
+        assert!(disconnected.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

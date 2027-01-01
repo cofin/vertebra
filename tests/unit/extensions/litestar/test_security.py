@@ -13,8 +13,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from litestar import Litestar, get, post
+from litestar.config.app import AppConfig
 from litestar.config.csrf import CSRFConfig
+from litestar.connection import ASGIConnection
+from litestar.datastructures import Address
 from litestar.exceptions import ImproperlyConfiguredException, TooManyRequestsException
+from litestar.handlers import BaseRouteHandler
 from litestar.openapi.spec import SecurityScheme
 from litestar.testing import TestClient
 from litestar_mcp import LitestarMCP, MCPConfig
@@ -47,6 +51,7 @@ from vertebra.extensions.litestar.security import (
     exempt_vertebra_routes,
 )
 from vertebra.framework.security import JWKSConfig, JWKSVerifier
+from vertebra.framework.security.principal import AuthenticatedPrincipal
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 
@@ -71,17 +76,17 @@ def test_bearer_token_slot_extraction() -> None:
     """Verify BearerTokenSlot extracts valid tokens and rejects malformed headers."""
     slot = BearerTokenSlot()
 
-    conn_valid = MagicMock()
+    conn_valid = MagicMock(spec=ASGIConnection)
     conn_valid.headers = {"authorization": "Bearer valid-token-123"}
     res_valid = slot.extract(conn_valid)
     assert res_valid.value == "valid-token-123"
 
-    conn_missing = MagicMock()
+    conn_missing = MagicMock(spec=ASGIConnection)
     conn_missing.headers = {}
     res_missing = slot.extract(conn_missing)
     assert type(res_missing).__name__ == "NoCredentials"
 
-    conn_malformed = MagicMock()
+    conn_malformed = MagicMock(spec=ASGIConnection)
     conn_malformed.headers = {"authorization": "Basic xyz"}
     res_malformed = slot.extract(conn_malformed)
     assert type(res_malformed).__name__ == "InvalidCredentials"
@@ -98,7 +103,7 @@ async def test_jwt_authenticator_valid_token() -> None:
         }
     )
 
-    conn = MagicMock()
+    conn = MagicMock(spec=ASGIConnection)
     outcome = await authenticator.authenticate(token, conn)
     assert type(outcome).__name__ == "Authenticated"
     assert outcome.claims["sub"] == "user-42"
@@ -115,7 +120,7 @@ async def test_jwt_authenticator_expired_token() -> None:
         }
     )
 
-    conn = MagicMock()
+    conn = MagicMock(spec=ASGIConnection)
     outcome = await authenticator.authenticate(token, conn)
     assert type(outcome).__name__ == "InvalidCredentials"
 
@@ -139,13 +144,13 @@ def test_ingress_identity_slot_extraction() -> None:
     """Verify IngressIdentitySlot extracts mTLS and XFCC header values."""
     slot = IngressIdentitySlot()
 
-    conn_xfcc = MagicMock()
+    conn_xfcc = MagicMock(spec=ASGIConnection)
     conn_xfcc.headers = {"x-forwarded-client-cert": "By=spiffe://cluster/ns/svc;URI=spiffe://cluster/ns/client"}
     extracted = slot.extract(conn_xfcc)
     assert extracted.value["header"] == "x-forwarded-client-cert"
     assert "spiffe" in extracted.value["raw"]
 
-    conn_empty = MagicMock()
+    conn_empty = MagicMock(spec=ASGIConnection)
     conn_empty.headers = {}
     assert type(slot.extract(conn_empty)).__name__ == "NoCredentials"
 
@@ -155,7 +160,7 @@ async def test_ingress_identity_authenticator_trusted_prefixes() -> None:
     auth_trusted = IngressIdentityAuthenticator(
         trusted_san_prefixes=("spiffe://trusted.corp/",),
     )
-    conn = MagicMock()
+    conn = MagicMock(spec=ASGIConnection)
 
     trusted_cred = {
         "header": "x-forwarded-client-cert",
@@ -191,9 +196,9 @@ def test_rate_limit_guard_admission_and_rejection() -> None:
     guard = RateLimitGuard(capacity=2, refill_rate_per_sec=0.1)
     assert guard.capacity == 2
     assert guard.refill_rate_per_sec == 0.1
-    conn = MagicMock()
-    conn.client.host = "127.0.0.1"
-    handler = MagicMock()
+    conn = MagicMock(spec=ASGIConnection)
+    conn.client = Address(host="127.0.0.1", port=0)
+    handler = MagicMock(spec=BaseRouteHandler)
 
     guard(conn, handler)
     guard(conn, handler)
@@ -205,8 +210,8 @@ def test_rate_limit_guard_admission_and_rejection() -> None:
 
 def test_exempt_vertebra_routes_opt_in() -> None:
     """Verify exempt_vertebra_routes marks handlers as excluded from authentication."""
-    app_config = MagicMock()
-    handler = MagicMock()
+    app_config = MagicMock(spec=AppConfig)
+    handler = MagicMock(spec=BaseRouteHandler)
     handler.paths = ["/__vertebra/health"]
     handler.opt = {}
     app_config.route_handlers = [handler]
@@ -216,7 +221,7 @@ def test_exempt_vertebra_routes_opt_in() -> None:
 
 def test_configure_vertebra_exclusions() -> None:
     """Verify configure_vertebra_exclusions does not warn on empty security configs."""
-    cfg = MagicMock()
+    cfg = MagicMock(spec=SecurityConfig)
     cfg.exclude = []
     configure_vertebra_exclusions(cfg)
     assert isinstance(cfg.exclude, list)
@@ -318,7 +323,7 @@ async def test_jwt_authenticator_checks_issuer_and_audience(
     """JWTAuthenticator passes issuer and audience to JWTAuthGuard and refuses tokens for another issuer or audience."""
     authenticator = JWTAuthenticator(TEST_SECRET, **authenticator_kwargs)
     token = _create_jwt_token({"sub": "user-42", "exp": int(time.time()) + 3600, **claims})
-    outcome = await authenticator.authenticate(token, MagicMock())
+    outcome = await authenticator.authenticate(token, MagicMock(spec=ASGIConnection))
     assert type(outcome).__name__ == expected_outcome
 
 
@@ -337,7 +342,7 @@ async def test_create_jwt_authentication_mechanism_passes_issuer_and_audience(
     token = _create_jwt_token(
         {"sub": "user-42", "exp": int(time.time()) + 3600, "iss": "https://auth.example.test", "aud": audience}
     )
-    outcome = await mech.authenticator.authenticate(token, MagicMock())
+    outcome = await mech.authenticator.authenticate(token, MagicMock(spec=ASGIConnection))
     assert type(outcome).__name__ == expected_outcome
 
 
@@ -351,7 +356,7 @@ def test_jwt_authenticator_rejects_issuer_or_audience_with_jwks_verifier(authent
 
 def test_configure_vertebra_exclusions_wraps_bare_string_and_anchors() -> None:
     """configure_vertebra_exclusions wraps bare string exclude instead of iterating characters."""
-    cfg = MagicMock()
+    cfg = MagicMock(spec=SecurityConfig)
     cfg.exclude = "^/health$"
     configure_vertebra_exclusions(cfg, has_vertebra_routes=True)
     assert cfg.exclude == ("^/health$", "^/__vertebra(?:/|$)")
@@ -367,35 +372,35 @@ async def test_jwt_authenticator_jwks_unavailable_and_exp_bounds() -> None:
     from typing import cast
 
     auth_jwks = JWTAuthenticator(jwks_verifier=cast("Any", _FailingJWKS()))
-    outcome = await auth_jwks.authenticate("tok", MagicMock())
+    outcome = await auth_jwks.authenticate("tok", MagicMock(spec=ASGIConnection))
     assert type(outcome).__name__ == "VerificationUnavailable"
 
     class _BadExpGuard:
         def __init__(self, exp_val: Any) -> None:
             self._exp_val = exp_val
 
-        def verify_token(self, _token: str) -> Any:
-            return MagicMock(claims={"sub": "u1", "exp": self._exp_val})
+        def verify_token(self, _token: str) -> AuthenticatedPrincipal:
+            return AuthenticatedPrincipal(sub="u1", claims={"sub": "u1", "exp": self._exp_val})
 
     auth = JWTAuthenticator(TEST_SECRET)
     auth._guard = cast("Any", _BadExpGuard(True))
-    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+    assert type(await auth.authenticate("tok", MagicMock(spec=ASGIConnection))).__name__ == "InvalidCredentials"
     auth._guard = cast("Any", _BadExpGuard(float("inf")))
-    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+    assert type(await auth.authenticate("tok", MagicMock(spec=ASGIConnection))).__name__ == "InvalidCredentials"
     auth._guard = cast("Any", _BadExpGuard(10**20))
-    assert type(await auth.authenticate("tok", MagicMock())).__name__ == "InvalidCredentials"
+    assert type(await auth.authenticate("tok", MagicMock(spec=ASGIConnection))).__name__ == "InvalidCredentials"
 
 
 async def test_ingress_identity_trusted_proxies_san_boundary_and_xfcc_parsing() -> None:
     """Ingress identity enforces CIDR allowlists, SAN prefix boundaries, and quote-aware multi-hop XFCC."""
     slot = IngressIdentitySlot(trusted_proxies=("10.0.0.0/8",))
-    untrusted_conn = MagicMock()
-    untrusted_conn.client.host = "203.0.113.5"
+    untrusted_conn = MagicMock(spec=ASGIConnection)
+    untrusted_conn.client = Address(host="203.0.113.5", port=0)
     untrusted_conn.headers = {"x-forwarded-client-cert": "URI=spiffe://trusted.corp/ns/app"}
     assert type(slot.extract(untrusted_conn)).__name__ == "NoCredentials"
 
-    trusted_conn = MagicMock()
-    trusted_conn.client.host = "10.1.2.3"
+    trusted_conn = MagicMock(spec=ASGIConnection)
+    trusted_conn.client = Address(host="10.1.2.3", port=0)
     trusted_conn.headers = {
         "x-forwarded-client-cert": (
             'URI=spiffe://spoofed.corp/ns/evil,Subject="CN=svc;O=Acme, Inc.";URI="spiffe://trusted.corp/ns/app"'

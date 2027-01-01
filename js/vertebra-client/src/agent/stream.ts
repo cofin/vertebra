@@ -1,5 +1,5 @@
 import type { CsrfFetchOptions } from "../csrf";
-import { combineSignals, raceWithAbort } from "../internal/abort";
+import { raceWithAbort, startAbortScope } from "../internal/abort";
 import { dispatchCsrfWithSignal } from "../internal/csrf_fetch";
 import { cancelUnusedBody, hasEventStreamMediaType, isPlainObject } from "../internal/http";
 import { readSseEvents, type SseEventMeta } from "../internal/sse_events";
@@ -307,18 +307,11 @@ export class AgentStreamClient {
     if (this.timeoutMs === undefined) {
       return { signal: callerSignal, cleanup: () => undefined };
     }
-    const timeoutController = new AbortController();
-    const timer = setTimeout(() => {
-      timeoutController.abort(new Error(`Agent request timed out after ${this.timeoutMs}ms`));
-    }, this.timeoutMs);
-    const { signal, cleanup: detachSignals } = combineSignals(timeoutController.signal, callerSignal);
-    return {
-      signal,
-      cleanup: () => {
-        clearTimeout(timer);
-        detachSignals?.();
-      },
-    };
+    const timeoutMs = this.timeoutMs;
+    return startAbortScope(timeoutMs, {
+      signal: callerSignal,
+      timeoutReason: () => new Error(`Agent request timed out after ${timeoutMs}ms`),
+    });
   }
 
   private dispatch(

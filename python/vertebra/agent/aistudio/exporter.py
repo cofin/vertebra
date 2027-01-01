@@ -4,7 +4,6 @@ import zipfile
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, Literal
-from urllib.parse import unquote
 
 import msgspec
 
@@ -15,6 +14,7 @@ from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import is_litestar_mcp_app
+from vertebra.utils.json_pointer import resolve_json_pointer
 
 __all__ = (
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API",
@@ -383,24 +383,16 @@ def _resolve_ref(ref: str, *, schema: Mapping[str, Any], defs: Mapping[str, Any]
         return schema
     for prefix in ("#/$defs/", "#/definitions/"):
         if ref.startswith(prefix):
-            tail = ref[len(prefix) :]
-            parts = [unquote(seg).replace("~1", "/").replace("~0", "~") for seg in tail.split("/")]
-            current: Any = defs.get(parts[0])
-            for part in parts[1:]:
-                if isinstance(current, Mapping) and part in current:
-                    current = current[part]
-                else:
-                    return None
-            return current
-    if ref.startswith("#/"):
-        current = schema
-        for raw_seg in ref[2:].split("/"):
-            seg = unquote(raw_seg).replace("~1", "/").replace("~0", "~")
-            if isinstance(current, Mapping) and seg in current:
-                current = current[seg]
-            else:
+            sub_pointer = f"#/{ref[len(prefix) :]}"
+            try:
+                return resolve_json_pointer(defs, sub_pointer, allow_sequences=False)
+            except (LookupError, ValueError):
                 return None
-        return current
+    if ref.startswith("#/"):
+        try:
+            return resolve_json_pointer(schema, ref, allow_sequences=False)
+        except (LookupError, ValueError):
+            return None
     return defs.get(ref)
 
 

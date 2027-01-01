@@ -107,6 +107,77 @@ export function combineSignals(
   return { signal: controller.signal, cleanup };
 }
 
+export function timeoutError(message = "The operation timed out"): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException(message, "TimeoutError");
+  }
+  const err = new Error(message);
+  err.name = "TimeoutError";
+  return err;
+}
+
+export function createTimeoutSignal(
+  timeoutMs: number,
+  options?: { readonly reason?: () => unknown },
+): { readonly signal: AbortSignal; readonly cleanup?: () => void } {
+  if (!options?.reason && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    return { signal: AbortSignal.timeout(timeoutMs) };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(options?.reason ? options.reason() : timeoutError());
+  }, timeoutMs);
+  return { signal: controller.signal, cleanup: () => clearTimeout(timer) };
+}
+
+export function startAbortScope(
+  timeoutMs: number | undefined,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly timeoutReason?: () => unknown;
+    readonly onTimeout?: () => void;
+    readonly onAbort?: () => void;
+  },
+): { readonly signal: AbortSignal; readonly abort: () => void; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cleaned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onLocalAbort = (): void => {
+    if (!cleaned && !timedOut) {
+      options?.onAbort?.();
+    }
+  };
+  if (options?.onAbort) {
+    controller.signal.addEventListener("abort", onLocalAbort, { once: true });
+  }
+  const detachExternal = options?.signal ? forwardAbort(options.signal, controller) : undefined;
+  if (timeoutMs !== undefined && !cleaned && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      if (cleaned) return;
+      timedOut = true;
+      controller.abort(options?.timeoutReason?.());
+      options?.onTimeout?.();
+    }, timeoutMs);
+  }
+  return {
+    signal: controller.signal,
+    abort: () => controller.abort(),
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      detachExternal?.();
+      if (options?.onAbort) {
+        controller.signal.removeEventListener("abort", onLocalAbort);
+      }
+    },
+  };
+}
+
 export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (!signal) {

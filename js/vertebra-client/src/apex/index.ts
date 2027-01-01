@@ -210,9 +210,7 @@ export class ApexRegion {
     if (typeof rootOrEventName === "string") {
       const eventName = rootOrEventName;
       const payload = (eventNameOrPayload as Record<string, unknown>) ?? {};
-      const apexRef =
-        (detailOrApexGlobal as ApexGlobalNamespace | undefined) ??
-        ((globalThis as Record<string, unknown>).apex as ApexGlobalNamespace | undefined);
+      const apexRef = resolveApexGlobal(detailOrApexGlobal as ApexGlobalNamespace | undefined);
       if (apexRef?.event?.trigger) {
         apexRef.event.trigger(globalThis.document ?? globalThis, eventName, payload);
         return true;
@@ -223,8 +221,7 @@ export class ApexRegion {
     const root = rootOrEventName;
     const eventName = eventNameOrPayload as string;
     const detail = (detailOrApexGlobal as Record<string, unknown>) ?? {};
-    const apexRef =
-      maybeApexGlobal ?? ((globalThis as Record<string, unknown>).apex as ApexGlobalNamespace | undefined);
+    const apexRef = resolveApexGlobal(maybeApexGlobal);
     if (apexRef?.event?.trigger) {
       apexRef.event.trigger(root, eventName, detail);
       return true;
@@ -236,8 +233,7 @@ export class ApexRegion {
   }
 
   readPageItem(itemName: string): string {
-    const apexRef =
-      this.apexGlobal ?? ((globalThis as Record<string, unknown>).apex as ApexGlobalNamespace | undefined);
+    const apexRef = resolveApexGlobal(this.apexGlobal);
     if (apexRef) {
       return apexRef.item(itemName).getValue();
     }
@@ -254,8 +250,7 @@ export class ApexRegion {
     if (options?.recordOffline) {
       this.outbox.enqueueItemMutation(this.regionId, itemName, value, { etag: options.etag });
     }
-    const apexRef =
-      this.apexGlobal ?? ((globalThis as Record<string, unknown>).apex as ApexGlobalNamespace | undefined);
+    const apexRef = resolveApexGlobal(this.apexGlobal);
     if (apexRef) {
       apexRef.item(itemName).setValue(value, undefined, suppressChangeEvent);
     }
@@ -286,6 +281,10 @@ export class ApexRegion {
       this.apexGlobal,
     );
   }
+}
+
+function resolveApexGlobal(explicit?: ApexGlobalNamespace): ApexGlobalNamespace | undefined {
+  return explicit ?? ((globalThis as Record<string, unknown>).apex as ApexGlobalNamespace | undefined);
 }
 
 const ISLAND_TAG_PREFIX_LEN = "<vertebra-island".length;

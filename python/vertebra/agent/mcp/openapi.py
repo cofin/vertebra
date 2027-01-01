@@ -32,6 +32,7 @@ from vertebra.agent.mcp.transforms import coerce_tags, matches_tag_filter
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
+from vertebra.utils.json_pointer import resolve_json_pointer
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 from vertebra.utils.validation import contains_control_or_whitespace
 
@@ -469,23 +470,12 @@ async def _resolve_host_ips(
 
 
 def _resolve_local_pointer(root: Mapping[str, Any], pointer: str) -> Any:
-    current: Any = root
-    for raw_token in pointer[2:].split("/"):
-        token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
-        if isinstance(current, Mapping):
-            if token not in current:
-                return None
-            current = current[token]
-        elif isinstance(current, Sequence) and not isinstance(current, (str, bytes)):
-            if not token.isdigit():
-                return None
-            index = int(token)
-            if index >= len(current):
-                return None
-            current = current[index]
-        else:
-            return None
-    return current
+    if not pointer.startswith("#/"):
+        return None
+    try:
+        return resolve_json_pointer(root, pointer)
+    except (LookupError, ValueError):
+        return None
 
 
 def _normalize_nullable(schema: dict[str, Any]) -> dict[str, Any]:

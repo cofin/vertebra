@@ -9,7 +9,17 @@ import pytest
 
 from vertebra.framework import Vertebra
 from vertebra.framework._welcome import WelcomePageRenderer
-from vertebra.framework.frontend.dev import _CLIENT_SRC, HMR_BOOT_PATH, DevMiddleware, TypeBridge
+from vertebra.framework.frontend.dev import _CLIENT_SRC, HMR_BOOT_PATH, ASGIApp, DevMiddleware, HmrNotifier, TypeBridge
+
+
+async def _asgi_send(message: dict[str, Any]) -> None:
+    """Signature template for mocked ASGI send callables."""
+    del message
+
+
+async def _asgi_receive() -> dict[str, Any]:
+    """Signature template for mocked ASGI receive callables."""
+    return {"type": "http.request", "body": b"", "more_body": False}
 
 
 @pytest.fixture
@@ -20,20 +30,20 @@ def type_bridge(tmp_path: Path) -> TypeBridge:
 
 @pytest.fixture
 def middleware(type_bridge: TypeBridge) -> DevMiddleware:
-    app = AsyncMock()
+    app = AsyncMock(spec_set=ASGIApp)
     return DevMiddleware(app, type_bridge)
 
 
 def test_invalidation_notifies_with_the_generated_version(type_bridge: TypeBridge) -> None:
-    notifier = Mock()
-    DevMiddleware(AsyncMock(), type_bridge, hmr_notifier=notifier)
+    notifier = Mock(spec_set=HmrNotifier)
+    DevMiddleware(AsyncMock(spec_set=ASGIApp), type_bridge, hmr_notifier=notifier)
     type_bridge.invalidate()
     notifier.notify_types_update.assert_called_once_with(version=type_bridge.version)
 
 
 @pytest.mark.parametrize("path", ["/__vertebra/ws", "/__vertebra/ws/chat", "/chat"])
 async def test_websockets_pass_through(type_bridge: TypeBridge, path: str) -> None:
-    app, send, receive = AsyncMock(), AsyncMock(), AsyncMock()
+    app, send, receive = AsyncMock(spec_set=ASGIApp), AsyncMock(spec=_asgi_send), AsyncMock(spec=_asgi_receive)
     scope = {"type": "websocket", "path": path}
     await DevMiddleware(app, type_bridge)(scope, receive, send)
     app.assert_awaited_once_with(scope, receive, send)
@@ -50,8 +60,8 @@ async def test_dev_middleware_serves_wheel_bundled_client_and_hmr_subpath(
     req_path: str,
 ) -> None:
     """DevMiddleware serves /__vertebra/client/index.js and /__vertebra/client/hmr.js from the wheel bundle."""
-    send = AsyncMock()
-    await middleware({"type": "http", "path": req_path}, AsyncMock(), send)
+    send = AsyncMock(spec=_asgi_send)
+    await middleware({"type": "http", "path": req_path}, AsyncMock(spec=_asgi_receive), send)
     sent = [c.args[0] for c in send.call_args_list]
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = next(m for m in sent if m["type"] == "http.response.body")
@@ -71,8 +81,8 @@ async def test_dev_middleware_injects_hmr_script_into_welcome_page(type_bridge: 
         await send({"type": "http.response.body", "body": bytes(welcome_resp.body), "more_body": False})
 
     dev_mw = DevMiddleware(asgi_welcome_app, type_bridge)
-    send = AsyncMock()
-    await dev_mw({"type": "http", "method": "GET", "path": "/"}, AsyncMock(), send)
+    send = AsyncMock(spec=_asgi_send)
+    await dev_mw({"type": "http", "method": "GET", "path": "/"}, AsyncMock(spec=_asgi_receive), send)
     sent = [c.args[0] for c in send.call_args_list]
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = next(m for m in sent if m["type"] == "http.response.body")
@@ -93,9 +103,9 @@ async def test_dev_middleware_serves_valibot_schemas_and_updates_version(
     bridge.invalidate()
     assert bridge.version != initial_version
 
-    dev_mw = DevMiddleware(AsyncMock(), bridge)
-    send = AsyncMock()
-    await dev_mw({"type": "http", "path": "/__vertebra/schemas.valibot.ts"}, AsyncMock(), send)
+    dev_mw = DevMiddleware(AsyncMock(spec_set=ASGIApp), bridge)
+    send = AsyncMock(spec=_asgi_send)
+    await dev_mw({"type": "http", "path": "/__vertebra/schemas.valibot.ts"}, AsyncMock(spec=_asgi_receive), send)
     sent = [c.args[0] for c in send.call_args_list]
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = next(m for m in sent if m["type"] == "http.response.body")
@@ -120,8 +130,8 @@ async def test_dev_middleware_client_asset_oserror_falls_through_while_send_erro
 
     monkeypatch.setattr(pkgutil, "get_data", fake_get_data)
 
-    send = AsyncMock()
-    await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), send)
+    send = AsyncMock(spec=_asgi_send)
+    await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(spec=_asgi_receive), send)
     sent = [c.args[0] for c in send.call_args_list]
     start = next(m for m in sent if m["type"] == "http.response.start")
     body = next(m for m in sent if m["type"] == "http.response.body")
@@ -130,15 +140,17 @@ async def test_dev_middleware_client_asset_oserror_falls_through_while_send_erro
     assert len(attempts) == 2
 
     attempts.clear()
-    failing_send = AsyncMock(side_effect=RuntimeError("socket closed"))
+    failing_send = AsyncMock(spec=_asgi_send, side_effect=RuntimeError("socket closed"))
     with pytest.raises(RuntimeError, match="socket closed"):
-        await middleware({"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(), failing_send)
+        await middleware(
+            {"type": "http", "path": "/__vertebra/client/custom"}, AsyncMock(spec=_asgi_receive), failing_send
+        )
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
 async def test_boot_module(middleware: DevMiddleware, method: str) -> None:
-    send = AsyncMock()
-    await middleware({"type": "http", "path": HMR_BOOT_PATH, "method": method}, AsyncMock(), send)
+    send = AsyncMock(spec=_asgi_send)
+    await middleware({"type": "http", "path": HMR_BOOT_PATH, "method": method}, AsyncMock(spec=_asgi_receive), send)
     start, body = (call.args[0] for call in send.await_args_list)
     headers = dict(start["headers"])
     if method == "POST":
@@ -157,10 +169,10 @@ async def test_boot_module(middleware: DevMiddleware, method: str) -> None:
 async def test_client_asset_path_rejected_before_read(
     middleware: DevMiddleware, monkeypatch: pytest.MonkeyPatch, relative: str
 ) -> None:
-    lookup = Mock(side_effect=AssertionError("unexpected file read"))
+    lookup = Mock(spec=pkgutil.get_data, side_effect=AssertionError("unexpected file read"))
     monkeypatch.setattr(pkgutil, "get_data", lookup)
-    send = AsyncMock()
-    await middleware({"type": "http", "path": f"/__vertebra/client/{relative}"}, AsyncMock(), send)
+    send = AsyncMock(spec=_asgi_send)
+    await middleware({"type": "http", "path": f"/__vertebra/client/{relative}"}, AsyncMock(spec=_asgi_receive), send)
     assert send.await_args_list[0].args[0]["status"] == 403
     lookup.assert_not_called()
 
@@ -193,7 +205,7 @@ async def test_html_injection_preserves_framing(
         {"type": "http.response.body", "body": b"<body>value</bo", "more_body": True},
         {"type": "http.response.body", "body": b"DY >"},
     ]
-    send = AsyncMock()
+    send = AsyncMock(spec=_asgi_send)
 
     async def app(scope: dict[str, Any], receive: Any, emit: Any) -> None:
         for message in messages:
@@ -201,7 +213,9 @@ async def test_html_injection_preserves_framing(
             if message is messages[0]:
                 assert send.await_count == (0 if inject else 1)
 
-    await DevMiddleware(app, type_bridge)({"type": "http", "path": "/", "method": method}, AsyncMock(), send)
+    await DevMiddleware(app, type_bridge)(
+        {"type": "http", "path": "/", "method": method}, AsyncMock(spec=_asgi_receive), send
+    )
     sent = [call.args[0] for call in send.await_args_list]
     if not inject:
         assert sent == messages
@@ -220,14 +234,14 @@ async def test_oversized_html_stream_flushes_once(type_bridge: TypeBridge, monke
         {"type": "http.response.body", "body": b"x", "more_body": True},
         {"type": "http.response.body", "body": b"</body>"},
     ]
-    send = AsyncMock()
+    send = AsyncMock(spec=_asgi_send)
 
     async def app(scope: dict[str, Any], receive: Any, emit: Any) -> None:
         for index, message in enumerate(messages):
             await emit(message)
             assert send.await_count == (0 if index < 2 else index + 1)
 
-    await DevMiddleware(app, type_bridge)({"type": "http", "path": "/"}, AsyncMock(), send)
+    await DevMiddleware(app, type_bridge)({"type": "http", "path": "/"}, AsyncMock(spec=_asgi_receive), send)
     assert [call.args[0] for call in send.await_args_list] == messages
 
 

@@ -6,7 +6,7 @@ import re
 import typing
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from vertebra.build.codegen._emitter import (
     CHANNEL_PATH_PARAM_RE,
@@ -28,9 +28,15 @@ from vertebra.build.codegen._ir import (
     TypeNode,
     UnknownType,
 )
-from vertebra.build.codegen._json_schema import decode_json_pointer_token, json_schema_to_type_node
+from vertebra.build.codegen._json_schema import json_schema_to_type_node
 from vertebra.build.codegen.metadata import ChannelKeyAllocator, RouteMetadata, visible_parameters
 from vertebra.build.codegen.openapi import OpenAPIGenerator
+from vertebra.utils.json_pointer import (
+    decode_json_pointer,
+    decode_json_pointer_token,
+    escape_json_pointer_fragment_token,
+    resolve_json_pointer,
+)
 from vertebra.utils.serializers import encode_json, format_json
 from vertebra.utils.text import slugify
 
@@ -56,177 +62,24 @@ class AsyncAPIGenerator:
         version: str = "1.0.0",
     ) -> dict[str, Any]:
         """Build a normalized AsyncAPI 3.1.0 document from ``app`` plugin state and realtime ``routes``."""
-        plugin_doc = _extract_app_asyncapi_spec(app)
-        if plugin_doc is not None:
-            doc = copy.deepcopy(plugin_doc)
-            info = doc.setdefault("info", {})
-            if isinstance(info, dict):
-                info.setdefault("title", title)
-                info.setdefault("version", version)
-        else:
-            doc = {
-                "asyncapi": "3.1.0",
-                "info": {"title": title, "version": version},
-                "channels": {},
-                "operations": {},
-            }
-
-        channels = doc.setdefault("channels", {})
-        operations = doc.setdefault("operations", {})
-        if not isinstance(channels, dict):
-            channels = {}
-            doc["channels"] = channels
-        if not isinstance(operations, dict):
-            operations = {}
-            doc["operations"] = operations
-
-        realtime_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
-        for route in routes:
-            if not route.include_in_schema:
-                continue
-            is_ws = route.protocol == "websocket"
-            sse_item = _extract_sse_stream_item(route) if not is_ws else None
-            if not is_ws and sse_item is None:
-                continue
-            realtime_candidates.append((route, is_ws, sse_item))
-
+        doc, channels, operations = _prepare_asyncapi_doc(app, title=title, version=version)
         schema_gen = OpenAPIGenerator()
-        normalized_routes = schema_gen._collect_route_objects([r for r, _, _ in realtime_candidates])
-        normalized_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
-        for idx, route in enumerate(normalized_routes):
-            _, is_ws, raw_sse_item = realtime_candidates[idx]
-            sse_item = _extract_sse_stream_item(route) if not is_ws else None
-            if sse_item is None:
-                sse_item = raw_sse_item
-            if sse_item is not None:
-                schema_gen._collect_objects(sse_item)
-            normalized_candidates.append((route, is_ws, sse_item))
-
-        if schema_gen.declared:
-            components_raw = doc.get("components")
-            if not isinstance(components_raw, dict):
-                components_raw = {}
-                doc["components"] = components_raw
-            schemas_raw = components_raw.get("schemas")
-            if not isinstance(schemas_raw, dict):
-                schemas_raw = {}
-                components_raw["schemas"] = schemas_raw
-            for schema_name in sorted(schema_gen.declared):
-                rendered = schema_gen._type_to_schema(schema_gen.declared[schema_name], in_component=True)
-                existing_schema = schemas_raw.get(schema_name)
-                if existing_schema is not None and existing_schema != rendered:
-                    msg = f"Incompatible duplicate AsyncAPI component schema {schema_name!r}"
-                    raise ValueError(msg)
-                schemas_raw[schema_name] = rendered
-
+        normalized_candidates = _collect_realtime_candidates(routes, schema_gen)
+        _merge_component_schemas(doc, schema_gen)
         channel_by_identity, covered_ops = _index_existing_asyncapi(doc)
 
         for route, is_ws, sse_item in normalized_candidates:
-            normalized_addr = _normalize_address_template(route.path)
-            protocol = "ws" if is_ws else "http"
-            method = "WEBSOCKET" if is_ws else route.method.upper()
-            identity = (normalized_addr, method, protocol)
-
-            parameters = _build_route_parameters(route, schema_gen)
-            if is_ws:
-                messages, actions = _build_ws_messages_and_actions(route, schema_gen)
-                bindings: dict[str, Any] = {"ws": {}}
-            else:
-                payload_schema = (
-                    schema_gen._type_to_schema(sse_item)
-                    if sse_item is not None and not isinstance(sse_item, UnknownType)
-                    else {"type": "object"}
-                )
-                messages = {"send": {"payload": payload_schema}}
-                bindings = {"http": {}} if method == "GET" else {"http": {"method": method}}
-                actions = ("send",)
-
-            new_actions: list[str] = []
-            for action in actions:
-                op_identity = (normalized_addr, method, protocol, action)
-                msg_key = action if action in messages else next(iter(messages), "default")
-                discovered_payload = messages[msg_key].get("payload") if msg_key in messages else None
-                if op_identity in covered_ops:
-                    existing_payload = covered_ops[op_identity][1]
-                    if not _payloads_compatible(existing_payload, discovered_payload, doc):
-                        msg = (
-                            f"Incompatible duplicate AsyncAPI operation for {method} {normalized_addr!r} "
-                            f"({protocol}, {action})"
-                        )
-                        raise ValueError(msg)
-                    continue
-                new_actions.append(action)
-
-            if not new_actions:
-                continue
-
-            existing_ch_key = channel_by_identity.get(identity)
-            if existing_ch_key is not None:
-                ch_key = existing_ch_key
-                ch_entry = channels[ch_key]
-                ch_msgs = ch_entry.setdefault("messages", {})
-                for action in new_actions:
-                    msg_key = action if action in messages else next(iter(messages), "default")
-                    if msg_key in ch_msgs and ch_msgs[msg_key] != messages[msg_key]:
-                        msg = (
-                            f"Incompatible duplicate AsyncAPI message {msg_key!r} on channel {ch_key!r} "
-                            f"for {method} {normalized_addr!r}"
-                        )
-                        raise ValueError(msg)
-                    ch_msgs[msg_key] = messages[msg_key]
-                if parameters:
-                    existing_params = ch_entry.setdefault("parameters", {})
-                    for param_name, param_spec in parameters.items():
-                        existing_params.setdefault(param_name, param_spec)
-            else:
-                base_key = route.channel_key or route.operation_id
-                ch_key = base_key
-                if ch_key in channels:
-                    method_suffix = f"{base_key}_{method.lower()}"
-                    if method_suffix not in channels:
-                        ch_key = method_suffix
-                    else:
-                        suffix = 2
-                        while f"{base_key}_{suffix}" in channels:
-                            suffix += 1
-                        ch_key = f"{base_key}_{suffix}"
-
-                ch_entry = {
-                    "address": normalized_addr,
-                    "description": "",
-                    "bindings": bindings,
-                    "messages": {
-                        (action if action in messages else next(iter(messages), "default")): messages[
-                            action if action in messages else next(iter(messages), "default")
-                        ]
-                        for action in new_actions
-                    },
-                }
-                if parameters:
-                    ch_entry["parameters"] = parameters
-                channels[ch_key] = ch_entry
-                channel_by_identity[identity] = ch_key
-
-            escaped_ch = _escape_json_pointer_fragment_token(ch_key)
-            for action in new_actions:
-                op_name = f"{action}_{ch_key}"
-                if op_name in operations:
-                    suffix = 2
-                    while f"{op_name}_{suffix}" in operations:
-                        suffix += 1
-                    op_name = f"{op_name}_{suffix}"
-                msg_key = action if action in messages else next(iter(messages), "default")
-                operations[op_name] = {
-                    "action": action,
-                    "channel": {"$ref": f"#/channels/{escaped_ch}"},
-                    "messages": [
-                        {"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
-                    ],
-                }
-                covered_ops[(normalized_addr, method, protocol, action)] = (
-                    ch_key,
-                    messages[msg_key].get("payload") if msg_key in messages else None,
-                )
+            _merge_route_into_asyncapi(
+                route,
+                is_ws=is_ws,
+                sse_item=sse_item,
+                doc=doc,
+                channels=channels,
+                operations=operations,
+                channel_by_identity=channel_by_identity,
+                covered_ops=covered_ops,
+                schema_gen=schema_gen,
+            )
 
         return _normalize_asyncapi_doc(doc, copy_input=False)
 
@@ -625,14 +478,282 @@ _CHANNELS_RUNTIME_TEMPLATE: tuple[str, ...] = (
 )
 
 
-def _escape_json_pointer_token(token: str) -> str:
-    """Escape ``~`` and ``/`` according to RFC 6901 JSON Pointer encoding."""
-    return token.replace("~", "~0").replace("/", "~1")
+def _prepare_asyncapi_doc(
+    app: Any,
+    *,
+    title: str,
+    version: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    plugin_doc = _extract_app_asyncapi_spec(app)
+    if plugin_doc is not None:
+        doc = copy.deepcopy(plugin_doc)
+        info = doc.setdefault("info", {})
+        if isinstance(info, dict):
+            info.setdefault("title", title)
+            info.setdefault("version", version)
+    else:
+        doc = {
+            "asyncapi": "3.1.0",
+            "info": {"title": title, "version": version},
+            "channels": {},
+            "operations": {},
+        }
+    channels = doc.setdefault("channels", {})
+    if not isinstance(channels, dict):
+        channels = {}
+        doc["channels"] = channels
+    operations = doc.setdefault("operations", {})
+    if not isinstance(operations, dict):
+        operations = {}
+        doc["operations"] = operations
+    return doc, channels, operations
 
 
-def _escape_json_pointer_fragment_token(token: str) -> str:
-    """Escape an RFC 6901 JSON Pointer token and percent-encode URI fragment delimiters."""
-    return quote(_escape_json_pointer_token(token), safe="-._~!$&'()*+,;=:@")
+def _collect_realtime_candidates(
+    routes: Sequence[RouteMetadata],
+    schema_gen: OpenAPIGenerator,
+) -> list[tuple[RouteMetadata, bool, TypeNode | None]]:
+    realtime_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
+    for route in routes:
+        if not route.include_in_schema:
+            continue
+        is_ws = route.protocol == "websocket"
+        sse_item = _extract_sse_stream_item(route) if not is_ws else None
+        if not is_ws and sse_item is None:
+            continue
+        realtime_candidates.append((route, is_ws, sse_item))
+
+    normalized_routes = schema_gen._collect_route_objects([r for r, _, _ in realtime_candidates])
+    normalized_candidates: list[tuple[RouteMetadata, bool, TypeNode | None]] = []
+    for idx, route in enumerate(normalized_routes):
+        _, is_ws, raw_sse_item = realtime_candidates[idx]
+        sse_item = (_extract_sse_stream_item(route) if not is_ws else None) or raw_sse_item
+        if sse_item is not None:
+            schema_gen._collect_objects(sse_item)
+        normalized_candidates.append((route, is_ws, sse_item))
+    return normalized_candidates
+
+
+def _merge_component_schemas(doc: dict[str, Any], schema_gen: OpenAPIGenerator) -> None:
+    if not schema_gen.declared:
+        return
+    components_raw = doc.get("components")
+    if not isinstance(components_raw, dict):
+        components_raw = {}
+        doc["components"] = components_raw
+    schemas_raw = components_raw.get("schemas")
+    if not isinstance(schemas_raw, dict):
+        schemas_raw = {}
+        components_raw["schemas"] = schemas_raw
+    for schema_name in sorted(schema_gen.declared):
+        rendered = schema_gen._type_to_schema(schema_gen.declared[schema_name], in_component=True)
+        existing_schema = schemas_raw.get(schema_name)
+        if existing_schema is not None and existing_schema != rendered:
+            msg = f"Incompatible duplicate AsyncAPI component schema {schema_name!r}"
+            raise ValueError(msg)
+        schemas_raw[schema_name] = rendered
+
+
+def _select_message_key(action: str, messages: Mapping[str, Any]) -> str:
+    return action if action in messages else next(iter(messages), "default")
+
+
+def _build_route_messages_and_bindings(
+    route: RouteMetadata,
+    *,
+    is_ws: bool,
+    method: str,
+    sse_item: TypeNode | None,
+    schema_gen: OpenAPIGenerator,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[str, ...]]:
+    if is_ws:
+        messages, actions = _build_ws_messages_and_actions(route, schema_gen)
+        return messages, {"ws": {}}, actions
+    payload_schema = (
+        schema_gen._type_to_schema(sse_item)
+        if sse_item is not None and not isinstance(sse_item, UnknownType)
+        else {"type": "object"}
+    )
+    bindings: dict[str, Any] = {"http": {}} if method == "GET" else {"http": {"method": method}}
+    return {"send": {"payload": payload_schema}}, bindings, ("send",)
+
+
+def _filter_new_actions(
+    actions: tuple[str, ...],
+    messages: Mapping[str, Any],
+    *,
+    normalized_addr: str,
+    method: str,
+    protocol: str,
+    covered_ops: Mapping[tuple[str, str, str, str], tuple[str, Any]],
+    doc: Mapping[str, Any],
+) -> list[str]:
+    new_actions: list[str] = []
+    for action in actions:
+        op_identity = (normalized_addr, method, protocol, action)
+        msg_key = _select_message_key(action, messages)
+        discovered_payload = messages[msg_key].get("payload") if msg_key in messages else None
+        if op_identity in covered_ops:
+            existing_payload = covered_ops[op_identity][1]
+            if not _payloads_compatible(existing_payload, discovered_payload, doc):
+                msg = (
+                    f"Incompatible duplicate AsyncAPI operation for {method} {normalized_addr!r} ({protocol}, {action})"
+                )
+                raise ValueError(msg)
+            continue
+        new_actions.append(action)
+    return new_actions
+
+
+def _allocate_channel_key(base_key: str, method: str, channels: Mapping[str, Any]) -> str:
+    if base_key not in channels:
+        return base_key
+    method_suffix = f"{base_key}_{method.lower()}"
+    if method_suffix not in channels:
+        return method_suffix
+    suffix = 2
+    while f"{base_key}_{suffix}" in channels:
+        suffix += 1
+    return f"{base_key}_{suffix}"
+
+
+def _upsert_asyncapi_channel(
+    *,
+    channels: dict[str, Any],
+    channel_by_identity: dict[tuple[str, str, str], str],
+    identity: tuple[str, str, str],
+    route: RouteMetadata,
+    normalized_addr: str,
+    method: str,
+    bindings: dict[str, Any],
+    messages: Mapping[str, Any],
+    parameters: Mapping[str, Any],
+    new_actions: Sequence[str],
+) -> str:
+    existing_ch_key = channel_by_identity.get(identity)
+    if existing_ch_key is None:
+        ch_key = _allocate_channel_key(route.channel_key or route.operation_id, method, channels)
+        ch_entry: dict[str, Any] = {
+            "address": normalized_addr,
+            "description": "",
+            "bindings": bindings,
+            "messages": {
+                (msg_key := _select_message_key(action, messages)): messages[msg_key] for action in new_actions
+            },
+        }
+        if parameters:
+            ch_entry["parameters"] = dict(parameters)
+        channels[ch_key] = ch_entry
+        channel_by_identity[identity] = ch_key
+        return ch_key
+
+    ch_entry = channels[existing_ch_key]
+    ch_msgs = ch_entry.setdefault("messages", {})
+    for action in new_actions:
+        msg_key = _select_message_key(action, messages)
+        if msg_key in ch_msgs and ch_msgs[msg_key] != messages[msg_key]:
+            msg = (
+                f"Incompatible duplicate AsyncAPI message {msg_key!r} on channel {existing_ch_key!r} "
+                f"for {method} {normalized_addr!r}"
+            )
+            raise ValueError(msg)
+        ch_msgs[msg_key] = messages[msg_key]
+    if parameters:
+        existing_params = ch_entry.setdefault("parameters", {})
+        for param_name, param_spec in parameters.items():
+            existing_params.setdefault(param_name, param_spec)
+    return existing_ch_key
+
+
+def _register_asyncapi_operations(
+    *,
+    operations: dict[str, Any],
+    covered_ops: dict[tuple[str, str, str, str], tuple[str, Any]],
+    ch_key: str,
+    normalized_addr: str,
+    method: str,
+    protocol: str,
+    messages: Mapping[str, Any],
+    new_actions: Sequence[str],
+) -> None:
+    escaped_ch = escape_json_pointer_fragment_token(ch_key)
+    for action in new_actions:
+        op_name = f"{action}_{ch_key}"
+        if op_name in operations:
+            suffix = 2
+            while f"{op_name}_{suffix}" in operations:
+                suffix += 1
+            op_name = f"{op_name}_{suffix}"
+        msg_key = _select_message_key(action, messages)
+        operations[op_name] = {
+            "action": action,
+            "channel": {"$ref": f"#/channels/{escaped_ch}"},
+            "messages": [{"$ref": f"#/channels/{escaped_ch}/messages/{escape_json_pointer_fragment_token(msg_key)}"}],
+        }
+        covered_ops[(normalized_addr, method, protocol, action)] = (
+            ch_key,
+            messages[msg_key].get("payload") if msg_key in messages else None,
+        )
+
+
+def _merge_route_into_asyncapi(
+    route: RouteMetadata,
+    *,
+    is_ws: bool,
+    sse_item: TypeNode | None,
+    doc: Mapping[str, Any],
+    channels: dict[str, Any],
+    operations: dict[str, Any],
+    channel_by_identity: dict[tuple[str, str, str], str],
+    covered_ops: dict[tuple[str, str, str, str], tuple[str, Any]],
+    schema_gen: OpenAPIGenerator,
+) -> None:
+    normalized_addr = _normalize_address_template(route.path)
+    protocol = "ws" if is_ws else "http"
+    method = "WEBSOCKET" if is_ws else route.method.upper()
+    identity = (normalized_addr, method, protocol)
+
+    parameters = _build_route_parameters(route, schema_gen)
+    messages, bindings, actions = _build_route_messages_and_bindings(
+        route,
+        is_ws=is_ws,
+        method=method,
+        sse_item=sse_item,
+        schema_gen=schema_gen,
+    )
+    new_actions = _filter_new_actions(
+        actions,
+        messages,
+        normalized_addr=normalized_addr,
+        method=method,
+        protocol=protocol,
+        covered_ops=covered_ops,
+        doc=doc,
+    )
+    if not new_actions:
+        return
+    ch_key = _upsert_asyncapi_channel(
+        channels=channels,
+        channel_by_identity=channel_by_identity,
+        identity=identity,
+        route=route,
+        normalized_addr=normalized_addr,
+        method=method,
+        bindings=bindings,
+        messages=messages,
+        parameters=parameters,
+        new_actions=new_actions,
+    )
+    _register_asyncapi_operations(
+        operations=operations,
+        covered_ops=covered_ops,
+        ch_key=ch_key,
+        normalized_addr=normalized_addr,
+        method=method,
+        protocol=protocol,
+        messages=messages,
+        new_actions=new_actions,
+    )
 
 
 def _is_json_schema_format(schema_format: str) -> bool:
@@ -709,16 +830,16 @@ def _rewrite_channel_ref(ref: str, key_map: Mapping[str, str]) -> str:
     token, sep, suffix = rest.partition("/")
     unescaped = decode_json_pointer_token(unquote(token))
     if unescaped in key_map:
-        new_token = _escape_json_pointer_fragment_token(key_map[unescaped])
+        new_token = escape_json_pointer_fragment_token(key_map[unescaped])
         return f"{prefix}{new_token}{sep}{suffix}"
     unquoted_rest = unquote(rest)
     for old_key in sorted(key_map, key=len, reverse=True):
         for candidate in (rest, unquoted_rest):
             if candidate == old_key:
-                return f"{prefix}{_escape_json_pointer_fragment_token(key_map[old_key])}"
+                return f"{prefix}{escape_json_pointer_fragment_token(key_map[old_key])}"
             if candidate.startswith(f"{old_key}/"):
                 tail = candidate[len(old_key) :]
-                return f"{prefix}{_escape_json_pointer_fragment_token(key_map[old_key])}{tail}"
+                return f"{prefix}{escape_json_pointer_fragment_token(key_map[old_key])}{tail}"
     return ref
 
 
@@ -1128,23 +1249,19 @@ def _decode_json_pointer(ref: str) -> list[str]:
     if not ref.startswith("#/"):
         msg = f"Unsupported external or non-local AsyncAPI $ref: {ref!r}"
         raise ValueError(msg)
-    raw_tokens = ref[2:].split("/")
-    return [decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
+    return decode_json_pointer(ref)
 
 
 def _resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
     """Resolve an RFC 6901 local JSON Pointer against ``root``, raising ``ValueError`` if missing or external."""
-    tokens = _decode_json_pointer(ref)
-    current: Any = root
-    for token in tokens:
-        if isinstance(current, Mapping) and token in current:
-            current = current[token]
-        elif isinstance(current, list) and token.isdigit() and int(token) < len(current):
-            current = current[int(token)]
-        else:
-            msg = f"Unresolved local AsyncAPI $ref: {ref!r}"
-            raise ValueError(msg)
-    return current
+    if not ref.startswith("#/"):
+        msg = f"Unsupported external or non-local AsyncAPI $ref: {ref!r}"
+        raise ValueError(msg)
+    try:
+        return resolve_json_pointer(root, ref, list_only=True)
+    except (LookupError, ValueError) as exc:
+        msg = f"Unresolved local AsyncAPI $ref: {ref!r}"
+        raise ValueError(msg) from exc
 
 
 def _try_resolve_local_pointer(root: Mapping[str, Any], ref: str) -> Any:
@@ -1358,7 +1475,7 @@ def _resolve_channel_message_types(
     server_send_msgs: list[Any] = []
     server_receive_msgs: list[Any] = []
     has_channel_ops = False
-    ch_ref = f"#/channels/{_escape_json_pointer_fragment_token(ch_name)}"
+    ch_ref = f"#/channels/{escape_json_pointer_fragment_token(ch_name)}"
 
     for op in operations.values():
         if not isinstance(op, Mapping):

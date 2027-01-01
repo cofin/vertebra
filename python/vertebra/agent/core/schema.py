@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, S
 from contextlib import AbstractContextManager, nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin, get_type_hints
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -30,6 +30,7 @@ from vertebra.di import Dependency
 from vertebra.di.core import extract_dependency_marker
 from vertebra.typing import FrozenBaseStruct
 from vertebra.utils.concurrency import CapacityLimiter, TaskGroup, run_sync
+from vertebra.utils.json_pointer import escape_json_pointer_token, resolve_json_pointer
 from vertebra.utils.serializers import schema_components
 from vertebra.utils.type_guards import is_async_callable
 
@@ -1585,7 +1586,7 @@ class _SchemaDescriptionWalker:
             if isinstance(mapping, Mapping):
                 for key, child in mapping.items():
                     if isinstance(key, str):
-                        escaped = _escape_json_pointer(key)
+                        escaped = escape_json_pointer_token(key)
                         self._visit(child, f"{pointer}/{keyword}/{escaped}", is_property=child_is_prop, depth=depth + 1)
 
         for keyword, child_is_prop in _SCHEMA_SINGLE_KEYWORDS:
@@ -1603,28 +1604,12 @@ class _SchemaDescriptionWalker:
                     self._visit(item, f"{pointer}/{keyword}/{idx}", is_property=child_is_prop, depth=depth + 1)
 
     def _resolve_local_pointer(self, ref: str) -> Any:
-        current: Any = self._root
-        for raw_token in ref[2:].split("/"):
-            token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
-            if isinstance(current, Mapping):
-                if token not in current:
-                    return None
-                current = current[token]
-            elif isinstance(current, Sequence) and not isinstance(current, (str, bytes)):
-                if not token.isdigit():
-                    return None
-                index = int(token)
-                if index >= len(current):
-                    return None
-                current = current[index]
-            else:
-                return None
-        return current
-
-
-def _escape_json_pointer(segment: str) -> str:
-    """Escape a single segment according to RFC 6901 JSON Pointer rules."""
-    return segment.replace("~", "~0").replace("/", "~1")
+        if not ref.startswith("#/"):
+            return None
+        try:
+            return resolve_json_pointer(self._root, ref)
+        except (LookupError, ValueError):
+            return None
 
 
 class _FallbackSchemaDigestCache:

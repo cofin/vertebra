@@ -57,8 +57,14 @@ async def test_async_request_round_trip() -> None:
 
 
 async def test_sync_request_round_trip_releases_gil() -> None:
+    loop = asyncio.get_running_loop()
+    server_entered = threading.Event()
+    enough_ticks = asyncio.Event()
+
     async def slow(request: WireRequest) -> WireResponse:
-        await asyncio.sleep(0.3)
+        del request
+        server_entered.set()
+        await asyncio.wait_for(enough_ticks.wait(), timeout=2.0)
         return WireResponse(chunks=(b"done",))
 
     async with WireServer(slow) as server:
@@ -69,7 +75,10 @@ async def test_sync_request_round_trip_releases_gil() -> None:
         def spin() -> None:
             nonlocal ticks
             while not stop.is_set():
-                ticks += 1
+                if server_entered.is_set():
+                    ticks += 1
+                    if ticks == 20:
+                        loop.call_soon_threadsafe(enough_ticks.set)
                 time.sleep(0.001)
 
         spinner = threading.Thread(target=spin)
@@ -80,7 +89,7 @@ async def test_sync_request_round_trip_releases_gil() -> None:
             stop.set()
             spinner.join()
     assert response.content == b"done"
-    assert ticks > 10
+    assert ticks >= 20
 
 
 async def test_keep_alive_reuses_connection() -> None:

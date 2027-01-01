@@ -2,7 +2,6 @@
 
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import unquote
 
 import msgspec
 
@@ -24,6 +23,13 @@ from vertebra.di import Dependency
 from vertebra.framework.params import BodyKwarg, ParameterKwarg, ParameterLocation
 from vertebra.framework.params.markers import Location, SkipValidationMarker
 from vertebra.typing import UNSET, Empty
+from vertebra.utils.json_pointer import (
+    decode_json_pointer,
+    resolve_json_pointer,
+)
+from vertebra.utils.json_pointer import (
+    decode_json_pointer_token as decode_json_pointer_token,
+)
 
 __all__ = (
     "ParameterResolution",
@@ -73,11 +79,6 @@ class ParameterResolution(msgspec.Struct, frozen=True):
     required: bool = True
 
 
-def decode_json_pointer_token(token: str) -> str:
-    """Decode an RFC 6901 JSON Pointer reference token."""
-    return token.replace("~1", "/").replace("~0", "~")
-
-
 def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any] | bool, str]:
     """Resolve a local URI-fragment JSON Pointer *ref* against *root* per RFC 6901."""
     if not ref.startswith("#"):
@@ -89,17 +90,12 @@ def _resolve_local_ref(ref: str, root: dict[str, Any]) -> tuple[dict[str, Any] |
     if not ref.startswith("#/"):
         msg = f"Malformed local JSON Schema $ref: {ref!r}"
         raise ValueError(msg)
-    raw_tokens = ref[2:].split("/")
-    tokens = [decode_json_pointer_token(unquote(tok)) for tok in raw_tokens]
-    cursor: Any = root
-    for token in tokens:
-        if isinstance(cursor, dict) and token in cursor:
-            cursor = cursor[token]
-        elif isinstance(cursor, list) and token.isdigit() and int(token) < len(cursor):
-            cursor = cursor[int(token)]
-        else:
-            msg = f"Unresolvable JSON Schema $ref: {ref!r}"
-            raise ValueError(msg)
+    tokens = decode_json_pointer(ref)
+    try:
+        cursor = resolve_json_pointer(root, ref, list_only=True)
+    except (LookupError, ValueError) as exc:
+        msg = f"Unresolvable JSON Schema $ref: {ref!r}"
+        raise ValueError(msg) from exc
     if not isinstance(cursor, (dict, bool)):
         msg = f"JSON Schema $ref {ref!r} does not resolve to a schema object or boolean schema"
         raise ValueError(msg)

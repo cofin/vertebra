@@ -4,6 +4,7 @@ import asyncio
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,7 @@ from vertebra.di import TypeDependency
 from vertebra.framework import Vertebra
 from vertebra.framework.frontend import ssr as ssr_module
 from vertebra.framework.frontend.ssr import (
+    AsyncEmbeddedSSRClient,
     AsyncSidecarSSRClient,
     AsyncSSRClient,
     AsyncStdioSSRClient,
@@ -49,7 +51,7 @@ def test_create_ssr_client_native_mode_fallback_on_import_error() -> None:
         patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient", side_effect=ImportError),
         patch("vertebra.framework.frontend.ssr.SyncSidecarSSRClient") as mock_sidecar,
     ):
-        mock_sidecar.return_value = MagicMock()
+        mock_sidecar.return_value = MagicMock(spec=SyncSidecarSSRClient)
         client = create_ssr_client(mode="native", entry="/tmp/ssr.js", sidecar_port=19999)
         assert client is not None
         mock_sidecar.assert_called_once_with("/tmp/ssr.js", 19999)
@@ -57,7 +59,7 @@ def test_create_ssr_client_native_mode_fallback_on_import_error() -> None:
 
 def test_create_ssr_client_sidecar_mode_creates_sidecar() -> None:
     with patch("vertebra.framework.frontend.ssr.SyncSidecarSSRClient") as mock:
-        mock.return_value = MagicMock()
+        mock.return_value = MagicMock(spec=SyncSidecarSSRClient)
         client = create_ssr_client(mode="sidecar", entry="/tmp/ssr.js", sidecar_port=19999)
         assert client is not None
         mock.assert_called_once_with("/tmp/ssr.js", 19999)
@@ -68,7 +70,7 @@ def test_create_ssr_client_native_mode_with_init_error_falls_back() -> None:
         patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient", side_effect=RuntimeError("boom")),
         patch("vertebra.framework.frontend.ssr.SyncSidecarSSRClient") as mock_sidecar,
     ):
-        mock_sidecar.return_value = MagicMock()
+        mock_sidecar.return_value = MagicMock(spec=SyncSidecarSSRClient)
         client = create_ssr_client(mode="native", entry="/tmp/ssr.js")
         assert client is not None
         mock_sidecar.assert_called_once()
@@ -88,8 +90,11 @@ def _make_sidecar_client(port: int = 13714) -> SyncSidecarSSRClient:
 
 def test_sidecar_ssr_client_stop_already_exited() -> None:
     client = _make_sidecar_client()
-    mock_proc = MagicMock()
+    mock_proc = MagicMock(spec=subprocess.Popen)
     mock_proc.poll.return_value = 0
+    mock_proc.stdin = None
+    mock_proc.stdout = None
+    mock_proc.stderr = None
     client._process = mock_proc
     client.stop()
     mock_proc.terminate.assert_not_called()
@@ -458,33 +463,33 @@ def test_render_page_shell_escapes_csp_nonce_preventing_attribute_breakout() -> 
 def test_ssr_client_factories_and_plugin_forward_timeout_ms() -> None:
     """SSRConfig.timeout_ms is forwarded through sync/async client factories and SSRPlugin."""
     with patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient") as mock_sync:
-        mock_sync.return_value = MagicMock()
+        mock_sync.return_value = MagicMock(spec=SyncEmbeddedSSRClient)
         create_sync_ssr_client(mode="native", entry="/tmp/ssr.js", pool_size=2, timeout_ms=4321)
         mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=4321)
 
     with patch("vertebra.framework.frontend.ssr.AsyncEmbeddedSSRClient") as mock_async:
-        mock_async.return_value = MagicMock()
+        mock_async.return_value = MagicMock(spec=AsyncEmbeddedSSRClient)
         create_async_ssr_client(mode="native", entry="/tmp/ssr.js", pool_size=3, timeout_ms=5432)
         mock_async.assert_called_once_with("/tmp/ssr.js", 3, timeout_ms=5432)
 
     cfg = SSRConfig(mode="native", entry="/tmp/ssr.js", pool_size=2, timeout_ms=2750)
     with patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient") as mock_sync:
-        mock_sync.return_value = MagicMock()
+        mock_sync.return_value = MagicMock(spec=SyncEmbeddedSSRClient)
         SyncSSRClient.from_config(cfg)
         mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
 
     with patch("vertebra.framework.frontend.ssr.AsyncEmbeddedSSRClient") as mock_async:
-        mock_async.return_value = MagicMock()
+        mock_async.return_value = MagicMock(spec=AsyncEmbeddedSSRClient)
         AsyncSSRClient.from_config(cfg)
         mock_async.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
 
     with patch("vertebra.framework.frontend.ssr.AsyncEmbeddedSSRClient") as mock_async:
-        mock_async.return_value = MagicMock()
+        mock_async.return_value = MagicMock(spec=AsyncEmbeddedSSRClient)
         SSRPlugin(cfg, async_mode=True)
         mock_async.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
 
     with patch("vertebra.framework.frontend.ssr.SyncEmbeddedSSRClient") as mock_sync:
-        mock_sync.return_value = MagicMock()
+        mock_sync.return_value = MagicMock(spec=SyncEmbeddedSSRClient)
         SSRPlugin(cfg, async_mode=False)
         mock_sync.assert_called_once_with("/tmp/ssr.js", 2, timeout_ms=2750)
 

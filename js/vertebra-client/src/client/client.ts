@@ -1,5 +1,5 @@
 import { type CsrfFetchOptions, csrfFetch } from "../csrf";
-import { abortableDelay, assertNotAborted, forwardAbort, raceWithAbort } from "../internal/abort";
+import { abortableDelay, assertNotAborted, raceWithAbort, startAbortScope } from "../internal/abort";
 import {
   cancelUnusedBody,
   extractMediaType,
@@ -120,12 +120,10 @@ class HttpClient {
 
     for (let attempt = 0; attempt <= req.maxAttempts; attempt++) {
       assertNotAborted(options.signal);
-      const controller = new AbortController();
-      const timeoutId = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
-      const detach = options.signal && forwardAbort(options.signal, controller);
+      const scope = startAbortScope(timeoutMs > 0 ? timeoutMs : undefined, { signal: options.signal });
 
       try {
-        const attemptResult = await this.executeAttempt(req, controller.signal, authRetried);
+        const attemptResult = await this.executeAttempt(req, scope.signal, authRetried);
         authRetried = attemptResult.authRetried;
         const { response } = attemptResult;
 
@@ -141,17 +139,14 @@ class HttpClient {
 
         return await decodeRouteResponse<TOutput>(response);
       } catch (error: unknown) {
-        lastError = mapAttemptError(error, controller.signal, options.signal);
+        lastError = mapAttemptError(error, scope.signal, options.signal);
         if (attempt < req.maxAttempts) {
           await abortableDelay(computeBackoffDelay(attempt, req.initialDelay), options.signal);
           continue;
         }
         throw lastError;
       } finally {
-        if (timeoutId !== undefined) {
-          clearTimeout(timeoutId);
-        }
-        detach?.();
+        scope.cleanup();
       }
     }
 

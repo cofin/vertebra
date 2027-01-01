@@ -4,7 +4,7 @@
 
 import { computeBackoffDelay } from "./client/retry";
 import type { CsrfFetchOptions } from "./csrf";
-import { abortableDelay, assertNotAborted, forwardAbort, raceWithAbort } from "./internal/abort";
+import { abortableDelay, assertNotAborted, raceWithAbort, startAbortScope, timeoutError } from "./internal/abort";
 import { dispatchCsrfWithSignal } from "./internal/csrf_fetch";
 import { cancelUnusedBody, extractMediaType, forEachHeader, setBearerHeader } from "./internal/http";
 
@@ -153,24 +153,14 @@ export class ArrowStreamClient {
     init: RequestInit | undefined,
     callerSignal: AbortSignal | undefined,
   ): Promise<Response> {
-    let controller: AbortController | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let detach: (() => void) | undefined;
-    let requestSignal = callerSignal;
-    if (this.timeoutMs !== undefined && this.timeoutMs > 0) {
-      controller = new AbortController();
-      timer = setTimeout(() => {
-        controller?.abort(
-          typeof DOMException !== "undefined"
-            ? new DOMException("Arrow IPC request timed out", "TimeoutError")
-            : new Error("Arrow IPC request timed out"),
-        );
-      }, this.timeoutMs);
-      if (callerSignal) {
-        detach = forwardAbort(callerSignal, controller);
-      }
-      requestSignal = controller.signal;
-    }
+    const scope =
+      this.timeoutMs !== undefined && this.timeoutMs > 0
+        ? startAbortScope(this.timeoutMs, {
+            signal: callerSignal,
+            timeoutReason: () => timeoutError("Arrow IPC request timed out"),
+          })
+        : undefined;
+    const requestSignal = scope ? scope.signal : callerSignal;
 
     try {
       const requestInit: RequestInit = {
@@ -184,10 +174,7 @@ export class ArrowStreamClient {
         fetchImpl: effectiveFetch,
       });
     } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-      detach?.();
+      scope?.cleanup();
     }
   }
 
