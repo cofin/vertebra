@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Union, get_args, get_origin, is_typeddict
 from uuid import UUID
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request, Response
 from vertebra.di import (
@@ -39,6 +38,7 @@ from vertebra.framework.routing.websocket import WebSocket
 from vertebra.framework.security import Principal, SecurityContext
 from vertebra.framework.security.principal import AuthorizationSnapshot
 from vertebra.framework.security.websocket import WebSocketConnectAuthorization
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from vertebra.server.dispatch.handlers import CompiledHandlerPlan
@@ -311,7 +311,7 @@ def _is_bare_di_eligible_type(candidate: Any) -> bool:
     if candidate in _BARE_DI_EXCLUDED_TYPES or candidate.__module__ in _BARE_DI_EXCLUDED_MODULES:
         return False
     return not (
-        is_struct_type(candidate)
+        is_msgspec_struct_type(candidate)
         or dataclasses.is_dataclass(candidate)
         or is_typeddict(candidate)
         or issubclass(candidate, (enum.Enum, PurePath))

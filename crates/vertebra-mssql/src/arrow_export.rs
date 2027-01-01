@@ -12,7 +12,7 @@ use chrono::Datelike;
 use tiberius::ColumnType;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
-    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_ipc,
+    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_unregistered,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -234,24 +234,8 @@ pub fn rows_to_record_batch(
 
 fn write_batch_to_shm(batch: &RecordBatch) -> Result<ShmArrowBatchPart, MssqlError> {
     let shm_name = next_shm_name(MSSQL_SHM_PREFIX, MSSQL_SHM_SEP);
-    match write_batches_to_shm_ipc(
-        &shm_name,
-        batch.schema_ref(),
-        std::slice::from_ref(batch),
-        0,
-    )
-    .map_err(MssqlError::data)?
-    {
-        ArrowIpcDelivery::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        } => Ok((shm_name, byte_len, row_count, region)),
-        ArrowIpcDelivery::Inline { .. } => {
-            unreachable!("inline_threshold == 0 always delivers Shm")
-        }
-    }
+    write_batches_to_shm_unregistered(&shm_name, batch.schema_ref(), std::slice::from_ref(batch))
+        .map_err(MssqlError::data)
 }
 
 /// Materialize an [`MssqlQueryResult`] into one Arrow IPC stream.
@@ -379,6 +363,7 @@ mod tests {
         assert_eq!(row_count, 2);
         assert!(byte_len > 0);
 
+        // SAFETY: `region` is exclusively owned by this test with no concurrent writers.
         let raw = unsafe { region.as_slice() };
         let header = ShmArrowFrameHeader::from_slice(raw).expect("decode header");
         assert_eq!(&header.magic, SHM_ARROW_MAGIC);

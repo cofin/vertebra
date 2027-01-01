@@ -148,7 +148,6 @@ impl RequestBatcher {
     pub async fn run(mut self) {
         let max_size = self.limit.max.max(1);
         let mut pending: Vec<PendingRequest> = Vec::with_capacity(max_size);
-        let mut draining: Vec<PendingRequest> = Vec::with_capacity(max_size);
         let mut shm_scratch = ShmDispatchScratch::default();
 
         while let Some(req) = self.rx.recv().await {
@@ -180,13 +179,11 @@ impl RequestBatcher {
             }
 
             trace!(depth = pending.len(), "queued request(s)");
-            std::mem::swap(&mut pending, &mut draining);
-            self.drain(&mut draining, &mut shm_scratch);
+            self.drain(&mut pending, &mut shm_scratch);
         }
 
         if !pending.is_empty() {
-            std::mem::swap(&mut pending, &mut draining);
-            self.drain(&mut draining, &mut shm_scratch);
+            self.drain(&mut pending, &mut shm_scratch);
         }
         debug!("RequestBatcher shutting down");
     }

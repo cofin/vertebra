@@ -6,7 +6,6 @@ from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import msgspec
-from msgspec.inspect import is_struct_type
 from sqlspec.driver import AsyncDriverAdapterBase, SyncDriverAdapterBase, parameter_values_need_processing
 from sqlspec.driver._common import _CLOSED_CONNECTION
 from sqlspec.driver._stream import _CLOSED_CONNECTION_MESSAGE
@@ -15,6 +14,7 @@ from sqlspec.utils.type_guards import is_statement_filter
 
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse, hydrate_one_vectorcall, hydrate_rows_vectorcall
 from vertebra.utils.serializers import decode_json, encode_json_bytes, encode_msgpack_bytes
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from sqlspec import SQLResult
@@ -146,13 +146,6 @@ def _resolve_fast_seq_params(parameters: tuple[Any, ...]) -> tuple[Any, ...] | l
         if is_statement_filter(item) or isinstance(item, (tuple, list, dict)):
             return None
     return parameters
-
-
-def _is_fast_struct_type(schema_type: Any) -> bool:
-    """Return True for ``msgspec.Struct`` subclasses before falling back to ``is_struct_type``."""
-    if isinstance(schema_type, type) and issubclass(schema_type, msgspec.Struct):
-        return True
-    return is_struct_type(schema_type)
 
 
 def _driver_has_active_observability(driver: Any) -> bool:
@@ -340,7 +333,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> list[Any]:
         """Select all matching rows."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return super().select(
                 statement,
                 *parameters,
@@ -395,7 +388,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any:
         """Select exactly one row."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return super().select_one(
                 statement,
                 *parameters,
@@ -440,7 +433,7 @@ class SyncProjection(SyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any | None:
         """Select at most one row."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return super().select_one_or_none(
                 statement,
                 *parameters,
@@ -617,7 +610,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> list[Any]:
         """Select all matching rows."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return await super().select(
                 statement,
                 *parameters,
@@ -672,7 +665,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any:
         """Select exactly one row."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return await super().select_one(
                 statement,
                 *parameters,
@@ -717,7 +710,7 @@ class AsyncProjection(AsyncDriverAdapterBase):
         **kwargs: Any,
     ) -> Any | None:
         """Select at most one row."""
-        if schema_type is None or not _is_fast_struct_type(schema_type):
+        if schema_type is None or not is_msgspec_struct_type(schema_type):
             return await super().select_one_or_none(
                 statement,
                 *parameters,

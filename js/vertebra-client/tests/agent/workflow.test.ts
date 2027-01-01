@@ -341,7 +341,7 @@ describe("WorkflowLiveSubscriber", () => {
       expect(connectSpy.mock.calls.map((c) => c[0].topic)).toEqual(["workflow:run_a", "workflow:run_b"]);
 
       await vi.waitFor(() => expect(sockets).toHaveLength(2));
-      await new Promise((r) => setTimeout(r, 0));
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
 
       // Server sends snake_case delta through transport -> normalized before LiveStateClient validation
       sockets[0]?.emitBinary(
@@ -360,7 +360,7 @@ describe("WorkflowLiveSubscriber", () => {
       expect(sockets[0]?.closed).toBe(1);
       const detachA2 = roomA.connectTransport({ url: "wss://app.example.com/live", connectSocket, codec });
       await vi.waitFor(() => expect(sockets).toHaveLength(3));
-      await new Promise((r) => setTimeout(r, 0));
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
       detachA();
       expect(sockets[2]?.closed).toBe(0);
       roomA.dispose();

@@ -133,7 +133,7 @@ struct PendingStreamFlush {
     status: u16,
     flags: u16,
     headers_raw: Vec<u8>,
-    body: Vec<u8>,
+    body: PreparedRawBody,
 }
 
 #[inline]
@@ -341,7 +341,8 @@ impl AsgiProtocol {
     #[inline]
     fn prepare_stream_chunk_locked(
         st: &mut AsgiProtocolState,
-        chunk: &[u8],
+        body: PreparedRawBody,
+        body_empty: bool,
         more_body: bool,
     ) -> PyResult<Option<PendingStreamFlush>> {
         if st.stream_closed {
@@ -363,32 +364,32 @@ impl AsgiProtocol {
                 status: st.status,
                 flags,
                 headers_raw,
-                body: chunk.to_vec(),
+                body,
             }));
         }
 
         if more_body {
-            if chunk.is_empty() {
+            if body_empty {
                 return Ok(None);
             }
             return Ok(Some(PendingStreamFlush {
                 status: st.status,
                 flags: FLAG_STREAMING,
                 headers_raw: Vec::new(),
-                body: chunk.to_vec(),
+                body,
             }));
         }
 
         st.complete = true;
         if st.expects_trailers && !st.trailers_done {
-            if chunk.is_empty() {
+            if body_empty {
                 return Ok(None);
             }
             return Ok(Some(PendingStreamFlush {
                 status: st.status,
                 flags: FLAG_STREAMING,
                 headers_raw: Vec::new(),
-                body: chunk.to_vec(),
+                body,
             }));
         }
 
@@ -397,7 +398,7 @@ impl AsgiProtocol {
             status: st.status,
             flags: FLAG_STREAMING | FLAG_FINAL,
             headers_raw: Vec::new(),
-            body: chunk.to_vec(),
+            body,
         }))
     }
 
@@ -414,7 +415,7 @@ impl AsgiProtocol {
             flush.status,
             flush.flags,
             &flush.headers_raw,
-            &flush.body,
+            flush.body.as_slice(py),
         ) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -665,12 +666,39 @@ impl AsgiProtocol {
         headers: Option<&Bound<'_, PyAny>>,
         body: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<EmptyAwaitable>> {
+        if self.lock_state()?.started {
+            return Err(PyRuntimeError::new_err(
+                "Duplicate 'http.response.start' message",
+            ));
+        }
+        let mut headers_raw = Vec::new();
+        let mut has_cl = false;
+        if let Some(hdrs) = headers {
+            encode_py_headers_into(py, hdrs, &mut headers_raw, &mut has_cl)?;
+        }
+        let (prepared_py_bytes, prepared_buf) = if let Some(body_obj) = body
+            && !body_obj.is_none()
+        {
+            if let Ok(py_b) = body_obj.cast::<PyBytes>() {
+                if py_b.as_bytes().is_empty() {
+                    (None, None)
+                } else {
+                    (Some(py_b.clone().unbind()), None)
+                }
+            } else {
+                let owned = crate::response::extract_byte_buffer(py, body_obj)?;
+                if owned.is_empty() {
+                    (None, None)
+                } else {
+                    (None, Some(owned))
+                }
+            }
+        } else {
+            (None, None)
+        };
         let mut immediate_flush: Option<FlushedProtocolResponse> = None;
         {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+            let mut st = self.lock_state()?;
             if st.started {
                 return Err(PyRuntimeError::new_err(
                     "Duplicate 'http.response.start' message",
@@ -679,25 +707,19 @@ impl AsgiProtocol {
             st.started = true;
             st.complete = true;
             st.status = status;
-            if let Some(hdrs) = headers {
-                let mut has_cl = st.has_content_length;
-                encode_py_headers_into(py, hdrs, &mut st.headers_raw, &mut has_cl)?;
-                st.has_content_length = has_cl;
+            if !headers_raw.is_empty() {
+                st.headers_raw = headers_raw;
             }
-            if let Some(body_obj) = body
-                && !body_obj.is_none()
-            {
-                if let Ok(py_b) = body_obj.cast::<PyBytes>() {
-                    if !py_b.as_bytes().is_empty() {
-                        st.single_body_py = Some(py_b.clone().unbind());
-                    }
+            if has_cl {
+                st.has_content_length = true;
+            }
+            if let Some(py_b) = prepared_py_bytes {
+                st.single_body_py = Some(py_b);
+            } else if let Some(owned) = prepared_buf {
+                if st.body_buf.is_empty() {
+                    st.body_buf = Vec::from(owned);
                 } else {
-                    with_buffer_slice(py, body_obj, |slice| {
-                        if !slice.is_empty() {
-                            st.body_buf.extend_from_slice(slice);
-                        }
-                        Ok(())
-                    })?;
+                    st.body_buf.extend_from_slice(&owned);
                 }
             }
             if self.direct_submit && st.immediate_submit && !st.submitted {
@@ -721,10 +743,7 @@ impl AsgiProtocol {
     pub fn notify_disconnect(&self, py: Python<'_>) -> PyResult<()> {
         self.disconnected.store(true, Ordering::Release);
         let maybe_fut = {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+            let mut st = self.lock_state()?;
             st.disconnect_future.take()
         };
         if let Some(fut) = maybe_fut {
@@ -752,17 +771,14 @@ impl AsgiProtocol {
     }
 
     pub fn take_response(&self, py: Python<'_>) -> PyResult<Response> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
+        let mut st = self.lock_state()?;
         if !st.started {
             return Err(PyRuntimeError::new_err(
                 "ASGI application did not send 'http.response.start' before completing",
             ));
         }
         let body = if let Some(py_b) = st.single_body_py.take() {
-            Bytes::copy_from_slice(py_b.bind(py).as_bytes())
+            crate::transport::extract_pybytes_into_bytes(py_b.bind(py))
         } else {
             Bytes::from(std::mem::take(&mut st.body_buf))
         };
@@ -816,133 +832,191 @@ impl AsgiProtocol {
         let mut immediate_flush: Option<FlushedProtocolResponse> = None;
         let mut stream_flushes: [Option<PendingStreamFlush>; 2] = [None, None];
         let mut post_stream_shm: Option<(bool, bool, Option<Py<PyAny>>)> = None;
-        {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("ASGI state lock poisoned"))?;
 
-            match msg_type {
-                "http.response.start" => {
-                    if st.started {
-                        return Err(PyRuntimeError::new_err(
-                            "Duplicate 'http.response.start' message",
-                        ));
-                    }
-                    st.started = true;
-                    let status_obj = message
-                        .get_item(pyo3::intern!(py, "status"))?
-                        .ok_or_else(|| PyKeyError::new_err("status"))?;
-                    st.status = status_obj.extract::<u16>()?;
-                    if let Some(tr) = message.get_item(pyo3::intern!(py, "trailers"))? {
-                        st.expects_trailers = tr.is_truthy()?;
-                    }
-                    if let Some(hdrs) = message.get_item(pyo3::intern!(py, "headers"))? {
-                        let mut has_cl = st.has_content_length;
-                        encode_py_headers_into(py, &hdrs, &mut st.headers_raw, &mut has_cl)?;
-                        st.has_content_length = has_cl;
-                    }
+        match msg_type {
+            "http.response.start" => {
+                if self.lock_state()?.started {
+                    return Err(PyRuntimeError::new_err(
+                        "Duplicate 'http.response.start' message",
+                    ));
                 }
-                "http.response.body" | "http.response.zerocopysend" => {
+                let status_obj = message
+                    .get_item(pyo3::intern!(py, "status"))?
+                    .ok_or_else(|| PyKeyError::new_err("status"))?;
+                let status = status_obj.extract::<u16>()?;
+                let expects_trailers = match message.get_item(pyo3::intern!(py, "trailers"))? {
+                    Some(tr) => tr.is_truthy()?,
+                    None => false,
+                };
+                let mut headers_raw = Vec::new();
+                let mut has_cl = false;
+                if let Some(hdrs) = message.get_item(pyo3::intern!(py, "headers"))? {
+                    encode_py_headers_into(py, &hdrs, &mut headers_raw, &mut has_cl)?;
+                }
+                let mut st = self.lock_state()?;
+                if st.started {
+                    return Err(PyRuntimeError::new_err(
+                        "Duplicate 'http.response.start' message",
+                    ));
+                }
+                st.started = true;
+                st.status = status;
+                st.expects_trailers = expects_trailers;
+                if !headers_raw.is_empty() {
+                    st.headers_raw = headers_raw;
+                }
+                if has_cl {
+                    st.has_content_length = true;
+                }
+            }
+            "http.response.body" | "http.response.zerocopysend" => {
+                {
+                    let st = self.lock_state()?;
                     Self::ensure_body_writable(&st, msg_type)?;
-                    let is_zerocopy = msg_type == "http.response.zerocopysend";
-                    let payload_key = if is_zerocopy {
-                        pyo3::intern!(py, "buffer")
-                    } else {
-                        pyo3::intern!(py, "body")
-                    };
-                    let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
-                        Some(v) => v.is_truthy()?,
-                        None => false,
-                    };
-                    let payload_item = message.get_item(payload_key)?;
-                    if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
-                        stream_flushes[0] = match payload_item {
-                            Some(ref obj) if !obj.is_none() => {
-                                with_buffer_slice(py, obj, |slice| {
-                                    Self::prepare_stream_chunk_locked(&mut st, slice, more_body)
-                                })?
-                            }
-                            _ => Self::prepare_stream_chunk_locked(&mut st, b"", more_body)?,
-                        };
-                    } else {
-                        if let Some(obj) = payload_item
-                            && !obj.is_none()
-                        {
-                            if !is_zerocopy
-                                && !more_body
-                                && st.body_buf.is_empty()
-                                && st.single_body_py.is_none()
-                                && let Ok(py_b) = obj.cast::<PyBytes>()
-                            {
-                                if !py_b.as_bytes().is_empty() {
-                                    st.single_body_py = Some(py_b.clone().unbind());
-                                }
+                }
+                let is_zerocopy = msg_type == "http.response.zerocopysend";
+                let payload_key = if is_zerocopy {
+                    pyo3::intern!(py, "buffer")
+                } else {
+                    pyo3::intern!(py, "body")
+                };
+                let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
+                    Some(v) => v.is_truthy()?,
+                    None => false,
+                };
+                let payload_item = message.get_item(payload_key)?;
+                let (prepared_body, body_empty) = match payload_item {
+                    Some(ref obj) if !obj.is_none() => {
+                        if let Ok(py_b) = obj.cast::<PyBytes>() {
+                            if py_b.as_bytes().is_empty() {
+                                (PreparedRawBody::Empty, true)
                             } else {
-                                Self::materialize_single_into_buf(py, &mut st);
-                                with_buffer_slice(py, &obj, |slice| {
-                                    if !slice.is_empty() {
-                                        st.body_buf.extend_from_slice(slice);
-                                    }
-                                    Ok(())
-                                })?;
+                                (PreparedRawBody::PyBytes(py_b.clone().unbind()), false)
+                            }
+                        } else {
+                            let owned = crate::response::extract_byte_buffer(py, obj)?;
+                            if owned.is_empty() {
+                                (PreparedRawBody::Empty, true)
+                            } else {
+                                (PreparedRawBody::Shared(owned), false)
                             }
                         }
-                        if !more_body {
-                            immediate_flush = self.finish_unary_body_locked(&mut st);
+                    }
+                    _ => (PreparedRawBody::Empty, true),
+                };
+                let mut st = self.lock_state()?;
+                Self::ensure_body_writable(&st, msg_type)?;
+                if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
+                    stream_flushes[0] = Self::prepare_stream_chunk_locked(
+                        &mut st,
+                        prepared_body,
+                        body_empty,
+                        more_body,
+                    )?;
+                } else {
+                    match prepared_body {
+                        PreparedRawBody::Empty => {}
+                        PreparedRawBody::PyBytes(py_b)
+                            if !more_body
+                                && st.body_buf.is_empty()
+                                && st.single_body_py.is_none() =>
+                        {
+                            st.single_body_py = Some(py_b);
                         }
+                        PreparedRawBody::PyBytes(py_b) => {
+                            Self::materialize_single_into_buf(py, &mut st);
+                            st.body_buf.extend_from_slice(py_b.bind(py).as_bytes());
+                        }
+                        PreparedRawBody::Shared(owned) => {
+                            Self::materialize_single_into_buf(py, &mut st);
+                            if st.body_buf.is_empty() {
+                                st.body_buf = Vec::from(owned);
+                            } else {
+                                st.body_buf.extend_from_slice(&owned);
+                            }
+                        }
+                        other => {
+                            Self::materialize_single_into_buf(py, &mut st);
+                            st.body_buf.extend_from_slice(other.as_slice(py));
+                        }
+                    }
+                    if !more_body {
+                        immediate_flush = self.finish_unary_body_locked(&mut st);
                     }
                 }
-                "http.response.pathsend" => {
+                if self.direct_submit
+                    && stream_flushes.iter().any(Option::is_some)
+                    && shm_transport_initialized()
+                {
+                    post_stream_shm = Some((
+                        st.complete || st.stream_closed,
+                        !st.registered_disconnect,
+                        st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
+                    ));
+                }
+            }
+            "http.response.pathsend" => {
+                {
+                    let st = self.lock_state()?;
                     Self::ensure_body_writable(&st, msg_type)?;
-                    let path_obj = message
-                        .get_item(pyo3::intern!(py, "path"))?
-                        .ok_or_else(|| PyKeyError::new_err("path"))?;
-                    let path_buf: std::path::PathBuf = path_obj.extract()?;
-                    let path_str = path_buf.to_string_lossy().into_owned();
-                    drop(st);
-                    let path_clone = path_str.clone();
-                    let file_bytes = py
-                        .detach(|| read_file_range_sync(&path_clone, None, None))
-                        .map_err(|e| {
-                            PyIOError::new_err(format!("failed to read file {path_str}: {e}"))
-                        })?;
+                }
+                let path_obj = message
+                    .get_item(pyo3::intern!(py, "path"))?
+                    .ok_or_else(|| PyKeyError::new_err("path"))?;
+                let path_buf: std::path::PathBuf = path_obj.extract()?;
+                let path_str = path_buf.to_string_lossy().into_owned();
+                let file_bytes = py
+                    .detach(|| read_file_range_sync(&path_str, None, None))
+                    .map_err(|e| {
+                        PyIOError::new_err(format!("failed to read file {path_str}: {e}"))
+                    })?;
 
-                    let mut st_after = self.lock_state()?;
-                    if st_after.complete {
-                        return Err(PyRuntimeError::new_err(
-                            "Received 'http.response.pathsend' after response was already complete",
-                        ));
-                    }
-                    if self.direct_submit && (st_after.streaming || st_after.expects_trailers) {
-                        stream_flushes[0] =
-                            Self::prepare_stream_chunk_locked(&mut st_after, &file_bytes, false)?;
-                        drop(st_after);
-                        if let Some(flush) = stream_flushes[0].take() {
-                            self.flush_stream_chunk(py, flush)?;
-                        }
-                        return Ok(get_empty_awaitable(py)?.into_any());
-                    }
-                    Self::materialize_single_into_buf(py, &mut st_after);
-                    if !st_after.has_content_length {
-                        let cl_val = file_bytes.len().to_string();
-                        if push_compact_pair(
-                            &mut st_after.headers_raw,
-                            b"content-length",
-                            cl_val.as_bytes(),
-                        ) {
-                            st_after.has_content_length = true;
-                        }
-                    }
-                    st_after.body_buf.extend_from_slice(&file_bytes);
-                    immediate_flush = self.finish_unary_body_locked(&mut st_after);
+                let mut st_after = self.lock_state()?;
+                if st_after.complete {
+                    return Err(PyRuntimeError::new_err(
+                        "Received 'http.response.pathsend' after response was already complete",
+                    ));
+                }
+                if self.direct_submit && (st_after.streaming || st_after.expects_trailers) {
+                    let is_empty = file_bytes.is_empty();
+                    stream_flushes[0] = Self::prepare_stream_chunk_locked(
+                        &mut st_after,
+                        PreparedRawBody::Shared(file_bytes),
+                        is_empty,
+                        false,
+                    )?;
                     drop(st_after);
-                    if let Some(flushed) = immediate_flush {
-                        flushed.submit_raw(py)?;
+                    if let Some(flush) = stream_flushes[0].take() {
+                        self.flush_stream_chunk(py, flush)?;
                     }
                     return Ok(get_empty_awaitable(py)?.into_any());
                 }
-                "http.response.trailers" => {
+                Self::materialize_single_into_buf(py, &mut st_after);
+                if !st_after.has_content_length {
+                    let cl_val = file_bytes.len().to_string();
+                    if push_compact_pair(
+                        &mut st_after.headers_raw,
+                        b"content-length",
+                        cl_val.as_bytes(),
+                    ) {
+                        st_after.has_content_length = true;
+                    }
+                }
+                if st_after.body_buf.is_empty() {
+                    st_after.body_buf = Vec::from(file_bytes);
+                } else {
+                    st_after.body_buf.extend_from_slice(&file_bytes);
+                }
+                immediate_flush = self.finish_unary_body_locked(&mut st_after);
+                drop(st_after);
+                if let Some(flushed) = immediate_flush {
+                    flushed.submit_raw(py)?;
+                }
+                return Ok(get_empty_awaitable(py)?.into_any());
+            }
+            "http.response.trailers" => {
+                {
+                    let st = self.lock_state()?;
                     if !st.started {
                         return Err(PyRuntimeError::new_err(
                             "Received 'http.response.trailers' before 'http.response.start'",
@@ -953,82 +1027,121 @@ impl AsgiProtocol {
                             "Received 'http.response.trailers' after trailers were already complete",
                         ));
                     }
-                    if let Some(hdrs) = message.get_item(pyo3::intern!(py, "headers"))? {
-                        let mut has_cl = false;
-                        encode_py_headers_into(py, &hdrs, &mut st.trailers_raw, &mut has_cl)?;
+                }
+                let mut trailers_chunk = Vec::new();
+                if let Some(hdrs) = message.get_item(pyo3::intern!(py, "headers"))? {
+                    let mut has_cl = false;
+                    encode_py_headers_into(py, &hdrs, &mut trailers_chunk, &mut has_cl)?;
+                }
+                let more_trailers = match message.get_item(pyo3::intern!(py, "more_trailers"))? {
+                    Some(v) => v.is_truthy()?,
+                    None => false,
+                };
+                let mut st = self.lock_state()?;
+                if !st.started {
+                    return Err(PyRuntimeError::new_err(
+                        "Received 'http.response.trailers' before 'http.response.start'",
+                    ));
+                }
+                if st.trailers_done {
+                    return Err(PyRuntimeError::new_err(
+                        "Received 'http.response.trailers' after trailers were already complete",
+                    ));
+                }
+                if !trailers_chunk.is_empty() {
+                    if st.trailers_raw.is_empty() {
+                        st.trailers_raw = trailers_chunk;
+                    } else {
+                        st.trailers_raw.extend_from_slice(&trailers_chunk);
                     }
-                    let more_trailers =
-                        match message.get_item(pyo3::intern!(py, "more_trailers"))? {
-                            Some(v) => v.is_truthy()?,
-                            None => false,
-                        };
-                    if !more_trailers {
-                        st.trailers_done = true;
-                        st.complete = true;
-                        if self.direct_submit {
-                            if st.stream_closed {
-                                return Err(PyConnectionResetError::new_err(
-                                    "stream closed by peer",
-                                ));
-                            }
-                            let mut slot = 0usize;
-                            if !st.streaming {
-                                st.streaming = true;
-                                st.submitted = true;
-                                stream_flushes[slot] = Some(PendingStreamFlush {
-                                    status: st.status,
-                                    flags: FLAG_STREAMING | FLAG_HEADERS_SENT,
-                                    headers_raw: std::mem::take(&mut st.headers_raw),
-                                    body: Vec::new(),
-                                });
-                                slot += 1;
-                            }
+                }
+                if !more_trailers {
+                    st.trailers_done = true;
+                    st.complete = true;
+                    if self.direct_submit {
+                        if st.stream_closed {
+                            return Err(PyConnectionResetError::new_err("stream closed by peer"));
+                        }
+                        let mut slot = 0usize;
+                        if !st.streaming {
+                            st.streaming = true;
                             st.submitted = true;
-                            st.stream_closed = true;
                             stream_flushes[slot] = Some(PendingStreamFlush {
                                 status: st.status,
-                                flags: FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL,
-                                headers_raw: std::mem::take(&mut st.trailers_raw),
-                                body: Vec::new(),
+                                flags: FLAG_STREAMING | FLAG_HEADERS_SENT,
+                                headers_raw: std::mem::take(&mut st.headers_raw),
+                                body: PreparedRawBody::Empty,
                             });
+                            slot += 1;
                         }
+                        st.submitted = true;
+                        st.stream_closed = true;
+                        stream_flushes[slot] = Some(PendingStreamFlush {
+                            status: st.status,
+                            flags: FLAG_STREAMING | FLAG_TRAILERS | FLAG_FINAL,
+                            headers_raw: std::mem::take(&mut st.trailers_raw),
+                            body: PreparedRawBody::Empty,
+                        });
                     }
                 }
-                "http.response.sse" => {
-                    Self::ensure_body_writable(&st, msg_type)?;
-                    let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
-                        Some(v) => v.is_truthy()?,
-                        None => false,
-                    };
-                    if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
-                        let mut sse_buf = Vec::new();
-                        encode_sse_message_into(message, &mut sse_buf)?;
-                        stream_flushes[0] =
-                            Self::prepare_stream_chunk_locked(&mut st, &sse_buf, more_body)?;
-                    } else {
-                        Self::materialize_single_into_buf(py, &mut st);
-                        encode_sse_message_into(message, &mut st.body_buf)?;
-                        if !more_body {
-                            immediate_flush = self.finish_unary_body_locked(&mut st);
-                        }
-                    }
-                }
-                other => {
-                    return Err(PyRuntimeError::new_err(format!(
-                        "Unexpected ASGI send message type: {other:?}"
-                    )));
+                if self.direct_submit
+                    && stream_flushes.iter().any(Option::is_some)
+                    && shm_transport_initialized()
+                {
+                    post_stream_shm = Some((
+                        st.complete || st.stream_closed,
+                        !st.registered_disconnect,
+                        st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
+                    ));
                 }
             }
-
-            if self.direct_submit
-                && stream_flushes.iter().any(Option::is_some)
-                && shm_transport_initialized()
-            {
-                post_stream_shm = Some((
-                    st.complete || st.stream_closed,
-                    !st.registered_disconnect,
-                    st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
-                ));
+            "http.response.sse" => {
+                {
+                    let st = self.lock_state()?;
+                    Self::ensure_body_writable(&st, msg_type)?;
+                }
+                let more_body = match message.get_item(pyo3::intern!(py, "more_body"))? {
+                    Some(v) => v.is_truthy()?,
+                    None => false,
+                };
+                let mut sse_buf = Vec::new();
+                encode_sse_message_into(message, &mut sse_buf)?;
+                let mut st = self.lock_state()?;
+                Self::ensure_body_writable(&st, msg_type)?;
+                if self.direct_submit && (st.streaming || more_body || st.expects_trailers) {
+                    let is_empty = sse_buf.is_empty();
+                    stream_flushes[0] = Self::prepare_stream_chunk_locked(
+                        &mut st,
+                        PreparedRawBody::Owned(sse_buf),
+                        is_empty,
+                        more_body,
+                    )?;
+                } else {
+                    Self::materialize_single_into_buf(py, &mut st);
+                    if st.body_buf.is_empty() {
+                        st.body_buf = sse_buf;
+                    } else {
+                        st.body_buf.extend_from_slice(&sse_buf);
+                    }
+                    if !more_body {
+                        immediate_flush = self.finish_unary_body_locked(&mut st);
+                    }
+                }
+                if self.direct_submit
+                    && stream_flushes.iter().any(Option::is_some)
+                    && shm_transport_initialized()
+                {
+                    post_stream_shm = Some((
+                        st.complete || st.stream_closed,
+                        !st.registered_disconnect,
+                        st.loop_obj.as_ref().map(|l| l.clone_ref(py)),
+                    ));
+                }
+            }
+            other => {
+                return Err(PyRuntimeError::new_err(format!(
+                    "Unexpected ASGI send message type: {other:?}"
+                )));
             }
         }
 

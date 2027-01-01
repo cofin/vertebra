@@ -43,13 +43,13 @@ _STDOUT_RING_LIMIT = 100
 
 
 _CODEGEN_SUBPROCESS_SCRIPT = """
-import json
 import os
 import sys
 from pathlib import Path
 from vertebra.build import BuildConfig, BuildOrchestrator
+from vertebra.utils.serializers import decode_json
 
-payload = json.loads(sys.argv[1])
+payload = decode_json(sys.argv[1])
 project = Path(payload["project"])
 pyproject = project / "pyproject.toml"
 if pyproject.is_file():

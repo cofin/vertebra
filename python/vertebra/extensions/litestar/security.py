@@ -1,5 +1,7 @@
 """Vertebra security extension for litestar-security."""
 
+import ipaddress
+import logging
 import math
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -8,7 +10,6 @@ from vertebra.extensions.litestar._bindings import LazyHostBinder
 from vertebra.utils.module_loader import ensure_module
 
 if TYPE_CHECKING:
-    import ipaddress
     from collections.abc import Callable, Sequence
 
     from litestar.config.app import AppConfig
@@ -35,6 +36,8 @@ __all__ = (
     "create_jwt_authentication_mechanism",
     "exempt_vertebra_routes",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def configure_vertebra_exclusions(
@@ -209,7 +212,6 @@ class JWTAuthenticator:
                 return sec_mod.VerificationUnavailable()
             return sec_mod.InvalidCredentials("Invalid or expired JWT")
         except Exception:
-            _logger = ensure_module("logging").getLogger(__name__)
             _logger.debug("JWT verification failed", exc_info=True)
             return sec_mod.InvalidCredentials("Invalid or expired JWT")
 
@@ -564,8 +566,7 @@ class _IngressIdentityMechanismImpl:
 def _parse_trusted_proxies(trusted_proxies: "Sequence[str]") -> "tuple[_IPNetwork, ...]":
     if not trusted_proxies:
         return ()
-    ipaddress_mod = ensure_module("ipaddress")
-    return tuple(ipaddress_mod.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
+    return tuple(ipaddress.ip_network(entry.strip(), strict=False) for entry in trusted_proxies if entry.strip())
 
 
 def _is_trusted_peer(connection: Any, networks: "tuple[_IPNetwork, ...]") -> bool:
@@ -581,9 +582,8 @@ def _is_trusted_peer(connection: Any, networks: "tuple[_IPNetwork, ...]") -> boo
                 host = raw_client[0]
     if not isinstance(host, str) or not host:
         return False
-    ipaddress_mod = ensure_module("ipaddress")
     try:
-        peer_ip = ipaddress_mod.ip_address(host.strip())
+        peer_ip = ipaddress.ip_address(host.strip())
     except ValueError:
         return False
     return any(peer_ip in net for net in networks)

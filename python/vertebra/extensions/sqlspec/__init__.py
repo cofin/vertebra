@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.extensions.sqlspec.adapters import __all__ as _ADAPTER_EXPORTS  # noqa: N812
+from vertebra.extensions.sqlspec.adapters import __all__ as _adapter_exports
 from vertebra.extensions.sqlspec.adapters import lazy_exports_from_submodules
 
 if TYPE_CHECKING:
@@ -522,7 +522,7 @@ __getattr__, __dir__ = lazy_exports_from_submodules(
     __name__,
     __all__,
     {
-        ".adapters": tuple(name for name in _ADAPTER_EXPORTS if name in __all__),
+        ".adapters": tuple(name for name in _adapter_exports if name in __all__),
         ".events": ("ChangeFeedAsyncEventsBackend", "ChangeFeedSyncEventsBackend"),
         ".native": ("SQLSpecBindingOptions", "SQLSpecPlugin"),
         ".plugin": (

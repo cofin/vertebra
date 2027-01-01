@@ -8,6 +8,7 @@ from typing import Any
 from vertebra.typing import (
     MissingDependencyError,
     dependency_flag,
+    is_initialized_module,
     module_available,
     reset_dependency_cache,
 )
@@ -31,6 +32,7 @@ __all__ = (
 )
 
 _NON_FACTORY_ATTRS: tuple[str, ...] = ("handler_index", "__rsgi__", "__asgi__", "asgi_app", "wsgi_app")
+_MISSING: object = object()
 
 
 def is_app_factory(target: Any) -> bool:
@@ -142,7 +144,7 @@ def import_app(app_path: str, *, call_factory: bool = True) -> Any:
 def import_module(module_name: str) -> Any:
     """Import and return a required module, propagating ImportError directly without masking."""
     cached = sys.modules.get(module_name)
-    if cached is not None and not getattr(getattr(cached, "__spec__", None), "_initializing", False):
+    if is_initialized_module(cached):
         return cached
     return importlib.import_module(module_name)
 
@@ -150,7 +152,7 @@ def import_module(module_name: str) -> Any:
 def import_optional(module_name: str) -> Any | None:
     """Import and return a cached module when available, or None if not installed."""
     cached = sys.modules.get(module_name)
-    if cached is not None and not getattr(getattr(cached, "__spec__", None), "_initializing", False):
+    if is_initialized_module(cached):
         return cached
     if not module_available(module_name):
         return None
@@ -188,7 +190,7 @@ def ensure_module(
     """
     if import_optional is _default_import_optional and module_name.startswith("vertebra."):
         cached = sys.modules.get(module_name)
-        if cached is not None and not getattr(getattr(cached, "__spec__", None), "_initializing", False):
+        if is_initialized_module(cached):
             return cached
         if not module_available(module_name):
             raise MissingDependencyError(
@@ -292,8 +294,8 @@ def lazy_exports(
         export_map = {}
 
     def getattr_fn(name: str) -> Any:
-        if name in export_map:
-            target = export_map[name]
+        target = export_map.get(name, _MISSING)
+        if target is not _MISSING:
             if isinstance(target, tuple):
                 submodule_path, attr_name = target
                 module = import_module(submodule_path)

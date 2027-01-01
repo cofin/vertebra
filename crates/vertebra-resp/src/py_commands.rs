@@ -501,7 +501,7 @@ pub async fn exec_hget(
     let resp = engine.execute_command_routed(cmd, &key_refs, true).await?;
     match resp.into_result()? {
         RespValue::Null => Ok(None),
-        val => Ok(val.as_bytes().map(Bytes::copy_from_slice)),
+        val => Ok(val.into_bytes()),
     }
 }
 

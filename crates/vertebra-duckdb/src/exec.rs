@@ -10,7 +10,7 @@ use vertebra_db::arrow_ffi::{
 };
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc,
-    write_shm_arrow_region_unregistered,
+    write_batches_to_shm_unregistered, write_shm_arrow_region_unregistered,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -221,24 +221,15 @@ fn serialize_batches_to_shm_payload(
     batches: &[RecordBatch],
 ) -> Result<ShmArrowPayload, DuckDBClientError> {
     let seg_name = next_shm_name("/vtb-dd", '-');
-    match write_batches_to_shm_ipc(&seg_name, schema, batches, 0)
-        .map_err(DuckDBClientError::ShmArrow)?
-    {
-        ArrowIpcDelivery::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        } => Ok(ShmArrowPayload {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        }),
-        ArrowIpcDelivery::Inline { .. } => {
-            unreachable!("inline_threshold == 0 always delivers Shm")
-        }
-    }
+    let (shm_name, byte_len, row_count, region) =
+        write_batches_to_shm_unregistered(&seg_name, schema, batches)
+            .map_err(DuckDBClientError::ShmArrow)?;
+    Ok(ShmArrowPayload {
+        shm_name,
+        byte_len,
+        row_count,
+        region,
+    })
 }
 
 fn rechunk_record_batches(batches: Vec<RecordBatch>, target_batch_size: usize) -> Vec<RecordBatch> {

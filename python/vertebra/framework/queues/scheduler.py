@@ -17,7 +17,7 @@ from vertebra.framework.queues.base import TaskDef
 
 if TYPE_CHECKING:
     from vertebra.framework.queues.service import QueueService
-    from vertebra.framework.queues.task import ScheduleConfig, Task
+    from vertebra.framework.queues.tasks import ScheduleConfig, Task
 
 __all__ = (
     "CRON_ALIASES",

@@ -276,22 +276,7 @@ pub struct StatementOutcome {
 }
 
 /// Unregistered or inline Arrow IPC payload ready to wrap into `ArrowCursor`.
-#[derive(Clone, Debug)]
-pub enum ArrowResultPayload {
-    /// Zero-copy `VTBARROW` shared-memory frame.
-    Shm {
-        shm_name: String,
-        byte_len: usize,
-        row_count: usize,
-        region: Arc<ShmRegion>,
-    },
-    /// In-memory Arrow IPC stream bytes (used below `threshold_rows`).
-    Inline {
-        ipc_bytes: Vec<u8>,
-        row_count: usize,
-        columns: Vec<String>,
-    },
-}
+pub type ArrowResultPayload = vertebra_db::ArrowIpcDelivery;
 
 /// Unregistered shared-memory Arrow IPC payload ready to wrap into `ArrowCursor`.
 #[derive(Clone, Debug)]

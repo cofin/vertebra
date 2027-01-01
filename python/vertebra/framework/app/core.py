@@ -26,7 +26,6 @@ from vertebra.framework.plugins import (
     MsgspecDIPlugin,
     PluginRegistry,
 )
-from vertebra.framework.routing.procedures import ProcedureRouter
 from vertebra.framework.routing.router import (
     Controller,
     DependencyInput,
@@ -55,7 +54,7 @@ if TYPE_CHECKING:
         ProxyHeadersConfig,
     )
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, MiddlewareInput
-    from vertebra.framework.routing.procedures import Procedure
+    from vertebra.framework.routing.procedures import Procedure, ProcedureRouter
     from vertebra.framework.routing.response_cache import CacheExpiration, ResponseCacheConfig
     from vertebra.framework.security.policy import AuthenticationPolicy
     from vertebra.framework.security.websocket import WebSocketSecurityConfig
@@ -457,12 +456,7 @@ class Vertebra:
         self._static_mounts: tuple[StaticMountOffloadSpec, ...] = tuple(app_config.static_mounts)
         self._websocket_middleware: tuple[Any, ...] = tuple(app_config.websocket_middleware)
 
-        self._procedure_router = ProcedureRouter(
-            guards=self._guards,
-            opt=self._opt,
-            di_registry=self._dependency_registry,
-            app_di_context=self._dependency_context,
-        )
+        self._procedure_router: ProcedureRouter | None = None
 
         for doc in app_config.discovery_documents:
             self.publish_discovery_document(doc)
@@ -520,15 +514,28 @@ class Vertebra:
         """Registered Controller classes and instances in registration order."""
         return tuple(self._controllers)
 
+    def _ensure_procedure_router(self) -> "ProcedureRouter":
+        router = self._procedure_router
+        if router is None:
+            procedures_mod = import_module("vertebra.framework.routing.procedures")
+            router = procedures_mod.ProcedureRouter(
+                guards=self._guards,
+                opt=self._opt,
+                di_registry=self._dependency_registry,
+                app_di_context=self._dependency_context,
+            )
+            self._procedure_router = router
+        return router
+
     @property
     def procedures(self) -> "dict[str, Procedure]":
         """Registered RPC procedures keyed by name."""
-        return self._procedure_router.procedures
+        return self._ensure_procedure_router().procedures
 
     @property
-    def procedure_router(self) -> ProcedureRouter:
+    def procedure_router(self) -> "ProcedureRouter":
         """Primary ProcedureRouter for the application."""
-        return self._procedure_router
+        return self._ensure_procedure_router()
 
     @property
     def dependency_registry(self) -> DIRegistry:
@@ -794,7 +801,8 @@ class Vertebra:
             self._dependency_context.rebind_registry(new_registry)
         self._dependency_registry = new_registry
         self._dependencies.update(coerced)
-        self._procedure_router._di_registry = new_registry
+        if self._procedure_router is not None:
+            self._procedure_router._di_registry = new_registry
         return new_registry
 
     def register_param_type(
@@ -846,7 +854,7 @@ class Vertebra:
 
     async def call_procedure(self, name: str, payload: Any = None, *, request: "Request | None" = None) -> Any:
         """Invoke a registered RPC Procedure by name using the application's DI registry and app context."""
-        return await self._procedure_router.call(
+        return await self._ensure_procedure_router().call(
             name,
             payload,
             request=request,

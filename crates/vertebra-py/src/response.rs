@@ -5,6 +5,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::{PyBufferError, PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::ffi;
+use pyo3::prelude::*;
+use pyo3::types::{
+    PyAnyMethods, PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping,
+    PyMappingMethods, PyMemoryView, PyString, PyTuple, PyType,
+};
+use vertebra_db::py_async::{RAW_BYTES_CAPSULE_NAME, RawBytesCapsule, raw_status};
 
 /// Read `[start, end)` bytes from `path` synchronously, clamping `end` to EOF.
 pub fn read_file_range_sync(
@@ -19,20 +28,16 @@ pub fn read_file_range_sync(
     if s > 0 {
         file.seek(SeekFrom::Start(s))?;
     }
-    let len = e.saturating_sub(s) as usize;
+    let len = usize::try_from(e.saturating_sub(s)).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "requested file range exceeds addressable memory",
+        )
+    })?;
     let mut buf = vec![0u8; len];
     file.read_exact(&mut buf)?;
     Ok(Bytes::from(buf))
 }
-use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyBufferError, PyIOError, PyOverflowError, PyTypeError, PyValueError};
-use pyo3::ffi;
-use pyo3::prelude::*;
-use pyo3::types::{
-    PyAnyMethods, PyBytes, PyCapsule, PyCapsuleMethods, PyDict, PyList, PyMapping,
-    PyMappingMethods, PyMemoryView, PyString, PyTuple, PyType,
-};
-use vertebra_db::py_async::{RAW_BYTES_CAPSULE_NAME, RawBytesCapsule, raw_status};
 
 #[inline]
 fn validate_header_pair<'a>(name: &'a str, value: &'a str) -> PyResult<(&'a [u8], &'a [u8])> {
@@ -209,16 +214,16 @@ impl Response {
         length: Option<u64>,
     ) -> PyResult<Self> {
         let mut header_vec = response_headers(headers.as_ref())?;
-        let path_owned = path.to_string();
         let end = match (offset, length) {
-            (Some(o), Some(l)) => Some(
-                o.checked_add(l)
+            (o, Some(l)) => Some(
+                o.unwrap_or(0)
+                    .checked_add(l)
                     .ok_or_else(|| PyOverflowError::new_err("offset + length overflows u64"))?,
             ),
-            _ => None,
+            (_, None) => None,
         };
         let body_bytes = py
-            .detach(|| read_file_range_sync(&path_owned, offset, end))
+            .detach(|| read_file_range_sync(path, offset, end))
             .map_err(|e| PyIOError::new_err(format!("failed to read file {path}: {e}")))?;
 
         if !header_vec

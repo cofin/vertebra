@@ -6,7 +6,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -36,6 +36,8 @@ __all__ = (
     "TelemetryConfig",
     "TelemetryPlugin",
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class OpenSpanInfo(FrozenBaseStruct, frozen=True):
@@ -272,18 +274,28 @@ class TelemetryPlugin(InitPlugin):
         for evicted_key, entry in entries:
             if otel is not None:
                 if entry.sdk_span is not None:
-                    with suppress(Exception):
+                    try:
                         entry.sdk_span.set_attribute("vertebra.span.evicted", True)
-                    with suppress(Exception):
+                    except Exception:
+                        _logger.debug("Failed to mark evicted OpenTelemetry span", exc_info=True)
+                    try:
                         entry.sdk_span.end(end_time=now_ns)
+                    except Exception:
+                        _logger.debug("Failed to end evicted OpenTelemetry span", exc_info=True)
                 if entry.active_counted:
-                    with suppress(Exception):
+                    try:
                         otel.dec_active_requests(entry.method)
-            with suppress(Exception):
+                    except Exception:
+                        _logger.debug("Failed to decrement active request counter on eviction", exc_info=True)
+            try:
                 self.on_open_span_evicted(evicted_key, entry.to_info())
+            except Exception:
+                _logger.warning("Open-span eviction callback failed", exc_info=True)
 
     def _flush_open_spans(self) -> None:
         """Evict and finalize any spans still held open when the application shuts down."""
+        if not self._open_spans:
+            return
         with self._open_spans_lock:
             remaining = list(self._open_spans.items())
             self._open_spans.clear()
@@ -292,7 +304,7 @@ class TelemetryPlugin(InitPlugin):
 
     def _on_request_exception(self, exc: BaseException, request: Any) -> None:
         """Record an unhandled request exception on the active OpenTelemetry span."""
-        if request is None:
+        if request is None or not self._open_spans:
             return
         with self._open_spans_lock:
             opened = self._open_spans.get(id(request))
@@ -300,8 +312,10 @@ class TelemetryPlugin(InitPlugin):
             return
         opened.error_type = type(exc).__qualname__
         if opened.sdk_span is not None:
-            with suppress(Exception):
+            try:
                 opened.sdk_span.record_exception(exc)
+            except Exception:
+                _logger.debug("Failed to record exception on OpenTelemetry span", exc_info=True)
 
     def _pop_evictions_locked(
         self,
@@ -320,6 +334,8 @@ class TelemetryPlugin(InitPlugin):
 
     def _evict_before_insert(self, key: int, capacity: int, now_ns: int) -> None:
         """Evict any displaced same-key or over-capacity spans outside the lock before starting a new span."""
+        if not self._open_spans:
+            return
         with self._open_spans_lock:
             evicted = self._pop_evictions_locked(key, capacity)
         if evicted:
@@ -382,15 +398,19 @@ class TelemetryPlugin(InitPlugin):
         active_counted = False
 
         if otel.provider_ready():
-            with suppress(Exception):
+            try:
                 sdk_span = otel.start_server_span(method, parent, start_ns)
                 derived = otel.to_native_context(sdk_span.get_span_context())
                 if derived is not None and derived != parent:
                     context_opt = derived
+            except Exception:
+                _logger.debug("Failed to start OpenTelemetry server span", exc_info=True)
         if otel.meter_ready():
-            with suppress(Exception):
+            try:
                 otel.inc_active_requests(method)
                 active_counted = True
+            except Exception:
+                _logger.debug("Failed to increment active request counter", exc_info=True)
 
         resolved_context = (
             context_opt
@@ -419,7 +439,7 @@ class TelemetryPlugin(InitPlugin):
         header propagation are both disabled, or the dependency is resolved outside dispatch.
         """
         opened: _OpenSpanEntry | None = None
-        if request is not None:
+        if request is not None and self._open_spans:
             with self._open_spans_lock:
                 opened = self._open_spans.get(id(request))
             if opened is not None and opened.request_id != request.request_id:
@@ -469,8 +489,10 @@ class TelemetryPlugin(InitPlugin):
             opened: _OpenSpanEntry | None = None
             stale_evicted: tuple[int, _OpenSpanEntry] | None = None
             req_key = id(request)
-            with open_spans_lock:
-                candidate = open_spans.pop(req_key, None)
+            candidate: _OpenSpanEntry | None = None
+            if open_spans:
+                with open_spans_lock:
+                    candidate = open_spans.pop(req_key, None)
             if candidate is not None:
                 if candidate.request_id == request.request_id and candidate.handler_id == request.handler_id:
                     opened = candidate
@@ -482,22 +504,17 @@ class TelemetryPlugin(InitPlugin):
 
             method = request.method
             if opened is None:
-                parent = parse_inbound_context(request)
-                parent_span_id = parent.span_id if parent is not None else None
-                start_ns = end_ns
-                sdk_span: Any = None
-                context: TraceContext | None = None
-                if otel is not None and record_spans and otel.provider_ready():
-                    with suppress(Exception):
-                        sdk_span = otel.start_server_span(label or method, parent, start_ns)
-                        derived = otel.to_native_context(sdk_span.get_span_context())
-                        if derived is not None and derived != parent:
-                            context = derived
-                if context is None:
-                    context = parent.new_child() if parent is not None else TraceContext.generate()
-                active_counted = False
-                error_type: str | None = None
-                open_method = method
+                context, parent_span_id, start_ns, sdk_span, active_counted, error_type, open_method = (
+                    _resolve_unopened_span(
+                        otel,
+                        request,
+                        label,
+                        method,
+                        end_ns,
+                        record_spans,
+                        parse_inbound_context,
+                    )
+                )
             else:
                 context = opened.context
                 parent_span_id = opened.parent_span_id
@@ -531,58 +548,48 @@ class TelemetryPlugin(InitPlugin):
                 )
                 if otel is not None:
                     resolved_error_type = error_type or (str(status) if status >= 500 else None)
-                    if sdk_span is not None:
-                        otel_attrs: dict[str, Any] = {
-                            "http.request.method": method,
-                            "http.response.status_code": status,
-                            "url.path": request.path,
-                        }
-                        if route is not None:
-                            otel_attrs["http.route"] = route
-                        if resolved_error_type is not None:
-                            otel_attrs["error.type"] = resolved_error_type
-                        with suppress(Exception):
-                            otel.finish_server_span(
-                                sdk_span,
-                                name=span_name,
-                                attributes=otel_attrs,
-                                status_code=status,
-                                end_ns=end_ns,
-                            )
-                    if active_counted:
-                        with suppress(Exception):
-                            otel.dec_active_requests(open_method)
-                    if otel.meter_ready():
-                        metric_attrs: dict[str, Any] = {
-                            "http.request.method": method,
-                            "http.response.status_code": status,
-                        }
-                        if route is not None:
-                            metric_attrs["http.route"] = route
-                        if resolved_error_type is not None:
-                            metric_attrs["error.type"] = resolved_error_type
-                        with suppress(Exception):
-                            otel.record_request_duration(duration_ns / 1_000_000_000.0, metric_attrs)
+                    metric_attrs = _record_request_metrics(
+                        otel,
+                        method=method,
+                        status=status,
+                        route=route,
+                        error_type=resolved_error_type,
+                        duration_ns=duration_ns,
+                    )
+                    _finish_otel_span(
+                        otel,
+                        sdk_span,
+                        span_name=span_name,
+                        method=method,
+                        path=request.path,
+                        status=status,
+                        route=route,
+                        error_type=resolved_error_type,
+                        end_ns=end_ns,
+                        active_counted=active_counted,
+                        open_method=open_method,
+                        record_spans=True,
+                        base_attrs=metric_attrs,
+                    )
             elif otel is not None:
-                if sdk_span is not None:
-                    with suppress(Exception):
-                        sdk_span.end(end_time=end_ns)
-                if active_counted:
-                    with suppress(Exception):
-                        otel.dec_active_requests(open_method)
+                _finish_otel_span(
+                    otel,
+                    sdk_span,
+                    span_name=label or method,
+                    method=method,
+                    path=request.path,
+                    status=status,
+                    route=None,
+                    error_type=None,
+                    end_ns=end_ns,
+                    active_counted=active_counted,
+                    open_method=open_method,
+                    record_spans=False,
+                    base_attrs=None,
+                )
 
             if propagate:
-                traceparent = context.format()
-                if response is not None:
-                    if isinstance(response, NativeResponse):
-                        response.set_header_if_absent("traceparent", traceparent)
-                    else:
-                        append_trace_header(response, traceparent)
-                    return None
-                encoded = traceparent.encode("ascii")
-                if len(encoded) == 55:
-                    return b"\x0btraceparent\x37\x00" + encoded
-                return b"\x0btraceparent" + len(encoded).to_bytes(2, "little") + encoded
+                return _format_traceparent_header(context, response, append_trace_header)
             return None
 
         def propagate_direct_headers(request: Any, response: Any) -> None:
@@ -593,10 +600,11 @@ class TelemetryPlugin(InitPlugin):
                 return
             req_key = id(request)
             opened: _OpenSpanEntry | None = None
-            with open_spans_lock:
-                candidate = open_spans.get(req_key)
-                if candidate is not None and candidate.request_id == request.request_id:
-                    opened = candidate
+            if open_spans:
+                with open_spans_lock:
+                    candidate = open_spans.get(req_key)
+                    if candidate is not None and candidate.request_id == request.request_id:
+                        opened = candidate
             if opened is not None:
                 traceparent = opened.context.format()
             else:
@@ -910,3 +918,129 @@ class _RequestSpanHook:
     def on_direct_submit(self, request: Any, status_code: int) -> bytes | None:
         """Close the open request span for a direct-submit response and return compact traceparent bytes if enabled."""
         return self._finalize(request, status_code, None)
+
+
+def _resolve_unopened_span(
+    otel: _HttpOpenTelemetry | None,
+    request: Any,
+    label: str | None,
+    method: str,
+    end_ns: int,
+    record_spans: bool,
+    parse_inbound_context: Callable[[Request | None], TraceContext | None],
+) -> tuple[TraceContext, str | None, int, Any, bool, str | None, str]:
+    """Build span metadata when finalizing a request that had no open guard entry."""
+    parent = parse_inbound_context(request)
+    parent_span_id = parent.span_id if parent is not None else None
+    sdk_span: Any = None
+    context: TraceContext | None = None
+    if otel is not None and record_spans and otel.provider_ready():
+        try:
+            sdk_span = otel.start_server_span(label or method, parent, end_ns)
+            derived = otel.to_native_context(sdk_span.get_span_context())
+            if derived is not None and derived != parent:
+                context = derived
+        except Exception:
+            _logger.debug("Failed to start OpenTelemetry server span during finalization", exc_info=True)
+    if context is None:
+        context = parent.new_child() if parent is not None else TraceContext.generate()
+    return context, parent_span_id, end_ns, sdk_span, False, None, method
+
+
+def _record_request_metrics(
+    otel: _HttpOpenTelemetry,
+    *,
+    method: str,
+    status: int,
+    route: str | None,
+    error_type: str | None,
+    duration_ns: int,
+) -> dict[str, Any] | None:
+    """Record request duration metrics when the meter provider is ready and return the metric attributes."""
+    if not otel.meter_ready():
+        return None
+    metric_attrs: dict[str, Any] = {
+        "http.request.method": method,
+        "http.response.status_code": status,
+    }
+    if route is not None:
+        metric_attrs["http.route"] = route
+    if error_type is not None:
+        metric_attrs["error.type"] = error_type
+    try:
+        otel.record_request_duration(duration_ns / 1_000_000_000.0, metric_attrs)
+    except Exception:
+        _logger.debug("Failed to record HTTP request duration metric", exc_info=True)
+    return metric_attrs
+
+
+def _finish_otel_span(
+    otel: _HttpOpenTelemetry,
+    sdk_span: Any,
+    *,
+    span_name: str,
+    method: str,
+    path: str,
+    status: int,
+    route: str | None,
+    error_type: str | None,
+    end_ns: int,
+    active_counted: bool,
+    open_method: str,
+    record_spans: bool,
+    base_attrs: dict[str, Any] | None,
+) -> None:
+    """Finish an OpenTelemetry span and decrement the active request counter with logged error isolation."""
+    if sdk_span is not None:
+        if record_spans:
+            if base_attrs is not None:
+                otel_attrs = {**base_attrs, "url.path": path}
+            else:
+                otel_attrs = {
+                    "http.request.method": method,
+                    "http.response.status_code": status,
+                    "url.path": path,
+                }
+                if route is not None:
+                    otel_attrs["http.route"] = route
+                if error_type is not None:
+                    otel_attrs["error.type"] = error_type
+            try:
+                otel.finish_server_span(
+                    sdk_span,
+                    name=span_name,
+                    attributes=otel_attrs,
+                    status_code=status,
+                    end_ns=end_ns,
+                )
+            except Exception:
+                _logger.debug("Failed to finish OpenTelemetry server span", exc_info=True)
+        else:
+            try:
+                sdk_span.end(end_time=end_ns)
+            except Exception:
+                _logger.debug("Failed to end OpenTelemetry server span", exc_info=True)
+    if active_counted:
+        try:
+            otel.dec_active_requests(open_method)
+        except Exception:
+            _logger.debug("Failed to decrement active request counter", exc_info=True)
+
+
+def _format_traceparent_header(
+    context: TraceContext,
+    response: Any | None,
+    append_trace_header: Callable[[Any, str], None],
+) -> bytes | None:
+    """Attach ``traceparent`` to ``response`` or return its compact binary direct-submit frame."""
+    traceparent = context.format()
+    if response is not None:
+        if isinstance(response, NativeResponse):
+            response.set_header_if_absent("traceparent", traceparent)
+        else:
+            append_trace_header(response, traceparent)
+        return None
+    encoded = traceparent.encode("ascii")
+    if len(encoded) == 55:
+        return b"\x0btraceparent\x37\x00" + encoded
+    return b"\x0btraceparent" + len(encoded).to_bytes(2, "little") + encoded

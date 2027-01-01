@@ -6,7 +6,15 @@ from urllib.parse import parse_qsl, quote, unquote, urlparse, urlunparse
 
 import msgspec
 
-from vertebra.db.driver._common import SYBASE_DIALECT_TAG, BaseDatabaseConfig, normalize_tls_profile
+from vertebra.db.driver._common import (
+    SYBASE_DIALECT_TAG,
+    BaseDatabaseConfig,
+    normalize_tls_profile,
+    redact_dsn,
+    reject_nul_bytes,
+    validate_pem_bytes,
+    validate_port,
+)
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
@@ -78,9 +86,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         if not self.host or not self.host.strip():
             msg = "SybaseConfig.host must not be empty"
             raise ImproperConfigurationError(msg)
-        if isinstance(self.port, bool) or self.port < 1 or self.port > 65535:
-            msg = f"SybaseConfig.port must be in 1..=65535 (got {self.port})"
-            raise ImproperConfigurationError(msg)
+        validate_port(self.port, label="SybaseConfig.port")
         self._validate_database_name(self.database)
         if (
             isinstance(self.packet_size, bool)
@@ -125,9 +131,9 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             )
             raise ImproperConfigurationError(msg)
 
-        self._validate_pem_bytes(self.ca_pem, "ca_pem")
-        self._validate_pem_bytes(self.client_cert_pem, "client_cert_pem")
-        self._validate_pem_bytes(self.client_key_pem, "client_key_pem")
+        validate_pem_bytes(self.ca_pem, "ca_pem", config_name="SybaseConfig")
+        validate_pem_bytes(self.client_cert_pem, "client_cert_pem", config_name="SybaseConfig")
+        validate_pem_bytes(self.client_key_pem, "client_key_pem", config_name="SybaseConfig")
         if (self.client_cert_pem is None) != (self.client_key_pem is None):
             msg = "SybaseConfig.client_cert_pem and SybaseConfig.client_key_pem must both be provided for mTLS"
             raise ImproperConfigurationError(msg)
@@ -273,9 +279,8 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
             ("charset", self.charset),
             ("server_name", self.server_name),
         ):
-            if value is not None and "\x00" in value:
-                msg = f"SybaseConfig.{field_name} must not contain NUL bytes"
-                raise ImproperConfigurationError(msg)
+            if value is not None:
+                reject_nul_bytes(value, f"SybaseConfig.{field_name}")
 
     @staticmethod
     def _validate_database_name(database: str) -> None:
@@ -330,15 +335,6 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
         return normalized
 
     @staticmethod
-    def _validate_pem_bytes(pem: object, field_name: str) -> None:
-        """Validate that optional PEM bytes include PEM header and footer markers."""
-        if pem is None:
-            return
-        if not isinstance(pem, (bytes, bytearray, memoryview)) or b"-----BEGIN " not in pem or b"-----END " not in pem:
-            msg = f"Invalid PEM bundle in SybaseConfig.{field_name}: missing PEM header/footer"
-            raise ImproperConfigurationError(msg)
-
-    @staticmethod
     def _pem_digest(pem: bytes | None) -> str:
         """Return a SHA-256 hex digest for PEM bytes, or an empty string when unset."""
         if pem is None:
@@ -368,18 +364,7 @@ class SybaseConfig(BaseDatabaseConfig, frozen=True):
     @staticmethod
     def _redact_dsn(dsn: str) -> str:
         """Return ``dsn`` with any embedded URI password replaced by ``[REDACTED]``."""
-        raw_scheme, sep, rest = dsn.partition("://")
-        parsed = urlparse(f"sybase://{rest}" if sep else dsn)
-        if parsed.password is None:
-            return dsn
-        host_part = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
-        if parsed.port is not None:
-            host_part = f"{host_part}:{parsed.port}"
-        user_part = f"{parsed.username}:[REDACTED]@" if parsed.username is not None else ":[REDACTED]@"
-        redacted = urlunparse(parsed._replace(netloc=f"{user_part}{host_part}"))
-        if sep:
-            return f"{raw_scheme}://{redacted.removeprefix('sybase://')}"
-        return redacted
+        return redact_dsn(dsn)
 
     @classmethod
     def _resolve_driver_config(

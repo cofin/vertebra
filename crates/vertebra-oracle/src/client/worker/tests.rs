@@ -249,6 +249,7 @@ fn command_may_open_txn_classifies_every_worker_command() {
         params: BindArgs::Positional(Vec::new()),
         batch_size: 1024,
         lowercase_column_names: true,
+        force_shm: None,
     }));
     assert!(command_may_open_txn(&WorkerCommand::PipelineBatch {
         ops: Vec::new(),

@@ -6,9 +6,11 @@ use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
 use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyModule, PyString, PyTuple,
+};
 use vertebra_db::arrow_ffi::try_extract_arrow_ffi;
-use vertebra_db::py_async::construct_py_arrow_cursor;
+use vertebra_db::py_async::{construct_py_arrow_cursor, construct_py_arrow_delivery};
 use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
 use vertebra_db::py_cursor::encode_json_param;
 
@@ -253,10 +255,15 @@ pub(crate) fn extract_bulk_load_source(
     {
         return Ok(BulkLoadSource::ArrowIpc(bytes));
     }
+    static PYARROW_IPC: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    static PYARROW: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
     if source.hasattr("schema").unwrap_or(false)
-        && let Ok(pa_ipc) = py.import("pyarrow.ipc")
-        && let Ok(pa) = py.import("pyarrow")
+        && let Ok(pa_ipc) =
+            PYARROW_IPC.get_or_try_init(py, || py.import("pyarrow.ipc").map(Bound::unbind))
+        && let Ok(pa) = PYARROW.get_or_try_init(py, || py.import("pyarrow").map(Bound::unbind))
     {
+        let pa_ipc = pa_ipc.bind(py);
+        let pa = pa.bind(py);
         let sink = pa
             .call_method0("BufferOutputStream")
             .map_err(|e| DuckDBClientError::Data(e.to_string()))?;
@@ -599,31 +606,7 @@ pub(crate) fn arrow_result_payload_to_py_cursor(
     py: Python<'_>,
     payload: ArrowResultPayload,
 ) -> PyResult<Py<PyAny>> {
-    static ARROW_CURSOR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    match payload {
-        ArrowResultPayload::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        } => construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region),
-        ArrowResultPayload::Inline {
-            ipc_bytes,
-            row_count: _,
-            columns,
-        } => {
-            let py_bytes = PyBytes::new(py, &ipc_bytes);
-            if let Ok(cursor_cls) = ARROW_CURSOR_CLS.import(py, "vertebra.db.arrow", "ArrowCursor")
-            {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("columns", PyTuple::new(py, &columns)?)?;
-                kwargs.set_item("used_shm", false)?;
-                let cursor = cursor_cls.call((py_bytes,), Some(&kwargs))?;
-                return Ok(cursor.unbind());
-            }
-            Ok(py_bytes.into_any().unbind())
-        }
-    }
+    construct_py_arrow_delivery(py, payload)
 }
 
 pub(crate) fn shm_payloads_to_py_list(

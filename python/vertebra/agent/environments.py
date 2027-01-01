@@ -18,6 +18,7 @@ from typing import BinaryIO, Literal, NoReturn, Protocol, Self, runtime_checkabl
 import msgspec
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
+from vertebra.agent.stdio import build_allowlisted_env
 from vertebra.utils.concurrency import run_sync, shield_cleanup
 
 __all__ = (
@@ -29,18 +30,6 @@ __all__ = (
     "LocalEnvironment",
 )
 
-_DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "SYSTEMROOT",
-)
 _PIPE_READ_CHUNK_BYTES: int = 65_536
 _TIMEOUT_DRAIN_SECONDS: float = 0.05
 _O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
@@ -621,13 +610,7 @@ class LocalEnvironment:
         )
 
     def _build_child_env(self, env: Mapping[str, str] | None) -> dict[str, str]:
-        if self._base_env is None:
-            merged = {key: value for key in _DEFAULT_ENV_ALLOWLIST if (value := os.environ.get(key)) is not None}
-        else:
-            merged = dict(self._base_env)
-        if env is not None:
-            merged.update({str(key): str(value) for key, value in env.items()})
-        return merged
+        return build_allowlisted_env(env, base_env=self._base_env)
 
 
 class _BoundedPipeCapture:

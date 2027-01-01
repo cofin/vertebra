@@ -138,6 +138,7 @@ valkey = [
 # Fine-grained test subgroups composed into `test`
 test-core = [
     "click",
+    "httpx2",
     "hypothesis",
     "pytest",
     "pytest-cov",
@@ -157,7 +158,6 @@ test-frameworks = [
     "uvicorn",
 ]
 test-litestar-plugins = [
-    "httpx2",
     "litestar-asyncapi",
     "litestar-autowire",
     "litestar-email",
@@ -372,7 +372,10 @@ select = [
     "C4",
     "C901",
     "ASYNC",
+    "DJ",
     "DTZ",
+    "ERA",
+    "EXE",
     "FA",
     "FLY",
     "G",
@@ -402,8 +405,9 @@ select = [
     "N",
     "A",
     "D",
-    "TID251",
+    "TID",
     "BLE001",
+    "YTT",
 ]
 ignore = [
     "E501",
@@ -473,7 +477,15 @@ max-returns = 28
 "python/vertebra/typing.py" = ["TID251", "PLC0415"]
 "python/vertebra/utils/module_loader.py" = ["TID251"]
 "python/vertebra/utils/serializers/_schema.py" = ["TID251"]
+"python/vertebra/agent/__init__.py" = ["A004"]
+"python/vertebra/agent/workflow/plan.py" = ["BLE001"]
+"python/vertebra/db/adapters/spanner/change_stream.py" = ["PYI046"]
+"python/vertebra/db/cloud/aws.py" = ["S314"]
+"python/vertebra/db/dbapi/__init__.py" = ["A004"]
+"python/vertebra/db/dbapi/_sync.py" = ["A001", "DTZ001"]
+"python/vertebra/extensions/apex/session.py" = ["BLE001"]
 "python/vertebra/extensions/broker/host.py" = ["BLE001"]
+"python/vertebra/extensions/sqlalchemy/dialects/databricks/types.py" = ["N801"]
 "python/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "python/vertebra/server/responses/*.py" = ["BLE001"]
 "python/vertebra/server/mounts/runners.py" = ["BLE001"]
@@ -493,6 +505,7 @@ max-returns = 28
     "RUF002",
     "RUF043",
     "D101",
+    "DJ",
     "PLW1641",
     "TC001",
     "TC002",
@@ -509,7 +522,9 @@ max-returns = 28
     "PLR0912",
     "PLR0915",
 ]
+"tests/unit/extensions/broker/test_shm_broker.py" = ["BLE001"]
 "tools/**" = ["TID251", "T201"]
+"tools/scripts/_wheel_verify.py" = ["S202"]
 "tools/benchmarks/external/**" = ["TID251", "T201", "ASYNC240"]
 "docs/examples/**" = ["T201", "D"]
 
@@ -517,7 +532,9 @@ max-returns = 28
 known-first-party = ["vertebra"]
 
 [tool.pytest.ini_options]
-addopts = ["-p", "no:anyio"]
+addopts = ["-p", "no:anyio", "--strict-markers", "--strict-config"]
+xfail_strict = true
+norecursedirs = [".git", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", "node_modules", "dist", "target", "crates", "js", "site", ".*"]
 testpaths = ["tests"]
 pythonpath = [".", "python"]
 markers = [
@@ -544,7 +561,7 @@ omit = [
 ]
 
 [tool.coverage.report]
-fail_under = 80
+fail_under = 85
 show_missing = true
 skip_covered = true
 omit = [
@@ -574,8 +591,17 @@ reportDeprecated = "warning"
 [tool.mypy]
 python_version = "3.12"
 strict = true
+local_partial_types = true
+show_error_codes = true
 warn_unreachable = true
-enable_error_code = ["redundant-expr", "truthy-bool", "redundant-self"]
+enable_error_code = [
+    "redundant-expr",
+    "truthy-bool",
+    "truthy-iterable",
+    "ignore-without-code",
+    "possibly-undefined",
+    "redundant-self",
+]
 mypy_path = ["python"]
 exclude = ["^tools/benchmarks/external/"]
 files = [

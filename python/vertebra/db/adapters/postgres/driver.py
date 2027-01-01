@@ -97,6 +97,7 @@ _FETCH_DICTS = attrgetter("fetch_dicts")
 _FETCH_VALUE = attrgetter("fetch_value")
 _EXECUTE_DML = attrgetter("execute_dml")
 _U32_MAX = 0xFFFF_FFFF
+_UNSET: object = object()
 
 
 class _PGSessionState[ClientT](msgspec.Struct, frozen=True):
@@ -146,7 +147,11 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
     _pool: PoolT | None
     _pool_token: str | None
     _pool_validated: bool
-    _state_var: ContextVar[_PGSessionState[ClientT] | None]
+    _self_ref: weakref.ref[Any]
+    _state_var: ClassVar[ContextVar[dict[weakref.ref[Any], _PGSessionState[Any]] | None]] = ContextVar(
+        "_pg_session_state",
+        default=None,
+    )
 
     def __init__(
         self,
@@ -176,7 +181,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         object.__setattr__(self, "_active_clients", {})
         object.__setattr__(self, "_pinned_tx_clients", {})
         object.__setattr__(self, "_pinned_tenant_clients", {})
-        object.__setattr__(self, "_state_var", ContextVar(f"_pg_session_state_{id(self)}", default=None))
+        object.__setattr__(self, "_self_ref", weakref.ref(self))
 
     @property
     def pool(self) -> PoolT | None:
@@ -231,93 +236,130 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     @property
     def _in_transaction(self) -> bool:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.in_transaction if state is not None else False
 
     @_in_transaction.setter
     def _in_transaction(self, value: bool) -> None:
-        if not value and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if not value and prev is None:
             return
-        self._update_session_state(in_transaction=value)
+        self._update_session_state(prev, in_transaction=value)
 
     @property
     def _tx_conn(self) -> ClientT | None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.tx_conn if state is not None else None
 
     @_tx_conn.setter
     def _tx_conn(self, value: ClientT | None) -> None:
-        if value is None and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if value is None and prev is None:
             return
-        self._update_session_state(tx_conn=value)
+        self._update_session_state(prev, tx_conn=value)
 
     @property
     def _tx_owns_conn(self) -> bool:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.tx_owns_conn if state is not None else False
 
     @_tx_owns_conn.setter
     def _tx_owns_conn(self, value: bool) -> None:
-        if not value and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if not value and prev is None:
             return
-        self._update_session_state(tx_owns_conn=value)
+        self._update_session_state(prev, tx_owns_conn=value)
 
     @property
     def _tenant_conn(self) -> ClientT | None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.tenant_conn if state is not None else None
 
     @_tenant_conn.setter
     def _tenant_conn(self, value: ClientT | None) -> None:
-        if value is None and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if value is None and prev is None:
             return
-        self._update_session_state(tenant_conn=value)
+        self._update_session_state(prev, tenant_conn=value)
 
     @property
     def _active_client(self) -> ClientT | None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.active_client if state is not None else None
 
     @_active_client.setter
     def _active_client(self, value: ClientT | None) -> None:
-        if value is None and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if value is None and prev is None:
             return
-        self._update_session_state(active_client=value)
+        self._update_session_state(prev, active_client=value)
 
     @property
     def _savepoint_tokens(self) -> list[int]:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return list(state.savepoint_tokens) if state is not None else []
 
     @_savepoint_tokens.setter
     def _savepoint_tokens(self, value: Sequence[int]) -> None:
         tokens = tuple(value)
-        if not tokens and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if not tokens and prev is None:
             return
-        self._update_session_state(savepoint_tokens=tokens)
+        self._update_session_state(prev, savepoint_tokens=tokens)
 
     @property
     def _next_savepoint_token(self) -> int:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return state.next_savepoint_token if state is not None else 0
 
     @_next_savepoint_token.setter
     def _next_savepoint_token(self, value: int) -> None:
-        if value == 0 and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if value == 0 and prev is None:
             return
-        self._update_session_state(next_savepoint_token=value)
+        self._update_session_state(prev, next_savepoint_token=value)
 
     @property
     def _session_context(self) -> dict[str, str]:
-        state = self._state_var.get()
+        state = self._get_session_state()
         return dict(state.session_context) if state is not None else {}
 
     @_session_context.setter
     def _session_context(self, value: Mapping[str, str]) -> None:
         items = tuple(value.items())
-        if not items and self._state_var.get() is None:
+        prev = self._get_session_state()
+        if not items and prev is None:
             return
-        self._update_session_state(session_context=items)
+        self._update_session_state(prev, session_context=items)
+
+    def _get_session_state(self) -> _PGSessionState[ClientT] | None:
+        """Return this driver's session snapshot for the active context, or ``None`` when idle."""
+        mapping = self._state_var.get()
+        if not mapping:
+            return None
+        return mapping.get(self._self_ref)
+
+    def _write_session_state_value(self, stored: _PGSessionState[ClientT] | None) -> None:
+        """Update the shared weakref-keyed ContextVar copy-on-write, pruning dead entries."""
+        ref = self._self_ref
+        mapping = self._state_var.get()
+        if stored is None:
+            if mapping is None:
+                return
+            if ref not in mapping:
+                alive = {k: v for k, v in mapping.items() if k() is not None}
+                if len(alive) != len(mapping):
+                    self._state_var.set(alive or None)
+                return
+            updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+            self._state_var.set(updated or None)
+            return
+        if mapping is None:
+            self._state_var.set({ref: stored})
+            return
+        updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+        updated[ref] = stored
+        self._state_var.set(updated)
 
     def _set_session_state(
         self,
@@ -340,7 +382,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
             and prev_tx_owns == next_tx_owns
             and prev_tenant is next_tenant
         ):
-            self._state_var.set(stored)
+            self._write_session_state_value(stored)
             return False, False
         tx_was_tracked = False
         tenant_was_tracked = False
@@ -373,20 +415,20 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
                     tenant_was_tracked = self._pinned_tenant_clients.pop(id(prev_tenant), None) is not None
                 if next_tenant is not None:
                     self._pinned_tenant_clients[id(next_tenant)] = next_tenant
-        self._state_var.set(stored)
+        self._write_session_state_value(stored)
         return tx_was_tracked, tenant_was_tracked
 
-    def _update_session_state(self, **changes: Any) -> _PGSessionState[ClientT] | None:
+    def _update_session_state(self, prev: Any = _UNSET, **changes: Any) -> _PGSessionState[ClientT] | None:
         """Replace fields on the current context's immutable session snapshot."""
-        prev = self._state_var.get()
-        base: _PGSessionState[ClientT] = prev if prev is not None else _PGSessionState()
+        resolved_prev: _PGSessionState[ClientT] | None = self._get_session_state() if prev is _UNSET else prev
+        base: _PGSessionState[ClientT] = resolved_prev if resolved_prev is not None else _PGSessionState()
         updated = msgspec.structs.replace(base, **changes)
-        self._set_session_state(prev, updated)
+        self._set_session_state(resolved_prev, updated)
         return None if updated.is_idle else updated
 
     def _detach_tx_state(self) -> tuple[ClientT | None, bool, bool]:
         """Clear transaction fields in the current context and return ``(client, owns_conn, was_tracked)``."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None:
             return None, False, False
         updated = msgspec.structs.replace(
@@ -406,7 +448,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         clear_context: bool = False,
     ) -> tuple[ClientT | None, bool, ClientT | None, bool]:
         """Clear pinned transaction and tenant connections in the current context."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None:
             return None, False, None, False
         updated = msgspec.structs.replace(
@@ -423,34 +465,36 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
         return state.tx_conn, tx_tracked, state.tenant_conn, tenant_tracked
 
     def _append_savepoint_token(self, token: int) -> None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         existing = state.savepoint_tokens if state is not None else ()
-        self._update_session_state(savepoint_tokens=(*existing, token))
+        self._update_session_state(state, savepoint_tokens=(*existing, token))
 
     def _remove_savepoint_token(self, token: int) -> None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None or token not in state.savepoint_tokens:
             return
         idx = state.savepoint_tokens.index(token)
-        self._update_session_state(savepoint_tokens=state.savepoint_tokens[:idx] + state.savepoint_tokens[idx + 1 :])
+        self._update_session_state(
+            state, savepoint_tokens=state.savepoint_tokens[:idx] + state.savepoint_tokens[idx + 1 :]
+        )
 
     def _set_session_context_entry(self, key: str, value: str) -> None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         existing = state.session_context if state is not None else ()
         updated = (*((k, v) for k, v in existing if k != key), (key, value))
-        self._update_session_state(session_context=updated)
+        self._update_session_state(state, session_context=updated)
 
     def _pop_session_context_entry(self, key: str) -> None:
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None or not state.session_context:
             return
         updated = tuple((k, v) for k, v in state.session_context if k != key)
         if len(updated) != len(state.session_context):
-            self._update_session_state(session_context=updated)
+            self._update_session_state(state, session_context=updated)
 
     def _cancel_targets(self) -> tuple[ClientT, ...]:
         """Return the calling context's active client, or all tracked clients when called from another context."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is not None:
             local = state.active_client or state.tx_conn or state.tenant_conn
             if local is not None:
@@ -482,7 +526,7 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     def _native_cursor_if_available(self) -> Any | None:
         """Return a native cursor from an already-bound session or pool without opening network connections."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         target: Any = (state.tx_conn or state.tenant_conn) if state is not None else None
         if target is None:
             target = self._pool
@@ -498,9 +542,9 @@ class _PostgresDriverBase[PoolT, ClientT](CommonDriverMixin[PostgreSQLConfig]):
 
     def _next_token(self) -> int:
         """Return the next monotonic numeric savepoint identifier."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         next_token = (state.next_savepoint_token if state is not None else 0) + 1
-        self._update_session_state(next_savepoint_token=next_token)
+        self._update_session_state(state, next_savepoint_token=next_token)
         return next_token
 
     def _require_savepoint_client(self, token: int | None) -> tuple[ClientT, int]:
@@ -616,6 +660,7 @@ class SyncPostgreSQLDriver(
     """Synchronous PostgreSQL driver directly wrapping ``SyncPostgresPool`` and ``SyncPostgresClient``."""
 
     __slots__ = (
+        "__weakref__",
         "_active_clients",
         "_client_factory",
         "_clients_lock",
@@ -629,7 +674,7 @@ class SyncPostgreSQLDriver(
         "_pool",
         "_pool_token",
         "_pool_validated",
-        "_state_var",
+        "_self_ref",
     )
 
     def connect(self) -> "SyncPostgreSQLDriver":
@@ -756,7 +801,7 @@ class SyncPostgreSQLDriver(
 
     def exit_tenant_scope(self, config: TenantScopeConfig = PostgreSQLCore.DEFAULT_TENANT_SCOPE) -> None:
         """Reset the tenant session setting, evicting the physical session on reset failure."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None:
             return
         sql, params = PostgreSQLCore.build_session_guc_sql(
@@ -780,7 +825,7 @@ class SyncPostgreSQLDriver(
         except BaseException:
             self.evict_connection()
             raise
-        current = self._state_var.get()
+        current = self._get_session_state()
         if current is not None and not current.session_context and current.tenant_conn is tenant_conn:
             _, tenant_tracked = self._set_session_state(current, msgspec.structs.replace(current, tenant_conn=None))
             if tenant_tracked:
@@ -811,7 +856,7 @@ class SyncPostgreSQLDriver(
                 _logger.debug("Sync PostgreSQL close rollback failed", exc_info=True)
                 tx_error = exc
         self._evict_pinned_connections(clear_context=True)
-        self._set_session_state(self._state_var.get(), None)
+        self._set_session_state(self._get_session_state(), None)
         other_tx, other_tenant = self._drain_pinned_clients()
         released_ids: set[int] = set()
         for client, owns_conn in other_tx:
@@ -1130,30 +1175,14 @@ class SyncPostgreSQLDriver(
                         parameter_oids=parameter_oids,
                     )
             return 0
-        client: SyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
+        with self._session_client() as client:
+            cursor: SyncPostgresCursor = client.cursor()
             try:
-                cursor: SyncPostgresCursor = client.cursor()
-                try:
-                    cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
-                    rowcount = max(cursor.rowcount, 0)
-                finally:
-                    cursor.close()
+                cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                rowcount = max(cursor.rowcount, 0)
             finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    self._release_pooled_client(client, evict=True)
-            raise
-        else:
-            if owns_client:
-                self._release_pooled_client(client, evict=False)
-            return rowcount
+                cursor.close()
+        return rowcount
 
     def pipeline(self) -> SyncPostgresPipeline:
         """Open a synchronous pipeline bound to the active transaction or a single pooled lease."""
@@ -1185,32 +1214,16 @@ class SyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         compiled_sql, compiled_params = PostgreSQLCore.prepare_query(sql, parameters)
         annotated_sql = self._annotate_sql(compiled_sql, **kwargs)
-        client: SyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
-            try:
-                result: PostgresArrowResult = client.select_to_arrow(
-                    annotated_sql,
-                    compiled_params or None,
-                    parameter_oids=parameter_oids,
-                    timeout=timeout,
-                    threshold_rows=threshold_rows,
-                    max_result_bytes=max_result_bytes,
-                )
-            finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    self._release_pooled_client(client, evict=True)
-            raise
-        else:
-            if owns_client:
-                self._release_pooled_client(client, evict=False)
-            return PostgreSQLCore.arrow_result_to_cursor(result)
+        with self._session_client() as client:
+            result: PostgresArrowResult = client.select_to_arrow(
+                annotated_sql,
+                compiled_params or None,
+                parameter_oids=parameter_oids,
+                timeout=timeout,
+                threshold_rows=threshold_rows,
+                max_result_bytes=max_result_bytes,
+            )
+        return PostgreSQLCore.arrow_result_to_cursor(result)
 
     def stream_arrow_batches(
         self,
@@ -1228,36 +1241,27 @@ class SyncPostgreSQLDriver(
         self._ensure_open()
 
         def _iterate() -> Generator[ArrowCursor, None, None]:
-            client: SyncPostgresClient | None = None
-            owns_client = False
-            stream: SyncPostgresArrowStream | None = None
-            completed = False
-            try:
-                client, owns_client = self._acquire_session_client()
-                stream = client.stream_arrow_batches(
+            with self._session_client(swap_active=False) as client:
+                stream: SyncPostgresArrowStream = client.stream_arrow_batches(
                     annotated_sql,
                     compiled_params or None,
                     parameter_oids=parameter_oids,
                     batch_size=batch_size,
                     columns=columns,
                 )
-                for native_cursor in stream:
-                    cursor_cols: Sequence[str] = columns if columns is not None else tuple(native_cursor.columns)
-                    yield ArrowCursor(
-                        native_cursor,
-                        columns=cursor_cols,
-                        used_shm=True,
-                        shm_cursor=native_cursor,
-                        row_count=native_cursor.row_count,
-                    )
-                completed = True
-            finally:
-                if stream is not None:
+                try:
+                    for native_cursor in stream:
+                        cursor_cols: Sequence[str] = columns if columns is not None else tuple(native_cursor.columns)
+                        yield ArrowCursor(
+                            native_cursor,
+                            columns=cursor_cols,
+                            used_shm=True,
+                            shm_cursor=native_cursor,
+                            row_count=native_cursor.row_count,
+                        )
+                finally:
                     with contextlib.suppress(Exception):
                         stream.close()
-                if owns_client and client is not None:
-                    with contextlib.suppress(Exception):
-                        self._release_pooled_client(client, evict=not completed)
 
         return _iterate()
 
@@ -1276,52 +1280,29 @@ class SyncPostgreSQLDriver(
         source = PostgreSQLCore.coerce_arrow_source(data, columns)
         if source is None:
             return 0
-        client: SyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
-            try:
-                inserted = load_arrow_sync(
-                    client,
-                    table_name,
-                    source,
-                    columns=columns,
-                    schema_name=schema_name,
-                )
-            finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    self._release_pooled_client(client, evict=True)
-            raise
-        else:
-            if owns_client:
-                self._release_pooled_client(client, evict=False)
-            return inserted
+        with self._session_client() as client:
+            return load_arrow_sync(
+                client,
+                table_name,
+                source,
+                columns=columns,
+                schema_name=schema_name,
+            )
 
     @contextmanager
     def copy_to(self, sql: str) -> "Generator[SyncPostgresCopyOut]":
         """Open a synchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
-        client, owns_client = self._acquire_session_client()
-        stream: SyncPostgresCopyOut | None = None
-        failed = False
-        try:
-            stream = client.copy_to(sql)
-            with stream as entered_stream:
-                yield entered_stream
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.close()
-            if owns_client:
-                self._release_pooled_client(client, evict=failed)
+        with self._session_client(swap_active=False) as client:
+            stream: SyncPostgresCopyOut | None = None
+            try:
+                stream = client.copy_to(sql)
+                with stream as entered_stream:
+                    yield entered_stream
+            finally:
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        stream.close()
 
     def copy_from(
         self,
@@ -1333,23 +1314,18 @@ class SyncPostgreSQLDriver(
     ) -> int:
         """Stream normalized binary rows into PostgreSQL ``COPY ... FROM STDIN`` cleanly."""
         self._ensure_open()
-        client, owns_client = self._acquire_session_client()
-        copy_in: SyncPostgresCopyIn | None = None
-        failed = False
-        try:
-            copy_in = client.copy_from(sql)
-            for chunk in PostgreSQLCore.chunk_iterable(rows, batch_size):
-                copy_in.write(chunk, column_oids)
-            return int(copy_in.finish())
-        except BaseException:
-            failed = True
-            if copy_in is not None:
-                with contextlib.suppress(Exception):
-                    copy_in.close()
-            raise
-        finally:
-            if owns_client:
-                self._release_pooled_client(client, evict=failed)
+        with self._session_client(swap_active=False) as client:
+            copy_in: SyncPostgresCopyIn | None = None
+            try:
+                copy_in = client.copy_from(sql)
+                for chunk in PostgreSQLCore.chunk_iterable(rows, batch_size):
+                    copy_in.write(chunk, column_oids)
+                return int(copy_in.finish())
+            except BaseException:
+                if copy_in is not None:
+                    with contextlib.suppress(Exception):
+                        copy_in.close()
+                raise
 
     def listen_notifications(
         self,
@@ -1444,6 +1420,10 @@ class SyncPostgreSQLDriver(
                 raise
         return client
 
+    def _session_client(self, *, swap_active: bool = True) -> "_SyncSessionClientScope":
+        """Return a context manager leasing a session client and optionally swapping ``_active_client``."""
+        return _SyncSessionClientScope(self, swap_active=swap_active)
+
     def _acquire_session_client(self) -> "tuple[SyncPostgresClient, bool]":
         """Return ``(client, owns_lease)`` pinning active transaction or tenant sessions."""
         self._ensure_open()
@@ -1504,7 +1484,7 @@ class SyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
-        state = self._state_var.get()
+        state = self._get_session_state()
         target: Any = (state.tx_conn or state.tenant_conn) if state is not None and not self._closed else None
         if target is None:
             target = self._fast_pool
@@ -1534,27 +1514,8 @@ class SyncPostgreSQLDriver(
         """Run one statement on a custom client, or on the pool with optional broker lease and IAM token refresh."""
         self._ensure_open()
         if self._client_factory is not None:
-            client: SyncPostgresClient | None = None
-            owns_client = False
-            failed = False
-            try:
-                client, owns_client = self._acquire_session_client()
-                prev_active = self._active_client
-                self._active_client = client
-                try:
-                    return pick(client)(sql, params, **options)
-                finally:
-                    self._active_client = prev_active
-            except BaseException:
-                failed = True
-                raise
-            finally:
-                if owns_client and client is not None:
-                    if failed:
-                        with contextlib.suppress(Exception):
-                            self._release_pooled_client(client, evict=True)
-                    else:
-                        self._release_pooled_client(client, evict=False)
+            with self._session_client() as client:
+                return pick(client)(sql, params, **options)
         lease = self._acquire_broker_lease() if self._lease_at_checkout else None
         try:
             pool = (
@@ -1641,6 +1602,59 @@ class SyncPostgreSQLDriver(
         await asyncio.to_thread(self.execute, "SELECT pg_notify($1, $2)", (channel, payload))
 
 
+class _SyncSessionClientScope:
+    """Context manager acquiring a synchronous session client and optionally swapping ``_active_client``."""
+
+    __slots__ = ("_client", "_driver", "_owns_client", "_prev_active", "_swap_active")
+
+    def __init__(self, driver: "SyncPostgreSQLDriver", *, swap_active: bool = True) -> None:
+        self._driver = driver
+        self._swap_active = swap_active
+        self._client: SyncPostgresClient | None = None
+        self._owns_client = False
+        self._prev_active: SyncPostgresClient | None = None
+
+    def __enter__(self) -> "SyncPostgresClient":
+        client, owns_client = self._driver._acquire_session_client()
+        if self._swap_active:
+            prev_active = self._driver._active_client
+            try:
+                self._driver._active_client = client
+            except BaseException:
+                if owns_client:
+                    try:
+                        self._driver._release_pooled_client(client, evict=True)
+                    except Exception:
+                        _logger.debug("Sync PostgreSQL client eviction failed", exc_info=True)
+                raise
+            self._prev_active = prev_active
+        self._client = client
+        self._owns_client = owns_client
+        return client
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: "TracebackType | None",
+    ) -> None:
+        client = self._client
+        owns_client = self._owns_client
+        self._client = None
+        try:
+            if self._swap_active:
+                self._driver._active_client = self._prev_active
+        finally:
+            if owns_client and client is not None:
+                if exc_type is not None:
+                    try:
+                        self._driver._release_pooled_client(client, evict=True)
+                    except Exception:
+                        _logger.debug("Sync PostgreSQL client eviction failed", exc_info=True)
+                else:
+                    self._driver._release_pooled_client(client, evict=False)
+
+
 class _SyncPipelineLease:
     """Lazy pooled client adapter binding ``SyncPostgresPipeline`` to one released lease."""
 
@@ -1705,6 +1719,7 @@ class AsyncPostgreSQLDriver(
     """Asynchronous PostgreSQL driver directly wrapping ``AsyncPostgresPool`` and ``AsyncPostgresClient``."""
 
     __slots__ = (
+        "__weakref__",
         "_active_clients",
         "_client_factory",
         "_clients_lock",
@@ -1718,7 +1733,7 @@ class AsyncPostgreSQLDriver(
         "_pool",
         "_pool_token",
         "_pool_validated",
-        "_state_var",
+        "_self_ref",
     )
 
     async def connect(self) -> "AsyncPostgreSQLDriver":
@@ -1853,7 +1868,7 @@ class AsyncPostgreSQLDriver(
 
     async def exit_tenant_scope(self, config: TenantScopeConfig = PostgreSQLCore.DEFAULT_TENANT_SCOPE) -> None:
         """Reset the tenant session setting asynchronously, evicting tainted connections on error."""
-        state = self._state_var.get()
+        state = self._get_session_state()
         if state is None:
             return
         sql, params = PostgreSQLCore.build_session_guc_sql(
@@ -1877,7 +1892,7 @@ class AsyncPostgreSQLDriver(
         except BaseException:
             await shield_cleanup(self.evict_connection())
             raise
-        current = self._state_var.get()
+        current = self._get_session_state()
         if current is not None and not current.session_context and current.tenant_conn is tenant_conn:
             _, tenant_tracked = self._set_session_state(current, msgspec.structs.replace(current, tenant_conn=None))
             if tenant_tracked:
@@ -1911,7 +1926,7 @@ class AsyncPostgreSQLDriver(
                     _logger.debug("Async PostgreSQL close rollback failed", exc_info=True)
                     tx_error = exc
             await self._evict_pinned_connections(clear_context=True)
-            self._set_session_state(self._state_var.get(), None)
+            self._set_session_state(self._get_session_state(), None)
             other_tx, other_tenant = self._drain_pinned_clients()
             released_ids: set[int] = set()
             for client, owns_conn in other_tx:
@@ -2225,30 +2240,14 @@ class AsyncPostgreSQLDriver(
                         parameter_oids=parameter_oids,
                     )
             return 0
-        client: AsyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = await self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
+        async with self._session_client() as client:
+            cursor: AsyncPostgresCursor = client.cursor()
             try:
-                cursor: AsyncPostgresCursor = client.cursor()
-                try:
-                    await cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
-                    rowcount = max(cursor.rowcount, 0)
-                finally:
-                    await shield_cleanup(cursor.close())
+                await cursor.executemany(annotated_sql, parameter_sets, **exec_kwargs)
+                rowcount = max(cursor.rowcount, 0)
             finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    await shield_cleanup(self._release_pooled_client(client, evict=True))
-            raise
-        else:
-            if owns_client:
-                await shield_cleanup(self._release_pooled_client(client, evict=False))
-            return rowcount
+                await shield_cleanup(cursor.close())
+        return rowcount
 
     def pipeline(self) -> AsyncPostgresPipeline:
         """Open an asynchronous pipeline bound to the active transaction or a single pooled lease."""
@@ -2280,32 +2279,16 @@ class AsyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         compiled_sql, compiled_params = PostgreSQLCore.prepare_query(sql, parameters)
         annotated_sql = self._annotate_sql(compiled_sql, **kwargs)
-        client: AsyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = await self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
-            try:
-                result: PostgresArrowResult = await client.select_to_arrow(
-                    annotated_sql,
-                    compiled_params or None,
-                    parameter_oids=parameter_oids,
-                    timeout=timeout,
-                    threshold_rows=threshold_rows,
-                    max_result_bytes=max_result_bytes,
-                )
-            finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    await shield_cleanup(self._release_pooled_client(client, evict=True))
-            raise
-        else:
-            if owns_client:
-                await shield_cleanup(self._release_pooled_client(client, evict=False))
-            return PostgreSQLCore.arrow_result_to_cursor(result)
+        async with self._session_client() as client:
+            result: PostgresArrowResult = await client.select_to_arrow(
+                annotated_sql,
+                compiled_params or None,
+                parameter_oids=parameter_oids,
+                timeout=timeout,
+                threshold_rows=threshold_rows,
+                max_result_bytes=max_result_bytes,
+            )
+        return PostgreSQLCore.arrow_result_to_cursor(result)
 
     def stream_arrow_batches(
         self,
@@ -2323,40 +2306,31 @@ class AsyncPostgreSQLDriver(
         self._ensure_open()
 
         async def _aiterate() -> AsyncGenerator[ArrowCursor, None]:
-            client: AsyncPostgresClient | None = None
-            owns_client = False
-            stream: AsyncPostgresArrowStream | None = None
-            completed = False
-            try:
-                client, owns_client = await self._acquire_session_client()
-                stream = client.stream_arrow_batches(
+            async with self._session_client(swap_active=False) as client:
+                stream: AsyncPostgresArrowStream = client.stream_arrow_batches(
                     annotated_sql,
                     compiled_params or None,
                     parameter_oids=parameter_oids,
                     batch_size=batch_size,
                     columns=columns,
                 )
-                async for native_cursor in stream:
-                    cursor_cols: Sequence[str] = columns if columns is not None else tuple(native_cursor.columns)
-                    yield ArrowCursor(
-                        native_cursor,
-                        columns=cursor_cols,
-                        used_shm=True,
-                        shm_cursor=native_cursor,
-                        row_count=native_cursor.row_count,
-                    )
-                completed = True
-            finally:
+                try:
+                    async for native_cursor in stream:
+                        cursor_cols: Sequence[str] = columns if columns is not None else tuple(native_cursor.columns)
+                        yield ArrowCursor(
+                            native_cursor,
+                            columns=cursor_cols,
+                            used_shm=True,
+                            shm_cursor=native_cursor,
+                            row_count=native_cursor.row_count,
+                        )
+                finally:
 
-                async def _cleanup() -> None:
-                    if stream is not None:
+                    async def _close_stream() -> None:
                         with contextlib.suppress(Exception):
                             await stream.aclose()
-                    if owns_client and client is not None:
-                        with contextlib.suppress(Exception):
-                            await self._release_pooled_client(client, evict=not completed)
 
-                await shield_cleanup(_cleanup())
+                    await shield_cleanup(_close_stream())
 
         return _aiterate()
 
@@ -2375,57 +2349,33 @@ class AsyncPostgreSQLDriver(
         source = PostgreSQLCore.coerce_arrow_source(data, columns)
         if source is None:
             return 0
-        client: AsyncPostgresClient | None = None
-        owns_client = False
-        try:
-            client, owns_client = await self._acquire_session_client()
-            prev_active = self._active_client
-            self._active_client = client
-            try:
-                inserted = await load_arrow_async(
-                    client,
-                    table_name,
-                    source,
-                    columns=columns,
-                    schema_name=schema_name,
-                )
-            finally:
-                self._active_client = prev_active
-        except BaseException:
-            if owns_client and client is not None:
-                with contextlib.suppress(Exception):
-                    await shield_cleanup(self._release_pooled_client(client, evict=True))
-            raise
-        else:
-            if owns_client:
-                await shield_cleanup(self._release_pooled_client(client, evict=False))
-            return inserted
+        async with self._session_client() as client:
+            return await load_arrow_async(
+                client,
+                table_name,
+                source,
+                columns=columns,
+                schema_name=schema_name,
+            )
 
     @asynccontextmanager
     async def copy_to(self, sql: str) -> "AsyncGenerator[AsyncPostgresCopyOut]":
         """Open an asynchronous binary ``COPY ... TO STDOUT`` row stream over a pinned lease."""
         self._ensure_open()
-        client, owns_client = await self._acquire_session_client()
-        stream: AsyncPostgresCopyOut | None = None
-        failed = False
-        try:
-            stream = await client.copy_to(sql)
-            async with stream as entered_stream:
-                yield entered_stream
-        except BaseException:
-            failed = True
-            raise
-        finally:
-
-            async def _cleanup() -> None:
+        async with self._session_client(swap_active=False) as client:
+            stream: AsyncPostgresCopyOut | None = None
+            try:
+                stream = await client.copy_to(sql)
+                async with stream as entered_stream:
+                    yield entered_stream
+            finally:
                 if stream is not None:
-                    with contextlib.suppress(Exception):
-                        await stream.aclose()
-                if owns_client:
-                    with contextlib.suppress(Exception):
-                        await self._release_pooled_client(client, evict=failed)
 
-            await shield_cleanup(_cleanup())
+                    async def _close_stream() -> None:
+                        with contextlib.suppress(Exception):
+                            await stream.aclose()
+
+                    await shield_cleanup(_close_stream())
 
     async def copy_from(
         self,
@@ -2437,35 +2387,29 @@ class AsyncPostgreSQLDriver(
     ) -> int:
         """Stream normalized binary rows into PostgreSQL ``COPY ... FROM STDIN`` asynchronously."""
         self._ensure_open()
-        client, owns_client = await self._acquire_session_client()
-        copy_in: AsyncPostgresCopyIn | None = None
-        failed = False
         chunk_limit = max(1, int(batch_size))
-        try:
-            copy_in = await client.copy_from(sql)
-            if isinstance(rows, AsyncIterable):
-                buf: list[Sequence[PostgresValue]] = []
-                async for item in rows:
-                    buf.append(item)
-                    if len(buf) >= chunk_limit:
+        async with self._session_client(swap_active=False) as client:
+            copy_in: AsyncPostgresCopyIn | None = None
+            try:
+                copy_in = await client.copy_from(sql)
+                if isinstance(rows, AsyncIterable):
+                    buf: list[Sequence[PostgresValue]] = []
+                    async for item in rows:
+                        buf.append(item)
+                        if len(buf) >= chunk_limit:
+                            await copy_in.write(buf, column_oids)
+                            buf = []
+                    if buf:
                         await copy_in.write(buf, column_oids)
-                        buf = []
-                if buf:
-                    await copy_in.write(buf, column_oids)
-            else:
-                for chunk in PostgreSQLCore.chunk_iterable(rows, chunk_limit):
-                    await copy_in.write(chunk, column_oids)
-            return int(await copy_in.finish())
-        except BaseException:
-            failed = True
-            if copy_in is not None:
-                with contextlib.suppress(Exception):
-                    await shield_cleanup(copy_in.aclose())
-            raise
-        finally:
-            if owns_client:
-                with contextlib.suppress(Exception):
-                    await shield_cleanup(self._release_pooled_client(client, evict=failed))
+                else:
+                    for chunk in PostgreSQLCore.chunk_iterable(rows, chunk_limit):
+                        await copy_in.write(chunk, column_oids)
+                return int(await copy_in.finish())
+            except BaseException:
+                if copy_in is not None:
+                    with contextlib.suppress(Exception):
+                        await shield_cleanup(copy_in.aclose())
+                raise
 
     def listen_notifications(
         self,
@@ -2580,6 +2524,10 @@ class AsyncPostgreSQLDriver(
                 raise
         return client
 
+    def _session_client(self, *, swap_active: bool = True) -> "_AsyncSessionClientScope":
+        """Return an async context manager leasing a session client and optionally swapping ``_active_client``."""
+        return _AsyncSessionClientScope(self, swap_active=swap_active)
+
     async def _acquire_session_client(self) -> "tuple[AsyncPostgresClient, bool]":
         """Return ``(client, owns_lease)`` pinning active transaction or tenant sessions."""
         self._ensure_open()
@@ -2627,7 +2575,7 @@ class AsyncPostgreSQLDriver(
         parameter_oids = kwargs.pop("parameter_oids", None)
         annotated_sql = self._annotate_sql(sql, **kwargs)
         params: Sequence[Any] | Mapping[str, Any] = parameters or ()
-        state = self._state_var.get()
+        state = self._get_session_state()
         target: Any = (state.tx_conn or state.tenant_conn) if state is not None and not self._closed else None
         if target is None:
             target = self._fast_pool
@@ -2657,27 +2605,8 @@ class AsyncPostgreSQLDriver(
         """Run one statement on a custom client, or on the pool with optional broker lease and IAM token refresh."""
         self._ensure_open()
         if self._client_factory is not None:
-            client: AsyncPostgresClient | None = None
-            owns_client = False
-            failed = False
-            try:
-                client, owns_client = await self._acquire_session_client()
-                prev_active = self._active_client
-                self._active_client = client
-                try:
-                    return await pick(client)(sql, params, **options)
-                finally:
-                    self._active_client = prev_active
-            except BaseException:
-                failed = True
-                raise
-            finally:
-                if owns_client and client is not None:
-                    if failed:
-                        with contextlib.suppress(Exception):
-                            await shield_cleanup(self._release_pooled_client(client, evict=True))
-                    else:
-                        await shield_cleanup(self._release_pooled_client(client, evict=False))
+            async with self._session_client() as client:
+                return await pick(client)(sql, params, **options)
         lease = await self._acquire_broker_lease_async() if self._lease_at_checkout else None
         try:
             pool = (
@@ -2706,6 +2635,59 @@ class AsyncPostgreSQLDriver(
     async def _publish_notification(self, channel: str, payload: str) -> None:
         """Asynchronously publish a parameterized PostgreSQL ``pg_notify`` message natively."""
         await self.execute("SELECT pg_notify($1, $2)", (channel, payload))
+
+
+class _AsyncSessionClientScope:
+    """Async context manager acquiring a session client and optionally swapping ``_active_client``."""
+
+    __slots__ = ("_client", "_driver", "_owns_client", "_prev_active", "_swap_active")
+
+    def __init__(self, driver: "AsyncPostgreSQLDriver", *, swap_active: bool = True) -> None:
+        self._driver = driver
+        self._swap_active = swap_active
+        self._client: AsyncPostgresClient | None = None
+        self._owns_client = False
+        self._prev_active: AsyncPostgresClient | None = None
+
+    async def __aenter__(self) -> "AsyncPostgresClient":
+        client, owns_client = await self._driver._acquire_session_client()
+        if self._swap_active:
+            prev_active = self._driver._active_client
+            try:
+                self._driver._active_client = client
+            except BaseException:
+                if owns_client:
+                    try:
+                        await shield_cleanup(self._driver._release_pooled_client(client, evict=True))
+                    except Exception:
+                        _logger.debug("Async PostgreSQL client eviction failed", exc_info=True)
+                raise
+            self._prev_active = prev_active
+        self._client = client
+        self._owns_client = owns_client
+        return client
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: "TracebackType | None",
+    ) -> None:
+        client = self._client
+        owns_client = self._owns_client
+        self._client = None
+        try:
+            if self._swap_active:
+                self._driver._active_client = self._prev_active
+        finally:
+            if owns_client and client is not None:
+                if exc_type is not None:
+                    try:
+                        await shield_cleanup(self._driver._release_pooled_client(client, evict=True))
+                    except Exception:
+                        _logger.debug("Async PostgreSQL client eviction failed", exc_info=True)
+                else:
+                    await shield_cleanup(self._driver._release_pooled_client(client, evict=False))
 
 
 class _AsyncPipelineLease:

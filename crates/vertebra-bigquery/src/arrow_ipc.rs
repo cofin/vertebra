@@ -11,8 +11,8 @@ use vertebra_db::arrow_ffi::{
     record_batch_logical_memory_size, resolve_column_indices, unpack_dictionary_batch,
 };
 use vertebra_db::arrow_shm::{
-    IpcDataFrameKind, SHM_ARROW_MAGIC, ShmArrowFrameHeader, ShmArrowStreamWriter,
-    parse_ipc_stream_frames,
+    ARROW_IPC_EOS_MARKER, IpcDataFrameKind, SHM_ARROW_MAGIC, ShmArrowFrameHeader,
+    ShmArrowStreamWriter, parse_ipc_stream_frames,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -61,12 +61,31 @@ pub(crate) fn build_arrow_record_batch(req: &ArrowAppendRequest) -> bq_model::Ar
         .set_row_count(req.row_count)
 }
 
+fn align8(len: usize) -> Result<usize, BigQueryError> {
+    len.checked_add(7)
+        .map(|n| n & !7)
+        .ok_or_else(|| BigQueryError::Shm("SHM Arrow frame size overflow".to_string()))
+}
+
 pub(crate) fn write_read_rows_batches_to_shm(
     schema_bytes: &[u8],
     mut results_by_stream: Vec<(usize, Vec<(Bytes, usize)>)>,
 ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
     let shm_name = next_shm_name(BIGQUERY_SHM_PREFIX, BIGQUERY_SHM_SEP);
-    let mut writer = ShmArrowStreamWriter::create(&shm_name, 64 * 1024, schema_bytes)
+    let mut initial_capacity = ShmArrowFrameHeader::SIZE
+        .checked_add(align8(schema_bytes.len())?)
+        .and_then(|n| n.checked_add(ARROW_IPC_EOS_MARKER.len()))
+        .ok_or_else(|| BigQueryError::Shm("SHM Arrow stream capacity overflow".to_string()))?;
+    for (_, batches) in &results_by_stream {
+        for (batch_bytes, _) in batches {
+            initial_capacity = initial_capacity
+                .checked_add(align8(batch_bytes.len())?)
+                .ok_or_else(|| {
+                    BigQueryError::Shm("SHM Arrow stream capacity overflow".to_string())
+                })?;
+        }
+    }
+    let mut writer = ShmArrowStreamWriter::create(&shm_name, initial_capacity, schema_bytes)
         .map_err(BigQueryError::Shm)?;
 
     results_by_stream.sort_by_key(|(idx, _)| *idx);

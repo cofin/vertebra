@@ -833,6 +833,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             except Exception:
                 if secret.required:
                     raise
+                _logger.debug("Optional DuckDB secret %r refresh failed", secret.name, exc_info=True)
                 continue
             if inspect.isawaitable(resolved):
                 close_fn = getattr(resolved, "close", None)
@@ -848,6 +849,7 @@ class SyncDuckDBDriver(_DuckDBDriverBase, SyncDatabaseDriver[DuckDBConfig]):
             except Exception:
                 if secret.required:
                     raise
+                _logger.debug("Optional DuckDB secret %r refresh failed", secret.name, exc_info=True)
             else:
                 self._record_secret_refresh(secret, provider, now_monotonic)
 
@@ -1404,6 +1406,7 @@ class AsyncDuckDBDriver(_DuckDBDriverBase, AsyncDatabaseDriver[DuckDBConfig]):
                 except Exception:
                     if secret.required:
                         raise
+                    _logger.debug("Optional DuckDB secret %r refresh failed", secret.name, exc_info=True)
                 else:
                     self._record_secret_refresh(secret, provider, now_monotonic)
         except BaseException:

@@ -1,7 +1,6 @@
 """Shared RESP3 cluster structs, exception types, CRC16-XMODEM hash slots, redirect parsers, and driver bases."""
 
 import asyncio
-import collections
 import contextlib
 import logging
 import threading
@@ -14,7 +13,7 @@ import msgspec
 from vertebra._vertebra import DatabaseError
 from vertebra.db.cloud import AZURE_REDIS_SCOPE, AzureEntraTokenProvider
 from vertebra.db.driver import CommonDriverMixin, OperationalError
-from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._common import BaseDatabaseConfig, redact_dsn
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.module_loader import import_optional
 
@@ -383,14 +382,7 @@ class BaseRESPConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     @staticmethod
     def _redact_url(url: str) -> str:
         """Return a URL representation with embedded userinfo passwords masked."""
-        if "://" in url:
-            scheme, rest = url.split("://", 1)
-            if "@" in rest:
-                userinfo, tail = rest.split("@", 1)
-                if ":" in userinfo:
-                    user, _ = userinfo.split(":", 1)
-                    return f"{scheme}://{user}:***@{tail}"
-        return url
+        return redact_dsn(url, token="***")
 
     def _handshake_credentials(self, iam_token: str | None) -> tuple[str | None, str | None]:
         parsed = urlparse(self.url)
@@ -614,7 +606,6 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         "_client_token",
         "_invalidation_listeners",
         "_master_address",
-        "_pubsub_queue",
         "_token_provider",
     )
 
@@ -629,7 +620,6 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
     _client_token: str | None
     _invalidation_listeners: "list[Callable[[Sequence[str]], None]]"
     _master_address: tuple[str, int] | None
-    _pubsub_queue: collections.deque[PubSubMessage]
     _token_provider: "DatabaseTokenProvider | None"
 
     def __init__(
@@ -643,7 +633,6 @@ class _RESPDriverBase[ConfigT: BaseRESPConfig, ClientT: _RESPClientShape](Common
         self._validate_url(resolved.url)
         super().__init__(resolved, broker=broker)
         self._invalidation_listeners = []
-        self._pubsub_queue = collections.deque()
         self._active_listener = None
         self._client_token = None
         self._token_provider = resolved.effective_database_token_provider

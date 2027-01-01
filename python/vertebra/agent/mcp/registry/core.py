@@ -7,6 +7,7 @@ import msgspec
 
 from vertebra.agent.core.jsonrpc import CallableShape, callable_shape
 from vertebra.agent.core.schema import SchemaDigestCache, Tool, ToolExposure, ToolSpec, strip_docstring_sections
+from vertebra.agent.mcp.controllers import MCP_DECORATOR_ATTRS
 from vertebra.agent.mcp.extensions import ExtensionBinding
 from vertebra.agent.mcp.models import (
     A2UI_DEFAULT_CATALOG_ID,
@@ -892,8 +893,9 @@ def register_route_handler_into(registry: ToolRegistry, handler: Any, *, opt: di
     if not callable(fn):
         return
     options = dict(opt or getattr(handler, "opt", {}) or {})
+    tool_attr, resource_attr, template_attr, prompt_attr = MCP_DECORATOR_ATTRS
 
-    tool_meta = getattr(fn, "_mcp_tool_meta", None)
+    tool_meta = getattr(fn, tool_attr, None)
     has_opt_tool = "mcp_tool" in options
     opt_tool = options.get("mcp_tool")
     tool_opted_out = has_opt_tool and (
@@ -967,7 +969,7 @@ def register_route_handler_into(registry: ToolRegistry, handler: Any, *, opt: di
             )
         )
 
-    res_meta = getattr(fn, "_mcp_resource", None)
+    res_meta = getattr(fn, resource_attr, None)
     opt_res = options.get("mcp_resource")
     if res_meta is not None:
         registry.register_resource(
@@ -1000,7 +1002,7 @@ def register_route_handler_into(registry: ToolRegistry, handler: Any, *, opt: di
             )
         )
 
-    tmpl_meta = getattr(fn, "_mcp_resource_template", None)
+    tmpl_meta = getattr(fn, template_attr, None)
     opt_tmpl = options.get("mcp_resource_template")
     if tmpl_meta is not None:
         registry.register_resource_template(
@@ -1026,7 +1028,7 @@ def register_route_handler_into(registry: ToolRegistry, handler: Any, *, opt: di
             )
         )
 
-    prompt_meta = getattr(fn, "_mcp_prompt", None)
+    prompt_meta = getattr(fn, prompt_attr, None)
     opt_prompt = options.get("mcp_prompt")
     if prompt_meta is not None:
         registry.register_prompt(

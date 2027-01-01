@@ -522,18 +522,19 @@ class TurnState:
                     state=delta.provider_metadata,
                 )
         event_type = delta.event_type
-        if (event_type == "delta" or event_type == "thought") and delta.text:  # noqa: PLR1714
-            if event_type == "delta":
+        if event_type in {"delta", "thought"} and delta.text:
+            frame_type: Literal["delta", "thought"] = "delta" if event_type == "delta" else "thought"
+            if frame_type == "delta":
                 self.step_text.append(delta.text)
             relay = self.relay
             if relay is not None:
                 frame = AgentStreamFrame(
                     turn_id=self.turn_id,
-                    event_type=event_type,
+                    event_type=frame_type,
                     agent_name=self.active_agent.name,
                     text=delta.text,
                 )
-                if event_type == "delta" and self.buffered_deltas is not None:
+                if frame_type == "delta" and self.buffered_deltas is not None:
                     self.buffered_deltas.append(frame)
                 else:
                     relay.push(frame)

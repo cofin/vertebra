@@ -11,11 +11,15 @@ use pyo3::prelude::*;
 
 pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
 
-fn extract_str_or_bytes(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u8>> {
+fn with_str_or_bytes<R>(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    f: impl FnOnce(&[u8]) -> R,
+) -> PyResult<R> {
     if let Ok(s) = obj.extract::<&str>() {
-        Ok(s.as_bytes().to_vec())
+        Ok(f(s.as_bytes()))
     } else if let Ok(b) = obj.extract::<&[u8]>() {
-        Ok(b.to_vec())
+        Ok(f(b))
     } else {
         Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "{name} must be str or bytes"
@@ -26,15 +30,13 @@ fn extract_str_or_bytes(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<u8>>
 /// Compute CRC16-XMODEM for Redis Cluster keys.
 #[pyfunction]
 pub fn crc16_xmodem(data: Bound<'_, PyAny>) -> PyResult<u16> {
-    let bytes = extract_str_or_bytes(&data, "data")?;
-    Ok(vertebra_resp::crc16_xmodem(&bytes))
+    with_str_or_bytes(&data, "data", vertebra_resp::crc16_xmodem)
 }
 
 /// Compute Redis Cluster hash slot (`0..16383`) supporting `{hash_tag}` extraction.
 #[pyfunction]
 pub fn hash_slot(key: Bound<'_, PyAny>) -> PyResult<u16> {
-    let bytes = extract_str_or_bytes(&key, "key")?;
-    Ok(vertebra_resp::hash_slot(&bytes))
+    with_str_or_bytes(&key, "key", vertebra_resp::hash_slot)
 }
 
 /// Alias for `hash_slot`.

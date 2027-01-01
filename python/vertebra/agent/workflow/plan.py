@@ -608,7 +608,7 @@ class _PlanRun:
                 for step in ready:
                     prepared = await self._prepare(current, step)
                     batch.append(prepared)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("Workflow step preparation raised %s", type(exc).__name__)
                 error = exc
             except BaseException:
@@ -1001,7 +1001,7 @@ class _PlanRun:
             outcome = "uncertain" if ambiguous_on_failure else "failed"
             error = f"dispatch:timeout:{outcome}"
             _LOGGER.debug("Workflow step %s failed with %s", step.id, error)
-        except Exception:  # noqa: BLE001
+        except Exception:
             outcome = "uncertain" if ambiguous_on_failure else "failed"
             error = f"dispatch:tool_failed:{outcome}"
             _LOGGER.debug("Workflow step %s failed with %s", step.id, error)
@@ -1021,7 +1021,7 @@ class _PlanRun:
             group.start_soon(cancel_dispatch)
             try:
                 output = await tool.call(arguments, context=context)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 _LOGGER.debug("Workflow tool invocation failed with %s", type(exc).__name__)
                 failure = exc
             finally:
@@ -1077,7 +1077,7 @@ class _PlanRun:
             await shield_cleanup(_broadcast(), timeout=_LIVE_NOTIFICATION_TIMEOUT)
         except TimeoutError:
             _LOGGER.warning("Workflow progress notification exceeded its timeout")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _LOGGER.warning("Workflow progress notification failed (%s)", type(exc).__name__)
 
 

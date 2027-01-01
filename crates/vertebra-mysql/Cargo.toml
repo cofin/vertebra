@@ -14,22 +14,19 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]
-test-server = []
+test-server = ["dep:rsa", "dep:sha1", "dep:sha2", "dep:getrandom", "tokio/net", "tokio/io-util", "tokio/macros", "tokio/time"]
 
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
-bytes = { workspace = true }
-getrandom = { workspace = true }
+getrandom = { workspace = true, optional = true }
 mysql_async = { version = "=0.37.1", default-features = false, features = ["default-rustls"] }
 pyo3 = { workspace = true }
-rsa = { workspace = true }
-rustls = { workspace = true }
-serde_json = { workspace = true }
-sha1 = { workspace = true }
-sha2 = { workspace = true }
+rsa = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "pyo3", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "dialer", "pyo3", "rustls-provider"] }
@@ -38,10 +35,19 @@ vertebra-db = { path = "../vertebra-db", default-features = false, features = ["
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
+getrandom = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+rsa = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "net", "io-util", "macros", "time"] }
 vertebra-test-support = { path = "../vertebra-test-support", features = ["broker", "loopback"] }
+
+[[test]]
+name = "it"
+required-features = ["test-server"]
 
 [lints]
 workspace = true

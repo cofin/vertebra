@@ -1918,4 +1918,214 @@ describe("LiveState ticket transport", () => {
 
     dispose();
   });
+
+  it("prunes removed keys on whole-object replace and replacement SyncResponse while enforcing replaceWatermark", async () => {
+    const internalMapSize = (
+      client: LiveStateClient<Record<string, unknown>>,
+      prop: "fieldIds" | "fieldIdToKey" | "fieldTimestamps",
+    ): number => {
+      const value: unknown = Reflect.get(client, prop);
+      if (!(value instanceof Map)) {
+        throw new TypeError(`Expected Map for ${prop}`);
+      }
+      return value.size;
+    };
+
+    const errors: unknown[] = [];
+    const client = new LiveStateClient<Record<string, unknown>>(
+      "GameState",
+      { seed: 0 },
+      { onError: (err) => errors.push(err) },
+    );
+
+    for (let i = 1; i <= 25; i++) {
+      const accepted = client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: BigInt(i * 100),
+        value: { [`k${i}`]: i },
+      });
+      expect(accepted).toBe(true);
+    }
+    expect(internalMapSize(client, "fieldIds")).toBe(1);
+    expect(internalMapSize(client, "fieldIdToKey")).toBe(1);
+    expect(internalMapSize(client, "fieldTimestamps")).toBe(1);
+    expect(client.getSnapshot()).toEqual({ k25: 25 });
+
+    // Stale delta for a pruned key is rejected silently via replaceWatermark
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("k1"),
+        timestampNs: 2400n,
+        value: "stale",
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 2400n,
+        value: { old: 1 },
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.BatchPatch,
+        stateId: client.stateId,
+        timestampNs: 2400n,
+        value: { staleBatch: 1 },
+      }),
+    ).toBe(false);
+    expect(errors).toHaveLength(0);
+    expect(internalMapSize(client, "fieldIds")).toBe(1);
+
+    // Newer BatchPatch and FieldDelete tombstone survive until the next full replace
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.BatchPatch,
+        stateId: client.stateId,
+        timestampNs: 2600n,
+        value: { temp: "active" },
+      }),
+    ).toBe(true);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.FieldDelete,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("temp"),
+        timestampNs: 2700n,
+      }),
+    ).toBe(true);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: client.stateId,
+        fieldId: fnv1aFieldId("temp"),
+        timestampNs: 2650n,
+        value: "resurrected",
+      }),
+    ).toBe(false);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 2650n,
+        value: { temp: "resurrected" },
+      }),
+    ).toBe(false);
+    expect(Object.hasOwn(client.getSnapshot(), "temp")).toBe(false);
+
+    // Newer whole-object replace succeeds and prunes the old tombstone
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 2800n,
+        value: { final: true },
+      }),
+    ).toBe(true);
+    expect(internalMapSize(client, "fieldIds")).toBe(1);
+    expect(internalMapSize(client, "fieldIdToKey")).toBe(1);
+    expect(internalMapSize(client, "fieldTimestamps")).toBe(1);
+    expect(client.getSnapshot()).toEqual({ final: true });
+
+    // Empty whole-object replace still rejects older replaces via replaceWatermark
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 2900n,
+        value: {},
+      }),
+    ).toBe(true);
+    expect(internalMapSize(client, "fieldIds")).toBe(0);
+    expect(
+      client.applyServerDelta({
+        opcode: StateOpcode.ObjectReplace,
+        stateId: client.stateId,
+        timestampNs: 2850n,
+        value: { stale: true },
+      }),
+    ).toBe(false);
+
+    // Replacement SyncResponse prunes absent keys while retaining kept fields (including tombstones)
+    const {
+      live,
+      socket,
+      deliver,
+      dispose: closeRoom,
+    } = await openScoreRoom<Record<string, unknown>>({ obsoleteA: 1, obsoleteB: 2, draft: "a" }, undefined, {
+      onError: (err) => errors.push(err),
+    });
+    live.mutate("draft", "b");
+    const removedKey = live.deleteField("ephemeral");
+    deliver(socket, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      timestampNs: 1000n,
+      value: { fresh: 9, ephemeral: "stale" },
+    });
+    expect(live.getSnapshot()).toEqual({ fresh: 9, draft: "b" });
+    expect(internalMapSize(live, "fieldIds")).toBe(3);
+    expect(internalMapSize(live, "fieldIdToKey")).toBe(3);
+    expect(internalMapSize(live, "fieldTimestamps")).toBe(3);
+
+    // Pruned key predating replaceWatermark is rejected without unknown-field error
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: live.stateId,
+        fieldId: fnv1aFieldId("obsoleteA"),
+        timestampNs: 500n,
+        value: "stale",
+      }),
+    ).toBe(false);
+    // Kept tombstone still rejects older resurrection
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: live.stateId,
+        fieldId: fnv1aFieldId("ephemeral"),
+        timestampNs: (removedKey.timestampNs ?? 1n) - 1n,
+        value: "resurrected",
+      }),
+    ).toBe(false);
+    expect(errors).toHaveLength(0);
+
+    // Follow-up replacement SyncResponse with no kept fields prunes all absent keys
+    const followUpSnapTs = (removedKey.timestampNs ?? 0n) + 100n;
+    deliver(socket, {
+      opcode: StateOpcode.SyncResponse,
+      stateId: live.stateId,
+      timestampNs: followUpSnapTs,
+      value: { only: 1 },
+    });
+    expect(live.getSnapshot()).toEqual({ only: 1 });
+    expect(internalMapSize(live, "fieldIds")).toBe(1);
+    expect(internalMapSize(live, "fieldIdToKey")).toBe(1);
+    expect(internalMapSize(live, "fieldTimestamps")).toBe(1);
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: live.stateId,
+        fieldId: fnv1aFieldId("fresh"),
+        timestampNs: followUpSnapTs - 1n,
+        value: "stale",
+      }),
+    ).toBe(false);
+    expect(
+      live.applyServerDelta({
+        opcode: StateOpcode.FieldSet,
+        stateId: live.stateId,
+        fieldId: fnv1aFieldId("only"),
+        timestampNs: followUpSnapTs + 1n,
+        value: 2,
+      }),
+    ).toBe(true);
+    expect(live.getSnapshot()).toEqual({ only: 2 });
+    expect(errors).toHaveLength(0);
+    closeRoom();
+  });
 });

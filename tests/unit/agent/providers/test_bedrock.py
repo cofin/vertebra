@@ -6,7 +6,7 @@ import zlib
 from base64 import b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -732,7 +732,7 @@ async def test_t07_bedrock_errors_cache_points_limits_and_tool_ids() -> None:
         "anthropic.claude-3-5-sonnet",
         region="us-east-1",
         api_key="bedrock-key",
-        client=client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", client),
         cache_system=True,
         max_frame_bytes=4096,
         max_buffered_bytes=8192,

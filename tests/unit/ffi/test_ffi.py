@@ -678,14 +678,17 @@ def test_drive_batches_on_stopped_loop_provide_current_task() -> None:
 @pytest.mark.parametrize(
     ("offset", "length", "expected_body"),
     [
+        (None, None, b"abcdefgh"),
+        (None, 4, b"abcd"),
+        (5, None, b"fgh"),
         (2, 4, b"cdef"),
         (2**64 - 4, 16, None),
     ],
 )
 def test_response_from_file_checks_range_overflow(
     tmp_path: Path,
-    offset: int,
-    length: int,
+    offset: int | None,
+    length: int | None,
     expected_body: bytes | None,
 ) -> None:
     """Verify Response.from_file reads valid ranges and raises OverflowError on u64 overflow."""

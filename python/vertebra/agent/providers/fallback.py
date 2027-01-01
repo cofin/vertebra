@@ -3,6 +3,7 @@
 import contextvars
 import errno
 import socket
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,9 +28,15 @@ __all__ = (
 DEFAULT_FALLBACK_STATUS_CODES: frozenset[int] = RETRYABLE_STATUS_CODES
 """HTTP status codes eligible for pre-delta failover, excluding request timeout 408."""
 
+_ACTIVE_INDICES: contextvars.ContextVar[dict[weakref.ref[Any], int] | None] = contextvars.ContextVar(
+    "vertebra_fallback_active_indices", default=None
+)
+
 
 class FallbackModelProvider(BatchStreamMixin):
     """Fail over across ordered model providers before the first non-marker delta is emitted."""
+
+    __slots__ = ("__weakref__", "_fallback_status_codes", "_providers")
 
     def __init__(
         self,
@@ -41,32 +48,35 @@ class FallbackModelProvider(BatchStreamMixin):
             raise ValueError("FallbackModelProvider requires at least one provider")
         self._providers: tuple[ModelProvider | BatchedModelProvider, ...] = resolved
         self._fallback_status_codes: frozenset[int] = frozenset(fallback_status_codes)
-        self._active_index_var: contextvars.ContextVar[int] = contextvars.ContextVar(
-            f"vertebra_fallback_active_index_{id(self)}",
-            default=0,
-        )
 
     @property
     def model(self) -> str:
         """Return the model identifier exposed by the currently active provider."""
-        active = self._providers[self._active_index_var.get()]
+        active = self._providers[self._get_active_index()]
         value = getattr(active, "model", None)
         return value if isinstance(value, str) else ""
 
     @property
     def provider_name(self) -> str:
         """Return the provider system identifier for the currently active provider."""
-        active = self._providers[self._active_index_var.get()]
+        active = self._providers[self._get_active_index()]
         value = getattr(active, "provider_name", None)
         return value if isinstance(value, str) and value else type(active).__name__
 
     @property
     def replay_key(self) -> str:
         """Return a replay key scoped to the active provider index so failover state stays isolated."""
-        active_index = self._active_index_var.get()
+        active_index = self._get_active_index()
         active = self._providers[active_index]
         base_key = getattr(active, "replay_key", None)
-        prefix = base_key if isinstance(base_key, str) and base_key else f"{self.provider_name}:{self.model}"
+        if isinstance(base_key, str) and base_key:
+            prefix = base_key
+        else:
+            raw_name = getattr(active, "provider_name", None)
+            provider_name = raw_name if isinstance(raw_name, str) and raw_name else type(active).__name__
+            raw_model = getattr(active, "model", None)
+            model = raw_model if isinstance(raw_model, str) else ""
+            prefix = f"{provider_name}:{model}"
         return f"fallback:{active_index}:{prefix}"
 
     async def stream_chat_batches(
@@ -82,7 +92,7 @@ class FallbackModelProvider(BatchStreamMixin):
         """Stream delta batches, failing over only before yielding the first non-``raw_started`` delta."""
         last_index = len(self._providers) - 1
         for idx, provider in enumerate(self._providers):
-            self._active_index_var.set(idx)
+            self._set_active_index(idx)
             emitted_delta = False
             stream: AsyncIterator[Sequence[ModelDelta]] | None = None
             try:
@@ -111,8 +121,35 @@ class FallbackModelProvider(BatchStreamMixin):
                 if stream is not None:
                     await aclose_quietly(stream)
 
+    def _get_active_index(self) -> int:
+        active_map = _ACTIVE_INDICES.get()
+        if not active_map:
+            return 0
+        return active_map.get(weakref.ref(self), 0)
+
+    def _set_active_index(self, idx: int) -> None:
+        current = _ACTIVE_INDICES.get()
+        self_ref = weakref.ref(self)
+        if idx == 0 and (current is None or self_ref not in current):
+            return
+        next_map = {ref: val for ref, val in current.items() if ref() is not None} if current else {}
+        if idx == 0:
+            next_map.pop(self_ref, None)
+        else:
+            next_map[self_ref] = idx
+        _ACTIVE_INDICES.set(next_map or None)
+
+    def _clear_active_index(self) -> None:
+        current = _ACTIVE_INDICES.get()
+        if not current:
+            return
+        self_ref = weakref.ref(self)
+        next_map = {ref: val for ref, val in current.items() if ref is not self_ref and ref() is not None}
+        _ACTIVE_INDICES.set(next_map or None)
+
     async def aclose(self) -> None:
-        """Close every wrapped provider quietly."""
+        """Close every wrapped provider quietly and clear this provider's active failover index."""
+        self._clear_active_index()
         for provider in self._providers:
             await aclose_quietly(provider)
 

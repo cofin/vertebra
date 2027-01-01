@@ -3,6 +3,8 @@
 import asyncio
 import io
 import json
+import subprocess
+import sys
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
 from types import SimpleNamespace
@@ -1727,3 +1729,87 @@ def test_mcp_server_card_rejects_invalid_public_urls(public_url: str, expected_m
             description="Test MCP server",
             public_url=public_url,
         )
+
+
+@pytest.mark.parametrize("mode", ["content_length", "streaming_overflow"])
+async def test_asgi_mcp_app_rejects_oversized_body_with_413(mode: str) -> None:
+    """AsgiMCPApp returns 413 without dispatching when Content-Length or streamed bytes exceed max_body_bytes."""
+    core = MCPCore()
+    asgi_app = AsgiMCPApp(core, max_body_bytes=16)
+    receive_calls = 0
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal receive_calls
+        receive_calls += 1
+        if receive_calls == 1:
+            return {"type": "http.request", "body": b"x" * 10, "more_body": True}
+        return {"type": "http.request", "body": b"y" * 10, "more_body": True}
+
+    sent: list[dict[str, Any]] = []
+
+    async def _send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/json")]
+    if mode == "content_length":
+        headers.append((b"content-length", b"17"))
+
+    try:
+        await asgi_app({"type": "http", "method": "POST", "path": "/mcp", "headers": headers}, _receive, _send)
+        assert sent[0]["status"] == 413
+        assert sent[1]["body"] == b"Payload Too Large"
+        if mode == "content_length":
+            assert receive_calls == 0
+        else:
+            assert receive_calls == 2
+    finally:
+        await core.aclose()
+
+
+@pytest.mark.parametrize("mode", ["content_length", "unbounded_input"])
+def test_wsgi_mcp_app_rejects_oversized_body_with_413(mode: str) -> None:
+    """WsgiMCPApp returns 413 when CONTENT_LENGTH or wsgi.input bytes exceed max_body_bytes."""
+    core = MCPCore()
+    wsgi_app = WsgiMCPApp(core, max_body_bytes=16)
+    captured: list[tuple[str, list[tuple[str, str]]]] = []
+    read_sizes: list[int | None] = []
+
+    class _TrackingInput:
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def read(self, size: int | None = None) -> bytes:
+            read_sizes.append(size)
+            return self._buf.read(size)
+
+    def _start_response(status: str, headers: list[tuple[str, str]]) -> None:
+        captured.append((status, headers))
+
+    environ: dict[str, Any] = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/mcp",
+        "CONTENT_TYPE": "application/json",
+        "wsgi.input": _TrackingInput(b"z" * 32),
+    }
+    if mode == "content_length":
+        environ["CONTENT_LENGTH"] = "17"
+
+    chunks = list(wsgi_app(environ, _start_response))
+    assert captured[0][0].startswith("413 ")
+    assert chunks == [b"Payload Too Large"]
+    if mode == "content_length":
+        assert read_sizes == []
+    else:
+        assert read_sizes == [17]
+
+
+def test_mcp_routes_import_leaves_a2a_and_mcp_client_http_unloaded() -> None:
+    """Importing vertebra.agent.mcp.routes does not eagerly import a2a or mcp.client.http."""
+    script = (
+        "import sys, vertebra.agent.mcp.routes as r; "
+        "assert 'vertebra.agent.a2a' not in sys.modules; "
+        "assert 'vertebra.agent.mcp.client.http' not in sys.modules; "
+        "assert callable(r.decode_mcp_header_value)"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr + completed.stdout

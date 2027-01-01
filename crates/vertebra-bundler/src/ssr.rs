@@ -8,11 +8,12 @@ use crate::errors::{BundlerError, Result};
 use pyo3::prelude::*;
 use rquickjs::function::Rest;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Function, Module, Object, Runtime, String as JsString,
-    Value,
+    CatchResultExt, CaughtError, Context, Function, Module, Object, Persistent, Runtime,
+    String as JsString, Value,
 };
+use rustc_hash::FxHashMap;
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,13 +140,14 @@ fn render_entry_bytes(component: &str, page_json: &str, result: &SSRResult) -> u
         .saturating_add(head_bytes)
 }
 
-/// Cached render entry with TTL and byte-size tracking.
+/// Cached render entry with TTL, byte-size, and queue sequence tracking.
 #[derive(Clone)]
 struct CachedRender {
     result: SSRResult,
     created_at: Instant,
     generation: u64,
     byte_size: usize,
+    seq: u64,
 }
 
 enum CacheLookup {
@@ -155,8 +157,9 @@ enum CacheLookup {
 }
 
 struct BoundedRenderCache {
-    entries: HashMap<RenderCacheKey, CachedRender>,
-    order: VecDeque<RenderCacheKey>,
+    entries: FxHashMap<RenderCacheKey, CachedRender>,
+    order: VecDeque<(u64, RenderCacheKey)>,
+    next_seq: u64,
     capacity: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -171,8 +174,9 @@ impl BoundedRenderCache {
 
     fn with_max_bytes(capacity: usize, max_bytes: usize, ttl: Duration) -> Self {
         Self {
-            entries: HashMap::with_capacity(capacity),
+            entries: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
             order: VecDeque::with_capacity(capacity),
+            next_seq: 0,
             capacity,
             max_bytes,
             total_bytes: 0,
@@ -195,6 +199,13 @@ impl BoundedRenderCache {
         CacheLookup::Miss
     }
 
+    fn maybe_compact_order(&mut self) {
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            self.order
+                .retain(|(seq, key)| self.entries.get(key).is_some_and(|entry| entry.seq == *seq));
+        }
+    }
+
     fn remove_if_stale(&mut self, component: &str, page_json: &str, generation: u64) {
         let lookup = (component, page_json);
         let key_ref: &dyn RenderCacheKeyRef = &lookup;
@@ -204,7 +215,7 @@ impl BoundedRenderCache {
             .is_some_and(|e| e.generation < generation || e.created_at.elapsed() >= self.ttl);
         if is_stale && let Some(removed) = self.entries.remove(key_ref) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
-            self.order.retain(|existing| existing.parts() != lookup);
+            self.maybe_compact_order();
         }
     }
 
@@ -222,11 +233,11 @@ impl BoundedRenderCache {
             if let Some(removed) = self.entries.remove(key_ref) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
             }
-            self.order.retain(|existing| existing.parts() != lookup);
         }
 
         let entry_bytes = render_entry_bytes(component, page_json, result);
         if entry_bytes > self.max_bytes {
+            self.maybe_compact_order();
             return;
         }
 
@@ -244,14 +255,16 @@ impl BoundedRenderCache {
                 }
                 keep
             });
-            self.order
-                .retain(|existing| self.entries.contains_key(existing));
 
             while self.entries.len() >= self.capacity
                 || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
             {
-                if let Some(oldest_key) = self.order.pop_front() {
-                    if let Some(removed) = self.entries.remove(&oldest_key) {
+                if let Some((seq, oldest_key)) = self.order.pop_front() {
+                    let is_live = self
+                        .entries
+                        .get(&oldest_key)
+                        .is_some_and(|entry| entry.seq == seq);
+                    if is_live && let Some(removed) = self.entries.remove(&oldest_key) {
                         self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
                     }
                 } else {
@@ -262,6 +275,8 @@ impl BoundedRenderCache {
             }
         }
 
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         let key = RenderCacheKey::new(component, page_json);
         self.entries.insert(
             key.clone(),
@@ -270,10 +285,12 @@ impl BoundedRenderCache {
                 created_at: Instant::now(),
                 generation,
                 byte_size: entry_bytes,
+                seq,
             },
         );
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.order.push_back(key);
+        self.order.push_back((seq, key));
+        self.maybe_compact_order();
     }
 
     fn clear(&mut self) {
@@ -289,14 +306,20 @@ impl BoundedRenderCache {
 
 /// Independent QuickJS runtime + context pair owned by a single pool slot.
 struct SlotEngine {
-    runtime: Runtime,
+    // Declared before `ctx` and `runtime` so persistent handles drop first.
+    render_fn: Option<Persistent<Function<'static>>>,
+    custom_json_parse: Option<Persistent<Function<'static>>>,
     ctx: Context,
+    runtime: Runtime,
     generation: u64,
 }
 
-// Safety: Each `SsrSlot` is checked out exclusively via `Condvar` before
-// locking its internal `Mutex<Option<SlotEngine>>`, so a `Runtime`/`Context` is
-// never accessed concurrently by two threads at the same time.
+// SAFETY: `rquickjs` is compiled with the `parallel` feature so `Runtime` and
+// `Context` are `Send`, and `Context::with` locks the runtime mutex and calls
+// `update_stack_top()` on entry. Each `SsrSlot` is checked out exclusively via
+// `Condvar` before locking its internal `Mutex<Option<SlotEngine>>`, so neither
+// the runtime/context nor `render_fn` (dropped before `ctx` and `runtime`) is
+// ever accessed concurrently by two threads.
 unsafe impl Send for SlotEngine {}
 
 struct SsrSlot {
@@ -422,6 +445,11 @@ impl SSRPool {
                 .set("console", console)
                 .map_err(|e| BundlerError::Ssr(format!("Failed to set console global: {e}")))?;
 
+            let orig_json_parse: Option<Value<'_>> = globals
+                .get::<_, Object<'_>>("JSON")
+                .ok()
+                .and_then(|json| json.get::<_, Value<'_>>("parse").ok());
+
             let is_esm = source.contains("export default")
                 || source.contains("export function")
                 || source.contains("export const")
@@ -463,23 +491,44 @@ impl SSRPool {
                     .map_err(|e| BundlerError::Ssr(format!("Bundle eval failed: {e}")))?;
             }
 
-            Ok::<_, BundlerError>(())
+            let render_fn = globals
+                .get::<_, Function<'_>>("__ssr_render")
+                .ok()
+                .map(|f| Persistent::save(&ctx, f));
+
+            let curr_json_parse: Option<Function<'_>> = globals
+                .get::<_, Object<'_>>("JSON")
+                .ok()
+                .and_then(|json| json.get::<_, Function<'_>>("parse").ok());
+            let custom_json_parse = match (orig_json_parse, curr_json_parse) {
+                (Some(orig), Some(curr)) if &orig != curr.as_value() => {
+                    Some(Persistent::save(&ctx, curr))
+                }
+                _ => None,
+            };
+
+            Ok::<_, BundlerError>((render_fn, custom_json_parse))
         });
 
         runtime.set_interrupt_handler(None);
-        if let Err(err) = eval_outcome {
-            if Instant::now() >= deadline {
-                return Err(BundlerError::Ssr(format!(
-                    "SSR bundle evaluation timed out after {}ms: {err}",
-                    eval_timeout.as_millis()
-                )));
+        let (render_fn, custom_json_parse) = match eval_outcome {
+            Ok(handles) => handles,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(BundlerError::Ssr(format!(
+                        "SSR bundle evaluation timed out after {}ms: {err}",
+                        eval_timeout.as_millis()
+                    )));
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
 
         Ok(SlotEngine {
-            runtime,
+            render_fn,
+            custom_json_parse,
             ctx,
+            runtime,
             generation,
         })
     }
@@ -566,30 +615,37 @@ impl SSRPool {
             .set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
         let render_outcome = eng.ctx.with(|ctx| {
-            let globals = ctx.globals();
+            let render_fn: Function<'_> = match eng.render_fn.clone() {
+                Some(saved) => saved.restore(&ctx).map_err(|e| {
+                    BundlerError::Ssr(format!("Failed to restore __ssr_render: {e}"))
+                })?,
+                None => {
+                    let globals = ctx.globals();
+                    globals.get("__ssr_render").catch(&ctx).map_err(|e| {
+                        BundlerError::Ssr(format!(
+                            "__ssr_render not found in SSR bundle. \
+                                 The bundle must set globalThis.__ssr_render = \
+                                 function(component, props) {{ ... }}. Error: {e}"
+                        ))
+                    })?
+                }
+            };
 
-            let render_fn: Function = globals.get("__ssr_render").catch(&ctx).map_err(|e| {
-                BundlerError::Ssr(format!(
-                    "__ssr_render not found in SSR bundle. \
-                         The bundle must set globalThis.__ssr_render = \
-                         function(component, props) {{ ... }}. Error: {e}"
-                ))
-            })?;
-
-            let json_obj: Object = globals
-                .get("JSON")
-                .catch(&ctx)
-                .map_err(|e| BundlerError::Ssr(format!("JSON global not available: {e}")))?;
-
-            let parse_fn: Function = json_obj
-                .get("parse")
-                .catch(&ctx)
-                .map_err(|e| BundlerError::Ssr(format!("JSON.parse not available: {e}")))?;
-
-            let parsed_props: Value = parse_fn
-                .call((page_json,))
-                .catch(&ctx)
-                .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?;
+            let parsed_props: Value<'_> = match eng.custom_json_parse.clone() {
+                Some(saved) => {
+                    let parse_fn = saved.restore(&ctx).map_err(|e| {
+                        BundlerError::Ssr(format!("Failed to restore JSON.parse: {e}"))
+                    })?;
+                    parse_fn
+                        .call((page_json,))
+                        .catch(&ctx)
+                        .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?
+                }
+                None => ctx
+                    .json_parse(page_json)
+                    .catch(&ctx)
+                    .map_err(|e| BundlerError::Ssr(format!("JSON.parse failed: {e}")))?,
+            };
 
             let raw_result: Value<'_> = render_fn
                 .call((component, parsed_props))
@@ -1118,23 +1174,24 @@ mod tests {
                 &SSRResult::new(vec![], format!("overwrite-{i}")),
                 0,
             );
-            assert!(cache.order.len() <= cache.capacity);
-            assert_eq!(cache.order.len(), cache.entries.len());
+            assert!(cache.order.len() <= cache.capacity * 4);
+            assert!(cache.entries.len() <= cache.capacity);
         }
         assert!(
             matches!(cache.get_fresh("a:b", "c", 0), CacheLookup::Hit(ref r) if r.body == "overwrite-49")
         );
 
-        // Generation mismatch reports Expired and remove_if_stale() removes from both entries and order.
+        // Generation mismatch reports Expired and remove_if_stale() removes the entry
+        // while keeping lazy queue growth bounded.
         assert!(matches!(
             cache.get_fresh("a:b", "c", 1),
             CacheLookup::Expired
         ));
         cache.remove_if_stale("a:b", "c", 1);
         assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.order.len(), 1);
+        assert!(cache.order.len() <= cache.capacity * 4);
 
-        // Stale-generation churn during insert() prunes order alongside entries.
+        // Stale-generation churn during insert() keeps lazy queue growth bounded.
         for i in 0..32 {
             let props = format!(r#"{{"i":{i}}}"#);
             cache.insert(
@@ -1143,11 +1200,12 @@ mod tests {
                 &SSRResult::new(vec![], format!("body-{i}")),
                 i as u64,
             );
-            assert!(cache.order.len() <= cache.capacity);
-            assert_eq!(cache.order.len(), cache.entries.len());
+            assert!(cache.order.len() <= cache.capacity * 4);
+            assert!(cache.entries.len() <= cache.capacity);
         }
 
-        // TTL expiry reports Expired and remove_if_stale() removes from both entries and order.
+        // TTL expiry reports Expired and remove_if_stale() removes the live entry
+        // while stale queue entries are skipped lazily on future pops or compaction.
         let mut zero_ttl = BoundedRenderCache::new(2, Duration::ZERO);
         zero_ttl.insert(
             "Expired",
@@ -1161,8 +1219,25 @@ mod tests {
         ));
         zero_ttl.remove_if_stale("Expired", "{}", 0);
         assert!(zero_ttl.entries.is_empty());
-        assert!(zero_ttl.order.is_empty());
         assert_eq!(zero_ttl.total_bytes, 0);
+        assert!(zero_ttl.order.len() <= zero_ttl.capacity * 4);
+
+        // Overwriting a key leaves an old seq tag at the front of `order`; eviction must skip it
+        // without removing the newer live value for that same key.
+        let mut evict_cache = BoundedRenderCache::new(3, Duration::from_secs(60));
+        evict_cache.insert("A", "{}", &SSRResult::new(vec![], "old-a".to_string()), 0);
+        evict_cache.insert("B", "{}", &SSRResult::new(vec![], "b".to_string()), 0);
+        evict_cache.insert("A", "{}", &SSRResult::new(vec![], "new-a".to_string()), 0);
+        evict_cache.insert("C", "{}", &SSRResult::new(vec![], "c".to_string()), 0);
+        evict_cache.insert("D", "{}", &SSRResult::new(vec![], "d".to_string()), 0);
+        assert_eq!(evict_cache.len(), 3);
+        assert!(
+            matches!(evict_cache.get_fresh("A", "{}", 0), CacheLookup::Hit(ref r) if r.body == "new-a")
+        );
+        assert!(matches!(
+            evict_cache.get_fresh("B", "{}", 0),
+            CacheLookup::Miss
+        ));
     }
 
     #[test]
@@ -1329,5 +1404,24 @@ mod tests {
             .err()
             .expect("Duration::MAX must fail with BundlerError::Ssr instead of panicking");
         assert!(matches!(err, BundlerError::Ssr(_)));
+    }
+
+    #[test]
+    fn test_ssr_pool_honors_custom_global_json_parse_override() {
+        let bundle_src = r#"
+            const origParse = globalThis.JSON.parse;
+            globalThis.JSON.parse = function(text) {
+                const parsed = origParse(text);
+                parsed.__custom_parsed = true;
+                return parsed;
+            };
+            globalThis.__ssr_render = function(component, props) {
+                return { head: [], body: props.__custom_parsed ? "custom-ok" : "native-only" };
+            };
+        "#;
+        let bundle = create_bundle_file(bundle_src);
+        let pool = SSRPool::new(bundle.path().to_str().unwrap(), 1).unwrap();
+        let res = pool.render("App", r#"{"x":1}"#).unwrap();
+        assert_eq!(res.body, "custom-ok");
     }
 }

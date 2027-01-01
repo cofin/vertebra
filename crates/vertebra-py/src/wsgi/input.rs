@@ -268,9 +268,12 @@ impl WsgiInput {
 /// PEP 3333 `wsgi.file_wrapper` implementation resolving filesystem paths for Rust file reads.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(name = "WsgiFileWrapper", freelist = 128, immutable_type)
+    pyclass(name = "WsgiFileWrapper", frozen, freelist = 128, immutable_type)
 )]
-#[cfg_attr(Py_GIL_DISABLED, pyclass(name = "WsgiFileWrapper", immutable_type))]
+#[cfg_attr(
+    Py_GIL_DISABLED,
+    pyclass(name = "WsgiFileWrapper", frozen, immutable_type)
+)]
 pub struct WsgiFileWrapper {
     filelike: Py<PyAny>,
     block_size: usize,
@@ -298,11 +301,10 @@ impl WsgiFileWrapper {
         {
             let offset = pos as u64;
             let end = limit.and_then(|l| offset.checked_add(l as u64));
-            let path_clone = path.clone();
             let bytes = py
-                .detach(|| crate::response::read_file_range_sync(&path_clone, Some(offset), end))
+                .detach(|| crate::response::read_file_range_sync(path, Some(offset), end))
                 .map_err(|e| PyIOError::new_err(format!("failed to read {path}: {e}")))?;
-            return Ok(bytes.to_vec());
+            return Ok(Vec::from(bytes));
         }
 
         let mut chunks: Vec<u8> = match limit {
@@ -343,17 +345,31 @@ impl WsgiFileWrapper {
 impl WsgiFileWrapper {
     #[new]
     #[pyo3(signature = (filelike, block_size=65536))]
-    pub fn py_new(filelike: &Bound<'_, PyAny>, block_size: usize) -> Self {
+    pub fn py_new<'py>(
+        py: Python<'py>,
+        filelike: &Bound<'py, PyAny>,
+        block_size: usize,
+    ) -> PyResult<Bound<'py, Self>> {
         let path = filelike
             .getattr("name")
             .ok()
             .and_then(|n| n.extract::<String>().ok())
             .filter(|p| std::path::Path::new(p).is_file());
-        Self {
-            filelike: filelike.clone().unbind(),
-            block_size: block_size.max(4096),
-            path,
-        }
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                filelike: filelike.clone().unbind(),
+                block_size: block_size.max(4096),
+                path,
+            },
+        )
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::pyclass::PyVisit<'_>,
+    ) -> Result<(), pyo3::pyclass::PyTraverseError> {
+        visit.call(&self.filelike)
     }
 
     #[getter]

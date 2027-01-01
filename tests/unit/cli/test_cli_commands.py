@@ -2025,12 +2025,12 @@ def test_supervisor_forwards_sighup_enforces_sigterm_timeout_and_uses_killpg(
         assert killpg_calls == [(9001, signal.SIGKILL)]
 
 
-def test_litestar_run_exports_force_env_warns_readonly_debug_and_uses_public_helpers(
+def test_litestar_run_exports_force_env_and_warns_readonly_debug(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,
     fake_supervisor: Callable[..., dict[str, Any]],
 ) -> None:
-    """Litestar run exports FORCE env vars, warns on read-only debug=False, and reuses public litestar.cli helpers."""
+    """Litestar run exports FORCE env vars, warns on read-only debug=False, and restores env afterwards."""
     monkeypatch.delenv("LITESTAR_FORCE_DEBUG", raising=False)
     monkeypatch.delenv("LITESTAR_FORCE_PDB", raising=False)
     app = _ReadOnlyLitestarApp()
@@ -2041,13 +2041,6 @@ def test_litestar_run_exports_force_env_warns_readonly_debug_and_uses_public_hel
         seen["force_pdb"] = os.environ.get("LITESTAR_FORCE_PDB")
 
     fake_supervisor(litestar_cli_mod, on_call=_on_supervisor)
-    fake_cli = types.SimpleNamespace(
-        isatty=lambda: True,
-        show_app_info=lambda target: seen.setdefault("shown", target),
-        validate_ssl_file_paths=lambda c, k: (c, k),
-        create_ssl_files=lambda c, k: (c, k),
-    )
-    monkeypatch.setitem(sys.modules, "litestar.cli", fake_cli)
     monkeypatch.setattr(
         litestar_cli_mod,
         "render_banner",
@@ -2068,7 +2061,6 @@ def test_litestar_run_exports_force_env_warns_readonly_debug_and_uses_public_hel
     assert seen["force_debug"] == "1"
     assert seen["force_pdb"] == "1"
     assert seen["banner_log_level"] == "warning"
-    assert seen["shown"] is app
     assert preflight_calls == [app]
     assert "read-only debug property" in result.output
     assert os.environ.get("LITESTAR_FORCE_DEBUG") is None

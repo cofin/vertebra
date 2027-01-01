@@ -4,7 +4,7 @@ import contextlib
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from vertebra._vertebra import DatabaseError, IntegrityError
 from vertebra.db.driver.capabilities import (
@@ -43,6 +43,13 @@ __all__ = (
 _DUPLICATE_KEY_CODES = frozenset({11000, 11001, 12582})
 _TERMINAL_STATUSES = ("completed", "cancelled", "dead_letter", "expired")
 _IDENTITY_MAX_RETRIES = 16
+_REAP_BATCH_SIZE: Final[int] = 500
+_NACK_PROJECTION: Final[dict[str, int]] = {
+    "job_id": 1,
+    "attempt": 1,
+    "max_attempts": 1,
+    "worker_id": 1,
+}
 
 
 class _BaseMongoDBQueueStore:
@@ -337,17 +344,19 @@ class _BaseMongoDBQueueStore:
 
     def _nack_cmd(
         self,
-        entry: QueueEntry,
+        doc: Mapping[str, Any],
         *,
         error: str,
         retry_delay_s: float | None,
         worker_id: str | None,
     ) -> dict[str, Any]:
         now_ms = self._now_ms()
-        filt: dict[str, Any] = {"job_id": entry.job_id, "attempt": entry.attempt, "status": "claimed"}
+        attempt = int(doc["attempt"])
+        max_attempts = int(doc["max_attempts"])
+        filt: dict[str, Any] = {"job_id": str(doc["job_id"]), "attempt": attempt, "status": "claimed"}
         if worker_id is not None:
             filt["worker_id"] = worker_id
-        if entry.attempt >= entry.max_attempts or retry_delay_s is None:
+        if attempt >= max_attempts or retry_delay_s is None:
             update_doc: dict[str, Any] = {
                 "$set": {
                     "status": "dead_letter",
@@ -454,16 +463,17 @@ class _BaseMongoDBQueueStore:
         return jids, docs
 
     @staticmethod
-    def _can_nack_entry(entry: QueueEntry | None, *, attempt: int, worker_id: str | None) -> bool:
-        if entry is None or entry.attempt != attempt:
+    def _can_nack_doc(doc: Mapping[str, Any] | None, *, attempt: int, worker_id: str | None) -> bool:
+        if doc is None or int(doc.get("attempt", 0)) != attempt:
             return False
-        return not (worker_id is not None and entry.worker_id is not None and entry.worker_id != worker_id)
+        doc_worker = doc.get("worker_id")
+        return not (worker_id is not None and doc_worker is not None and doc_worker != worker_id)
 
     @staticmethod
     def _renewal_result(job_ids: Sequence[str], docs: Sequence[Mapping[str, Any]]) -> QueueHeartbeatResult:
         return build_renewal_result(job_ids, docs, id_column="job_id")
 
-    def _reap_stale_update_cmd(self, doc: Mapping[str, Any], now_ms: int) -> dict[str, Any]:
+    def _reap_stale_update_spec(self, doc: Mapping[str, Any], now_ms: int) -> dict[str, Any]:
         attempt = int(doc["attempt"])
         max_attempts = int(doc["max_attempts"])
         filt = {
@@ -498,9 +508,12 @@ class _BaseMongoDBQueueStore:
                 },
                 "$inc": {"attempt": 1},
             }
+        return {"q": filt, "u": update_doc, "multi": False}
+
+    def _reap_stale_batch_cmd(self, docs: Sequence[Mapping[str, Any]], now_ms: int) -> dict[str, Any]:
         return {
             "update": self._collection_name,
-            "updates": [{"q": filt, "u": update_doc, "multi": False}],
+            "updates": [self._reap_stale_update_spec(doc, now_ms) for doc in docs],
         }
 
     def _promote_scheduled_cmd(self, ids: Sequence[str], cutoff_ms: int) -> dict[str, Any]:
@@ -1024,10 +1037,16 @@ class SyncMongoDBQueueStore(
         worker_id: str | None = None,
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
-        entry = self.get_entry(job_id)
-        if not self._can_nack_entry(entry, attempt=attempt, worker_id=worker_id) or entry is None:
+        docs = self._find_docs(
+            self._collection_name,
+            filter={"job_id": job_id},
+            projection=_NACK_PROJECTION,
+            limit=1,
+        )
+        doc = docs[0] if docs else None
+        if doc is None or not self._can_nack_doc(doc, attempt=attempt, worker_id=worker_id):
             return False
-        return self._exec_bool(self._nack_cmd(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id))
+        return self._exec_bool(self._nack_cmd(doc, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id))
 
     def release(
         self,
@@ -1076,7 +1095,12 @@ class SyncMongoDBQueueStore(
             filter={"status": "claimed", "lease_until_ms": {"$lte": now_ms}},
             projection={"job_id": 1, "attempt": 1, "max_attempts": 1, "error": 1, "last_error": 1},
         )
-        return sum(self._exec_count(self._reap_stale_update_cmd(doc, now_ms)) for doc in stale_docs)
+        if not stale_docs:
+            return 0
+        return sum(
+            self._exec_count(self._reap_stale_batch_cmd(stale_docs[i : i + _REAP_BATCH_SIZE], now_ms))
+            for i in range(0, len(stale_docs), _REAP_BATCH_SIZE)
+        )
 
     def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:
         """Promote due scheduled jobs into ready status."""
@@ -1545,12 +1569,16 @@ class AsyncMongoDBQueueStore(
         worker_id: str | None = None,
     ) -> bool:
         """Record a failed (job_id, attempt, worker_id) execution and schedule retry or dead-lettering."""
-        entry = await self.get_entry(job_id)
-        if not self._can_nack_entry(entry, attempt=attempt, worker_id=worker_id) or entry is None:
-            return False
-        return await self._exec_bool(
-            self._nack_cmd(entry, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id)
+        docs = await self._find_docs(
+            self._collection_name,
+            filter={"job_id": job_id},
+            projection=_NACK_PROJECTION,
+            limit=1,
         )
+        doc = docs[0] if docs else None
+        if doc is None or not self._can_nack_doc(doc, attempt=attempt, worker_id=worker_id):
+            return False
+        return await self._exec_bool(self._nack_cmd(doc, error=error, retry_delay_s=retry_delay_s, worker_id=worker_id))
 
     async def release(
         self,
@@ -1601,9 +1629,11 @@ class AsyncMongoDBQueueStore(
             filter={"status": "claimed", "lease_until_ms": {"$lte": now_ms}},
             projection={"job_id": 1, "attempt": 1, "max_attempts": 1, "error": 1, "last_error": 1},
         )
+        if not stale_docs:
+            return 0
         reaped = 0
-        for doc in stale_docs:
-            reaped += await self._exec_count(self._reap_stale_update_cmd(doc, now_ms))
+        for i in range(0, len(stale_docs), _REAP_BATCH_SIZE):
+            reaped += await self._exec_count(self._reap_stale_batch_cmd(stale_docs[i : i + _REAP_BATCH_SIZE], now_ms))
         return reaped
 
     async def promote_scheduled(self, *, limit: int = 100, now_ms: int | None = None) -> int:

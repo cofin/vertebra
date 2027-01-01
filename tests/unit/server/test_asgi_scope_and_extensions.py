@@ -162,6 +162,35 @@ async def test_path_send_response_extension(tmp_path: Path) -> None:
     assert sent[1] == {"type": "http.response.pathsend", "path": str(sample)}
 
 
+@pytest.mark.parametrize("payload_size", [0, 12, 65536, 150000])
+async def test_path_send_response_fallback_streams_chunks(tmp_path: Path, payload_size: int) -> None:
+    """PathSendResponse fallback streams files off the event loop in 64 KiB body frames."""
+    payload = (b"0123456789abcdef" * ((payload_size // 16) + 1))[:payload_size]
+    sample = tmp_path / f"blob-{payload_size}.bin"
+    sample.write_bytes(payload)
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
+
+    scope: dict[str, Any] = {"type": "http", "method": "GET", "path": f"/blob-{payload_size}.bin", "extensions": {}}
+    resp = PathSendResponse(sample, content_type=b"application/octet-stream")
+    await resp(scope, receive, send)
+
+    assert sent[0]["type"] == "http.response.start"
+    body_frames = sent[1:]
+    assert len(body_frames) >= 1
+    assert all(frame["type"] == "http.response.body" for frame in body_frames)
+    assert all(frame["more_body"] is True for frame in body_frames[:-1])
+    assert body_frames[-1]["more_body"] is False
+    if payload_size > 65536:
+        assert len(body_frames) == 3
+    assert b"".join(frame["body"] for frame in body_frames) == payload
+
+
 async def test_trailer_response_extension() -> None:
     """Verify TrailerResponse advertises trailers and sends http.response.trailers."""
     sent: list[dict[str, Any]] = []

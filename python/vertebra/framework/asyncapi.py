@@ -16,7 +16,6 @@ from collections.abc import (
 )
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args, get_origin
-from urllib.parse import quote
 from uuid import UUID
 
 import msgspec
@@ -32,6 +31,7 @@ from vertebra.framework.routing.router import (
     normalize_path,
 )
 from vertebra.server.routing.paths import resolve_path_converter
+from vertebra.utils.json_pointer import escape_json_pointer_fragment_token
 from vertebra.utils.serializers import format_json, schema_components
 
 if TYPE_CHECKING:
@@ -223,7 +223,7 @@ class AsyncAPISpecBuilder:
 
         for op_name, op in self._operations.items():
             declared_pairs.add((op.channel, op.action))
-            escaped_op_ch = _escape_json_pointer_fragment_token(op.channel)
+            escaped_op_ch = escape_json_pointer_fragment_token(op.channel)
             op_entry: dict[str, Any] = {
                 "action": op.action,
                 "channel": {"$ref": f"#/channels/{escaped_op_ch}"},
@@ -234,7 +234,7 @@ class AsyncAPISpecBuilder:
                 op_entry["description"] = op.description
             if op.messages:
                 op_entry["messages"] = [
-                    {"$ref": f"#/channels/{escaped_op_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
+                    {"$ref": f"#/channels/{escaped_op_ch}/messages/{escape_json_pointer_fragment_token(msg_key)}"}
                     for msg_key in op.messages
                 ]
             if op.reply is not None:
@@ -247,7 +247,7 @@ class AsyncAPISpecBuilder:
                 actions: tuple[Literal["send", "receive"], ...] = ("send",)
             else:
                 actions = ("receive", "send")
-            escaped_ch = _escape_json_pointer_fragment_token(ch_name)
+            escaped_ch = escape_json_pointer_fragment_token(ch_name)
             for action in actions:
                 if (ch_name, action) in declared_pairs:
                     continue
@@ -259,7 +259,7 @@ class AsyncAPISpecBuilder:
                     "action": action,
                     "channel": {"$ref": f"#/channels/{escaped_ch}"},
                     "messages": [
-                        {"$ref": f"#/channels/{escaped_ch}/messages/{_escape_json_pointer_fragment_token(msg_key)}"}
+                        {"$ref": f"#/channels/{escaped_ch}/messages/{escape_json_pointer_fragment_token(msg_key)}"}
                     ],
                 }
 
@@ -426,12 +426,6 @@ _STREAM_ORIGINS: tuple[Any, ...] = (
 _IGNORED_PARAM_NAMES: frozenset[str] = frozenset({"self", "cls", "request", "ws", "websocket", "socket"})
 _DI_MARKER_NAMES: frozenset[str] = frozenset({"Dependency", "Provide"})
 _SSE_RESPONSE_TYPE_NAMES: frozenset[str] = frozenset({"ServerSentEvent", "EventSourceResponse"})
-
-
-def _escape_json_pointer_fragment_token(token: str) -> str:
-    """Escape a JSON Pointer token per RFC 6901 and percent-encode URI fragment delimiters."""
-    escaped = token.replace("~", "~0").replace("/", "~1")
-    return quote(escaped, safe="-._~!$&'()*+,;=:@")
 
 
 def _is_sse_media_type(media_type: str | None) -> bool:

@@ -30,6 +30,7 @@ from vertebra.di import (
     ScopeMismatchError,
     TypeDependency,
 )
+from vertebra.di import _context as _di_context_mod
 from vertebra.di._context import PreparedDIContext
 from vertebra.framework.params import FromHeader, FromQuery, ParamKey
 from vertebra.framework.plugins import MsgspecDIPlugin
@@ -2396,3 +2397,141 @@ async def test_sync_generator_async_preserves_thread_affinity_and_contextvar_res
     finally:
         preset_var.reset(preset_token)
         after_var.reset(after_token)
+
+
+def test_sharded_child_tracking_concurrent_requests_and_out_of_order_close() -> None:
+    """Long-lived app scopes shard concurrent child tracking and still report all unclosed children."""
+    registry = DIRegistry("sharded_children", ()).freeze()
+    with DIContext(registry, "app") as app_ctx:
+        assert app_ctx._child_shards is not None
+        assert len(app_ctx._child_shards) == 64
+
+        barrier = threading.Barrier(8)
+
+        def worker(_idx: int) -> None:
+            barrier.wait()
+            for _ in range(25):
+                with DIContext(registry, "request", parent=app_ctx) as req_ctx:
+                    with DIContext(registry, "handler", parent=req_ctx):
+                        pass
+                    assert req_ctx._lock is None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(worker, idx) for idx in range(8)]
+            for fut in futures:
+                fut.result()
+
+        leaked_a = DIContext(registry, "request", parent=app_ctx).__enter__()
+        leaked_b = DIContext(registry, "request", parent=app_ctx).__enter__()
+        try:
+            with pytest.raises(DIScopeError) as exc_info:
+                app_ctx.close()
+            message = str(exc_info.value)
+            assert repr(leaked_a) in message
+            assert repr(leaked_b) in message
+        finally:
+            with pytest.raises(DIScopeError, match="after its parent"):
+                leaked_a.close()
+            with pytest.raises(DIScopeError, match="after its parent"):
+                leaked_b.close()
+
+
+def test_request_handler_nesting_keeps_request_lock_unallocated_and_checks_close_order() -> None:
+    """Nesting a handler context inside a request scope avoids allocating req_ctx._lock and catches early close."""
+    registry = DIRegistry(
+        "req_lock_free",
+        [Provider(lambda: "v", key="val", scope="request", sync_to_thread=False)],
+    ).freeze()
+    with DIContext(registry, "app") as app_ctx:
+        with DIContext(registry, "request", parent=app_ctx) as req_ctx:
+            assert req_ctx._lock is None
+            assert req_ctx.solve_sync("val") == "v"
+            assert req_ctx._lock is None
+            with DIContext(registry, "handler", parent=req_ctx) as hdl_ctx:
+                assert req_ctx._lock is None
+                assert hdl_ctx.solve_sync("val") == "v"
+            assert req_ctx._lock is None
+        assert req_ctx._lock is None
+
+        req_early = DIContext(registry, "request", parent=app_ctx).__enter__()
+        hdl_open = DIContext(registry, "handler", parent=req_early).__enter__()
+        try:
+            with pytest.raises(DIScopeError, match=r"1 nested context\(s\)"):
+                req_early.close()
+        finally:
+            with pytest.raises(DIScopeError, match="after its parent"):
+                hdl_open.close()
+
+
+async def test_sync_gen_overflow_is_bounded_and_releases_without_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync generator executor pool caps overflow executors and unblocks waiting tasks when slots release."""
+    _di_context_mod._shutdown_sync_gen_pool()
+    monkeypatch.setattr(_di_context_mod, "_SYNC_GEN_POOL_SHUTDOWN", False)
+    monkeypatch.setattr(_di_context_mod, "_SYNC_GEN_IDLE_EXECUTORS", [])
+    monkeypatch.setattr(_di_context_mod, "_MAX_SYNC_GEN_POOL_SIZE", 2)
+    monkeypatch.setattr(_di_context_mod, "_MAX_SYNC_GEN_OVERFLOW_SIZE", 2)
+    monkeypatch.setattr(_di_context_mod, "_SYNC_GEN_ACTIVE_POOL_COUNT", 0)
+    monkeypatch.setattr(_di_context_mod, "_SYNC_GEN_ACTIVE_OVERFLOW_COUNT", 0)
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    all_four_in = asyncio.Event()
+    release_first_wave = asyncio.Event()
+    fifth_acquired = asyncio.Event()
+    entered_count = 0
+
+    def make_gen() -> Generator[int, None, None]:
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            current = active
+        try:
+            yield current
+        finally:
+            with lock:
+                active -= 1
+
+    registry = DIRegistry(
+        "bounded_overflow",
+        [Provider(make_gen, key="gen", scope="request")],
+        scopes=("request",),
+    ).freeze()
+
+    async def hold_slot(idx: int) -> None:
+        nonlocal entered_count
+        async with DIContext(registry, "request") as ctx:
+            await ctx.solve("gen")
+            if idx < 4:
+                entered_count += 1
+                if entered_count == 4:
+                    all_four_in.set()
+                await release_first_wave.wait()
+            else:
+                fifth_acquired.set()
+
+    wave_one = [asyncio.create_task(hold_slot(i)) for i in range(4)]
+    await asyncio.wait_for(all_four_in.wait(), timeout=2.0)
+    assert _di_context_mod._SYNC_GEN_ACTIVE_POOL_COUNT == 2
+    assert _di_context_mod._SYNC_GEN_ACTIVE_OVERFLOW_COUNT == 2
+
+    waiter_tasks = [asyncio.create_task(hold_slot(i)) for i in range(4, 6)]
+    await asyncio.sleep(0.05)
+    assert not fifth_acquired.is_set()
+
+    cancelled_waiter = asyncio.create_task(hold_slot(6))
+    await asyncio.sleep(0.02)
+    cancelled_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_waiter
+
+    release_first_wave.set()
+    await asyncio.wait_for(asyncio.gather(*wave_one, *waiter_tasks), timeout=2.0)
+
+    assert peak_active <= 4
+    assert _di_context_mod._SYNC_GEN_ACTIVE_POOL_COUNT == 0
+    assert _di_context_mod._SYNC_GEN_ACTIVE_OVERFLOW_COUNT == 0
+    _di_context_mod._shutdown_sync_gen_pool()

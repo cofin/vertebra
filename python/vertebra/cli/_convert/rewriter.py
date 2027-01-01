@@ -71,6 +71,7 @@ _TRACKED_TARGET_MODULES: tuple[str, ...] = (
     "vertebra.di",
     "vertebra.framework.middleware",
     "vertebra.framework.params",
+    "vertebra.utils.serializers",
 )
 
 _TRACKED_TARGET_MODULE_SET: frozenset[str] = frozenset(_TRACKED_TARGET_MODULES)
@@ -101,7 +102,7 @@ _HELPER_HOOKS_MIDDLEWARE = """def _vtb_hooks_middleware(
                 else:
                     response = Response(
                         200,
-                        msgspec.json.encode(early),
+                        encode_json_bytes(early),
                         [("content-type", "application/json")],
                         request.request_id,
                     )
@@ -170,7 +171,7 @@ def _vtb_return_dto_middleware(dto_type: Any) -> Any:
                     content_type = v.decode("latin-1").lower()
                     break
             if "application/json" in content_type or not content_type:
-                decoded = msgspec.json.decode(response.body)
+                decoded = decode_json(response.body)
                 if isinstance(decoded, list):
                     projected: Any = [_vtb_apply_dto_projection(entry, dto_type) for entry in decoded]
                 else:
@@ -178,7 +179,7 @@ def _vtb_return_dto_middleware(dto_type: Any) -> Any:
                 headers = [(k, v) for k, v in response.headers if k.lower() != b"content-length"]
                 return Response(
                     response.status,
-                    msgspec.json.encode(projected),
+                    encode_json_bytes(projected),
                     headers,
                     request.request_id,
                 )
@@ -236,7 +237,7 @@ class _VtbResponseBase:
             return content.encode("utf-8")
         if content is None:
             return b""
-        return msgspec.json.encode(content)"""
+        return encode_json_bytes(content)"""
 
 _HELPER_RESPONSE_CLASS_MIDDLEWARE = """def _vtb_response_class_middleware(response_cls: Any) -> Any:
     async def _middleware(request: Request, call_next: NextHandler) -> Response:
@@ -264,7 +265,7 @@ _HELPER_RESPONSE_CLASS_MIDDLEWARE = """def _vtb_response_class_middleware(respon
                 and response.body
             ):
                 try:
-                    decoded = msgspec.json.decode(response.body)
+                    decoded = decode_json(response.body)
                 except Exception:
                     decoded = response.body
                 rendered = response_cls(decoded, status_code=response.status)
@@ -988,10 +989,11 @@ class _LitestarConverter:
 
     def _mark_hooks_middleware_needed(self) -> None:
         self._needed_hooks_middleware = True
-        self._needed_plain_imports.update(("inspect", "msgspec"))
+        self._needed_plain_imports.add("inspect")
         self._require_from_import("typing", "Any")
         self._require_from_import("vertebra.framework.middleware", "NextHandler")
         self._require_from_import("vertebra._vertebra", "Request", "Response")
+        self._require_from_import("vertebra.utils.serializers", "encode_json_bytes")
 
     def _validate_dto_expr(self, kw: ast.keyword | ast.stmt, *, is_return: bool) -> None:
         val = kw.value if isinstance(kw, (ast.keyword, ast.Assign, ast.AnnAssign)) else None
@@ -1035,6 +1037,7 @@ class _LitestarConverter:
             self._require_from_import("typing", "Any")
             self._require_from_import("vertebra.framework.middleware", "NextHandler")
             self._require_from_import("vertebra._vertebra", "Request", "Response")
+            self._require_from_import("vertebra.utils.serializers", "decode_json", "encode_json_bytes")
             return f"_vtb_return_dto_middleware({val.id})"
         if isinstance(val, ast.Name) and self._is_bound_symbol(val, {"MsgspecDTO", "DataclassDTO"}, ("litestar.dto",)):
             return None
@@ -1075,10 +1078,10 @@ class _LitestarConverter:
             self._needed_response_class_middleware = True
             self._needed_response_base = True
             self._needed_plain_imports.add("contextvars")
-            self._needed_msgspec_import = True
             self._require_from_import("typing", "Any")
             self._require_from_import("vertebra.framework.middleware", "NextHandler")
             self._require_from_import("vertebra._vertebra", "Request", "Response")
+            self._require_from_import("vertebra.utils.serializers", "decode_json")
             return f"_vtb_response_class_middleware({val.id})"
         self._emit_diag(
             kw,
@@ -1792,8 +1795,8 @@ class _LitestarConverter:
         self._needed_response_base = True
         self._require_from_import("vertebra._vertebra", "Response")
         self._needed_plain_imports.add("contextvars")
-        self._needed_msgspec_import = True
         self._require_from_import("typing", "Any")
+        self._require_from_import("vertebra.utils.serializers", "encode_json_bytes")
 
         if info.has_complex_overrides:
             self._emit_diag(

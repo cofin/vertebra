@@ -1,26 +1,93 @@
 """Shared WSGI/ASGI fastpath dispatcher skeleton for Flask and Django extensions."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+import msgspec
 
 from vertebra._vertebra import Request, Response
 from vertebra.server.routing.compiled import CompiledRouteBase, resolve_wsgi_relative_path
 from vertebra.server.routing.direct import (
+    DEFAULT_MAX_BODY_SIZE,
+    PayloadTooLargeError,
     extract_scope_body_fast,
     resolve_relative_path,
     wrap_asgi_fastpath,
 )
+from vertebra.utils.serializers import decode_json, get_default_json_serializer
+from vertebra.utils.serializers.pydantic import get_pydantic_type_adapter, get_pydantic_validator
 
 if TYPE_CHECKING:
     from vertebra._vertebra import WsgiEnviron
 
 __all__ = (
     "CompiledRouterProtocol",
+    "InvalidRequestBodyError",
     "RouteCompilerProtocol",
     "WsgiDirectRouteBase",
+    "WsgiStreamResponse",
+    "decode_typed_json_body",
     "http_status_line",
+    "read_bounded_wsgi_input",
 )
+
+
+class InvalidRequestBodyError(ValueError):
+    """Raised when a plain WSGI request body carries an invalid ``CONTENT_LENGTH``."""
+
+
+class WsgiStreamResponse(msgspec.Struct, frozen=True):
+    """Streaming WSGI response returned after a view has already executed."""
+
+    status: int
+    headers: list[tuple[str, str]]
+    chunks: Iterable[Any]
+
+
+def read_bounded_wsgi_input(
+    wsgi_inp: Any,
+    environ: Mapping[str, Any],
+    *,
+    max_bytes: int = DEFAULT_MAX_BODY_SIZE,
+) -> bytes:
+    """Read a plain ``wsgi.input`` stream bounded by ``CONTENT_LENGTH`` and ``max_bytes``."""
+    raw_len = environ.get("CONTENT_LENGTH")
+    if raw_len not in (None, ""):
+        try:
+            content_length = int(str(raw_len).strip())
+        except ValueError as exc:
+            raise InvalidRequestBodyError from exc
+        if content_length < 0:
+            raise InvalidRequestBodyError
+        if content_length > max_bytes:
+            raise PayloadTooLargeError(max_bytes)
+        raw = wsgi_inp.read(content_length)
+        return _ensure_utf8_bytes(raw)
+    data = _ensure_utf8_bytes(wsgi_inp.read(max_bytes + 1))
+    if len(data) > max_bytes:
+        raise PayloadTooLargeError(max_bytes)
+    return data
+
+
+def decode_typed_json_body(
+    raw: bytes,
+    body_type: Any,
+    *,
+    is_pydantic: bool,
+    is_msgspec: bool,
+) -> Any:
+    """Decode raw JSON bytes for Pydantic, msgspec, or untyped WSGI request bodies."""
+    if is_pydantic and body_type is not None:
+        validator = get_pydantic_validator(body_type)
+        if validator is not None:
+            validate_json = getattr(validator, "validate_json", None)
+            if callable(validate_json):
+                return validate_json(raw)
+        return get_pydantic_type_adapter(body_type).validate_json(raw)
+    if is_msgspec and body_type is not None and body_type is not Any:
+        return get_default_json_serializer().get_decoder(body_type)(raw)
+    return decode_json(raw)
 
 
 def http_status_line(status: int) -> str:
@@ -103,7 +170,6 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         body: bytes | None = None,
     ) -> tuple[int, list[tuple[bytes, bytes]], bytes] | None:
         """Dispatch an ASGI request directly through an opt-in sync or async host view."""
-        _ = send
         scope_type = scope.get("type", "http")
         if scope_type != "http":
             return None
@@ -157,9 +223,26 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         dispatched = self._dispatch_view(compiled, request_input, params, allow_async=True)
         if dispatched is None:
             return None
-        resp = dispatched if isinstance(dispatched, Response) else await dispatched
+        resp = dispatched if isinstance(dispatched, Response | WsgiStreamResponse) else await dispatched
         if resp is None:
             return None
+        if isinstance(resp, WsgiStreamResponse):
+            byte_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in resp.headers]
+            if callable(send):
+                send_fn = cast("Callable[[dict[str, Any]], Awaitable[Any]]", send)
+                await send_fn({"type": "http.response.start", "status": int(resp.status), "headers": byte_headers})
+                close_fn = getattr(resp.chunks, "close", None)
+                try:
+                    for chunk in resp.chunks:
+                        chunk_bytes = _ensure_utf8_bytes(chunk)
+                        if chunk_bytes:
+                            await send_fn({"type": "http.response.body", "body": chunk_bytes, "more_body": True})
+                    await send_fn({"type": "http.response.body", "body": b"", "more_body": False})
+                finally:
+                    if callable(close_fn):
+                        close_fn()
+                return None
+            return int(resp.status), byte_headers, _collect_stream_bytes(resp.chunks)
         resp_headers = resp.headers
         headers_list = resp_headers if type(resp_headers) is list else list(resp_headers)
         resp_body = resp.body
@@ -181,6 +264,9 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         if not self._is_route_eligible(compiled):
             return None
         dispatched = self._dispatch_view(compiled, environ, params, allow_async=False)
+        if isinstance(dispatched, WsgiStreamResponse):
+            start_response(http_status_line(int(dispatched.status)), dispatched.headers)
+            return cast("list[bytes]", dispatched.chunks)
         if not isinstance(dispatched, Response):
             return None
         resp_body = dispatched.body
@@ -239,7 +325,7 @@ class WsgiDirectRouteBase[CompilerT: RouteCompilerProtocol, RouteT: CompiledRout
         path_params: dict[str, str],
         *,
         allow_async: bool = False,
-    ) -> Response | Awaitable[Response | None] | None:
+    ) -> Response | WsgiStreamResponse | Awaitable[Response | WsgiStreamResponse | None] | None:
         """Execute ``compiled`` for a matched WSGI/native or ASGI request."""
         _ = (compiled, request_or_environ, path_params, allow_async)
         msg = f"{type(self).__name__} must implement _dispatch_view()"
@@ -258,6 +344,25 @@ def _ensure_bytes(value: Any) -> bytes:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     return str(value).encode("latin-1")
+
+
+def _ensure_utf8_bytes(value: Any) -> bytes:
+    """Convert a body chunk into ``bytes``, encoding text values as UTF-8."""
+    if type(value) is bytes:
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return str(value).encode("utf-8")
+
+
+def _collect_stream_bytes(chunks: Iterable[Any]) -> bytes:
+    """Buffer a synchronous chunk iterable into ``bytes`` and close it when supported."""
+    close_fn = getattr(chunks, "close", None)
+    try:
+        return b"".join(_ensure_utf8_bytes(chunk) for chunk in chunks)
+    finally:
+        if callable(close_fn):
+            close_fn()
 
 
 async def _default_asgi_fallback(_scope: Any, _receive: Any, send: Any) -> None:

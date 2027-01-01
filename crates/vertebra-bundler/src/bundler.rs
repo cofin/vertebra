@@ -256,7 +256,7 @@ fn compute_output_rel_path(spec: &BundleEntrySpec, entry_path: &Path, code: &str
     }
 
     let digest = Sha256::digest(code.as_bytes());
-    let short_hash = &hex::encode(digest)[..8];
+    let short_hash = hex::encode(&digest[..4]);
     let rel_path = Path::new(&base_rel);
     let stem = rel_path
         .file_stem()

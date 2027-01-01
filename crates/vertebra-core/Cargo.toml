@@ -14,7 +14,6 @@ crate-type = ["lib"]
 [dependencies]
 crossbeam-channel = { workspace = true }
 crossbeam-utils = { workspace = true }
-fnv = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
@@ -29,7 +28,7 @@ twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 http = { workspace = true }
 http-body-util = { workspace = true, optional = true }
 multer = { workspace = true, optional = true }
@@ -48,7 +47,7 @@ zstd = { workspace = true, optional = true }
 default = ["compression", "gcp-auth"]
 compression = ["dep:lz4_flex", "dep:zstd"]
 gcp-auth = ["dep:http-body-util", "dep:jsonwebtoken", "dep:reqwest", "dep:url", "dep:chrono", "tokio/process", "tokio/time"]
-multipart = ["dep:multer", "dep:futures"]
+multipart = ["dep:multer", "dep:futures-util"]
 pyo3 = ["dep:pyo3", "tokio/rt", "tokio/rt-multi-thread"]
 rustls-provider = ["dep:rustls"]
 tls-client = ["rustls-provider", "dep:webpki-root-certs"]

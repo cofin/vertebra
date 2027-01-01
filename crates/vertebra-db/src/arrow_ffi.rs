@@ -938,3 +938,59 @@ pub fn try_extract_arrow_ffi(
 
     Ok(None)
 }
+
+/// Extracted Arrow bulk-load input ready to hand off-GIL before decoding raw IPC bytes.
+#[derive(Debug)]
+pub enum ArrowInputPayload {
+    /// Already imported Arrow C Data / C Stream Interface reader or batches.
+    Ffi(ArrowFfiInput),
+    /// Owned raw Arrow IPC stream/file or `VTBARROW`-framed bytes awaiting off-GIL decoding.
+    Ipc(Vec<u8>),
+}
+
+#[cfg(feature = "arrow-shm")]
+impl ArrowInputPayload {
+    /// Decode raw IPC or `VTBARROW` bytes into an [`ArrowFfiInput`], passing `Ffi` through.
+    pub fn into_ffi(self) -> Result<ArrowFfiInput, String> {
+        match self {
+            Self::Ffi(input) => Ok(input),
+            Self::Ipc(bytes) => decode_arrow_ipc_or_vtbarrow(&bytes),
+        }
+    }
+}
+
+/// Extract an [`ArrowInputPayload`] on the Python thread without decoding raw IPC/VTBARROW bytes.
+///
+/// Checks the Arrow PyCapsule Interface first, then `bytes`/`bytearray`, optional `read_bytes()`
+/// when `allow_read_bytes` is `true`, and C-contiguous `u8` Python buffers. Returns `Ok(None)`
+/// when `source` exposes none of those interfaces.
+#[cfg(feature = "pyo3")]
+pub fn try_extract_arrow_payload(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    allow_read_bytes: bool,
+) -> PyResult<Option<ArrowInputPayload>> {
+    if let Some(ffi_input) = try_extract_arrow_ffi(py, source)? {
+        return Ok(Some(ArrowInputPayload::Ffi(ffi_input)));
+    }
+    if let Some(bytes) = crate::py_bytes::copy_bytes_like(source) {
+        return Ok(Some(ArrowInputPayload::Ipc(bytes)));
+    }
+    if allow_read_bytes
+        && let Some(read_bytes) = source.getattr_opt(pyo3::intern!(py, "read_bytes"))?
+    {
+        let raw_obj = read_bytes.call0()?;
+        let bytes = if let Some(b) = crate::py_bytes::copy_bytes_like(&raw_obj) {
+            b
+        } else if let Some(b) = crate::py_bytes::copy_contiguous_buffer(&raw_obj)? {
+            b
+        } else {
+            raw_obj.extract::<Vec<u8>>()?
+        };
+        return Ok(Some(ArrowInputPayload::Ipc(bytes)));
+    }
+    if let Some(bytes) = crate::py_bytes::copy_contiguous_buffer(source)? {
+        return Ok(Some(ArrowInputPayload::Ipc(bytes)));
+    }
+    Ok(None)
+}

@@ -14,14 +14,30 @@ inputs:
     description: Artifact retention period in days when artifact-name is set
     required: false
     default: "1"
+  install-for-checks:
+    description: Whether to run bun install even when the built TypeScript bundle hits cache
+    required: false
+    default: "true"
 
 runs:
   using: composite
   steps:
+    - name: Cache built TypeScript client bundle
+      id: ts-bundle-cache
+      if: inputs.build == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          python/vertebra/server/_js/bundle/
+          js/vertebra-client/dist/
+        key: ts-bundle-${{ runner.os }}-${{ hashFiles('js/vertebra-client/**') }}
+
     - name: Setup Bun
+      if: inputs.install-for-checks == 'true' || steps.ts-bundle-cache.outputs.cache-hit != 'true'
       uses: oven-sh/setup-bun@v2
 
     - name: Cache Bun install cache
+      if: inputs.install-for-checks == 'true' || steps.ts-bundle-cache.outputs.cache-hit != 'true'
       uses: actions/cache@v6
       with:
         path: ~/.bun/install/cache
@@ -30,13 +46,15 @@ runs:
           bun-${{ runner.os }}-
 
     - name: Install and optionally build TypeScript client
+      if: inputs.install-for-checks == 'true' || steps.ts-bundle-cache.outputs.cache-hit != 'true'
       shell: bash
       working-directory: js/vertebra-client
       env:
         RUN_BUILD: ${{ inputs.build }}
+        BUNDLE_HIT: ${{ steps.ts-bundle-cache.outputs.cache-hit }}
       run: |
         bun install --frozen-lockfile
-        if [ "$RUN_BUILD" = "true" ]; then
+        if [ "$RUN_BUILD" = "true" ] && [ "$BUNDLE_HIT" != "true" ]; then
           bun run build
         fi
 

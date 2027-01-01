@@ -22,7 +22,6 @@ from collections.abc import (
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, Union, cast, get_args, get_origin
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.di._helpers import (
     bounded_repr,
@@ -34,7 +33,7 @@ from vertebra.di._helpers import (
     suggest_key,
 )
 from vertebra.typing import Empty, VertebraError
-from vertebra.utils.type_guards import expand_type_alias
+from vertebra.utils.type_guards import expand_type_alias, is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from vertebra.di._context import DIContext
@@ -907,7 +906,7 @@ def inspect_callable_bindings(
             has_typed_init = getattr(plugin, "has_typed_init", None)
             if callable(has_typed_init) and has_typed_init(unwrapped_fn):
                 sig, plugin_hints = plugin.get_typed_init(unwrapped_fn)
-                factory_map = _struct_factory_map(unwrapped_fn) if is_struct_type(unwrapped_fn) else None
+                factory_map = _struct_factory_map(unwrapped_fn) if is_msgspec_struct_type(unwrapped_fn) else None
                 return _bindings_from_signature(
                     sig,
                     plugin_hints,
@@ -916,7 +915,7 @@ def inspect_callable_bindings(
                     factory_map=factory_map,
                 )
 
-        if is_struct_type(unwrapped_fn) and unwrapped_fn is not msgspec.Struct:
+        if is_msgspec_struct_type(unwrapped_fn) and unwrapped_fn is not msgspec.Struct:
             return _bindings_from_struct(unwrapped_fn)
 
         if unwrapped_fn.__init__ is object.__init__:

@@ -84,10 +84,6 @@ pub(super) struct GcsComposeContext {
 }
 
 impl GcsComposeContext {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal GCS compose context bundles backend configuration fields"
-    )]
     pub(super) fn new(
         bucket: String,
         base_url: String,

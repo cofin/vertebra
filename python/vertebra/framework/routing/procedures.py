@@ -9,7 +9,6 @@ import typing
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import Request
 from vertebra.di import (
@@ -40,6 +39,7 @@ from vertebra.utils.serializers import (
     decode_json,
 )
 from vertebra.utils.text import snake_case
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -179,7 +179,7 @@ class Procedure(msgspec.Struct, frozen=True, kw_only=True):
                 if binding.marker is not None or unwrapped in (Request, DIContext, Procedure):
                     continue
                 if inspect.isclass(binding.annotation) and (
-                    is_struct_type(binding.annotation)
+                    is_msgspec_struct_type(binding.annotation)
                     or dataclasses.is_dataclass(binding.annotation)
                     or hasattr(binding.annotation, "__pydantic_validator__")
                     or hasattr(binding.annotation, "__attrs_attrs__")

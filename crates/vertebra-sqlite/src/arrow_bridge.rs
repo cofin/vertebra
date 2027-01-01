@@ -1,6 +1,5 @@
 //! Zero-copy VTBARROW shared-memory Arrow IPC streaming and bulk Arrow table ingestion.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -26,7 +25,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use rusqlite::types::ValueRef;
-use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
 use vertebra_db::arrow_shm::ShmArrowBatchWriter;
 use vertebra_db::civil::{
@@ -39,22 +37,7 @@ use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue};
 
 /// Payload representation of an Arrow query result set.
-#[derive(Clone, Debug)]
-pub enum ArrowResultPayload {
-    /// Zero-copy `VTBARROW` shared-memory region.
-    Shm {
-        shm_name: String,
-        byte_len: usize,
-        row_count: usize,
-        region: Arc<ShmRegion>,
-    },
-    /// Inline IPC bytes fallback for small or empty payloads.
-    Inline {
-        ipc_bytes: Vec<u8>,
-        row_count: usize,
-        columns: Vec<String>,
-    },
-}
+pub type ArrowResultPayload = vertebra_db::ArrowIpcDelivery;
 
 enum ColumnBuilder {
     Int32(Int32Builder),
@@ -677,33 +660,7 @@ fn format_time_micros(total_us: i64, buf: &mut String) {
 }
 
 fn format_decimal128_into(val: i128, scale: i8, buf: &mut String) {
-    buf.clear();
-    if scale <= 0 {
-        let _ = write!(buf, "{val}");
-        if scale < 0 {
-            for _ in 0..scale.unsigned_abs() {
-                buf.push('0');
-            }
-        }
-        return;
-    }
-    let scale_u = scale as u32;
-    let factor = 10_u128.pow(scale_u);
-    let abs = val.unsigned_abs();
-    let int_part = abs / factor;
-    let frac_part = abs % factor;
-    if val < 0 {
-        buf.push('-');
-    }
-    let _ = write!(buf, "{int_part}");
-    if frac_part != 0 {
-        buf.push('.');
-        let start = buf.len();
-        let _ = write!(buf, "{frac_part:0width$}", width = scale_u as usize);
-        while buf.len() > start && buf.as_bytes()[buf.len() - 1] == b'0' {
-            buf.pop();
-        }
-    }
+    vertebra_db::sql_text::format_decimal128_into(val, scale, true, buf);
 }
 
 /// Per-column typed Arrow array binder bound once per [`RecordBatch`] so inner row loops bind

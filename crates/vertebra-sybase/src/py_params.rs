@@ -14,25 +14,9 @@ use crate::errors::SybaseError;
 use crate::params::{RewrittenSql, SybaseParam, ensure_single_style, rewrite_sybase_sql};
 
 static PY_MAPPING_ABC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static PY_JSON_ENCODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 fn encode_json_param(obj: &Bound<'_, PyAny>) -> Result<String, SybaseError> {
-    let py = obj.py();
-    let encoder = PY_JSON_ENCODE
-        .get_or_try_init(py, || {
-            if let Ok(ser) = py.import("vertebra.utils.serializers")
-                && let Ok(func) = ser.getattr("encode_json")
-            {
-                return Ok::<Py<PyAny>, PyErr>(func.unbind());
-            }
-            let json_mod = py.import("json")?;
-            Ok(json_mod.getattr("dumps")?.unbind())
-        })
-        .map_err(|e| SybaseError::data(format!("failed to load JSON serializer: {e}")))?;
-    encoder
-        .bind(py)
-        .call1((obj,))
-        .and_then(|v| v.extract::<String>())
+    vertebra_db::py_cursor::encode_json_param(obj)
         .map_err(|e| SybaseError::data(format!("failed to serialize Sybase JSON parameter: {e}")))
 }
 

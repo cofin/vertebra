@@ -255,7 +255,11 @@ impl ShmDispatcher {
             }
         }));
 
-        let shard_capacity = max_inflight / CORRELATION_SHARDS;
+        let shard_capacity = if max_inflight == 0 {
+            0
+        } else {
+            max_inflight.div_ceil(CORRELATION_SHARDS)
+        };
 
         Arc::new(Self {
             workers,
@@ -967,48 +971,40 @@ impl ShmDispatcher {
         CORRELATION_SHARDS
     }
 
-    /// Sweep for expired entries across all shards, sending `504` outside shard locks.
+    /// Sweep for closed-receiver and expired entries across all shards in one pass,
+    /// sending `504` responses outside shard locks.
     pub fn sweep_expired(&self, timeout: Duration) -> usize {
         self.streams.sweep_closed();
-        self.sweep_closed_pending();
+        let expired_count = self
+            .table
+            .sweep_closed_and_expired(timeout, |closed, expired| {
+                if !closed.is_empty() {
+                    let mut backlog = self
+                        .closed_backlog
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for (cid, worker_id) in closed {
+                        self.decrement_worker_active(worker_id as usize, 1);
+                        if let Some(state) = self.workers.get(worker_id as usize)
+                            && !state.ring_pair.push_closed_stream(cid.raw())
+                        {
+                            push_bounded(&mut backlog, (worker_id, cid.raw()));
+                        }
+                    }
+                }
+                for (reply, worker_id) in expired {
+                    self.decrement_worker_active(worker_id as usize, 1);
+                    let _ = reply.send(PendingResponse {
+                        status: 504,
+                        headers_mp: bytes::Bytes::new(),
+                        body: bytes::Bytes::from_static(b"Gateway Timeout"),
+                        stream_rx: None,
+                    });
+                }
+            });
         self.retry_closed_streams();
         self.retry_stream_credits();
-        self.table.sweep_expired(timeout, |expired| {
-            for (reply, worker_id) in expired {
-                self.decrement_worker_active(worker_id as usize, 1);
-                let _ = reply.send(PendingResponse {
-                    status: 504,
-                    headers_mp: bytes::Bytes::new(),
-                    body: bytes::Bytes::from_static(b"Gateway Timeout"),
-                    stream_rx: None,
-                });
-            }
-        })
-    }
-
-    fn sweep_closed_pending(&self) {
-        for (shard_idx, shard) in self.table.shards.iter().enumerate() {
-            let closed = {
-                let mut slab = shard.lock().unwrap_or_else(PoisonError::into_inner);
-                slab.take_closed_with_worker(shard_idx as u8)
-            };
-            if closed.is_empty() {
-                continue;
-            }
-            self.table.sub_active(closed.len());
-            let mut backlog = self
-                .closed_backlog
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (cid, worker_id) in closed {
-                self.decrement_worker_active(worker_id as usize, 1);
-                if let Some(state) = self.workers.get(worker_id as usize)
-                    && !state.ring_pair.push_closed_stream(cid.raw())
-                {
-                    push_bounded(&mut backlog, (worker_id, cid.raw()));
-                }
-            }
-        }
+        expired_count
     }
 
     /// Retry closed-stream notices that found their worker's ring full.
@@ -1523,7 +1519,7 @@ mod tests {
         let cid_closed = snap.node(1).correlation_id;
 
         drop(rx_closed);
-        shm.sweep_closed_pending();
+        assert_eq!(shm.sweep_expired(Duration::from_secs(60)), 0);
 
         assert_eq!(shm.in_flight(), 1);
         assert_eq!(shm.worker_in_flight(0), 1);
@@ -1531,7 +1527,7 @@ mod tests {
         rp.drain_closed_streams(&mut closed_ids);
         assert_eq!(closed_ids, vec![cid_closed]);
 
-        shm.sweep_closed_pending();
+        assert_eq!(shm.sweep_expired(Duration::from_secs(60)), 0);
         closed_ids.clear();
         rp.drain_closed_streams(&mut closed_ids);
         assert!(closed_ids.is_empty());

@@ -15,6 +15,7 @@ from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.models import ResourceEntry
 from vertebra.telemetry.genai import inject_w3c_trace_context
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
+from vertebra.utils.json_pointer import resolve_json_pointer
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
@@ -75,23 +76,14 @@ def _resolve_json_pointer(doc: dict[str, Any], ref: str) -> Any:
         raise ValueError(f"Cyclic root $ref is not supported: {ref!r}")
     if not ref.startswith("#/"):
         raise ValueError(f"Invalid local JSON Pointer $ref: {ref!r}")
-    current: Any = doc
-    for raw_token in ref[2:].split("/"):
-        token = raw_token.replace("~1", "/").replace("~0", "~")
-        if isinstance(current, dict):
-            if token not in current:
-                raise ValueError(f"Unresolvable $ref target: {ref!r}")
-            current = current[token]
-        elif isinstance(current, list):
-            if not token.isdigit():
-                raise ValueError(f"Invalid list index in $ref: {ref!r}")
-            idx = int(token)
-            if idx < 0 or idx >= len(current):
-                raise ValueError(f"Out-of-range list index in $ref: {ref!r}")
-            current = current[idx]
-        else:
-            raise ValueError(f"Unresolvable $ref target: {ref!r}")
-    return current
+    try:
+        return resolve_json_pointer(doc, ref, unquote_fragment=True, list_only=True)
+    except KeyError as exc:
+        raise ValueError(f"Unresolvable $ref target: {ref!r}") from exc
+    except ValueError as exc:
+        raise ValueError(f"Invalid list index in $ref: {ref!r}") from exc
+    except IndexError as exc:
+        raise ValueError(f"Out-of-range list index in $ref: {ref!r}") from exc
 
 
 def _validate_and_deref(

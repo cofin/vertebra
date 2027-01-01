@@ -512,7 +512,7 @@ lint-rs:                                            ## Check Rust formatting and
 	@(cargo clippy --locked --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server -- -D warnings)
 
 .PHONY: lint-all
-lint-all: lint-ts lint-py stubtest lint-rs          ## Check formatting, linting, and types without mutating files (CI)
+lint-all: lint-ts lint-py stubtest lint-rs review-check ## Check formatting, linting, and types without mutating files (CI)
 	@echo "${OK} All lint checks passed"
 
 .PHONY: review-check

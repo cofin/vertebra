@@ -616,10 +616,6 @@ impl Drop for WorkerExitGuard {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Supervisor worker carries replication connection, queue, and protocol configuration"
-)]
 async fn run_supervisor_worker(
     shared: Arc<SupervisorShared>,
     config: PostgresConfig,

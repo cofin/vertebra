@@ -18,6 +18,7 @@ import pytest
 import yaml
 from tools.scripts import build_ci_wheels as build_ci_wheels_mod
 from tools.scripts import build_server_binary as build_server_binary_mod
+from tools.scripts import check_package_metadata as check_package_metadata_mod
 from tools.scripts import smoke_vtb_run as smoke_vtb_run_mod
 from tools.scripts.build_server_binary import ServerBinaryBuilder, ServerBinaryTarget, retag_server_wheel
 from tools.scripts.smoke_vtb_run import SmokeScenario, VtbRunSmoke
@@ -1159,3 +1160,86 @@ def test_sync_editable_pth_deduplicates_purelib_and_platlib(
 
     build_ci_wheels_mod._sync_editable_pth(tmp_path / "python", src_py, enabled=False)
     assert not (purelib / "_vertebra_editable.pth").exists()
+
+
+def test_repack_python_wheels_refreshes_sources_and_preserves_binaries(tmp_path: Path) -> None:
+    """Verify repack replaces stale wheel modules, drops deleted files, and keeps compiled binaries."""
+    repo_root = Path(__file__).resolve().parents[4]
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    core_wheel = wheel_dir / "vertebra_core-0.14.0-cp312-cp312-linux_x86_64.whl"
+    server_wheel = wheel_dir / "vertebra_server-0.14.0-cp312-cp312-linux_x86_64.whl"
+    with zipfile.ZipFile(core_wheel, "w") as zf:
+        zf.writestr("vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so", b"ELF-CORE")
+        zf.writestr("vertebra/__init__.py", "stale = True\n")
+        zf.writestr("vertebra/deleted_module.py", "gone = True\n")
+        zf.writestr(
+            "vertebra_core-0.14.0.dist-info/METADATA",
+            "Name: vertebra-core\nVersion: 0.14.0\nRequires-Dist: msgspec>=0.23.0\n",
+        )
+        zf.writestr("vertebra_core-0.14.0.dist-info/RECORD", "")
+    with zipfile.ZipFile(server_wheel, "w") as zf:
+        zf.writestr("vertebra_server-0.14.0.data/scripts/vertebra-server", b"ELF-SRV")
+        zf.writestr("vertebra_server-0.14.0.data/scripts/vtb", b"ELF-VTB")
+        zf.writestr("vertebra/framework/stale.py", "gone = True\n")
+        zf.writestr(
+            "vertebra_server-0.14.0.dist-info/METADATA",
+            "Name: vertebra-server\nVersion: 0.14.0\nRequires-Dist: vertebra-core==0.14.0\nRequires-Dist: click>=8.1\n",
+        )
+        zf.writestr("vertebra_server-0.14.0.dist-info/RECORD", "")
+
+    build_ci_wheels_mod.repack_python_wheels(repo_root, wheel_dir=wheel_dir)
+
+    with zipfile.ZipFile(core_wheel) as zf:
+        core_names = set(zf.namelist())
+        assert zf.read("vertebra/_vertebra.cpython-312-x86_64-linux-gnu.so") == b"ELF-CORE"
+        assert "vertebra/deleted_module.py" not in core_names
+        assert zf.read("vertebra/__init__.py") == (repo_root / "python" / "vertebra" / "__init__.py").read_bytes()
+        assert "vertebra/framework/__init__.py" not in core_names
+        record_text = zf.read("vertebra_core-0.14.0.dist-info/RECORD").decode("utf-8")
+        assert "vertebra/__init__.py,sha256=" in record_text
+    with zipfile.ZipFile(server_wheel) as zf:
+        server_names = set(zf.namelist())
+        assert zf.read("vertebra_server-0.14.0.data/scripts/vertebra-server") == b"ELF-SRV"
+        assert "vertebra/framework/stale.py" not in server_names
+        assert "vertebra/framework/__init__.py" in server_names
+        assert "vertebra/__init__.py" not in server_names
+
+    core_vtb = {n for n in core_names if n.startswith("vertebra/")}
+    server_vtb = {n for n in server_names if n.startswith("vertebra/")}
+    assert core_vtb.isdisjoint(server_vtb)
+
+
+def test_check_package_metadata_parity_passes_and_detects_drift(tmp_path: Path) -> None:
+    """Verify check_package_metadata detects version, pin, Python floor, and extras drift."""
+    repo_root = Path(__file__).resolve().parents[4]
+    assert check_package_metadata_mod.find_parity_problems(repo_root) == []
+
+    fake_root = tmp_path / "repo"
+    (fake_root / "crates" / "vertebra-http").mkdir(parents=True)
+    (fake_root / "crates" / "vertebra-sqlite").mkdir(parents=True)
+    (fake_root / "python" / "vertebra").mkdir(parents=True)
+    (fake_root / "js" / "vertebra-client").mkdir(parents=True)
+    (fake_root / "pyproject.toml").write_text(
+        '[project]\nversion = "1.0.0"\nrequires-python = ">=3.12"\n'
+        '[project.optional-dependencies]\nserver = ["vertebra-server==1.0.0"]\nsqlite = ["vertebra-sqlite==1.0.0"]\n',
+        encoding="utf-8",
+    )
+    (fake_root / "crates" / "vertebra-http" / "pyproject.toml").write_text(
+        '[project]\nversion = "1.0.0"\nrequires-python = ">=3.13"\ndependencies = ["vertebra-core==0.9.0"]\n',
+        encoding="utf-8",
+    )
+    (fake_root / "crates" / "vertebra-sqlite" / "pyproject.toml").write_text(
+        '[project]\nversion = "0.9.0"\nrequires-python = ">=3.12"\ndependencies = ["vertebra-core==1.0.0"]\n',
+        encoding="utf-8",
+    )
+    (fake_root / "python" / "vertebra" / "__init__.py").write_text('__version__ = "1.0.0"\n', encoding="utf-8")
+    (fake_root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.0"\n', encoding="utf-8")
+    (fake_root / "js" / "vertebra-client" / "package.json").write_text('{"version": "0.8.0"}\n', encoding="utf-8")
+
+    problems = "\n".join(check_package_metadata_mod.find_parity_problems(fake_root, expected_version="v1.0.0"))
+    assert "requires-python" in problems
+    assert "missing exact pin" in problems
+    assert "optional-dependencies drift" in problems
+    assert "vertebra-sqlite/pyproject.toml: version" in problems
+    assert "package.json: version" in problems

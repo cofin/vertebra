@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -302,3 +303,84 @@ async def test_async_stream_final_frame_reflects_trailers(
     )
     assert [frame[4] for frame in frames[1:-1]] == [b"one", b"two"]
     assert frames[-1] == expected_last
+
+
+def test_collect_sync_stream_bytes_logs_close_failure(caplog: pytest.LogCaptureFixture) -> None:
+    """Raising close() on a sync stream iterator logs at DEBUG without masking the body."""
+
+    class _BadCloseIter:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __iter__(self) -> "_BadCloseIter":
+            return self
+
+        def __next__(self) -> bytes:
+            if self._done:
+                raise StopIteration
+            self._done = True
+            return b"payload"
+
+        def close(self) -> None:
+            msg = "sync close boom"
+            raise RuntimeError(msg)
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.server.responses.streaming"):
+        data = streaming_mod.collect_sync_stream_bytes(_BadCloseIter())
+
+    assert data == b"payload"
+    assert any(
+        record.levelno == logging.DEBUG and "Failed to close sync stream" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+async def test_collect_async_stream_bytes_logs_aclose_failure(caplog: pytest.LogCaptureFixture) -> None:
+    """Raising aclose() on an async stream iterator logs at DEBUG without masking the body."""
+
+    class _BadAcloseIter:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "_BadAcloseIter":
+            return self
+
+        async def __anext__(self) -> bytes:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return b"async-payload"
+
+        async def aclose(self) -> None:
+            msg = "async close boom"
+            raise RuntimeError(msg)
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.server.responses.streaming"):
+        data = await streaming_mod.collect_async_stream_bytes(_BadAcloseIter())
+
+    assert data == b"async-payload"
+    assert any(
+        record.levelno == logging.DEBUG and "Failed to async-close stream" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_notify_direct_error_logs_hook_failure_at_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Raising on_direct_error hook logs at WARNING with exc_info instead of failing silently."""
+
+    class _BadErrorHook:
+        def __call__(self, response: Any, _request: Any) -> Any:
+            return response
+
+        def on_direct_error(self, _request: Any, _exc: BaseException) -> None:
+            msg = "error hook boom"
+            raise RuntimeError(msg)
+
+    ctx = ExceptionDispatchContext(before_send=(_BadErrorHook(),))
+    req = Request.from_parts("GET", "/err", request_id=77)
+    with caplog.at_level(logging.WARNING, logger="vertebra.server.responses.streaming"):
+        streaming_mod._notify_direct_error(ctx, req, ValueError("stream err"))
+
+    records = [r for r in caplog.records if r.levelno == logging.WARNING and "on_direct_error hook" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info is not None

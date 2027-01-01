@@ -30,7 +30,7 @@ from vertebra.db.cloud._common import (
     validate_connector_retry_config,
 )
 from vertebra.db.cloud.gcp import AlloyDBConfig, CloudSQLConfig
-from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver
+from vertebra.db.driver._common import POSTGRES_DIALECT_TAG, BaseDatabaseConfig, build_dialer_driver, redact_dsn
 from vertebra.typing import ImproperConfigurationError
 
 __all__ = (
@@ -392,12 +392,4 @@ class PostgreSQLConfig(BaseDatabaseConfig, frozen=True, kw_only=True):
     @staticmethod
     def _redact_dsn(dsn: str) -> str:
         """Return a DSN representation with embedded userinfo or libpq passwords masked."""
-        redacted = dsn
-        if "://" in redacted:
-            scheme, rest = redacted.split("://", 1)
-            if "@" in rest:
-                userinfo, tail = rest.split("@", 1)
-                if ":" in userinfo:
-                    user, _ = userinfo.split(":", 1)
-                    redacted = f"{scheme}://{user}:***@{tail}"
-        return _DSN_PASSWORD_RE.sub(r"\1***", redacted)
+        return _DSN_PASSWORD_RE.sub(r"\1***", redact_dsn(dsn, token="***"))

@@ -6,7 +6,6 @@ import logging
 import sys
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, unquote
@@ -32,6 +31,7 @@ from vertebra.agent.bots.types import (
     BotWebhookResponse,
     encode_hitl_action_id,
 )
+from vertebra.agent.core.cache import BoundedDedupSet
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.utils.concurrency import TaskGroup, shield_cleanup
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
@@ -215,8 +215,10 @@ class DiscordBotAdapter:
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._interrupt_cache: dict[tuple[str, str], tuple[str, str, tuple[tuple[str, str, bool], ...]]] = {}
         self._interrupt_cache_lock = threading.Lock()
-        self._seen_events: OrderedDict[str, float] = OrderedDict()
-        self._seen_events_lock = threading.Lock()
+        self._seen_events: BoundedDedupSet[str] = BoundedDedupSet(
+            max_size=_MAX_SEEN_EVENT_IDS,
+            ttl_seconds=max(config.timestamp_tolerance_s, 300.0),
+        )
         self._client_lock = threading.Lock()
         if client is None:
             owned = AsyncHttpClient(follow_redirects=False, timeout_s=config.request_timeout_s)
@@ -572,22 +574,7 @@ class DiscordBotAdapter:
         close_http_client(owned)
 
     def _record_event_id(self, event_id: str) -> bool:
-        now = float(self._clock())
-        ttl = max(self.config.timestamp_tolerance_s, 300.0)
-        expired_cutoff = now - ttl
-        with self._seen_events_lock:
-            while self._seen_events:
-                _, oldest_ts = next(iter(self._seen_events.items()))
-                if oldest_ts < expired_cutoff:
-                    self._seen_events.popitem(last=False)
-                else:
-                    break
-            if event_id in self._seen_events:
-                return True
-            if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
-                self._seen_events.popitem(last=False)
-            self._seen_events[event_id] = now
-            return False
+        return self._seen_events.seen_or_add(event_id, now=float(self._clock()))
 
     def _discord_message_payload(self, response: BotResponse) -> dict[str, Any]:
         self._cache_interrupt_metadata(response)

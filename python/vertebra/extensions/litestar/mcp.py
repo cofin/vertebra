@@ -1,10 +1,15 @@
 """Vertebra MCP and A2A integration for litestar-mcp."""
 
 import hashlib
+import inspect
 import re
+from importlib.metadata import version
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import msgspec
+
+from vertebra.extensions.litestar._compat import controller_accepts_owner, supports_v2_layer_resolution
 from vertebra.typing import MissingDependencyError
 from vertebra.utils import module_loader
 from vertebra.utils.module_loader import ensure_module
@@ -12,7 +17,6 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
-    import msgspec
     from a2a.server.agent_execution import AgentExecutor
     from a2a.server.request_handlers import RequestHandler
     from a2a.types import AgentCard
@@ -207,12 +211,11 @@ class ObjectStoreSkillSource:
 
     @staticmethod
     async def _read(get: "Callable[..., Any]", *args: Any) -> Any:
-        inspect_mod = module_loader.ensure_module("inspect")
-        if inspect_mod.iscoroutinefunction(get):
+        if inspect.iscoroutinefunction(get):
             return await get(*args)
         conc_mod = module_loader.ensure_module("vertebra.utils.concurrency")
         value = await conc_mod.run_sync(get, *args)
-        return await value if inspect_mod.isawaitable(value) else value
+        return await value if inspect.isawaitable(value) else value
 
 
 def create_shm_mcp_task_config(
@@ -258,8 +261,7 @@ def create_mcp_plugin(
     del registry
     module = ensure_module("litestar_mcp", package="litestar-mcp")
     supported = getattr(module, "SUPPORTED_PROTOCOL_VERSIONS", ())
-    ver_fn = globals().get("version") or globals()["__getattr__"]("version")
-    installed = re.match(r"(\d+)\.(\d+)\.(\d+)(?:[.+]|$)", ver_fn("litestar-mcp"))
+    installed = re.match(r"(\d+)\.(\d+)\.(\d+)(?:[.+]|$)", version("litestar-mcp"))
     if (
         installed is None
         or tuple(map(int, installed.groups())) < (0, 22, 0)
@@ -299,15 +301,6 @@ def _join_route_path(prefix: str, path: str) -> str:
     return base + leaf or "/"
 
 
-def _controller_accepts_owner(controller_cls: type[Any]) -> bool:
-    inspect_mod = module_loader.ensure_module("inspect")
-    try:
-        params = inspect_mod.signature(controller_cls.__init__).parameters
-    except (TypeError, ValueError):
-        return False
-    return "owner" in params
-
-
 def _collect_route_paths(handlers: "Iterable[Any]", *, litestar: Any, prefix: str = "") -> set[str]:
     paths: set[str] = set()
     for handler in handlers:
@@ -323,7 +316,7 @@ def _collect_route_paths(handlers: "Iterable[Any]", *, litestar: Any, prefix: st
                     )
                 )
         elif isinstance(handler, type) and issubclass(handler, litestar.Controller):
-            if _controller_accepts_owner(handler):
+            if controller_accepts_owner(handler):
                 owner = litestar.Router(path="/", route_handlers=[])
                 controller = handler(owner=owner)
             else:
@@ -341,7 +334,15 @@ def _collect_route_paths(handlers: "Iterable[Any]", *, litestar: Any, prefix: st
                     )
                 )
         else:
-            paths.update(_join_route_path(prefix, path) for path in getattr(handler, "paths", ()) or ())
+            norm_prefix = "" if prefix in {"", "/"} else normalized_path(prefix)
+            dedup_prefix = bool(norm_prefix) and not supports_v2_layer_resolution(handler)
+            for raw_path in getattr(handler, "paths", ()) or ():
+                if dedup_prefix:
+                    norm_path = normalized_path(raw_path)
+                    if norm_path == norm_prefix or norm_path.startswith(f"{norm_prefix}/"):
+                        paths.add(norm_path)
+                        continue
+                paths.add(_join_route_path(prefix, raw_path))
     return paths
 
 
@@ -443,200 +444,103 @@ def mcp_descriptor_handler(plugin: "LitestarMCP", path: str) -> Any:
     )(descriptor)
 
 
-if TYPE_CHECKING:
+class LitestarA2AMount(msgspec.Struct, frozen=True, kw_only=True):
+    """Configure an upstream A2A mount using its protoc-generated AgentCard."""
 
-    class LitestarA2AMount(msgspec.Struct, frozen=True, kw_only=True):
-        """Configure an upstream A2A mount using its protoc-generated AgentCard."""
+    agent_card: "AgentCard"
+    request_handler: "RequestHandler | AgentExecutor"
+    config: "A2AConfig | None" = None
 
-        agent_card: AgentCard
-        request_handler: RequestHandler | AgentExecutor
-        config: A2AConfig | None = None
-
-        def build_plugin(self) -> LitestarA2A: ...
-
-    class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-        """Offload specification and pre-serialized bytes for /.well-known/agent-card.json."""
-
-        path: str = "/.well-known/agent-card.json"
-        body_bytes: bytes
-        etag: str
-        max_age: int = 300
-
-        @classmethod
-        def from_card(
-            cls,
-            card: Any,
-            *,
-            path: str = "/.well-known/agent-card.json",
-            max_age: int = 300,
-        ) -> "WellKnownAgentCardOffload": ...
-
-        @classmethod
-        def from_mcp_config(
-            cls,
-            config: Any,
-            registry: Any = None,
-            *,
-            tool_names: Iterable[str] | None = None,
-            skill_names: Iterable[str] | None = None,
-            path: str = "/.well-known/mcp.json",
-            max_age: int = 300,
-        ) -> "WellKnownAgentCardOffload": ...
-
-        def matches_if_none_match(self, connection: ASGIConnection[Any, Any, Any, Any]) -> bool: ...
-
-        def create_response(self, connection: ASGIConnection[Any, Any, Any, Any]) -> Response[bytes]: ...
-
-else:
-    _CLASS_LOCK = Lock()
-
-    def _get_litestar_a2a_mount_cls() -> type[Any]:
-        cached = globals().get("LitestarA2AMount")
-        if isinstance(cached, type):
-            return cached
-        with _CLASS_LOCK:
-            cached = globals().get("LitestarA2AMount")
-            if isinstance(cached, type):
-                return cached
-            msgspec_mod = module_loader.ensure_module("msgspec")
-
-            class LitestarA2AMount(msgspec_mod.Struct, frozen=True, kw_only=True):
-                """Configure an upstream A2A mount using its protoc-generated AgentCard."""
-
-                agent_card: "AgentCard"
-                request_handler: "RequestHandler | AgentExecutor"
-                config: "A2AConfig | None" = None
-
-                def build_plugin(self) -> "LitestarA2A":
-                    """Use Litestar's native SSE transport with the application's SDK handler."""
-                    ensure_module("litestar_mcp", package="litestar-mcp")
-                    module = ensure_module(
-                        "litestar_mcp.a2a.plugin",
-                        package="a2a-sdk",
-                        install_package="a2a-sdk[signing]>=1.4.1",
-                    )
-                    return cast("LitestarA2A", module.LitestarA2A(self.agent_card, self.request_handler, self.config))
-
-            LitestarA2AMount.__module__ = __name__
-            LitestarA2AMount.__qualname__ = "LitestarA2AMount"
-            globals()["LitestarA2AMount"] = LitestarA2AMount
-            return LitestarA2AMount
-
-    def _get_well_known_agent_card_offload_cls() -> type[Any]:
-        cached = globals().get("WellKnownAgentCardOffload")
-        if isinstance(cached, type):
-            return cached
-        with _CLASS_LOCK:
-            cached = globals().get("WellKnownAgentCardOffload")
-            if isinstance(cached, type):
-                return cached
-            msgspec_mod = module_loader.ensure_module("msgspec")
-
-            class WellKnownAgentCardOffload(msgspec_mod.Struct, frozen=True, gc=False, kw_only=True):
-                """Offload specification and pre-serialized bytes for /.well-known/agent-card.json."""
-
-                path: str = "/.well-known/agent-card.json"
-                body_bytes: bytes
-                etag: str
-                max_age: int = 300
-
-                @classmethod
-                def from_card(
-                    cls,
-                    card: Any,
-                    *,
-                    path: str = "/.well-known/agent-card.json",
-                    max_age: int = 300,
-                ) -> Any:
-                    """Construct an offload descriptor from an AgentCard object or dictionary."""
-                    ensure_module("litestar_mcp", package="litestar-mcp")
-                    if hasattr(card, "model_dump_json"):
-                        raw_json = card.model_dump_json()
-                        payload = raw_json.encode("utf-8") if isinstance(raw_json, str) else bytes(raw_json)
-                    elif isinstance(card, (bytes, bytearray)):
-                        payload = bytes(card)
-                    elif isinstance(card, str):
-                        payload = card.encode("utf-8")
-                    else:
-                        serializers = module_loader.ensure_module("vertebra.utils.serializers")
-                        payload = serializers.encode_json_bytes(
-                            card if isinstance(card, dict) else getattr(card, "__dict__", {})
-                        )
-
-                    digest = hashlib.sha256(payload).hexdigest()
-                    etag = f'"{digest}"'
-                    return cls(path=path, body_bytes=payload, etag=etag, max_age=max_age)
-
-                @classmethod
-                def from_mcp_config(
-                    cls,
-                    config: Any,
-                    registry: Any = None,
-                    *,
-                    tool_names: "Iterable[str] | None" = None,
-                    skill_names: "Iterable[str] | None" = None,
-                    path: str = "/.well-known/mcp.json",
-                    max_age: int = 300,
-                ) -> Any:
-                    """Construct an offload descriptor for canonical `/.well-known/mcp.json` discovery."""
-                    ensure_module("litestar_mcp", package="litestar-mcp")
-                    routes_mod = module_loader.ensure_module("vertebra.agent.mcp.routes")
-                    payload = routes_mod.render_well_known_mcp_json(
-                        config, registry, tool_names=tool_names, skill_names=skill_names
-                    )
-                    digest = hashlib.sha256(payload).hexdigest()
-                    etag = f'"{digest}"'
-                    return cls(path=path, body_bytes=payload, etag=etag, max_age=max_age)
-
-                def matches_if_none_match(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> bool:
-                    """Return True if the incoming request If-None-Match header matches this card's ETag."""
-                    header_val = connection.headers.get("if-none-match")
-                    if not header_val:
-                        return False
-                    return header_val.strip() in {self.etag, f"W/{self.etag}", "*"}
-
-                def create_response(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> "Response[bytes]":
-                    """Create an HTTP 200 or 304 response with ETag and Cache-Control headers."""
-                    ensure_module("litestar_mcp", package="litestar-mcp")
-                    response_mod = ensure_module("litestar.response", package="litestar")
-                    response_cls = response_mod.Response
-
-                    headers = {
-                        "etag": self.etag,
-                        "cache-control": f"public, max-age={self.max_age}",
-                    }
-                    if self.matches_if_none_match(connection):
-                        return cast("Response[bytes]", response_cls(b"", status_code=304, headers=headers))
-                    return cast(
-                        "Response[bytes]",
-                        response_cls(
-                            self.body_bytes,
-                            status_code=200,
-                            media_type="application/json",
-                            headers=headers,
-                        ),
-                    )
-
-            WellKnownAgentCardOffload.__module__ = __name__
-            WellKnownAgentCardOffload.__qualname__ = "WellKnownAgentCardOffload"
-            globals()["WellKnownAgentCardOffload"] = WellKnownAgentCardOffload
-            return WellKnownAgentCardOffload
-
-    def __getattr__(name: str) -> Any:
-        """Lazily construct ``msgspec.Struct`` descriptors and ``importlib.metadata.version`` on first access."""
-        if name == "LitestarA2AMount":
-            return _get_litestar_a2a_mount_cls()
-        if name == "WellKnownAgentCardOffload":
-            return _get_well_known_agent_card_offload_cls()
-        if name == "version":
-            metadata_mod = module_loader.ensure_module("importlib.metadata")
-            ver_fn = metadata_mod.version
-            globals()["version"] = ver_fn
-            return ver_fn
-        msg = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(msg)
+    def build_plugin(self) -> "LitestarA2A":
+        """Use Litestar's native SSE transport with the application's SDK handler."""
+        ensure_module("litestar_mcp", package="litestar-mcp")
+        module = ensure_module(
+            "litestar_mcp.a2a.plugin",
+            package="a2a-sdk",
+            install_package="a2a-sdk[signing]>=1.4.1",
+        )
+        return cast("LitestarA2A", module.LitestarA2A(self.agent_card, self.request_handler, self.config))
 
 
-def __dir__() -> list[str]:
-    """Include lazy exports in module directory listings."""
-    return sorted(set(globals()) | set(__all__))
+class WellKnownAgentCardOffload(msgspec.Struct, frozen=True, gc=False, kw_only=True):
+    """Offload specification and pre-serialized bytes for /.well-known/agent-card.json."""
+
+    path: str = "/.well-known/agent-card.json"
+    body_bytes: bytes
+    etag: str
+    max_age: int = 300
+
+    @classmethod
+    def from_card(
+        cls,
+        card: Any,
+        *,
+        path: str = "/.well-known/agent-card.json",
+        max_age: int = 300,
+    ) -> "WellKnownAgentCardOffload":
+        """Construct an offload descriptor from an AgentCard object or dictionary."""
+        ensure_module("litestar_mcp", package="litestar-mcp")
+        if hasattr(card, "model_dump_json"):
+            raw_json = card.model_dump_json()
+            payload = raw_json.encode("utf-8") if isinstance(raw_json, str) else bytes(raw_json)
+        elif isinstance(card, (bytes, bytearray)):
+            payload = bytes(card)
+        elif isinstance(card, str):
+            payload = card.encode("utf-8")
+        else:
+            serializers = module_loader.ensure_module("vertebra.utils.serializers")
+            payload = serializers.encode_json_bytes(card if isinstance(card, dict) else getattr(card, "__dict__", {}))
+
+        digest = hashlib.sha256(payload).hexdigest()
+        etag = f'"{digest}"'
+        return cls(path=path, body_bytes=payload, etag=etag, max_age=max_age)
+
+    @classmethod
+    def from_mcp_config(
+        cls,
+        config: Any,
+        registry: Any = None,
+        *,
+        tool_names: "Iterable[str] | None" = None,
+        skill_names: "Iterable[str] | None" = None,
+        path: str = "/.well-known/mcp.json",
+        max_age: int = 300,
+    ) -> "WellKnownAgentCardOffload":
+        """Construct an offload descriptor for canonical `/.well-known/mcp.json` discovery."""
+        ensure_module("litestar_mcp", package="litestar-mcp")
+        routes_mod = module_loader.ensure_module("vertebra.agent.mcp.routes")
+        payload = routes_mod.render_well_known_mcp_json(
+            config, registry, tool_names=tool_names, skill_names=skill_names
+        )
+        digest = hashlib.sha256(payload).hexdigest()
+        etag = f'"{digest}"'
+        return cls(path=path, body_bytes=payload, etag=etag, max_age=max_age)
+
+    def matches_if_none_match(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> bool:
+        """Return True if the incoming request If-None-Match header matches this card's ETag."""
+        header_val = connection.headers.get("if-none-match")
+        if not header_val:
+            return False
+        return header_val.strip() in {self.etag, f"W/{self.etag}", "*"}
+
+    def create_response(self, connection: "ASGIConnection[Any, Any, Any, Any]") -> "Response[bytes]":
+        """Create an HTTP 200 or 304 response with ETag and Cache-Control headers."""
+        ensure_module("litestar_mcp", package="litestar-mcp")
+        response_mod = ensure_module("litestar.response", package="litestar")
+        response_cls = response_mod.Response
+
+        headers = {
+            "etag": self.etag,
+            "cache-control": f"public, max-age={self.max_age}",
+        }
+        if self.matches_if_none_match(connection):
+            return cast("Response[bytes]", response_cls(b"", status_code=304, headers=headers))
+        return cast(
+            "Response[bytes]",
+            response_cls(
+                self.body_bytes,
+                status_code=200,
+                media_type="application/json",
+                headers=headers,
+            ),
+        )

@@ -39,7 +39,25 @@ _MISS = object()
 class CacheBackend:
     """Thread-safe in-memory and Valkey/Redis cache backend with sync and ``a*``-prefixed async methods."""
 
-    __slots__ = ("_default_timeout", "_key_prefix", "_local", "_remote_client", "_serializer")
+    __slots__ = (
+        "_default_timeout",
+        "_key_prefix",
+        "_local",
+        "_remote_clear",
+        "_remote_client",
+        "_remote_delete",
+        "_remote_flushdb",
+        "_remote_get",
+        "_remote_mget",
+        "_remote_mset",
+        "_remote_scan",
+        "_remote_scan_match_kwarg",
+        "_remote_set",
+        "_remote_set_many",
+        "_remote_set_many_ttl_kwarg",
+        "_remote_unlink",
+        "_serializer",
+    )
 
     def __init__(
         self,
@@ -55,11 +73,11 @@ class CacheBackend:
             raise ValueError(msg)
         self._default_timeout = default_timeout
         self._key_prefix = key_prefix
-        self._remote_client = remote_client
         self._serializer: CacheSerializer = validate_serializer(serializer)
         self._local: SyncCacheStore | None = (
             SyncCacheStore("memory://", capacity=max_entries, key_prefix="flask:") if remote_client is None else None
         )
+        self._bind_remote_client(remote_client)
 
     @property
     def serializer(self) -> CacheSerializer:
@@ -69,16 +87,16 @@ class CacheBackend:
     def get(self, key: str, default: Any = None) -> Any:
         """Synchronously retrieve ``key`` from the cache."""
         full_key = self._prefixed(key)
-        if self._remote_client is not None and hasattr(self._remote_client, "get"):
-            raw_remote = _call_remote_sync(self._remote_client.get, full_key)
+        if self._remote_get is not None:
+            raw_remote = _call_remote_sync(self._remote_get, full_key)
             return default if raw_remote is None else decode_simple_value(raw_remote, self._serializer)
         raw = self._local.get(full_key) if self._local is not None else None
         return default if raw is None else decode_simple_value(raw, self._serializer)
 
     async def aget(self, key: str, default: Any = None) -> Any:
         """Asynchronously retrieve ``key`` from the cache."""
-        if self._remote_client is not None and hasattr(self._remote_client, "get"):
-            raw = await _call_remote_async(self._remote_client.get, self._prefixed(key))
+        if self._remote_get is not None:
+            raw = await _call_remote_async(self._remote_get, self._prefixed(key))
             return default if raw is None else decode_simple_value(raw, self._serializer)
         return self.get(key, default)
 
@@ -87,8 +105,8 @@ class CacheBackend:
         raw = encode_simple_value(value, self._serializer)
         full_key = self._prefixed(key)
         effective = self._effective_timeout(timeout)
-        if self._remote_client is not None and hasattr(self._remote_client, "set"):
-            _call_remote_sync(self._remote_client.set, full_key, raw, ex=effective)
+        if self._remote_set is not None:
+            _call_remote_sync(self._remote_set, full_key, raw, ex=effective)
             return True
         if self._local is not None:
             self._local.set(full_key, raw, ttl=effective)
@@ -100,8 +118,8 @@ class CacheBackend:
         raw = encode_simple_value(value, self._serializer)
         full_key = self._prefixed(key)
         effective = self._effective_timeout(timeout)
-        if self._remote_client is not None and hasattr(self._remote_client, "set"):
-            await _call_remote_async(self._remote_client.set, full_key, raw, ex=effective)
+        if self._remote_set is not None:
+            await _call_remote_async(self._remote_set, full_key, raw, ex=effective)
             return True
         if self._local is not None:
             self._local.set(full_key, raw, ttl=effective)
@@ -111,15 +129,15 @@ class CacheBackend:
     def delete(self, key: str) -> bool:
         """Synchronously remove ``key`` from the cache."""
         full_key = self._prefixed(key)
-        if self._remote_client is not None and hasattr(self._remote_client, "delete"):
-            return bool(_call_remote_sync(self._remote_client.delete, full_key))
+        if self._remote_delete is not None:
+            return bool(_call_remote_sync(self._remote_delete, full_key))
         return self._local.delete(full_key) if self._local is not None else False
 
     async def adelete(self, key: str) -> bool:
         """Asynchronously remove ``key`` from the cache."""
         full_key = self._prefixed(key)
-        if self._remote_client is not None and hasattr(self._remote_client, "delete"):
-            return bool(await _call_remote_async(self._remote_client.delete, full_key))
+        if self._remote_delete is not None:
+            return bool(await _call_remote_async(self._remote_delete, full_key))
         return self._local.delete(full_key) if self._local is not None else False
 
     def get_many(self, *keys: str) -> list[Any]:
@@ -127,10 +145,9 @@ class CacheBackend:
         if not keys:
             return []
         full_keys = [self._prefixed(k) for k in keys]
-        rc = self._remote_client
-        if rc is not None:
-            if hasattr(rc, "mget"):
-                raw_values = _call_remote_sync(rc.mget, full_keys)
+        if self._remote_client is not None:
+            if self._remote_mget is not None:
+                raw_values = _call_remote_sync(self._remote_mget, full_keys)
                 return _decode_mget_values(raw_values, len(full_keys), self._serializer)
             return [self.get(k) for k in keys]
         if self._local is None:
@@ -143,10 +160,9 @@ class CacheBackend:
         if not keys:
             return []
         full_keys = [self._prefixed(k) for k in keys]
-        rc = self._remote_client
-        if rc is not None:
-            if hasattr(rc, "mget"):
-                raw_values = await _call_remote_async(rc.mget, full_keys)
+        if self._remote_client is not None:
+            if self._remote_mget is not None:
+                raw_values = await _call_remote_async(self._remote_mget, full_keys)
                 return _decode_mget_values(raw_values, len(full_keys), self._serializer)
             return [await self.aget(k) for k in keys]
         return self.get_many(*keys)
@@ -157,18 +173,16 @@ class CacheBackend:
             return True
         encoded = {self._prefixed(k): encode_simple_value(v, self._serializer) for k, v in mapping.items()}
         effective = self._effective_timeout(timeout)
-        rc = self._remote_client
-        if rc is not None:
-            if effective is None and hasattr(rc, "mset"):
-                _call_remote_sync(rc.mset, encoded)
+        if self._remote_client is not None:
+            if effective is None and self._remote_mset is not None:
+                _call_remote_sync(self._remote_mset, encoded)
                 return True
-            if hasattr(rc, "set_many"):
-                ttl_kwarg = _resolve_set_many_ttl_kwarg(rc)
-                _call_remote_sync(rc.set_many, encoded, **{ttl_kwarg: effective})
+            if self._remote_set_many is not None:
+                _call_remote_sync(self._remote_set_many, encoded, **{self._remote_set_many_ttl_kwarg: effective})
                 return True
-            if hasattr(rc, "set"):
+            if self._remote_set is not None:
                 for fk, raw in encoded.items():
-                    _call_remote_sync(rc.set, fk, raw, ex=effective)
+                    _call_remote_sync(self._remote_set, fk, raw, ex=effective)
                 return True
         if self._local is not None:
             self._local.set_many(encoded, ttl=effective)
@@ -181,18 +195,16 @@ class CacheBackend:
             return True
         encoded = {self._prefixed(k): encode_simple_value(v, self._serializer) for k, v in mapping.items()}
         effective = self._effective_timeout(timeout)
-        rc = self._remote_client
-        if rc is not None:
-            if effective is None and hasattr(rc, "mset"):
-                await _call_remote_async(rc.mset, encoded)
+        if self._remote_client is not None:
+            if effective is None and self._remote_mset is not None:
+                await _call_remote_async(self._remote_mset, encoded)
                 return True
-            if hasattr(rc, "set_many"):
-                ttl_kwarg = _resolve_set_many_ttl_kwarg(rc)
-                await _call_remote_async(rc.set_many, encoded, **{ttl_kwarg: effective})
+            if self._remote_set_many is not None:
+                await _call_remote_async(self._remote_set_many, encoded, **{self._remote_set_many_ttl_kwarg: effective})
                 return True
-            if hasattr(rc, "set"):
+            if self._remote_set is not None:
                 for fk, raw in encoded.items():
-                    await _call_remote_async(rc.set, fk, raw, ex=effective)
+                    await _call_remote_async(self._remote_set, fk, raw, ex=effective)
                 return True
         if self._local is not None:
             self._local.set_many(encoded, ttl=effective)
@@ -205,17 +217,16 @@ class CacheBackend:
         if not flat:
             return True
         full_keys = [self._prefixed(k) for k in flat]
-        rc = self._remote_client
-        if rc is not None:
-            if hasattr(rc, "unlink"):
-                _call_remote_sync(rc.unlink, *full_keys)
+        if self._remote_client is not None:
+            if self._remote_unlink is not None:
+                _call_remote_sync(self._remote_unlink, *full_keys)
                 return True
-            if hasattr(rc, "delete"):
+            if self._remote_delete is not None:
                 try:
-                    _call_remote_sync(rc.delete, *full_keys)
+                    _call_remote_sync(self._remote_delete, *full_keys)
                 except TypeError:
                     for fk in full_keys:
-                        _call_remote_sync(rc.delete, fk)
+                        _call_remote_sync(self._remote_delete, fk)
                 return True
         if self._local is not None:
             self._local.delete_many(full_keys)
@@ -228,17 +239,16 @@ class CacheBackend:
         if not flat:
             return True
         full_keys = [self._prefixed(k) for k in flat]
-        rc = self._remote_client
-        if rc is not None:
-            if hasattr(rc, "unlink"):
-                await _call_remote_async(rc.unlink, *full_keys)
+        if self._remote_client is not None:
+            if self._remote_unlink is not None:
+                await _call_remote_async(self._remote_unlink, *full_keys)
                 return True
-            if hasattr(rc, "delete"):
+            if self._remote_delete is not None:
                 try:
-                    await _call_remote_async(rc.delete, *full_keys)
+                    await _call_remote_async(self._remote_delete, *full_keys)
                 except TypeError:
                     for fk in full_keys:
-                        await _call_remote_async(rc.delete, fk)
+                        await _call_remote_async(self._remote_delete, fk)
                 return True
         if self._local is not None:
             self._local.delete_many(full_keys)
@@ -272,6 +282,25 @@ class CacheBackend:
         """Decorator caching synchronous or asynchronous function return values."""
         return _build_cached_decorator(self, timeout=timeout, key_prefix=key_prefix)
 
+    def _bind_remote_client(self, remote_client: Any) -> None:
+        self._remote_client = remote_client
+        self._remote_get: Any = _optional_method(remote_client, "get")
+        self._remote_set: Any = _optional_method(remote_client, "set")
+        self._remote_delete: Any = _optional_method(remote_client, "delete")
+        self._remote_mget: Any = _optional_method(remote_client, "mget")
+        self._remote_mset: Any = _optional_method(remote_client, "mset")
+        self._remote_set_many: Any = _optional_method(remote_client, "set_many")
+        self._remote_set_many_ttl_kwarg: str = (
+            _resolve_set_many_ttl_kwarg(remote_client) if self._remote_set_many is not None else "timeout"
+        )
+        self._remote_unlink: Any = _optional_method(remote_client, "unlink")
+        self._remote_scan: Any = _optional_method(remote_client, "scan")
+        self._remote_scan_match_kwarg: str = (
+            _resolve_scan_match_kwarg(self._remote_scan) if self._remote_scan is not None else "match"
+        )
+        self._remote_clear: Any = _optional_method(remote_client, "clear")
+        self._remote_flushdb: Any = _optional_method(remote_client, "flushdb")
+
     def _prefixed(self, key: str) -> str:
         return f"{self._key_prefix}{key}"
 
@@ -280,60 +309,86 @@ class CacheBackend:
         return effective if effective > 0 else None
 
     def _clear_remote_sync(self) -> None:
-        rc = self._remote_client
-        if rc is None:
+        if self._remote_client is None:
             return
-        if self._key_prefix and hasattr(rc, "scan"):
+        if self._key_prefix and self._remote_scan is not None:
             cursor = 0
             pattern = f"{self._key_prefix}*"
+            match_kwarg = self._remote_scan_match_kwarg
+            batch_delete = True
             while True:
                 try:
-                    next_cursor, keys = _call_remote_sync(rc.scan, cursor, match=pattern)
+                    next_cursor, keys = _call_remote_sync(self._remote_scan, cursor, **{match_kwarg: pattern})
                 except TypeError:
-                    next_cursor, keys = _call_remote_sync(rc.scan, cursor, match_pattern=pattern)
+                    if match_kwarg != "match":
+                        raise
+                    match_kwarg = "match_pattern"
+                    self._remote_scan_match_kwarg = match_kwarg
+                    next_cursor, keys = _call_remote_sync(self._remote_scan, cursor, **{match_kwarg: pattern})
                 str_keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in keys]
                 if str_keys:
-                    if hasattr(rc, "unlink"):
-                        _call_remote_sync(rc.unlink, *str_keys)
-                    elif hasattr(rc, "delete"):
-                        for item_key in str_keys:
-                            _call_remote_sync(rc.delete, item_key)
+                    if self._remote_unlink is not None:
+                        _call_remote_sync(self._remote_unlink, *str_keys)
+                    elif self._remote_delete is not None:
+                        if batch_delete:
+                            try:
+                                _call_remote_sync(self._remote_delete, *str_keys)
+                            except TypeError:
+                                batch_delete = False
+                                for item_key in str_keys:
+                                    _call_remote_sync(self._remote_delete, item_key)
+                        else:
+                            for item_key in str_keys:
+                                _call_remote_sync(self._remote_delete, item_key)
                 cursor = int(next_cursor)
                 if cursor == 0:
                     break
             return
-        if hasattr(rc, "clear"):
-            _call_remote_sync(rc.clear)
-        elif hasattr(rc, "flushdb"):
-            _call_remote_sync(rc.flushdb)
+        if self._remote_clear is not None:
+            _call_remote_sync(self._remote_clear)
+        elif self._remote_flushdb is not None:
+            _call_remote_sync(self._remote_flushdb)
 
     async def _clear_remote_async(self) -> None:
-        rc = self._remote_client
-        if rc is None:
+        if self._remote_client is None:
             return
-        if self._key_prefix and hasattr(rc, "scan"):
+        if self._key_prefix and self._remote_scan is not None:
             cursor = 0
             pattern = f"{self._key_prefix}*"
+            match_kwarg = self._remote_scan_match_kwarg
+            batch_delete = True
             while True:
                 try:
-                    next_cursor, keys = await _call_remote_async(rc.scan, cursor, match=pattern)
+                    next_cursor, keys = await _call_remote_async(self._remote_scan, cursor, **{match_kwarg: pattern})
                 except TypeError:
-                    next_cursor, keys = await _call_remote_async(rc.scan, cursor, match_pattern=pattern)
+                    if match_kwarg != "match":
+                        raise
+                    match_kwarg = "match_pattern"
+                    self._remote_scan_match_kwarg = match_kwarg
+                    next_cursor, keys = await _call_remote_async(self._remote_scan, cursor, **{match_kwarg: pattern})
                 str_keys = [k.decode("utf-8") if isinstance(k, bytes) else str(k) for k in keys]
                 if str_keys:
-                    if hasattr(rc, "unlink"):
-                        await _call_remote_async(rc.unlink, *str_keys)
-                    elif hasattr(rc, "delete"):
-                        for item_key in str_keys:
-                            await _call_remote_async(rc.delete, item_key)
+                    if self._remote_unlink is not None:
+                        await _call_remote_async(self._remote_unlink, *str_keys)
+                    elif self._remote_delete is not None:
+                        if batch_delete:
+                            try:
+                                await _call_remote_async(self._remote_delete, *str_keys)
+                            except TypeError:
+                                batch_delete = False
+                                for item_key in str_keys:
+                                    await _call_remote_async(self._remote_delete, item_key)
+                        else:
+                            for item_key in str_keys:
+                                await _call_remote_async(self._remote_delete, item_key)
                 cursor = int(next_cursor)
                 if cursor == 0:
                     break
             return
-        if hasattr(rc, "clear"):
-            await _call_remote_async(rc.clear)
-        elif hasattr(rc, "flushdb"):
-            await _call_remote_async(rc.flushdb)
+        if self._remote_clear is not None:
+            await _call_remote_async(self._remote_clear)
+        elif self._remote_flushdb is not None:
+            await _call_remote_async(self._remote_flushdb)
 
 
 class _FlaskCachingBackendImpl:
@@ -596,6 +651,25 @@ def _decode_mget_values(raw_values: Any, expected_count: int, serializer: CacheS
         msg = f"Remote mget returned {len(values)} values for {expected_count} keys"
         raise RuntimeError(msg)
     return [None if raw is None else decode_simple_value(raw, serializer) for raw in values]
+
+
+def _optional_method(client: Any, name: str) -> Any:
+    """Return a callable attribute from ``client`` when present, otherwise ``None``."""
+    if client is None:
+        return None
+    attr = getattr(client, name, None)
+    return attr if callable(attr) else None
+
+
+def _resolve_scan_match_kwarg(scan_fn: Any) -> str:
+    """Detect whether a remote ``scan`` method expects ``match`` or ``match_pattern``."""
+    try:
+        params = inspect.signature(scan_fn).parameters
+    except (TypeError, ValueError):
+        return "match"
+    if "match_pattern" in params and "match" not in params:
+        return "match_pattern"
+    return "match"
 
 
 def _resolve_set_many_ttl_kwarg(client: Any) -> str:

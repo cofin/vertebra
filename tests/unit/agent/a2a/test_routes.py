@@ -2306,3 +2306,22 @@ async def test_a2a_tenant_header_fallback_and_auth_on_v03_rpc_and_rest() -> None
         assert status == 400 and meta["A2A-Version"] == "0.3" and isinstance(payload, bytes)
     finally:
         await service.aclose()
+
+
+async def test_a2a_agent_card_matches_weak_current_etag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A2A agent card returns 304 when current ETag is weak and If-None-Match carries the matching strong tag."""
+    service = A2AService(A2AConfig(path="/rpc", agent_card_path="/card", agent_card=AgentCard(name="WeakTag")))
+    try:
+        handler = A2AHttpHandler(service)
+        monkeypatch.setattr(A2AHttpHandler, "_card_etag", staticmethod(lambda _body: 'W/"abc"'))
+        status, meta, payload = await handler.handle_request(
+            "GET",
+            "/card",
+            {"host": "agent.test", "if-none-match": '"abc"'},
+            b"",
+        )
+        assert status == 304
+        assert meta["ETag"] == 'W/"abc"'
+        assert payload == b""
+    finally:
+        await service.aclose()

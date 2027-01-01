@@ -305,16 +305,16 @@ class AsyncDBAPIConnection(BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         if self._transaction_open():
             self._in_transaction = True
             return
-        if self._driver is not None and hasattr(self._driver, "begin"):
-            await self._driver.begin()
+        if self._driver_begin is not None:
+            await self._driver_begin()
             self._in_transaction = True
 
     async def commit(self) -> None:
         """Commit the active asynchronous transaction."""
         self._require_open()
         try:
-            if self._driver is not None and hasattr(self._driver, "commit"):
-                await self._driver.commit()
+            if self._driver_commit is not None:
+                await self._driver_commit()
         finally:
             self._in_transaction = False
             if self._autocommit and not self.closed:
@@ -324,8 +324,8 @@ class AsyncDBAPIConnection(BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         """Roll back the active asynchronous transaction."""
         self._require_open()
         try:
-            if self._driver is not None and hasattr(self._driver, "rollback"):
-                await self._driver.rollback()
+            if self._driver_rollback is not None:
+                await self._driver_rollback()
         finally:
             self._in_transaction = False
             if self._autocommit and not self.closed:
@@ -354,8 +354,8 @@ class AsyncDBAPIConnection(BaseDBAPIConnection[AsyncSQLDriverProtocol]):
                         await self.rollback()
             finally:
                 self._in_transaction = False
-                if self._owns_driver and self._driver is not None and hasattr(self._driver, "close"):
-                    await self._driver.close()
+                if self._owns_driver and self._driver_close is not None:
+                    await self._driver_close()
                 self.closed = True
                 self.cursor = self._closed_cursor
 
@@ -381,8 +381,7 @@ class AsyncDBAPIConnection(BaseDBAPIConnection[AsyncSQLDriverProtocol]):
         try:
             return factory(lazy_begin=True)
         except InterfaceError:
-            begin_fn = getattr(self._driver, "begin", None)
-            if not callable(begin_fn) or self._in_transaction:
+            if self._driver_begin is None or self._in_transaction:
                 raise
             return _DeferredBeginAsyncCursor(self, partial(factory, lazy_begin=True))
 

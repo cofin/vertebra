@@ -52,10 +52,6 @@ fn extract_optional_pem(
 }
 
 /// Build and validate a [`SybaseClientConfig`] from Python constructor arguments.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Matches the canonical PyO3 constructor keyword surface for SyncSybaseClient and AsyncSybaseClient"
-)]
 pub(crate) fn build_client_config(
     py: Python<'_>,
     dsn: &str,
@@ -440,10 +436,6 @@ macro_rules! impl_sybase_client_pymethods {
                 enable_lowercase_column_names = None,
                 allow_plaintext_login = None
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "Matches the canonical PyO3 constructor keyword surface for Sybase clients"
-            )]
             fn new(
                 py: pyo3::Python<'_>,
                 dsn: &str,

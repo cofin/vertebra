@@ -1,4 +1,4 @@
-import { forwardAbort, raceWithAbort } from "../internal/abort";
+import { raceWithAbort, startAbortScope } from "../internal/abort";
 import { isPlainObject } from "../internal/http";
 import { extractJsonRpcErrorObject } from "../internal/jsonrpc";
 import { UTF8_DECODER } from "../internal/text";
@@ -147,53 +147,6 @@ export function toAcpError(error: unknown, code: number = JSONRPC_INTERNAL_ERROR
     : new ACPClientError(error instanceof Error ? error.message : String(error), { code });
 }
 
-export function startAbortScope(
-  timeoutMs: number,
-  options?: {
-    readonly signal?: AbortSignal;
-    readonly onTimeout?: () => void;
-    readonly onAbort?: () => void;
-  },
-): { readonly signal: AbortSignal; readonly abort: () => void; readonly cleanup: () => void } {
-  const controller = new AbortController();
-  let timedOut = false;
-  let cleaned = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const onLocalAbort = (): void => {
-    if (!cleaned && !timedOut) {
-      options?.onAbort?.();
-    }
-  };
-  if (options?.onAbort) {
-    controller.signal.addEventListener("abort", onLocalAbort, { once: true });
-  }
-  const detachExternal = options?.signal ? forwardAbort(options.signal, controller) : undefined;
-  if (!cleaned && !controller.signal.aborted) {
-    timer = setTimeout(() => {
-      if (cleaned) return;
-      timedOut = true;
-      controller.abort();
-      options?.onTimeout?.();
-    }, timeoutMs);
-  }
-  return {
-    signal: controller.signal,
-    abort: () => controller.abort(),
-    cleanup: () => {
-      if (cleaned) return;
-      cleaned = true;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      detachExternal?.();
-      if (options?.onAbort) {
-        controller.signal.removeEventListener("abort", onLocalAbort);
-      }
-    },
-  };
-}
-
 export function registerPendingRequest(
   method: string,
   timeoutMs: number,
@@ -247,6 +200,7 @@ export function settlePendingFrame(pending: PendingRequest | undefined, frame: R
 }
 
 export { rewriteUrlProtocol } from "../internal/url";
+export { startAbortScope };
 
 export function normalizeAllowedOrigins(origins: readonly string[]): ReadonlySet<string> {
   return new Set(origins.map((entry) => normalizeHttpOrigin(entry)));

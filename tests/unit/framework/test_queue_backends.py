@@ -1372,10 +1372,9 @@ async def test_litestar_store_and_shm_queue_backend_configs_and_fenced_lifecycle
     assert stats.failed == 1
     assert stats.cancelled == 1
 
-    assert await backend.wait_for_wakeups(timeout=0.02) is False
-
     listener_ready = asyncio.Event()
     notif.listener_ready = listener_ready
+    assert await backend.wait_for_wakeups(timeout=0.02) is False
 
     async def _emit_wakeup() -> None:
         await asyncio.wait_for(listener_ready.wait(), timeout=1.0)

@@ -21,6 +21,8 @@ from vertebra.storage import (
 from vertebra.typing import ImproperConfigurationError
 
 if TYPE_CHECKING:
+    from urllib.parse import ParseResult
+
     from vertebra.storage import AsyncGcpTokenCache, SigningConfig, SyncGcpTokenCache
 
 __all__ = (
@@ -154,9 +156,7 @@ def clean_storage_key(
 ) -> str:
     """Normalize separators, strip leading slashes, and reject parent traversal segments."""
     cleaned = os.fspath(path).replace("\\", "/").strip().lstrip("/")
-    if ".." in cleaned.split("/"):
-        msg = f"{message_prefix}: {path}"
-        raise ValueError(msg)
+    reject_path_traversal(cleaned, message_prefix=message_prefix)
     return cleaned
 
 
@@ -225,9 +225,7 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
         ValueError: When the URI path contains parent-directory (`..`) traversal segments.
     """
     if isinstance(uri, Path):
-        if ".." in uri.parts:
-            msg = f"Path traversal rejected: {uri}"
-            raise ValueError(msg)
+        reject_path_traversal(uri)
         resolved = uri.expanduser().resolve()
         return resolved.as_uri(), "", {}
 
@@ -238,19 +236,14 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
     if cleaned == "memory:":
         return "memory://", "", {}
     if "://" not in cleaned:
-        normalized_local = cleaned.replace("\\", "/")
-        if ".." in normalized_local.split("/"):
-            msg = f"Path traversal rejected: {uri}"
-            raise ValueError(msg)
+        reject_path_traversal(uri)
         resolved = Path(cleaned).expanduser().resolve()
         return resolved.as_uri(), "", {}
 
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
     decoded_path = unquote(parsed.path)
-    if ".." in decoded_path.replace("\\", "/").split("/"):
-        msg = f"Path traversal rejected: {uri}"
-        raise ValueError(msg)
+    reject_path_traversal(decoded_path)
 
     if scheme in {"http", "https"}:
         if not parsed.netloc:
@@ -270,16 +263,65 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             msg = f"Local filesystem storage URI must not specify a remote host: {uri!r}"
             raise ImproperConfigurationError(msg)
-        raw_local = decoded_path
-        if not raw_local:
+        if not decoded_path:
             msg = f"Local filesystem storage URI is missing root path: {uri!r}"
             raise ImproperConfigurationError(msg)
-        if ".." in raw_local.replace("\\", "/").split("/"):
-            msg = f"Path traversal rejected: {uri}"
-            raise ValueError(msg)
-        encoded_local = quote(raw_local, safe="/:")
+        encoded_local = quote(decoded_path, safe="/:")
         return f"file://{encoded_local}", "", {}
 
+    return _normalize_cloud_uri(uri, parsed, scheme, decoded_path)
+
+
+def resolve_object_store_pair(
+    target: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None,
+    *,
+    options: dict[str, str] | None = None,
+    signing: "SigningConfig | None" = None,
+    token_cache: "SyncGcpTokenCache | AsyncGcpTokenCache | None" = None,
+    missing_message: str = "An explicit object store, storage config, or URI is required",
+    strict_uri_type: bool = False,
+    already_normalized: bool = False,
+) -> tuple[SyncObjectStore, AsyncObjectStore]:
+    """Resolve a target store, config, Path, or URI string into paired sync and async ``ObjectStore`` instances."""
+    if target is None or (isinstance(target, str) and not target.strip()):
+        raise ImproperConfigurationError(missing_message)
+    if isinstance(target, (SyncObjectStore, AsyncObjectStore)) and (signing is not None or token_cache is not None):
+        msg = "signing and token_cache apply only when building a store from a StorageConfig or URI"
+        raise ImproperConfigurationError(msg)
+
+    if isinstance(target, SyncObjectStore):
+        return target, target.to_async()
+    if isinstance(target, AsyncObjectStore):
+        return target.to_sync(), target
+    if isinstance(target, STORAGE_CONFIG_TYPES):
+        sync_store = SyncObjectStore.from_config(
+            cast("StorageConfig", target), signing=signing, token_cache=token_cache
+        )
+        return sync_store, sync_store.to_async()
+    if isinstance(target, (str, Path)):
+        raw_target: str | Path = target
+    elif strict_uri_type:
+        msg = f"Expected SyncObjectStore, AsyncObjectStore, StorageConfig, Path, or URI string, got {type(target)!r}"
+        raise TypeError(msg)
+    else:
+        raw_target = str(target)
+    if already_normalized and isinstance(target, str):
+        store_url = target
+        extracted_options: dict[str, str] = {}
+    else:
+        store_url, _, extracted_options = normalize_storage_uri(raw_target)
+    merged_options = {**extracted_options, **(options or {})}
+    sync_store = SyncObjectStore(store_url, options=merged_options or None, signing=signing, token_cache=token_cache)
+    return sync_store, sync_store.to_async()
+
+
+def _normalize_cloud_uri(
+    uri: str,
+    parsed: "ParseResult",
+    scheme: str,
+    decoded_path: str,
+) -> tuple[str, str, dict[str, str]]:
+    """Normalize a cloud object-store URI into ``(store_url, prefix, extracted_options)``."""
     if not parsed.netloc:
         msg = f"Storage target URI is missing bucket or host: {uri!r}"
         raise ImproperConfigurationError(msg)
@@ -331,49 +373,3 @@ def normalize_storage_uri(uri: str | Path) -> tuple[str, str, dict[str, str]]:
 
     msg = f"Unsupported storage URI scheme {scheme!r} in {uri!r}"
     raise ImproperConfigurationError(msg)
-
-
-def resolve_object_store_pair(
-    target: str | Path | SyncObjectStore | AsyncObjectStore | StorageConfig | None,
-    *,
-    options: dict[str, str] | None = None,
-    signing: "SigningConfig | None" = None,
-    token_cache: "SyncGcpTokenCache | AsyncGcpTokenCache | None" = None,
-    missing_message: str = "An explicit object store, storage config, or URI is required",
-    strict_uri_type: bool = False,
-    already_normalized: bool = False,
-) -> tuple[SyncObjectStore, AsyncObjectStore]:
-    """Resolve a target store, config, Path, or URI string into paired sync and async ``ObjectStore`` instances."""
-    if target is None or (isinstance(target, str) and not target.strip()):
-        raise ImproperConfigurationError(missing_message)
-    if isinstance(target, (SyncObjectStore, AsyncObjectStore)) and (signing is not None or token_cache is not None):
-        msg = "signing and token_cache apply only when building a store from a StorageConfig or URI"
-        raise ImproperConfigurationError(msg)
-
-    if isinstance(target, SyncObjectStore):
-        return target, target.to_async()
-    if isinstance(target, AsyncObjectStore):
-        return target.to_sync(), target
-    if isinstance(target, STORAGE_CONFIG_TYPES):
-        sync_store = SyncObjectStore.from_config(
-            cast("StorageConfig", target), signing=signing, token_cache=token_cache
-        )
-        return sync_store, sync_store.to_async()
-    if isinstance(target, (str, Path)):
-        if already_normalized and isinstance(target, str):
-            store_url = target
-            extracted_options: dict[str, str] = {}
-        else:
-            store_url, _, extracted_options = normalize_storage_uri(target)
-        merged_options = {**extracted_options, **(options or {})}
-        sync_store = SyncObjectStore(
-            store_url, options=merged_options or None, signing=signing, token_cache=token_cache
-        )
-        return sync_store, sync_store.to_async()
-    if strict_uri_type:
-        msg = f"Expected SyncObjectStore, AsyncObjectStore, StorageConfig, Path, or URI string, got {type(target)!r}"
-        raise TypeError(msg)
-    store_url, _, extracted_options = normalize_storage_uri(str(target))
-    merged_options = {**extracted_options, **(options or {})}
-    sync_store = SyncObjectStore(store_url, options=merged_options or None, signing=signing, token_cache=token_cache)
-    return sync_store, sync_store.to_async()

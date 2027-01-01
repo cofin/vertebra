@@ -4,6 +4,7 @@ import functools
 import inspect
 import math
 import re
+import sys
 import typing
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -27,13 +28,11 @@ from vertebra.framework.exceptions import (
     ValidationException,
 )
 from vertebra.framework.params import LayerParameters, ParameterKwarg, coerce_layer_parameters
-from vertebra.framework.routing.procedures import Procedure
 from vertebra.framework.routing.response_cache import (
     CacheExpiration,
     validate_cache_expiration,
     validate_cache_key_builder,
 )
-from vertebra.framework.routing.websocket import WebSocket
 from vertebra.server.routing.paths import (
     PARAM_CONVERTERS,
     PARAM_TYPE_RE,
@@ -47,11 +46,13 @@ from vertebra.server.routing.paths import (
 )
 from vertebra.server.routing.paths import coerce_path_converter as paths_coerce_path_converter
 from vertebra.typing import ImproperConfigurationError
+from vertebra.utils.module_loader import import_module
 from vertebra.utils.type_guards import substitute_type_params
 
 if TYPE_CHECKING:
     from vertebra._vertebra import Request
     from vertebra.framework.middleware.pipeline import MiddlewareCallable, MiddlewareInput
+    from vertebra.framework.routing.procedures import Procedure
     from vertebra.framework.security.policy import AuthenticationPolicy
     from vertebra.framework.security.websocket import WebSocketSecurityConfig
 
@@ -632,7 +633,7 @@ class Controller:
         return tuple(collected)
 
     @classmethod
-    def get_procedures(cls, instance: "Controller | None" = None) -> tuple[Procedure, ...]:
+    def get_procedures(cls, instance: "Controller | None" = None) -> tuple["Procedure", ...]:
         """Collect and bind all RPC Procedure definitions declared on this Controller."""
         typevar_map = _resolve_controller_typevar_map(cls)
         resolved_instance, ctrl_deps = cls._resolve_binding_mode(instance, typevar_map=typevar_map)
@@ -642,7 +643,7 @@ class Controller:
             if base is object or base is Controller:
                 continue
             for attr_name, raw_val in vars(base).items():
-                if attr_name.startswith("_") or not isinstance(raw_val, Procedure):
+                if attr_name.startswith("_") or not _is_procedure(raw_val):
                     continue
                 if resolved_instance is not None:
                     bound_fn = raw_val.fn.__get__(resolved_instance, cls)
@@ -658,13 +659,14 @@ class Controller:
                     opt=ctrl_opt,
                 )
                 if typevar_map and (proc.input_type is None or proc.output_type is None):
-                    inferred_in, inferred_out = Procedure._infer_procedure_types(
+                    procedure_cls = import_module("vertebra.framework.routing.procedures").Procedure
+                    inferred_in, inferred_out = procedure_cls._infer_procedure_types(
                         bound_fn,
                         proc.input_type,
                         proc.output_type,
                     )
                     if inferred_in is not proc.input_type or inferred_out is not proc.output_type:
-                        proc = Procedure(
+                        proc = procedure_cls(
                             name=proc.name,
                             kind=proc.kind,
                             fn=proc.fn,
@@ -895,7 +897,7 @@ class Router:
                 self.procedures.append(self._bind_procedure(proc))
             return target
 
-        if isinstance(target, Procedure):
+        if _is_procedure(target):
             self.procedures.append(self._bind_procedure(target))
             return target
 
@@ -1007,7 +1009,7 @@ class Router:
         )
         return bind_route_path_converters(bound, converters=self._path_converters)
 
-    def _bind_procedure(self, proc: Procedure) -> Procedure:
+    def _bind_procedure(self, proc: "Procedure") -> "Procedure":
         """Layer this Router's dependencies, guards, and metadata around ``proc``."""
         return proc.with_context(
             dependencies=self.dependencies,
@@ -1550,7 +1552,9 @@ def is_servable_websocket_handler(handler: Callable[..., Any]) -> bool:
         signature = inspect.signature(handler, eval_str=True)
     except (NameError, SyntaxError, TypeError, ValueError):
         return False
-    return any(unwrap_optional_type(param.annotation) is WebSocket for param in signature.parameters.values())
+    return any(
+        _is_websocket_annotation(unwrap_optional_type(param.annotation)) for param in signature.parameters.values()
+    )
 
 
 def validate_websocket_options(options: WebSocketRouteOptions) -> None:
@@ -2230,3 +2234,21 @@ def collect_occupied_get_paths(route_handlers: Sequence[Any]) -> set[str]:
             if route.method.upper() in {"GET", "ANY"}:
                 occupied.add(normalize_path(route.path))
     return occupied
+
+
+def _is_procedure(target: Any) -> bool:
+    """Return True when ``target`` is a ``Procedure`` without eagerly importing procedures."""
+    proc_mod = sys.modules.get("vertebra.framework.routing.procedures")
+    if proc_mod is None:
+        return False
+    proc_cls = getattr(proc_mod, "Procedure", None)
+    return isinstance(proc_cls, type) and isinstance(target, proc_cls)
+
+
+def _is_websocket_annotation(annotation: Any) -> bool:
+    """Return True when ``annotation`` is ``WebSocket`` without eagerly importing websocket."""
+    ws_mod = sys.modules.get("vertebra.framework.routing.websocket")
+    if ws_mod is None:
+        return False
+    ws_cls = getattr(ws_mod, "WebSocket", None)
+    return isinstance(ws_cls, type) and annotation is ws_cls

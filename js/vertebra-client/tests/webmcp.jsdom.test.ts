@@ -385,7 +385,7 @@ describe("WebMCP confirmation round trips under jsdom", () => {
     const h1 = await registerWebMCPTools(MANIFEST, { modelContext: ctx });
     const h2 = await registerWebMCPTools(MANIFEST, { modelContext: ctx });
     h1.dispose();
-    await new Promise((r) => setTimeout(r, 0));
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
     expect(h1.errors).toEqual([]);
     h2.dispose();
     await vi.waitFor(() => expect(h2.errors).toHaveLength(1));

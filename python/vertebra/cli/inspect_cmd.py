@@ -16,6 +16,7 @@ from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import app_options
 from vertebra.cli.theme import format_table
 from vertebra.framework.app import Vertebra
+from vertebra.framework.app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
     DIPlugin,
@@ -359,8 +360,8 @@ class _SecurityRoutesReport(msgspec.Struct, frozen=True, gc=False, kw_only=True)
 
 def _iter_app_plugins(app: Any) -> list[Any]:
     """Return deduplicated plugin instances attached to ``app``."""
-    collected: list[Any] = []
-    seen_ids: set[int] = set()
+    collected = iter_app_plugins(app)
+    seen_ids = {id(entry) for entry in collected}
 
     def _append_unique(entry: Any) -> None:
         if entry is None:
@@ -371,31 +372,23 @@ def _iter_app_plugins(app: Any) -> list[Any]:
             collected.append(entry)
 
     plugins_attr = getattr(app, "plugins", None)
-    if plugins_attr is not None:
-        if isinstance(plugins_attr, PluginRegistry):
-            for entry in plugins_attr.plugins:
-                _append_unique(entry)
-        else:
-            inner = getattr(plugins_attr, "plugins", None)
-            if isinstance(inner, Sequence) and not isinstance(inner, (str, bytes)):
-                for entry in inner:
-                    _append_unique(entry)
-            elif isinstance(plugins_attr, Sequence) and not isinstance(plugins_attr, (str, bytes)):
+    if plugins_attr is not None and not isinstance(plugins_attr, PluginRegistry):
+        inner = getattr(plugins_attr, "plugins", None)
+        if not (isinstance(inner, Sequence) and not isinstance(inner, (str, bytes))) and not (
+            isinstance(plugins_attr, Sequence) and not isinstance(plugins_attr, (str, bytes))
+        ):
+            for bucket_name in ("init", "cli", "receive_route", "serialization", "di", "openapi"):
+                bucket = getattr(plugins_attr, bucket_name, None)
+                if isinstance(bucket, Iterable) and not isinstance(bucket, (str, bytes, Mapping)):
+                    for entry in bucket:
+                        _append_unique(entry)
+            if (
+                not collected
+                and isinstance(plugins_attr, Iterable)
+                and not isinstance(plugins_attr, (str, bytes, Mapping))
+            ):
                 for entry in plugins_attr:
                     _append_unique(entry)
-            else:
-                for bucket_name in ("init", "cli", "receive_route", "serialization", "di", "openapi"):
-                    bucket = getattr(plugins_attr, bucket_name, None)
-                    if isinstance(bucket, Iterable) and not isinstance(bucket, (str, bytes, Mapping)):
-                        for entry in bucket:
-                            _append_unique(entry)
-                if (
-                    not collected
-                    and isinstance(plugins_attr, Iterable)
-                    and not isinstance(plugins_attr, (str, bytes, Mapping))
-                ):
-                    for entry in plugins_attr:
-                        _append_unique(entry)
 
     extensions_attr = getattr(app, "extensions", None)
     if isinstance(extensions_attr, Mapping):
@@ -639,24 +632,6 @@ def _extract_routes(app: Any) -> list[_RouteSummary]:
     return summaries
 
 
-def _get_state_value(app: Any, key: str) -> Any:
-    """Safely look up ``key`` in ``app.state`` whether it is a mapping or attribute container."""
-    state = getattr(app, "state", None)
-    if state is None:
-        return None
-    if isinstance(state, Mapping):
-        return state.get(key)
-    getter = getattr(state, "get", None)
-    if callable(getter):
-        try:
-            value = getter(key)
-        except TypeError:
-            value = None
-        if value is not None:
-            return value
-    return getattr(state, key, None)
-
-
 def _build_app_info(env: "VertebraEnv") -> _AppInfo:
     """Collect application runtime metadata for ``vtb info``."""
     app = env.app
@@ -813,7 +788,7 @@ def _build_asyncapi_document(app: Any) -> dict[str, Any]:
     for plugin in _iter_app_plugins(app):
         if isinstance(plugin, asyncapi_mod.AsyncAPIPlugin):
             return cast("dict[str, Any]", plugin.builder.build())
-    state_builder = _get_state_value(app, "asyncapi_builder")
+    state_builder = get_state_attr(app, "asyncapi_builder", unwrap_app=True)
     build_fn = getattr(state_builder, "build", None)
     if callable(build_fn):
         return _coerce_schema_dict(build_fn())

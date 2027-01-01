@@ -2,6 +2,7 @@ import {
   abortableDelay,
   assertNotAborted,
   combineSignals,
+  createTimeoutSignal,
   isRequestCompatibleSignal,
   raceWithAbort,
 } from "../internal/abort";
@@ -703,7 +704,7 @@ export class MCPClient {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new TypeError("MCP pollTask timeoutMs must be finite and positive");
     }
-    const { deadline, clearDeadline } = createPollDeadline(timeoutMs);
+    const { signal: deadline, cleanup: clearDeadline } = createTimeoutSignal(timeoutMs);
     const { signal, cleanup } = combineSignals(deadline, options.signal);
     const submitted = new Set<string>();
     try {
@@ -729,21 +730,6 @@ export class MCPClient {
       cleanup?.();
     }
   }
-}
-
-function createPollDeadline(timeoutMs: number): { deadline: AbortSignal; clearDeadline?: () => void } {
-  if (typeof AbortSignal.timeout === "function") {
-    return { deadline: AbortSignal.timeout(timeoutMs) };
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(
-      typeof DOMException !== "undefined"
-        ? new DOMException("The operation timed out", "TimeoutError")
-        : new Error("The operation timed out"),
-    );
-  }, timeoutMs);
-  return { deadline: controller.signal, clearDeadline: () => clearTimeout(timer) };
 }
 
 function collectPendingInputs(

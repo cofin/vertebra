@@ -25,7 +25,7 @@ from vertebra.framework.auth._common import set_utc_field
 from vertebra.framework.expiring_store import ExpiringStore
 from vertebra.framework.plugins import InitPlugin
 from vertebra.framework.security import JWKSConfig, JWKSVerifier, Principal
-from vertebra.framework.security.primitives import encode_b64url
+from vertebra.framework.security.primitives import encode_b64url, is_finite_numeric
 from vertebra.utils.concurrency import AsyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module, import_optional
 from vertebra.utils.serializers import decode_json
@@ -1484,6 +1484,8 @@ class OAuthClient[T]:
                 ),
                 async_client=self._client(),
             )
+            if len(loop_state.verifiers) >= _APPLE_JWKS_CACHE_MAX:
+                loop_state.verifiers.pop(next(iter(loop_state.verifiers)))
             loop_state.verifiers[key] = verifier
         return verifier
 
@@ -1514,8 +1516,8 @@ class OAuthClient[T]:
             not isinstance(nonce, str)
             or not nonce.isascii()
             or not secrets.compare_digest(state.nonce, nonce)
-            or not self._numeric_date(claims.get("iat"))
-            or not self._numeric_date(claims.get("exp"))
+            or not is_finite_numeric(claims.get("iat"))
+            or not is_finite_numeric(claims.get("exp"))
             or not isinstance(audiences, list)
             or any(not isinstance(audience, str) for audience in audiences)
             or config.client_id not in audiences
@@ -1551,8 +1553,8 @@ class OAuthClient[T]:
         if isinstance(audiences, str):
             audiences = [audiences]
         if (
-            not self._numeric_date(claims.get("iat"))
-            or not self._numeric_date(claims.get("exp"))
+            not is_finite_numeric(claims.get("iat"))
+            or not is_finite_numeric(claims.get("exp"))
             or not isinstance(audiences, list)
             or not audiences
             or any(not isinstance(audience, str) for audience in audiences)
@@ -1630,10 +1632,6 @@ class OAuthClient[T]:
     @staticmethod
     def _s256(verifier: str) -> str:
         return encode_b64url(hashlib.sha256(verifier.encode("ascii")).digest())
-
-    @staticmethod
-    def _numeric_date(value: Any) -> bool:
-        return type(value) is int or (isinstance(value, float) and math.isfinite(value))
 
     @staticmethod
     def _profile_identity(config: OAuthProvider, claims: "Mapping[str, Any]") -> OAuthIdentity:
@@ -2099,7 +2097,7 @@ def _parse_apple_notification_claims(
     if iss != _APPLE_ISSUER:
         raise OAuthError
     jti = _required_text(claims, "jti")
-    if not OAuthClient._numeric_date(claims.get("iat")):
+    if not is_finite_numeric(claims.get("iat")):
         raise OAuthError
     raw_aud = claims.get("aud")
     resolved_aud: str

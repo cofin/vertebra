@@ -507,10 +507,6 @@ pub(super) fn needs_upgrade_interceptor(
                 .is_some_and(|topic| !topic.is_empty()))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal upgrade interceptor forwards request metadata without allocation"
-)]
 pub(super) async fn try_intercept_upgrade(
     parts: &http::request::Parts,
     req_path: &str,

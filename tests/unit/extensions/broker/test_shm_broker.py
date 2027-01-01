@@ -1434,7 +1434,7 @@ def test_broker_host_startup_rejects_worker_timeout_and_cleans_up(monkeypatch: p
     def _run_start() -> None:
         try:
             host.start()
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             start_errors.append(exc)
 
     starter = threading.Thread(target=_run_start, daemon=True)

@@ -386,17 +386,7 @@ class PendingStream:
     async def _close_stream(special_raw: Any) -> None:
         stream_match = extract_streaming_response(special_raw)
         target = stream_match[2] if stream_match is not None else special_raw
-        aclose_fn = getattr(target, "aclose", None)
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                res = aclose_fn()
-                if inspect.isawaitable(res):
-                    await res
-            return
-        close_fn = getattr(target, "close", None)
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                close_fn()
+        await _close_iter_async(target)
 
 
 class _BoundDirectErrorHook:
@@ -524,31 +514,52 @@ def _coerce_stream_chunk(item: Any) -> bytes:
     return bytes(item)
 
 
+def _close_iter_sync(target: Any) -> None:
+    """Invoke ``close()`` on a synchronous stream iterator when present, logging failures at DEBUG."""
+    close_fn = getattr(target, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            log.debug("Failed to close sync stream %r", target, exc_info=True)
+
+
+async def _close_iter_async(target: Any) -> None:
+    """Invoke ``aclose()`` (or fallback ``close()``) on a stream iterator, logging failures at DEBUG."""
+    aclose_fn = getattr(target, "aclose", None)
+    if callable(aclose_fn):
+        try:
+            res = aclose_fn()
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            log.debug("Failed to async-close stream %r", target, exc_info=True)
+        return
+    _close_iter_sync(target)
+
+
+def _is_topic_subscription_tuple(raw: Any) -> TypeGuard[tuple[Any, Any, TopicSubscription]]:
+    """Return True when ``raw`` is an exact 3-tuple whose body element is a ``TopicSubscription``."""
+    return type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription
+
+
 def collect_sync_stream_bytes(body_iter: Iterable[Any]) -> bytes:
     """Drain a synchronous byte iterable into a single bytes buffer for ``_coerce_response`` materialization."""
     iterator = iter(body_iter)
-    close_fn = getattr(iterator, "close", None)
     try:
         return b"".join(_coerce_stream_chunk(item) for item in iterator)
     finally:
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                close_fn()
+        _close_iter_sync(iterator)
 
 
 async def collect_async_stream_bytes(body_iter: AsyncIterable[Any]) -> bytes:
     """Drain an asynchronous byte iterable into a single bytes buffer for ``_coerce_response`` materialization."""
     aiterator = aiter(body_iter)
-    aclose_fn = getattr(aiterator, "aclose", None)
     try:
         parts = [_coerce_stream_chunk(item) async for item in aiterator]
         return b"".join(parts)
     finally:
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                res = aclose_fn()
-                if inspect.isawaitable(res):
-                    await res
+        await _close_iter_async(aiterator)
 
 
 def _notify_direct_error(
@@ -562,8 +573,15 @@ def _notify_direct_error(
     for hook in ctx.before_send:
         on_error = getattr(hook, "on_direct_error", None)
         if on_error is not None:
-            with contextlib.suppress(Exception):
+            try:
                 on_error(request, exc)
+            except Exception:
+                log.warning(
+                    "on_direct_error hook %r failed for request %s",
+                    hook,
+                    request.request_id,
+                    exc_info=True,
+                )
 
 
 def _apply_direct_headers_sync(
@@ -625,7 +643,6 @@ def stream_sync_iterable(
     if on_status is not None:
         on_status(status)
     iterator = iter(body_iter)
-    close_fn = getattr(iterator, "close", None)
     try:
         active_submit(
             request_id,
@@ -667,9 +684,7 @@ def stream_sync_iterable(
                 b"",
             )
     finally:
-        if callable(close_fn):
-            with contextlib.suppress(Exception):
-                close_fn()
+        _close_iter_sync(iterator)
 
 
 async def _stream_sync_iterable_with_async_headers(
@@ -720,7 +735,6 @@ async def _stream_async_iterable(
     active_submit = submit_stream_frame if stream_submitter is None else stream_submitter
     shm_flow = stream_submitter is None and is_shm_transport()
     aiterator = aiter(body_iter)
-    aclose_fn = getattr(aiterator, "aclose", None)
     headers_sent = False
     terminal_sent = False
     loop: asyncio.AbstractEventLoop | None = None
@@ -799,13 +813,11 @@ async def _stream_async_iterable(
                 )
     finally:
         if registered:
-            with contextlib.suppress(Exception):
+            try:
                 stream_unregister(request_id)
-        if callable(aclose_fn):
-            with contextlib.suppress(Exception):
-                res = aclose_fn()
-                if inspect.isawaitable(res):
-                    await res
+            except Exception:
+                log.debug("stream_unregister failed for request %s", request_id, exc_info=True)
+        await _close_iter_async(aiterator)
 
 
 def _build_fastpath_response(
@@ -910,7 +922,7 @@ def merge_special_response_headers(
         return raw
     if type(raw) is TopicSubscription:
         return (status_code, filtered_extra, raw) if filtered_extra else raw
-    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+    if _is_topic_subscription_tuple(raw):
         _, orig_hdrs, subscription = raw
         merged = filtered_extra or normalize_header_pairs(orig_hdrs)
         return (status_code, merged, subscription)
@@ -931,7 +943,7 @@ def make_special_middleware_sentinel(
     """Return a lightweight Response placeholder when raw is a non-buffered special return."""
     if type(raw) is GrpcResponseStream or type(raw) is TopicSubscription:
         return Response(status=status_code, body=b"", request_id=request_id)
-    if type(raw) is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription:
+    if _is_topic_subscription_tuple(raw):
         hub_status, hub_headers, _ = raw
         if is_response_tuple(raw):
             hdrs = to_str_header_pairs(normalize_header_pairs(hub_headers))
@@ -972,7 +984,7 @@ def dispatch_stream(
     topic_match: tuple[int, list[tuple[bytes, bytes]] | None, TopicSubscription] | None = None
     if raw_type is TopicSubscription:
         topic_match = (status_code, None, raw)
-    elif raw_type is tuple and len(raw) == 3 and type(raw[2]) is TopicSubscription and is_response_tuple(raw):
+    elif _is_topic_subscription_tuple(raw) and is_response_tuple(raw):
         topic_match = (raw[0], normalize_header_pairs(raw[1]), raw[2])
     if topic_match is not None:
         sub_status, sub_headers, subscription = topic_match

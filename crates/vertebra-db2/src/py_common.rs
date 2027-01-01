@@ -28,7 +28,7 @@ use crate::config::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_DB2_PORT, DEFAULT_DB2_TLS_PORT, DEFAULT_FETCH_BATCH_SIZE,
     DEFAULT_LOB_CHUNK_SIZE, DEFAULT_QUERY_TIMEOUT_MS, Db2AuthMethod, Db2ClientConfig,
     Db2SecmecMode, Db2SecurityMode, Db2TokenProvider, Db2TokenSource, parse_db2_dsn_unvalidated,
-    parse_secmec_mode, parse_security_option,
+    parse_secmec_mode, parse_security_option, parse_tls_profile,
 };
 use crate::connection::Db2Connection;
 use crate::cursor::{SharedCancelSlot, SharedConnection};
@@ -114,13 +114,6 @@ fn build_token_provider(val: &Bound<'_, PyAny>) -> Result<Db2TokenProvider, Db2E
             }
         })
     }))
-}
-
-fn parse_tls_profile_kwarg(raw: &str) -> Result<TlsProfile, Db2Error> {
-    if raw.trim().is_empty() {
-        return Ok(TlsProfile::Compatible);
-    }
-    TlsProfile::parse(raw).map_err(|err| Db2Error::config(err.to_string()))
 }
 
 fn default_unvalidated_config() -> Db2ClientConfig {
@@ -238,7 +231,7 @@ pub(crate) fn build_config_from_kwargs(
                 "tls_enabled" => tls_enabled_kw = extract_bool_opt("tls_enabled", &val)?,
                 "tls_profile" => {
                     if let Some(s) = extract_str_opt("tls_profile", &val)? {
-                        tls_profile_kw = Some(parse_tls_profile_kwarg(&s)?);
+                        tls_profile_kw = Some(parse_tls_profile(&s)?);
                     }
                 }
                 "trust_server_certificate" => {

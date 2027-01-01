@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeGuard, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, TypeGuard, runtime_checkable
 
 import msgspec
 
@@ -44,6 +44,7 @@ __all__ = [
     "JwksIdentitySource",
     "MtlsIdentitySource",
     "ParsedSpiffeId",
+    "ResolvedIdentitySource",
     "TokenInfoIdentitySource",
     "caller_identity_from_principal",
     "extract_bearer_token",
@@ -186,6 +187,19 @@ class CallableIdentitySource(msgspec.Struct, frozen=True, kw_only=True):
         return self.resolver(request)
 
 
+class ResolvedIdentitySource:
+    """IdentitySource wrapper returning a caller identity already resolved for one HTTP request."""
+
+    __slots__ = ("_identity",)
+
+    def __init__(self, source: "CallerIdentity | None") -> None:
+        self._identity = source
+
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Return the pre-resolved caller identity."""
+        return self._identity
+
+
 class IapIdentitySource:
     """Verify reverse-proxy or Identity-Aware Proxy asymmetric JWT assertion headers."""
 
@@ -276,6 +290,7 @@ class IapIdentitySource:
         if self.max_lifetime_seconds is not None:
             required_claims.append("iat")
         self._required_claims: tuple[str, ...] = tuple(required_claims)
+        self._decode_options: dict[str, Any] = {"require": list(self._required_claims)}
         if self.jwks is not None:
             self._cached_jwks = self._index_jwks(self.jwks)
 
@@ -288,6 +303,27 @@ class IapIdentitySource:
 
     def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
         """Verify the configured assertion header and return a verified CallerIdentity."""
+        prepared = self._prepare_assertion(request)
+        if prepared is None:
+            return None
+        jwt_mod, assertion, alg, kid, expected_audiences = prepared
+        signing_key = self._resolve_jwk(kid)
+        if signing_key is None:
+            return None
+        return self._decode_and_build_identity(jwt_mod, assertion, signing_key, alg, expected_audiences)
+
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Verify the assertion header asynchronously, staying on the event loop on warm JWK hits."""
+        prepared = self._prepare_assertion(request)
+        if prepared is None:
+            return None
+        jwt_mod, assertion, alg, kid, expected_audiences = prepared
+        signing_key = await self._resolve_jwk_async(kid)
+        if signing_key is None:
+            return None
+        return self._decode_and_build_identity(jwt_mod, assertion, signing_key, alg, expected_audiences)
+
+    def _prepare_assertion(self, request: IdentityRequest) -> tuple[Any, str, str, str, tuple[str, ...]] | None:
         jwt_mod = ensure_module(
             "jwt",
             package="pyjwt",
@@ -312,9 +348,7 @@ class IapIdentitySource:
                     if matches > 1:
                         return None
                     assertion = value.strip()
-        if not assertion:
-            return None
-        if len(assertion.encode("utf-8")) > self.max_assertion_bytes:
+        if not assertion or len(assertion.encode("utf-8")) > self.max_assertion_bytes:
             return None
 
         expected_audiences = self._resolve_expected_audiences(request)
@@ -323,24 +357,35 @@ class IapIdentitySource:
 
         try:
             unverified_header = jwt_mod.get_unverified_header(assertion)
-            if not isinstance(unverified_header, Mapping):
-                return None
-            alg = unverified_header.get("alg")
-            if not isinstance(alg, str) or alg not in self.algorithms:
-                return None
-            kid = unverified_header.get("kid")
-            if not isinstance(kid, str) or not kid:
-                return None
-            signing_key = self._resolve_jwk(kid)
-            if signing_key is None:
-                return None
+        except Exception as exc:
+            logger.warning("IAP assertion verification failed (%s)", type(exc).__name__, exc_info=True)
+            return None
+        if not isinstance(unverified_header, Mapping):
+            return None
+        alg = unverified_header.get("alg")
+        if not isinstance(alg, str) or alg not in self.algorithms:
+            return None
+        kid = unverified_header.get("kid")
+        if not isinstance(kid, str) or not kid:
+            return None
+        return jwt_mod, assertion, alg, kid, expected_audiences
+
+    def _decode_and_build_identity(
+        self,
+        jwt_mod: Any,
+        assertion: str,
+        signing_key: Any,
+        alg: str,
+        expected_audiences: tuple[str, ...],
+    ) -> "CallerIdentity | None":
+        try:
             claims = jwt_mod.decode(
                 assertion,
                 signing_key,
                 algorithms=[alg],
                 audience=list(expected_audiences),
                 issuer=self.issuer,
-                options={"require": list(self._required_claims)},
+                options=self._decode_options,
             )
         except Exception as exc:
             logger.warning("IAP assertion verification failed (%s)", type(exc).__name__, exc_info=True)
@@ -363,13 +408,12 @@ class IapIdentitySource:
         if self.subject_required and user_id is None:
             return None
 
-        google_claim = claims.get("google") if isinstance(claims.get("google"), Mapping) else None
-        gcip_claim = claims.get("gcip") if isinstance(claims.get("gcip"), Mapping) else None
-        firebase_claim = (
-            gcip_claim.get("firebase")
-            if gcip_claim is not None and isinstance(gcip_claim.get("firebase"), Mapping)
-            else None
-        )
+        raw_google = claims.get("google")
+        google_claim = raw_google if isinstance(raw_google, Mapping) else None
+        raw_gcip = claims.get("gcip")
+        gcip_claim = raw_gcip if isinstance(raw_gcip, Mapping) else None
+        raw_firebase = gcip_claim.get("firebase") if gcip_claim is not None else None
+        firebase_claim = raw_firebase if isinstance(raw_firebase, Mapping) else None
 
         identity_source = (
             _optional_nonempty_str(claims.get("identity_source"))
@@ -410,34 +454,55 @@ class IapIdentitySource:
             return (self.audience,)
         return self.audience
 
-    def _resolve_jwk(self, kid: str) -> Any | None:
-        """Return the signing key for kid, refetching the key set when it is stale or lacks the key.
-
-        A key id missing from a fresh key set triggers at most one refetch per
-        ``min_refresh_interval_seconds``; lookups inside that interval fail
-        without touching the network.
-        """
-        if self.jwks is not None:
-            return self._cached_jwks.get(kid)
-
+    def _check_jwk_cache(self, kid: str) -> tuple[bool, Any | None, float]:
+        """Inspect the JWK cache under lock and reserve a refresh slot on miss or expiry."""
         with self._lock:
             now = time.monotonic()
             is_fresh = bool(self._cached_jwks) and (now - self._cached_at) < self.key_cache_seconds
-            if is_fresh:
-                cached = self._cached_jwks.get(kid)
-                if cached is not None or not self._can_refresh(now):
-                    return cached
+            cached = self._cached_jwks.get(kid)
+            if is_fresh and (cached is not None or not self._can_refresh(now)):
+                return True, cached, now
             self._last_refresh_attempt = now
-            try:
-                fetched = self._fetch_jwks()
-            except Exception as exc:
-                logger.warning(
-                    "Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__, exc_info=True
-                )
-                return self._cached_jwks.get(kid) if is_fresh else None
-            self._cached_jwks = self._index_jwks(fetched)
-            self._cached_at = now
+            fallback = cached if is_fresh else None
+            return False, fallback, now
+
+    def _resolve_jwk(self, kid: str) -> Any | None:
+        """Return the signing key for kid, refetching outside ``self._lock`` when stale or missing."""
+        if self.jwks is not None:
             return self._cached_jwks.get(kid)
+
+        hit, key_or_fallback, now = self._check_jwk_cache(kid)
+        if hit:
+            return key_or_fallback
+        try:
+            fetched = self._fetch_jwks()
+        except Exception as exc:
+            logger.warning("Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__, exc_info=True)
+            return key_or_fallback
+        indexed = self._index_jwks(fetched)
+        with self._lock:
+            self._cached_jwks = indexed
+            self._cached_at = now
+        return indexed.get(kid)
+
+    async def _resolve_jwk_async(self, kid: str) -> Any | None:
+        """Resolve a signing key asynchronously without holding ``self._lock`` across I/O."""
+        if self.jwks is not None:
+            return self._cached_jwks.get(kid)
+
+        hit, key_or_fallback, now = self._check_jwk_cache(kid)
+        if hit:
+            return key_or_fallback
+        try:
+            fetched = await run_sync(self._fetch_jwks)
+        except Exception as exc:
+            logger.warning("Failed to fetch IAP JWK set from %s (%s)", self.key_url, type(exc).__name__, exc_info=True)
+            return key_or_fallback
+        indexed = self._index_jwks(fetched)
+        with self._lock:
+            self._cached_jwks = indexed
+            self._cached_at = now
+        return indexed.get(kid)
 
     def _can_refresh(self, now: float) -> bool:
         if self._last_refresh_attempt is None:
@@ -445,17 +510,26 @@ class IapIdentitySource:
         return (now - self._last_refresh_attempt) >= self.min_refresh_interval_seconds
 
     def _fetch_jwks(self) -> dict[str, Any]:
-        if self._sync_client is None:
+        client = self._sync_client
+        if client is None:
             policy: Literal["public", "private"] = "private" if self.allow_loopback_http else "public"
-            self._sync_client = SyncHttpClient(
+            created = SyncHttpClient(
                 timeout_s=5.0,
                 follow_redirects=False,
                 trust_env=False,
                 max_response_bytes=self.max_jwks_bytes,
                 address_policy=policy,
             )
+            with self._lock:
+                if self._sync_client is None:
+                    self._sync_client = created
+                    client = created
+                else:
+                    client = self._sync_client
+            if client is not created:
+                created.close()
         try:
-            resp = self._sync_client.request("GET", self.key_url, headers={"Accept": "application/json"})
+            resp = client.request("GET", self.key_url, headers={"Accept": "application/json"})
             resp.raise_for_status()
         except HttpClientError as exc:
             msg = f"Failed to fetch IAP JWK set: {exc}"
@@ -605,8 +679,57 @@ def caller_identity_from_principal(
     )
 
 
-class JwksIdentitySource:
+class _VerifierIdentitySourceMixin:
+    """Shared sync and async Bearer token verification flow for verifier-backed identity sources."""
+
+    __slots__ = ()
+
+    verifier: Any
+    tenant_claim: str
+    roles_claim: str
+    _verification_label: ClassVar[str]
+
+    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Synchronously verify an Authorization Bearer token and return a CallerIdentity or None."""
+        token = extract_bearer_token(request.headers)
+        if not token:
+            return None
+        try:
+            principal = self.verifier.verify_token_sync(token)
+        except Exception as exc:
+            logger.warning(
+                "%s bearer verification failed (%s)", self._verification_label, type(exc).__name__, exc_info=True
+            )
+            return None
+        return caller_identity_from_principal(
+            principal,
+            tenant_claim=self.tenant_claim,
+            roles_claim=self.roles_claim,
+        )
+
+    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
+        """Asynchronously verify an Authorization Bearer token and return a CallerIdentity or None."""
+        token = extract_bearer_token(request.headers)
+        if not token:
+            return None
+        try:
+            principal = await self.verifier.verify_token(token)
+        except Exception as exc:
+            logger.warning(
+                "%s bearer verification failed (%s)", self._verification_label, type(exc).__name__, exc_info=True
+            )
+            return None
+        return caller_identity_from_principal(
+            principal,
+            tenant_claim=self.tenant_claim,
+            roles_claim=self.roles_claim,
+        )
+
+
+class JwksIdentitySource(_VerifierIdentitySourceMixin):
     """Resolve ``CallerIdentity`` from inbound Bearer JWTs verified against a JWKS endpoint."""
+
+    _verification_label: ClassVar[str] = "JWKS"
 
     def __init__(
         self,
@@ -640,41 +763,11 @@ class JwksIdentitySource:
         self.tenant_claim = tenant_claim
         self.roles_claim = roles_claim
 
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
-        """Synchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
-        token = extract_bearer_token(request.headers)
-        if not token:
-            return None
-        try:
-            principal = self.verifier.verify_token_sync(token)
-        except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
-            return None
-        return caller_identity_from_principal(
-            principal,
-            tenant_claim=self.tenant_claim,
-            roles_claim=self.roles_claim,
-        )
 
-    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
-        """Asynchronously verify an Authorization Bearer JWT and return a CallerIdentity or None."""
-        token = extract_bearer_token(request.headers)
-        if not token:
-            return None
-        try:
-            principal = await self.verifier.verify_token(token)
-        except Exception as exc:
-            logger.warning("JWKS bearer verification failed (%s)", type(exc).__name__, exc_info=True)
-            return None
-        return caller_identity_from_principal(
-            principal,
-            tenant_claim=self.tenant_claim,
-            roles_claim=self.roles_claim,
-        )
-
-
-class TokenInfoIdentitySource:
+class TokenInfoIdentitySource(_VerifierIdentitySourceMixin):
     """Resolve ``CallerIdentity`` from opaque OAuth 2.0 Bearer tokens via ``TokenInfoVerifier``."""
+
+    _verification_label: ClassVar[str] = "TokenInfo"
 
     def __init__(
         self,
@@ -742,38 +835,6 @@ class TokenInfoIdentitySource:
             )
         self.tenant_claim = tenant_claim
         self.roles_claim = roles_claim
-
-    def resolve(self, request: IdentityRequest) -> "CallerIdentity | None":
-        """Synchronously verify an opaque Authorization Bearer token and return a CallerIdentity or None."""
-        token = extract_bearer_token(request.headers)
-        if not token:
-            return None
-        try:
-            principal = self.verifier.verify_token_sync(token)
-        except Exception as exc:
-            logger.warning("TokenInfo bearer verification failed (%s)", type(exc).__name__, exc_info=True)
-            return None
-        return caller_identity_from_principal(
-            principal,
-            tenant_claim=self.tenant_claim,
-            roles_claim=self.roles_claim,
-        )
-
-    async def resolve_async(self, request: IdentityRequest) -> "CallerIdentity | None":
-        """Asynchronously verify an opaque Authorization Bearer token and return a CallerIdentity or None."""
-        token = extract_bearer_token(request.headers)
-        if not token:
-            return None
-        try:
-            principal = await self.verifier.verify_token(token)
-        except Exception as exc:
-            logger.warning("TokenInfo bearer verification failed (%s)", type(exc).__name__, exc_info=True)
-            return None
-        return caller_identity_from_principal(
-            principal,
-            tenant_claim=self.tenant_claim,
-            roles_claim=self.roles_claim,
-        )
 
 
 class CompositeIdentitySource:

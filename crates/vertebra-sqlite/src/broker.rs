@@ -9,10 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rusqlite::{Connection, InterruptHandle};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
-use vertebra_db::arrow_shm::{
-    ACTIVE_ARROW_SHM_REGIONS, normalize_shm_name, read_shm_arrow_frame,
-    release_owned_shm_arrow_region,
-};
+use vertebra_db::arrow_shm::ShmArrowFrameHeader;
 use vertebra_db::broker_capsule::{BrokerEngineBackend, BrokerPoolBackend};
 use vertebra_db::broker_state::{
     BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
@@ -148,20 +145,33 @@ fn arrow_payload_to_outcome(
     }
 
     let chunk_size = usize::try_from(chunk_rows).unwrap_or(usize::MAX).max(1);
-    let ipc_bytes = match payload {
-        ArrowResultPayload::Inline { ipc_bytes, .. } => ipc_bytes,
-        ArrowResultPayload::Shm {
-            shm_name, region, ..
-        } => {
-            let norm = normalize_shm_name(&shm_name);
-            ACTIVE_ARROW_SHM_REGIONS.insert(norm.clone(), Arc::clone(&region));
-            let read_res = read_shm_arrow_frame(&norm);
-            let _ = release_owned_shm_arrow_region(&norm, &region);
-            read_res.map_err(SqliteClientError::operational)?
+    let (columns, pages) = match payload {
+        ArrowResultPayload::Inline { ipc_bytes, .. } => {
+            split_ipc_into_pages(&ipc_bytes, chunk_size).map_err(SqliteClientError::data)?
+        }
+        ArrowResultPayload::Shm { region, .. } => {
+            // SAFETY: `region` is exclusively owned by this `ArrowIpcDelivery::Shm` after worker
+            // completion, is immutable, and remains mapped for the duration of the call.
+            let slice = unsafe { region.as_slice() };
+            let header =
+                ShmArrowFrameHeader::from_slice(slice).map_err(SqliteClientError::operational)?;
+            let len = usize::try_from(header.byte_len).map_err(|_| {
+                SqliteClientError::operational(
+                    "corrupted ShmArrowFrameHeader byte_len overflows usize",
+                )
+            })?;
+            let end = ShmArrowFrameHeader::SIZE
+                .checked_add(len)
+                .filter(|&total| total <= slice.len() && total <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    SqliteClientError::operational(
+                        "corrupted ShmArrowFrameHeader byte_len exceeds region size",
+                    )
+                })?;
+            split_ipc_into_pages(&slice[ShmArrowFrameHeader::SIZE..end], chunk_size)
+                .map_err(SqliteClientError::data)?
         }
     };
-    let (columns, pages) =
-        split_ipc_into_pages(&ipc_bytes, chunk_size).map_err(SqliteClientError::data)?;
     Ok(BrokerExecOutcome::Arrow(BrokerArrowResult {
         columns,
         pages,

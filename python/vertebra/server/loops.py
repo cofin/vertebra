@@ -11,7 +11,7 @@ import time
 import weakref
 from collections.abc import Callable, Coroutine, Iterable
 from contextlib import suppress
-from typing import Any, cast
+from typing import Any
 
 import msgspec
 
@@ -60,14 +60,25 @@ _LOOP_TASK_SETS_LOCK: threading.Lock = threading.Lock()
 _LOOP_TASK_SETS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[Any]]] = (
     weakref.WeakKeyDictionary()
 )
-_LOOP_TASK_CACHE = threading.local()
+
+
+class _LoopTaskCache(threading.local):
+    """Thread-local cache binding the most recently accessed event loop to its task set."""
+
+    def __init__(self) -> None:
+        self.loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+        self.task_set: set[asyncio.Task[Any]] | None = None
+
+
+_LOOP_TASK_CACHE = _LoopTaskCache()
 
 
 def get_loop_task_set(loop: asyncio.AbstractEventLoop) -> set[asyncio.Task[Any]]:
     """Return the per-loop active task set for ``loop``, creating one for external loops on demand."""
-    cached_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = getattr(_LOOP_TASK_CACHE, "loop_ref", None)
-    if cached_ref is not None and cached_ref() is loop:
-        return cast("set[asyncio.Task[Any]]", _LOOP_TASK_CACHE.task_set)
+    cached_ref = _LOOP_TASK_CACHE.loop_ref
+    cached_tasks = _LOOP_TASK_CACHE.task_set
+    if cached_ref is not None and cached_tasks is not None and cached_ref() is loop:
+        return cached_tasks
     with _LOOP_TASK_SETS_LOCK:
         task_set = _LOOP_TASK_SETS.get(loop)
         if task_set is None:

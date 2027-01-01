@@ -3,7 +3,7 @@
 from base64 import b64encode
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -1140,7 +1140,7 @@ async def test_t06_responses_instructions_previous_response_id_limits_and_tool_i
     provider = OpenAIProvider(
         "gpt-5",
         api_key="test-key",
-        client=client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", client),
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
         timeout_s=3.0,
@@ -1206,7 +1206,7 @@ async def test_t06_responses_instructions_previous_response_id_limits_and_tool_i
         "deploy-1",
         endpoint="https://example.openai.azure.com",
         api_key="az-key",
-        client=azure_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", azure_client),
         max_frame_bytes=2048,
         max_hops=2,
     )

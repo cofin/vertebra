@@ -25,6 +25,8 @@ pub(crate) const STS_REQUESTED_TOKEN_TYPE_ACCESS: &str =
 pub(crate) const AWS_IMDSV2_TTL_SECONDS: u64 = 300;
 
 pub use cache::GcpTokenCache;
+#[cfg(feature = "pyo3")]
+pub use capsule::extract_token_cache_capsule_py;
 pub use capsule::{
     GcpCachedTokenVisitFn, GcpQuotaProjectVisitFn, GcpRefreshAsyncFn, GcpRefreshCompleteFn,
     GcpServiceAccountVisitFn, GcpTokenCacheCapsule, SharedGcpTokenCacheHandle,

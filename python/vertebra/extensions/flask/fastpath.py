@@ -9,10 +9,19 @@ import msgspec
 
 from vertebra._vertebra import Request, Response, WsgiEnviron, WsgiInput
 from vertebra.extensions.flask.router import RouteCompiler
-from vertebra.extensions.web.wsgi_fastpath import WsgiDirectRouteBase
+from vertebra.extensions.web.wsgi_fastpath import (
+    InvalidRequestBodyError,
+    WsgiDirectRouteBase,
+    decode_typed_json_body,
+    read_bounded_wsgi_input,
+)
 from vertebra.server.routing.compiled import CompiledRouteBase, coerce_path_param
-from vertebra.server.routing.direct import serialize_fastpath_special_result
-from vertebra.utils.serializers import decode_json, encode_json_bytes
+from vertebra.server.routing.direct import (
+    DEFAULT_MAX_BODY_SIZE,
+    PayloadTooLargeError,
+    serialize_fastpath_special_result,
+)
+from vertebra.utils.serializers import encode_json_bytes
 from vertebra.utils.type_guards import (
     is_coroutine_callable,
     is_msgspec_struct_type,
@@ -93,9 +102,10 @@ class DirectRouteDispatcher(WsgiDirectRouteBase[RouteCompiler, CompiledRoute]):
         allow_async: bool = False,
     ) -> Response | Awaitable[Response | None] | None:
         """Execute a compiled Flask view synchronously or within an ASGI event loop."""
+        max_bytes = _resolve_max_body_bytes(self._compiler._app)
         if allow_async:
-            return _dispatch_flask_async(compiled, request_or_environ, path_params)
-        return dispatch_wsgi_direct(compiled, request_or_environ, path_params)
+            return _dispatch_flask_async(compiled, request_or_environ, path_params, max_bytes=max_bytes)
+        return _dispatch_wsgi_direct(compiled, request_or_environ, path_params, max_bytes=max_bytes)
 
     def _resolve_wsgi_fallback(self, compiler: RouteCompiler) -> Callable[..., Any] | None:
         """Resolve the bound Flask ``app.wsgi_app`` callable once during initialization."""
@@ -150,9 +160,46 @@ def dispatch_wsgi_direct(
     path_params: dict[str, str],
 ) -> Response | None:
     """Execute a synchronous Flask view directly, returning ``None`` for async views or invalid path params."""
+    return _dispatch_wsgi_direct(compiled, request_or_environ, path_params, max_bytes=DEFAULT_MAX_BODY_SIZE)
+
+
+def _resolve_max_body_bytes(app: Any) -> int:
+    """Resolve the maximum buffered WSGI body length from Flask ``MAX_CONTENT_LENGTH``."""
+    config = getattr(app, "config", None)
+    if isinstance(config, Mapping):
+        configured = config.get("MAX_CONTENT_LENGTH")
+        if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
+            return configured
+    return DEFAULT_MAX_BODY_SIZE
+
+
+def _body_error_response(status: int, detail: str, request_id: int) -> Response:
+    """Build a JSON error ``Response`` for bounded WSGI body failures."""
+    return Response(
+        status=status,
+        headers=[("content-type", "application/json")],
+        body=encode_json_bytes({"detail": detail}),
+        request_id=request_id,
+    )
+
+
+def _dispatch_wsgi_direct(
+    compiled: CompiledRoute,
+    request_or_environ: Request | WsgiEnviron | dict[str, Any],
+    path_params: dict[str, str],
+    *,
+    max_bytes: int = DEFAULT_MAX_BODY_SIZE,
+) -> Response | None:
+    """Execute a synchronous Flask view with an explicit buffered body ceiling."""
     if compiled.is_async:
         return None
-    prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params)
+    request_id = int(getattr(request_or_environ, "request_id", 0))
+    try:
+        prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params, max_bytes=max_bytes)
+    except PayloadTooLargeError:
+        return _body_error_response(413, "Request body too large", request_id)
+    except InvalidRequestBodyError:
+        return _body_error_response(400, "Invalid request body", request_id)
     if prepared is None:
         return None
     request_id, kwargs = prepared
@@ -300,17 +347,15 @@ def _decode_native_body(compiled: CompiledRoute, source: Request | WsgiInput) ->
     return source.decode_msgspec(compiled.body_type)
 
 
-def _read_plain_wsgi_body(environ: dict[str, Any]) -> bytes:
+def _read_plain_wsgi_body(environ: dict[str, Any], *, max_bytes: int = DEFAULT_MAX_BODY_SIZE) -> bytes:
+    """Read a plain WSGI body bounded by ``CONTENT_LENGTH`` and ``max_bytes``."""
     wsgi_inp = environ.get("wsgi.input")
     if wsgi_inp is not None and hasattr(wsgi_inp, "read"):
-        raw = wsgi_inp.read()
-        if isinstance(raw, bytes):
-            return raw
-        if isinstance(raw, (bytearray, memoryview)):
-            return bytes(raw)
-        return str(raw).encode("utf-8")
+        return read_bounded_wsgi_input(wsgi_inp, environ, max_bytes=max_bytes)
     raw_body = environ.get("body")
     if isinstance(raw_body, bytes):
+        if len(raw_body) > max_bytes:
+            raise PayloadTooLargeError(max_bytes)
         return raw_body
     return b""
 
@@ -332,7 +377,10 @@ def _extract_wsgi_request_headers(environ: Mapping[str, Any]) -> list[tuple[byte
 
 
 def _build_request_from_plain_wsgi(
-    environ: dict[str, Any], path_params: dict[str, str]
+    environ: dict[str, Any],
+    path_params: dict[str, str],
+    *,
+    max_bytes: int = DEFAULT_MAX_BODY_SIZE,
 ) -> tuple[Request, bytes] | None:
     """Build a ``Request`` from a plain WSGI dict without exhausting ``wsgi.input`` on failure or ``WsgiInput``."""
     try:
@@ -357,7 +405,7 @@ def _build_request_from_plain_wsgi(
         drained_stream = False
     else:
         drained_stream = wsgi_inp is not None and hasattr(wsgi_inp, "read")
-        raw_body = _read_plain_wsgi_body(environ)
+        raw_body = _read_plain_wsgi_body(environ, max_bytes=max_bytes)
 
     try:
         built = Request.from_parts(
@@ -379,6 +427,8 @@ def _prepare_flask_kwargs(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
+    *,
+    max_bytes: int = DEFAULT_MAX_BODY_SIZE,
 ) -> tuple[int, dict[str, Any]] | None:
     """Build keyword arguments for a compiled Flask view, returning ``None`` on invalid path params."""
     request_id = int(getattr(request_or_environ, "request_id", 0))
@@ -398,7 +448,7 @@ def _prepare_flask_kwargs(
         elif isinstance(request_or_environ, WsgiEnviron):
             kwargs["request"] = request_or_environ.request()
         else:
-            built = _build_request_from_plain_wsgi(request_or_environ, path_params)
+            built = _build_request_from_plain_wsgi(request_or_environ, path_params, max_bytes=max_bytes)
             if built is None:
                 return None
             built_request, plain_body = built
@@ -416,12 +466,17 @@ def _prepare_flask_kwargs(
             if isinstance(wsgi_inp, WsgiInput):
                 kwargs[compiled.body_param_name] = _decode_native_body(compiled, wsgi_inp)
             else:
-                raw = plain_body if plain_body is not None else _read_plain_wsgi_body(request_or_environ)
+                raw = (
+                    plain_body
+                    if plain_body is not None
+                    else _read_plain_wsgi_body(request_or_environ, max_bytes=max_bytes)
+                )
                 if raw or wsgi_inp is not None:
-                    kwargs[compiled.body_param_name] = (
-                        decode_json(raw, type=compiled.body_type)
-                        if compiled.body_type is not None
-                        else decode_json(raw)
+                    kwargs[compiled.body_param_name] = decode_typed_json_body(
+                        raw,
+                        compiled.body_type,
+                        is_pydantic=compiled.body_is_pydantic,
+                        is_msgspec=compiled.body_is_msgspec,
                     )
     return request_id, kwargs
 
@@ -430,9 +485,17 @@ async def _dispatch_flask_async(
     compiled: CompiledRoute,
     request_or_environ: Request | WsgiEnviron | dict[str, Any],
     path_params: dict[str, str],
+    *,
+    max_bytes: int = DEFAULT_MAX_BODY_SIZE,
 ) -> Response | None:
     """Execute a synchronous or async Flask view within an ASGI event loop."""
-    prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params)
+    request_id = int(getattr(request_or_environ, "request_id", 0))
+    try:
+        prepared = _prepare_flask_kwargs(compiled, request_or_environ, path_params, max_bytes=max_bytes)
+    except PayloadTooLargeError:
+        return _body_error_response(413, "Request body too large", request_id)
+    except InvalidRequestBodyError:
+        return _body_error_response(400, "Invalid request body", request_id)
     if prepared is None:
         return None
     request_id, kwargs = prepared

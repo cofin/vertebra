@@ -9,6 +9,7 @@ import urllib.parse
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from vertebra.db.cloud.aws import derive_sigv4_signing_key
 from vertebra.framework.email.base import EmailReceipt
 from vertebra.framework.email.providers import HttpTransportClient, RetryableRestTransport
 from vertebra.framework.email.smtp import build_mime_message
@@ -178,13 +179,7 @@ class SESEmailTransport(RetryableRestTransport):
             f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
         )
 
-        def _sign(key: bytes, msg: str) -> bytes:
-            return hmac.new(key, msg.encode(), hashlib.sha256).digest()
-
-        k_date = _sign(f"AWS4{secret_key}".encode(), datestamp)
-        k_region = _sign(k_date, self._config.aws_region)
-        k_service = _sign(k_region, "ses")
-        k_signing = _sign(k_service, "aws4_request")
+        k_signing = derive_sigv4_signing_key(secret_key, datestamp, self._config.aws_region, "ses")
         signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
 
         auth_header = (

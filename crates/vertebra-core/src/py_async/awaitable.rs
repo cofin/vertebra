@@ -439,7 +439,7 @@ pub struct CompletedTask {
 
 /// Ensure a freelist-recycled GC-capable PyO3 instance is tracked by CPython's cyclic GC.
 #[inline]
-fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
+pub fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
     #[cfg(not(Py_GIL_DISABLED))]
     // SAFETY: `obj` is a live GC-capable `#[pyclass]` instance (`__traverse__` sets
     // `Py_TPFLAGS_HAVE_GC`) attached to the GIL. Checking `PyObject_GC_IsTracked` avoids
@@ -454,7 +454,7 @@ fn ensure_gc_tracked<T: pyo3::PyClass>(obj: &Bound<'_, T>) {
 }
 
 #[inline]
-fn new_gc_tracked<T>(py: Python<'_>, value: T) -> PyResult<Bound<'_, T>>
+pub fn new_gc_tracked<T>(py: Python<'_>, value: T) -> PyResult<Bound<'_, T>>
 where
     T: pyo3::PyClass,
     pyo3::PyClassInitializer<T>: From<T>,

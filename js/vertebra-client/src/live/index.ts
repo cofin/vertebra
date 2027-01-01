@@ -184,6 +184,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
   private readonly fieldTimestamps = new Map<number, bigint>();
   private readonly fieldIds = new Map<string, number>();
   private readonly fieldIdToKey = new Map<number, keyof TState & string>();
+  private replaceWatermark = 0n;
   private readonly listeners = new Set<LiveStateListener<TState>>();
   private readonly deltaListeners = new Set<(state: Readonly<TState>, delta: StateDeltaMessage | null) => void>();
   private readonly offlineQueue: OfflineDeltaQueue;
@@ -779,6 +780,20 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     return keys;
   }
 
+  private fieldTimestamp(fieldId: number): bigint {
+    return this.fieldTimestamps.get(fieldId) ?? this.replaceWatermark;
+  }
+
+  private pruneAbsentFields(retainedKeys: ReadonlySet<string>): void {
+    for (const [key, fieldId] of this.fieldIds) {
+      if (!retainedKeys.has(key)) {
+        this.fieldIds.delete(key);
+        this.fieldIdToKey.delete(fieldId);
+        this.fieldTimestamps.delete(fieldId);
+      }
+    }
+  }
+
   private preflightKeys(
     keys: readonly string[],
   ): { ok: true; newEntries: Map<number, string> } | { ok: false; error: TypeError } {
@@ -869,6 +884,9 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     ) {
       return { accepted: false, next };
     }
+    if (delta.timestampNs < this.fieldTimestamp(delta.fieldId)) {
+      return { accepted: false, next };
+    }
     const key = this.fieldIdToKey.get(delta.fieldId);
     if (key === undefined) {
       this.reportError(new TypeError(`Unknown LiveState fieldId: ${delta.fieldId}`));
@@ -879,10 +897,6 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     }
     if (!isSafeKey(key)) {
       this.reportError(new TypeError(`Unsafe LiveState field name: "${key}"`));
-      return { accepted: false, next };
-    }
-    const currentTs = this.fieldTimestamps.get(delta.fieldId) ?? 0n;
-    if (delta.timestampNs < currentTs) {
       return { accepted: false, next };
     }
     this.hlc.receive(delta.timestampNs);
@@ -918,7 +932,7 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       this.reportError(preflight.error);
       return { accepted: false, next };
     }
-    let maxFieldTimestamp = 0n;
+    let maxFieldTimestamp = this.replaceWatermark;
     for (const ts of this.fieldTimestamps.values()) {
       if (ts > maxFieldTimestamp) maxFieldTimestamp = ts;
     }
@@ -927,6 +941,8 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     }
     this.commitPreflight(preflight.newEntries);
     this.hlc.receive(timestampNs);
+    this.replaceWatermark = timestampNs;
+    this.pruneAbsentFields(new Set(keys));
     for (const fieldId of this.fieldIdToKey.keys()) {
       this.fieldTimestamps.set(fieldId, timestampNs);
     }
@@ -957,13 +973,13 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       this.reportError(preflight.error);
       return { accepted: false, next };
     }
-    this.commitPreflight(preflight.newEntries);
-    this.hlc.receive(timestampNs);
     let draft = next;
     let accepted = false;
     for (const key of keys) {
-      const fieldId = this.fieldIdFor(key);
-      if (timestampNs < (this.fieldTimestamps.get(fieldId) ?? 0n)) continue;
+      const existingId = this.fieldIds.get(key);
+      const currentTs = existingId !== undefined ? this.fieldTimestamp(existingId) : this.replaceWatermark;
+      if (timestampNs < currentTs) continue;
+      const fieldId = existingId ?? this.fieldIdFor(key);
       this.fieldTimestamps.set(fieldId, timestampNs);
       accepted = true;
       const fieldValue = value[key];
@@ -971,6 +987,9 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
       if (Object.is(base[key], fieldValue) && Object.hasOwn(base, key)) continue;
       draft ??= { ...base };
       draft[key] = fieldValue;
+    }
+    if (accepted) {
+      this.hlc.receive(timestampNs);
     }
     return { accepted, next: draft };
   }
@@ -993,6 +1012,27 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
         this.fieldTimestamps.set(fieldId, snapTs);
       }
     }
+  }
+
+  private finalizeReplaceSnapshot(
+    rawKeys: string[],
+    keys: string[],
+    kept: readonly string[],
+    delta: StateDeltaMessage,
+  ): void {
+    if (delta.timestampNs !== undefined) {
+      this.advanceSnapshotTimestamps(rawKeys, delta.timestampNs);
+      if (delta.timestampNs > this.replaceWatermark) {
+        this.replaceWatermark = delta.timestampNs;
+      }
+    }
+    const retainedKeys = new Set(keys);
+    for (const key of kept) {
+      retainedKeys.add(key);
+    }
+    this.pruneAbsentFields(retainedKeys);
+    this.lastSequence =
+      delta.sequence !== undefined && Number.isInteger(delta.sequence) && delta.sequence >= 0 ? delta.sequence : 0;
   }
 
   private applyServerSnapshotState(
@@ -1020,12 +1060,8 @@ export class LiveStateClient<TState extends Record<string, unknown>> {
     const incomingCloned = kept.length > 0;
     const incoming = incomingCloned ? overlayKeptFields(delta.value, rawKeys, current, kept) : delta.value;
     const keys = incomingCloned ? Object.keys(incoming) : rawKeys;
-    if (replace && delta.timestampNs !== undefined) {
-      this.advanceSnapshotTimestamps(rawKeys, delta.timestampNs);
-    }
     if (replace) {
-      this.lastSequence =
-        delta.sequence !== undefined && Number.isInteger(delta.sequence) && delta.sequence >= 0 ? delta.sequence : 0;
+      this.finalizeReplaceSnapshot(rawKeys, keys, kept, delta);
     } else {
       this.recordSequence(delta.sequence);
     }

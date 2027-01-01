@@ -20,7 +20,7 @@ from vertebra.agent.core.jsonrpc import INVALID_PARAMS, INVALID_REQUEST, JSONRPC
 from vertebra.agent.core.validation import require_positive_int
 from vertebra.agent.mcp.extensions import ExtensionBinding, ExtensionMethod
 from vertebra.agent.mcp.middleware import clone_json
-from vertebra.agent.mcp.models import SUPPORTED_PROTOCOL_VERSIONS
+from vertebra.agent.mcp.models import SESSION_CAPACITY_EXHAUSTED, SUPPORTED_PROTOCOL_VERSIONS
 from vertebra.agent.mcp.protocol import MCPParameterHeaders, compile_mcp_parameter_headers
 from vertebra.utils.serializers import encode_json_sorted
 
@@ -184,12 +184,14 @@ class _MemoryEventSubscription:
         position: str,
         truncated: bool,
         max_age_ms: int | None,
+        max_queue: int,
     ) -> None:
         self._source = source
         self._arguments = dict(arguments)
         self._context = context
         self._backlog: deque[tuple[int, EventOccurrence]] = deque()
         self._live: deque[tuple[int, EventOccurrence]] = deque()
+        self._max_queue = max_queue
         self._queue_lock = Lock()
         self._position = position
         self._truncated = truncated
@@ -226,6 +228,9 @@ class _MemoryEventSubscription:
         with self._queue_lock:
             if self._closed:
                 return
+            if len(self._live) >= self._max_queue:
+                self._live.popleft()
+                self._truncated = True
             self._live.append((sequence, event))
             loop = self._loop
             wakeup = self._wakeup
@@ -319,12 +324,22 @@ class MemoryEventSource:
         capacity: int = 512,
         next_poll_ms: int = 1000,
         matches: EventMatcher | None = None,
+        max_subscriber_queue: int | None = None,
+        max_subscribers: int = 1024,
     ) -> None:
         validated_capacity = require_positive_int(capacity, "capacity")
         validated_next_poll_ms = require_positive_int(next_poll_ms, "next_poll_ms")
+        validated_queue_limit = (
+            validated_capacity
+            if max_subscriber_queue is None
+            else require_positive_int(max_subscriber_queue, "max_subscriber_queue")
+        )
+        validated_max_subscribers = require_positive_int(max_subscribers, "max_subscribers")
         self._records: deque[tuple[int, EventOccurrence]] = deque(maxlen=validated_capacity)
         self._ids: set[str] = set()
         self._subscribers: set[_MemoryEventSubscription] = set()
+        self._max_subscriber_queue = validated_queue_limit
+        self._max_subscribers = validated_max_subscribers
         self._sequence = 0
         self._epoch = token_urlsafe(12)
         self._lock = Lock()
@@ -370,46 +385,18 @@ class MemoryEventSource:
                 return EventPoll(events=(), position=self._position(latest), next_poll_ms=self._next_poll_ms)
             snapshot = tuple(self._records)
 
-        epoch, sep, offset = position.partition(":")
-        prior: int | None = None
-        if epoch == self._epoch and sep == ":":
-            with contextlib.suppress(ValueError):
-                prior = int(offset)
-        if prior is None:
-            return EventPoll(
-                events=(),
-                position=self._position(latest),
-                next_poll_ms=self._next_poll_ms,
-                truncated=True,
-            )
-        retention_floor = snapshot[0][0] - 1 if snapshot else latest
-        truncated = prior < retention_floor
-        now = datetime.now(UTC) if max_age_ms is not None else None
-        events: list[EventOccurrence] = []
-        end = max(prior, retention_floor)
-        has_more = False
-        for sequence, event in snapshot:
-            if sequence <= prior:
-                continue
-            if self._matches is not None and not self._matches(_clone_event(event), arguments, context):
-                end = sequence
-                continue
-            if (
-                now is not None
-                and max_age_ms is not None
-                and (now - event.timestamp).total_seconds() * 1000 > max_age_ms
-            ):
-                end = sequence
-                truncated = True
-                continue
-            if len(events) == max_events:
-                has_more = True
-                break
-            events.append(_clone_event(event))
-            end = sequence
+        matched, end_seq, _start_seq, truncated, has_more = self._slice_snapshot(
+            snapshot=snapshot,
+            latest=latest,
+            position=position,
+            arguments=arguments,
+            context=context,
+            max_events=max_events,
+            max_age_ms=max_age_ms,
+        )
         return EventPoll(
-            events=tuple(events),
-            position=self._position(end),
+            events=tuple(event for _, event in matched),
+            position=self._position(end_seq),
             next_poll_ms=self._next_poll_ms,
             truncated=truncated,
             has_more=has_more,
@@ -427,6 +414,8 @@ class MemoryEventSource:
         if arguments and self._matches is None:
             raise _event_error(INVALID_PARAMS, "This event does not accept subscription arguments")
         with self._lock:
+            if len(self._subscribers) >= self._max_subscribers:
+                raise _event_error(SESSION_CAPACITY_EXHAUSTED, "Too many active event subscribers")
             latest = self._sequence
             snapshot = tuple(self._records) if position is not None else ()
             subscriber = _MemoryEventSubscription(
@@ -436,42 +425,74 @@ class MemoryEventSource:
                 position=self._position(latest),
                 truncated=False,
                 max_age_ms=max_age_ms,
+                max_queue=self._max_subscriber_queue,
             )
             self._subscribers.add(subscriber)
 
         if position is not None:
-            epoch, sep, offset = position.partition(":")
-            prior: int | None = None
-            if epoch == self._epoch and sep == ":":
-                with contextlib.suppress(ValueError):
-                    prior = int(offset)
-            if prior is None:
-                subscriber._set_initial_state(self._position(latest), truncated=True, backlog=deque())
-            else:
-                retention_floor = snapshot[0][0] - 1 if snapshot else latest
-                truncated = prior < retention_floor
-                now = datetime.now(UTC) if max_age_ms is not None else None
-                backlog: deque[tuple[int, EventOccurrence]] = deque()
-                end = max(prior, retention_floor)
-                for sequence, event in snapshot:
-                    if sequence <= prior:
-                        continue
-                    if self._matches is not None and not self._matches(_clone_event(event), arguments, context):
-                        end = sequence
-                        continue
-                    if (
-                        now is not None
-                        and max_age_ms is not None
-                        and (now - event.timestamp).total_seconds() * 1000 > max_age_ms
-                    ):
-                        end = sequence
-                        truncated = True
-                        continue
-                    backlog.append((sequence, _clone_event(event)))
-                    end = sequence
-                start_seq = max(prior, retention_floor) if backlog else end
-                subscriber._set_initial_state(self._position(start_seq), truncated=truncated, backlog=backlog)
+            matched, _end_seq, start_seq, truncated, _has_more = self._slice_snapshot(
+                snapshot=snapshot,
+                latest=latest,
+                position=position,
+                arguments=arguments,
+                context=context,
+                max_events=None,
+                max_age_ms=max_age_ms,
+            )
+            subscriber._set_initial_state(
+                self._position(start_seq),
+                truncated=truncated,
+                backlog=deque(matched),
+            )
         return subscriber
+
+    def _slice_snapshot(
+        self,
+        *,
+        snapshot: tuple[tuple[int, EventOccurrence], ...],
+        latest: int,
+        position: str,
+        arguments: Mapping[str, Any],
+        context: AgentContext,
+        max_events: int | None,
+        max_age_ms: int | None,
+    ) -> tuple[list[tuple[int, EventOccurrence]], int, int, bool, bool]:
+        epoch, sep, offset = position.partition(":")
+        prior: int | None = None
+        if epoch == self._epoch and sep == ":":
+            with contextlib.suppress(ValueError):
+                prior = int(offset)
+        if prior is None:
+            return [], latest, latest, True, False
+
+        retention_floor = snapshot[0][0] - 1 if snapshot else latest
+        truncated = prior < retention_floor
+        now = datetime.now(UTC) if max_age_ms is not None else None
+        matched: list[tuple[int, EventOccurrence]] = []
+        end = max(prior, retention_floor)
+        has_more = False
+        for sequence, event in snapshot:
+            if sequence <= prior:
+                continue
+            candidate = _clone_event(event) if self._matches is not None else event
+            if self._matches is not None and not self._matches(candidate, arguments, context):
+                end = sequence
+                continue
+            if (
+                now is not None
+                and max_age_ms is not None
+                and (now - event.timestamp).total_seconds() * 1000 > max_age_ms
+            ):
+                end = sequence
+                truncated = True
+                continue
+            if max_events is not None and len(matched) == max_events:
+                has_more = True
+                break
+            matched.append((sequence, candidate if self._matches is not None else _clone_event(event)))
+            end = sequence
+        start_seq = max(prior, retention_floor) if matched else end
+        return matched, end, start_seq, truncated, has_more
 
     def _remove_subscriber(self, subscriber: _MemoryEventSubscription) -> None:
         with self._lock:

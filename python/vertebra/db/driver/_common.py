@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, Self, TypeGuard, cast
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import msgspec
 
@@ -49,6 +50,10 @@ __all__ = (
     "leading_verb",
     "normalize_tls_profile",
     "prepare_tabular_insert",
+    "redact_dsn",
+    "reject_nul_bytes",
+    "validate_pem_bytes",
+    "validate_port",
 )
 
 MUTATING_VERBS: Final[frozenset[str]] = frozenset(
@@ -588,6 +593,54 @@ class _BrokerLeaseSourceShape(Protocol):
 
     def quarantine(self, lease: Any, /) -> Any:
         """Quarantine a broken lease."""
+
+
+def redact_dsn(
+    dsn: str,
+    *,
+    redacted_query_keys: frozenset[str] = frozenset(),
+    token: str = "[REDACTED]",
+) -> str:
+    """Return ``dsn`` with any embedded URI password or matching query parameter replaced by ``token``."""
+    parsed = urlparse(dsn)
+    redacted_query = parsed.query
+    if parsed.query and redacted_query_keys:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if any(k.lower() in redacted_query_keys for k, _ in pairs):
+            redacted_pairs = [(k, token if k.lower() in redacted_query_keys else v) for k, v in pairs]
+            redacted_query = urlencode(redacted_pairs)
+    if parsed.password is None:
+        if redacted_query == parsed.query:
+            return dsn
+        return urlunparse(parsed._replace(query=redacted_query))
+    host_part = f"[{parsed.hostname}]" if parsed.hostname and ":" in parsed.hostname else (parsed.hostname or "")
+    if parsed.port is not None:
+        host_part = f"{host_part}:{parsed.port}"
+    user_part = f"{parsed.username}:{token}@" if parsed.username is not None else f":{token}@"
+    return urlunparse(parsed._replace(netloc=f"{user_part}{host_part}", query=redacted_query))
+
+
+def validate_port(port: object, *, label: str = "port") -> None:
+    """Validate an explicit TCP port as a non-boolean integer in ``1..=65535``."""
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        msg = f"{label} must be in 1..=65535 (got {port})"
+        raise ImproperConfigurationError(msg)
+
+
+def validate_pem_bytes(pem: object, field_name: str, *, config_name: str = "Config") -> None:
+    """Validate that optional PEM bytes contain PEM header and footer markers."""
+    if pem is None:
+        return
+    if not isinstance(pem, (bytes, bytearray, memoryview)) or b"-----BEGIN " not in pem or b"-----END " not in pem:
+        msg = f"Invalid PEM bundle in {config_name}.{field_name}: missing PEM header/footer"
+        raise ImproperConfigurationError(msg)
+
+
+def reject_nul_bytes(value: str, field_name: str) -> None:
+    """Raise ``ImproperConfigurationError`` when ``value`` contains a NUL byte."""
+    if "\x00" in value:
+        msg = f"{field_name} must not contain NUL bytes"
+        raise ImproperConfigurationError(msg)
 
 
 def release_lease(broker: DriverBroker | None, lease: Any) -> None:

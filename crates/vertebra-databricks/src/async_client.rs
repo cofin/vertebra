@@ -118,8 +118,7 @@ impl AsyncDatabricksClient {
         opts: DatabricksQueryOptions,
     ) -> PyResult<Py<TaskAwaitable>> {
         self.run_statement(py, sql, opts, |py, result| {
-            let dicts = rows_to_dicts(py, &result)?;
-            Ok(PyList::new(py, dicts)?.into_any().unbind())
+            Ok(rows_to_dicts(py, &result)?.into_any().unbind())
         })
     }
 

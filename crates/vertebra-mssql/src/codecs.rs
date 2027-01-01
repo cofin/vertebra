@@ -11,7 +11,7 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::PyBytes;
 use tiberius::numeric::Numeric;
 use tiberius::xml::XmlData;
 use tiberius::{ColumnType, Row};
@@ -318,20 +318,13 @@ pub fn cell_to_py(py: Python<'_>, cell: &MssqlCellValue) -> PyResult<Py<PyAny>> 
 
 /// Convert an [`MssqlQueryResult`] into a Python `list[dict[str, Any]]`.
 pub fn rows_to_py_dicts(py: Python<'_>, res: &MssqlQueryResult) -> PyResult<Py<PyAny>> {
-    let keys: Vec<Bound<'_, pyo3::types::PyString>> = res
-        .columns
-        .iter()
-        .map(|col| pyo3::types::PyString::new(py, &col.name))
-        .collect();
-    let mut dicts = Vec::with_capacity(res.rows.len());
-    for row in &res.rows {
-        let dict = PyDict::new(py);
-        for (key, cell) in keys.iter().zip(row.iter()) {
-            dict.set_item(key, cell_to_py(py, cell)?)?;
-        }
-        dicts.push(dict);
-    }
-    Ok(PyList::new(py, dicts)?.into_any().unbind())
+    vertebra_db::py_cursor::rows_to_dicts(
+        py,
+        res.columns.iter().map(|col| col.name.as_str()),
+        &res.rows,
+        |py, _, cell| cell_to_py(py, cell),
+    )
+    .map(|list| list.into_any().unbind())
 }
 
 #[cfg(test)]

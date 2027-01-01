@@ -4,7 +4,6 @@ import asyncio
 import re
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final, Literal
 
@@ -26,6 +25,7 @@ from vertebra.agent.bots.types import (
     BotWebhookResponse,
     encode_hitl_action_id,
 )
+from vertebra.agent.core.cache import BoundedDedupSet
 from vertebra.agent.core.validation import is_googleapis_https_url, require_positive_finite, require_positive_int
 from vertebra.framework.exceptions import NotAuthorizedException
 from vertebra.framework.security import JWKSConfig, JWKSUnavailableError, JWKSVerifier
@@ -172,8 +172,10 @@ class GoogleChatBotAdapter:
         self._token_cache: Any = token_cache
         self._ambient_token_cache: bool = token_cache is None
         self._clock: Callable[[], float] = clock
-        self._seen_events: OrderedDict[str, float] = OrderedDict()
-        self._seen_events_lock = threading.Lock()
+        self._seen_events: BoundedDedupSet[str] = BoundedDedupSet(
+            max_size=_MAX_SEEN_EVENT_IDS,
+            ttl_seconds=_REPLAY_DEDUP_TTL_S,
+        )
         self._init_lock = threading.Lock()
 
     @property
@@ -407,22 +409,7 @@ class GoogleChatBotAdapter:
             return None
 
     def _record_event_ids(self, event_ids: Sequence[str]) -> bool:
-        now = float(self._clock())
-        expired_cutoff = now - _REPLAY_DEDUP_TTL_S
-        with self._seen_events_lock:
-            while self._seen_events:
-                _, oldest_ts = next(iter(self._seen_events.items()))
-                if oldest_ts < expired_cutoff:
-                    self._seen_events.popitem(last=False)
-                else:
-                    break
-            if any(event_id in self._seen_events for event_id in event_ids):
-                return True
-            for event_id in event_ids:
-                if len(self._seen_events) >= _MAX_SEEN_EVENT_IDS:
-                    self._seen_events.popitem(last=False)
-                self._seen_events[event_id] = now
-            return False
+        return self._seen_events.any_seen_or_add(event_ids, now=float(self._clock()))
 
     def _get_verifier(self) -> JWKSVerifier:
         verifier = self._verifier

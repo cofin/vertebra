@@ -1,5 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+static MULTI_CMD: LazyLock<[Vec<u8>; 1]> = LazyLock::new(|| [b"MULTI".to_vec()]);
+static EXEC_CMD: LazyLock<[Vec<u8>; 1]> = LazyLock::new(|| [b"EXEC".to_vec()]);
+static ASKING_CMD: LazyLock<[Vec<u8>; 1]> = LazyLock::new(|| [b"ASKING".to_vec()]);
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -98,13 +102,13 @@ pub(super) fn command_read_timeout(
     Some(command_timeout)
 }
 
-pub(super) fn batch_read_timeout(
+pub(super) fn batch_read_timeout<S: AsRef<[Vec<u8>]>>(
     command_timeout: Duration,
-    cmds: &[Vec<Vec<u8>>],
+    cmds: &[S],
 ) -> Option<Duration> {
     let mut total = Duration::ZERO;
     for cmd in cmds {
-        let single = command_read_timeout(command_timeout, cmd)?;
+        let single = command_read_timeout(command_timeout, cmd.as_ref())?;
         total = total.saturating_add(single);
     }
     Some(total)
@@ -871,6 +875,16 @@ impl RespEngine {
         keys: &[&[u8]],
         read_only: bool,
     ) -> Result<RespValue, RespError> {
+        self.execute_command_routed_ref(&args, keys, read_only)
+            .await
+    }
+
+    async fn execute_command_routed_ref(
+        &self,
+        args: &[Vec<u8>],
+        keys: &[&[u8]],
+        read_only: bool,
+    ) -> Result<RespValue, RespError> {
         self.ensure_open()?;
         if !self.config.cluster_enabled {
             return self
@@ -885,7 +899,7 @@ impl RespEngine {
 
     async fn execute_cache_command(
         &self,
-        args: Vec<Vec<u8>>,
+        args: &[Vec<u8>],
         key: &[u8],
         read_only: bool,
     ) -> Result<(RespValue, bool), RespError> {
@@ -898,10 +912,10 @@ impl RespEngine {
 
     async fn execute_standalone_or_sentinel(
         &self,
-        args: Vec<Vec<u8>>,
+        args: &[Vec<u8>],
     ) -> Result<(RespValue, bool), RespError> {
         if self.config.shared_pubsub_socket {
-            return match self.pubsub_mux.execute_single(self, &args).await {
+            return match self.pubsub_mux.execute_single(self, args).await {
                 Ok(pair) => Ok(pair),
                 Err(err)
                     if self.config.sentinel_service_name.is_some() && should_failover(&err) =>
@@ -914,13 +928,13 @@ impl RespEngine {
                     }
                     self.pools.remove(&PoolRoute::Standalone);
                     self.discover_sentinel_primary().await?;
-                    self.pubsub_mux.execute_single(self, &args).await
+                    self.pubsub_mux.execute_single(self, args).await
                 }
                 Err(err) => Err(err),
             };
         }
         let mut conn = self.checkout_connection(&PoolRoute::Standalone).await?;
-        match conn.execute_single(&args).await {
+        match conn.execute_single(args).await {
             Ok(val) => {
                 let tracked = conn.tracking_negotiated;
                 self.return_connection(PoolRoute::Standalone, conn).await;
@@ -936,7 +950,7 @@ impl RespEngine {
                 self.pools.remove(&PoolRoute::Standalone);
                 self.discover_sentinel_primary().await?;
                 let mut retry_conn = self.checkout_connection(&PoolRoute::Standalone).await?;
-                match retry_conn.execute_single(&args).await {
+                match retry_conn.execute_single(args).await {
                     Ok(val) => {
                         let tracked = retry_conn.tracking_negotiated;
                         self.return_connection(PoolRoute::Standalone, retry_conn)
@@ -968,7 +982,7 @@ impl RespEngine {
 
     async fn execute_cluster_single(
         &self,
-        args: Vec<Vec<u8>>,
+        args: &[Vec<u8>],
         keys: &[&[u8]],
         read_only: bool,
     ) -> Result<(RespValue, bool), RespError> {
@@ -1032,21 +1046,22 @@ impl RespEngine {
             };
 
             let exec_res = if is_ask {
-                let asking = vec![b"ASKING".to_vec()];
-                let batch = vec![asking, args.clone()];
+                let batch: [&[Vec<u8>]; 2] = [ASKING_CMD.as_slice(), args];
                 match conn.execute_batch(&batch).await {
-                    Ok(mut replies) => {
-                        if replies.len() == 2 {
-                            replies[0].clone().into_result()?;
-                            replies.pop().expect("second reply exists").into_result()
-                        } else {
-                            Err(RespError::data("Unexpected ASK batch reply count"))
+                    Ok(replies) => {
+                        let mut iter = replies.into_iter();
+                        match (iter.next(), iter.next(), iter.next()) {
+                            (Some(first), Some(second), None) => {
+                                first.into_result()?;
+                                second.into_result()
+                            }
+                            _ => Err(RespError::data("Unexpected ASK batch reply count")),
                         }
                     }
                     Err(e) => Err(e),
                 }
             } else {
-                conn.execute_single(&args).await
+                conn.execute_single(args).await
             };
 
             match exec_res {
@@ -1213,14 +1228,20 @@ impl RespEngine {
             return Ok(Some(hit));
         }
 
-        let cmd = vec![b"GET".to_vec(), key.clone()];
-        let (resp, tracked) = self.execute_cache_command(cmd, &key, true).await?;
+        let cmd = [b"GET".to_vec(), key];
+        let (resp, tracked) = self.execute_cache_command(&cmd, &cmd[1], true).await?;
         let out = match resp.into_result()? {
             RespValue::Null => None,
-            val => val.as_bytes().map(Bytes::copy_from_slice),
+            val => val.into_bytes(),
         };
         if tracked && let (Some((cache, revision)), Some(val_bytes)) = (tracking, &out) {
-            cache.insert_if_current(revision, Bytes::from(key), val_bytes.clone(), None);
+            let [_, key] = cmd;
+            let cached = if self.config.shared_pubsub_socket {
+                Bytes::copy_from_slice(val_bytes)
+            } else {
+                val_bytes.clone()
+            };
+            cache.insert_if_current(revision, Bytes::from(key), cached, None);
         }
         Ok(out)
     }
@@ -1232,12 +1253,14 @@ impl RespEngine {
         }
         let mut cmd = Vec::with_capacity(1 + keys.len());
         cmd.push(b"MGET".to_vec());
-        cmd.extend(keys.iter().cloned());
-        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        let resp = self.execute_command_routed(cmd, &key_refs, true).await?;
+        cmd.extend(keys);
+        let key_refs: Vec<&[u8]> = cmd[1..].iter().map(Vec::as_slice).collect();
+        let resp = self
+            .execute_command_routed_ref(&cmd, &key_refs, true)
+            .await?;
         let items = match resp.into_result()? {
             RespValue::Array(arr) => arr,
-            RespValue::Null => return Ok(vec![None; keys.len()]),
+            RespValue::Null => return Ok(vec![None; cmd.len() - 1]),
             other => {
                 return Err(RespError::data(format!(
                     "Unexpected MGET response type: {other:?}"
@@ -1250,7 +1273,7 @@ impl RespEngine {
             if matches!(checked, RespValue::Null) {
                 out.push(None);
             } else {
-                out.push(checked.as_bytes().map(Bytes::copy_from_slice));
+                out.push(checked.into_bytes());
             }
         }
         Ok(out)
@@ -1269,7 +1292,7 @@ impl RespEngine {
         let tracking = self
             .cache_for_key(&key)
             .map(|cache| (cache, cache.revision_for(&key)));
-        let (resp, tracked) = match self.execute_cache_command(cmd, &key, false).await {
+        let (resp, tracked) = match self.execute_cache_command(&cmd, &key, false).await {
             Ok(pair) => pair,
             Err(err) => {
                 if let Some((cache, _)) = tracking {
@@ -1620,8 +1643,7 @@ impl RespEngine {
         let cmd = build_xadd(&key, fields, id, maxlen, approximate, nomkstream)?;
         let key_refs = [key.as_slice()];
         let resp = self.execute_command_routed(cmd, &key_refs, false).await?;
-        resp.as_bytes()
-            .map(Bytes::copy_from_slice)
+        resp.into_bytes()
             .ok_or_else(|| RespError::data("XADD returned non-string entry id"))
     }
 
@@ -1756,15 +1778,16 @@ impl RespEngine {
         commands: Vec<QueuedCommand>,
         transaction: bool,
     ) -> Result<Vec<(PipelineDecoder, RespValue)>, RespError> {
-        let mut wire_cmds = Vec::with_capacity(commands.len() + if transaction { 2 } else { 0 });
+        let mut wire_cmds: Vec<&[Vec<u8>]> =
+            Vec::with_capacity(commands.len() + if transaction { 2 } else { 0 });
         if transaction {
-            wire_cmds.push(vec![b"MULTI".to_vec()]);
+            wire_cmds.push(MULTI_CMD.as_slice());
         }
         for c in &commands {
-            wire_cmds.push(c.args.clone());
+            wire_cmds.push(c.args.as_slice());
         }
         if transaction {
-            wire_cmds.push(vec![b"EXEC".to_vec()]);
+            wire_cmds.push(EXEC_CMD.as_slice());
         }
 
         let batch_res = match self.send_standalone_batch(&wire_cmds).await {
@@ -1794,7 +1817,7 @@ impl RespEngine {
 
     async fn send_standalone_batch(
         &self,
-        wire_cmds: &[Vec<Vec<u8>>],
+        wire_cmds: &[&[Vec<u8>]],
     ) -> Result<Vec<RespValue>, RespError> {
         if self.config.shared_pubsub_socket {
             return self.pubsub_mux.execute_batch(self, wire_cmds).await;
@@ -1820,12 +1843,12 @@ impl RespEngine {
             .or_else(|| topo.any_primary())
             .ok_or_else(|| RespError::operational("No cluster node available", true))?;
 
-        let mut wire_cmds = Vec::with_capacity(commands.len() + 2);
-        wire_cmds.push(vec![b"MULTI".to_vec()]);
+        let mut wire_cmds: Vec<&[Vec<u8>]> = Vec::with_capacity(commands.len() + 2);
+        wire_cmds.push(MULTI_CMD.as_slice());
         for c in &commands {
-            wire_cmds.push(c.args.clone());
+            wire_cmds.push(c.args.as_slice());
         }
-        wire_cmds.push(vec![b"EXEC".to_vec()]);
+        wire_cmds.push(EXEC_CMD.as_slice());
 
         let route = PoolRoute::Endpoint {
             host: ep.host,
@@ -1854,18 +1877,18 @@ impl RespEngine {
             slot_checks.push(slot);
         }
 
-        let mut groups: HashMap<String, (ClusterNodeEndpoint, bool, Vec<usize>)> = HashMap::new();
+        let mut groups: HashMap<PoolRoute, Vec<usize>> = HashMap::new();
         for (idx, (cmd, slot)) in commands.iter().zip(slot_checks.iter()).enumerate() {
             let (ep, is_replica) = slot
                 .and_then(|s| topo.route_for_slot(s, cmd.read_only, self.config.read_from_replicas))
                 .or_else(|| topo.any_primary().map(|p| (p, false)))
                 .ok_or_else(|| RespError::operational("No cluster shard found", true))?;
-            let key = format!("{}:{}:{}", ep.host, ep.port, is_replica);
-            groups
-                .entry(key)
-                .or_insert_with(|| (ep, is_replica, Vec::new()))
-                .2
-                .push(idx);
+            let route = PoolRoute::Endpoint {
+                host: ep.host,
+                port: ep.port,
+                is_replica,
+            };
+            groups.entry(route).or_default().push(idx);
         }
 
         let may_invalidate = commands
@@ -1878,14 +1901,11 @@ impl RespEngine {
         });
         let mut results: Vec<Option<(PipelineDecoder, RespValue)>> = vec![None; commands.len()];
         let run_res: Result<(), RespError> = async {
-            for (_gkey, (ep, is_replica, indices)) in groups {
-                let wire_cmds: Vec<Vec<Vec<u8>>> =
-                    indices.iter().map(|&i| commands[i].args.clone()).collect();
-                let route = PoolRoute::Endpoint {
-                    host: ep.host,
-                    port: ep.port,
-                    is_replica,
-                };
+            for (route, indices) in groups {
+                let wire_cmds: Vec<&[Vec<u8>]> = indices
+                    .iter()
+                    .map(|&i| commands[i].args.as_slice())
+                    .collect();
                 let batch_res = {
                     let mut conn = self.checkout_connection(&route).await?;
                     let r = conn.execute_batch(&wire_cmds).await;
@@ -1907,11 +1927,7 @@ impl RespEngine {
                                 let key_refs: Vec<&[u8]> =
                                     cmd.keys.iter().map(Vec::as_slice).collect();
                                 let (redirected, _) = self
-                                    .execute_cluster_single(
-                                        cmd.args.clone(),
-                                        &key_refs,
-                                        cmd.read_only,
-                                    )
+                                    .execute_cluster_single(&cmd.args, &key_refs, cmd.read_only)
                                     .await?;
                                 results[cmd_idx] = Some((cmd.decoder.clone(), redirected));
                             } else {
@@ -1927,7 +1943,7 @@ impl RespEngine {
                             let cmd = &commands[cmd_idx];
                             let key_refs: Vec<&[u8]> = cmd.keys.iter().map(Vec::as_slice).collect();
                             let (reply, _) = self
-                                .execute_cluster_single(cmd.args.clone(), &key_refs, cmd.read_only)
+                                .execute_cluster_single(&cmd.args, &key_refs, cmd.read_only)
                                 .await?;
                             results[cmd_idx] = Some((cmd.decoder.clone(), reply));
                         }

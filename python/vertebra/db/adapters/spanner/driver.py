@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import inspect
 import time as _time
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -89,17 +90,21 @@ class _SpannerActiveTxOwner[TxT: _SpannerTransactionShape](Protocol):
         ...
 
 
-class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
+class _SpannerDriverBase[ClientT, DriverTxT: _SpannerTransactionShape](CommonDriverMixin[SpannerConfig]):
     """Shared configuration, state accessors, and parameter encoding for Spanner drivers."""
 
     __slots__ = ()
 
     dialect_tag: ClassVar[int] = SPANNER_GOOGLESQL_DIALECT_TAG
+    _active_tx_var: ClassVar[ContextVar[dict[weakref.ref[Any], Any] | None]] = ContextVar(
+        "_spanner_active_tx",
+        default=None,
+    )
 
-    _active_tx_var: ContextVar[Any]
     _client: ClientT | None
     _last_commit_stats: dict[str, Any]
     _propagator: SqlTracePropagator
+    _self_ref: weakref.ref[Any]
     dialect: Literal["googlesql", "spangres"]
 
     def __init__(
@@ -130,15 +135,36 @@ class _SpannerDriverBase[ClientT](CommonDriverMixin[SpannerConfig]):
         object.__setattr__(self, "_propagator", propagator or SqlTracePropagator())
         object.__setattr__(self, "_client", client)
         object.__setattr__(self, "_last_commit_stats", {})
-        object.__setattr__(self, "_active_tx_var", ContextVar(f"_spanner_active_tx_{id(self)}", default=None))
+        object.__setattr__(self, "_self_ref", weakref.ref(self))
 
     @property
-    def _active_transaction(self) -> Any:
-        return self._active_tx_var.get()
+    def _active_transaction(self) -> DriverTxT | None:
+        mapping = self._active_tx_var.get()
+        if not mapping:
+            return None
+        return cast("DriverTxT | None", mapping.get(self._self_ref))
 
     @_active_transaction.setter
-    def _active_transaction(self, value: Any) -> None:
-        self._active_tx_var.set(value)
+    def _active_transaction(self, value: DriverTxT | None) -> None:
+        ref = self._self_ref
+        mapping = self._active_tx_var.get()
+        if value is None:
+            if mapping is None:
+                return
+            if ref not in mapping:
+                alive = {k: v for k, v in mapping.items() if k() is not None}
+                if len(alive) != len(mapping):
+                    self._active_tx_var.set(alive or None)
+                return
+            updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+            self._active_tx_var.set(updated or None)
+            return
+        if mapping is None:
+            self._active_tx_var.set({ref: value})
+            return
+        updated = {k: v for k, v in mapping.items() if k is not ref and k() is not None}
+        updated[ref] = value
+        self._active_tx_var.set(updated)
 
     @property
     def active_transaction[TxT: _SpannerTransactionShape](
@@ -508,27 +534,19 @@ class _LazySyncSpannerClientProtocol(Protocol):
 
 
 class SyncSpannerDriver(
-    _SpannerDriverBase[SyncSpannerClientProtocol],
+    _SpannerDriverBase[SyncSpannerClientProtocol, SyncSpannerTransaction],
     SyncDatabaseDriver[SpannerConfig],
 ):
     """Synchronous pure-Rust Google Cloud Spanner v1 driver."""
 
     __slots__ = (
-        "_active_tx_var",
+        "__weakref__",
         "_client",
         "_last_commit_stats",
         "_propagator",
+        "_self_ref",
         "dialect",
     )
-
-    @property
-    def _active_transaction(self) -> SyncSpannerTransaction | None:
-        tx: SyncSpannerTransaction | None = self._active_tx_var.get()
-        return tx
-
-    @_active_transaction.setter
-    def _active_transaction(self, value: SyncSpannerTransaction | None) -> None:
-        self._active_tx_var.set(value)
 
     def connect(self) -> Self:
         """Initialize the underlying Rust `SyncSpannerClient` channel pool."""
@@ -1468,27 +1486,19 @@ class _LazyAsyncSpannerClientProtocol(Protocol):
 
 
 class AsyncSpannerDriver(
-    _SpannerDriverBase[AsyncSpannerClientProtocol],
+    _SpannerDriverBase[AsyncSpannerClientProtocol, AsyncSpannerTransaction],
     AsyncDatabaseDriver[SpannerConfig],
 ):
     """Asynchronous pure-Rust Google Cloud Spanner v1 driver."""
 
     __slots__ = (
-        "_active_tx_var",
+        "__weakref__",
         "_client",
         "_last_commit_stats",
         "_propagator",
+        "_self_ref",
         "dialect",
     )
-
-    @property
-    def _active_transaction(self) -> AsyncSpannerTransaction | None:
-        tx: AsyncSpannerTransaction | None = self._active_tx_var.get()
-        return tx
-
-    @_active_transaction.setter
-    def _active_transaction(self, value: AsyncSpannerTransaction | None) -> None:
-        self._active_tx_var.set(value)
 
     async def connect(self) -> Self:
         """Initialize the underlying Rust `AsyncSpannerClient` channel pool."""

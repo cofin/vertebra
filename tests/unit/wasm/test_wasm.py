@@ -185,7 +185,7 @@ _PRODUCTION_POLICY = WASMSandboxPolicy(
     epoch_timeout_ms=250,
     allow_network=False,
 )
-_requires_wasmtime = pytest.mark.skipif(wasm_mod._wasmtime is None, reason="wasmtime extra is not installed")
+_requires_wasmtime = pytest.mark.skipif(wasm_mod._get_wasmtime() is None, reason="wasmtime extra is not installed")
 
 
 _UNSET: Any = object()
@@ -585,7 +585,7 @@ def test_wasm_security_widening_policy_fails_closed_on_exports(
     runtime: str,
 ) -> None:
     """Verify exports-mode registration rejects each widening field by name, whatever runtime is installed."""
-    if runtime == "installed" and wasm_mod._wasmtime is None:
+    if runtime == "installed" and wasm_mod._get_wasmtime() is None:
         pytest.skip("wasmtime extra is not installed")
     if runtime != "installed":
         monkeypatch.setattr(wasm_mod, "_wasmtime", build_fake_wasmtime_module() if runtime == "minimal" else None)
@@ -927,25 +927,44 @@ def test_wasm_module_policy_widening_host_policy_is_rejected(
     assert "wide_guest" not in host.registered_modules
 
 
-def test_wasm_exports_epoch_timeout_fails_overrunning_call() -> None:
+def test_wasm_exports_epoch_timeout_fails_overrunning_call(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify call_export raises once an exports-mode callable returns after epoch_timeout_ms."""
+    now_ns = 0
+
+    def _monotonic_ns() -> int:
+        return now_ns
+
+    def _overrun() -> None:
+        nonlocal now_ns
+        now_ns += 25_000_000
+
+    monkeypatch.setattr(wasm_mod, "time", SimpleNamespace(monotonic_ns=_monotonic_ns, monotonic=time.monotonic))
     host = WASMPluginHost()
     host.register_module(
         WASMModuleConfig(name="spin_guest", wasm_source=_SPIN_WASM, policy=WASMSandboxPolicy(epoch_timeout_ms=20)),
-        exports={"spin": lambda: time.sleep(0.1)},
+        exports={"spin": _overrun},
     )
     with pytest.raises(WASMExecutionError, match="epoch_timeout_ms"):
         host.call_export("spin_guest", "spin")
 
 
 @pytest.mark.parametrize("call_path", ["call_json", "call_msgpack"])
-def test_wasm_exports_deadline_applies_to_encoded_call_paths(call_path: str) -> None:
+def test_wasm_exports_deadline_applies_to_encoded_call_paths(
+    call_path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify call_json and call_msgpack enforce the exports-mode deadline."""
+    now_ns = 0
+
+    def _monotonic_ns() -> int:
+        return now_ns
 
     def _slow_echo(mv: memoryview) -> bytes:
-        time.sleep(0.1)
+        nonlocal now_ns
+        now_ns += 25_000_000
         return bytes(mv)
 
+    monkeypatch.setattr(wasm_mod, "time", SimpleNamespace(monotonic_ns=_monotonic_ns, monotonic=time.monotonic))
     host = WASMPluginHost()
     host.register_module(
         WASMModuleConfig(

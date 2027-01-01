@@ -9,6 +9,7 @@ from typing import Any
 import msgspec
 import pytest
 
+from tests.async_helpers import sleep_forever
 from vertebra.agent.confirmation import AsyncConfirmationGate
 from vertebra.agent.core.context import AgentContext, CallerIdentity
 from vertebra.agent.core.schema import Tool
@@ -450,8 +451,7 @@ async def test_engine_timeout_coalesced_parallel_cas_and_live_state_frames() -> 
 
     @node
     async def slow_node(ctx: WorkflowContext) -> str:
-        await asyncio.sleep(1.0)
-        return "never"
+        await sleep_forever()
 
     timeout_wf = Workflow("timeout_wf", nodes=(slow_node,))
     timeout_store = MemoryWorkflowCheckpointStore()

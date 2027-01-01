@@ -104,7 +104,7 @@ class BaseSessionBroker:
             return len(self._active_leases)
 
     def attach_to_engine(self, engine: object) -> None:
-        """Attach checkout and checkin listeners to a SQLAlchemy engine."""
+        """Attach checkout, checkin, and invalidate listeners to a SQLAlchemy engine."""
         if (sa_event := import_optional("sqlalchemy.event")) is None:
             return
         target_engine = getattr(engine, "sync_engine", engine)
@@ -112,6 +112,7 @@ class BaseSessionBroker:
             with contextlib.suppress(AttributeError, TypeError, ValueError):
                 sa_event.listen(pool, "checkout", self.on_checkout)
                 sa_event.listen(pool, "checkin", self.on_checkin)
+                sa_event.listen(pool, "invalidate", self._on_invalidate)
 
     def on_checkout(
         self,
@@ -176,6 +177,16 @@ class BaseSessionBroker:
                     lease = self._active_leases.pop(key, None)
         if lease is not None:
             self._release_sync_target(lease)
+
+    def _on_invalidate(
+        self,
+        dbapi_connection: object,
+        connection_record: object = None,
+        exception: object = None,
+    ) -> None:
+        """SQLAlchemy PoolEvents.invalidate hook releasing leases for invalidated connections."""
+        _ = exception
+        self.on_checkin(dbapi_connection, connection_record)
 
     @staticmethod
     def _lease_key(lease: object) -> int | str:
@@ -332,21 +343,19 @@ class SyncSessionBroker(BaseSessionBroker):
         """Acquire a lease, yield a synchronous session, roll back on error, and release in finally."""
         lease = self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
         session: Any = None
-        released = False
         try:
             session = self._resolve_session(session_factory)
             yield session
         except BaseException:
             if session is not None and callable(rollback_fn := getattr(session, "rollback", None)):
                 rollback_fn()
-            self.release_lease(lease, in_tx=False, pool_name=pool_name)
-            released = True
             raise
         finally:
-            if session is not None and callable(close_fn := getattr(session, "close", None)):
-                with contextlib.suppress(Exception):
-                    close_fn()
-            if not released:
+            try:
+                if session is not None and callable(close_fn := getattr(session, "close", None)):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+            finally:
                 self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
 
@@ -432,7 +441,6 @@ class AsyncSessionBroker(BaseSessionBroker):
         """Acquire a lease asynchronously, yield an async session, roll back on error, and release in finally."""
         lease = await self.acquire_lease(pool_name=pool_name, worker_pid=worker_pid)
         session: Any = None
-        released = False
         try:
             raw_session = self._resolve_session(session_factory)
             session = await raw_session if isinstance(raw_session, Awaitable) else raw_session
@@ -440,14 +448,13 @@ class AsyncSessionBroker(BaseSessionBroker):
         except BaseException:
             if session is not None and callable(rollback_fn := getattr(session, "rollback", None)):
                 await _call_session_method_async(rollback_fn)
-            await self.release_lease(lease, in_tx=False, pool_name=pool_name)
-            released = True
             raise
         finally:
-            if session is not None and callable(close_fn := getattr(session, "close", None)):
-                with contextlib.suppress(Exception):
-                    await _call_session_method_async(close_fn)
-            if not released:
+            try:
+                if session is not None and callable(close_fn := getattr(session, "close", None)):
+                    with contextlib.suppress(Exception):
+                        await _call_session_method_async(close_fn)
+            finally:
                 await self.release_lease(lease, in_tx=False, pool_name=pool_name)
 
     async def _acquire_transport_async(

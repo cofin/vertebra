@@ -18,9 +18,9 @@ use crate::transport::ResponseSubmitter;
 
 use super::finalize::{
     AppExceptionContext, FlushedProtocolResponse, ProtocolFinalizer, SpecialOutcome,
-    is_payload_too_large, log_app_exception, log_snapshot_exception, prepare_native_error_response,
-    prepare_native_error_response_logged, prepare_native_flushed_response,
-    try_submit_native_special,
+    encode_native_flushed_value, is_payload_too_large, log_app_exception, log_snapshot_exception,
+    prepare_native_error_response, prepare_native_error_response_logged,
+    try_prepare_common_native_response, try_submit_native_special_after_common,
 };
 use super::protocol::AsgiProtocol;
 use super::request_task::{
@@ -320,29 +320,62 @@ pub(crate) fn run_callback_on_stopped_loop(
     res.extract::<usize>()
 }
 
-struct AsgiBatchLoopState {
-    app: Py<PyAny>,
+pub(crate) enum BatchLoopJob {
+    Asgi {
+        targets: BatchTargets,
+        root_path: Arc<str>,
+        app: Py<PyAny>,
+        lifespan_state: Option<Py<PyDict>>,
+    },
+    Native {
+        items: Py<PyAny>,
+    },
+    Rsgi {
+        targets: BatchTargets,
+        meta: Arc<crate::rsgi::scope::RsgiServerMeta>,
+        app: Py<PyAny>,
+    },
+}
+
+struct BatchLoopState {
+    job: BatchLoopJob,
     loop_obj: Py<PyAny>,
-    lifespan_state: Option<Py<PyDict>>,
     done: Option<Py<PyAny>>,
 }
 
 #[cfg_attr(
     not(Py_GIL_DISABLED),
-    pyclass(name = "_AsgiBatchLoopCallback", frozen, freelist = 64, immutable_type)
+    pyclass(name = "_BatchLoopCallback", frozen, freelist = 64, immutable_type)
 )]
 #[cfg_attr(
     Py_GIL_DISABLED,
-    pyclass(name = "_AsgiBatchLoopCallback", frozen, immutable_type)
+    pyclass(name = "_BatchLoopCallback", frozen, immutable_type)
 )]
-struct AsgiBatchLoopCallback {
-    targets: BatchTargets,
-    root_path: Arc<str>,
-    state: Mutex<Option<AsgiBatchLoopState>>,
+pub(crate) struct BatchLoopCallback {
+    state: Mutex<Option<BatchLoopState>>,
     pending_count: AtomicBool,
 }
 
-impl Drop for AsgiBatchLoopCallback {
+impl BatchLoopCallback {
+    #[inline]
+    pub(crate) fn new(
+        job: BatchLoopJob,
+        loop_obj: Py<PyAny>,
+        done: Option<Py<PyAny>>,
+        pending_count: bool,
+    ) -> Self {
+        Self {
+            state: Mutex::new(Some(BatchLoopState {
+                job,
+                loop_obj,
+                done,
+            })),
+            pending_count: AtomicBool::new(pending_count),
+        }
+    }
+}
+
+impl Drop for BatchLoopCallback {
     fn drop(&mut self) {
         if self.pending_count.swap(false, Ordering::AcqRel) {
             decrement_active_request_tasks();
@@ -351,7 +384,7 @@ impl Drop for AsgiBatchLoopCallback {
 }
 
 #[pymethods]
-impl AsgiBatchLoopCallback {
+impl BatchLoopCallback {
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
         let _release = QueuedBatchRelease(&self.pending_count);
         let Some(st) = self
@@ -363,15 +396,36 @@ impl AsgiBatchLoopCallback {
             return Ok(());
         };
         let collect_spawned = st.done.is_some();
-        let res = drive_asgi_targets_inline(
-            py,
-            st.app.bind(py),
-            &self.targets,
-            Some(st.loop_obj.bind(py)),
-            collect_spawned,
-            &self.root_path,
-            st.lifespan_state.as_ref().map(|d| d.bind(py)),
-        );
+        let lp = st.loop_obj.bind(py);
+        let res = match &st.job {
+            BatchLoopJob::Asgi {
+                targets,
+                root_path,
+                app,
+                lifespan_state,
+            } => drive_asgi_targets_inline(
+                py,
+                app.bind(py),
+                targets,
+                Some(lp),
+                collect_spawned,
+                root_path,
+                lifespan_state.as_ref().map(|d| d.bind(py)),
+            ),
+            BatchLoopJob::Native { items } => {
+                drive_native_items_inline(py, items.bind(py), Some(lp), collect_spawned)
+            }
+            BatchLoopJob::Rsgi { targets, meta, app } => {
+                crate::rsgi::http::drive_rsgi_targets_inline(
+                    py,
+                    app.bind(py),
+                    targets,
+                    Some(lp),
+                    collect_spawned,
+                    Arc::clone(meta),
+                )
+            }
+        };
         if let Some(ref done) = st.done {
             return complete_batch_future(py, done.bind(py), res);
         }
@@ -386,9 +440,19 @@ impl AsgiBatchLoopCallback {
         if let Ok(guard) = self.state.try_lock()
             && let Some(ref st) = *guard
         {
-            visit.call(&st.app)?;
+            match &st.job {
+                BatchLoopJob::Asgi {
+                    app,
+                    lifespan_state,
+                    ..
+                } => {
+                    visit.call(app)?;
+                    visit.call(lifespan_state)?;
+                }
+                BatchLoopJob::Native { items } => visit.call(items)?,
+                BatchLoopJob::Rsgi { app, .. } => visit.call(app)?,
+            }
             visit.call(&st.loop_obj)?;
-            visit.call(&st.lifespan_state)?;
             visit.call(&st.done)?;
         }
         Ok(())
@@ -401,6 +465,47 @@ impl AsgiBatchLoopCallback {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         drop(st);
+    }
+}
+
+pub(crate) fn dispatch_batch_callback<'py, T>(
+    py: Python<'py>,
+    loop_obj: Option<&Bound<'py, PyAny>>,
+    data: T,
+    run_inline: impl FnOnce(&T, Option<&Bound<'py, PyAny>>) -> PyResult<(usize, Vec<Bound<'py, PyAny>>)>,
+    make_job: impl FnOnce(T) -> BatchLoopJob,
+) -> PyResult<usize> {
+    match classify_loop_mode(py, loop_obj)? {
+        LoopExecutionMode::Inline {
+            active_loop: Some(lp),
+            drive_until_complete: true,
+        } => {
+            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
+            let cb = crate::request::new_gc_tracked(
+                py,
+                BatchLoopCallback::new(
+                    make_job(data),
+                    lp.clone().unbind(),
+                    Some(done.clone().unbind()),
+                    false,
+                ),
+            )?;
+            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
+        }
+        LoopExecutionMode::Inline { active_loop, .. } => {
+            let (completed, _) = run_inline(&data, active_loop.as_ref())?;
+            Ok(completed)
+        }
+        LoopExecutionMode::CrossThread(lp) => {
+            increment_active_request_tasks();
+            let cb = crate::request::new_gc_tracked(
+                py,
+                BatchLoopCallback::new(make_job(data), lp.clone().unbind(), None, true),
+            )?
+            .unbind();
+            lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
+            Ok(0)
+        }
     }
 }
 
@@ -641,10 +746,6 @@ fn drive_asgi_targets_inline<'py>(
     name = "drive_asgi_batch",
     signature = (app, batch, *, loop_obj=None, root_path="", lifespan_state=None, indices=None, is_current_loop=false)
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 signature exposes flat keyword-only hot-path arguments without wrapper allocation"
-)]
 pub fn drive_asgi_batch(
     py: Python<'_>,
     app: &Bound<'_, PyAny>,
@@ -682,138 +783,28 @@ pub fn drive_asgi_batch(
         return Ok(completed);
     }
 
-    match classify_loop_mode(py, loop_obj)? {
-        LoopExecutionMode::Inline {
-            active_loop: Some(lp),
-            drive_until_complete: true,
-        } => {
-            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
-            let cb = crate::request::new_gc_tracked(
-                py,
-                AsgiBatchLoopCallback {
-                    targets,
-                    root_path: shared_root_path,
-                    state: Mutex::new(Some(AsgiBatchLoopState {
-                        app: app.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        lifespan_state: lifespan_state.map(|d| d.clone().unbind()),
-                        done: Some(done.clone().unbind()),
-                    })),
-                    pending_count: AtomicBool::new(false),
-                },
-            )?;
-            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
-        }
-        LoopExecutionMode::Inline { active_loop, .. } => {
-            let (completed, _) = drive_asgi_targets_inline(
+    dispatch_batch_callback(
+        py,
+        loop_obj,
+        (targets, shared_root_path),
+        |(targets, shared_root_path), active_loop| {
+            drive_asgi_targets_inline(
                 py,
                 app,
-                &targets,
-                active_loop.as_ref(),
+                targets,
+                active_loop,
                 false,
-                &shared_root_path,
+                shared_root_path,
                 lifespan_state,
-            )?;
-            Ok(completed)
-        }
-        LoopExecutionMode::CrossThread(lp) => {
-            increment_active_request_tasks();
-            let cb = crate::request::new_gc_tracked(
-                py,
-                AsgiBatchLoopCallback {
-                    targets,
-                    root_path: shared_root_path,
-                    state: Mutex::new(Some(AsgiBatchLoopState {
-                        app: app.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        lifespan_state: lifespan_state.map(|d| d.clone().unbind()),
-                        done: None,
-                    })),
-                    pending_count: AtomicBool::new(true),
-                },
-            )?
-            .unbind();
-            lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
-            Ok(0)
-        }
-    }
-}
-
-struct BatchLoopState {
-    items: Py<PyAny>,
-    loop_obj: Py<PyAny>,
-    done: Option<Py<PyAny>>,
-}
-
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(name = "_BatchLoopCallback", frozen, freelist = 64, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(name = "_BatchLoopCallback", frozen, immutable_type)
-)]
-struct BatchLoopCallback {
-    state: Mutex<Option<BatchLoopState>>,
-    pending_count: AtomicBool,
-}
-
-impl Drop for BatchLoopCallback {
-    fn drop(&mut self) {
-        if self.pending_count.swap(false, Ordering::AcqRel) {
-            decrement_active_request_tasks();
-        }
-    }
-}
-
-#[pymethods]
-impl BatchLoopCallback {
-    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let _release = QueuedBatchRelease(&self.pending_count);
-        let Some(st) = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
-            return Ok(());
-        };
-        let collect_spawned = st.done.is_some();
-        let res = drive_native_items_inline(
-            py,
-            st.items.bind(py),
-            Some(st.loop_obj.bind(py)),
-            collect_spawned,
-        );
-        if let Some(ref done) = st.done {
-            return complete_batch_future(py, done.bind(py), res);
-        }
-        let _ = res?;
-        Ok(())
-    }
-
-    fn __traverse__(
-        &self,
-        visit: pyo3::pyclass::PyVisit<'_>,
-    ) -> Result<(), pyo3::pyclass::PyTraverseError> {
-        if let Ok(guard) = self.state.try_lock()
-            && let Some(ref st) = *guard
-        {
-            visit.call(&st.items)?;
-            visit.call(&st.loop_obj)?;
-            visit.call(&st.done)?;
-        }
-        Ok(())
-    }
-
-    fn __clear__(&self) {
-        let st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(st);
-    }
+            )
+        },
+        |(targets, root_path)| BatchLoopJob::Asgi {
+            targets,
+            root_path,
+            app: app.clone().unbind(),
+            lifespan_state: lifespan_state.map(|d| d.clone().unbind()),
+        },
+    )
 }
 
 #[inline]
@@ -924,11 +915,29 @@ fn drive_native_items_inline<'py>(
 
         match step {
             CoroStep::Return(ret_bound) => {
+                if let Some(common_res) = try_prepare_common_native_response(
+                    py,
+                    request_id,
+                    default_status,
+                    &ret_bound,
+                    raw_header_item.as_ref(),
+                    content_type_item.as_ref(),
+                ) {
+                    match common_res {
+                        Ok(flushed) => ready_responses.push(flushed),
+                        Err(err) => {
+                            ready_responses
+                                .push(handle_inline_native_error(py, request_id, &err, req_opt));
+                        }
+                    }
+                    completed_inline += 1;
+                    continue;
+                }
                 let special_meta = req_opt.map(|rb| {
                     let r = rb.get();
                     (r.batch.method(r.index), r.batch.path(r.index))
                 });
-                match try_submit_native_special(
+                match try_submit_native_special_after_common(
                     py,
                     request_id,
                     default_status,
@@ -1004,12 +1013,11 @@ fn drive_native_items_inline<'py>(
                         }
                     }
                     Ok(SpecialOutcome::NotSpecial) => {
-                        match prepare_native_flushed_response(
+                        match encode_native_flushed_value(
                             py,
                             request_id,
                             default_status,
                             &ret_bound,
-                            raw_header_item.as_ref(),
                             content_type_item.as_ref(),
                         ) {
                             Ok(flushed) => ready_responses.push(flushed),
@@ -1082,47 +1090,15 @@ pub fn drive_native_batch(
         let (completed, _) = drive_native_items_inline(py, items, Some(lp), false)?;
         return Ok(completed);
     }
-    match classify_loop_mode(py, loop_obj)? {
-        LoopExecutionMode::Inline {
-            active_loop: Some(lp),
-            drive_until_complete: true,
-        } => {
-            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
-            let cb = crate::request::new_gc_tracked(
-                py,
-                BatchLoopCallback {
-                    state: Mutex::new(Some(BatchLoopState {
-                        items: items.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        done: Some(done.clone().unbind()),
-                    })),
-                    pending_count: AtomicBool::new(false),
-                },
-            )?;
-            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
-        }
-        LoopExecutionMode::Inline { active_loop, .. } => {
-            let (completed, _) = drive_native_items_inline(py, items, active_loop.as_ref(), false)?;
-            Ok(completed)
-        }
-        LoopExecutionMode::CrossThread(lp) => {
-            increment_active_request_tasks();
-            let cb = crate::request::new_gc_tracked(
-                py,
-                BatchLoopCallback {
-                    state: Mutex::new(Some(BatchLoopState {
-                        items: items.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        done: None,
-                    })),
-                    pending_count: AtomicBool::new(true),
-                },
-            )?
-            .unbind();
-            lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
-            Ok(0)
-        }
-    }
+    dispatch_batch_callback(
+        py,
+        loop_obj,
+        (),
+        |(), active_loop| drive_native_items_inline(py, items, active_loop, false),
+        |()| BatchLoopJob::Native {
+            items: items.clone().unbind(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1142,31 +1118,31 @@ mod tests {
                 let d = PyDict::new(py).into_any().unbind();
                 let cb = crate::request::new_gc_tracked(
                     py,
-                    AsgiBatchLoopCallback {
-                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
-                        root_path: Arc::clone(&root),
-                        state: Mutex::new(Some(AsgiBatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Asgi {
+                            targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                            root_path: Arc::clone(&root),
                             app: d.clone_ref(py),
-                            loop_obj: d.clone_ref(py),
                             lifespan_state: None,
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        d.clone_ref(py),
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 drop(cb);
 
                 let bcb = crate::request::new_gc_tracked(
                     py,
-                    BatchLoopCallback {
-                        state: Mutex::new(Some(BatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Native {
                             items: d.clone_ref(py),
-                            loop_obj: d,
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        d,
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 drop(bcb);
@@ -1178,17 +1154,17 @@ mod tests {
                 let holder = holder_cls.call0().unwrap();
                 let cb = crate::request::new_gc_tracked(
                     py,
-                    AsgiBatchLoopCallback {
-                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
-                        root_path: Arc::clone(&root),
-                        state: Mutex::new(Some(AsgiBatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Asgi {
+                            targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                            root_path: Arc::clone(&root),
                             app: holder.clone().unbind(),
-                            loop_obj: holder.clone().unbind(),
                             lifespan_state: None,
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        holder.clone().unbind(),
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 assert!(
@@ -1205,14 +1181,14 @@ mod tests {
                 let holder2 = holder_cls.call0().unwrap();
                 let bcb = crate::request::new_gc_tracked(
                     py,
-                    BatchLoopCallback {
-                        state: Mutex::new(Some(BatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Native {
                             items: holder2.clone().unbind(),
-                            loop_obj: holder2.clone().unbind(),
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        holder2.clone().unbind(),
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 assert!(

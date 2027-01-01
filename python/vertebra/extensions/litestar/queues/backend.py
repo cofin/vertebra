@@ -1,11 +1,10 @@
 """Store-backed queue backend and DI task dependency provider for litestar-queues."""
 
 import asyncio
-import contextlib
 import inspect as _inspect
 import logging
 import os
-import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast, runtime_checkable
 from uuid import UUID, uuid4
@@ -20,13 +19,7 @@ from vertebra.db.driver.capabilities import (
     QueueEntry,
     QueueReservation,
 )
-from vertebra.di import (
-    DIContext,
-    DIRegistrationError,
-    DIRegistry,
-    MissingProviderError,
-)
-from vertebra.di.core import inspect_callable_bindings
+from vertebra.extensions.litestar.queues._di import DITaskDependencyProvider
 from vertebra.extensions.litestar.queues._records import (
     build_task_record,
     dispatch_repair_sort_key,
@@ -51,6 +44,7 @@ from vertebra.extensions.litestar.queues._records import (
 from vertebra.extensions.litestar.queues._records import now_ms as current_time_ms
 from vertebra.framework.queues.backends.sql import decode_queue_result
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
+from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.module_loader import ensure_module, lazy_exports
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
@@ -79,12 +73,10 @@ except ImportError as exc:
     raise MissingDependencyError("litestar-queues", install_package="litestar-queues") from exc
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from litestar_queues.config import QueueConfig
 
-    from vertebra.di import DependencyKey
-    from vertebra.di.core import DependencyBinding
     from vertebra.extensions.litestar.queues.shm_backend import (
         SharedExecutionBackend,
         SharedQueueBackend,
@@ -101,7 +93,7 @@ __all__ = (
 )
 
 _logger = logging.getLogger(__name__)
-_TASK_REQUEST_SEEDS: Final[tuple[str, ...]] = ("task", "record", "context", "task_id")
+_MAX_CLAIMED_STATE: Final[int] = 4096
 _STORE_STATUS_ORDER: Final[tuple[str, ...]] = (
     "ready",
     "scheduled",
@@ -172,6 +164,8 @@ class StoreQueueBackend(BaseQueueBackend):
         "_notification_source",
         "_store",
         "_terminal_ttl",
+        "_wakeup_iterator",
+        "_wakeup_next_task",
         "_wakeup_subscribed",
         "_warned_no_payload_cas",
     )
@@ -198,9 +192,11 @@ class StoreQueueBackend(BaseQueueBackend):
         self._notification_source = notification_source
         self._terminal_ttl = terminal_ttl
         self._wakeup_subscribed = False
+        self._wakeup_iterator: AsyncIterator[Any] | None = None
+        self._wakeup_next_task: asyncio.Task[Any] | None = None
         self._claim_id = f"worker:{os.getpid()}:{uuid4().hex[:8]}"
         self._lease_seconds = _derive_lease_seconds(config)
-        self._claimed_state: dict[str, tuple[str, int, int]] = {}
+        self._claimed_state: OrderedDict[str, tuple[str, int, int]] = OrderedDict()
         self._warned_no_payload_cas = False
 
     @property
@@ -342,9 +338,15 @@ class StoreQueueBackend(BaseQueueBackend):
         queue_limits: "Mapping[str, int] | None" = None,
     ) -> list[QueuedTaskRecord]:
         """Claim ready tasks across specified queues or all queues when empty."""
-        _ = execution_backend
         if limit <= 0:
             return []
+        if execution_backend is not None:
+            return await self._claim_many_for_backend(
+                limit=limit,
+                queues=queues,
+                execution_backend=execution_backend,
+                queue_limits=queue_limits,
+            )
         if queues:
             target_queues = queues
         else:
@@ -422,11 +424,18 @@ class StoreQueueBackend(BaseQueueBackend):
             lease_seconds=self._lease_seconds,
         )
         matched: QueueEntry | None = None
+        unrelated: list[QueueEntry] = []
         for entry in claimed_batch:
-            if entry.job_id == target_id and (expected_attempt is None or entry.attempt == expected_attempt):
+            if (
+                matched is None
+                and entry.job_id == target_id
+                and (expected_attempt is None or entry.attempt == expected_attempt)
+            ):
                 matched = entry
             else:
-                await self._store.release(entry.job_id, attempt=entry.attempt, worker_id=self._claim_id)
+                unrelated.append(entry)
+        if unrelated:
+            await self._release_unrelated_entries(self._store, unrelated)
         if matched is None:
             return None
         self._remember_claim(
@@ -604,6 +613,7 @@ class StoreQueueBackend(BaseQueueBackend):
                         existing_claim = self._claimed_state.get(jid)
                         if existing_claim is not None:
                             self._claimed_state[jid] = (existing_claim[0], existing_claim[1], renewed_lease_ms)
+                            self._claimed_state.move_to_end(jid)
                         touched_ids.add(uid)
                     elif jid in missed or jid not in confirmed:
                         self._claimed_state.pop(jid, None)
@@ -1186,8 +1196,23 @@ class StoreQueueBackend(BaseQueueBackend):
                 cancelled=int(counts.get("cancelled", 0)),
                 expired=int(counts.get("expired", 0)),
             )
-        ready_entries = await self._list_all_store_entries(queue, store_status="ready", initial_limit=1000)
-        scheduled_entries = await self._list_all_store_entries(queue, store_status="scheduled", initial_limit=1000)
+        (
+            ready_entries,
+            scheduled_entries,
+            claimed_entries,
+            completed_entries,
+            failed_entries,
+            cancelled_entries,
+            expired_entries,
+        ) = await asyncio.gather(
+            self._list_all_store_entries(queue, store_status="ready", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="scheduled", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="claimed", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="completed", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="dead_letter", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="cancelled", initial_limit=1000),
+            self._list_all_store_entries(queue, store_status="expired", initial_limit=1000),
+        )
         now_ms = current_time_ms()
         seen_unclaimed: set[str] = set()
         pending_count = 0
@@ -1203,11 +1228,11 @@ class StoreQueueBackend(BaseQueueBackend):
         return QueueStatistics(
             pending=pending_count,
             scheduled=scheduled_count,
-            running=len(await self._list_all_store_entries(queue, store_status="claimed", initial_limit=1000)),
-            completed=len(await self._list_all_store_entries(queue, store_status="completed", initial_limit=1000)),
-            failed=len(await self._list_all_store_entries(queue, store_status="dead_letter", initial_limit=1000)),
-            cancelled=len(await self._list_all_store_entries(queue, store_status="cancelled", initial_limit=1000)),
-            expired=len(await self._list_all_store_entries(queue, store_status="expired", initial_limit=1000)),
+            running=len(claimed_entries),
+            completed=len(completed_entries),
+            failed=len(failed_entries),
+            cancelled=len(cancelled_entries),
+            expired=len(expired_entries),
         )
 
     async def reserve_identity(self, key: str, *, task_id: UUID, task_name: str) -> TaskReservation | None:
@@ -1243,20 +1268,27 @@ class StoreQueueBackend(BaseQueueBackend):
         if not self._wakeup_subscribed:
             await self._notification_source.subscribe(("vertebra_queue_wakeup",))
             self._wakeup_subscribed = True
-        iterator = self._notification_source.listen().__aiter__()
-        try:
-            await asyncio.wait_for(iterator.__anext__(), timeout=effective_timeout)
-        except (TimeoutError, StopAsyncIteration):
+        if self._wakeup_iterator is None:
+            self._wakeup_iterator = self._notification_source.listen().__aiter__()
+        iterator = self._wakeup_iterator
+        if self._wakeup_next_task is None or self._wakeup_next_task.done():
+            self._wakeup_next_task = asyncio.ensure_future(iterator.__anext__())
+        next_task = self._wakeup_next_task
+        done, _ = await asyncio.wait((next_task,), timeout=effective_timeout)
+        if not done:
             return False
-        else:
-            return True
-        finally:
-            aclose_fn = getattr(iterator, "aclose", None)
-            if callable(aclose_fn):
-                with contextlib.suppress(Exception):
-                    res = aclose_fn()
-                    if _inspect.isawaitable(res):
-                        await res
+        self._wakeup_next_task = None
+        try:
+            next_task.result()
+        except StopAsyncIteration:
+            self._wakeup_iterator = None
+            await self._close_wakeup_iterator(iterator)
+            return False
+        except Exception:
+            self._wakeup_iterator = None
+            await self._close_wakeup_iterator(iterator)
+            raise
+        return True
 
     async def time_until_next_due(self, *, queues: tuple[str, ...] = ()) -> float | None:
         """Return seconds until the next scheduled task is due, if known."""
@@ -1272,8 +1304,20 @@ class StoreQueueBackend(BaseQueueBackend):
         return
 
     async def close(self) -> None:
-        """Close backing store resources."""
+        """Close cached wakeup listeners and backing store resources."""
         self._claimed_state.clear()
+        next_task, self._wakeup_next_task = self._wakeup_next_task, None
+        iterator, self._wakeup_iterator = self._wakeup_iterator, None
+        if next_task is not None and not next_task.done():
+            next_task.cancel()
+            try:
+                await next_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                _logger.debug("Wakeup listener task raised while closing", exc_info=True)
+        if iterator is not None:
+            await self._close_wakeup_iterator(iterator)
         if hasattr(self._store, "aclose"):
             await self._store.aclose()
         elif isinstance(self._store, _SyncClosableStore):
@@ -1282,12 +1326,164 @@ class StoreQueueBackend(BaseQueueBackend):
                 await res
 
     def _remember_claim(self, job_id: str, owner: str, attempt: int, lease_until_ms: int) -> None:
-        if len(self._claimed_state) >= 4096:
+        state = self._claimed_state
+        if len(state) >= _MAX_CLAIMED_STATE:
             now_ms = current_time_ms()
-            expired_ids = [jid for jid, state in self._claimed_state.items() if state[2] <= now_ms]
-            for jid in expired_ids:
-                self._claimed_state.pop(jid, None)
-        self._claimed_state[job_id] = (owner, attempt, lease_until_ms)
+            while state:
+                _, oldest_val = next(iter(state.items()))
+                if oldest_val[2] <= now_ms:
+                    state.popitem(last=False)
+                else:
+                    break
+            while job_id not in state and len(state) >= _MAX_CLAIMED_STATE:
+                state.popitem(last=False)
+        state[job_id] = (owner, attempt, lease_until_ms)
+        state.move_to_end(job_id)
+
+    async def _claim_many_for_backend(
+        self,
+        *,
+        limit: int,
+        queues: tuple[str, ...],
+        execution_backend: str,
+        queue_limits: "Mapping[str, int] | None",
+    ) -> list[QueuedTaskRecord]:
+        if isinstance(self._store, _ClaimJobStore):
+            candidate_entries: list[QueueEntry] = []
+            if queues:
+                for queue_name in dict.fromkeys(queues):
+                    if queue_limits is not None and queue_limits.get(queue_name, 1) <= 0:
+                        continue
+                    candidate_entries.extend(
+                        await self._list_all_store_entries(
+                            queue_name, store_status="ready", initial_limit=max(limit * 10, 100)
+                        )
+                    )
+            else:
+                candidate_entries = await self._list_all_store_entries(
+                    None, store_status="ready", initial_limit=max(limit * 10, 100)
+                )
+            if not candidate_entries:
+                return []
+            due = filter_due_pending_records(
+                (_entry_to_record(entry, store_status="ready") for entry in candidate_entries),
+                execution_backend=execution_backend,
+                limit=len(candidate_entries),
+            )
+            claimed_records: list[QueuedTaskRecord] = []
+            remaining = dict(queue_limits) if queue_limits is not None else None
+            for rec in due:
+                if len(claimed_records) >= limit:
+                    break
+                if remaining is not None and rec.queue in remaining and remaining[rec.queue] <= 0:
+                    continue
+                claimed_entry = await self._store.claim_job(
+                    str(rec.id),
+                    worker_id=self._claim_id,
+                    lease_seconds=self._lease_seconds,
+                    expected_attempt=rec.retry_count + 1,
+                )
+                if claimed_entry is None:
+                    continue
+                self._remember_claim(
+                    claimed_entry.job_id,
+                    claimed_entry.worker_id or self._claim_id,
+                    claimed_entry.attempt,
+                    claimed_entry.lease_until_ms or (current_time_ms() + int(self._lease_seconds * 1000)),
+                )
+                claimed_records.append(_entry_to_record(claimed_entry, store_status="claimed"))
+                if remaining is not None and rec.queue in remaining:
+                    remaining[rec.queue] -= 1
+            return claimed_records
+
+        if not isinstance(self._store, AsyncQueueReleaseCapable):
+            msg = (
+                "Filtering claims by execution_backend requires a queue store with "
+                "claim_job() or release() to preserve unrelated jobs"
+            )
+            raise ImproperConfigurationError(msg)
+
+        if queues:
+            target_queues = queues
+        else:
+            ready = await self._list_all_store_entries(None, store_status="ready", initial_limit=max(limit * 10, 100))
+            target_queues = tuple(dict.fromkeys(entry.queue for entry in ready))
+        if queue_limits is not None:
+            target_queues = tuple(q for q in target_queues if queue_limits.get(q, 1) > 0)
+        if not target_queues:
+            return []
+        claimed_batch = await self._store.claim(
+            queues=target_queues,
+            limit=max(limit * 10, 100),
+            worker_id=self._claim_id,
+            lease_seconds=self._lease_seconds,
+        )
+        matched_records: list[QueuedTaskRecord] = []
+        unrelated: list[QueueEntry] = []
+        remaining = dict(queue_limits) if queue_limits is not None else None
+        for entry in claimed_batch:
+            rec = _entry_to_record(entry, store_status="claimed")
+            queue_allowed = remaining is None or rec.queue not in remaining or remaining[rec.queue] > 0
+            if len(matched_records) < limit and queue_allowed and rec.execution_backend == execution_backend:
+                matched_records.append(rec)
+                self._remember_claim(
+                    entry.job_id,
+                    entry.worker_id or self._claim_id,
+                    entry.attempt,
+                    entry.lease_until_ms or (current_time_ms() + int(self._lease_seconds * 1000)),
+                )
+                if remaining is not None and rec.queue in remaining:
+                    remaining[rec.queue] -= 1
+            else:
+                unrelated.append(entry)
+        if unrelated:
+            await self._release_unrelated_entries(self._store, unrelated)
+        return matched_records
+
+    async def _release_unrelated_entries(
+        self,
+        store: AsyncQueueReleaseCapable,
+        entries: "Sequence[QueueEntry]",
+    ) -> None:
+        idx = 0
+        try:
+            while idx < len(entries):
+                entry = entries[idx]
+                try:
+                    await store.release(entry.job_id, attempt=entry.attempt, worker_id=self._claim_id)
+                except Exception:
+                    idx += 1
+                    raise
+                idx += 1
+        finally:
+            if idx < len(entries):
+                await shield_cleanup(self._release_remaining_entries(store, entries[idx:]))
+
+    async def _release_remaining_entries(
+        self,
+        store: AsyncQueueReleaseCapable,
+        entries: "Sequence[QueueEntry]",
+    ) -> None:
+        for entry in entries:
+            try:
+                await store.release(entry.job_id, attempt=entry.attempt, worker_id=self._claim_id)
+            except Exception:
+                _logger.debug(
+                    "Failed to release unrelated claimed job %s during cleanup",
+                    entry.job_id,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    async def _close_wakeup_iterator(iterator: "AsyncIterator[Any]") -> None:
+        aclose_fn = getattr(iterator, "aclose", None)
+        if callable(aclose_fn):
+            try:
+                res = aclose_fn()
+                if _inspect.isawaitable(res):
+                    await res
+            except Exception:
+                _logger.debug("Failed to close queue wakeup notification iterator", exc_info=True)
 
     def _warn_missing_payload_cas(self) -> None:
         if not self._warned_no_payload_cas:
@@ -1379,149 +1575,6 @@ class StoreQueueBackend(BaseQueueBackend):
         if isinstance(self._store, _EntryStatusStore):
             return await self._store.get_entry_status(job_id)
         return None
-
-
-class DITaskDependencyProvider:
-    """TaskDependencyProvider entering DIContext scopes per task execution."""
-
-    __slots__ = (
-        "_app_di_context",
-        "_di_lock",
-        "_di_registry",
-        "_owned_app_di_contexts",
-        "_task_registry",
-        "_task_registry_state",
-    )
-
-    def __init__(self, di_registry: DIRegistry, *, app_di_context: DIContext | None = None) -> None:
-        """Initialize with a DIRegistry and optional parent app-scoped DIContext."""
-        self._di_registry: DIRegistry = di_registry
-        self._app_di_context: DIContext | None = app_di_context
-        self._di_lock: threading.Lock = threading.Lock()
-        self._task_registry: DIRegistry | None = None
-        self._task_registry_state: tuple[int, bool] | None = None
-        self._owned_app_di_contexts: dict[DIRegistry, DIContext] = {}
-
-    @property
-    def di_registry(self) -> DIRegistry:
-        """Configured DIRegistry."""
-        return self._di_registry
-
-    @property
-    def app_di_context(self) -> DIContext | None:
-        """Externally supplied app-scoped DIContext, if any."""
-        return self._app_di_context
-
-    def dependency_parameter_names(self, task: Any) -> frozenset[str]:
-        """Return parameter names resolved by this DI provider for a queue task."""
-        return frozenset(
-            binding.name for binding in _inspect_task_dependency_bindings(task, di_plugins=self._di_registry.di_plugins)
-        )
-
-    async def open(self) -> None:
-        """Prepare the frozen task registry and lazily initialize an owned app DIContext if needed."""
-        task_registry = self._get_task_registry()
-        if self._app_di_context is None and "app" in task_registry.scopes:
-            self._get_or_create_owned_app_context(task_registry)
-
-    async def close(self) -> None:
-        """Close any provider-owned app-scoped DIContext instances in LIFO order."""
-        with self._di_lock:
-            owned_contexts = list(self._owned_app_di_contexts.values())
-            self._owned_app_di_contexts.clear()
-        first_exc: BaseException | None = None
-        for ctx in reversed(owned_contexts):
-            try:
-                await ctx.aclose()
-            except BaseException as exc:
-                _logger.debug("DITaskDependencyProvider context close raised exception", exc_info=True)
-                if first_exc is None:
-                    first_exc = exc
-        if first_exc is not None:
-            raise first_exc
-
-    async def __aenter__(self) -> "DITaskDependencyProvider":
-        """Enter the provider lifecycle asynchronously."""
-        await self.open()
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
-        """Exit the provider lifecycle and close owned app-scoped DI contexts."""
-        await self.close()
-
-    @contextlib.asynccontextmanager
-    async def __call__(self, task: Any, record: Any, context: Any) -> "AsyncGenerator[Mapping[str, Any]]":
-        """Enter per-task request and handler DIContext scopes and resolve dependencies."""
-        task_registry = self._get_task_registry()
-        parent_app_ctx = self._app_di_context
-        if parent_app_ctx is None and "app" in task_registry.scopes:
-            parent_app_ctx = self._get_or_create_owned_app_context(task_registry)
-
-        seed_values: dict[str, Any] = {"task": task, "record": record, "context": context}
-        if hasattr(record, "id"):
-            seed_values["task_id"] = str(record.id)
-        request_seeds: dict[DependencyKey, Any] = {
-            seed_key: seed_value
-            for seed_key, seed_value in seed_values.items()
-            if (provider := task_registry.providers.get(seed_key)) is not None
-            and provider.is_seed
-            and provider.scope == "request"
-        }
-
-        async with contextlib.AsyncExitStack() as stack:
-            if "request" in task_registry.scopes:
-                active_ctx = await stack.enter_async_context(
-                    DIContext(
-                        task_registry,
-                        "request",
-                        parent=parent_app_ctx,
-                        seeds=request_seeds,
-                        allow_lazy_seeds=True,
-                    )
-                )
-                if "handler" in task_registry.scopes:
-                    active_ctx = await stack.enter_async_context(
-                        DIContext(task_registry, "handler", parent=active_ctx, allow_lazy_seeds=True)
-                    )
-            else:
-                innermost_scope = task_registry.scopes[-1]
-                if parent_app_ctx is not None and parent_app_ctx.scope == innermost_scope:
-                    active_ctx = parent_app_ctx
-                else:
-                    active_ctx = await stack.enter_async_context(
-                        DIContext(task_registry, innermost_scope, parent=parent_app_ctx, allow_lazy_seeds=True)
-                    )
-            yield await _resolve_task_dependencies(task, task_registry, active_ctx)
-
-    def _get_task_registry(self) -> DIRegistry:
-        """Return a cached frozen registry containing request-scope task seeds."""
-        registry = self._di_registry
-        if registry.is_frozen and all(seed_key in registry.providers for seed_key in _TASK_REQUEST_SEEDS):
-            return registry
-        state = (len(registry.providers), registry.is_frozen)
-        with self._di_lock:
-            if self._task_registry is not None and self._task_registry_state == state:
-                return self._task_registry
-            derived = registry.merge()
-            if "request" in derived.scopes:
-                for seed_key in _TASK_REQUEST_SEEDS:
-                    if seed_key not in derived.providers:
-                        derived.register_seed(seed_key, scope="request")
-            derived.freeze()
-            self._task_registry = derived
-            self._task_registry_state = state
-            return derived
-
-    def _get_or_create_owned_app_context(self, task_registry: DIRegistry) -> DIContext:
-        """Lazily create and cache a provider-owned app-scoped DIContext."""
-        with self._di_lock:
-            existing = self._owned_app_di_contexts.get(task_registry)
-            if existing is not None:
-                return existing
-            created = DIContext(task_registry, "app", allow_lazy_seeds=True)
-            created.__enter__()
-            self._owned_app_di_contexts[task_registry] = created
-            return created
 
 
 @runtime_checkable
@@ -1728,82 +1781,6 @@ def _reservation_to_task_reservation(reservation: QueueReservation) -> TaskReser
         task_name=reservation.task_name,
         created_at=ms_to_dt(reservation.created_at_ms) or utc_now(),
     )
-
-
-def _extract_task_callable(task: Any) -> Any:
-    """Return the wrapped callable from a litestar-queues Task or mock task."""
-    for attr in ("fn", "function", "callable"):
-        candidate = getattr(task, attr, None)
-        if candidate is not None:
-            return candidate
-    return None
-
-
-def _inspect_task_dependency_bindings(
-    task: Any,
-    *,
-    di_plugins: "Sequence[Any]",
-) -> "tuple[DependencyBinding, ...]":
-    """Inspect explicit Dependency-marked parameters for a task, rejecting positional-only ones."""
-    fn = _extract_task_callable(task)
-    if fn is None:
-        return ()
-    marked = tuple(
-        binding
-        for binding in inspect_callable_bindings(fn, di_plugins=di_plugins)
-        if not binding.is_variadic and binding.marker is not None
-    )
-    if not marked:
-        return ()
-    try:
-        signature = _inspect.signature(fn)
-    except (TypeError, ValueError):
-        signature = None
-    if signature is not None:
-        task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-        for binding in marked:
-            param = signature.parameters.get(binding.name)
-            if param is not None and param.kind is _inspect.Parameter.POSITIONAL_ONLY:
-                msg = (
-                    f"Task {task_name!r} parameter {binding.name!r} "
-                    "cannot use a Dependency marker on a positional-only parameter"
-                )
-                raise DIRegistrationError(msg)
-    return marked
-
-
-async def _resolve_task_dependencies(
-    task: Any,
-    task_registry: DIRegistry,
-    active_ctx: DIContext,
-) -> dict[str, Any]:
-    """Resolve explicit Dependency-marked parameters for a litestar-queues task callable."""
-    bindings = _inspect_task_dependency_bindings(task, di_plugins=task_registry.di_plugins)
-    if not bindings:
-        return {}
-    fn = _extract_task_callable(task)
-    deps: dict[str, Any] = {}
-    for binding in bindings:
-        dep_key = binding.dependency_key
-        if dep_key is None:
-            if binding.has_default:
-                continue
-            task_name = getattr(task, "name", getattr(fn, "__name__", repr(fn)))
-            msg = (
-                f"Task {task_name!r} parameter {binding.name!r} "
-                "declares a TypeDependency marker without a concrete type annotation"
-            )
-            raise DIRegistrationError(msg)
-        if dep_key not in task_registry.providers:
-            if binding.has_default:
-                continue
-            raise MissingProviderError(
-                dep_key,
-                registry_name=task_registry.name,
-                known_keys=task_registry.providers,
-            )
-        deps[binding.name] = await active_ctx.solve(dep_key)
-    return deps
 
 
 queue_backend("vertebra_store")(StoreQueueBackend)

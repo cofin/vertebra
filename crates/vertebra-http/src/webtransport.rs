@@ -721,10 +721,6 @@ pub struct WebTransportSession {
 }
 
 impl WebTransportSession {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal constructor wires session registration, connection handles, and close notifier"
-    )]
     pub(crate) fn new(
         session_id: u64,
         path: String,

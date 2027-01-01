@@ -1,6 +1,5 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC serialization and bulk-load decoding for `vertebra-mysql`.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -205,34 +204,8 @@ fn parse_decimal128_scaled(text: &str, scale: u32) -> Option<i128> {
 }
 
 fn format_decimal128_scaled_bytes(val: i128, scale: i8) -> Vec<u8> {
-    if scale <= 0 {
-        let mut s = String::with_capacity(40);
-        let _ = write!(s, "{val}");
-        if scale < 0 {
-            for _ in 0..scale.unsigned_abs() {
-                s.push('0');
-            }
-        }
-        return s.into_bytes();
-    }
-    let scale_u = scale as u32;
-    let factor = 10_u128.pow(scale_u);
-    let abs = val.unsigned_abs();
-    let int_part = abs / factor;
-    let frac_part = abs % factor;
     let mut s = String::with_capacity(42);
-    if val < 0 {
-        s.push('-');
-    }
-    let _ = write!(s, "{int_part}");
-    if frac_part != 0 {
-        s.push('.');
-        let start = s.len();
-        let _ = write!(s, "{frac_part:0width$}", width = scale_u as usize);
-        while s.len() > start && s.as_bytes()[s.len() - 1] == b'0' {
-            s.pop();
-        }
-    }
+    vertebra_db::sql_text::format_decimal128_into(val, scale, true, &mut s);
     s.into_bytes()
 }
 

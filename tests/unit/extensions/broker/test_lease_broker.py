@@ -32,6 +32,7 @@ from tests._support.broker import (
 )
 from tests.unit.db.adapters.postgres._doubles.ports import FakeAsyncPostgresPool, FakePostgresCluster
 from tests.unit.shm_test_support import shm_exists, unique_shm_name
+from vertebra._testing import advance_lease_broker_clock_ms
 from vertebra._vertebra import BrokerAttachClient, BrokerAttachServer, LeaseBroker, StatementCache
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, PostgreSQLConfig
 from vertebra.db.driver import InterfaceError
@@ -1335,11 +1336,11 @@ async def test_lease_renew_extends_ttl_rejects_stale_and_strict_release_id_parsi
     sync_t = SyncBrokerTransport(BrokerConfig(pool_size=1, max_overflow=0, lease_ttl_ms=120, acquire_timeout_ms=50))
     try:
         lease = sync_t.acquire(worker_id=52001)
-        time.sleep(0.07)
+        advance_lease_broker_clock_ms(sync_t._native, 70)
         lease.renew()
-        time.sleep(0.07)
+        advance_lease_broker_clock_ms(sync_t._native, 70)
         assert sync_t._native.reap_expired() == 0
-        time.sleep(0.15)
+        advance_lease_broker_clock_ms(sync_t._native, 150)
         assert sync_t._native.reap_expired() == 1
 
         replacement = sync_t.acquire(worker_id=52002)

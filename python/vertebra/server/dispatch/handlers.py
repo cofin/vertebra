@@ -62,6 +62,7 @@ from vertebra.server.dispatch.arguments import (
 from vertebra.server.dispatch.exceptions import (
     ExceptionDispatchContext,
     handle_exception_async,
+    is_awaitable_fast,
 )
 from vertebra.server.dispatch.guards import (
     build_async_scoped_guarded,
@@ -1197,11 +1198,11 @@ def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any, handler: 
             elif base_in_thread:
                 raw = await asyncio.get_running_loop().run_in_executor(
                     get_worker_executor(),
-                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                    bind_context_call(base_invoker, request),
                 )
             else:
                 raw = base_invoker(request)
-            if inspect.isawaitable(raw):
+            if is_awaitable_fast(raw):
                 raw = await raw
             if isinstance(raw, response_cls):
                 return await async_mw.process(request, raw)
@@ -1332,21 +1333,29 @@ def is_server_exception(exc: Exception) -> bool:
     return not isinstance(collapsed, (HTTPException, msgspec.ValidationError))
 
 
-_COROUTINE_TYPE: Final[type[Any]] = types.CoroutineType
-_NON_AWAITABLE_TYPES = (dict, list, bytes, str, int, float, bool, type(None), Response)
-
-
 def is_middleware_awaitable(raw: Any) -> bool:
     """Preserve awaitable subclasses and metaclasses with custom equality."""
-    cls = type(raw)
-    if cls is _COROUTINE_TYPE:
-        return True
-    return (type(cls) is not type or cls not in _NON_AWAITABLE_TYPES) and inspect.isawaitable(raw)
+    if type(type(raw)) is not type:
+        return inspect.isawaitable(raw)
+    return is_awaitable_fast(raw)
 
 
 def needs_storage_resolution(raw: Any) -> bool:
     """Only unloaded asynchronous storage requires a coroutine before middleware."""
     return is_async_storage_response(raw.content if is_background_response(raw) else raw)
+
+
+def _storage_tuple_to_response(
+    sp_status: int,
+    sp_headers: Any,
+    sp_body: Any,
+    request_id: int,
+) -> Response:
+    """Convert an async storage fastpath tuple into a native ``Response``."""
+    sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
+    if isinstance(sp_body, memoryview):
+        return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
+    return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
 
 
 async def resolve_async_storage_for_middleware(
@@ -1362,12 +1371,7 @@ async def resolve_async_storage_for_middleware(
         if background_tasks is not None:
             background_tasks.extend(raw.iter_tasks())
         sp_status, sp_headers, sp_body = await raw.content.to_async_fastpath_tuple()
-        sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
-        inner = (
-            Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
-            if isinstance(sp_body, memoryview)
-            else Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
-        )
+        inner = _storage_tuple_to_response(sp_status, sp_headers, sp_body, request_id)
         return apply_background_overrides(
             inner,
             status_code=raw.status_code,
@@ -1376,10 +1380,7 @@ async def resolve_async_storage_for_middleware(
         )
     if is_async_storage_response(raw):
         sp_status, sp_headers, sp_body = await raw.to_async_fastpath_tuple()
-        sp_str_headers = to_str_header_pairs(list(sp_headers)) if sp_headers else None
-        if isinstance(sp_body, memoryview):
-            return Response.from_buffer(sp_status, sp_body, sp_str_headers, request_id)
-        return Response(status=sp_status, body=sp_body, headers=sp_str_headers, request_id=request_id)
+        return _storage_tuple_to_response(sp_status, sp_headers, sp_body, request_id)
     return raw
 
 
@@ -1408,7 +1409,7 @@ def _wrap_route_middleware_spec(
             elif base_in_thread:
                 raw = await asyncio.get_running_loop().run_in_executor(
                     get_worker_executor(),
-                    functools.partial(contextvars.copy_context().run, base_invoker, request),
+                    bind_context_call(base_invoker, request),
                 )
             else:
                 raw = base_invoker(request)
@@ -1672,6 +1673,45 @@ def _prepare_cache_write(
 _CACHE_LOGGER = logging.getLogger(__name__)
 
 
+def _read_or_evict_cached_sync(
+    memory_backend: Any,
+    memory_state: Any,
+    key: str,
+    request_id: int,
+) -> Response | None:
+    """Read a cached response synchronously, evicting malformed entries on decode failure."""
+    raw_cached = memory_backend._get_sync(key)
+    if raw_cached is None:
+        return None
+    cached_resp = _build_cached_hit_response(raw_cached, request_id)
+    if cached_resp is not None:
+        return cached_resp
+    try:
+        memory_state.delete(key)
+    except Exception:
+        _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+    return None
+
+
+async def _read_or_evict_cached_async(
+    store: Any,
+    key: str,
+    request_id: int,
+) -> Response | None:
+    """Read a cached response asynchronously, evicting malformed entries on decode failure."""
+    raw_cached = await store.get(key)
+    if raw_cached is None:
+        return None
+    cached_resp = _build_cached_hit_response(raw_cached, request_id)
+    if cached_resp is not None:
+        return cached_resp
+    try:
+        await store.delete(key)
+    except Exception:
+        _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+    return None
+
+
 def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache) -> HandlerSpec:
     """Wrap a compiled ``HandlerSpec`` invoker with sync-memory or async store response caching."""
     base_invoker = spec.invoker
@@ -1693,15 +1733,9 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
 
         def _invoke_cached_sync(request: Request) -> Any:
             key = key_builder(request)
-            raw_cached = memory_backend._get_sync(key)
-            if raw_cached is not None:
-                cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-                if cached_resp is not None:
-                    return cached_resp
-                try:
-                    memory_state.delete(key)
-                except Exception:
-                    _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+            cached_resp = _read_or_evict_cached_sync(memory_backend, memory_state, key, request.request_id)
+            if cached_resp is not None:
+                return cached_resp
             raw = base_invoker(request)
             result, payload, ttl = _prepare_cache_write(
                 raw,
@@ -1724,25 +1758,19 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
 
     async def _invoke_cached_async(request: Request) -> Any:
         key = key_builder(request)
-        raw_cached = await store.get(key)
-        if raw_cached is not None:
-            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-            if cached_resp is not None:
-                return cached_resp
-            try:
-                await store.delete(key)
-            except Exception:
-                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        cached_resp = await _read_or_evict_cached_async(store, key, request.request_id)
+        if cached_resp is not None:
+            return cached_resp
         if base_is_async:
             raw = await base_invoker(request)
         elif base_in_thread:
             raw = await asyncio.get_running_loop().run_in_executor(
                 get_worker_executor(),
-                functools.partial(contextvars.copy_context().run, base_invoker, request),
+                bind_context_call(base_invoker, request),
             )
         else:
             raw = base_invoker(request)
-        if inspect.isawaitable(raw):
+        if is_awaitable_fast(raw):
             raw = await raw
         result, payload, ttl = _prepare_cache_write(
             raw,
@@ -1824,7 +1852,7 @@ def _execute_guarded_miss_sync(
     return handler(*assemble_sync_args(compiled_plans, request, validated, app_ctx))
 
 
-def _bind_context_call[T](fn: Callable[..., T], *args: Any) -> Callable[[], T]:
+def bind_context_call[T](fn: Callable[..., T], *args: Any) -> Callable[[], T]:
     """Capture the current contextvars snapshot and return a zero-arg callable for ``run_in_executor``."""
     ctx = contextvars.copy_context()
 
@@ -1845,11 +1873,11 @@ async def _call_handler_for_cached_async(
     if offload_to_thread:
         raw = await asyncio.get_running_loop().run_in_executor(
             get_worker_executor(),
-            functools.partial(contextvars.copy_context().run, plan.handler, *call_args),
+            bind_context_call(plan.handler, *call_args),
         )
     else:
         raw = plan.handler(*call_args)
-    if plan.handler_is_async or inspect.isawaitable(raw):
+    if plan.handler_is_async or is_awaitable_fast(raw):
         return await raw
     return raw
 
@@ -1919,17 +1947,11 @@ def _build_guarded_cached_sync_spec(
         req_ctx: DIContext | None,
     ) -> tuple[Any, str | None, bytes | None, int | timedelta | None]:
         key = key_builder(request)
-        raw_cached = memory_backend._get_sync(key)
-        if raw_cached is not None:
-            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-            if cached_resp is not None:
-                if capture and req_ctx is not None:
-                    req_ctx.response_status = cached_resp.status
-                return cached_resp, None, None, None
-            try:
-                memory_state.delete(key)
-            except Exception:
-                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        cached_resp = _read_or_evict_cached_sync(memory_backend, memory_state, key, request.request_id)
+        if cached_resp is not None:
+            if capture and req_ctx is not None:
+                req_ctx.response_status = cached_resp.status
+            return cached_resp, None, None, None
         post_validated = post_guard(request, validated, cached_path, req_ctx)
         raw = _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
         if inertia_cls is not None and isinstance(raw, inertia_cls):
@@ -2065,21 +2087,15 @@ def _build_guarded_cached_threaded_spec(
         executor = get_worker_executor()
         validated, cached_path = await loop.run_in_executor(
             executor,
-            _bind_context_call(_run_threaded_guards, request),
+            bind_context_call(_run_threaded_guards, request),
         )
         key = key_builder(request)
-        raw_cached = await store.get(key)
-        if raw_cached is not None:
-            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-            if cached_resp is not None:
-                return cached_resp
-            try:
-                await store.delete(key)
-            except Exception:
-                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        cached_resp = await _read_or_evict_cached_async(store, key, request.request_id)
+        if cached_resp is not None:
+            return cached_resp
         result, payload, ttl = await loop.run_in_executor(
             executor,
-            _bind_context_call(_run_threaded_miss, request, validated, cached_path),
+            bind_context_call(_run_threaded_miss, request, validated, cached_path),
         )
         if inertia_is_async and inertia_cls is not None and isinstance(result, inertia_cls):
             raw = await inertia_async_mw.process(request, result)
@@ -2191,24 +2207,18 @@ def _compile_guarded_cached_spec(
         use_sync_miss: bool = False,
     ) -> tuple[Any, str | None, bytes | None, int | timedelta | None]:
         key = key_builder(request)
-        raw_cached = await store.get(key)
-        if raw_cached is not None:
-            cached_resp = _build_cached_hit_response(raw_cached, request.request_id)
-            if cached_resp is not None:
-                if capture and req_ctx is not None:
-                    req_ctx.response_status = cached_resp.status
-                return cached_resp, None, None, None
-            try:
-                await store.delete(key)
-            except Exception:
-                _CACHE_LOGGER.debug("Failed to delete malformed cached response for %r", key, exc_info=True)
+        cached_resp = await _read_or_evict_cached_async(store, key, request.request_id)
+        if cached_resp is not None:
+            if capture and req_ctx is not None:
+                req_ctx.response_status = cached_resp.status
+            return cached_resp, None, None, None
         post_validated = post_guard(request, validated, cached_path, req_ctx)
         raw = (
             _execute_guarded_miss_sync(plan, request, post_validated, req_ctx, build_seeds)
             if use_sync_miss
             else await _execute_guarded_miss_async(plan, request, post_validated, req_ctx)
         )
-        if use_sync_miss and inspect.isawaitable(raw):
+        if use_sync_miss and is_awaitable_fast(raw):
             raw = await raw
         if inertia_cls is not None and isinstance(raw, inertia_cls):
             raw = (

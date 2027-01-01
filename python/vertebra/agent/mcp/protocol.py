@@ -7,9 +7,9 @@ import re
 from collections.abc import Mapping
 from email.errors import HeaderParseError
 from typing import Any
-from urllib.parse import unquote
 
 from vertebra.agent.mcp.models import MCP_PROTOCOL_VERSION
+from vertebra.utils.json_pointer import resolve_json_pointer
 
 __all__ = (
     "CLIENT_CAPABILITIES_META",
@@ -308,20 +308,8 @@ def _resolve_local_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any] |
         return root
     if not ref.startswith("#/"):
         return None
-    current: Any = root
-    for raw_token in ref[2:].split("/"):
-        token = unquote(raw_token).replace("~1", "/").replace("~0", "~")
-        if isinstance(current, Mapping):
-            if token not in current:
-                return None
-            current = current[token]
-        elif isinstance(current, list):
-            if not token.isascii() or not token.isdigit():
-                return None
-            idx = int(token)
-            if idx >= len(current):
-                return None
-            current = current[idx]
-        else:
-            return None
+    try:
+        current = resolve_json_pointer(root, ref, list_only=True)
+    except (LookupError, ValueError):
+        return None
     return current if isinstance(current, Mapping) else None

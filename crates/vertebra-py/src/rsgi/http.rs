@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
-use pyo3::exceptions::{
-    PyConnectionResetError, PyIOError, PyRuntimeError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyConnectionResetError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyBytes;
@@ -14,19 +12,20 @@ use pyo3::types::PyBytes;
 use vertebra_core::ipc::{FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING};
 use vertebra_core::transport::{BatchSnapshot, decode_headers_raw};
 
+#[cfg(test)]
+use crate::asgi::BatchLoopCallback;
 use crate::asgi::awaitables::{ValueAwaitable, get_empty_awaitable};
-use crate::asgi::batch::{
-    ContextEnterGuard, CoroStep, QueuedBatchRelease, complete_batch_future, copy_current_context,
-    run_callback_on_stopped_loop, step_coro_once,
-};
+use crate::asgi::batch::{ContextEnterGuard, CoroStep, copy_current_context, step_coro_once};
 use crate::asgi::finalize::log_snapshot_exception;
 use crate::asgi::protocol::{AsgiBodySource, create_loop_future};
 use crate::asgi::{
-    BatchTargets, FlushedProtocolResponse, LoopExecutionMode, PreparedRawBody, ProtocolFinalizer,
-    RequestTaskScope, classify_loop_mode, collect_batch_targets, decrement_active_request_tasks,
-    encode_py_headers_into, increment_active_request_tasks,
+    BatchLoopJob, BatchTargets, FlushedProtocolResponse, PreparedRawBody, ProtocolFinalizer,
+    RequestTaskScope, collect_batch_targets, dispatch_batch_callback, encode_py_headers_into,
 };
-use crate::response::{Response, read_file_range_sync};
+use crate::response::Response;
+use crate::rsgi::common::{
+    build_unary_rsgi_response, read_rsgi_file_payload, resolve_rsgi_callable, submit_rsgi_immediate,
+};
 use crate::rsgi::scope::{RsgiScope, RsgiServerMeta};
 use crate::rsgi::{RSGIProtocolClosed, RSGIProtocolError, RSGIReadError};
 use crate::transport::{
@@ -328,6 +327,53 @@ enum SendChunkOutcome {
     Pending(Py<PyAny>),
 }
 
+/// Shared cyclic-GC owner for Python references held inside `RsgiStreamState`.
+///
+/// Both `RsgiHttpProtocol` and `RsgiHttpWriter` hold a `Py<RsgiStreamGcBox>` and visit it,
+/// so CPython keeps shared stream callbacks alive while either handle is reachable and still
+/// collects cycles involving only the writer or both handles together.
+#[pyclass(name = "_RsgiStreamGcBox", frozen, immutable_type)]
+struct RsgiStreamGcBox {
+    stream: Arc<RsgiStreamState>,
+}
+
+#[pymethods]
+impl RsgiStreamGcBox {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(inner) = self.stream.inner.try_lock() {
+            visit.call(&inner.disconnect_future)?;
+            for (_, cb) in &inner.disconnect_callbacks {
+                visit.call(cb)?;
+            }
+        }
+        if let Ok(stream_loop) = self.stream.loop_obj.try_lock() {
+            visit.call(&*stream_loop)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let (disconnect_future, disconnect_callbacks) = {
+            let mut inner = self
+                .stream
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                inner.disconnect_future.take(),
+                std::mem::take(&mut inner.disconnect_callbacks),
+            )
+        };
+        let stream_loop = self
+            .stream
+            .loop_obj
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop((disconnect_future, disconnect_callbacks, stream_loop));
+    }
+}
+
 /// Progressive streaming writer returned by `RsgiHttpProtocol.writer(status, headers)`.
 #[cfg_attr(
     not(Py_GIL_DISABLED),
@@ -348,9 +394,9 @@ enum SendChunkOutcome {
         immutable_type
     )
 )]
-#[derive(Clone)]
 pub struct RsgiHttpWriter {
     stream: Arc<RsgiStreamState>,
+    stream_gc: Option<Py<RsgiStreamGcBox>>,
 }
 
 impl RsgiHttpWriter {
@@ -371,11 +417,22 @@ impl RsgiHttpWriter {
                 disconnected: AtomicBool::new(false),
                 loop_obj: Mutex::new(None),
             }),
+            stream_gc: None,
         }
     }
 
-    pub(crate) fn from_stream(stream: Arc<RsgiStreamState>) -> Self {
-        Self { stream }
+    fn from_stream_gc<'py>(
+        py: Python<'py>,
+        stream: Arc<RsgiStreamState>,
+        stream_gc: Py<RsgiStreamGcBox>,
+    ) -> PyResult<Bound<'py, Self>> {
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                stream,
+                stream_gc: Some(stream_gc),
+            },
+        )
     }
 
     fn send_chunk_raw(&self, py: Python<'_>, data: &[u8]) -> PyResult<SendChunkOutcome> {
@@ -509,6 +566,10 @@ impl RsgiHttpWriter {
 
 #[pymethods]
 impl RsgiHttpWriter {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.stream_gc)
+    }
+
     #[pyo3(signature = (data, on_done=None, on_error=None))]
     pub fn write_bytes(
         &self,
@@ -585,6 +646,7 @@ struct HttpProtocolState {
     disconnect_future: Option<Py<PyAny>>,
     disconnect_callbacks: Vec<(Arc<AtomicBool>, Py<PyAny>)>,
     stream: Option<Arc<RsgiStreamState>>,
+    stream_gc: Option<Py<RsgiStreamGcBox>>,
 }
 
 /// RSGI 2.0 HTTP protocol handler supporting unary, file, file-range, and streaming responses.
@@ -636,14 +698,7 @@ impl RsgiHttpProtocol {
             return Ok(());
         }
         let headers_raw = encode_rsgi_headers(py, headers)?;
-        let (start, end, err_prefix) = match range {
-            Some((s, e)) => (Some(s), Some(e), "failed to read range from"),
-            None => (None, None, "failed to read file"),
-        };
-        let path_owned = file.clone();
-        let body_bytes = py
-            .detach(|| read_file_range_sync(&path_owned, start, end))
-            .map_err(|e| PyIOError::new_err(format!("{err_prefix} {file}: {e}")))?;
+        let body_bytes = read_rsgi_file_payload(py, &file, range)?;
 
         let immediate = {
             let mut st = self.lock_state()?;
@@ -668,7 +723,13 @@ impl RsgiHttpProtocol {
             }
         };
         if let Some((hdrs, payload)) = immediate {
-            ResponseSubmitter::submit_raw_inner(py, self.request_id, status, &hdrs, &payload)?;
+            submit_rsgi_immediate(
+                py,
+                self.request_id,
+                status,
+                hdrs,
+                PreparedRawBody::Shared(payload),
+            )?;
         }
         Ok(())
     }
@@ -886,18 +947,18 @@ impl RsgiHttpProtocol {
         Ok(maybe_unary)
     }
 
-    pub(crate) fn writer_with_ref(
+    pub(crate) fn writer_with_ref<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         status: u16,
-        headers: &Bound<'_, PyAny>,
-        slf: Option<&Bound<'_, Self>>,
-    ) -> PyResult<RsgiHttpWriter> {
+        headers: &Bound<'py, PyAny>,
+        slf: Option<&Bound<'py, Self>>,
+    ) -> PyResult<Bound<'py, RsgiHttpWriter>> {
         if self.lock_state()?.started {
             return Err(RSGIProtocolError::new_err("RSGI response already started"));
         }
         let headers_raw = encode_rsgi_headers(py, headers)?;
-        let (stream, loop_for_reg) = {
+        let (stream, loop_for_reg, writer_gc) = {
             let mut st = self
                 .state
                 .lock()
@@ -931,8 +992,16 @@ impl RsgiHttpProtocol {
                 disconnected: AtomicBool::new(self.disconnected.load(Ordering::Acquire)),
                 loop_obj: Mutex::new(cached_loop.as_ref().map(|l| l.clone_ref(py))),
             });
+            let gc_box = Py::new(
+                py,
+                RsgiStreamGcBox {
+                    stream: Arc::clone(&stream),
+                },
+            )?;
+            let writer_gc = gc_box.clone_ref(py);
             st.stream = Some(Arc::clone(&stream));
-            (stream, cached_loop)
+            st.stream_gc = Some(gc_box);
+            (stream, cached_loop, writer_gc)
         };
         if self.direct_submit
             && shm_transport_initialized()
@@ -956,7 +1025,7 @@ impl RsgiHttpProtocol {
                 stream.disconnected.store(true, Ordering::Release);
             }
         }
-        Ok(RsgiHttpWriter::from_stream(stream))
+        RsgiHttpWriter::from_stream_gc(py, stream, writer_gc)
     }
 
     pub(crate) fn take_error_for_batch(&self, py: Python<'_>) -> Option<FlushedProtocolResponse> {
@@ -1071,32 +1140,20 @@ impl RsgiHttpProtocol {
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Ok(mut st) = self.state.try_lock() {
+        if let Ok(st) = self.state.try_lock() {
             visit.call(&st.single_body_py)?;
             visit.call(&st.loop_obj)?;
             visit.call(&st.disconnect_future)?;
             for (_, cb) in &st.disconnect_callbacks {
                 visit.call(cb)?;
             }
-            // Only claim GC ownership of stream-held Python objects when no `RsgiHttpWriter`
-            // (or other caller) shares the `Arc`; `Arc::get_mut` also provides Acquire ordering.
-            if let Some(stream) = st.stream.as_mut().and_then(Arc::get_mut) {
-                if let Ok(inner) = stream.inner.get_mut() {
-                    visit.call(&inner.disconnect_future)?;
-                    for (_, cb) in &inner.disconnect_callbacks {
-                        visit.call(cb)?;
-                    }
-                }
-                if let Ok(stream_loop) = stream.loop_obj.get_mut() {
-                    visit.call(&*stream_loop)?;
-                }
-            }
+            visit.call(&st.stream_gc)?;
         }
         Ok(())
     }
 
     fn __clear__(&self) {
-        let (single_body, loop_obj, disconnect_future, disconnect_callbacks, stream) = {
+        let (single_body, loop_obj, disconnect_future, disconnect_callbacks, stream, stream_gc) = {
             let mut st = self
                 .state
                 .lock()
@@ -1107,24 +1164,12 @@ impl RsgiHttpProtocol {
                 st.disconnect_future.take(),
                 std::mem::take(&mut st.disconnect_callbacks),
                 st.stream.take(),
+                st.stream_gc.take(),
             )
         };
-        if let Some(owned) = stream.and_then(Arc::into_inner) {
-            let inner = owned
-                .inner
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let stream_loop = owned
-                .loop_obj
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop((
-                inner.disconnect_future,
-                inner.disconnect_callbacks,
-                stream_loop,
-            ));
-        }
         drop((
+            stream_gc,
+            stream,
             single_body,
             loop_obj,
             disconnect_future,
@@ -1444,13 +1489,11 @@ impl RsgiHttpProtocol {
             }
         };
         if let Some((hdrs, payload)) = immediate {
-            ResponseSubmitter::submit_raw_inner(
-                py,
-                self.request_id,
-                status,
-                &hdrs,
-                payload.as_slice(py),
-            )?;
+            let prepared = match payload {
+                ExtractedRsgiBody::Py(py_b) => PreparedRawBody::PyBytes(py_b),
+                ExtractedRsgiBody::Shared(bytes) => PreparedRawBody::Shared(bytes),
+            };
+            submit_rsgi_immediate(py, self.request_id, status, hdrs, prepared)?;
         }
         Ok(())
     }
@@ -1488,12 +1531,12 @@ impl RsgiHttpProtocol {
     }
 
     /// Start a streaming response and return an `RsgiHttpWriter`; raises `RSGIProtocolError` if already responded.
-    pub fn writer(
-        slf: &Bound<'_, Self>,
-        py: Python<'_>,
+    pub fn writer<'py>(
+        slf: &Bound<'py, Self>,
+        py: Python<'py>,
         status: u16,
-        headers: &Bound<'_, PyAny>,
-    ) -> PyResult<RsgiHttpWriter> {
+        headers: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, RsgiHttpWriter>> {
         slf.get().writer_with_ref(py, status, headers, Some(slf))
     }
 
@@ -1564,103 +1607,19 @@ impl RsgiHttpProtocol {
             });
         }
 
-        let body_bytes = if let Some(py_b) = st.single_body_py.take() {
-            Bytes::copy_from_slice(py_b.bind(py).as_bytes())
-        } else if let Some(shared) = st.body_bytes.take() {
-            shared
-        } else {
-            Bytes::from(std::mem::take(&mut st.body))
-        };
-        let headers = decode_headers_raw(&st.headers_raw);
-        st.headers_raw.clear();
-        Ok(Response {
-            status: st.status,
-            body: body_bytes,
-            headers,
-            request_id: self.request_id,
-        })
-    }
-}
-
-struct RsgiBatchLoopState {
-    app: Py<PyAny>,
-    loop_obj: Py<PyAny>,
-    done: Option<Py<PyAny>>,
-}
-
-#[cfg_attr(
-    not(Py_GIL_DISABLED),
-    pyclass(name = "_RsgiBatchLoopCallback", frozen, freelist = 64, immutable_type)
-)]
-#[cfg_attr(
-    Py_GIL_DISABLED,
-    pyclass(name = "_RsgiBatchLoopCallback", frozen, immutable_type)
-)]
-struct RsgiBatchLoopCallback {
-    targets: BatchTargets,
-    meta: Arc<RsgiServerMeta>,
-    state: Mutex<Option<RsgiBatchLoopState>>,
-    pending_count: AtomicBool,
-}
-
-impl Drop for RsgiBatchLoopCallback {
-    fn drop(&mut self) {
-        if self.pending_count.swap(false, Ordering::AcqRel) {
-            decrement_active_request_tasks();
-        }
-    }
-}
-
-#[pymethods]
-impl RsgiBatchLoopCallback {
-    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
-        let _release = QueuedBatchRelease(&self.pending_count);
-        let Some(st) = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
-            return Ok(());
-        };
-        let collect_spawned = st.done.is_some();
-        let res = drive_rsgi_targets_inline(
+        Ok(build_unary_rsgi_response(
             py,
-            st.app.bind(py),
-            &self.targets,
-            Some(st.loop_obj.bind(py)),
-            collect_spawned,
-            Arc::clone(&self.meta),
-        );
-        if let Some(ref done) = st.done {
-            return complete_batch_future(py, done.bind(py), res);
-        }
-        let _ = res?;
-        Ok(())
-    }
-
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        if let Ok(guard) = self.state.try_lock()
-            && let Some(ref st) = *guard
-        {
-            visit.call(&st.app)?;
-            visit.call(&st.loop_obj)?;
-            visit.call(&st.done)?;
-        }
-        Ok(())
-    }
-
-    fn __clear__(&self) {
-        let st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        drop(st);
+            self.request_id,
+            st.status,
+            st.single_body_py.take(),
+            st.body_bytes.take(),
+            std::mem::take(&mut st.body),
+            &mut st.headers_raw,
+        ))
     }
 }
 
-fn drive_rsgi_targets_inline<'py>(
+pub(crate) fn drive_rsgi_targets_inline<'py>(
     py: Python<'py>,
     app: &Bound<'py, PyAny>,
     targets: &BatchTargets,
@@ -1672,10 +1631,7 @@ fn drive_rsgi_targets_inline<'py>(
         return Ok((0, Vec::new()));
     }
 
-    let target_callable = match app.getattr(pyo3::intern!(py, "__rsgi__")) {
-        Ok(rsgi_fn) => rsgi_fn,
-        Err(_) => app.clone(),
-    };
+    let target_callable = resolve_rsgi_callable(app)?;
     let loop_py_opt = active_loop.map(|l| l.clone().unbind());
     let mut ready_responses: Vec<FlushedProtocolResponse> = Vec::with_capacity(targets.len());
     let mut spawned_tasks: Vec<Bound<'py, PyAny>> = Vec::new();
@@ -1789,10 +1745,6 @@ fn drive_rsgi_targets_inline<'py>(
         is_current_loop=false
     )
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 signature exposes flat keyword-only hot-path arguments without wrapper allocation"
-)]
 pub fn drive_rsgi_batch(
     py: Python<'_>,
     app: &Bound<'_, PyAny>,
@@ -1810,13 +1762,13 @@ pub fn drive_rsgi_batch(
         return Ok(0);
     }
 
-    let shared_meta = Arc::new(RsgiServerMeta::new(
+    let shared_meta = RsgiServerMeta::shared_or_new(
         "http",
         scheme,
         server,
         client,
         root_path.trim_end_matches('/'),
-    ));
+    );
     if is_current_loop
         && let Some(lp) = loop_obj
         && !lp.is_none()
@@ -1826,58 +1778,26 @@ pub fn drive_rsgi_batch(
         return Ok(completed);
     }
 
-    match classify_loop_mode(py, loop_obj)? {
-        LoopExecutionMode::Inline {
-            active_loop: Some(lp),
-            drive_until_complete: true,
-        } => {
-            let done = lp.call_method0(pyo3::intern!(py, "create_future"))?;
-            let cb = crate::request::new_gc_tracked(
-                py,
-                RsgiBatchLoopCallback {
-                    targets,
-                    meta: shared_meta,
-                    state: Mutex::new(Some(RsgiBatchLoopState {
-                        app: app.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        done: Some(done.clone().unbind()),
-                    })),
-                    pending_count: AtomicBool::new(false),
-                },
-            )?;
-            run_callback_on_stopped_loop(py, &lp, &done, cb.as_any())
-        }
-        LoopExecutionMode::Inline { active_loop, .. } => {
-            let (completed, _) = drive_rsgi_targets_inline(
+    dispatch_batch_callback(
+        py,
+        loop_obj,
+        (targets, shared_meta),
+        |(targets, shared_meta), active_loop| {
+            drive_rsgi_targets_inline(
                 py,
                 app,
-                &targets,
-                active_loop.as_ref(),
+                targets,
+                active_loop,
                 false,
-                shared_meta,
-            )?;
-            Ok(completed)
-        }
-        LoopExecutionMode::CrossThread(lp) => {
-            increment_active_request_tasks();
-            let cb = crate::request::new_gc_tracked(
-                py,
-                RsgiBatchLoopCallback {
-                    targets,
-                    meta: shared_meta,
-                    state: Mutex::new(Some(RsgiBatchLoopState {
-                        app: app.clone().unbind(),
-                        loop_obj: lp.clone().unbind(),
-                        done: None,
-                    })),
-                    pending_count: AtomicBool::new(true),
-                },
-            )?
-            .unbind();
-            lp.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (cb,))?;
-            Ok(0)
-        }
-    }
+                Arc::clone(shared_meta),
+            )
+        },
+        |(targets, meta)| BatchLoopJob::Rsgi {
+            targets,
+            meta,
+            app: app.clone().unbind(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1914,6 +1834,7 @@ mod tests {
                 .writer_with_ref(py, 200, empty_hdrs.as_any(), None)
                 .expect("create writer");
             let err = writer
+                .get()
                 .write_str(py, "after-disconnect", None, None)
                 .expect_err("closed stream must raise RSGIProtocolClosed");
             assert!(err.is_instance_of::<RSGIProtocolClosed>(py));
@@ -1945,8 +1866,7 @@ mod tests {
                 .expect("second write ignored");
             let second_writer_err = unary
                 .writer_with_ref(py, 200, empty_hdrs.as_any(), None)
-                .err()
-                .expect("writer after response must raise RSGIProtocolError");
+                .expect_err("writer after response must raise RSGIProtocolError");
             assert!(second_writer_err.is_instance_of::<RSGIProtocolError>(py));
             assert!(unary.state.lock().unwrap().stream.is_none());
             let resp = unary.take_response(py).expect("take unary response");
@@ -1976,14 +1896,17 @@ mod tests {
                 .writer_with_ref(py, 202, empty_hdrs.as_any(), None)
                 .expect("writer");
             assert!(streaming.state.lock().unwrap().stream.is_some());
-            writer.write_str(py, "part1-", None, None).expect("chunk 1");
+            let writer_ref = writer.get();
+            writer_ref
+                .write_str(py, "part1-", None, None)
+                .expect("chunk 1");
             let b_part2 = PyBytes::new(py, b"part2");
-            writer
+            writer_ref
                 .write_bytes(py, b_part2.as_any(), None, None)
                 .expect("chunk 2");
-            assert!(writer.abort(py).expect("first abort"));
-            assert!(!writer.abort(py).expect("second abort"));
-            let after_abort = writer
+            assert!(writer_ref.abort(py).expect("first abort"));
+            assert!(!writer_ref.abort(py).expect("second abort"));
+            let after_abort = writer_ref
                 .write_str(py, "late", None, None)
                 .expect_err("write after abort must raise RSGIProtocolClosed");
             assert!(after_abort.is_instance_of::<RSGIProtocolClosed>(py));
@@ -2075,16 +1998,16 @@ mod tests {
                 let d = pyo3::types::PyDict::new(py).into_any().unbind();
                 let cb = crate::request::new_gc_tracked(
                     py,
-                    RsgiBatchLoopCallback {
-                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
-                        meta: Arc::clone(&meta),
-                        state: Mutex::new(Some(RsgiBatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Rsgi {
+                            targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                            meta: Arc::clone(&meta),
                             app: d.clone_ref(py),
-                            loop_obj: d,
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        d,
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 drop(cb);
@@ -2096,16 +2019,16 @@ mod tests {
                 let holder = holder_cls.call0().unwrap();
                 let cb = crate::request::new_gc_tracked(
                     py,
-                    RsgiBatchLoopCallback {
-                        targets: BatchTargets::Contiguous(Arc::clone(&snap)),
-                        meta: Arc::clone(&meta),
-                        state: Mutex::new(Some(RsgiBatchLoopState {
+                    BatchLoopCallback::new(
+                        BatchLoopJob::Rsgi {
+                            targets: BatchTargets::Contiguous(Arc::clone(&snap)),
+                            meta: Arc::clone(&meta),
                             app: holder.clone().unbind(),
-                            loop_obj: holder.clone().unbind(),
-                            done: None,
-                        })),
-                        pending_count: AtomicBool::new(false),
-                    },
+                        },
+                        holder.clone().unbind(),
+                        None,
+                        false,
+                    ),
                 )
                 .unwrap();
                 assert!(
@@ -2143,13 +2066,14 @@ mod tests {
                 .unwrap();
             let sentinel_fut = PyDict::new(py).into_any().unbind();
             let sentinel_loop = PyDict::new(py).into_any().unbind();
-            writer.stream.inner.lock().unwrap().disconnect_future =
+            writer.get().stream.inner.lock().unwrap().disconnect_future =
                 Some(sentinel_fut.clone_ref(py));
-            *writer.stream.loop_obj.lock().unwrap() = Some(sentinel_loop.clone_ref(py));
+            *writer.get().stream.loop_obj.lock().unwrap() = Some(sentinel_loop.clone_ref(py));
 
             proto.get().__clear__();
             assert!(
                 writer
+                    .get()
                     .stream
                     .inner
                     .lock()
@@ -2157,7 +2081,7 @@ mod tests {
                     .disconnect_future
                     .is_some()
             );
-            assert!(writer.stream.loop_obj.lock().unwrap().is_some());
+            assert!(writer.get().stream.loop_obj.lock().unwrap().is_some());
             drop((writer, proto, sentinel_fut, sentinel_loop));
 
             let locals = PyDict::new(py);
@@ -2190,6 +2114,47 @@ async def main():
     del writer
     gc.collect()
     assert ref() is None, 'stream cycle must be reclaimed once RsgiHttpWriter drops'
+
+    # Mutual cycle (proto + writer + watch callback) and writer-only cycle after proto drops.
+    p_mut = RsgiHttpProtocol(body=b'', request_id=102)
+    w_mut = p_mut.writer(200, [])
+    f_mut = p_mut.watch()
+    f_mut.add_done_callback(lambda _f, p=p_mut, w=w_mut: (p, w))
+    w_only_node = Node()
+    f_mut.add_done_callback(lambda _f, n=w_only_node: n)
+    r_mut = weakref.ref(w_only_node)
+    del p_mut, w_mut, f_mut, w_only_node
+    gc.collect()
+    assert r_mut() is None, 'mutual proto+writer cycle must be reclaimed'
+
+    p_w = RsgiHttpProtocol(body=b'', request_id=103)
+    w_w = p_w.writer(200, [])
+    f_w = p_w.watch()
+    n_w = Node()
+    f_w.add_done_callback(lambda _f, w=w_w, n=n_w: (w, n))
+    r_w = weakref.ref(n_w)
+    del p_w, f_w, n_w
+    gc.collect()
+    assert r_w() is not None, 'live writer must retain callback cycle'
+    del w_w
+    gc.collect()
+    assert r_w() is None, 'writer-only stream cycle must be reclaimed'
+
+    # Freelist reuse (> 128) keeps RsgiHttpWriter tracked.
+    warm_w = [RsgiHttpProtocol(body=b'', request_id=200 + i).writer(200, []) for i in range(140)]
+    del warm_w
+    w_refs = []
+    for i in range(140):
+        pw = RsgiHttpProtocol(body=b'', request_id=400 + i)
+        ww = pw.writer(200, [])
+        assert gc.is_tracked(ww)
+        fw = pw.watch()
+        nw = Node()
+        fw.add_done_callback(lambda _f, w=ww, n=nw: (w, n))
+        w_refs.append(weakref.ref(nw))
+        del pw, ww, fw, nw
+    gc.collect()
+    assert all(r() is None for r in w_refs), 'freelist-recycled RsgiHttpWriter leaked cycle'
 
     req = Request.from_parts('GET', '/warm')
     warm = [RsgiHttpProtocol(body=b'', request_id=i) for i in range(140)]

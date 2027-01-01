@@ -1044,3 +1044,48 @@ async def test_mongodb_replace_payload_statistics_and_ready_only_expire(
         }
     finally:
         await settle(mode, store.close() if mode == "sync" else store.aclose())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mongodb_queue_reap_stale_batches_updates_and_nack_projects_lightweight_fields(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify reap_stale batches stale docs into chunked update commands and nack omits payload and result."""
+    store, _, backend = _build_store(mode)
+    try:
+        await settle(mode, store.ensure_schema())
+        now_ms = int(time.time() * 1000)
+        await settle(
+            mode,
+            store.enqueue_many(
+                [
+                    QueueEntry(job_id=f"stale-{idx}", queue="q", task_name="t", payload=b"big-payload")
+                    for idx in range(5)
+                ]
+            ),
+        )
+        claimed = await settle(mode, store.claim(["q"], limit=5, worker_id="w-1", lease_seconds=30.0))
+        assert len(claimed) == 5
+
+        backend.commands.clear()
+        assert (
+            await settle(mode, store.nack("stale-0", attempt=1, error="err", retry_delay_s=0.0, worker_id="w-1"))
+            is True
+        )
+        nack_find_cmds = [cmd for _, cmd in backend.commands if "find" in cmd]
+        assert len(nack_find_cmds) == 1
+        projection = nack_find_cmds[0].get("projection")
+        assert projection is not None
+        assert "payload" not in projection
+        assert "result" not in projection
+
+        for doc in backend.collections["vertebra_queue_jobs"]:
+            if doc["status"] == "claimed":
+                doc["lease_until_ms"] = now_ms - 500
+        backend.commands.clear()
+        assert await settle(mode, store.reap_stale()) == 4
+        update_cmds = [cmd for _, cmd in backend.commands if "update" in cmd]
+        assert len(update_cmds) == 1
+        assert len(update_cmds[0]["updates"]) == 4
+    finally:
+        await settle(mode, store.close() if mode == "sync" else store.aclose())

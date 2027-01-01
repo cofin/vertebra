@@ -1,11 +1,18 @@
 """Build, stage, and verify Vertebra wheels and sdists for build-once CI workflows."""
 
 import argparse
+import base64
+import csv
+import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -30,6 +37,7 @@ __all__ = (
     "install_prebuilt_wheels",
     "main",
     "parse_packages",
+    "repack_python_wheels",
     "stage_wheel_binaries",
     "verify_prebuilt_wheels",
 )
@@ -277,7 +285,33 @@ def verify_prebuilt_wheels(
         sys.stdout.write(f"Verified standalone vertebra-{standalone_pkg} wheel layout.\n")
 
     if smoke_vtb:
+        verify_wheels.run_core_cli_smoke(core_wheel)
         verify_wheels.run_vtb_smoke(resolved_root, core_wheel, server_wheel)
+
+
+def repack_python_wheels(repo_root: Path, *, wheel_dir: Path) -> list[Path]:
+    """Refresh pure-Python and TypeScript files inside cached core and server wheels.
+
+    Preserves compiled native extensions, scripts, and ``.dist-info`` metadata while
+    rebuilding the ``vertebra/`` tree from ``python/vertebra`` according to each
+    manifest's ``[tool.maturin]`` rules and refreshing ``.dist-info/RECORD``.
+    """
+    resolved_root = repo_root.resolve()
+    core_wheel = _find_single_archive(wheel_dir, "vertebra_core-*.whl")
+    server_wheel = _find_single_archive(wheel_dir, "vertebra_server-*.whl")
+    _repack_single_wheel(
+        resolved_root,
+        core_wheel,
+        resolved_root / "pyproject.toml",
+        include_by_default=True,
+    )
+    _repack_single_wheel(
+        resolved_root,
+        server_wheel,
+        resolved_root / "crates" / "vertebra-http" / "pyproject.toml",
+        include_by_default=False,
+    )
+    return [core_wheel, server_wheel]
 
 
 def main(argv: "Sequence[str] | None" = None) -> int:
@@ -313,6 +347,11 @@ def main(argv: "Sequence[str] | None" = None) -> int:
             stage_editable=not args.no_stage_editable,
         )
         sys.stdout.write(f"Installed {len(installed)} prebuilt wheel(s) from {args.wheel_dir}.\n")
+        return 0
+
+    if args.command == "repack":
+        repacked = repack_python_wheels(repo_root, wheel_dir=args.wheel_dir)
+        sys.stdout.write(f"Repacked {len(repacked)} wheel(s) in {args.wheel_dir}.\n")
         return 0
 
     if args.command == "verify":
@@ -453,6 +492,163 @@ def _sync_editable_pth(target_python: Path, src_py: Path, *, enabled: bool) -> N
             pth_path.unlink()
 
 
+def _maturin_wheel_patterns(entries: "Sequence[object]") -> tuple[re.Pattern[str], ...]:
+    compiled: list[re.Pattern[str]] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            raw = entry
+        elif isinstance(entry, dict):
+            fmt = entry.get("format")
+            if fmt is not None:
+                formats = {fmt} if isinstance(fmt, str) else set(fmt)
+                if "wheel" not in formats:
+                    continue
+            path_val = entry.get("path")
+            if not isinstance(path_val, str):
+                continue
+            raw = path_val
+        else:
+            continue
+        compiled.append(_compile_maturin_glob(raw))
+    return tuple(compiled)
+
+
+def _compile_maturin_glob(pattern: str) -> re.Pattern[str]:
+    normalized = pattern.replace("\\", "/")
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(normalized)
+    while idx < length:
+        if normalized.startswith("/**/", idx):
+            parts.append("/(?:.*/)?")
+            idx += 4
+        elif normalized.startswith("**/", idx):
+            parts.append("(?:.*/)?")
+            idx += 3
+        elif normalized.startswith("/**", idx):
+            parts.append("/.*")
+            idx += 3
+        elif normalized.startswith("**", idx):
+            parts.append(".*")
+            idx += 2
+        elif normalized[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif normalized[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(normalized[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _matches_any_glob(patterns: tuple[re.Pattern[str], ...], *candidates: str) -> bool:
+    return any(pattern.match(candidate) is not None for pattern in patterns for candidate in candidates)
+
+
+def _collect_live_wheel_files(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    include_by_default: bool,
+) -> dict[str, Path]:
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    maturin_cfg = manifest.get("tool", {}).get("maturin", {})
+    includes = _maturin_wheel_patterns(maturin_cfg.get("include", ()))
+    excludes = _maturin_wheel_patterns(maturin_cfg.get("exclude", ()))
+    python_root = repo_root / "python"
+    pkg_root = python_root / "vertebra"
+    selected: dict[str, Path] = {}
+    for file_path in sorted(pkg_root.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if "__pycache__" in file_path.parts or file_path.suffix == ".pyc":
+            continue
+        if file_path.name.endswith(NATIVE_SUFFIXES):
+            continue
+        rel_pkg = file_path.relative_to(python_root).as_posix()
+        rel_repo = file_path.relative_to(repo_root).as_posix()
+        if not include_by_default and not _matches_any_glob(includes, rel_pkg, rel_repo):
+            continue
+        if _matches_any_glob(excludes, rel_pkg, rel_repo):
+            continue
+        selected[rel_pkg] = file_path
+    return selected
+
+
+def _repack_single_wheel(
+    repo_root: Path,
+    wheel_path: Path,
+    manifest_path: Path,
+    *,
+    include_by_default: bool,
+) -> None:
+    preserved: list[tuple[zipfile.ZipInfo, bytes]] = []
+    record_name: str | None = None
+    record_info: zipfile.ZipInfo | None = None
+    with zipfile.ZipFile(wheel_path) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            if info.filename.endswith(".dist-info/RECORD"):
+                record_name = info.filename
+                record_info = info
+                continue
+            if (
+                info.filename.startswith("vertebra/")
+                and not info.filename.endswith(NATIVE_SUFFIXES)
+                and info.filename not in {"vertebra/bin/vertebra-server", "vertebra/bin/vertebra-server.exe"}
+            ):
+                continue
+            preserved.append((info, archive.read(info.filename)))
+
+    live_files = _collect_live_wheel_files(repo_root, manifest_path, include_by_default=include_by_default)
+    preserved_names = {info.filename for info, _ in preserved}
+    record_rows: list[list[str]] = []
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".repack-", suffix=".whl", dir=wheel_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as out:
+            for info, payload in preserved:
+                out_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                out_info.compress_type = info.compress_type
+                out_info.external_attr = info.external_attr
+                out_info.create_system = info.create_system
+                out_info.flag_bits = info.flag_bits
+                out.writestr(out_info, payload)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+                record_rows.append([info.filename, f"sha256={digest}", str(len(payload))])
+            for arcname, disk_path in live_files.items():
+                if arcname in preserved_names:
+                    continue
+                payload = disk_path.read_bytes()
+                out_info = zipfile.ZipInfo(filename=arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                out_info.compress_type = zipfile.ZIP_DEFLATED
+                out_info.external_attr = 0o100644 << 16
+                out.writestr(out_info, payload)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+                record_rows.append([arcname, f"sha256={digest}", str(len(payload))])
+            if record_name is not None:
+                record_rows.append([record_name, "", ""])
+                buf = io.StringIO()
+                csv.writer(buf, lineterminator="\n").writerows(record_rows)
+                rec_info = zipfile.ZipInfo(
+                    filename=record_name,
+                    date_time=record_info.date_time if record_info is not None else (1980, 1, 1, 0, 0, 0),
+                )
+                rec_info.compress_type = zipfile.ZIP_DEFLATED
+                rec_info.external_attr = 0o100644 << 16
+                out.writestr(rec_info, buf.getvalue().encode("utf-8"))
+        tmp_path.replace(wheel_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+
 def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build, install, and verify Vertebra CI wheel distributions.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -475,6 +671,13 @@ def _parse_args(argv: "Sequence[str] | None" = None) -> argparse.Namespace:
     install_parser.add_argument("--packages", default="all", help="Comma-separated packages or 'all'.")
     install_parser.add_argument("--python", type=Path, default=None)
     install_parser.add_argument("--no-stage-editable", action="store_true")
+
+    repack_parser = subparsers.add_parser(
+        "repack",
+        help="Refresh pure-Python and TypeScript files inside cached core and server wheels.",
+    )
+    repack_parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    repack_parser.add_argument("--wheel-dir", type=Path, required=True)
 
     verify_parser = subparsers.add_parser("verify", help="Verify all 18 prebuilt wheels and isolation contracts.")
     verify_parser.add_argument("--repo-root", type=Path, default=Path.cwd())

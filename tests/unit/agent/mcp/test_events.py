@@ -659,3 +659,41 @@ async def test_session_mode_events_subscribe_session_sse_and_mcp_client_end_to_e
 
     await core.aclose()
     assert len(source._subscribers) == 0
+
+
+async def test_memory_event_source_bounds_subscriber_queue_and_count() -> None:
+    """MemoryEventSource caps per-subscriber live queues with truncation and rejects excess subscribers."""
+    source = MemoryEventSource(capacity=8, max_subscriber_queue=2, max_subscribers=1)
+    sub = await source.subscribe({}, ALICE)
+    try:
+        with pytest.raises(JSONRPCException) as err:
+            await source.subscribe({}, BOB)
+        assert err.value.error.code == -32000
+
+        source.publish(occurrence("q1"))
+        source.publish(occurrence("q2"))
+        source.publish(occurrence("q3"))
+        assert sub.truncated is True
+        first = await anext(sub)
+        second = await anext(sub)
+        assert [first.event.event_id, second.event.event_id] == ["q2", "q3"]
+    finally:
+        await sub.aclose()
+    assert len(source._subscribers) == 0
+
+
+async def test_memory_event_source_clones_matching_event_once() -> None:
+    """MemoryEventSource invokes matches once and clones only once per retained matching event."""
+    seen: list[str] = []
+
+    def _matches(event: EventOccurrence, _args: Mapping[str, Any], _ctx: AgentContext) -> bool:
+        seen.append(event.event_id)
+        return event.data.get("keep") is True
+
+    source = MemoryEventSource(capacity=4, matches=_matches)
+    initial = await source.poll({}, ALICE, position=None, max_events=10, max_age_ms=None)
+    source.publish(EventOccurrence(event_id="skip", timestamp=datetime.now(UTC), data={"keep": False}))
+    source.publish(EventOccurrence(event_id="take", timestamp=datetime.now(UTC), data={"keep": True}))
+    page = await source.poll({}, ALICE, position=initial.position, max_events=10, max_age_ms=None)
+    assert seen == ["skip", "take"]
+    assert [ev.event_id for ev in page.events] == ["take"]

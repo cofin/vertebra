@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.schema import Tool
 from vertebra.build.codegen._emitter import STREAM_ORIGINS
@@ -46,6 +45,7 @@ from vertebra.extensions.grpc.registry import grpc_method
 from vertebra.framework.plugins import InitPlugin
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import format_json
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from vertebra.agent.mcp.registry import ToolRegistry
@@ -590,7 +590,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         raise ValueError(msg)
 
     req_type = _unwrap_annotated_hint(raw_req)
-    if typing.get_origin(req_type) in STREAM_ORIGINS or not (isinstance(req_type, type) and is_struct_type(req_type)):
+    if typing.get_origin(req_type) in STREAM_ORIGINS or not is_msgspec_struct_type(req_type):
         msg = f"gRPC procedure {info.name!r} request parameter {param_name!r} must be a msgspec.Struct type"
         raise ValueError(msg)
 
@@ -605,7 +605,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
     if ret_origin in STREAM_ORIGINS:
         ret_args = typing.get_args(ret_type)
         item_type = _unwrap_annotated_hint(ret_args[0]) if ret_args else None
-        if not (isinstance(item_type, type) and is_struct_type(item_type)):
+        if not is_msgspec_struct_type(item_type):
             msg = f"gRPC streaming procedure {info.name!r} must yield a msgspec.Struct type"
             raise ValueError(msg)
         if not is_async_gen:
@@ -629,7 +629,7 @@ def _adapt_procedure_for_grpc(info: ProcedureInfo) -> Callable[..., Any]:
         msg = f"gRPC async generator procedure {info.name!r} must annotate an AsyncIterator[Struct] return type"
         raise ValueError(msg)
 
-    if not (isinstance(ret_type, type) and is_struct_type(ret_type)):
+    if not is_msgspec_struct_type(ret_type):
         msg = f"gRPC unary procedure {info.name!r} must return a msgspec.Struct type"
         raise ValueError(msg)
 

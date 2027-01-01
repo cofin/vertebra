@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-core/pyo3", "vertebra-db/pyo3"]
 test-support = []
 
 [dependencies]

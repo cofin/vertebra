@@ -332,7 +332,10 @@ class RequestLoggingMiddleware:
     __slots__ = (
         "_config",
         "_exclude_paths",
+        "_field_extractors",
         "_logger",
+        "_needs_resp_headers",
+        "_needs_trace",
         "_obfuscate_body_fields",
         "_obfuscate_cookies",
         "_obfuscate_headers",
@@ -356,6 +359,10 @@ class RequestLoggingMiddleware:
             k.strip().lower() for k in config.obfuscate_body_fields if k.strip()
         )
         self._logger = logging.getLogger(config.logger_name)
+        extractors, needs_resp_headers, needs_trace = self._compile_field_extractors()
+        self._field_extractors: tuple[tuple[str, _LogFieldExtractor], ...] = extractors
+        self._needs_resp_headers: bool = needs_resp_headers
+        self._needs_trace: bool = needs_trace
 
     async def __call__(self, request: Request, call_next: NextHandler) -> Response:
         """Measure request duration and emit a redacted structured record."""
@@ -402,113 +409,134 @@ class RequestLoggingMiddleware:
                     return parsed, resp_headers
         return None, resp_headers
 
-    def _populate_request_field(
+    def _compile_field_extractors(
         self,
-        record: dict[str, Any],
-        field: str,
-        request: Request,
-        response: Response,
-        *,
-        req_path: str,
-        resp_headers: list[tuple[str, str]] | None,
-        trace_ctx: TraceContext | None,
-        trace_resolved: bool,
-    ) -> tuple[list[tuple[str, str]] | None, TraceContext | None, bool]:
-        if field == "method":
-            record["method"] = request.method
-        elif field == "path":
-            record["path"] = req_path
-        elif field == "query":
-            record["query"] = request.query or ""
-        elif field in {"client_ip", "remote_addr", "client"}:
-            proxy_client = request.state.get("proxy_client")
-            if isinstance(proxy_client, tuple) and proxy_client:
-                record["client_ip"] = str(proxy_client[0])
-            elif request.client is not None:
-                record["client_ip"] = request.client[0]
-            else:
-                record["client_ip"] = ""
-        elif field == "scheme":
-            record["scheme"] = str(request.state.get("proxy_scheme") or request.scheme)
-        elif field == "host":
-            record["host"] = str(request.state.get("proxy_host") or request.host)
-        elif field in {"protocol", "http_version"}:
-            record["protocol"] = request.http_version
-        elif field == "referer":
-            record["referer"] = request.headers.get("referer") or ""
-        elif field == "user_agent":
-            record["user_agent"] = request.headers.get("user-agent") or ""
-        elif field == "request_id":
-            req_id_hdr = request.headers.get("x-request-id")
-            if req_id_hdr is None:
-                if resp_headers is None:
-                    resp_headers = _decode_response_headers(response.headers)
-                for name, val in resp_headers:
-                    if name.lower() == "x-request-id":
-                        req_id_hdr = val
-                        break
-            if req_id_hdr is not None:
-                record["request_id"] = req_id_hdr
-        elif field == "trace_id":
-            if not trace_resolved:
-                trace_ctx, resp_headers = self._resolve_trace_context(request, response, resp_headers)
-                trace_resolved = True
-            if trace_ctx is not None:
-                record["trace_id"] = trace_ctx.trace_id
-        elif field == "span_id":
-            if not trace_resolved:
-                trace_ctx, resp_headers = self._resolve_trace_context(request, response, resp_headers)
-                trace_resolved = True
-            if trace_ctx is not None:
-                record["span_id"] = trace_ctx.span_id
-        elif field in {"headers", "request_headers"}:
-            record["headers"] = self._redact_headers_map(request.headers.items())
-        elif field in {"cookies", "request_cookies"}:
-            record["cookies"] = _redact_request_cookies(
-                request.headers.get_all("cookie"),
-                obfuscate_cookies=self._obfuscate_cookies,
-                redacted_value=self._config.redacted_value,
-            )
-        elif field in {"body", "request_body"}:
-            record["body"] = self._redact_body_value(request.body)
-        elif field == "response_headers":
-            if resp_headers is None:
-                resp_headers = _decode_response_headers(response.headers)
-            record["response_headers"] = self._redact_headers_map(resp_headers)
-        elif field == "response_cookies":
-            if resp_headers is None:
-                resp_headers = _decode_response_headers(response.headers)
-            record["response_cookies"] = self._redact_response_cookies_map(resp_headers)
-        return resp_headers, trace_ctx, trace_resolved
+    ) -> tuple[tuple[tuple[str, "_LogFieldExtractor"], ...], bool, bool]:
+        request_table: dict[str, tuple[str, _LogFieldExtractor]] = {
+            "method": ("method", _log_method),
+            "path": ("path", _log_path),
+            "query": ("query", _log_query),
+            "client_ip": ("client_ip", _log_client_ip),
+            "remote_addr": ("client_ip", _log_client_ip),
+            "client": ("client_ip", _log_client_ip),
+            "scheme": ("scheme", _log_scheme),
+            "host": ("host", _log_host),
+            "protocol": ("protocol", _log_protocol),
+            "http_version": ("protocol", _log_protocol),
+            "referer": ("referer", _log_referer),
+            "user_agent": ("user_agent", _log_user_agent),
+            "request_id": ("request_id", _log_request_id),
+            "trace_id": ("trace_id", _log_trace_id),
+            "span_id": ("span_id", _log_span_id),
+            "headers": ("headers", self._extract_request_headers),
+            "request_headers": ("headers", self._extract_request_headers),
+            "cookies": ("cookies", self._extract_request_cookies),
+            "request_cookies": ("cookies", self._extract_request_cookies),
+            "body": ("body", self._extract_request_body),
+            "request_body": ("body", self._extract_request_body),
+            "response_headers": ("response_headers", self._extract_response_headers),
+            "response_cookies": ("response_cookies", self._extract_response_cookies),
+        }
+        response_table: dict[str, tuple[str, _LogFieldExtractor]] = {
+            "status": ("status", _log_status),
+            "status_code": ("status", _log_status),
+            "body_size": ("body_size", _log_body_size),
+            "bytes": ("body_size", _log_body_size),
+            "content_length": ("body_size", _log_body_size),
+            "duration_ms": ("duration_ms", _log_duration_ms),
+            "duration": ("duration_ms", _log_duration_ms),
+            "duration_us": ("duration_us", _log_duration_us),
+            "headers": ("response_headers", self._extract_response_headers),
+            "response_headers": ("response_headers", self._extract_response_headers),
+            "cookies": ("response_cookies", self._extract_response_cookies),
+            "response_cookies": ("response_cookies", self._extract_response_cookies),
+            "body": ("response_body", self._extract_response_body),
+            "response_body": ("response_body", self._extract_response_body),
+        }
+        compiled: list[tuple[str, _LogFieldExtractor]] = []
+        needs_resp_headers = False
+        needs_trace = False
+        for field in self._request_fields:
+            entry = request_table.get(field)
+            if entry is None:
+                continue
+            compiled.append(entry)
+            if field in {"request_id", "trace_id", "span_id", "response_headers", "response_cookies"}:
+                needs_resp_headers = True
+            if field in {"trace_id", "span_id"}:
+                needs_trace = True
+        for field in self._response_fields:
+            entry = response_table.get(field)
+            if entry is None:
+                continue
+            compiled.append(entry)
+            if field in {"headers", "response_headers", "cookies", "response_cookies"}:
+                needs_resp_headers = True
+        return tuple(compiled), needs_resp_headers, needs_trace
 
-    def _populate_response_field(
+    def _extract_request_headers(
         self,
-        record: dict[str, Any],
-        field: str,
+        request: Request,
+        _response: Response,
+        _req_path: str,
+        _duration_ns: int,
+        _state: "_LogRecordState",
+    ) -> Any:
+        return self._redact_headers_map(request.headers.items())
+
+    def _extract_request_cookies(
+        self,
+        request: Request,
+        _response: Response,
+        _req_path: str,
+        _duration_ns: int,
+        _state: "_LogRecordState",
+    ) -> Any:
+        return _redact_request_cookies(
+            request.headers.get_all("cookie"),
+            obfuscate_cookies=self._obfuscate_cookies,
+            redacted_value=self._config.redacted_value,
+        )
+
+    def _extract_request_body(
+        self,
+        request: Request,
+        _response: Response,
+        _req_path: str,
+        _duration_ns: int,
+        _state: "_LogRecordState",
+    ) -> Any:
+        return self._redact_body_value(request.body)
+
+    def _extract_response_headers(
+        self,
+        _request: Request,
         response: Response,
-        *,
-        duration_ns: int,
-        resp_headers: list[tuple[str, str]] | None,
-    ) -> list[tuple[str, str]] | None:
-        if field in {"status", "status_code"}:
-            record["status"] = response.status
-        elif field in {"body_size", "bytes", "content_length"}:
-            record["body_size"] = len(response.body)
-        elif field in {"duration_ms", "duration"}:
-            record["duration_ms"] = round(duration_ns / 1_000_000.0, 3)
-        elif field == "duration_us":
-            record["duration_us"] = duration_ns // 1_000
-        elif field in {"headers", "response_headers"}:
-            if resp_headers is None:
-                resp_headers = _decode_response_headers(response.headers)
-            record["response_headers"] = self._redact_headers_map(resp_headers)
-        elif field in {"cookies", "response_cookies"}:
-            if resp_headers is None:
-                resp_headers = _decode_response_headers(response.headers)
-            record["response_cookies"] = self._redact_response_cookies_map(resp_headers)
-        elif field in {"body", "response_body"}:
-            record["response_body"] = self._redact_body_value(response.body)
-        return resp_headers
+        _req_path: str,
+        _duration_ns: int,
+        state: "_LogRecordState",
+    ) -> Any:
+        return self._redact_headers_map(state.ensure_resp_headers(response))
+
+    def _extract_response_cookies(
+        self,
+        _request: Request,
+        response: Response,
+        _req_path: str,
+        _duration_ns: int,
+        state: "_LogRecordState",
+    ) -> Any:
+        return self._redact_response_cookies_map(state.ensure_resp_headers(response))
+
+    def _extract_response_body(
+        self,
+        _request: Request,
+        response: Response,
+        _req_path: str,
+        _duration_ns: int,
+        _state: "_LogRecordState",
+    ) -> Any:
+        return self._redact_body_value(response.body)
 
     def _build_record(
         self,
@@ -519,31 +547,11 @@ class RequestLoggingMiddleware:
         duration_ns: int,
     ) -> dict[str, Any]:
         record: dict[str, Any] = {}
-        resp_headers: list[tuple[str, str]] | None = None
-        trace_ctx: TraceContext | None = None
-        trace_resolved = False
-
-        for field in self._request_fields:
-            resp_headers, trace_ctx, trace_resolved = self._populate_request_field(
-                record,
-                field,
-                request,
-                response,
-                req_path=req_path,
-                resp_headers=resp_headers,
-                trace_ctx=trace_ctx,
-                trace_resolved=trace_resolved,
-            )
-
-        for field in self._response_fields:
-            resp_headers = self._populate_response_field(
-                record,
-                field,
-                response,
-                duration_ns=duration_ns,
-                resp_headers=resp_headers,
-            )
-
+        state = _LogRecordState() if (self._needs_resp_headers or self._needs_trace) else _EMPTY_LOG_RECORD_STATE
+        for key, extractor in self._field_extractors:
+            value = extractor(request, response, req_path, duration_ns, state)
+            if value is not _OMIT:
+                record[key] = value
         return record
 
     def _redact_headers_map(self, headers: Sequence[tuple[str, str]]) -> dict[str, str]:
@@ -617,6 +625,111 @@ _PROXY_FORWARDING_HEADERS: frozenset[str] = frozenset(
 )
 _PROXY_UNTRUSTED_ALL: frozenset[str] = _PROXY_IDENTITY_HEADERS | _PROXY_FORWARDING_HEADERS
 _INVALID_HOST_CHARS: frozenset[str] = frozenset("/\\@?#")
+_OMIT: object = object()
+
+type _LogFieldExtractor = Callable[[Request, Response, str, int, "_LogRecordState"], Any]
+
+
+class _LogRecordState:
+    __slots__ = ("resp_headers", "trace_ctx", "trace_resolved")
+
+    def __init__(self) -> None:
+        self.resp_headers: list[tuple[str, str]] | None = None
+        self.trace_ctx: TraceContext | None = None
+        self.trace_resolved = False
+
+    def ensure_resp_headers(self, response: Response) -> list[tuple[str, str]]:
+        if self.resp_headers is None:
+            self.resp_headers = _decode_response_headers(response.headers)
+        return self.resp_headers
+
+    def ensure_trace_context(self, request: Request, response: Response) -> TraceContext | None:
+        if not self.trace_resolved:
+            self.trace_ctx, self.resp_headers = RequestLoggingMiddleware._resolve_trace_context(
+                request, response, self.resp_headers
+            )
+            self.trace_resolved = True
+        return self.trace_ctx
+
+
+_EMPTY_LOG_RECORD_STATE = _LogRecordState()
+
+
+def _log_method(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return request.method
+
+
+def _log_path(_request: Request, _response: Response, req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return req_path
+
+
+def _log_query(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return request.query or ""
+
+
+def _log_client_ip(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    proxy_client = request.state.get("proxy_client")
+    if isinstance(proxy_client, tuple) and proxy_client:
+        return str(proxy_client[0])
+    if request.client is not None:
+        return request.client[0]
+    return ""
+
+
+def _log_scheme(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return str(request.state.get("proxy_scheme") or request.scheme)
+
+
+def _log_host(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return str(request.state.get("proxy_host") or request.host)
+
+
+def _log_protocol(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return request.http_version
+
+
+def _log_referer(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return request.headers.get("referer") or ""
+
+
+def _log_user_agent(request: Request, _response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> str:
+    return request.headers.get("user-agent") or ""
+
+
+def _log_request_id(request: Request, response: Response, _req_path: str, _dur: int, st: _LogRecordState) -> Any:
+    req_id_hdr = request.headers.get("x-request-id")
+    if req_id_hdr is None:
+        for name, val in st.ensure_resp_headers(response):
+            if name.lower() == "x-request-id":
+                req_id_hdr = val
+                break
+    return _OMIT if req_id_hdr is None else req_id_hdr
+
+
+def _log_trace_id(request: Request, response: Response, _req_path: str, _dur: int, st: _LogRecordState) -> Any:
+    trace_ctx = st.ensure_trace_context(request, response)
+    return _OMIT if trace_ctx is None else trace_ctx.trace_id
+
+
+def _log_span_id(request: Request, response: Response, _req_path: str, _dur: int, st: _LogRecordState) -> Any:
+    trace_ctx = st.ensure_trace_context(request, response)
+    return _OMIT if trace_ctx is None else trace_ctx.span_id
+
+
+def _log_status(_request: Request, response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> int:
+    return response.status
+
+
+def _log_body_size(_request: Request, response: Response, _req_path: str, _dur: int, _st: _LogRecordState) -> int:
+    return len(response.body)
+
+
+def _log_duration_ms(_request: Request, _response: Response, _req_path: str, dur: int, _st: _LogRecordState) -> float:
+    return round(dur / 1_000_000.0, 3)
+
+
+def _log_duration_us(_request: Request, _response: Response, _req_path: str, dur: int, _st: _LogRecordState) -> int:
+    return dur // 1_000
 
 
 class _PathMatcher:

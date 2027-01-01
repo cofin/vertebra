@@ -223,10 +223,6 @@ impl fmt::Debug for ScopedLoginSnapshot {
 
 impl ScopedLoginSnapshot {
     /// Construct a [`ScopedLoginSnapshot`] from a [`GcpTokenSnapshot`] anchored at `(now_unix_ms, now_instant)`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal snapshot constructor pairing scope provenance with dual clock bounds"
-    )]
     pub(crate) fn new(
         snapshot: GcpTokenSnapshot,
         required_scopes: Vec<String>,

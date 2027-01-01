@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+  schedule:
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -25,6 +28,8 @@ jobs:
       packaging: ${{ steps.filter.outputs.packaging }}
       docs: ${{ steps.filter.outputs.docs }}
       ci: ${{ steps.filter.outputs.ci }}
+      litestar: ${{ steps.filter.outputs.litestar }}
+      review: ${{ steps.filter.outputs.review }}
       run_full: ${{ steps.scope.outputs.run_full }}
       run_postgres: ${{ steps.scope.outputs.run_postgres }}
       run_oracle: ${{ steps.scope.outputs.run_oracle }}
@@ -38,12 +43,15 @@ jobs:
           persist-credentials: false
       - uses: dorny/paths-filter@v4
         id: filter
+        if: github.event_name != 'schedule'
         with:
           predicate-quantifier: 'some-with-excludes'
           filters: |
             python:
               - 'conftest.py'
               - 'python/**'
+              - 'tests/**'
+              - 'docs/examples/**'
               - 'tools/**'
               - 'pyproject.toml'
               - 'uv.lock'
@@ -73,7 +81,18 @@ jobs:
               - 'crates/vertebra-*/README.md'
               - 'pyproject.toml'
               - 'crates/vertebra-*/pyproject.toml'
+              - 'Cargo.toml'
+              - 'python/vertebra/__init__.py'
+              - 'js/vertebra-client/package.json'
               - 'tools/scripts/check_package_metadata.py'
+            litestar:
+              - 'python/vertebra/extensions/litestar/**'
+              - 'python/vertebra/extensions/sqlspec/litestar.py'
+              - 'python/vertebra/cli/litestar.py'
+              - 'tests/unit/extensions/litestar/**'
+            review:
+              - '.agents/**'
+              - 'tools/scripts/review_setup/**'
             docs:
               - 'docs/**'
               - 'zensical.toml'
@@ -168,7 +187,9 @@ jobs:
           event_name = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"]
           is_main = event_name == "push" and ref_name == "refs/heads/main"
-          run_full = event_name == "workflow_dispatch"
+          run_full = event_name in ("workflow_dispatch", "merge_group")
+          # db2, sybase, and cockroachdb conformance run in ci-full.yml;
+          # bigquery, spanner, and databricks run in live-cloud-verification.
           any_db = any(
               os.environ[key] == "true"
               for key in (
@@ -234,7 +255,8 @@ jobs:
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.rust == 'true' ||
       needs.changes.outputs.packaging == 'true' ||
-      needs.changes.outputs.ci == 'true'
+      needs.changes.outputs.ci == 'true' ||
+      github.event_name == 'schedule'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -243,6 +265,7 @@ jobs:
         with:
           artifact-name: ts-bundle
           retention-days: "1"
+          install-for-checks: ${{ needs.changes.outputs.typescript == 'true' || needs.changes.outputs.ci == 'true' || needs.changes.outputs.run_full == 'true' }}
       - name: Check TypeScript package
         if: needs.changes.outputs.run_full == 'true' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.ci == 'true'
         run: make lint-ts
@@ -258,6 +281,7 @@ jobs:
       needs.changes.outputs.run_full == 'true' ||
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.rust == 'true' ||
+      needs.changes.outputs.review == 'true' ||
       needs.changes.outputs.ci == 'true'
     steps:
       - uses: actions/checkout@v7
@@ -283,7 +307,18 @@ jobs:
         if: steps.py-lint-cache.outputs.cache-hit != 'true'
         run: uv sync --frozen --no-install-local --all-extras --group dev --group polars
       - name: Check Python lint, formatting, static types, and extras parity
+        if: >-
+          needs.changes.outputs.run_full == 'true' ||
+          needs.changes.outputs.python == 'true' ||
+          needs.changes.outputs.rust == 'true' ||
+          needs.changes.outputs.ci == 'true'
         run: make lint-py
+      - name: Check agentic review setup and knowledge manifests
+        if: >-
+          needs.changes.outputs.run_full == 'true' ||
+          needs.changes.outputs.review == 'true' ||
+          needs.changes.outputs.ci == 'true'
+        run: make review-check
 
   lint-rust:
     runs-on: ubuntu-latest
@@ -357,7 +392,8 @@ jobs:
         needs.changes.outputs.python == 'true' ||
         needs.changes.outputs.rust == 'true' ||
         needs.changes.outputs.packaging == 'true' ||
-        needs.changes.outputs.ci == 'true'
+        needs.changes.outputs.ci == 'true' ||
+        github.event_name == 'schedule'
       )
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
@@ -373,7 +409,7 @@ jobs:
           path: |
             dist/wheels
             dist/sdist
-          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'python/vertebra/build/packaging/**', 'python/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
+          key: dev-wheels-${{ runner.os }}-py3.14-${{ hashFiles('Cargo.toml', 'pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'python/vertebra/build/packaging/**', 'python/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
@@ -401,6 +437,9 @@ jobs:
             --sdist-dir dist/sdist \
             --profile dev \
             --with-server
+      - name: Refresh pure-Python and TypeScript files in cached core and server wheels
+        if: steps.wheels-cache.outputs.cache-hit == 'true'
+        run: PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py repack --wheel-dir dist/wheels
       - name: Verify native extension stubs (stubtest)
         run: |
           PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
@@ -515,7 +554,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: dist/wheels
-          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
+          key: dev-wheels-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('Cargo.toml', 'pyproject.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'crates/**/pyproject.toml', 'Cargo.lock', '!crates/vertebra-test-support/**', 'python/vertebra/build/packaging/**', 'python/vertebra/cli/build.py', 'tools/scripts/build_ci_wheels.py', 'tools/scripts/build_server_binary.py', '.github/actions/setup-rust-build/action.yml', 'rust-toolchain*') }}
       - uses: $/.github/actions/setup-rust-build
         if: steps.wheels-cache.outputs.cache-hit != 'true'
         with:
@@ -542,6 +581,9 @@ jobs:
             --wheel-dir dist/wheels \
             --profile dev \
             --with-server
+      - name: Refresh pure-Python and TypeScript files in cached core and server wheels
+        if: steps.wheels-cache.outputs.cache-hit == 'true'
+        run: PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py repack --wheel-dir dist/wheels
       - name: Verify native extension stubs (stubtest)
         run: |
           PYTHONPATH="python:." uv run --no-sync python tools/scripts/build_ci_wheels.py install --wheel-dir dist/wheels
@@ -849,7 +891,6 @@ jobs:
         env:
           TARGET_ENGINE: ${{ matrix.engine }}
           TARGET_VERSION: ${{ matrix.version }}
-          SYBASE_STARTUP_TIMEOUT: "300"
         run: make db-conformance ENGINE="$TARGET_ENGINE" VERSION="$TARGET_VERSION"
       - name: Dump Docker diagnostics on failure
         if: failure() && matrix.engine != 'sqlite' && matrix.engine != 'duckdb'
@@ -888,6 +929,46 @@ jobs:
         uses: $/.github/actions/dump-docker-diagnostics
         with:
           since: ${{ env.DOCKER_EVENTS_SINCE || '30m' }}
+
+  litestar-v3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    needs: [changes, build-native-canary]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.build-native-canary.result == 'success' &&
+      (
+        github.event_name == 'schedule' ||
+        needs.changes.outputs.litestar == 'true' ||
+        needs.changes.outputs.run_full == 'true'
+      )
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-python-wheels
+        with:
+          python-version: "3.14"
+          save-venv: "false"
+          sync-mode: "test"
+          wheel-artifact: "ci-wheels-3.14"
+          ts-artifact: "ts-bundle"
+          install-wheels: "true"
+          wheel-packages: "core,server,storage,sqlite,valkey,redis"
+      - name: Install Litestar main (pre-release)
+        run: >-
+          uv pip uninstall --python .venv/bin/python litestar-mcp litestar-security &&
+          uv pip install --python .venv/bin/python --prerelease=if-necessary
+          "litestar @ git+https://github.com/litestar-org/litestar.git@main"
+          "httpx<1"
+      - name: Run Litestar extension tests against Litestar main
+        run: >-
+          uv run --no-sync pytest tests/unit/extensions/litestar
+          --ignore=tests/unit/extensions/litestar/test_mcp.py
+          --ignore=tests/unit/extensions/litestar/test_security.py
+          -W error::litestar.exceptions.LitestarDeprecationWarning -q
 
   ci-required:
     runs-on: ubuntu-slim
@@ -946,6 +1027,7 @@ jobs:
       - postgres-conformance
       - test-db-conformance
       - conformance-oracle
+      - litestar-v3
     if: >-
       !cancelled() &&
       !contains(needs.*.result, 'failure') &&

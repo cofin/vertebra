@@ -243,7 +243,7 @@ pub fn extract_token_cache_handle(
     use pyo3::exceptions::{PyTypeError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::PyCapsule;
-    use vertebra_core::gcp_auth::{GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule};
+    use vertebra_core::gcp_auth::extract_token_cache_capsule_py;
 
     let capsule_bound = if let Ok(cap) = obj.cast::<PyCapsule>() {
         cap.clone()
@@ -258,18 +258,7 @@ pub fn extract_token_cache_handle(
         ));
     };
 
-    let ptr = capsule_bound
-        .pointer_checked(Some(GCP_TOKEN_CACHE_CAPSULE_NAME))
-        .map_err(|_| {
-            PyValueError::new_err(
-                "token_cache capsule name mismatch; expected vertebra.GcpTokenCacheCapsule",
-            )
-        })?
-        .as_ptr()
-        .cast::<GcpTokenCacheCapsule>();
-    // SAFETY: `pointer_checked` verified the exact `GCP_TOKEN_CACHE_CAPSULE_NAME` tag on a live `PyCapsule`
-    // created by `PyCapsule::new_with_value(..., GcpTokenCacheCapsule, GCP_TOKEN_CACHE_CAPSULE_NAME)`.
-    unsafe { SharedGcpTokenCacheHandle::from_capsule_ptr(ptr) }.map_err(PyValueError::new_err)
+    extract_token_cache_capsule_py(&capsule_bound).map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]

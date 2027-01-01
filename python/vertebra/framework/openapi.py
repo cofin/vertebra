@@ -553,6 +553,7 @@ class OpenAPISpecBuilder:
         "_paths",
         "_pydantic_dirty",
         "_pydantic_entries",
+        "_pydantic_entry_indices",
         "_resolved_batch_schemas",
         "_schemas",
         "_security_schemes",
@@ -568,6 +569,7 @@ class OpenAPISpecBuilder:
         self._resolved_batch_schemas: dict[Any, dict[str, Any]] = {}
         self._pydantic_dirty = False
         self._pydantic_entries: list[tuple[str, SchemaMode, Any, dict[str, Any], dict[str, Any]]] = []
+        self._pydantic_entry_indices: dict[int, int] = {}
 
     @property
     def config(self) -> OpenAPIConfig:
@@ -1403,16 +1405,18 @@ class OpenAPISpecBuilder:
         use_site_meta: Mapping[str, Any],
     ) -> bool:
         """Attach ``use_site_meta`` to the deferred Pydantic entry owning ``target_schema``."""
-        for idx in range(len(self._pydantic_entries) - 1, -1, -1):
-            key, mode, annotation, placeholder, existing_meta = self._pydantic_entries[idx]
-            if placeholder is target_schema:
-                if use_site_meta:
-                    merged_meta = dict(existing_meta)
-                    merged_meta.update(use_site_meta)
-                    self._pydantic_entries[idx] = (key, mode, annotation, placeholder, merged_meta)
-                    self._pydantic_dirty = True
-                return True
-        return False
+        idx = self._pydantic_entry_indices.get(id(target_schema))
+        if idx is None:
+            return False
+        key, mode, annotation, placeholder, existing_meta = self._pydantic_entries[idx]
+        if placeholder is not target_schema:
+            return False
+        if use_site_meta:
+            merged_meta = dict(existing_meta)
+            merged_meta.update(use_site_meta)
+            self._pydantic_entries[idx] = (key, mode, annotation, placeholder, merged_meta)
+            self._pydantic_dirty = True
+        return True
 
     def _finalize_pydantic_schemas(self) -> None:
         """Resolve deferred Pydantic schema targets in a single batched pass when dirty."""
@@ -1451,8 +1455,10 @@ class OpenAPISpecBuilder:
 
         if is_pydantic_schema_type(schema_type):
             placeholder: dict[str, Any] = {}
-            entry_key = f"p_{len(self._pydantic_entries)}"
+            entry_idx = len(self._pydantic_entries)
+            entry_key = f"p_{entry_idx}"
             self._pydantic_entries.append((entry_key, mode, schema_type, placeholder, {}))
+            self._pydantic_entry_indices[id(placeholder)] = entry_idx
             self._pydantic_dirty = True
             return placeholder
 

@@ -285,7 +285,7 @@ fn worker_reply_to_outcome(reply: WorkerReply) -> BrokerExecOutcome {
         },
         WorkerReply::Unit
         | WorkerReply::Bytes(_)
-        | WorkerReply::ArrowIpc { .. }
+        | WorkerReply::ArrowDelivery(_)
         | WorkerReply::PipelineOutcomes(_) => BrokerExecOutcome::Count {
             rowcount: 0,
             lastrowid: None,

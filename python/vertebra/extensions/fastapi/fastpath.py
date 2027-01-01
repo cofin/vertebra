@@ -300,22 +300,16 @@ class DirectRouteDispatcher(AsgiDirectRouteBase[RouterTable, CompiledRoute]):
         overrides: dict[Callable[..., Any], Callable[..., Any]] | None = getattr(
             self._app, "dependency_overrides", None
         )
-        try:
-            return await dispatch_handler_direct(
-                compiled,
-                scope=scope,
-                path_params=path_params,
-                body=resolved_body,
-                receive=receive,
-                send=send,
-                dependency_overrides=overrides,
-                sync_to_thread=self._sync_to_thread,
-            )
-        except Exception as exc:
-            http_exc_resp = _serialize_fastapi_http_exception(exc)
-            if http_exc_resp is not None:
-                return http_exc_resp
-            raise
+        return await dispatch_handler_direct(
+            compiled,
+            scope=scope,
+            path_params=path_params,
+            body=resolved_body,
+            receive=receive,
+            send=send,
+            dependency_overrides=overrides,
+            sync_to_thread=self._sync_to_thread,
+        )
 
     def _after_bind_app(self) -> None:
         self._app_router = getattr(self._app, "router", None) if self._app is not None else None
@@ -443,33 +437,22 @@ async def dispatch_handler_direct(
         result: Any = None
         if plan is not None and plan.nodes:
             try:
+                plan_kwargs: dict[str, Any] = {
+                    "request": request,
+                    "path_params": path_params,
+                    "query_params": query_map,
+                    "query_multi_params": query_multi_map,
+                    "raw_headers": raw_headers,
+                    "dependency_overrides": dependency_overrides,
+                    "sync_to_thread": sync_to_thread,
+                }
                 if plan_needs_exit_stack(plan, dependency_overrides):
                     async with contextlib.AsyncExitStack() as stack:
-                        dep_kwargs = await execute_dependant_plan(
-                            plan,
-                            request=request,
-                            path_params=path_params,
-                            query_params=query_map,
-                            query_multi_params=query_multi_map,
-                            raw_headers=raw_headers,
-                            dependency_overrides=dependency_overrides,
-                            exit_stack=stack,
-                            sync_to_thread=sync_to_thread,
-                        )
+                        dep_kwargs = await execute_dependant_plan(plan, exit_stack=stack, **plan_kwargs)
                         kwargs.update(dep_kwargs)
                         result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
                 else:
-                    dep_kwargs = await execute_dependant_plan(
-                        plan,
-                        request=request,
-                        path_params=path_params,
-                        query_params=query_map,
-                        query_multi_params=query_multi_map,
-                        raw_headers=raw_headers,
-                        dependency_overrides=dependency_overrides,
-                        exit_stack=None,
-                        sync_to_thread=sync_to_thread,
-                    )
+                    dep_kwargs = await execute_dependant_plan(plan, exit_stack=None, **plan_kwargs)
                     kwargs.update(dep_kwargs)
                     result = await _invoke_endpoint(compiled, kwargs, sync_to_thread=sync_to_thread)
             except RequestParamValidationError as exc:
@@ -736,10 +719,9 @@ async def _serialize_fastapi_result(
     if compiled.status_code in _EMPTY_BODY_STATUS_CODES or compiled.status_code < 200:
         return compiled.status_code, [], b""
 
-    pydantic_ser = get_pydantic_serializer(result)
     if compiled.response_serializer is not None:
         payload = compiled.response_serializer(result)
-    elif pydantic_ser is not None:
+    elif (pydantic_ser := get_pydantic_serializer(result)) is not None:
         payload = bytes(pydantic_ser.to_json(result))
     else:
         payload = bytes(encode_json_bytes(result))

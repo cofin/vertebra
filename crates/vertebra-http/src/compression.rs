@@ -262,6 +262,16 @@ fn weaken_strong_etag(headers: &mut HeaderMap) {
     }
 }
 
+#[inline]
+fn brotli_lgwin(body_len: usize) -> u32 {
+    if body_len <= (1 << 10) - 16 {
+        return 10;
+    }
+    let needed = body_len.saturating_add(16);
+    let bits = usize::BITS - needed.saturating_sub(1).leading_zeros();
+    bits.clamp(10, 22)
+}
+
 thread_local! {
     static ZSTD: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(None) };
     static DEFLATE: RefCell<Option<(u32, flate2::write::DeflateEncoder<Vec<u8>>)>> = const { RefCell::new(None) };
@@ -318,7 +328,15 @@ fn encode(
             Some(Bytes::from(out))
         }),
         ResponseCodec::Brotli => {
-            let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, brotli_quality, 22);
+            let lgwin = brotli_lgwin(body.len());
+            let initial_cap = body.len().min(256 * 1024);
+            let buf_size = body.len().clamp(256, 4096);
+            let mut writer = brotli::CompressorWriter::new(
+                Vec::with_capacity(initial_cap),
+                buf_size,
+                brotli_quality,
+                lgwin,
+            );
             writer.write_all(body).ok()?;
             Some(Bytes::from(writer.into_inner()))
         }
@@ -365,6 +383,9 @@ impl Default for CompressionOffloadConfig {
 
 impl CompressionOffloadConfig {
     pub fn is_path_excluded(&self, path: &str) -> bool {
+        if self.excluded_paths.is_empty() && self.exclude_patterns.is_empty() {
+            return false;
+        }
         let norm = vertebra_core::router::normalize_request_path(path);
         let p = norm.as_ref();
         if self.excluded_paths.iter().any(|excluded| {
@@ -458,6 +479,11 @@ impl CompressionOffloadConfig {
         compressed
     }
 
+    /// Pre-normalize configured exclusion lists once for repeated request checks.
+    pub fn compile(self) -> CompiledCompressionOffload {
+        CompiledCompressionOffload::new(self)
+    }
+
     /// Compress `body` if eligible, offloading payloads larger than 64 KiB to Tokio's
     /// bounded blocking pool.
     pub async fn compress_if_eligible_async(
@@ -494,6 +520,158 @@ impl CompressionOffloadConfig {
                 self.zstd_level,
                 self.gzip_compress_level,
                 self.brotli_quality,
+            ) {
+                Some(bytes) => bytes,
+                None => return body,
+            }
+        };
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static(negotiated.as_str()),
+        );
+        weaken_strong_etag(headers);
+        headers.remove(header::CONTENT_LENGTH);
+        compressed
+    }
+}
+
+/// Pre-normalized wrapper around [`CompressionOffloadConfig`] avoiding per-request
+/// path normalization and media-type splitting.
+#[derive(Debug, Clone)]
+pub struct CompiledCompressionOffload {
+    config: CompressionOffloadConfig,
+    excluded_paths: Vec<String>,
+    exclude_patterns: Vec<String>,
+    exclude_content_types: Vec<String>,
+}
+
+impl CompiledCompressionOffload {
+    pub fn new(config: CompressionOffloadConfig) -> Self {
+        let excluded_paths = config
+            .excluded_paths
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| vertebra_core::router::normalize_request_path(p).into_owned())
+            .collect();
+        let exclude_patterns = config
+            .exclude_patterns
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| vertebra_core::router::normalize_request_path(p).into_owned())
+            .collect();
+        let exclude_content_types = config
+            .exclude_content_types
+            .iter()
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|ct| !ct.is_empty())
+            .collect();
+        Self {
+            config,
+            excluded_paths,
+            exclude_patterns,
+            exclude_content_types,
+        }
+    }
+
+    #[inline]
+    pub fn is_path_excluded(&self, path: &str) -> bool {
+        if self.excluded_paths.is_empty() && self.exclude_patterns.is_empty() {
+            return false;
+        }
+        let norm = vertebra_core::router::normalize_request_path(path);
+        let p = norm.as_ref();
+        if self.excluded_paths.iter().any(|excluded| excluded == p) {
+            return true;
+        }
+        self.exclude_patterns.iter().any(|pat| {
+            p == pat
+                || pat == "/"
+                || (p.starts_with(pat.as_str()) && p.as_bytes().get(pat.len()) == Some(&b'/'))
+        })
+    }
+
+    #[inline]
+    pub fn is_content_type_excluded(&self, content_type: &str) -> bool {
+        if self.exclude_content_types.is_empty() {
+            return false;
+        }
+        let media = content_type.split(';').next().unwrap_or("").trim();
+        !media.is_empty()
+            && self
+                .exclude_content_types
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(media))
+    }
+
+    fn negotiate_target(
+        &self,
+        path: &str,
+        accept_encoding: Option<&str>,
+        headers: &mut HeaderMap,
+        body_len: usize,
+    ) -> Option<ResponseCodec> {
+        if body_len < self.config.minimum_size || self.is_path_excluded(path) {
+            return None;
+        }
+        if headers.contains_key(header::CONTENT_ENCODING) {
+            return None;
+        }
+        let ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())?;
+        if self.is_content_type_excluded(ct) || !is_compressible_content_type(ct) {
+            return None;
+        }
+        crate::cors::append_vary_token(headers, "Accept-Encoding");
+        let accept = accept_encoding?;
+        let target_codec = match self.config.backend {
+            CompressionBackend::Zstd => ResponseCodec::Zstd,
+            CompressionBackend::Gzip => ResponseCodec::Gzip,
+            CompressionBackend::Brotli => ResponseCodec::Brotli,
+        };
+        negotiate_accept_encoding(accept, &[target_codec])
+    }
+
+    pub async fn compress_if_eligible_async(
+        &self,
+        path: &str,
+        accept_encoding: Option<&str>,
+        headers: &mut HeaderMap,
+        body: Bytes,
+    ) -> Bytes {
+        let Some(negotiated) = self.negotiate_target(path, accept_encoding, headers, body.len())
+        else {
+            return body;
+        };
+        let compressed = if body.len() > CODEC_OFFLOAD_THRESHOLD_BYTES {
+            let Ok(_permit) = codec_blocking_semaphore().acquire().await else {
+                return body;
+            };
+            let zstd_level = self.config.zstd_level;
+            let gzip_level = self.config.gzip_compress_level;
+            let brotli_quality = self.config.brotli_quality;
+            let input = body.clone();
+            match tokio::task::spawn_blocking(move || {
+                encode(negotiated, &input, zstd_level, gzip_level, brotli_quality)
+            })
+            .await
+            {
+                Ok(Some(bytes)) => bytes,
+                _ => return body,
+            }
+        } else {
+            match encode(
+                negotiated,
+                &body,
+                self.config.zstd_level,
+                self.config.gzip_compress_level,
+                self.config.brotli_quality,
             ) {
                 Some(bytes) => bytes,
                 None => return body,

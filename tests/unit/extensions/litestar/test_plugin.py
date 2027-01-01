@@ -3,6 +3,7 @@
 import abc
 import asyncio
 import contextlib
+import inspect
 import os
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, 
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 import pytest
@@ -32,9 +33,6 @@ from litestar.response import Stream
 from litestar.static_files import create_static_files_router
 from litestar.stores.base import Store
 from litestar.testing import AsyncTestClient, TestClient
-from litestar_mcp import A2AConfig as LitestarA2AConfig
-from litestar_mcp import LitestarA2A, LitestarMCP
-from litestar_mcp import MCPConfig as LitestarMCPConfig
 
 from tests._support.resp_server import Resp3FakeServer
 from tests._support.resp_server import resp3_server as resp3_server
@@ -77,7 +75,23 @@ from vertebra.server.routing.compiled import get_attached_fastpath
 from vertebra.storage import AsyncObjectStore, LocalConfig, MemoryConfig, StreamingStorageResponse
 from vertebra.typing import ImproperConfigurationError, MissingDependencyError
 from vertebra.utils.concurrency import CancelScope, TaskGroup
+from vertebra.utils.module_loader import import_optional
 from vertebra.utils.serializers import decode_json, encode_msgpack_bytes
+
+if TYPE_CHECKING:
+    from litestar_mcp import A2AConfig as LitestarA2AConfig
+    from litestar_mcp import LitestarA2A, LitestarMCP
+    from litestar_mcp import MCPConfig as LitestarMCPConfig
+
+    _LITESTAR_MCP_MOD: Any
+else:
+    _LITESTAR_MCP_MOD = import_optional("litestar_mcp")
+    LitestarA2AConfig: Any = getattr(_LITESTAR_MCP_MOD, "A2AConfig", None)
+    LitestarA2A: Any = getattr(_LITESTAR_MCP_MOD, "LitestarA2A", object)
+    LitestarMCP: Any = getattr(_LITESTAR_MCP_MOD, "LitestarMCP", object)
+    LitestarMCPConfig: Any = getattr(_LITESTAR_MCP_MOD, "MCPConfig", None)
+
+_requires_litestar_mcp = pytest.mark.skipif(_LITESTAR_MCP_MOD is None, reason="litestar-mcp is not installed")
 
 
 class _LifecycleTrackerPlugin(CLIPlugin):
@@ -792,7 +806,10 @@ async def test_static_object_store_reader_and_routes() -> None:
         ObjectStoreFileSystemAdapter(storage, base_path="../public")
     with pytest.raises(FileNotFoundError):
         await adapter.info("missing")
-    routes = create_static_files_router(path="/assets", directories=["/"], file_system=adapter, resolve_symlinks=False)
+    static_router_kwargs: dict[str, Any] = {"path": "/assets", "directories": ["/"], "file_system": adapter}
+    if "resolve_symlinks" in inspect.signature(create_static_files_router).parameters:
+        static_router_kwargs["resolve_symlinks"] = False
+    routes = create_static_files_router(**static_router_kwargs)
     async with AsyncTestClient(Litestar(route_handlers=[routes])) as client:
         response = await client.get("/assets/app.js")
         assert response.status_code == 200
@@ -967,10 +984,17 @@ async def test_swap_memory_channels_before_lifespan_regardless_of_plugin_order()
     assert isinstance(channels_plugin._backend, ChannelsBackend)
 
     async with AsyncTestClient(app=app) as client:
-        with await client.websocket_connect("/events") as ws:
-            resp = await client.post("/publish")
-            assert resp.status_code == 201
-            assert ws.receive_json() == {"event": "order_created"}
+        ws_ctx: Any = await client.websocket_connect("/events")
+        if hasattr(ws_ctx, "__aenter__"):
+            async with ws_ctx as ws:
+                resp = await client.post("/publish")
+                assert resp.status_code == 201
+                assert await ws.receive_json() == {"event": "order_created"}
+        else:
+            with ws_ctx as ws:
+                resp = await client.post("/publish")
+                assert resp.status_code == 201
+                assert ws.receive_json() == {"event": "order_created"}
 
 
 @pytest.mark.parametrize(
@@ -1134,6 +1158,8 @@ async def test_response_cache_preserves_shared_tier_within_namespaces(tier: str)
 @pytest.mark.parametrize("mcp_mode", ["disabled", "real_litestar_mcp", "duck_typed_writable", "duck_typed_readonly"])
 async def test_litestar_agent_extension_forwards_hooks_options_and_shutdown(mcp_mode: str) -> None:
     """on_litestar_app_init registers shutdown hooks without MCP, populates state, and duck-types litestar-mcp."""
+    if mcp_mode != "disabled" and _LITESTAR_MCP_MOD is None:
+        pytest.skip("litestar-mcp is not installed")
     events: list[str] = []
 
     class TrackingHook(BaseRuntimeHook):
@@ -1273,6 +1299,7 @@ async def test_litestar_agent_extension_forwards_hooks_options_and_shutdown(mcp_
         confirm_cache.close()
 
 
+@_requires_litestar_mcp
 @pytest.mark.parametrize("use_custom_policy", [False, True], ids=["default-fail-closed", "custom-allow-prefixes"])
 def test_litestar_extension_forwards_a2a_file_uri_policy(use_custom_policy: bool) -> None:
     """on_litestar_app_init records a2a_file_uri_policy in app state and forwards it to duck-typed LitestarA2A."""
@@ -1359,6 +1386,7 @@ def test_litestar_extension_forwards_a2a_file_uri_policy(use_custom_policy: bool
     assert host_readonly.file_uri_policy is None
 
 
+@_requires_litestar_mcp
 @pytest.mark.parametrize("case", ["v1-prefix", "dynamic-handler"])
 def test_agent_plugin_rejects_litestar_a2a_v03_collisions(case: str) -> None:
     """AgentPlugin rejects LitestarA2A /v1 HTTP+JSON prefixes and dynamic handler collisions."""
@@ -1442,6 +1470,8 @@ def test_a2a_missing_sdk_hints_pin_1_4_1(monkeypatch: pytest.MonkeyPatch, target
         with pytest.raises(MissingDependencyError) as exc_info:
             plugin._build_a2a_handler(service)
     else:
+        if _LITESTAR_MCP_MOD is None:
+            pytest.skip("litestar-mcp is not installed")
         monkeypatch.setitem(sys.modules, "litestar_mcp.a2a.plugin", None)
         card = ProtoAgentCard(
             name="host-agent",
@@ -1479,6 +1509,9 @@ def test_vertebra_plugin_binds_installed_litestar_bases() -> None:
     assert isinstance(plugin, VertebraPlugin)
     assert isinstance(plugin, InitPlugin)
     assert isinstance(plugin, CLIPlugin)
+    assert type(plugin) is VertebraPlugin
+    app = Litestar(plugins=[plugin])
+    assert app.plugins.get(VertebraPlugin) is plugin
 
 
 @pytest.mark.parametrize("mode", ["plain_v3", "cli_inherits_init", "missing_module"])

@@ -1,6 +1,7 @@
 """Unit tests for Oracle client lifecycle, Arrow/SHM, TNS/wallet, and 26ai vector/OSON codecs."""
 
 import asyncio
+import contextvars
 import gc
 import inspect
 import io
@@ -1484,3 +1485,70 @@ def test_oracledb_crate_ttc_pipeline_capability_probe() -> None:
     """Verify ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED and QueryCancelledError availability."""
     assert _oracle.ORACLESQL_NATIVE_TTC_PIPELINE_SUPPORTED is False
     assert issubclass(QueryCancelledError, OperationalError)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_contextvar_does_not_grow_across_drivers(mode: Literal["sync", "async"]) -> None:
+    """Creating, mutating, and closing many Oracle drivers keeps contextvars HAMT size constant."""
+    driver_cls: Any = SyncOracleDriver if mode == "sync" else AsyncOracleDriver
+    stub_cls: Any = StubSyncOracleClient if mode == "sync" else StubAsyncOracleClient
+
+    warmup = driver_cls(client=stub_cls())
+    assert warmup._current_request_state() is warmup._default_request_state
+    assert warmup._session_context == {}
+    assert driver_cls._request_state_var.get() is None
+    warmup._set_session_context_entry(("USERENV", "CLIENT_IDENTIFIER"), "warmup")
+    await settle(mode, warmup.close())
+    baseline_len = len(contextvars.copy_context())
+    assert driver_cls._request_state_var.get() is None
+
+    for idx in range(1000):
+        driver = driver_cls(client=stub_cls())
+        driver._set_session_context_entry(("USERENV", "CLIENT_IDENTIFIER"), f"t-{idx}")
+        driver._last_out_binds = {"out": idx}
+        await settle(mode, driver.close())
+
+    assert len(contextvars.copy_context()) == baseline_len
+    assert driver_cls._request_state_var.get() is None
+
+    unclosed = driver_cls(client=stub_cls())
+    unclosed._set_session_context_entry(("USERENV", "CLIENT_IDENTIFIER"), "gc-me")
+    del unclosed
+    gc.collect()
+    sweeper = driver_cls(client=stub_cls())
+    sweeper._set_session_context_entry(("USERENV", "CLIENT_IDENTIFIER"), "sweep")
+    assert len(driver_cls._request_state_var.get() or {}) == 1
+    await settle(mode, sweeper.close())
+    assert driver_cls._request_state_var.get() is None
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("force_shm", "expected_force_shm"),
+    [
+        (None, True),
+        (False, False),
+    ],
+)
+async def test_oracle_select_to_arrow_threshold_zero_uses_native_force_shm(
+    mode: Literal["sync", "async"],
+    force_shm: bool | None,
+    expected_force_shm: bool,
+) -> None:
+    """`select_to_arrow(..., threshold_rows=0)` takes the native `query_arrow` path with `force_shm=True` when unset."""
+    stub: Any = StubSyncOracleClient() if mode == "sync" else StubAsyncOracleClient()
+    stub.queued_arrow.append(([(1, "alpha")], ("ID", "NAME")))
+    driver_cls: Any = SyncOracleDriver if mode == "sync" else AsyncOracleDriver
+    driver = driver_cls(client=stub)
+    try:
+        with await settle(
+            mode,
+            driver.select_to_arrow("SELECT 1 AS ID, 'alpha' AS NAME FROM DUAL", threshold_rows=0, force_shm=force_shm),
+        ) as cur:
+            assert cur.used_shm is expected_force_shm
+            assert len(cur) == 1
+        arrow_calls = [payload for kind, payload in stub.calls if kind == "query_arrow"]
+        assert len(arrow_calls) == 1
+        assert arrow_calls[0]["force_shm"] is expected_force_shm
+    finally:
+        await settle(mode, driver.close())

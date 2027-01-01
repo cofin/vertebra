@@ -1,22 +1,19 @@
 //! Synchronous physical PostgreSQL session client (`vertebra.db.adapters.postgres._native.SyncPostgresClient`).
 
 use std::collections::HashMap;
-use std::mem::MaybeUninit;
-use std::os::raw::c_char;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyString, PyTuple};
 use vertebra_db::LeaseGuard;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
 use vertebra_db::arrow_shm::{SHM_ARROW_MAGIC, ShmArrowFrameHeader};
 use vertebra_db::py_async::block_on_db;
-use vertebra_db::py_bytes::copy_bytes_like_limited;
+use vertebra_db::py_bytes::{BufferCopyError, copy_contiguous_buffer_limited};
 
 use crate::arrow::{
     DEFAULT_ARROW_BATCH_ROWS, DEFAULT_MAX_ARROW_RESULT_BYTES, MAX_ARROW_COPY_CALL_BYTES,
@@ -290,18 +287,6 @@ pub(crate) fn extract_iam_auth_options(
     extract_string_map(Some(obj), "iam_auth_options")
 }
 
-struct PyRawBufferGuard {
-    view: ffi::Py_buffer,
-}
-
-impl Drop for PyRawBufferGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.view` was initialized by a successful `PyObject_GetBuffer` call and is
-        // dropped strictly on the calling thread while attached to `Python<'_>`.
-        unsafe { ffi::PyBuffer_Release(&raw mut self.view) };
-    }
-}
-
 /// Validate and copy a contiguous Python `Buffer` (`<= 16 MiB`) into owned Rust bytes while
 /// attached on the caller thread, checking length before allocating and protecting writable
 /// buffer exports under free-threaded Python (`Py_GIL_DISABLED`).
@@ -310,106 +295,22 @@ pub(crate) fn extract_ipc_buffer_bytes(
     obj: &Bound<'_, PyAny>,
     field_name: &str,
 ) -> PyResult<Vec<u8>> {
-    match copy_bytes_like_limited(obj, MAX_ARROW_COPY_CALL_BYTES) {
-        Ok(Some(bytes)) => return Ok(bytes),
-        Ok(None) => {}
-        Err(err) => {
-            let detail = err
-                .value(py)
-                .str()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| err.to_string());
-            let msg = if let Some(len) = detail
-                .strip_prefix("byte payload length ")
-                .and_then(|rest| rest.split(' ').next())
-            {
-                format!(
-                    "{field_name} byte length {len} exceeds maximum Arrow COPY call limit ({MAX_ARROW_COPY_CALL_BYTES} bytes)"
-                )
-            } else {
-                format!("{field_name}: {detail}")
-            };
-            return Err(postgres_error_to_py(py, PostgresError::Data(msg)));
-        }
-    }
-
-    let mut raw_view = MaybeUninit::<ffi::Py_buffer>::zeroed();
-    // SAFETY: `obj.as_ptr()` is a live borrowed PyObject while attached to `py`, and
-    // `PyBUF_CONTIG_RO` requests a C-contiguous byte export without mutating data.
-    let rc = unsafe {
-        ffi::PyObject_GetBuffer(obj.as_ptr(), raw_view.as_mut_ptr(), ffi::PyBUF_CONTIG_RO)
-    };
-    if rc != 0 {
-        return Err(PyErr::fetch(py));
-    }
-    // SAFETY: `PyObject_GetBuffer` returned 0, fully initializing `raw_view`.
-    let guard = PyRawBufferGuard {
-        view: unsafe { raw_view.assume_init() },
-    };
-    // SAFETY: `guard.view` is an initialized `Py_buffer` checked before reading `guard.view.buf`.
-    if unsafe { ffi::PyBuffer_IsContiguous(&raw const guard.view, b'C' as c_char) } == 0 {
-        return Err(PyBufferError::new_err(format!(
-            "{field_name} must be a C-contiguous buffer"
-        )));
-    }
-    let len = usize::try_from(guard.view.len).map_err(|_| {
-        postgres_error_to_py(
-            py,
-            PostgresError::Data(format!(
-                "{field_name} exported negative buffer length {}",
-                guard.view.len
-            )),
-        )
-    })?;
-    if len > MAX_ARROW_COPY_CALL_BYTES {
-        return Err(postgres_error_to_py(
+    match copy_contiguous_buffer_limited(obj, MAX_ARROW_COPY_CALL_BYTES) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(PyTypeError::new_err(format!(
+            "{field_name} must be a C-contiguous bytes-like object"
+        ))),
+        Err(BufferCopyError::TooLarge(len)) => Err(postgres_error_to_py(
             py,
             PostgresError::Data(format!(
                 "{field_name} byte length {len} exceeds maximum Arrow COPY call limit ({MAX_ARROW_COPY_CALL_BYTES} bytes)"
             )),
-        ));
+        )),
+        Err(BufferCopyError::NotContiguous) => Err(PyBufferError::new_err(format!(
+            "{field_name} must be a C-contiguous buffer"
+        ))),
+        Err(BufferCopyError::Py(err)) => Err(err),
     }
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if guard.view.buf.is_null() {
-        return Err(postgres_error_to_py(
-            py,
-            PostgresError::Data(format!(
-                "{field_name} exported null buffer pointer for length {len}"
-            )),
-        ));
-    }
-    let owned = if guard.view.readonly != 0 {
-        // SAFETY: `PyBUF_CONTIG_RO`, `PyBuffer_IsContiguous('C')`, and `readonly != 0` guarantee
-        // an immutable C-contiguous `len`-byte region at non-null `guard.view.buf` pinned until
-        // `PyBuffer_Release` runs in `drop(guard)`.
-        unsafe { std::slice::from_raw_parts(guard.view.buf.cast::<u8>(), len) }.to_vec()
-    } else {
-        let cs_target: Borrowed<'_, '_, PyAny> = if !guard.view.obj.is_null() {
-            // SAFETY: A non-null `guard.view.obj` holds a strong exporter reference owned by
-            // `guard.view` until `PyBuffer_Release` runs in `drop(guard)` below.
-            unsafe { Borrowed::from_ptr(py, guard.view.obj) }
-        } else {
-            obj.as_borrowed()
-        };
-        let base = guard.view.buf.cast::<AtomicU8>().cast_const();
-        pyo3::sync::critical_section::with_critical_section(&cs_target, || {
-            let mut out = Vec::with_capacity(len);
-            for idx in 0..len {
-                // SAFETY: `guard` pins a valid C-contiguous `len`-byte buffer at non-null `base`
-                // (`AtomicU8` has identical size and 1-byte alignment to `u8`). Copying via
-                // relaxed atomic byte loads inside `cs_target`'s per-object critical section never
-                // forms `&[u8]` over writable memory, avoiding Rust aliasing/data-race UB even if
-                // external code mutates unlocked backing bytes under `Py_GIL_DISABLED`.
-                let byte = unsafe { &*base.add(idx) }.load(Ordering::Relaxed);
-                out.push(byte);
-            }
-            out
-        })
-    };
-    drop(guard);
-    Ok(owned)
 }
 
 /// Extracted Arrow input accepted by PostgreSQL binary `COPY` entry points.

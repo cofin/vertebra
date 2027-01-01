@@ -7,6 +7,54 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+/// 64-bit FNV-1a offset basis.
+pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 64-bit FNV-1a prime.
+pub const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Extend a running 64-bit FNV-1a digest with `bytes`.
+#[inline]
+pub const fn fnv1a_64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+/// Compute the 64-bit FNV-1a digest of `bytes`.
+#[inline]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_extend(FNV_OFFSET_BASIS, bytes)
+}
+
+/// Read a little-endian `u16` starting at `offset`, returning `None` if out of bounds.
+#[inline]
+pub fn read_u16_le(data: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let bytes: [u8; 2] = data.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+/// Read a little-endian `u32` starting at `offset`, returning `None` if out of bounds.
+#[inline]
+pub fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Read a little-endian `u64` starting at `offset`, returning `None` if out of bounds.
+#[inline]
+pub fn read_u64_le(data: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let bytes: [u8; 8] = data.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
 /// Decode a single ASCII hexadecimal nibble (`0-9`, `a-f`, `A-F`).
 #[inline]
 pub const fn decode_hex_nibble(b: u8) -> Option<u8> {

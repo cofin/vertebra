@@ -7,7 +7,6 @@ import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import (
     hydrate_one_vectorcall,
@@ -26,6 +25,7 @@ from vertebra.utils.serializers.pydantic import (
     get_pydantic_type_adapter,
     is_pydantic_schema_type,
 )
+from vertebra.utils.type_guards import is_msgspec_struct_type
 from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
@@ -344,7 +344,7 @@ class TypeCodecRegistry:
         json_dec: Callable[[Any], Any]
         mp_dec: Callable[[Any], Any]
 
-        if is_struct_type(target_type):
+        if is_msgspec_struct_type(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
             mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
             return TypeCodecPlan(
@@ -565,14 +565,25 @@ def _encode_zero_copy_msgpack(value: Any) -> bytes:
     return get_thread_msgpack_encoder(enc_hook=_default_zero_copy_msgpack_enc_hook).encode(value)
 
 
-def _fallback_table_enc_hook(val: Any) -> Any:
-    """Fallback encoder hook for Arrow tables and Polars DataFrames."""
+_NO_TABLE_ROWS: Final[object] = object()
+
+
+def _extract_table_rows(val: Any) -> Any:
+    """Extract row dicts from Arrow tables or Polars DataFrames, returning ``_NO_TABLE_ROWS`` otherwise."""
     to_pylist = getattr(val, "to_pylist", None)
     if callable(to_pylist):
         return to_pylist()
     to_dicts = getattr(val, "to_dicts", None)
     if callable(to_dicts):
         return to_dicts()
+    return _NO_TABLE_ROWS
+
+
+def _fallback_table_enc_hook(val: Any) -> Any:
+    """Fallback encoder hook for Arrow tables and Polars DataFrames."""
+    rows = _extract_table_rows(val)
+    if rows is not _NO_TABLE_ROWS:
+        return rows
     msg = f"Object of type {type(val).__name__} is not serializable"
     raise TypeError(msg)
 
@@ -586,7 +597,7 @@ def _default_zero_copy_json_enc_hook(val: Any) -> Any:
         and (pydantic_ser := get_pydantic_serializer(val)) is not None
     ):
         return msgspec.Raw(pydantic_ser.to_json(val))
-    if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
+    if hasattr(val_type, "__get_pydantic_core_schema__") and PYDANTIC_INSTALLED:
         return msgspec.Raw(get_pydantic_type_adapter(val_type).dump_json(val))
     if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
         return {a.name: getattr(val, a.name) for a in attrs_fields}
@@ -602,14 +613,11 @@ def _default_zero_copy_msgpack_enc_hook(val: Any) -> Any:
         and (pydantic_ser := get_pydantic_serializer(val)) is not None
     ):
         return pydantic_ser.to_python(val, mode="json")
-    if PYDANTIC_INSTALLED and hasattr(val_type, "__get_pydantic_core_schema__"):
+    if hasattr(val_type, "__get_pydantic_core_schema__") and PYDANTIC_INSTALLED:
         return get_pydantic_type_adapter(val_type).dump_python(val, mode="json")
     if (attrs_fields := getattr(val_type, "__attrs_attrs__", None)) is not None:
         return {a.name: getattr(val, a.name) for a in attrs_fields}
-    to_pylist = getattr(val, "to_pylist", None)
-    if callable(to_pylist):
-        return to_pylist()
-    to_dicts = getattr(val, "to_dicts", None)
-    if callable(to_dicts):
-        return to_dicts()
+    rows = _extract_table_rows(val)
+    if rows is not _NO_TABLE_ROWS:
+        return rows
     return normalize_msgpack_enc_value(val)

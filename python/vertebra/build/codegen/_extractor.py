@@ -25,7 +25,6 @@ from collections.abc import Set as AbstractSet
 from typing import Any, get_args, get_origin
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.build.codegen._ir import (
     AnnotatedType,
@@ -45,6 +44,7 @@ from vertebra.build.codegen._ir import (
 from vertebra.di import Dependency
 from vertebra.framework.params import BodyKwarg, ParameterKwarg
 from vertebra.typing import UNSET, Empty
+from vertebra.utils.type_guards import expand_type_alias, is_msgspec_struct_type
 
 __all__ = ("TypeExtractor",)
 
@@ -188,6 +188,12 @@ class TypeExtractor:
 
     def from_hint(self, annotation: Any) -> TypeNode:
         """Convert a single Python type annotation into a TypeNode."""
+        seen_aliases: set[int] = set()
+        for _ in range(16):
+            expanded = expand_type_alias(annotation, seen_aliases)
+            if expanded is annotation:
+                break
+            annotation = expanded
         if annotation is None or annotation is type(None):
             return PrimitiveType("null")
         if annotation is int:
@@ -447,4 +453,4 @@ class TypeExtractor:
             self._building.remove(model)
 
     def _is_msgspec_struct(self, annotation: type[Any]) -> bool:
-        return is_struct_type(annotation)
+        return is_msgspec_struct_type(annotation)

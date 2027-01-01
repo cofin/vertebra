@@ -30,7 +30,7 @@ from vertebra.framework.security.principal import (
 from vertebra.framework.security.surface import decode_request_raw_path, forwarded_hop, matches_excluded_path
 from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import run_sync
-from vertebra.utils.type_guards import is_coroutine_callable
+from vertebra.utils.type_guards import is_async_callable as is_async_callable
 
 if TYPE_CHECKING:
     from vertebra.di import DependencyKey, Provider
@@ -738,10 +738,6 @@ async def _verify_jwt_async(
         )
         return InvalidCredentials(detail=detail)
     return NoCredentials()
-
-
-def is_async_callable(obj: Any) -> bool:
-    return obj is not None and is_coroutine_callable(obj)
 
 
 def _principal_from_iap_identity(identity: Any) -> Principal[Any]:

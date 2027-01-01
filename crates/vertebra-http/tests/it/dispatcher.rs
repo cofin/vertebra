@@ -163,6 +163,20 @@ async fn test_shm_slab_full_returns_503_instead_of_dropping_request() {
 }
 
 #[tokio::test]
+async fn test_shm_small_max_inflight_allocates_at_least_one_slot_per_shard() {
+    let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
+    let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 1, DEFAULT_STREAM_QUEUE_DEPTH);
+    let (mut batch, mut receivers) = make_batch(1);
+    dispatcher.dispatch_requests(&mut batch.requests);
+    let view = pair
+        .request_ring
+        .try_recv_view()
+        .expect("request should be queued when max_inflight=1");
+    assert!(!view.as_slice().is_empty());
+    assert!(receivers[0].try_recv().is_err());
+}
+
+#[tokio::test]
 async fn test_shm_complete_many_unblocks_multiple_waiters() {
     let pair = Arc::new(RingPair::create(RingPairConfig::default()).expect("create ring pair"));
     let dispatcher = Dispatcher::new_shm(vec![Arc::clone(&pair)], 16, DEFAULT_STREAM_QUEUE_DEPTH);

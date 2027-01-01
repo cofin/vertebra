@@ -1336,7 +1336,7 @@ async def test_t08_google_hop_bounds_safety_settings_memo_and_tool_ids() -> None
     provider = GoogleGenAIProvider(
         "gemini-2.5-pro",
         api_key="test-key",
-        client=gc_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", gc_client),
         safety_settings=safety_input,
         max_frame_bytes=4096,
         max_buffered_bytes=8192,
@@ -1408,7 +1408,7 @@ async def test_t08_google_hop_bounds_safety_settings_memo_and_tool_ids() -> None
         "gemini-2.5-pro",
         api_key="test-key",
         api_mode="interactions",
-        client=deferred_client,  # type: ignore[arg-type]
+        client=cast("AsyncHttpClient", deferred_client),
         deferred_poll_initial_s=0.001,
         deferred_poll_max_s=0.002,
         max_hops=2,

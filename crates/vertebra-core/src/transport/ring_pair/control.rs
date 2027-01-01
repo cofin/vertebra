@@ -55,8 +55,8 @@ impl ClosedStreamRing {
     #[inline]
     fn counter(&self, at: usize) -> &AtomicU64 {
         // SAFETY: `new` verified the region covers `offset + CLOSED_STREAM_RING_BYTES`;
-        // `offset` and `at` are multiples of 64, so the pointer is aligned for `AtomicU64`,
-        // and the mapping outlives `self` through the held `Arc<ShmRegion>`.
+        // `offset` is a multiple of 64 and `at` is a multiple of 8, so the pointer is aligned
+        // for `AtomicU64`, and the mapping outlives `self` through the held `Arc<ShmRegion>`.
         unsafe { &*(self.region.as_ptr().add(self.offset + at) as *const AtomicU64) }
     }
 
@@ -94,10 +94,12 @@ impl ClosedStreamRing {
         if head == tail {
             return;
         }
-        let mut index = head;
-        while index != tail {
-            into.push(self.slot(index).load(Ordering::Relaxed));
-            index = index.wrapping_add(1);
+        let count = tail
+            .wrapping_sub(head)
+            .min(CLOSED_STREAM_RING_CAPACITY as u64);
+        into.reserve(count as usize);
+        for offset in 0..count {
+            into.push(self.slot(head.wrapping_add(offset)).load(Ordering::Relaxed));
         }
         self.counter(0).store(tail, Ordering::Release);
     }
@@ -225,14 +227,16 @@ impl StreamCreditRing {
         if head == tail {
             return;
         }
-        let mut index = head;
-        while index != tail {
-            let (id_slot, credit_slot) = self.slot(index);
+        let count = tail
+            .wrapping_sub(head)
+            .min(STREAM_CREDIT_RING_CAPACITY as u64);
+        into.reserve(count as usize);
+        for offset in 0..count {
+            let (id_slot, credit_slot) = self.slot(head.wrapping_add(offset));
             into.push((
                 id_slot.load(Ordering::Relaxed),
                 credit_slot.load(Ordering::Relaxed),
             ));
-            index = index.wrapping_add(1);
         }
         self.counter64(0).store(tail, Ordering::Release);
     }
@@ -282,5 +286,45 @@ impl StreamCreditRing {
         self.counter64(STREAM_CREDIT_TAIL_OFFSET)
             .store(0, Ordering::Release);
         self.set_sleeping(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_ring_drains_clamp_corrupt_cursor_deltas() {
+        let req_layout_size = 4096;
+        let region_len = stream_credit_offset(req_layout_size) + STREAM_CREDIT_RING_BYTES + 4096;
+        let region = Arc::new(ShmRegion::create(region_len).expect("create shm region"));
+
+        let closed = ClosedStreamRing::new(Arc::clone(&region), req_layout_size).expect("closed");
+        closed
+            .counter(CLOSED_STREAM_TAIL_OFFSET)
+            .store(CLOSED_STREAM_RING_CAPACITY as u64 + 100, Ordering::Release);
+        let mut drained_closed = Vec::new();
+        closed.drain(&mut drained_closed);
+        assert_eq!(drained_closed.len(), CLOSED_STREAM_RING_CAPACITY);
+        assert!(closed.is_empty());
+
+        // Wrapped u64::MAX delta clamps rather than looping or allocating unbounded memory.
+        closed.counter(0).store(10, Ordering::Release);
+        closed
+            .counter(CLOSED_STREAM_TAIL_OFFSET)
+            .store(9, Ordering::Release);
+        drained_closed.clear();
+        closed.drain(&mut drained_closed);
+        assert_eq!(drained_closed.len(), CLOSED_STREAM_RING_CAPACITY);
+        assert!(closed.is_empty());
+
+        let credit = StreamCreditRing::new(region, req_layout_size).expect("credit");
+        credit
+            .counter64(STREAM_CREDIT_TAIL_OFFSET)
+            .store(STREAM_CREDIT_RING_CAPACITY as u64 + 100, Ordering::Release);
+        let mut drained_credit = Vec::new();
+        credit.drain(&mut drained_credit);
+        assert_eq!(drained_credit.len(), STREAM_CREDIT_RING_CAPACITY);
+        assert!(credit.is_empty());
     }
 }

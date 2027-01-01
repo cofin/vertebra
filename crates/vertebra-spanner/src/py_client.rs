@@ -5,16 +5,14 @@ use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
-use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::arrow_ffi::{ArrowFfiInput, ArrowInputPayload, try_extract_arrow_payload};
 use vertebra_db::gcp::extract_token_cache_handle;
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, block_on_db, raw_status, spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_bytes::copy_contiguous_buffer;
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, check_mp_len,
     encode_wire_result, extract_raw_json_value, stream_json_to_msgpack, write_json_cell,
@@ -26,7 +24,7 @@ use crate::SPANNER_COMPLETION_DRAINER_ATTR;
 use crate::arrow_ipc::decode_arrow_ipc_to_ffi_input;
 use crate::client::{
     SpannerBeginTransactionOptions, SpannerClient as NativeSpannerClient, SpannerClientConfig,
-    SpannerReadWriteTx, parse_tls_profile,
+    SpannerError, SpannerReadWriteTx, parse_tls_profile,
 };
 use crate::codec::{
     SpannerBatchWriteResult, SpannerCommitResult, SpannerDialect, SpannerQueryResult,
@@ -41,29 +39,30 @@ use crate::errors::spanner_error_to_py;
 fn extract_spanner_arrow_input(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
-) -> PyResult<ArrowFfiInput> {
-    if let Some(ffi) = try_extract_arrow_ffi(py, source)? {
-        return Ok(ffi);
-    }
-    if let Ok(backed) = source.extract::<PyBackedBytes>() {
-        return decode_arrow_ipc_to_ffi_input(&backed).map_err(|e| spanner_error_to_py(py, e));
-    }
-    let bytes = match copy_contiguous_buffer(source) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return Err(PyTypeError::new_err(format!(
-                "a bytes-like object is required, not '{}'",
-                source.get_type().name()?
-            )));
-        }
-        Err(err) if err.is_instance_of::<PyValueError>(py) => {
-            return Err(PyValueError::new_err(
+) -> PyResult<ArrowInputPayload> {
+    match try_extract_arrow_payload(py, source, false) {
+        Ok(Some(payload)) => Ok(payload),
+        Ok(None) => Err(PyTypeError::new_err(format!(
+            "a bytes-like object is required, not '{}'",
+            source.get_type().name()?
+        ))),
+        Err(err)
+            if err.is_instance_of::<PyValueError>(py)
+                && err.value(py).to_string() == "buffer must be C-contiguous" =>
+        {
+            Err(PyValueError::new_err(
                 "Arrow IPC buffer must be C-contiguous",
-            ));
+            ))
         }
-        Err(err) => return Err(err),
-    };
-    decode_arrow_ipc_to_ffi_input(&bytes).map_err(|e| spanner_error_to_py(py, e))
+        Err(err) => Err(err),
+    }
+}
+
+fn decode_spanner_arrow_payload(payload: ArrowInputPayload) -> Result<ArrowFfiInput, SpannerError> {
+    match payload {
+        ArrowInputPayload::Ffi(input) => Ok(input),
+        ArrowInputPayload::Ipc(bytes) => decode_arrow_ipc_to_ffi_input(&bytes),
+    }
 }
 
 fn parse_staleness(mode: &str, ms_or_micros: i64) -> SpannerStaleness {
@@ -899,8 +898,9 @@ impl_spanner_client_pymethods!(
             self.inner
                 .ensure_open()
                 .map_err(|e| spanner_error_to_py(py, e))?;
-            let input = extract_spanner_arrow_input(py, source)?;
+            let payload = extract_spanner_arrow_input(py, source)?;
             py.detach(|| {
+                let input = decode_spanner_arrow_payload(payload)?;
                 block_on_db(self.inner.load_from_arrow(
                     table,
                     input,
@@ -1251,12 +1251,13 @@ impl_spanner_client_pymethods!(
             self.inner
                 .ensure_open()
                 .map_err(|e| spanner_error_to_py(py, e))?;
-            let input = extract_spanner_arrow_input(py, source)?;
+            let payload = extract_spanner_arrow_input(py, source)?;
             let client = Arc::clone(&self.inner);
             let mutation_mode = mutation_mode.to_string();
             spawn_rust_db_task_with_attr(
                 py,
                 async move {
+                    let input = decode_spanner_arrow_payload(payload)?;
                     client
                         .load_from_arrow(
                             &table,

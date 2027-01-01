@@ -1,18 +1,17 @@
 """Zero-copy C-API ORM-to-Struct projection bridge for Django Models and QuerySets."""
 
 import dataclasses
-import threading
 from collections.abc import Iterable, Mapping, Sequence
 from types import GenericAlias
 from typing import Any, Final, cast
-
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import hydrate_one_vectorcall, hydrate_rows_vectorcall, orm_to_struct_vectorcall
 from vertebra.typing import LazyLoadError
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import get_pydantic_type_adapter
-from vertebra.utils.type_guards import is_pydantic_model
+from vertebra.utils.serializers.pydantic import get_pydantic_validator
+from vertebra.utils.type_guards import is_dataclass, is_msgspec_struct_type, is_pydantic_model
+from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 __all__ = (
     "ORMBridge",
@@ -22,10 +21,11 @@ __all__ = (
 )
 
 _LAZY_PLAN_CACHE_MAX_SIZE: Final[int] = 1024
-_LAZY_PLAN_LOCK: Final[threading.Lock] = threading.Lock()
 type _RelationCheck = tuple[str, str, str | None]
 type _DjangoLazyPlan = tuple[tuple[str, ...], tuple[_RelationCheck, ...], tuple[str, ...]]
-_LAZY_PLAN_CACHE: dict[tuple[type[Any], tuple[str, ...]], _DjangoLazyPlan] = {}
+_LAZY_PLAN_CACHE: Final[CopyOnWriteBoundedCache[tuple[type[Any], tuple[str, ...]], _DjangoLazyPlan]] = (
+    CopyOnWriteBoundedCache(_LAZY_PLAN_CACHE_MAX_SIZE)
+)
 
 
 def model_to_struct[T](
@@ -42,20 +42,19 @@ def model_to_struct[T](
     if isinstance(instance, Mapping):
         if vectorcall_ok:
             return hydrate_one_vectorcall(struct_type, instance, field_names)
-        validator = getattr(target_cls, "__pydantic_validator__", None)
+        validator = get_pydantic_validator(target_cls)
         if validator is not None:
-            is_dc = dataclasses.is_dataclass(target_cls)
+            is_dc = is_dataclass(target_cls)
             if fields is None and not is_dc:
                 payload = instance if type(instance) is dict else dict(instance)
                 return cast("T", validator.validate_python(payload))
-            if fields is not None or is_dc:
-                projected = (
-                    instance
-                    if (type(instance) is dict and fields is None)
-                    else {name: instance[name] for name in field_names if name in instance}
-                )
-                return cast("T", validator.validate_python(projected))
-        if is_struct_type(target_cls):
+            projected = (
+                instance
+                if (type(instance) is dict and fields is None)
+                else {name: instance[name] for name in field_names if name in instance}
+            )
+            return cast("T", validator.validate_python(projected))
+        if is_msgspec_struct_type(target_cls):
             if fields is not None:
                 return to_schema(
                     {name: instance[name] for name in field_names if name in instance},
@@ -74,12 +73,12 @@ def model_to_struct[T](
 
     if no_lazy_load:
         _check_django_lazy_loads(instance, field_names, check_deferred=True)
-    validator = getattr(target_cls, "__pydantic_validator__", None)
+    validator = get_pydantic_validator(target_cls)
     if validator is not None:
-        if fields is None and is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
+        if fields is None and is_pydantic_model(target_cls) and not is_dataclass(target_cls):
             return cast("T", validator.validate_python(instance, from_attributes=True))
         return cast("T", validator.validate_python({name: getattr(instance, name) for name in field_names}))
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if fields is not None:
             return to_schema({name: getattr(instance, name) for name in field_names}, schema_type=struct_type)
         source_obj: object = instance
@@ -108,15 +107,15 @@ def models_to_structs[T](
         for item in items:
             _check_django_lazy_loads(item, field_names, check_deferred=True)
     target_cls: Any = struct_type
-    if hasattr(target_cls, "__pydantic_validator__"):
+    if get_pydantic_validator(target_cls) is not None:
         adapter = get_pydantic_type_adapter(GenericAlias(list, (struct_type,)))
-        if fields is None and is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
+        if fields is None and is_pydantic_model(target_cls) and not is_dataclass(target_cls):
             return cast("list[T]", adapter.validate_python(items, from_attributes=True))
         return cast(
             "list[T]",
             adapter.validate_python([{name: getattr(inst, name) for name in field_names} for inst in items]),
         )
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if fields is not None:
             return cast(
                 "list[T]",
@@ -145,14 +144,14 @@ def rows_to_structs[T](
             return hydrate_rows_vectorcall(struct_type, rows, field_names)
         return hydrate_rows_vectorcall(struct_type, [tuple(r) for r in rows], field_names)
     target_cls: Any = struct_type
-    if is_pydantic_model(target_cls) or hasattr(target_cls, "__pydantic_validator__"):
+    if is_pydantic_model(target_cls) or get_pydantic_validator(target_cls) is not None:
         adapter = get_pydantic_type_adapter(GenericAlias(list, (struct_type,)))
         if isinstance(first, Mapping):
             mapping_rows = cast("Sequence[Mapping[str, Any]]", rows)
             if columns is not None:
                 projected = [{col: r[col] for col in field_names if col in r} for r in mapping_rows]
                 return cast("list[T]", adapter.validate_python(projected))
-            if is_pydantic_model(target_cls) and not dataclasses.is_dataclass(target_cls):
+            if is_pydantic_model(target_cls) and not is_dataclass(target_cls):
                 return cast("list[T]", adapter.validate_python(mapping_rows, from_attributes=True))
             dict_rows: Sequence[Any] = (
                 mapping_rows if all(type(r) is dict for r in mapping_rows) else [dict(r) for r in mapping_rows]
@@ -163,7 +162,7 @@ def rows_to_structs[T](
             "list[T]",
             adapter.validate_python([dict(zip(field_names, row, strict=False)) for row in seq_rows]),
         )
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if isinstance(first, Mapping):
             mapping_rows = cast("Sequence[Mapping[str, Any]]", rows)
             if columns is not None:
@@ -228,24 +227,15 @@ def struct_fields(struct_type: type[Any]) -> tuple[str, ...]:
         return tuple(struct_type.__struct_fields__)
     if hasattr(struct_type, "model_fields"):
         return tuple(struct_type.model_fields.keys())
-    if dataclasses.is_dataclass(struct_type):
+    if is_dataclass(struct_type):
         return tuple(f.name for f in dataclasses.fields(struct_type) if f.init)
     if hasattr(struct_type, "__attrs_attrs__"):
         return tuple(a.name for a in struct_type.__attrs_attrs__ if a.init)
     return ()
 
 
-def _django_lazy_plan(model_cls: type[Any], field_names: tuple[str, ...]) -> _DjangoLazyPlan:
-    """Return a cached Django model lazy-load inspection plan for ``(model_cls, field_names)``."""
-    global _LAZY_PLAN_CACHE
-    cache_key = (model_cls, field_names)
-    try:
-        cached = _LAZY_PLAN_CACHE.get(cache_key)
-    except TypeError:
-        cached = None
-    if cached is not None:
-        return cached
-
+def _build_django_lazy_plan(model_cls: type[Any], field_names: tuple[str, ...]) -> _DjangoLazyPlan:
+    """Compute deferred, cached-relation, and prefetched-relation checks for a Django model."""
     meta = getattr(model_cls, "_meta", None)
     concrete_attnames: set[str] | tuple[()] = (
         {f.attname for f in meta.concrete_fields} if meta is not None and hasattr(meta, "concrete_fields") else ()
@@ -269,24 +259,19 @@ def _django_lazy_plan(model_cls: type[Any], field_names: tuple[str, ...]) -> _Dj
         ) or name in concrete_attnames:
             deferred_fields.append(name)
 
-    plan: _DjangoLazyPlan = (
+    return (
         tuple(deferred_fields),
         tuple(cached_relations),
         tuple(prefetched_relations),
     )
-    try:
-        with _LAZY_PLAN_LOCK:
-            existing = _LAZY_PLAN_CACHE.get(cache_key)
-            if existing is not None:
-                return existing
-            updated = dict(_LAZY_PLAN_CACHE)
-            while len(updated) >= _LAZY_PLAN_CACHE_MAX_SIZE:
-                updated.pop(next(iter(updated)), None)
-            updated[cache_key] = plan
-            _LAZY_PLAN_CACHE = updated
-    except TypeError:
-        pass
-    return plan
+
+
+def _django_lazy_plan(model_cls: type[Any], field_names: tuple[str, ...]) -> _DjangoLazyPlan:
+    """Return a cached Django model lazy-load inspection plan for ``(model_cls, field_names)``."""
+    return _LAZY_PLAN_CACHE.get_or_compute(
+        (model_cls, field_names),
+        lambda: _build_django_lazy_plan(model_cls, field_names),
+    )
 
 
 def _check_django_lazy_loads(
@@ -350,13 +335,10 @@ def _prepare_batch_vectorcall_lazy_check(
     if not no_lazy_load or getattr(items[0], "_state", None) is None:
         return no_lazy_load
     first_type = type(items[0])
-    if hasattr(first_type, "_meta"):
+    if hasattr(first_type, "_meta") and all(type(item) is first_type for item in items):
         _, cached_relations, prefetched_relations = _django_lazy_plan(first_type, field_names)
         if not cached_relations and not prefetched_relations:
             return True
-        for item in items:
-            _check_django_lazy_loads(item, field_names, check_deferred=True)
-        return False
     for item in items:
         _check_django_lazy_loads(item, field_names, check_deferred=True)
     return False

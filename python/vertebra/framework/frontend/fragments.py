@@ -9,7 +9,6 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 import msgspec
-from msgspec.inspect import is_struct
 
 from vertebra._vertebra import Response
 from vertebra.framework.frontend.assets import AssetManifest, escape_html_json
@@ -414,7 +413,7 @@ def _normalize_fragment_props(props: Mapping[str, Any] | msgspec.Struct | None) 
     """Convert mapping or ``msgspec.Struct`` props into a plain dictionary preserving ``rename=`` aliases."""
     if props is None:
         return {}
-    if is_struct(props):
+    if isinstance(props, msgspec.Struct):
         converted = msgspec.to_builtins(props)
         if not isinstance(converted, dict):
             msg = f"Fragment props struct must serialize to a mapping, got {type(converted).__name__}"

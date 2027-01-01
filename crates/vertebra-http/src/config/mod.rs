@@ -203,7 +203,7 @@ pub struct TlsConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:8000".parse().unwrap(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 8000)),
             reuse_port: false,
             worker_threads: num_cpus(),
             batch_size: 64,

@@ -1126,10 +1126,10 @@ pub fn splice_prefix_tokens(
 /// Compute 64-bit FNV-1a hash over ASCII-lowercased bytes in registers without allocation.
 #[inline]
 fn fnv1a_64_ascii_lowercase(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash = crate::util::FNV_OFFSET_BASIS;
     for &b in bytes {
-        hash ^= b.to_ascii_lowercase() as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(crate::util::FNV_PRIME);
     }
     if hash == 0 { 1 } else { hash }
 }
@@ -1137,11 +1137,7 @@ fn fnv1a_64_ascii_lowercase(bytes: &[u8]) -> u64 {
 /// Compute 64-bit FNV-1a hash for vector cache keys.
 #[inline]
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::util::fnv1a_64(bytes);
     if hash == 0 { 1 } else { hash }
 }
 

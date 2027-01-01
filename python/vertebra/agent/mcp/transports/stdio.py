@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import itertools
 import logging
-import os
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
@@ -25,6 +24,7 @@ from vertebra.agent.mcp.client.models import (
 )
 from vertebra.agent.mcp.models import MCP_SESSION_PROTOCOL_VERSION
 from vertebra.agent.mcp.transports.mixin import MAX_SERVER_REQUEST_TASKS, MCPTransportMethodsMixin, NotificationQueue
+from vertebra.agent.stdio import build_allowlisted_env, drain_bounded_stderr, terminate_subprocess
 from vertebra.utils.concurrency import (
     BrokenResourceError,
     ClosedResourceError,
@@ -43,19 +43,6 @@ __all__ = (
 )
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_ENV_ALLOWLIST: tuple[str, ...] = (
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "SYSTEMROOT",
-)
 
 type _RequestKey = tuple[type[str | int], str | int]
 
@@ -198,7 +185,6 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
         )
         self._callback_tasks: set[asyncio.Task[None]] = set()
         self._stderr_chunks: deque[bytes] = deque()
-        self._stderr_bytes = 0
         self._pending: dict[_RequestKey, asyncio.Future[dict[str, Any]]] = {}
         self._listen_queues: set[MemorySendStream[dict[str, Any]]] = set()
         self._initial_result: dict[str, Any] | None = None
@@ -236,12 +222,11 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
             raise MCPClientError("MCP stdio transport is closed")
         if self._proc is not None:
             return
-        if self._inherit_env:
-            resolved_env: dict[str, str] | None = {**os.environ, **self._env} if self._env is not None else None
-        else:
-            resolved_env = {key: value for key in _DEFAULT_ENV_ALLOWLIST if (value := os.environ.get(key)) is not None}
-            if self._env is not None:
-                resolved_env.update(self._env)
+        resolved_env: dict[str, str] | None = (
+            None
+            if (self._inherit_env and self._env is None)
+            else build_allowlisted_env(self._env, inherit_env=self._inherit_env)
+        )
         stderr_target = asyncio.subprocess.PIPE if self._capture_stderr else None
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
@@ -258,7 +243,15 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
             raise RuntimeError(msg)
         self._reader_task = asyncio.create_task(self._read_stdout_loop(stdout))
         if self._capture_stderr and self._proc.stderr is not None:
-            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc.stderr))
+            self._stderr_task = asyncio.create_task(
+                drain_bounded_stderr(
+                    self._proc.stderr,
+                    self._stderr_chunks,
+                    max_bytes=self._STDERR_BUFFER_LIMIT,
+                    log=logger,
+                    label="MCP stdio",
+                )
+            )
 
     async def initialize(self) -> dict[str, Any]:
         """Spawn the child process if needed and perform the MCP ``initialize`` handshake."""
@@ -370,19 +363,7 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
         self._initial_result = None
 
         if proc is not None:
-            if proc.stdin is not None:
-                with contextlib.suppress(OSError, RuntimeError):
-                    proc.stdin.close()
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                try:
-                    await shield_cleanup(proc.wait(), timeout=self._shutdown_timeout_s)
-                except TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    with contextlib.suppress(OSError, ProcessLookupError):
-                        await shield_cleanup(proc.wait())
+            await terminate_subprocess(proc, timeout_s=self._shutdown_timeout_s)
 
         for bg_task in (reader_task, stderr_task, notification_task):
             if bg_task is not None and not bg_task.done():
@@ -565,17 +546,3 @@ class StdioMCPTransport(MCPTransportMethodsMixin):
         for future in pending:
             if not future.done():
                 future.set_exception(error)
-
-    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
-        try:
-            while True:
-                chunk = await stream.read(4096)
-                if not chunk:
-                    break
-                self._stderr_chunks.append(chunk)
-                self._stderr_bytes += len(chunk)
-                while self._stderr_bytes > self._STDERR_BUFFER_LIMIT and self._stderr_chunks:
-                    dropped = self._stderr_chunks.popleft()
-                    self._stderr_bytes -= len(dropped)
-        except OSError:
-            logger.debug("MCP stdio stderr stream closed with OSError", exc_info=True)

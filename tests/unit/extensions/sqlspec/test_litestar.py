@@ -1,6 +1,7 @@
 """Unit tests for the SQLSpec ``AdapterLitestarStore`` base class."""
 
 import gc
+import threading
 import weakref
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -10,6 +11,7 @@ from typing import Any, Literal
 
 import pytest
 
+from vertebra.extensions.sqlspec.adapters.postgres.litestar import PostgresLitestarStore
 from vertebra.extensions.sqlspec.adapters.sqlite.litestar import SQLiteLitestarStore
 from vertebra.extensions.sqlspec.litestar import AdapterLitestarStore
 
@@ -234,6 +236,7 @@ class _FakeConfig:
         self.driver = driver
         self.is_async = is_async
         self.extension_config: dict[str, Any] = {}
+        self.connection_config: dict[str, Any] = {}
 
     def provide_session(self, **_kwargs: Any) -> Any:
         if self.is_async:
@@ -329,3 +332,160 @@ def test_sqlite_litestar_store_tracks_configured_drivers_with_weakset() -> None:
     gc.collect()
     assert ref() is None
     assert len(store._configured_drivers) == 0
+
+
+async def test_permanent_key_not_renewed_on_python_expiry_store(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permanent sessions (expires_at IS NULL) stay permanent when get() passes renew_for."""
+    is_async = mode == "async"
+    driver = _FakeDriver(is_async=is_async, one_row={"data": b"v", "expires_at": None})
+    cfg = _FakeConfig(driver, is_async=is_async)
+    monkeypatch.setattr(_ConcreteLitestarStore, "_use_threadpool_for_sync", False)
+    monkeypatch.setattr(_ConcreteLitestarStore, "_check_expiry_in_python", True)
+    store = _ConcreteLitestarStore(cfg)
+
+    await store.set("k", b"v", expires_in=None)
+    assert driver.executed[-1][1][2] is None
+
+    assert await store.get("k", renew_for=60) == b"v"
+    assert not any("UPDATE sessions SET expires_at" in sql for sql, _ in driver.executed)
+
+
+async def test_separate_write_session_prepares_driver(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate write sessions opened during get() run driver preparation before executing."""
+    is_async = mode == "async"
+    past = datetime.now(UTC) - timedelta(seconds=60)
+    read_driver = _FakeDriver(is_async=is_async, one_row={"data": b"old", "expires_at": past})
+    write_driver = _FakeDriver(is_async=is_async)
+    prepared: list[Any] = []
+    session_drivers = iter((read_driver, write_driver))
+
+    class _SplitConfig:
+        def __init__(self) -> None:
+            self.is_async = is_async
+            self.extension_config: dict[str, Any] = {}
+
+        def provide_session(self, **_kwargs: Any) -> Any:
+            drv = next(session_drivers)
+            return self._async_session(drv) if is_async else self._sync_session(drv)
+
+        @contextmanager
+        def _sync_session(self, drv: _FakeDriver) -> Iterator[_FakeDriver]:
+            yield drv
+
+        @asynccontextmanager
+        async def _async_session(self, drv: _FakeDriver) -> AsyncIterator[_FakeDriver]:
+            yield drv
+
+    class _PreparingStore(_ConcreteLitestarStore):
+        def _prepare_driver_sync(self, driver: Any) -> None:
+            prepared.append(driver)
+
+        async def _prepare_driver_async(self, driver: Any) -> None:
+            prepared.append(driver)
+
+    monkeypatch.setattr(_PreparingStore, "_use_threadpool_for_sync", False)
+    monkeypatch.setattr(_PreparingStore, "_check_expiry_in_python", True)
+    monkeypatch.setattr(_PreparingStore, "_separate_write_session_on_get", True)
+    store = _PreparingStore(_SplitConfig())
+
+    assert await store.get("expired-key") is None
+    assert prepared == [read_driver, write_driver]
+    assert any("DELETE FROM sessions WHERE id" in sql for sql, _ in write_driver.executed)
+
+
+async def test_postgres_litestar_store_offloads_sync_config() -> None:
+    """PostgresLitestarStore executes sync config queries on a worker thread."""
+    main_tid = threading.get_ident()
+    observed_tids: list[int] = []
+
+    class _RecordingThreadDriver(_FakeDriver):
+        def select_one_or_none(self, sql: str, *params: Any) -> Any:
+            observed_tids.append(threading.get_ident())
+            return super().select_one_or_none(sql, *params)
+
+    driver = _RecordingThreadDriver(is_async=False, one_row={"data": b"pg-val", "expires_at": None})
+    cfg = _FakeConfig(driver, is_async=False)
+    store = PostgresLitestarStore(cfg)
+
+    assert await store.get("pg-key") == b"pg-val"
+    assert len(observed_tids) == 1
+    assert observed_tids[0] != main_tid
+
+
+@pytest.mark.parametrize(
+    ("conn_cfg", "expected_offload"),
+    [
+        ({"database": "/tmp/vertebra_session_store.db"}, True),
+        ({"database": ":memory:"}, False),
+        ({"database": ""}, False),
+        ({"database": "file:memdb1?mode=memory&cache=shared"}, False),
+        ({"database": ":memory:", "check_same_thread": False}, True),
+    ],
+    ids=[
+        "file-backed",
+        "colon-memory",
+        "empty-path",
+        "mode-memory-uri",
+        "memory-check-same-thread-false",
+    ],
+)
+async def test_sqlite_litestar_store_sync_offload_policy(
+    conn_cfg: dict[str, Any],
+    expected_offload: bool,
+) -> None:
+    """SQLiteLitestarStore offloads file-backed DBs and keeps single-thread in-memory DBs inline."""
+    main_tid = threading.get_ident()
+    observed_tids: list[int] = []
+
+    class _RecordingThreadDriver(_FakeDriver):
+        def select_one_or_none(self, sql: str, *params: Any) -> Any:
+            observed_tids.append(threading.get_ident())
+            return super().select_one_or_none(sql, *params)
+
+    driver = _RecordingThreadDriver(is_async=False, one_row={"data": b"sq-val", "expires_at": None})
+    cfg = _FakeConfig(driver, is_async=False)
+    cfg.connection_config = conn_cfg
+    store = SQLiteLitestarStore(cfg)
+
+    assert store._should_use_threadpool_for_sync() is expected_offload
+    assert await store.get("sq-key") == b"sq-val"
+    assert len(observed_tids) == 1
+    assert (observed_tids[0] != main_tid) is expected_offload
+
+
+async def test_borrowed_store_session_skips_commit(
+    mode: Literal["sync", "async"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Borrowed request-scoped store sessions (owned=False) do not commit on write."""
+    is_async = mode == "async"
+    driver = _FakeDriver(
+        is_async=is_async, one_row={"data": b"v", "expires_at": datetime.now(UTC) + timedelta(minutes=5)}
+    )
+    cfg = _FakeConfig(driver, is_async=is_async)
+    monkeypatch.setattr(_ConcreteLitestarStore, "_use_threadpool_for_sync", False)
+    store = _ConcreteLitestarStore(cfg)
+
+    @asynccontextmanager
+    async def _borrowed_async() -> AsyncIterator[Any]:
+        yield SimpleNamespace(session=driver, owned=False)
+
+    @contextmanager
+    def _borrowed_sync() -> Iterator[Any]:
+        yield SimpleNamespace(session=driver, owned=False)
+
+    monkeypatch.setattr(store, "_store_session", _borrowed_async)
+    monkeypatch.setattr(store, "_store_session_sync", _borrowed_sync)
+
+    await store.set("k", b"v", expires_in=60)
+    assert await store.get("k", renew_for=60) == b"v"
+    await store.delete("k")
+    await store.delete_all()
+    assert await store.delete_expired() == 1
+    assert driver.commits == 0

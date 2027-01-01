@@ -5,9 +5,9 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import jwt
 import litestar_mcp
@@ -15,6 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 from litestar import Litestar, get
+from litestar.connection import ASGIConnection, Request
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.testing import TestClient
 from litestar_mcp import MCPConfig as LitestarMCPConfig
@@ -28,15 +29,18 @@ from vertebra.agent.core.schema import tool
 from vertebra.agent.mcp import MCPConfig
 from vertebra.agent.plugin import AgentPlugin, AgentPluginConfig
 from vertebra.di import DIRegistry
+from vertebra.extensions.litestar.agent import on_litestar_app_init
 from vertebra.extensions.litestar.mcp import (
     JSONRPCFrameClassifier,
     ObjectStoreSkillSource,
     WellKnownAgentCardOffload,
     create_mcp_plugin,
     create_shm_mcp_task_config,
+    route_paths,
 )
 from vertebra.extensions.litestar.queues import DITaskDependencyProvider, create_shm_queue_config
 from vertebra.framework.security import RequestPathAudience
+from vertebra.storage import AsyncObjectStore
 from vertebra.typing import MissingDependencyError
 from vertebra.utils.module_loader import ensure_module
 from vertebra.utils.serializers import decode_json
@@ -50,13 +54,13 @@ def test_agent_card_offload_etag_and_304_matching() -> None:
     assert offload.etag.startswith('"')
     assert offload.etag.endswith('"')
 
-    conn_match = MagicMock()
+    conn_match = MagicMock(spec=ASGIConnection)
     conn_match.headers = {"if-none-match": offload.etag}
     assert offload.matches_if_none_match(conn_match) is True
     resp_304 = offload.create_response(conn_match)
     assert resp_304.status_code == 304
 
-    conn_mismatch = MagicMock()
+    conn_mismatch = MagicMock(spec=ASGIConnection)
     conn_mismatch.headers = {"if-none-match": '"stale-etag"'}
     assert offload.matches_if_none_match(conn_mismatch) is False
     resp_200 = offload.create_response(conn_mismatch)
@@ -120,11 +124,10 @@ def test_jsonrpc_frame_accelerator_rejects_composite_id() -> None:
 
 async def test_object_store_skill_source_empty_list() -> None:
     """Verify ObjectStoreSkillSource lists skills from backing ObjectStore."""
-    store_mock = MagicMock()
-    store_mock.list_objects = AsyncMock(return_value=[])
+    store_mock = MagicMock(spec_set=AsyncObjectStore)
 
     source = ObjectStoreSkillSource(store=store_mock, prefix="skills/")
-    req_mock = MagicMock()
+    req_mock = MagicMock(spec=Request)
     skills = await source.list_skills(req_mock)
     assert skills == ()
 
@@ -339,7 +342,7 @@ async def test_object_store_skill_source_read_file_sync_and_async(store_mode: st
         frontmatter={"name": "guide", "description": "Guide skill"},
         files=(skill_file,),
     )
-    req_mock = MagicMock()
+    req_mock = MagicMock(spec=Request)
 
     resolved = await source.read_file(req_mock, skill, skill_file)
     assert resolved == payload
@@ -1022,3 +1025,63 @@ def test_route_paths_supports_litestar_v3_controller_and_router_without_routes(
 
     nested = _FakeRouter("/api", [_FakeRouter("/v1", [_FakeHandler(("/health",))]), _FakeController])
     assert route_paths([nested]) == {"/api/v1/health", "/api/ctrl/items"}
+
+
+@pytest.mark.parametrize(
+    ("router_path", "handler_paths", "expected"),
+    [
+        ("/api", {"/api/mcp"}, {"/api/mcp"}),
+        ("/api", {"/api"}, {"/api"}),
+        ("/api", {"/api2/mcp"}, {"/api/api2/mcp"}),
+        ("/", {"/mcp"}, {"/mcp"}),
+        ("", {"/mcp"}, {"/mcp"}),
+    ],
+    ids=["already-prefixed-child", "exact-prefix", "similar-prefix", "root-slash-prefix", "empty-prefix"],
+)
+def test_route_paths_avoids_double_prefixing_v3_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+    router_path: str,
+    handler_paths: set[str],
+    expected: set[str],
+) -> None:
+    """Litestar 3 Routers without .routes do not double-prefix already-prefixed handler paths."""
+
+    class _FakeHandler:
+        def __init__(self, paths: set[str]) -> None:
+            self.paths = paths
+
+    class _FakeRouter:
+        routes = None
+
+        def __init__(self, path: str, route_handlers: list[Any]) -> None:
+            self.path = path
+            self.route_handlers = route_handlers
+
+    class _FakeController:
+        pass
+
+    fake_litestar = SimpleNamespace(Router=_FakeRouter, Controller=_FakeController)
+    monkeypatch.setattr("vertebra.extensions.litestar.mcp.ensure_module", lambda *_args, **_kwargs: fake_litestar)
+
+    router = _FakeRouter(router_path, [_FakeHandler(handler_paths)])
+    assert route_paths([router]) == expected
+
+
+@pytest.mark.parametrize("mapping_kind", ["dict", "mapping_proxy"])
+def test_on_litestar_app_init_preserves_existing_mcp_registry_dependency(mapping_kind: str) -> None:
+    """on_litestar_app_init accepts any Mapping on dependencies and preserves pre-registered mcp_registry."""
+    existing_provider = object()
+    raw_deps = {"mcp_registry": existing_provider}
+    app_config = SimpleNamespace(
+        state={},
+        dependencies=raw_deps if mapping_kind == "dict" else MappingProxyType(raw_deps),
+        on_startup=[],
+        on_shutdown=[],
+    )
+    plugin = AgentPlugin(AgentPluginConfig(mcp=None))
+
+    on_litestar_app_init(plugin, app_config)
+
+    assert isinstance(app_config.dependencies, dict)
+    assert app_config.dependencies["mcp_registry"] is existing_provider
+    assert "agent_runtime" in app_config.dependencies

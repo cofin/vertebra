@@ -1,7 +1,7 @@
 {
   "name": "@vertebra/client",
   "version": "0.14.0",
-  "description": "HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python.",
+  "description": "TypeScript client SDK for Vertebra typed routes, realtime streams, live state, and agent protocols.",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

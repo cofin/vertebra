@@ -68,10 +68,6 @@ fn wt_chunk_limit(shm: &ShmDispatcher, home_worker: usize, path_and_query: &Path
         .clamp(MIN_CHUNK_LIMIT, DEFAULT_CHUNK_LIMIT)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single-op helper passes pre-encoded metadata without allocating a wrapper struct"
-)]
 async fn dispatch_wt_op(
     shm: &Arc<ShmDispatcher>,
     home_worker: usize,

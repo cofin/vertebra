@@ -278,6 +278,24 @@ def test_azure_sas_and_r2_uniform_chunking() -> None:
     assert [len(c) for c in chunks] == [5 * 1024 * 1024, 5 * 1024 * 1024, 2 * 1024 * 1024]
 
 
+@pytest.mark.parametrize(
+    "buffer_factory",
+    [
+        lambda data: data,
+        bytearray,
+        lambda data: memoryview(b"prefix-" + data + b"-suffix")[7:-7],
+        lambda data: memoryview(bytearray(b"prefix-" + data + b"-suffix"))[7:-7],
+    ],
+    ids=["bytes", "bytearray", "bytes-memoryview-slice", "bytearray-memoryview-slice"],
+)
+def test_r2_chunk_uniform_parts_accepts_buffer_types(buffer_factory: Callable[[bytes], Buffer]) -> None:
+    """Verify R2Config.chunk_uniform_parts accepts bytes, bytearray, and memoryview slices."""
+    payload = b"a" * (5 * 1024 * 1024) + b"b" * (5 * 1024 * 1024) + b"c" * (2 * 1024 * 1024)
+    chunks = R2Config.chunk_uniform_parts(buffer_factory(payload), part_size=5 * 1024 * 1024)
+    assert [len(chunk) for chunk in chunks] == [5 * 1024 * 1024, 5 * 1024 * 1024, 2 * 1024 * 1024]
+    assert b"".join(chunks) == payload
+
+
 def test_vertebra_readable_file_seek_slice_and_readinto() -> None:
     """SyncReadableFile supports random-access range reads and zero-copy readinto buffers."""
     store = SyncObjectStore.from_memory("arrow-test")

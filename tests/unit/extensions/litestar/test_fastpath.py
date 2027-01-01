@@ -26,6 +26,8 @@ from tests.unit.extensions._asgi_extension_contract import (
     dispatch_asgi_http,
 )
 from vertebra._vertebra import AsgiProtocol, AsgiScope
+from vertebra.extensions.litestar._compat import supports_v2_layer_resolution
+from vertebra.extensions.litestar._handlers import handler_has_dependencies_or_dto
 from vertebra.extensions.litestar.channels import (
     ChannelsBackend,
     create_channels_plugin,
@@ -146,6 +148,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
             "CSRFConfig": csrf_mod.CSRFConfig,
             "ASGIConnection": conn_mod.ASGIConnection,
             "Provide": di_mod.Provide,
+            "Provider": getattr(di_mod, "Provider", None),
             "NamedDependency": di_mod.NamedDependency,
             "FromPath": params_mod.FromPath,
             "FromQuery": params_mod.FromQuery,
@@ -411,6 +414,7 @@ def _load_litestar_fastpath_test_primitives() -> dict[str, Any]:
         "CSRFConfig": CSRFConfigStub,
         "ASGIConnection": RequestStub,
         "Provide": ProvideStub,
+        "Provider": None,
         "NamedDependency": MsgspecDTOStub,
         "FromPath": MsgspecDTOStub,
         "FromQuery": MsgspecDTOStub,
@@ -436,6 +440,8 @@ if TYPE_CHECKING:
     from litestar.config.response_cache import ResponseCacheConfig
     from litestar.connection import ASGIConnection
     from litestar.di import NamedDependency, Provide
+
+    Provider: Any = None
     from litestar.dto import MsgspecDTO
     from litestar.exceptions import NotAuthorizedException
     from litestar.params import FromPath, FromQuery, JSONBody
@@ -464,6 +470,7 @@ else:
     CSRFConfig = _PRIMS["CSRFConfig"]
     ASGIConnection = _PRIMS["ASGIConnection"]
     Provide = _PRIMS["Provide"]
+    Provider = _PRIMS.get("Provider")
     NamedDependency = _PRIMS["NamedDependency"]
     FromPath = _PRIMS["FromPath"]
     FromQuery = _PRIMS["FromQuery"]
@@ -499,6 +506,19 @@ def _make_scope(
     return scope
 
 
+def _make_provider(
+    dependency: Callable[..., Any],
+    *,
+    key: str,
+    scope: str = "handler",
+    sync_to_thread: bool | None = None,
+) -> Any:
+    """Build a Litestar v3 Provider or v2 Provide without deprecation warnings."""
+    if Provider is not None:
+        return Provider(dependency, key=key, scope=scope, sync_to_thread=sync_to_thread)
+    return Provide(dependency, sync_to_thread=sync_to_thread)
+
+
 async def test_preseed_scope_state_body_zero_receive_calls() -> None:
     """Verify preseed_litestar_scope_body allows await request.body() without calling receive()."""
 
@@ -525,13 +545,14 @@ async def test_preseed_scope_state_body_zero_receive_calls() -> None:
     scope = _make_scope(app, method="POST", path="/echo", route_handler=compiled.route_handler)
     preseed_scope_body(scope, payload)
 
-    result = await dispatch_handler_direct(
-        compiled,
-        scope=scope,
-        body=payload,
-        receive=forbidden_receive,
-        send=noop_send,
-    )
+    async with app.lifespan():
+        result = await dispatch_handler_direct(
+            compiled,
+            scope=scope,
+            body=payload,
+            receive=forbidden_receive,
+            send=noop_send,
+        )
     assert receive_calls == 0
     assert result is not None
     status, _headers, raw_body = result
@@ -558,7 +579,7 @@ async def test_direct_dispatch_preserves_di_dto_guards_and_after_response() -> N
         "/orders",
         dto=MsgspecDTO[CreateOrderPayload],
         guards=[require_token_guard],
-        dependencies={"multiplier": Provide(provide_multiplier, sync_to_thread=False)},
+        dependencies={"multiplier": _make_provider(provide_multiplier, key="multiplier", sync_to_thread=False)},
         after_response=record_after_response,
     )
     async def create_order(
@@ -589,34 +610,35 @@ async def test_direct_dispatch_preserves_di_dto_guards_and_after_response() -> N
             (b"x-api-token", b"secret"),
         ],
     )
-    result = await dispatch_handler_direct(
-        compiled,
-        scope=auth_scope,
-        body=body,
-        receive=noop_receive,
-        send=noop_send,
-    )
-    assert result is not None
-    status, _headers, raw_body = result
-    assert status == 201
-    assert decode_json(raw_body) == {"sku": "A100", "total": 12}
-    assert after_response_paths == ["/orders"]
-
-    unauth_scope = _make_scope(
-        app,
-        method="POST",
-        path="/orders",
-        route_handler=compiled.route_handler,
-        headers=[(b"content-type", b"application/json")],
-    )
-    with pytest.raises(NotAuthorizedException):
-        await dispatch_handler_direct(
+    async with app.lifespan():
+        result = await dispatch_handler_direct(
             compiled,
-            scope=unauth_scope,
+            scope=auth_scope,
             body=body,
             receive=noop_receive,
             send=noop_send,
         )
+        assert result is not None
+        status, _headers, raw_body = result
+        assert status == 201
+        assert decode_json(raw_body) == {"sku": "A100", "total": 12}
+        assert after_response_paths == ["/orders"]
+
+        unauth_scope = _make_scope(
+            app,
+            method="POST",
+            path="/orders",
+            route_handler=compiled.route_handler,
+            headers=[(b"content-type", b"application/json")],
+        )
+        with pytest.raises(NotAuthorizedException):
+            await dispatch_handler_direct(
+                compiled,
+                scope=unauth_scope,
+                body=body,
+                receive=noop_receive,
+                send=noop_send,
+            )
 
 
 async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path) -> None:
@@ -648,51 +670,52 @@ async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path
         sent_messages.append(message)
 
     dl_scope = _make_scope(app, method="GET", path="/download", route_handler=dl_compiled.route_handler)
-    dl_res = await dispatch_handler_direct(
-        dl_compiled,
-        scope=dl_scope,
-        body=b"",
-        receive=noop_receive,
-        send=capture_send,
-    )
-    assert dl_res is None
-    assert sent_messages[0]["type"] == "http.response.start"
-    assert sent_messages[0]["status"] == 200
-    assert sent_messages[1]["type"] == "http.response.pathsend"
-    assert sent_messages[1]["path"] == str(sample_file)
+    async with app.lifespan():
+        dl_res = await dispatch_handler_direct(
+            dl_compiled,
+            scope=dl_scope,
+            body=b"",
+            receive=noop_receive,
+            send=capture_send,
+        )
+        assert dl_res is None
+        assert sent_messages[0]["type"] == "http.response.start"
+        assert sent_messages[0]["status"] == 200
+        assert sent_messages[1]["type"] == "http.response.pathsend"
+        assert sent_messages[1]["path"] == str(sample_file)
 
-    sent_messages.clear()
-    sse_scope = _make_scope(app, method="GET", path="/events", route_handler=sse_compiled.route_handler)
+        sent_messages.clear()
+        sse_scope = _make_scope(app, method="GET", path="/events", route_handler=sse_compiled.route_handler)
 
-    disconnect_gate = asyncio.Event()
+        disconnect_gate = asyncio.Event()
 
-    async def sse_receive() -> dict[str, Any]:
-        await disconnect_gate.wait()
-        return {"type": "http.disconnect"}
+        async def sse_receive() -> dict[str, Any]:
+            await disconnect_gate.wait()
+            return {"type": "http.disconnect"}
 
-    sse_res = await dispatch_handler_direct(
-        sse_compiled,
-        scope=sse_scope,
-        body=b"",
-        receive=sse_receive,
-        send=capture_send,
-    )
-    assert sse_res is None
-    assert sent_messages[0]["type"] == "http.response.start"
-    assert sent_messages[0]["status"] == 200
-    assert (b"x-vertebra-sse-ping-interval", b"15") not in [(k.lower(), v) for k, v in sent_messages[0]["headers"]]
-    assert any(m["type"] == "http.response.sse" and m.get("ping_interval_s") == 15 for m in sent_messages)
-    assert sent_messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+        sse_res = await dispatch_handler_direct(
+            sse_compiled,
+            scope=sse_scope,
+            body=b"",
+            receive=sse_receive,
+            send=capture_send,
+        )
+        assert sse_res is None
+        assert sent_messages[0]["type"] == "http.response.start"
+        assert sent_messages[0]["status"] == 200
+        assert (b"x-vertebra-sse-ping-interval", b"15") not in [(k.lower(), v) for k, v in sent_messages[0]["headers"]]
+        assert any(m["type"] == "http.response.sse" and m.get("ping_interval_s") == 15 for m in sent_messages)
+        assert sent_messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
 
-    dl_proto = AsgiProtocol(b"")
-    dl_proto_scope = _make_scope(app, method="GET", path="/download", route_handler=dl_compiled.route_handler)
-    await dispatch_handler_direct(
-        dl_compiled,
-        scope=dl_proto_scope,
-        body=b"",
-        receive=dl_proto.receive,
-        send=dl_proto.send,
-    )
+        dl_proto = AsgiProtocol(b"")
+        dl_proto_scope = _make_scope(app, method="GET", path="/download", route_handler=dl_compiled.route_handler)
+        await dispatch_handler_direct(
+            dl_compiled,
+            scope=dl_proto_scope,
+            body=b"",
+            receive=dl_proto.receive,
+            send=dl_proto.send,
+        )
     assert dl_proto.started is True
     assert dl_proto.complete is True
     assert dl_proto.status == 200
@@ -714,13 +737,14 @@ async def test_direct_dispatch_file_pathsend_and_sse_ping_offload(tmp_path: Path
         path="/events-proto",
         route_handler=proto_sse_compiled.route_handler,
     )
-    await dispatch_handler_direct(
-        proto_sse_compiled,
-        scope=sse_proto_scope,
-        body=b"",
-        receive=sse_proto.receive,
-        send=sse_proto.send,
-    )
+    async with proto_sse_app.lifespan():
+        await dispatch_handler_direct(
+            proto_sse_compiled,
+            scope=sse_proto_scope,
+            body=b"",
+            receive=sse_proto.receive,
+            send=sse_proto.send,
+        )
     assert sse_proto.started is True
     assert sse_proto.complete is True
     assert sse_proto.status == 200
@@ -1034,13 +1058,14 @@ async def test_fastpath_http_exception_serialization_disqualifiers_query_and_upl
     upload_compiled_map = compile_fastpath_routes(upload_app)
     upload_compiled = next(c for c in upload_compiled_map.values() if c.path_template == "/upload")
     upload_scope = _make_scope(upload_app, method="POST", path="/upload", route_handler=upload_compiled.route_handler)
-    await dispatch_handler_direct(
-        upload_compiled,
-        scope=upload_scope,
-        body=b"",
-        receive=noop_receive,
-        send=noop_send,
-    )
+    async with upload_app.lifespan():
+        await dispatch_handler_direct(
+            upload_compiled,
+            scope=upload_scope,
+            body=b"",
+            receive=noop_receive,
+            send=noop_send,
+        )
     assert closed_files == ["doc.pdf"]
 
 
@@ -1071,7 +1096,15 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
     def v2_decoders_route() -> dict[str, str]:
         return {"ok": "decoders"}
 
-    monkeypatch.setattr(v2_decoders_route, "resolve_type_decoders", lambda: [(lambda x: isinstance(x, str), str)])
+    if supports_v2_layer_resolution(v2_decoders_route):
+        monkeypatch.setattr(v2_decoders_route, "resolve_type_decoders", lambda: [(lambda x: isinstance(x, str), str)])
+        decoders_entry: Any = v2_decoders_route
+    else:
+        decoders_entry = Router(
+            path="/",
+            type_decoders=[(lambda x: isinstance(x, str), str)],
+            route_handlers=[v2_decoders_route],
+        )
 
     @get("/v2-layered-resp-cls", sync_to_thread=False)
     def v2_resp_cls_route() -> dict[str, str]:
@@ -1079,7 +1112,7 @@ async def test_v2_ownership_layers_hooks_metadata_and_unoffloaded_middleware_dis
 
     resp_cls_router = Router(path="/", response_class=cast("Any", _CustomResponse), route_handlers=[v2_resp_cls_route])
 
-    v2_app = Litestar(route_handlers=[after_req_router, v2_decoders_route, resp_cls_router])
+    v2_app = Litestar(route_handlers=[after_req_router, decoders_entry, resp_cls_router])
     v2_bypass = DirectRouteDispatcher.from_app(v2_app)
     after_req_compiled = next(c for c in v2_bypass._compiled_routes.values() if c.path_template == "/v2-after-req")
     assert after_req_compiled.has_middleware is True
@@ -1451,9 +1484,10 @@ async def test_litestar_fastpath_v3_jsonbody_head_sync_to_thread_and_store_expor
         route_handler=ranged_compiled.route_handler,
         headers=[(b"if-none-match", b'"abc"')],
     )
-    await dispatch_handler_direct(
-        ranged_compiled, scope=ranged_scope, body=b"", receive=noop_receive, send=capture_ranged
-    )
+    async with ranged_app.lifespan():
+        await dispatch_handler_direct(
+            ranged_compiled, scope=ranged_scope, body=b"", receive=noop_receive, send=capture_ranged
+        )
     assert all(m["type"] != "http.response.pathsend" for m in sent_ranged)
 
     mem_store = ls_ext.MemoryStore(key_prefix="root")
@@ -2133,7 +2167,7 @@ async def test_litestar_asgi_extension_contract() -> None:
 
     app = Litestar(
         route_handlers=[_json_route, _error_route, _session_route],
-        dependencies={"session": Provide(_provide_session)},
+        dependencies={"session": _make_provider(_provide_session, key="session")},
         on_startup=[_on_startup],
         on_shutdown=[_on_shutdown],
     )
@@ -2352,7 +2386,7 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
     entry = table.match("GET", "/plain-direct")
     assert entry is not None
     compiled = compile_fastpath_routes(app, router_table=table)[entry.handler_id]
-    assert compiled.has_injection_setup is False
+    assert compiled.has_injection_setup is compiled.is_litestar_v3
 
     cleanup_calls = 0
     real_cleanup = cast("Any", fastpath_mod).close_scope_upload_files
@@ -2384,25 +2418,26 @@ async def test_dispatch_handler_direct_skips_exit_stack_and_upload_cleanup_when_
         "route_handler": compiled.route_handler,
         "path_template": compiled.path_template,
     }
-    res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
-    assert res is not None
-    assert res[0] == 200
-    assert decode_json(res[2]) == {"direct": "ok"}
-    assert not hasattr(fastpath_mod, "contextlib")
-    assert cleanup_calls == 0
+    async with app.lifespan():
+        res = await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send)
+        assert res is not None
+        assert res[0] == 200
+        assert decode_json(res[2]) == {"direct": "ok"}
+        assert not hasattr(fastpath_mod, "contextlib")
+        assert cleanup_calls == 0
 
-    closed_uploads = 0
+        closed_uploads = 0
 
-    class _FakeUpload:
-        async def close(self) -> None:
-            nonlocal closed_uploads
-            closed_uploads += 1
+        class _FakeUpload:
+            async def close(self) -> None:
+                nonlocal closed_uploads
+                closed_uploads += 1
 
-    conn_state = scope["state"]["_ls_connection_state"]
-    conn_state.form = {"file": _FakeUpload()}
-    res_with_upload = await dispatch_handler_direct(
-        compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send
-    )
+        conn_state = scope["state"]["_ls_connection_state"]
+        conn_state.form = {"file": _FakeUpload()}
+        res_with_upload = await dispatch_handler_direct(
+            compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send
+        )
     assert res_with_upload is not None
     assert res_with_upload[0] == 200
     assert cleanup_calls == 1
@@ -2766,7 +2801,7 @@ async def test_fastpath_v2_call_handler_function_contract() -> None:
             id="v3-skip-validation-from-path",
         ),
         pytest.param(True, "/search", {}, "limit", "skip_from_query", False, None, id="v3-skip-validation-from-query"),
-        pytest.param(True, "/search", {}, "data", "plain_int", True, None, id="v3-unmarked-data-is-query"),
+        pytest.param(True, "/search", {}, "data", "plain_int", False, None, id="v3-unmarked-data-requires-marker"),
         pytest.param(False, "/submit", {}, "data", "plain_int", True, "data", id="v2-unmarked-data-is-body"),
         pytest.param(
             True, "/submit", {}, "payload", "body_kwarg_constrained", False, None, id="v3-body-kwarg-constrained"
@@ -2860,3 +2895,191 @@ def test_litestar_direct_plan_v3_and_v2_parameter_markers(
             assert plan.path_param_names == (param_name,)
     else:
         assert plan is None
+
+
+@pytest.mark.parametrize(
+    ("ret_annotation", "expect_plan"),
+    [
+        pytest.param("Response[dict[str, bool]]", False, id="parameterized-response"),
+        pytest.param("dict[str, bool] | Response[dict[str, bool]]", False, id="union-response"),
+        pytest.param("Annotated[Response[dict[str, bool]], 'meta']", False, id="annotated-response"),
+        pytest.param("Any", True, id="any-runtime-fallback"),
+    ],
+)
+async def test_fastpath_response_cookie_executes_once_via_wrap_asgi(
+    ret_annotation: str,
+    expect_plan: bool,
+) -> None:
+    """POST handlers returning Response with cookies execute once and emit set-cookie across wrap_asgi."""
+    pytest.importorskip("litestar")
+    from litestar.datastructures import Cookie
+
+    call_count = 0
+
+    @post("/cookie-resp")
+    async def cookie_resp() -> Any:
+        nonlocal call_count
+        call_count += 1
+        return Response({"ok": True}, cookies=[Cookie(key="sid", value="1")])
+
+    ann_map: dict[str, Any] = {
+        "Response[dict[str, bool]]": Response[dict[str, bool]],
+        "dict[str, bool] | Response[dict[str, bool]]": dict[str, bool] | Response[dict[str, bool]],
+        "Annotated[Response[dict[str, bool]], 'meta']": Annotated[Response[dict[str, bool]], "meta"],
+        "Any": Any,
+    }
+    raw_fn = cast("Any", cookie_resp).fn
+    raw_fn.__annotations__["return"] = ann_map[ret_annotation]
+
+    app = Litestar(route_handlers=[cookie_resp])
+    fp = DirectRouteDispatcher.from_app(app)
+    entry = next(iter(fp.router_table.routes.values())) if fp.router_table is not None else None
+    assert entry is not None
+    assert (entry.handler_id in fp._direct_plans) is expect_plan
+
+    wrapped = fp.wrap_asgi(app)
+    proto = AsgiProtocol(b"")
+    scope = AsgiScope.from_parts(method="POST", path="/cookie-resp", body=b"")
+    async with app.lifespan():
+        await wrapped(scope, proto.receive, proto.send)
+    resp = proto.take_response()
+    assert call_count == 1
+    assert resp.status == 201
+    assert any(k.lower() == b"set-cookie" and b"sid=1" in v for k, v in resp.headers)
+
+
+@pytest.mark.parametrize(
+    ("returns_response", "expected_has_header"),
+    [
+        pytest.param(True, True, id="response-preserves-headers"),
+        pytest.param(False, False, id="non-response-empty-204"),
+    ],
+)
+async def test_fastpath_204_preserves_litestar_response_headers(
+    returns_response: bool,
+    expected_has_header: bool,
+) -> None:
+    """204 routes preserve custom headers on Litestar Response instances while keeping empty bodies for plain values."""
+    litestar_mod = pytest.importorskip("litestar")
+
+    def _delete_item(item_id: FromPath[int]) -> Any:
+        if returns_response:
+            return Response(None, status_code=204, headers={"x-id": str(item_id)})
+        return {"ignored": item_id}
+
+    _delete_item.__annotations__["return"] = None
+    delete_item = litestar_mod.delete("/items/{item_id:int}", status_code=204, sync_to_thread=False)(_delete_item)
+
+    app = Litestar(route_handlers=[delete_item])
+    fp = DirectRouteDispatcher.from_app(app)
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    res = await fp.dispatch(AsgiScope.from_parts(method="DELETE", path="/items/7"), noop_receive, noop_send)
+    assert res is not None
+    status, headers, body = res
+    assert status == 204
+    assert body == b""
+    has_header = (b"x-id", b"7") in [(k.lower(), v) for k, v in headers]
+    assert has_header is expected_has_header
+
+
+@pytest.mark.parametrize(
+    ("attrs", "expected"),
+    [
+        pytest.param({"data_dto": object()}, True, id="v3-data-dto-only"),
+        pytest.param({"return_dto": object()}, True, id="v3-return-dto-only"),
+        pytest.param({"dependencies": {"dep": object()}}, True, id="v3-dependencies"),
+        pytest.param({"data_dto": None, "return_dto": None, "dependencies": None}, False, id="v3-none"),
+    ],
+)
+def test_handler_has_dependencies_or_dto_detects_v3_attrs(attrs: dict[str, Any], expected: bool) -> None:
+    """v3 handlers without ownership_layers or dto still trigger DTO/dependency checks."""
+    handler = SimpleNamespace(**attrs)
+    assert handler_has_dependencies_or_dto(handler) is expected
+
+
+def test_fastpath_disqualifies_handler_with_plugin_configs() -> None:
+    """Handlers declaring non-empty plugin_configs are disqualified from direct signature plans."""
+
+    def plain_handler() -> dict[str, bool]:
+        return {"ok": True}
+
+    handler_ns = SimpleNamespace(
+        fn=plain_handler,
+        plugin_configs=(object(),),
+        status_code=200,
+        media_type="application/json",
+        dependencies=None,
+        dto=None,
+        return_dto=None,
+        response_headers=None,
+        response_cookies=None,
+        type_encoders=None,
+        type_decoders=None,
+        etag=None,
+        cache_control=None,
+        background=None,
+        response_class=None,
+    )
+    entry = ExtractedRoute(
+        handler_id=808,
+        method="GET",
+        path_template="/plugin-cfg",
+        matchit_path="/plugin-cfg",
+        route=None,
+        route_handler=handler_ns,
+        param_types={},
+    )
+    compiled = CompiledRoute(
+        handler_id=808,
+        method="GET",
+        path_template="/plugin-cfg",
+        route=None,
+        route_handler=handler_ns,
+        kwargs_model=None,
+        request_class=None,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+        is_litestar_v3=True,
+    )
+    assert compile_direct_signature_plan(entry, compiled) is None
+
+
+async def test_fastpath_degrades_safely_when_scope_state_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """preseed_scope_body and dispatch_handler_direct return None when ScopeState is unavailable."""
+    monkeypatch.setattr(fastpath_mod, "_CACHED_SCOPE_STATE", None)
+    monkeypatch.setattr(fastpath_mod, "get_scope_state_cls", lambda: None)
+
+    scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/missing-scope-state", "headers": []}
+    assert preseed_scope_body(scope, b"payload") is None
+
+    compiled = CompiledRoute(
+        handler_id=909,
+        method="GET",
+        path_template="/missing-scope-state",
+        route=None,
+        route_handler=SimpleNamespace(),
+        kwargs_model=None,
+        request_class=SimpleNamespace,
+        has_guards=False,
+        has_middleware=False,
+        has_before_send=False,
+        after_response=None,
+        handler_owns_get_response=False,
+    )
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    assert await dispatch_handler_direct(compiled, scope=scope, body=b"", receive=noop_receive, send=noop_send) is None

@@ -98,19 +98,13 @@ def test_email_backend_module_imports_with_litestar_email_blocked() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def _message() -> MagicMock:
-    message = MagicMock()
-    message.from_email = None
-    message.from_name = None
-    message.to = ["recipient@example.com"]
-    message.subject = "Subject"
-    message.body = "Body"
-    message.alternatives = ()
-    message.attachments = ()
-    message.cc = None
-    message.bcc = None
-    message.reply_to = None
-    return message
+def _message() -> Any:
+    message_mod = ensure_module("litestar_email.message")
+    return message_mod.EmailMessage(
+        subject="Subject",
+        body="Body",
+        to=["recipient@example.com"],
+    )
 
 
 def _backend(url: str, monkeypatch: pytest.MonkeyPatch, **options: Any) -> Any:
@@ -177,9 +171,9 @@ async def test_ses_backend_named_transport_passthrough(monkeypatch: pytest.Monke
     """A named upstream transport is passed to litestar-email's factory as a string."""
     transports = ensure_module("litestar_email.transports")
     selected: list[object] = []
-    transport = MagicMock()
-    transport.open = AsyncMock()
-    transport.close = AsyncMock()
+    transport = MagicMock(spec_set=transports.HTTPTransport)
+    transport.open = AsyncMock(spec=transports.HTTPTransport.open)
+    transport.close = AsyncMock(spec=transports.HTTPTransport.close)
 
     def factory(name: object) -> MagicMock:
         selected.append(name)

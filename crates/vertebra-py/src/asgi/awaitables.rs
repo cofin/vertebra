@@ -65,7 +65,7 @@ pub struct ValueAwaitable {
 impl ValueAwaitable {
     #[inline]
     pub fn with_value(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<Self>> {
-        Py::new(py, Self { value })
+        Ok(crate::request::new_gc_tracked(py, Self { value })?.unbind())
     }
 }
 
@@ -73,10 +73,20 @@ impl ValueAwaitable {
 impl ValueAwaitable {
     #[new]
     #[pyo3(signature = (value=None))]
-    pub fn py_new(py: Python<'_>, value: Option<Py<PyAny>>) -> Self {
-        Self {
-            value: value.unwrap_or_else(|| py.None()),
-        }
+    pub fn py_new<'py>(py: Python<'py>, value: Option<Py<PyAny>>) -> PyResult<Bound<'py, Self>> {
+        crate::request::new_gc_tracked(
+            py,
+            Self {
+                value: value.unwrap_or_else(|| py.None()),
+            },
+        )
+    }
+
+    fn __traverse__(
+        &self,
+        visit: pyo3::pyclass::PyVisit<'_>,
+    ) -> Result<(), pyo3::pyclass::PyTraverseError> {
+        visit.call(&self.value)
     }
 
     fn __await__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -125,6 +135,47 @@ mod tests {
                 b"chunk"
             );
             assert!(tup.get_item(1).unwrap().extract::<bool>().unwrap());
+        });
+    }
+
+    #[test]
+    fn value_awaitable_and_wsgi_file_wrapper_collect_cycles_past_freelist() {
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            locals
+                .set_item("ValueAwaitable", py.get_type::<ValueAwaitable>())
+                .unwrap();
+            locals
+                .set_item(
+                    "WsgiFileWrapper",
+                    py.get_type::<crate::wsgi::WsgiFileWrapper>(),
+                )
+                .unwrap();
+            py.run(
+                c"
+import gc, weakref
+
+class Box:
+    pass
+
+for cls in (ValueAwaitable, WsgiFileWrapper):
+    warm = [cls([]) for _ in range(140)]
+    del warm
+    refs = []
+    for _ in range(140):
+        b = Box()
+        inst = cls(b)
+        assert gc.is_tracked(inst)
+        b.owner = inst
+        refs.append(weakref.ref(b))
+        del b, inst
+    gc.collect()
+    assert all(r() is None for r in refs), f'{cls.__name__} leaked cycle'
+",
+                Some(&locals),
+                Some(&locals),
+            )
+            .unwrap();
         });
     }
 }

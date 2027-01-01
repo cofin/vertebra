@@ -16,21 +16,8 @@ pub const FRAME_KIND_RESPONSE: u8 = 3;
 /// Payload size at which frame classification releases the GIL.
 const DETACH_MIN_BYTES: usize = 64 * 1024;
 
-/// 64-bit FNV-1a hash offset basis and prime.
-const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
-
-fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    fnv1a_extend(FNV_OFFSET_BASIS, bytes)
-}
+pub use vertebra_core::util::fnv1a_64;
+use vertebra_core::util::fnv1a_64_extend as fnv1a_extend;
 
 type FrameClass = (u8, Option<String>, Option<String>);
 

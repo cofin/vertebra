@@ -761,7 +761,3 @@ def get_loop_lock(locks: dict[asyncio.AbstractEventLoop, asyncio.Lock]) -> async
             lock = asyncio.Lock()
             locks[loop] = lock
         return lock
-
-
-async def handle_asgi_lifespan(receive: Callable[..., Any], send: Callable[..., Any]) -> None:
-    await core_stream_host.handle_asgi_lifespan(receive, send, label="OAuthProxy")

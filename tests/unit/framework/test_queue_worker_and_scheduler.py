@@ -2822,3 +2822,31 @@ async def test_queue_service_zero_di_fast_path_cached_metadata_and_bind_di_inval
     await service.enqueue("with_di.task", 9)
     assert await service.run_next() == "staging:9"
     await service.close()
+
+
+async def test_worker_runner_scheduler_tick_failure_returns_zero_and_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Raising scheduler.tick() returns 0 and logs the exception with traceback."""
+
+    class _FailingScheduler:
+        def next_tick_interval(self, default: float) -> float:
+            return default
+
+        async def tick(self) -> int:
+            raise RuntimeError("scheduler tick boom")
+
+    runner = WorkerRunner(
+        lanes=(LaneConfig(queue_name="io", concurrency=1),),
+        scheduler=cast("Any", _FailingScheduler()),
+    )
+
+    with caplog.at_level(logging.ERROR, logger="vertebra.framework.queues.runner"):
+        result = await runner._maybe_tick_scheduler()
+
+    assert result == 0
+    matching = [r for r in caplog.records if "WorkerRunner scheduler tick failed" in r.getMessage()]
+    assert matching
+    exc_info = matching[0].exc_info
+    assert isinstance(exc_info, tuple)
+    assert "scheduler tick boom" in str(exc_info[1])

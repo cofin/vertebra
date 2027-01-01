@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import msgspec
 
+from vertebra.utils.concurrency import SyncLoopShardedResource
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 if TYPE_CHECKING:
@@ -86,12 +87,12 @@ class StdioIPCTransport:
         "_pending",
         "_process",
         "_restart_count",
-        "_start_lock",
+        "_start_locks",
         "_started",
         "_stderr_lines",
         "_stderr_task",
         "_stdout_task",
-        "_write_lock",
+        "_write_locks",
     )
 
     def __init__(
@@ -130,8 +131,8 @@ class StdioIPCTransport:
         self._restart_count: int = 0
         self._started: bool = False
         self._closed: bool = False
-        self._write_lock: asyncio.Lock | None = None
-        self._start_lock: asyncio.Lock | None = None
+        self._write_locks: SyncLoopShardedResource[asyncio.Lock] = SyncLoopShardedResource(asyncio.Lock)
+        self._start_locks: SyncLoopShardedResource[asyncio.Lock] = SyncLoopShardedResource(asyncio.Lock)
 
     @property
     def is_running(self) -> bool:
@@ -247,13 +248,12 @@ class StdioIPCTransport:
         self._fail_all_pending(IPCError("StdioIPCTransport closed"))
         await self._terminate_process_if_alive(process)
         await self._cancel_reader_tasks()
-        start_lock = self._start_lock
-        if start_lock is not None:
-            async with start_lock:
-                straggler = self._process
-                self._process = None
-                await self._terminate_process_if_alive(straggler)
-                await self._cancel_reader_tasks()
+        start_lock = self._start_locks.get()
+        async with start_lock:
+            straggler = self._process
+            self._process = None
+            await self._terminate_process_if_alive(straggler)
+            await self._cancel_reader_tasks()
 
     def terminate_sync(self) -> None:
         """Synchronously terminate the active worker subprocess during non-async teardown."""
@@ -265,14 +265,10 @@ class StdioIPCTransport:
                 process.terminate()
 
     def _get_start_lock(self) -> asyncio.Lock:
-        if self._start_lock is None:
-            self._start_lock = asyncio.Lock()
-        return self._start_lock
+        return self._start_locks.get()
 
     def _get_write_lock(self) -> asyncio.Lock:
-        if self._write_lock is None:
-            self._write_lock = asyncio.Lock()
-        return self._write_lock
+        return self._write_locks.get()
 
     def _abort_desynced_process(self, process: asyncio.subprocess.Process) -> tuple[asyncio.Task[None], ...]:
         """Immediately detach and terminate a subprocess whose stdin framing was interrupted mid-write."""

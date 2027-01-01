@@ -4,6 +4,7 @@ import base64
 import binascii
 import heapq
 import logging
+import math
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ __all__ = (
     "aware_utc",
     "decode_b64url",
     "encode_b64url",
+    "is_finite_numeric",
     "is_strict_claim_text",
     "is_strict_text",
     "new_event_id",
@@ -151,6 +153,15 @@ def is_strict_text(
 def is_strict_claim_text(value: object) -> TypeGuard[str]:
     """Require nonempty control-free text without any whitespace characters."""
     return is_strict_text(value) and not any(ch.isspace() for ch in value)
+
+
+def is_finite_numeric(value: object) -> TypeGuard[int | float]:
+    """Return True when ``value`` is a finite ``int`` or ``float`` (excluding ``bool``)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def valid_security_epoch(value: object) -> TypeGuard[int]:

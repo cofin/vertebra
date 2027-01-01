@@ -1,6 +1,6 @@
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
-use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache};
+use vertebra_db::py_cursor::{DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache};
 
 use crate::errors::OracleError;
 
@@ -142,24 +142,7 @@ fn extract_column_alias_or_name(expr: &str) -> String {
 }
 
 pub(super) fn strip_leading_sql_comments(sql: &str) -> &str {
-    let mut s = sql.trim();
-    loop {
-        if s.starts_with("/*")
-            && let Some(end) = s.find("*/")
-        {
-            s = s[end + 2..].trim();
-            continue;
-        }
-        if s.starts_with("--") {
-            if let Some(nl) = s.find('\n') {
-                s = s[nl + 1..].trim();
-                continue;
-            }
-            return "";
-        }
-        break;
-    }
-    s
+    vertebra_db::sql_text::strip_leading_sql_comments(sql).trim()
 }
 
 /// High-level Oracle statement kind used by the worker and native cursor.
@@ -209,24 +192,16 @@ fn compute_statement_facts(sql: &str) -> StatementFacts {
     }
 }
 
-static STATEMENT_FACTS_CACHE: LazyLock<Mutex<PlanLruCache<StatementFacts>>> =
-    LazyLock::new(|| Mutex::new(PlanLruCache::new(DEFAULT_PLAN_CACHE_CAPACITY)));
+static STATEMENT_FACTS_CACHE: LazyLock<ShardedPlanCache<StatementFacts>> =
+    LazyLock::new(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY));
 
 /// Return cached [`StatementFacts`] for `sql`, computing and caching on a miss (LRU capacity 512).
 pub(crate) fn statement_facts(sql: &str) -> StatementFacts {
-    {
-        let mut cache = STATEMENT_FACTS_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(sql) {
-            return hit;
-        }
+    if let Some(hit) = STATEMENT_FACTS_CACHE.get(sql) {
+        return hit;
     }
     let facts = compute_statement_facts(sql);
-    let mut cache = STATEMENT_FACTS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.insert(sql.into(), facts)
+    STATEMENT_FACTS_CACHE.insert(sql, facts)
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 """SQLite Litestar session store backed by Vertebra native drivers."""
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, ClassVar, NotRequired
+from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakSet
 
 from sqlspec.config import LitestarConfig
@@ -49,11 +51,10 @@ class SQLiteLitestarConfig(LitestarConfig):
 class SQLiteLitestarStore(AdapterLitestarStore):
     """Litestar server-side session store supporting both sync and async SQLite configs."""
 
-    __slots__ = ("_configured_drivers", "_pragma_statements")
+    __slots__ = ("_configured_drivers", "_offload_sync", "_pragma_statements")
 
     adapter_name = "vertebra_sqlite"
     _dialect: ClassVar[str] = "sqlite"
-    _use_threadpool_for_sync: ClassVar[bool] = False
     _reconcile_after_create_table: ClassVar[bool] = True
     _uses_select_value: ClassVar[bool] = True
     _templates: ClassVar[LitestarSQLTemplates | None] = _SQLITE_TEMPLATES
@@ -64,6 +65,7 @@ class SQLiteLitestarStore(AdapterLitestarStore):
     def __init__(self, config: Any) -> None:
         """Initialize the SQLite Litestar store from `SQLiteSyncConfig` or `SQLiteAsyncConfig`."""
         super().__init__(config)
+        self._offload_sync: bool = _should_offload_sqlite_sync(config)
         self._pragma_statements = extension_pragma_statements(config, "litestar")
         self._configured_drivers: WeakSet[Any] = WeakSet()
 
@@ -84,6 +86,9 @@ class SQLiteLitestarStore(AdapterLitestarStore):
         """Apply PRAGMAs and ensure the SQLite partial expiration index exists asynchronously."""
         await self._prepare_driver_async(driver)
         await super().reconcile_companion_objects_async(driver)
+
+    def _should_use_threadpool_for_sync(self) -> bool:
+        return self._offload_sync
 
     def _is_driver_configured(self, driver: Any) -> bool:
         try:
@@ -129,3 +134,57 @@ class SQLiteLitestarStore(AdapterLitestarStore):
 
     def _decode_expires_at(self, raw: Any) -> datetime | None:
         return None if raw is None else julian_to_datetime(raw)
+
+
+def _is_in_memory_sqlite_target(target: str) -> bool:
+    """Return True when ``target`` identifies an in-memory SQLite database."""
+    stripped = target.strip()
+    if not stripped or stripped == ":memory:" or stripped.startswith("file::memory:"):
+        return True
+    if "mode=memory" in stripped:
+        query = dict(parse_qsl(urlsplit(stripped).query))
+        return query.get("mode") == "memory"
+    if stripped.startswith("sqlite"):
+        parsed = urlsplit(stripped)
+        query = dict(parse_qsl(parsed.query))
+        if query.get("mode") == "memory":
+            return True
+        return parsed.netloc == ":memory:" or (not parsed.netloc and parsed.path in ("", "/", "/:memory:", ":memory:"))
+    return False
+
+
+def _should_offload_sqlite_sync(config: Any) -> bool:
+    """Offload file-backed SQLite sync stores and keep single-thread in-memory stores inline."""
+    conn_cfg = getattr(config, "connection_config", None)
+    check_same_thread = (
+        conn_cfg.get("check_same_thread")
+        if isinstance(conn_cfg, Mapping)
+        else getattr(config, "check_same_thread", None)
+    )
+    if check_same_thread is False:
+        return True
+
+    target: str | None = None
+    if isinstance(conn_cfg, Mapping):
+        for key in ("database", "path", "url", "dsn"):
+            value = conn_cfg.get(key)
+            if value is not None:
+                target = str(value)
+                break
+    if target is None:
+        driver_cfg = getattr(config, "driver_config", None)
+        if driver_cfg is not None:
+            for attr in ("database", "path"):
+                value = getattr(driver_cfg, attr, None)
+                if value is not None:
+                    target = str(value)
+                    break
+    if target is None:
+        for attr in ("database", "path"):
+            value = getattr(config, attr, None)
+            if value is not None:
+                target = str(value)
+                break
+    if target is None:
+        return False
+    return not _is_in_memory_sqlite_target(target)

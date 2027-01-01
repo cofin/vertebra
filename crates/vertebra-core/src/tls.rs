@@ -265,28 +265,216 @@ pub fn apply_client_identity(
     }
 }
 
-/// Build a `rustls::ClientConfig` from [`TlsClientConfigOptions`].
+/// Server certificate verification policy for outbound `rustls` clients.
+#[cfg(feature = "tls-client")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerVerificationMode {
+    /// Verify the certificate chain against trusted roots and match the server hostname or IP.
+    #[default]
+    VerifyFull,
+    /// Verify the certificate chain against trusted roots without checking the server hostname.
+    VerifyCa,
+    /// Verify TLS handshake signatures only, skipping certificate chain and hostname checks.
+    EncryptOnly,
+}
+
+/// `rustls` verifier that enforces WebPKI chain validation while ignoring hostname mismatches.
+#[cfg(feature = "tls-client")]
+#[derive(Debug)]
+pub struct CaOnlyVerifier {
+    inner: std::sync::Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+#[cfg(feature = "tls-client")]
+impl CaOnlyVerifier {
+    /// Wrap a `WebPkiServerVerifier` built for `roots` and `provider`.
+    pub fn new(
+        roots: std::sync::Arc<rustls::RootCertStore>,
+        provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self, String> {
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { inner })
+    }
+}
+
+#[cfg(feature = "tls-client")]
+impl rustls::client::danger::ServerCertVerifier for CaOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(_)
+            | Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// `rustls` verifier for encrypt-only or local/test connections that validates TLS handshake
+/// signatures while skipping certificate chain and hostname checks.
+#[cfg(feature = "tls-client")]
+#[derive(Debug)]
+pub struct EncryptOnlyServerVerifier {
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[cfg(feature = "tls-client")]
+impl EncryptOnlyServerVerifier {
+    /// Construct an encrypt-only verifier backed by `provider`'s signature algorithms.
+    #[must_use]
+    pub fn new(provider: std::sync::Arc<rustls::crypto::CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[cfg(feature = "tls-client")]
+impl rustls::client::danger::ServerCertVerifier for EncryptOnlyServerVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Parse a hostname or bracketed/unbracketed IP address into an owned `rustls` `ServerName`.
+#[cfg(feature = "tls-client")]
+pub fn parse_server_name(raw: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(rustls::pki_types::ServerName::IpAddress(ip.into()));
+    }
+    rustls::pki_types::ServerName::try_from(trimmed.to_string()).map_err(|e| e.to_string())
+}
+
+/// Build a `rustls::ClientConfig` from [`TlsClientConfigOptions`] with full certificate verification.
 #[cfg(feature = "tls-client")]
 pub fn build_rustls_client_config(
     options: &TlsClientConfigOptions<'_>,
 ) -> Result<rustls::ClientConfig, TlsClientConfigError> {
+    build_rustls_client_config_with_verification(options, ServerVerificationMode::VerifyFull)
+}
+
+/// Build a `rustls::ClientConfig` from [`TlsClientConfigOptions`] using `verification`.
+#[cfg(feature = "tls-client")]
+pub fn build_rustls_client_config_with_verification(
+    options: &TlsClientConfigOptions<'_>,
+    verification: ServerVerificationMode,
+) -> Result<rustls::ClientConfig, TlsClientConfigError> {
     install_default_crypto_provider();
-    let roots = build_root_cert_store(
-        options.ca_pem,
-        options.ca_root_mode,
-        options.strict_ca_pem,
-        options.extra_der_roots,
-    )?;
     let identity = match options.client_certs {
         Some(certs) => Some(parse_client_identity(certs.cert_pem, certs.key_pem)?),
         None => None,
     };
     let provider = std::sync::Arc::new(options.profile.crypto_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
+    let base = rustls::ClientConfig::builder_with_provider(std::sync::Arc::clone(&provider))
         .with_protocol_versions(options.profile.protocol_versions())
-        .map_err(|e| TlsClientConfigError::InvalidProfile(e.to_string()))?
-        .with_root_certificates(roots);
-    let mut cfg = apply_client_identity(builder, identity)?;
+        .map_err(|e| TlsClientConfigError::InvalidProfile(e.to_string()))?;
+    let want_auth = match verification {
+        ServerVerificationMode::VerifyFull => {
+            let roots = build_root_cert_store(
+                options.ca_pem,
+                options.ca_root_mode,
+                options.strict_ca_pem,
+                options.extra_der_roots,
+            )?;
+            base.with_root_certificates(roots)
+        }
+        ServerVerificationMode::VerifyCa => {
+            let roots = std::sync::Arc::new(build_root_cert_store(
+                options.ca_pem,
+                options.ca_root_mode,
+                options.strict_ca_pem,
+                options.extra_der_roots,
+            )?);
+            let verifier = std::sync::Arc::new(
+                CaOnlyVerifier::new(roots, provider)
+                    .map_err(TlsClientConfigError::InvalidProfile)?,
+            );
+            base.dangerous().with_custom_certificate_verifier(verifier)
+        }
+        ServerVerificationMode::EncryptOnly => {
+            let verifier = std::sync::Arc::new(EncryptOnlyServerVerifier::new(provider));
+            base.dangerous().with_custom_certificate_verifier(verifier)
+        }
+    };
+    let mut cfg = apply_client_identity(want_auth, identity)?;
     if !options.alpn_protocols.is_empty() {
         cfg.alpn_protocols.clone_from(&options.alpn_protocols);
     }

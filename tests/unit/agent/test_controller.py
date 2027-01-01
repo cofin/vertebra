@@ -1186,3 +1186,42 @@ async def test_controller_decide_confirmation_async_cache_store_and_aclose(
         assert [m.content for m in flushed] == ["unsaved"]
     finally:
         cache_store.close()
+
+
+async def test_controller_queued_turns_bounded_by_max_queued_turns() -> None:
+    """AgentChatController evicts oldest queued turns when exceeding max_queued_turns."""
+    provider = _GatedProvider()
+    controller = AgentChatController(AgentRuntime(model_provider=provider), max_queued_turns=2)
+    try:
+        first = await _finish_turn(controller, provider)
+        second = await _finish_turn(controller, provider)
+        third = await _finish_turn(controller, provider)
+
+        assert len(controller._queued_turns) <= 2
+        assert list(controller._queued_turns) == [second, third]
+        with pytest.raises(SessionNotFoundError):
+            await controller.get_turn_stream(first)
+    finally:
+        await controller.aclose()
+
+
+async def test_controller_remote_queue_schedules_fallback_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remote queue turns without a shared broker schedule a fallback expiry deadline on enqueue."""
+    clock = _TurnClock()
+    monkeypatch.setattr("vertebra.agent.controller.time.monotonic", clock)
+
+    class _NoopQueueService:
+        async def enqueue(self, name: str, *, payload: dict[str, Any]) -> None:
+            _ = (name, payload)
+
+    controller = AgentChatController(
+        AgentRuntime(model_provider=_GatedProvider()),
+        queue_service=_NoopQueueService(),
+        max_queued_turns=2,
+    )
+    ticket = await controller.turns_async(ChatRequest(message="remote"))
+    assert ticket.turn_id in controller._queued_turns
+    clock.now += 3600.0
+    with pytest.raises(SessionNotFoundError):
+        await controller.get_turn_stream(ticket.turn_id)
+    assert ticket.turn_id not in controller._queued_turns

@@ -1,5 +1,7 @@
 """Shared no-redirect HTTP transport, retry status, header, and error helpers for agent modules."""
 
+import contextlib
+import functools
 import math
 from collections.abc import Mapping
 from typing import Any
@@ -16,7 +18,9 @@ __all__ = (
     "close_http_client",
     "extract_error_fields",
     "json_headers",
+    "match_etag",
     "open_no_redirect_client",
+    "parse_accept_header",
     "parse_retry_after",
     "validate_no_redirect_client",
     "validate_optional_timeout",
@@ -68,6 +72,47 @@ def close_http_client(client: AsyncHttpClient | AsyncHttpRequester | None) -> No
 def json_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Return request headers with ``Content-Type: application/json`` as the default."""
     return {"Content-Type": "application/json", **headers}
+
+
+def match_etag(if_none_match: str | None, current_etag: str) -> bool:
+    """Compare an ``If-None-Match`` header against ``current_etag`` using weak comparison."""
+    if not if_none_match:
+        return False
+    normalized_current = current_etag.strip().removeprefix("W/").removeprefix("w/").strip('"')
+    for raw_token in if_none_match.split(","):
+        token = raw_token.strip()
+        if not token:
+            continue
+        if token == "*":
+            return True
+        if token.removeprefix("W/").removeprefix("w/").strip('"') == normalized_current:
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=64)
+def parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
+    """Return media types admitted by an ``Accept`` header in order, excluding ``q=0`` entries."""
+    if not accept_header:
+        return ()
+    accepted: list[str] = []
+    for raw_part in accept_header.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        segments = [seg.strip().lower() for seg in part.split(";")]
+        media_type = segments[0]
+        if not media_type:
+            continue
+        excluded = False
+        for param in segments[1:]:
+            if param.startswith("q="):
+                with contextlib.suppress(ValueError):
+                    if float(param[2:]) <= 0.0:
+                        excluded = True
+        if not excluded:
+            accepted.append(media_type)
+    return tuple(accepted)
 
 
 def parse_retry_after(header_value: str | None, *, max_delay_s: float) -> float | None:

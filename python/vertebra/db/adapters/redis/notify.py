@@ -86,10 +86,13 @@ class AsyncRedisNotificationSource(
 
     __slots__ = (
         "_loop",
+        "_low_water",
+        "_max_queue_size",
         "_message_event",
         "_message_queue",
         "_notifier_fd",
         "_pending_ops",
+        "_reader_paused",
         "_reader_registered",
     )
 
@@ -107,6 +110,7 @@ class AsyncRedisNotificationSource(
         *,
         client: "AsyncRedisClient | None" = None,
         change_feed: "ChangeFeed | None" = None,
+        max_queue_size: int = 10_000,
     ) -> None:
         """Initialize an asynchronous Redis notification source.
 
@@ -115,15 +119,23 @@ class AsyncRedisNotificationSource(
             config: Optional RedisNotifyConfig instance.
             client: Optional pre-constructed AsyncRedisClient.
             change_feed: Optional ChangeFeed for notification hydration.
+            max_queue_size: High-water buffer bound that pauses notifier fd reads until drained below half.
 
         Raises:
             MissingDependencyError: When vertebra-core[redis] is not installed.
             ImproperConfigurationError: When neither driver nor client is provided.
+            ValueError: When max_queue_size is less than 1.
         """
+        if max_queue_size < 1:
+            msg = f"max_queue_size must be >= 1 (got {max_queue_size})"
+            raise ValueError(msg)
         super().__init__(driver, config, client=client, change_feed=change_feed)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._notifier_fd: int = -1
         self._reader_registered: bool = False
+        self._reader_paused: bool = False
+        self._max_queue_size: int = max_queue_size
+        self._low_water: int = max(1, max_queue_size // 2)
         self._pending_ops: dict[int, asyncio.Future[None]] = {}
         self._message_queue: collections.deque[tuple[str, str, bytes, str | None]] = collections.deque()
         self._message_event: asyncio.Event | None = None
@@ -149,7 +161,11 @@ class AsyncRedisNotificationSource(
                     self._drain_listener_queues()
                     while self._message_queue:
                         kind, ch, payload, pattern = self._message_queue.popleft()
+                        if self._reader_paused and len(self._message_queue) < self._low_water:
+                            self._resume_reader()
                         yield self._build_notification_event(kind, ch, payload, pattern)
+                    if self._reader_paused and len(self._message_queue) < self._low_water:
+                        self._resume_reader()
                     if self._is_stopped(listener):
                         break
                     if self._message_event is None:
@@ -220,16 +236,36 @@ class AsyncRedisNotificationSource(
         self._loop = loop
         self._notifier_fd = fd
         self._reader_registered = True
+        self._reader_paused = False
         self._message_event = asyncio.Event()
         self._drain_listener_queues()
         return True
 
+    def _pause_reader(self) -> None:
+        """Pause event-loop fd reads when buffered messages reach the high-water mark."""
+        if self._reader_paused or not self._reader_registered or self._loop is None or self._notifier_fd < 0:
+            return
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            self._loop.remove_reader(self._notifier_fd)
+        self._reader_paused = True
+
+    def _resume_reader(self) -> None:
+        """Re-arm event-loop fd reads once buffered messages drain below the low-water mark."""
+        if not self._reader_paused or not self._reader_registered or self._loop is None or self._notifier_fd < 0:
+            return
+        try:
+            self._loop.add_reader(self._notifier_fd, self._on_notifier_readable)
+        except (NotImplementedError, OSError, RuntimeError, ValueError):
+            return
+        self._reader_paused = False
+
     def _detach_reader(self) -> None:
         """Remove registered notifier_fd reader and settle pending completion futures."""
-        if self._reader_registered and self._loop is not None and self._notifier_fd >= 0:
+        if self._reader_registered and not self._reader_paused and self._loop is not None and self._notifier_fd >= 0:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self._loop.remove_reader(self._notifier_fd)
         self._reader_registered = False
+        self._reader_paused = False
         self._notifier_fd = -1
         self._loop = None
         for fut in list(self._pending_ops.values()):
@@ -258,11 +294,16 @@ class AsyncRedisNotificationSource(
                     fut.set_result(None)
                 else:
                     fut.set_exception(ProgrammingError(err_msg or "Redis pub/sub command failed"))
-        messages = listener.drain_messages()
-        if messages:
-            self._message_queue.extend(messages)
-            if self._message_event is not None:
-                self._message_event.set()
+        if len(self._message_queue) < self._max_queue_size:
+            messages = listener.drain_messages()
+            if messages:
+                self._message_queue.extend(messages)
+                if len(self._message_queue) >= self._max_queue_size:
+                    self._pause_reader()
+                if self._message_event is not None:
+                    self._message_event.set()
+        else:
+            self._pause_reader()
         if listener.closed and self._message_event is not None:
             self._message_event.set()
 

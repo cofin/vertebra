@@ -31,7 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::access_log::{AccessLogFormat, AccessLogger};
 use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
-use crate::compression::CompressionOffloadConfig;
+use crate::compression::{CompiledCompressionOffload, CompressionOffloadConfig};
 use crate::config::{CompiledAllowedHosts, OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
 use crate::dev_proxy::DevAssetProxy;
@@ -277,6 +277,7 @@ pub struct ServerState {
     pub health_endpoint: HealthEndpoint,
     pub cors: Option<CompiledCorsOffload>,
     pub compression: Option<CompressionOffloadConfig>,
+    pub(crate) compiled_compression: Option<CompiledCompressionOffload>,
     pub proxy_headers: Option<CompiledProxyHeaders>,
     pub allowed_hosts: Option<CompiledAllowedHosts>,
     pub static_mounts: Vec<StaticAssetMount>,
@@ -314,6 +315,7 @@ impl ServerState {
     ) -> Self {
         let cors = config.cors.clone().map(CorsOffloadConfigExt::into_compiled);
         let compression = config.compression.clone();
+        let compiled_compression = compression.clone().map(CompressionOffloadConfig::compile);
         let proxy_headers = config
             .proxy_headers
             .as_ref()
@@ -466,6 +468,7 @@ impl ServerState {
             health_endpoint: HealthEndpoint::default(),
             cors,
             compression,
+            compiled_compression,
             proxy_headers,
             allowed_hosts,
             static_mounts,

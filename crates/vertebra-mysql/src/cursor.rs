@@ -14,7 +14,7 @@ use pyo3::types::{
 };
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr};
 use vertebra_db::py_cursor::{
-    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache,
     build_description_7tuple, encode_json_param, impl_async_buffered_cursor_methods,
     impl_sync_buffered_cursor_methods, lock_state, rows_to_tuples,
 };
@@ -43,9 +43,7 @@ pub(crate) fn store_result_set(
         let description = describe_columns(py, &rs.columns)?;
         let rowcount = i64::try_from(rs.rows.len()).unwrap_or(i64::MAX);
         let types = mysql_py_types(py)?;
-        let rows = rows_to_tuples(py, rs.rows, |py, cell| {
-            cell.into_py_any_with_types(py, types)
-        })?;
+        let rows = rows_to_tuples(py, rs.rows, |py, cell| cell.to_py_any_with_types(py, types))?;
         state.store(Some(description), rows, rowcount, lastrowid);
     }
     Ok(())
@@ -68,8 +66,8 @@ pub(crate) struct NamedPlan {
     pub(crate) names: Box<[Box<str>]>,
 }
 
-static NAMED_PLAN_CACHE: LazyLock<Mutex<PlanLruCache<Arc<NamedPlan>>>> =
-    LazyLock::new(|| Mutex::new(PlanLruCache::new(DEFAULT_PLAN_CACHE_CAPACITY)));
+static NAMED_PLAN_CACHE: LazyLock<ShardedPlanCache<Arc<NamedPlan>>> =
+    LazyLock::new(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY));
 
 fn consume_literal_or_comment(sql: &str, index: usize) -> Option<usize> {
     let bytes = sql.as_bytes();
@@ -190,20 +188,11 @@ fn compile_named_plan(sql: &str) -> NamedPlan {
 
 /// Return a cached [`NamedPlan`] rewriting `:name` and `%(name)s` placeholders to `?`.
 pub(crate) fn named_plan_for(sql: &str) -> Result<Arc<NamedPlan>, MySQLError> {
-    {
-        let mut cache = NAMED_PLAN_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(plan) = cache.get(sql) {
-            return Ok(plan);
-        }
+    if let Some(plan) = NAMED_PLAN_CACHE.get(sql) {
+        return Ok(plan);
     }
-
     let plan = Arc::new(compile_named_plan(sql));
-    let mut cache = NAMED_PLAN_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    Ok(cache.insert(sql.into(), plan))
+    Ok(NAMED_PLAN_CACHE.insert(sql, plan))
 }
 
 struct CoerceTypes {
@@ -989,7 +978,7 @@ mod tests {
                     DecodedCell::Int(7),
                     DecodedCell::Text("alice".to_string()),
                 ]],
-                |py, cell| cell.into_py_any_with_types(py, types),
+                |py, cell| cell.to_py_any_with_types(py, types),
             )
             .unwrap();
             assert_eq!(rows.len(), 1);

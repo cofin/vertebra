@@ -48,6 +48,7 @@ from vertebra.server.dispatch.batch import (
     make_async_item_coro,
     make_native_async_item,
     partition_batch,
+    resolve_effective_ctx,
     run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import (
@@ -804,12 +805,7 @@ class Worker:
                 else:
                     append_raw((req_id, 404, b"not found"))
                 continue
-            route_ctx = spec.exception_context
-            effective_ctx = (
-                base_ctx
-                if route_ctx is None
-                else (route_ctx if contexts_premerged else base_ctx.merge_route(route_ctx))
-            )
+            effective_ctx = resolve_effective_ctx(base_ctx, spec, contexts_premerged=contexts_premerged)
             if not all_sync_native and spec.is_async:
                 try:
                     coro = spec.invoker(req)
@@ -853,9 +849,7 @@ class Worker:
                 raw = spec.invoker(req)
                 raw_type = type(raw)
                 if (raw_type is bytes or raw_type is str) and not (
-                    effective_ctx.has_mutating_before_send
-                    or effective_ctx.has_async_observation_before_send
-                    or effective_ctx.observation_before_send
+                    effective_ctx.has_mutating_before_send or effective_ctx.observation_before_send
                 ):
                     body = raw if raw_type is bytes else raw.encode("utf-8")
                     raw_header = spec.content_type.raw_header

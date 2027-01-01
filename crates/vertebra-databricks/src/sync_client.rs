@@ -168,10 +168,6 @@ pub(crate) fn build_client(
 }
 
 /// Build per-statement [`DatabricksQueryOptions`] from Python keyword arguments.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "maps all documented query keyword arguments into DatabricksQueryOptions"
-)]
 pub(crate) fn build_query_options(
     py: Python<'_>,
     parameters_json: Option<&str>,
@@ -371,29 +367,7 @@ macro_rules! impl_databricks_client_pymethods {
         #[pymethods]
         impl $client {
             #[new]
-            #[pyo3(signature = (
-                host,
-                http_path="",
-                *,
-                token=None,
-                token_provider=None,
-                warehouse_id=None,
-                catalog=None,
-                schema=None,
-                protocol="auto",
-                wait_timeout_secs=30,
-                query_timeout_ms=None,
-                disposition="external_links",
-                ca_pem=None,
-                user_agent=None,
-                client_cert_pem=None,
-                client_key_pem=None,
-                tls_profile="compatible"
-            ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client constructor in _native.pyi"
-            )]
+            #[pyo3(signature = (host, http_path="", *, token=None, token_provider=None, warehouse_id=None, catalog=None, schema=None, protocol="auto", wait_timeout_secs=30, query_timeout_ms=None, disposition="external_links", ca_pem=None, user_agent=None, client_cert_pem=None, client_key_pem=None, tls_profile="compatible"))]
             fn new(
                 py: Python<'_>,
                 host: String,
@@ -462,22 +436,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.inner.is_closed()
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                wait_timeout_secs=None,
-                query_timeout_ms=None,
-                disposition=None,
-                byte_limit=None,
-                row_limit=None
-            ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client query signature in _native.pyi"
-            )]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, wait_timeout_secs=None, query_timeout_ms=None, disposition=None, byte_limit=None, row_limit=None))]
             fn query(
                 &self,
                 py: Python<'_>,
@@ -508,22 +467,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_query(py, sql, opts)
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                wait_timeout_secs=None,
-                query_timeout_ms=None,
-                disposition=None,
-                byte_limit=None,
-                row_limit=None
-            ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client query_arrow signature in _native.pyi"
-            )]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, wait_timeout_secs=None, query_timeout_ms=None, disposition=None, byte_limit=None, row_limit=None))]
             fn query_arrow(
                 &self,
                 py: Python<'_>,
@@ -554,14 +498,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_query_arrow(py, sql, opts)
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None))]
             fn fetch_rows(
                 &self,
                 py: Python<'_>,
@@ -588,15 +525,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_fetch_rows(py, sql, opts)
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None,
-                status=200
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None, status=200))]
             fn fetch_json_bytes(
                 &self,
                 py: Python<'_>,
@@ -621,15 +550,7 @@ macro_rules! impl_databricks_client_pymethods {
                 )
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None,
-                status=200
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None, status=200))]
             fn fetch_msgpack_bytes(
                 &self,
                 py: Python<'_>,
@@ -654,15 +575,7 @@ macro_rules! impl_databricks_client_pymethods {
                 )
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None,
-                status=200
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None, status=200))]
             fn fetch_raw_json_value(
                 &self,
                 py: Python<'_>,
@@ -685,14 +598,7 @@ macro_rules! impl_databricks_client_pymethods {
                 )
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None))]
             fn fetch_dicts(
                 &self,
                 py: Python<'_>,
@@ -719,14 +625,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_fetch_dicts(py, sql, opts)
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None))]
             fn fetch_value(
                 &self,
                 py: Python<'_>,
@@ -753,14 +652,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_fetch_value(py, sql, opts)
             }
 
-            #[pyo3(signature = (
-                sql,
-                *,
-                parameters_json=None,
-                catalog=None,
-                schema=None,
-                query_timeout_ms=None
-            ))]
+            #[pyo3(signature = (sql, *, parameters_json=None, catalog=None, schema=None, query_timeout_ms=None))]
             fn execute_dml(
                 &self,
                 py: Python<'_>,
@@ -800,20 +692,7 @@ macro_rules! impl_databricks_client_pymethods {
                 self.run_close(py)
             }
 
-            #[pyo3(signature = (
-                *,
-                catalog=None,
-                schema=None,
-                wait_timeout_secs=None,
-                query_timeout_ms=None,
-                disposition=None,
-                param_encoder=None,
-                lazy_begin=false
-            ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client cursor signature in _native.pyi"
-            )]
+            #[pyo3(signature = (*, catalog=None, schema=None, wait_timeout_secs=None, query_timeout_ms=None, disposition=None, param_encoder=None, lazy_begin=false))]
             fn cursor(
                 &self,
                 py: Python<'_>,
@@ -910,8 +789,7 @@ impl SyncDatabricksClient {
         opts: DatabricksQueryOptions,
     ) -> PyResult<Py<PyList>> {
         self.run_statement(py, sql, opts, |py, result| {
-            let dicts = rows_to_dicts(py, result)?;
-            Ok(PyList::new(py, dicts)?.unbind())
+            Ok(rows_to_dicts(py, result)?.unbind())
         })
     }
 

@@ -39,6 +39,19 @@ fn spanner_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: SpannerEr
     instantiate_gcp_exc(py, ty, &info)
 }
 
+impl From<vertebra_db::gcp::StrictTlsConfigError> for SpannerError {
+    fn from(err: vertebra_db::gcp::StrictTlsConfigError) -> Self {
+        match err {
+            vertebra_db::gcp::StrictTlsConfigError::InvalidCaPem(e) => {
+                Self::InvalidArgument(format!("invalid Spanner ca_pem certificate: {e}"))
+            }
+            vertebra_db::gcp::StrictTlsConfigError::Profile(e) => {
+                Self::Protocol(format!("invalid Spanner TLS profile config: {e}"))
+            }
+        }
+    }
+}
+
 /// Convert a native [`SpannerError`] into a typed Python `SpannerError` / `SpannerAbortedError` / `GoogleCloudAuthError`.
 pub fn spanner_error_to_py(py: Python<'_>, err: SpannerError) -> PyErr {
     match resolve_db_exceptions(py) {

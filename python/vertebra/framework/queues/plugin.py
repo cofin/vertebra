@@ -14,7 +14,7 @@ from vertebra.framework.queues.base import (
     TaskDef,
 )
 from vertebra.framework.queues.service import QueueService
-from vertebra.framework.queues.task import (
+from vertebra.framework.queues.tasks import (
     get_task_registry,
     load_task_modules,
     reset_default_queue_service,

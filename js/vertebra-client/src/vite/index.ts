@@ -1,5 +1,5 @@
 import type { Plugin, ViteDevServer } from "vite";
-import { combineSignals } from "../internal/abort";
+import { combineSignals, createTimeoutSignal } from "../internal/abort";
 import { cancelUnusedBody, isPlainObject, isSafeKey } from "../internal/http";
 
 export {
@@ -134,10 +134,8 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
   const resolvedVirtualModuleId = `\0${virtualModuleName}`;
   let lastVersion = "";
   let hadLoadError = false;
-  let generationCounter = 0;
 
   interface PollSession {
-    readonly id: number;
     readonly server: ViteDevServer;
     readonly controller: AbortController;
     interval: ReturnType<typeof setInterval> | null;
@@ -190,7 +188,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
   const pollTypes = async (session: PollSession | null): Promise<void> => {
     if (!session || session.stopped || session !== activeSession || session.inFlight) return;
     session.inFlight = true;
-    const timeoutSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(pollTimeoutMs) : undefined;
+    const { signal: timeoutSignal, cleanup: cleanupTimeout } = createTimeoutSignal(pollTimeoutMs);
     const { signal: pollSignal, cleanup } = combineSignals(session.controller.signal, timeoutSignal);
     try {
       const response = await fetch(`${cleanServerUrl}/__vertebra/types/version`, {
@@ -212,6 +210,7 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
     } catch {
       // Server might be down or aborted, ignore
     } finally {
+      cleanupTimeout?.();
       cleanup?.();
       session.inFlight = false;
       if (session.pendingRepoll && !session.stopped && session === activeSession) {
@@ -235,13 +234,9 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       if (id !== resolvedVirtualModuleId) {
         return null;
       }
+      const { signal: timeoutSignal, cleanup: cleanupTimeout } = createTimeoutSignal(pollTimeoutMs);
       try {
-        const timeoutSignal =
-          typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(pollTimeoutMs) : undefined;
-        const response = await fetch(
-          `${cleanServerUrl}/__vertebra/manifest.json`,
-          timeoutSignal ? { signal: timeoutSignal } : undefined,
-        );
+        const response = await fetch(`${cleanServerUrl}/__vertebra/manifest.json`, { signal: timeoutSignal });
         if (!response.ok) {
           cancelUnusedBody(response);
           throw new Error(`Server returned ${response.status}`);
@@ -259,6 +254,8 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         }
         console.warn("[vertebra] Failed to fetch manifest, using empty stubs:", err);
         return EMPTY_MANIFEST_MODULE;
+      } finally {
+        cleanupTimeout?.();
       }
     },
 
@@ -267,7 +264,6 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
       if (!hmr) return;
 
       const session: PollSession = {
-        id: ++generationCounter,
         server,
         controller: new AbortController(),
         interval: null,
@@ -276,9 +272,18 @@ export function vitePlugin(options: VitePluginOptions = {}): Plugin {
         stopped: false,
       };
       activeSession = session;
-      session.interval = setInterval(() => {
+      const intervalHandle = setInterval(() => {
         void pollTypes(session);
       }, intervalMs);
+      if (
+        typeof intervalHandle === "object" &&
+        intervalHandle !== null &&
+        "unref" in intervalHandle &&
+        typeof intervalHandle.unref === "function"
+      ) {
+        intervalHandle.unref();
+      }
+      session.interval = intervalHandle;
       const onHttpClose = (): void => {
         stopSession(session);
       };

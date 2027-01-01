@@ -1,6 +1,5 @@
 //! PyO3 cursor bindings for `SyncSQLiteCursor` and `AsyncSQLiteCursor`.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,7 +9,7 @@ use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-use vertebra_db::py_cursor::build_description_7tuple;
+use vertebra_db::py_cursor::{CursorStateError, TypedCursorRows, build_description_7tuple};
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 
 use crate::client::{SQLITE_COMPLETION_DRAINER_ATTR, extract_params_sequence};
@@ -18,98 +17,61 @@ use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue, StatementOutcome};
 use crate::worker::{OpCancel, SqlitePool};
 
-/// Reason a cursor rejects a call because of its own state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CursorStateError {
-    Closed,
-    InvalidArraysize,
-    NegativeFetchSize,
-}
-
 /// Buffered result and PEP 249 attributes shared by the sync and async cursors.
 struct CursorState {
-    closed: bool,
+    inner: TypedCursorRows<Vec<SqliteValue>>,
     columns: Option<Arc<[String]>>,
-    description: Option<Py<PyTuple>>,
-    rows: VecDeque<Vec<SqliteValue>>,
-    rowcount: i64,
     lastrowid: Option<i64>,
-    arraysize: usize,
 }
 
 impl CursorState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            closed: false,
+            inner: TypedCursorRows::new(),
             columns: None,
-            description: None,
-            rows: VecDeque::new(),
-            rowcount: -1,
             lastrowid: None,
-            arraysize: 1,
         }
     }
 
-    fn require_open(&self) -> Result<(), CursorStateError> {
-        if self.closed {
-            Err(CursorStateError::Closed)
-        } else {
-            Ok(())
-        }
+    const fn require_open(&self) -> Result<(), CursorStateError> {
+        self.inner.require_open()
     }
 
     /// Replace the buffered result with `outcome` and drop the cached description.
     fn install(&mut self, outcome: StatementOutcome) {
         self.columns = outcome.columns;
-        self.description = None;
-        self.rows = VecDeque::from(outcome.rows);
-        self.rowcount = outcome.rowcount;
         self.lastrowid = outcome.lastrowid;
+        self.inner.install(outcome.rows, outcome.rowcount);
     }
 
     /// Drop the buffered result and reset the statement attributes.
     fn clear_result(&mut self) {
         self.columns = None;
-        self.description = None;
-        self.rows = VecDeque::new();
-        self.rowcount = -1;
         self.lastrowid = None;
+        self.inner.clear();
     }
 
     fn take_one(&mut self) -> Result<Option<Vec<SqliteValue>>, CursorStateError> {
-        self.require_open()?;
-        Ok(self.rows.pop_front())
+        self.inner.take_one()
     }
 
     fn take_many(&mut self, size: Option<i64>) -> Result<Vec<Vec<SqliteValue>>, CursorStateError> {
-        self.require_open()?;
-        let wanted = match size {
-            None => self.arraysize,
-            Some(n) => usize::try_from(n).map_err(|_| CursorStateError::NegativeFetchSize)?,
-        };
-        let count = wanted.min(self.rows.len());
-        Ok(self.rows.drain(..count).collect())
+        self.inner.take_many(size)
     }
 
     fn take_all(&mut self) -> Result<Vec<Vec<SqliteValue>>, CursorStateError> {
-        self.require_open()?;
-        Ok(std::mem::take(&mut self.rows).into())
+        self.inner.take_all()
     }
 
     fn set_arraysize(&mut self, value: i64) -> Result<(), CursorStateError> {
-        match usize::try_from(value) {
-            Ok(size) if size >= 1 => {
-                self.arraysize = size;
-                Ok(())
-            }
-            _ => Err(CursorStateError::InvalidArraysize),
-        }
+        self.inner.set_arraysize(value)
     }
 
     /// Close the cursor; a second call changes nothing.
     fn close(&mut self) {
-        self.closed = true;
-        self.clear_result();
+        self.inner.close();
+        self.columns = None;
+        self.lastrowid = None;
     }
 }
 
@@ -239,7 +201,7 @@ impl SyncSQLiteCursor {
         let mut state = self.state.lock();
         let raised = match result {
             Ok(outcome) => {
-                if state.closed {
+                if state.inner.closed {
                     state.clear_result();
                 } else {
                     state.install(outcome);
@@ -265,7 +227,7 @@ macro_rules! impl_sqlite_cursor_methods {
             pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
                 let columns = {
                     let state = self.state.lock();
-                    if let Some(cached) = &state.description {
+                    if let Some(cached) = &state.inner.description {
                         return Ok(Some(cached.clone_ref(py)));
                     }
                     match &state.columns {
@@ -275,18 +237,18 @@ macro_rules! impl_sqlite_cursor_methods {
                 };
                 let built = description_tuple(py, &columns)?;
                 let mut state = self.state.lock();
-                if let Some(cached) = &state.description {
+                if let Some(cached) = &state.inner.description {
                     return Ok(Some(cached.clone_ref(py)));
                 }
                 if state.columns.as_deref() == Some(&*columns) {
-                    state.description = Some(built.clone_ref(py));
+                    state.inner.description = Some(built.clone_ref(py));
                 }
                 Ok(Some(built))
             }
 
             #[getter]
             pub fn rowcount(&self) -> i64 {
-                self.state.lock().rowcount
+                self.state.lock().inner.rowcount
             }
 
             #[getter]
@@ -296,7 +258,7 @@ macro_rules! impl_sqlite_cursor_methods {
 
             #[getter]
             pub fn arraysize(&self) -> usize {
-                self.state.lock().arraysize
+                self.state.lock().inner.arraysize
             }
 
             #[setter]
@@ -511,7 +473,7 @@ impl AsyncSQLiteCursor {
             },
             move |_py, (outcome, guard): (StatementOutcome, Arc<ExecutingGuard>)| {
                 guard.settle_with(|state| {
-                    if state.closed {
+                    if state.inner.closed {
                         state.clear_result();
                     } else {
                         state.install(outcome);

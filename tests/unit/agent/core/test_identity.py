@@ -1433,3 +1433,71 @@ def test_parse_literal_ip_handles_octal_and_shorthand_ipv4(raw_host: str, expect
 def test_is_loopback_host_handles_ipv6_zones_and_ipv4_mapped(raw_host: str, expected: bool) -> None:
     """is_loopback_host accepts IPv4-mapped loopback IPv6 and rejects IPv4 zone suffixes."""
     assert is_loopback_host(raw_host) is expected
+
+
+async def test_iap_identity_source_resolve_async_warm_cache_and_lock_free_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IapIdentitySource resolves warm JWKs on the event loop and fetches misses without holding its lock."""
+    audience = "/projects/123456789/global/backendServices/987654321"
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = json.loads(ECAlgorithm.to_jwk(key.public_key()))
+    public_jwk["kid"] = "iap-async-kid"
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "iss": IAP_ISSUER,
+            "aud": audience,
+            "sub": "accounts.google.com:77",
+            "email": "async@example.com",
+            "iat": now - 10,
+            "exp": now + 300,
+        },
+        key,
+        algorithm="ES256",
+        headers={"kid": "iap-async-kid"},
+    )
+    lock_held_during_fetch: list[bool] = []
+    run_sync_calls = 0
+    real_run_sync: Any = identity_mod.__dict__["run_sync"]
+
+    async def _counting_run_sync(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal run_sync_calls
+        run_sync_calls += 1
+        return await real_run_sync(fn, *args, **kwargs)
+
+    class _LockCheckingSyncClient:
+        def request(self, method: str, url: str, **_kwargs: Any) -> HttpResponse:
+            _ = (method, url)
+            acquired = source._lock.acquire(blocking=False)
+            if acquired:
+                source._lock.release()
+            lock_held_during_fetch.append(not acquired)
+            return _json_reply(200, {"keys": [public_jwk]})
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(identity_mod, "run_sync", _counting_run_sync)
+    source = IapIdentitySource(
+        audience,
+        key_url="https://iap.example.com/jwks",
+        sync_client=_LockCheckingSyncClient(),
+    )
+    assert isinstance(source, AsyncIdentitySource)
+    first = await resolve_caller_identity(source, {IAP_ASSERTION_HEADER: token}, "10.0.0.1", raw_path="/mcp")
+    assert first is not None and first.user_id == "accounts.google.com:77"
+    assert lock_held_during_fetch == [False]
+    assert run_sync_calls == 1
+
+    second = await resolve_caller_identity(source, {IAP_ASSERTION_HEADER: token}, "10.0.0.1", raw_path="/mcp")
+    assert second is not None and second.user_id == "accounts.google.com:77"
+    assert run_sync_calls == 1
+
+
+def test_resolved_identity_source_is_slotted() -> None:
+    """ResolvedIdentitySource uses slots and returns the pre-resolved CallerIdentity."""
+    caller = CallerIdentity(user_id="pre-resolved", auth_scheme="iap")
+    source = identity_mod.ResolvedIdentitySource(caller)
+    assert not hasattr(source, "__dict__")
+    assert source.resolve(IdentityRequest(headers={})) is caller

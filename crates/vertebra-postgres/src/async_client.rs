@@ -887,7 +887,7 @@ impl AsyncPostgresArrowStream {
     }
 
     fn spawn_aclose_inner<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let _ = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let _ = crate::cursor::ensure_running_loop(py)?;
         match self.shared.begin_aclose() {
             AsyncArrowCloseStart::ImmediateNoOp => {
                 let awaitable = spawn_rust_db_task_with_attr(
@@ -948,7 +948,7 @@ impl AsyncPostgresArrowStream {
 
     /// Reserve an `OperationGeneration`, advance the portal off the event loop, and resolve to the next `vertebra._vertebra.ArrowCursor` batch.
     pub fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let _ = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let _ = crate::cursor::ensure_running_loop(py)?;
         let start = self
             .shared
             .begin_fetch_step()
@@ -1444,7 +1444,7 @@ impl AsyncPostgresListener {
 
     /// Await the next `(pid, channel, payload_bytes, reconnected_gap)` notification tuple or `None` after `aclose()`.
     pub fn next<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let _ = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let _ = crate::cursor::ensure_running_loop(py)?;
         let call_id = self
             .next_ctl
             .try_claim()
@@ -2333,10 +2333,6 @@ impl_pg_client_pymethods!(
         /// Open a dedicated non-pooled `Direct`/`Session` logical `pgoutput` replication supervisor asynchronously
         /// via `_vertebra_postgres_completion_drainer`.
         #[pyo3(signature = (slot, publication, *, start_lsn = None, queue_capacity = 1024, reconnect = true, proto_version = 1, streaming = false))]
-        #[allow(
-            clippy::too_many_arguments,
-            reason = "PyO3 method signature matches Python open_replication keyword arguments"
-        )]
         pub fn open_replication<'py>(
             &self,
             py: Python<'py>,

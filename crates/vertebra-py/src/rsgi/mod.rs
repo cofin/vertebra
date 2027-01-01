@@ -1,5 +1,6 @@
 //! RSGI 2.0 protocol, scope, asyncio binding, and sync binding module.
 
+mod common;
 pub mod http;
 pub(crate) mod mount;
 pub mod scope;

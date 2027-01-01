@@ -6,7 +6,12 @@ import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from vertebra.extensions.litestar.offload import is_empty_sentinel, supports_v2_layer_resolution
+from vertebra.extensions.litestar._compat import (
+    get_litestar_exception_cls,
+    is_empty_sentinel,
+    resolve_handler_attr,
+    supports_v2_layer_resolution,
+)
 from vertebra.typing import Empty
 from vertebra.utils.module_loader import import_optional
 
@@ -22,7 +27,7 @@ __all__ = (
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_CODECS_LOCK = threading.Lock()
-_DEFAULT_LITESTAR_CODECS: tuple[dict[Any, Any], tuple[Any, ...]] | None = None
+_DEFAULT_LITESTAR_CODECS: tuple[Mapping[Any, Any], tuple[Any, ...]] | None = None
 
 
 def has_lifecycle_hook(handler: Any, app: Any, attr_name: str, resolve_name: str) -> bool:
@@ -81,7 +86,10 @@ def resolve_sync_to_thread(handler: Any) -> bool:
             resolved = resolve_fn()
             if not is_empty_sentinel(resolved):
                 return bool(resolved)
-    return False
+    raw_fn = getattr(handler, "fn", None)
+    unwrapped_fn = getattr(raw_fn, "value", raw_fn)
+    unwrapped_type = type(unwrapped_fn)
+    return unwrapped_type.__name__ == "AsyncCallable" and unwrapped_type.__module__.startswith("litestar.")
 
 
 def is_debug_or_pdb_enabled(app: Any) -> bool:
@@ -110,22 +118,27 @@ def handler_has_dependencies_or_dto(handler: Any) -> bool:
     setup = getattr(handler, "_injection_setup", None)
     if setup is not None and getattr(setup, "fn_has_dependencies_to_resolve", False):
         return True
-    if supports_v2_layer_resolution(handler):
-        resolve_deps = getattr(handler, "resolve_dependencies", None)
-        if callable(resolve_deps) and resolve_deps():
-            return True
-    raw_deps = getattr(handler, "dependencies", None)
-    if not is_empty_sentinel(raw_deps) and bool(raw_deps):
+    exc_cls = get_litestar_exception_cls()
+    try:
+        deps = resolve_handler_attr(handler, "dependencies", "resolve_dependencies", default=None)
+    except BaseException as exc:
+        if exc_cls is None or not isinstance(exc, exc_cls):
+            raise
+        deps = None
+    if not is_empty_sentinel(deps) and bool(deps):
         return True
 
-    for dto_attr, resolve_attr in (("dto", "resolve_data_dto"), ("return_dto", "resolve_return_dto")):
-        if supports_v2_layer_resolution(handler):
-            resolve_dto = getattr(handler, resolve_attr, None)
-            if callable(resolve_dto):
-                if not is_empty_sentinel(resolve_dto()):
-                    return True
-                continue
-        if not is_empty_sentinel(getattr(handler, dto_attr, None)):
+    for dto_attrs, resolve_attr in (
+        (("dto", "data_dto"), "resolve_data_dto"),
+        (("return_dto",), "resolve_return_dto"),
+    ):
+        try:
+            dto_val = resolve_handler_attr(handler, dto_attrs, resolve_attr, default=None)
+        except BaseException as exc:
+            if exc_cls is None or not isinstance(exc, exc_cls):
+                raise
+            dto_val = None
+        if not is_empty_sentinel(dto_val):
             return True
     return False
 
@@ -152,6 +165,7 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
         if not is_empty_sentinel(raw_val) and bool(raw_val):
             return True
 
+    default_encoders, _default_decoders = _get_default_litestar_codecs()
     for codec_attr, resolve_codec in (
         ("type_encoders", "resolve_type_encoders"),
         ("type_decoders", "resolve_type_decoders"),
@@ -160,6 +174,7 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
         if (
             not is_empty_sentinel(raw_codec)
             and bool(raw_codec)
+            and not (codec_attr == "type_encoders" and raw_codec is default_encoders)
             and (v2_layers or _has_custom_litestar_app_codecs(handler, codec_attr))
         ):
             return True
@@ -201,7 +216,13 @@ def handler_has_custom_response_metadata(handler: Any) -> bool:
     return bool(not is_empty_sentinel(resp_cls) and getattr(resp_cls, "__name__", "Response") != "Response")
 
 
-def _get_default_litestar_codecs() -> tuple[dict[Any, Any], tuple[Any, ...]]:
+def _get_default_litestar_codecs() -> tuple[Mapping[Any, Any], tuple[Any, ...]]:
+    """Return baseline Litestar encoders and decoders without instantiating an app when both defaults exist.
+
+    Litestar 2.25 omits ``DEFAULT_TYPE_DECODERS`` and populates ``app.type_encoders`` via
+    plugins separately from ``msgspec_hooks.DEFAULT_TYPE_ENCODERS``, so both module constants
+    must be present before skipping the cached ``Litestar()`` inspection fallback.
+    """
     global _DEFAULT_LITESTAR_CODECS
     cached = _DEFAULT_LITESTAR_CODECS
     if cached is not None:
@@ -210,13 +231,25 @@ def _get_default_litestar_codecs() -> tuple[dict[Any, Any], tuple[Any, ...]]:
         cached = _DEFAULT_LITESTAR_CODECS
         if cached is not None:
             return cached
+        msgspec_hooks_mod = import_optional("litestar.serialization.msgspec_hooks")
+        serialization_mod = import_optional("litestar.serialization")
+        default_encoders = getattr(msgspec_hooks_mod, "DEFAULT_TYPE_ENCODERS", None)
+        if default_encoders is None:
+            default_encoders = getattr(serialization_mod, "DEFAULT_TYPE_ENCODERS", None)
+        default_decoders = getattr(msgspec_hooks_mod, "DEFAULT_TYPE_DECODERS", None)
+        if default_decoders is None:
+            default_decoders = getattr(serialization_mod, "DEFAULT_TYPE_DECODERS", None)
+        if isinstance(default_encoders, Mapping) and default_decoders is not None:
+            _DEFAULT_LITESTAR_CODECS = (default_encoders, tuple(default_decoders))
+            return _DEFAULT_LITESTAR_CODECS
         litestar_mod = import_optional("litestar")
         if litestar_mod is None or not hasattr(litestar_mod, "Litestar"):
             _DEFAULT_LITESTAR_CODECS = ({}, ())
             return _DEFAULT_LITESTAR_CODECS
         try:
             baseline = litestar_mod.Litestar()
-            encoders = dict(getattr(baseline, "type_encoders", None) or {})
+            raw_encoders = getattr(baseline, "type_encoders", None)
+            encoders: Mapping[Any, Any] = raw_encoders if isinstance(raw_encoders, Mapping) else {}
             decoders = tuple(getattr(baseline, "type_decoders", None) or ())
         except Exception:
             _logger.debug("Failed to inspect default Litestar codecs", exc_info=True)
@@ -243,9 +276,10 @@ def _callable_identity(fn: Any) -> Any:
 def _has_custom_litestar_app_codecs(layer: Any, codec_attr: str) -> bool:
     default_encoders, default_decoders = _get_default_litestar_codecs()
     if codec_attr == "type_decoders":
-        decoders: tuple[Any, ...] = tuple(getattr(layer, "type_decoders", None) or ())
-        if not decoders:
+        raw_decoders = getattr(layer, "type_decoders", None)
+        if not raw_decoders or raw_decoders is default_decoders:
             return False
+        decoders: tuple[Any, ...] = tuple(raw_decoders)
         default_identities = {
             (_callable_identity(item[0]), _callable_identity(item[1]))
             if isinstance(item, tuple) and len(item) == 2
@@ -262,7 +296,7 @@ def _has_custom_litestar_app_codecs(layer: Any, codec_attr: str) -> bool:
                 return True
         return False
     encoders = getattr(layer, "type_encoders", None) or {}
-    if not encoders:
+    if not encoders or encoders is default_encoders:
         return False
     if not isinstance(encoders, Mapping):
         return True

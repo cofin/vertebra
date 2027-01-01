@@ -31,6 +31,38 @@ pub use crate::sql::{normalize_named_sql, validate_sql_identifier};
 
 pub(crate) const DUCKDB_COMPLETION_DRAINER_ATTR: &str = "_vertebra_duckdb_completion_drainer";
 
+#[pyfunction]
+fn evict_idle_readers_after_seconds(
+    py: Python<'_>,
+    client: &SyncDuckDBClient,
+    seconds: f64,
+) -> PyResult<()> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "seconds must be finite and >= 0.0",
+        ));
+    }
+    let delta = std::time::Duration::from_secs_f64(seconds);
+    py.detach(|| {
+        client
+            .inner
+            .evict_idle_readers_at(std::time::Instant::now() + delta);
+    });
+    Ok(())
+}
+
+fn register_testing_helpers(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    let testing = PyModule::new(py, "vertebra.db.adapters.duckdb._native._testing")?;
+    testing.setattr("__doc__", "Internal native DuckDB test helpers.")?;
+    testing.add_function(wrap_pyfunction!(
+        evict_idle_readers_after_seconds,
+        &testing
+    )?)?;
+    // Attach via setattr rather than add_submodule so `_testing` stays out of `__all__`.
+    m.setattr("_testing", &testing)
+}
+
 /// Native `vertebra.db.adapters.duckdb._native` Python extension module.
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -70,5 +102,6 @@ pub fn _duckdb(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "broker_engine_capsule",
         ],
     )?;
+    register_testing_helpers(m)?;
     Ok(())
 }

@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import msgspec
 import pytest
@@ -89,7 +89,7 @@ def test_json_formatter_outputs_valid_json() -> None:
     assert "ts" in data
 
 
-def _raise_value_error(message: str) -> None:
+def _raise_value_error(message: str) -> NoReturn:
     raise ValueError(message)
 
 
@@ -355,8 +355,8 @@ def test_dev_formatter_renders_traceback_locals_toggle(
         tracebacks_show_locals=show_locals,
     )
     logger = logging.getLogger("vertebra.test.dev_traceback")
+    local_secret = "trace-marker-42"
     try:
-        local_secret = "trace-marker-42"
         _raise_value_error("boom")
     except ValueError:
         logger.exception("failed")
@@ -598,8 +598,8 @@ def test_configure_logging_from_env_renders_traceback_options(
     root.handlers = []
     configure_logging_from_env(preserve_user_handlers=False)
     logger = logging.getLogger("vertebra.test.env_traceback")
+    local_secret = "env-trace-marker-99"
     try:
-        local_secret = "env-trace-marker-99"
         _raise_value_error("env-boom")
     except ValueError:
         logger.exception("env-failed")

@@ -3,7 +3,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -16,6 +16,7 @@ from vertebra.agent.core.schema import (
 from vertebra.agent.mcp.auth import OpaqueTokenVerifier
 from vertebra.agent.mcp.models import UI_MIME_TYPE
 from vertebra.agent.mcp.service import MCPCore
+from vertebra.utils.json_pointer import resolve_json_pointer
 from vertebra.utils.validation import contains_control_or_whitespace, validate_https_url
 
 if TYPE_CHECKING:
@@ -1096,15 +1097,10 @@ def _resolve_internal_ref(root: Any, ref: str) -> bool:
         return True
     if not ref.startswith("#/"):
         return False
-    current: Any = root
-    for raw_segment in ref[2:].split("/"):
-        segment = unquote(raw_segment).replace("~1", "/").replace("~0", "~")
-        if isinstance(current, Mapping) and segment in current:
-            current = current[segment]
-        elif isinstance(current, list) and segment.isdigit() and int(segment) < len(current):
-            current = current[int(segment)]
-        else:
-            return False
+    try:
+        resolve_json_pointer(root, ref, list_only=True)
+    except (LookupError, ValueError):
+        return False
     return True
 
 

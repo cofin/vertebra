@@ -7,7 +7,7 @@ import sys
 import unittest._log
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import msgspec
 import pytest
@@ -596,7 +596,7 @@ def test_log_handler_prefers_explicit_trace_fields_and_breaks_cycles() -> None:
 def test_deduplicated_formatters_and_log_handler_preserve_exact_output() -> None:
     """LogHandler (plain/JSON), DevFormatter, StructuredFormatter, and JsonFormatter share helpers with exact parity."""
 
-    def _fail() -> None:
+    def _fail() -> NoReturn:
         msg = "boom"
         raise ValueError(msg)
 

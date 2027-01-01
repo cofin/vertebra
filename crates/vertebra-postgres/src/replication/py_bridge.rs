@@ -15,6 +15,7 @@ use crate::sync_client::{
     extract_strict_i64, extract_strict_opt_i64,
 };
 use pyo3::exceptions::{PyStopAsyncIteration, PyTypeError, PyValueError};
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
@@ -107,12 +108,18 @@ fn dedup_key_to_python<'py>(
     dedup: &ReplicationDedupKey,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("system_identifier", dedup.system_identifier.as_str())?;
-    out.set_item("slot", dedup.slot.as_str())?;
-    out.set_item("begin_final_lsn", dedup.begin_final_lsn)?;
-    out.set_item("transaction_ordinal", dedup.transaction_ordinal)?;
+    out.set_item(
+        intern!(py, "system_identifier"),
+        dedup.system_identifier.as_str(),
+    )?;
+    out.set_item(intern!(py, "slot"), dedup.slot.as_str())?;
+    out.set_item(intern!(py, "begin_final_lsn"), dedup.begin_final_lsn)?;
+    out.set_item(
+        intern!(py, "transaction_ordinal"),
+        dedup.transaction_ordinal,
+    )?;
     if let Some(stream_xid) = dedup.stream_xid {
-        out.set_item("stream_xid", stream_xid)?;
+        out.set_item(intern!(py, "stream_xid"), stream_xid)?;
     }
     Ok(out)
 }
@@ -122,23 +129,22 @@ fn relation_schema_to_python<'py>(
     relation: &PgOutputRelationSchema,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("relation_oid", relation.relation_oid)?;
-    out.set_item("namespace", relation.namespace.as_str())?;
-    out.set_item("name", relation.name.as_str())?;
-    out.set_item(
-        "replica_identity",
-        char::from(relation.replica_identity).to_string(),
-    )?;
-    let cols = PyList::empty(py);
+    out.set_item(intern!(py, "relation_oid"), relation.relation_oid)?;
+    out.set_item(intern!(py, "namespace"), relation.namespace.as_str())?;
+    out.set_item(intern!(py, "name"), relation.name.as_str())?;
+    let mut replica_buf = [0u8; 4];
+    let replica_identity = char::from(relation.replica_identity).encode_utf8(&mut replica_buf);
+    out.set_item(intern!(py, "replica_identity"), &*replica_identity)?;
+    let mut cols = Vec::with_capacity(relation.columns.len());
     for col in relation.columns.iter() {
         let col_dict = PyDict::new(py);
-        col_dict.set_item("is_key", col.is_key)?;
-        col_dict.set_item("name", col.name.as_str())?;
-        col_dict.set_item("type_oid", col.type_oid)?;
-        col_dict.set_item("type_modifier", col.type_modifier)?;
-        cols.append(col_dict)?;
+        col_dict.set_item(intern!(py, "is_key"), col.is_key)?;
+        col_dict.set_item(intern!(py, "name"), col.name.as_str())?;
+        col_dict.set_item(intern!(py, "type_oid"), col.type_oid)?;
+        col_dict.set_item(intern!(py, "type_modifier"), col.type_modifier)?;
+        cols.push(col_dict);
     }
-    out.set_item("columns", cols)?;
+    out.set_item(intern!(py, "columns"), PyList::new(py, cols)?)?;
     Ok(out)
 }
 
@@ -155,8 +161,11 @@ pub fn replication_stream_event_to_python(
             generation,
         } => {
             let payload = PyDict::new(py);
-            payload.set_item("identity", verified_identity_to_python(py, identity)?)?;
-            payload.set_item("acknowledged_lsn", *acknowledged_lsn)?;
+            payload.set_item(
+                intern!(py, "identity"),
+                verified_identity_to_python(py, identity)?,
+            )?;
+            payload.set_item(intern!(py, "acknowledged_lsn"), *acknowledged_lsn)?;
             Ok(py_types
                 .replication_record
                 .bind(py)
@@ -172,10 +181,10 @@ pub fn replication_stream_event_to_python(
                     begin_final_lsn,
                     commit_time_pg_us,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("begin_final_lsn", *begin_final_lsn)?;
-                    payload.set_item("commit_time_pg_us", *commit_time_pg_us)?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "begin_final_lsn"), *begin_final_lsn)?;
+                    payload.set_item(intern!(py, "commit_time_pg_us"), *commit_time_pg_us)?;
                     ("begin", None)
                 }
                 ReplicationRecord::Insert {
@@ -184,11 +193,14 @@ pub fn replication_stream_event_to_python(
                     relation,
                     new_tuple,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("relation", relation_schema_to_python(py, relation)?)?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
                     payload.set_item(
-                        "new_tuple",
+                        intern!(py, "relation"),
+                        relation_schema_to_python(py, relation)?,
+                    )?;
+                    payload.set_item(
+                        intern!(py, "new_tuple"),
                         pgoutput_tuple_to_python_dict(py, relation, new_tuple)?,
                     )?;
                     ("insert", None)
@@ -201,17 +213,20 @@ pub fn replication_stream_event_to_python(
                     old_tuple,
                     new_tuple,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("relation", relation_schema_to_python(py, relation)?)?;
-                    payload.set_item("old_kind", old_kind.map(old_tuple_kind_str))?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(
+                        intern!(py, "relation"),
+                        relation_schema_to_python(py, relation)?,
+                    )?;
+                    payload.set_item(intern!(py, "old_kind"), old_kind.map(old_tuple_kind_str))?;
                     let old_py = match old_tuple {
                         Some(tuple) => Some(pgoutput_tuple_to_python_dict(py, relation, tuple)?),
                         None => None,
                     };
-                    payload.set_item("old_tuple", old_py)?;
+                    payload.set_item(intern!(py, "old_tuple"), old_py)?;
                     payload.set_item(
-                        "new_tuple",
+                        intern!(py, "new_tuple"),
                         pgoutput_tuple_to_python_dict(py, relation, new_tuple)?,
                     )?;
                     ("update", None)
@@ -223,12 +238,15 @@ pub fn replication_stream_event_to_python(
                     old_kind,
                     old_tuple,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("relation", relation_schema_to_python(py, relation)?)?;
-                    payload.set_item("old_kind", old_tuple_kind_str(*old_kind))?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
                     payload.set_item(
-                        "old_tuple",
+                        intern!(py, "relation"),
+                        relation_schema_to_python(py, relation)?,
+                    )?;
+                    payload.set_item(intern!(py, "old_kind"), old_tuple_kind_str(*old_kind))?;
+                    payload.set_item(
+                        intern!(py, "old_tuple"),
                         pgoutput_tuple_to_python_dict(py, relation, old_tuple)?,
                     )?;
                     ("delete", None)
@@ -240,15 +258,15 @@ pub fn replication_stream_event_to_python(
                     cascade,
                     restart_identity,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    let rel_list = PyList::empty(py);
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    let mut rel_list = Vec::with_capacity(relations.len());
                     for rel in relations {
-                        rel_list.append(relation_schema_to_python(py, rel)?)?;
+                        rel_list.push(relation_schema_to_python(py, rel)?);
                     }
-                    payload.set_item("relations", rel_list)?;
-                    payload.set_item("cascade", *cascade)?;
-                    payload.set_item("restart_identity", *restart_identity)?;
+                    payload.set_item(intern!(py, "relations"), PyList::new(py, rel_list)?)?;
+                    payload.set_item(intern!(py, "cascade"), *cascade)?;
+                    payload.set_item(intern!(py, "restart_identity"), *restart_identity)?;
                     ("truncate", None)
                 }
                 ReplicationRecord::Message {
@@ -263,12 +281,12 @@ pub fn replication_stream_event_to_python(
                         Some(key) => Some(dedup_key_to_python(py, key)?),
                         None => None,
                     };
-                    payload.set_item("dedup", dedup_py)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("transactional", *transactional)?;
-                    payload.set_item("message_lsn", *message_lsn)?;
-                    payload.set_item("prefix", prefix.as_str())?;
-                    payload.set_item("content", PyBytes::new(py, content.as_ref()))?;
+                    payload.set_item(intern!(py, "dedup"), dedup_py)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "transactional"), *transactional)?;
+                    payload.set_item(intern!(py, "message_lsn"), *message_lsn)?;
+                    payload.set_item(intern!(py, "prefix"), prefix.as_str())?;
+                    payload.set_item(intern!(py, "content"), PyBytes::new(py, content.as_ref()))?;
                     ("message", None)
                 }
                 ReplicationRecord::Commit {
@@ -281,23 +299,23 @@ pub fn replication_stream_event_to_python(
                     origin_name,
                     origin_lsn,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("flags", *flags)?;
-                    payload.set_item("commit_lsn", *commit_lsn)?;
-                    payload.set_item("commit_end_lsn", *commit_end_lsn)?;
-                    payload.set_item("commit_time_pg_us", *commit_time_pg_us)?;
-                    payload.set_item("origin_name", origin_name.as_deref())?;
-                    payload.set_item("origin_lsn", *origin_lsn)?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "flags"), *flags)?;
+                    payload.set_item(intern!(py, "commit_lsn"), *commit_lsn)?;
+                    payload.set_item(intern!(py, "commit_end_lsn"), *commit_end_lsn)?;
+                    payload.set_item(intern!(py, "commit_time_pg_us"), *commit_time_pg_us)?;
+                    payload.set_item(intern!(py, "origin_name"), origin_name.as_deref())?;
+                    payload.set_item(intern!(py, "origin_lsn"), *origin_lsn)?;
                     ("commit", Some(*commit_end_lsn))
                 }
                 ReplicationRecord::StreamStart { xid, first_segment } => {
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("first_segment", *first_segment)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "first_segment"), *first_segment)?;
                     ("stream_start", None)
                 }
                 ReplicationRecord::StreamStop { xid } => {
-                    payload.set_item("xid", *xid)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
                     ("stream_stop", None)
                 }
                 ReplicationRecord::StreamCommit {
@@ -310,19 +328,19 @@ pub fn replication_stream_event_to_python(
                     origin_name,
                     origin_lsn,
                 } => {
-                    payload.set_item("dedup", dedup_key_to_python(py, dedup)?)?;
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("flags", *flags)?;
-                    payload.set_item("commit_lsn", *commit_lsn)?;
-                    payload.set_item("commit_end_lsn", *commit_end_lsn)?;
-                    payload.set_item("commit_time_pg_us", *commit_time_pg_us)?;
-                    payload.set_item("origin_name", origin_name.as_deref())?;
-                    payload.set_item("origin_lsn", *origin_lsn)?;
+                    payload.set_item(intern!(py, "dedup"), dedup_key_to_python(py, dedup)?)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "flags"), *flags)?;
+                    payload.set_item(intern!(py, "commit_lsn"), *commit_lsn)?;
+                    payload.set_item(intern!(py, "commit_end_lsn"), *commit_end_lsn)?;
+                    payload.set_item(intern!(py, "commit_time_pg_us"), *commit_time_pg_us)?;
+                    payload.set_item(intern!(py, "origin_name"), origin_name.as_deref())?;
+                    payload.set_item(intern!(py, "origin_lsn"), *origin_lsn)?;
                     ("stream_commit", Some(*commit_end_lsn))
                 }
                 ReplicationRecord::StreamAbort { xid, subxact_xid } => {
-                    payload.set_item("xid", *xid)?;
-                    payload.set_item("subxact_xid", *subxact_xid)?;
+                    payload.set_item(intern!(py, "xid"), *xid)?;
+                    payload.set_item(intern!(py, "subxact_xid"), *subxact_xid)?;
                     ("stream_abort", None)
                 }
             };
@@ -504,7 +522,7 @@ impl AsyncPostgresReplication {
         py: Python<'py>,
         stop_on_none: bool,
     ) -> PyResult<Bound<'py, TaskAwaitable>> {
-        let _ = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let _ = crate::cursor::ensure_running_loop(py)?;
         let (call_id, guard) = self.next_ctl.try_claim(py)?;
         let ctl_worker = Arc::clone(&self.next_ctl);
         let supervisor = Arc::clone(&self.supervisor);
@@ -1007,7 +1025,7 @@ fn extract_replication_ddl_config(
             apply_config_entry(&mut raw, &key, &v)?;
         }
     } else {
-        let mapping_abc = py.import("collections.abc")?.getattr("Mapping")?;
+        let mapping_abc = crate::bind_plan::abc_mapping_type(py)?;
         if !config.is_instance(&mapping_abc)? {
             return Err(PyTypeError::new_err(
                 "expected AsyncPostgresClient or config mapping",
@@ -1078,10 +1096,6 @@ pub(crate) fn spawn_replication_identity<'py>(
     Bound::new(py, awaitable)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "PyO3 spawn bridge forwards validated replication keyword arguments"
-)]
 pub(crate) fn spawn_open_replication<'py>(
     py: Python<'py>,
     session: &Arc<crate::session::SessionHandle>,

@@ -302,12 +302,19 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[pyfunction]
+fn advance_lease_broker_clock_ms(broker: &broker::LeaseBroker, ms: u64) {
+    broker.advance_clock_ms(ms);
+}
+
 fn register_testing_helpers(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     let testing = PyModule::new(py, "vertebra._testing")?;
     testing.setattr("__doc__", "Native test and benchmark helpers.")?;
     testing.add_class::<transport::TestResponseSink>()?;
+    testing.add_function(wrap_pyfunction!(advance_lease_broker_clock_ms, &testing)?)?;
     sse::register_testing(&testing)?;
+    telemetry::register_testing(&testing)?;
     webtransport::register_testing(&testing)?;
     // Attach via setattr rather than add_submodule so `_testing` stays out of `__all__`.
     // `vertebra/_testing.py` re-exports these helpers as an importable module.

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NewType, TypeA
 from uuid import UUID
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.di.core import Dependency
 from vertebra.framework.params.markers import (
@@ -28,7 +27,7 @@ from vertebra.framework.params.markers import (
 )
 from vertebra.typing import Empty, EmptyType
 from vertebra.utils.module_loader import import_optional
-from vertebra.utils.type_guards import substitute_type_params
+from vertebra.utils.type_guards import is_msgspec_struct_type, substitute_type_params
 
 if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
@@ -564,7 +563,7 @@ def _is_structured_body_type(annotation: Any) -> bool:
     stripped = _strip_annotated(annotation)
     if inspect.isclass(stripped):
         return (
-            is_struct_type(stripped)
+            is_msgspec_struct_type(stripped)
             or dataclasses.is_dataclass(stripped)
             or hasattr(stripped, "__pydantic_validator__")
             or hasattr(stripped, "__attrs_attrs__")

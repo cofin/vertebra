@@ -288,7 +288,7 @@ fn lower_module<'a>(
             ))
         })?;
         let digest = Sha256::digest(&bytes);
-        let short_hash = &hex::encode(digest)[..8];
+        let short_hash = hex::encode(&digest[..4]);
         let stem = module
             .path
             .file_stem()

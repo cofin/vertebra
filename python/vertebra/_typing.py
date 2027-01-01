@@ -219,13 +219,18 @@ _LAZY_ATTR_LOCK: Final[threading.Lock] = threading.Lock()
 _dependency_cache: dict[str, bool] = {}
 
 
+def is_initialized_module(module: Any) -> bool:
+    """Return True when ``module`` is loaded and not currently mid-initialization."""
+    return module is not None and not getattr(getattr(module, "__spec__", None), "_initializing", False)
+
+
 def module_available(module_name: str) -> bool:
     """Return True if the given module can be resolved."""
     global _dependency_cache
     cached_mod = sys.modules.get(module_name, _MISSING_MODULE)
     if cached_mod is None:
         return False
-    if cached_mod is not _MISSING_MODULE and not getattr(getattr(cached_mod, "__spec__", None), "_initializing", False):
+    if cached_mod is not _MISSING_MODULE and is_initialized_module(cached_mod):
         return True
 
     cached = _dependency_cache.get(module_name)

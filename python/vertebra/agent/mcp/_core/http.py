@@ -1,7 +1,5 @@
 """HTTP transport, header validation, CORS, and ETag handler mixin for ``MCPCore``."""
 
-import contextlib
-import functools
 import secrets
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -10,6 +8,7 @@ import msgspec
 
 from vertebra.agent.confirmation import SyncConfirmationGate
 from vertebra.agent.core.context import AgentContext, LoweredHeaders
+from vertebra.agent.core.http import match_etag, parse_accept_header
 from vertebra.agent.core.jsonrpc import (
     FRAME_KIND_BATCH_REQUEST,
     FRAME_KIND_NOTIFICATION,
@@ -280,7 +279,7 @@ class HttpHandlers(CoreBase):
             cached = self._cached_page(cast("str", frame_method), params, context)
             if cached is not None:
                 cached_etag = page_etag(cached, self.caller_owner(context))
-                if self._match_etag(if_none_match, cached_etag):
+                if match_etag(if_none_match, cached_etag):
                     return None, MCPHttpResponse(
                         status=304, headers={"ETag": cached_etag, "MCP-Protocol-Version": negotiated.version}
                     )
@@ -289,7 +288,7 @@ class HttpHandlers(CoreBase):
             current_etag is not None
             and not negotiated.stateless
             and not self._has_protected_skills
-            and self._match_etag(if_none_match, current_etag)
+            and match_etag(if_none_match, current_etag)
         ):
             not_mod_headers: dict[str, str] = {
                 "ETag": current_etag,
@@ -320,7 +319,7 @@ class HttpHandlers(CoreBase):
             if negotiated.stateless:
                 response_etag = context.metadata.get("mcp_response_etag")
                 current_etag = str(response_etag) if response_etag else None
-                if current_etag is not None and self._match_etag(if_none_match, current_etag):
+                if current_etag is not None and match_etag(if_none_match, current_etag):
                     return MCPHttpResponse(
                         status=304, headers={"ETag": current_etag, "MCP-Protocol-Version": negotiated.version}
                     )
@@ -395,70 +394,26 @@ class HttpHandlers(CoreBase):
             header in _MCP_ROUTING_HEADERS or header.startswith("mcp-param-") for header in duplicated_headers
         ):
             return self._header_error("Duplicate MCP routing headers", frame_id)
-        preliminary = self._negotiate_protocol(
+        mcp_method_header = lower_headers.get("mcp-method")
+        mcp_name_header = lower_headers.get("mcp-name")
+        resolved_session = await self._resolve_post_session_and_protocol(
             header_version=header_version,
             meta_version=meta_version,
             session_id=session_id,
+            frame_kind=frame_kind,
             frame_method=frame_method,
-            req_id=frame_id,
+            frame_id=frame_id,
+            decoded_body=decoded_body,
+            lower_headers=lower_headers,
+            mcp_method_header=mcp_method_header,
+            mcp_name_header=mcp_name_header,
+            context=context,
         )
-        if isinstance(preliminary, MCPHttpResponse):
-            return preliminary
+        if isinstance(resolved_session, MCPHttpResponse):
+            return resolved_session
+        session, negotiated = resolved_session
 
-        mcp_method_header = lower_headers.get("mcp-method")
-        mcp_name_header = lower_headers.get("mcp-name")
-        if frame_kind == FRAME_KIND_BATCH_REQUEST and (
-            mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers)
-        ):
-            return self._jsonrpc_http_error(
-                status=400,
-                code=HEADER_MISMATCH,
-                message="Mcp-Method, Mcp-Name, and Mcp-Param-* headers cannot be used with JSON-RPC batch requests",
-            )
-
-        session: MCPSession | None = None
-        if not preliminary.stateless and session_id is not None and frame_method != "initialize":
-            session = await self.session_store.get(session_id, self.caller_owner(context))
-            if session is None:
-                return self._jsonrpc_http_error(
-                    status=404,
-                    code=INVALID_PARAMS,
-                    message="Session not found or expired",
-                    req_id=frame_id,
-                )
-            if header_version is not None and header_version != session.protocol_version:
-                return self._header_error("Protocol version does not match the session", frame_id)
-
-        if session is None:
-            negotiated = preliminary
-        else:
-            renegotiated = self._negotiate_protocol(
-                header_version=header_version,
-                meta_version=meta_version,
-                session_id=session_id,
-                frame_method=frame_method,
-                session_version=session.protocol_version,
-                req_id=frame_id,
-            )
-            if isinstance(renegotiated, MCPHttpResponse):
-                return renegotiated
-            negotiated = renegotiated
-
-        if frame_kind == FRAME_KIND_BATCH_REQUEST:
-            if negotiated.version != "2025-03-26":
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_REQUEST,
-                    message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
-                )
-            if not decoded_body:
-                return self._jsonrpc_http_error(
-                    status=400,
-                    code=INVALID_REQUEST,
-                    message="Invalid request: empty batch",
-                )
-
-        accept_types = _parse_accept_header(lower_headers.get("accept"))
+        accept_types = parse_accept_header(lower_headers.get("accept"))
         validation_error = self._validate_post_routing_and_metadata(
             lower_headers=lower_headers,
             negotiated=negotiated,
@@ -595,6 +550,117 @@ class HttpHandlers(CoreBase):
             session=session,
         )
 
+    def _validate_batch_request(
+        self,
+        *,
+        frame_kind: int,
+        decoded_body: Any,
+        lower_headers: LoweredHeaders,
+        mcp_method_header: str | None,
+        mcp_name_header: str | None,
+        negotiated: "NegotiatedProtocol | None" = None,
+    ) -> MCPHttpResponse | None:
+        if frame_kind != FRAME_KIND_BATCH_REQUEST:
+            return None
+        if negotiated is None:
+            if mcp_method_header is not None or mcp_name_header is not None or _has_mcp_param_header(lower_headers):
+                return self._jsonrpc_http_error(
+                    status=400,
+                    code=HEADER_MISMATCH,
+                    message=(
+                        "Mcp-Method, Mcp-Name, and Mcp-Param-* headers cannot be used with JSON-RPC batch requests"
+                    ),
+                )
+            return None
+        if negotiated.version != "2025-03-26":
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_REQUEST,
+                message=f"JSON-RPC batch arrays are not supported in MCP {negotiated.version}",
+            )
+        if not decoded_body:
+            return self._jsonrpc_http_error(
+                status=400,
+                code=INVALID_REQUEST,
+                message="Invalid request: empty batch",
+            )
+        return None
+
+    async def _resolve_post_session_and_protocol(
+        self,
+        *,
+        header_version: str | None,
+        meta_version: str | None,
+        session_id: str | None,
+        frame_kind: int,
+        frame_method: str | None,
+        frame_id: Any,
+        decoded_body: Any,
+        lower_headers: LoweredHeaders,
+        mcp_method_header: str | None,
+        mcp_name_header: str | None,
+        context: AgentContext,
+    ) -> "tuple[MCPSession | None, NegotiatedProtocol] | MCPHttpResponse":
+        preliminary = self._negotiate_protocol(
+            header_version=header_version,
+            meta_version=meta_version,
+            session_id=session_id,
+            frame_method=frame_method,
+            req_id=frame_id,
+        )
+        if isinstance(preliminary, MCPHttpResponse):
+            return preliminary
+
+        batch_header_error = self._validate_batch_request(
+            frame_kind=frame_kind,
+            decoded_body=decoded_body,
+            lower_headers=lower_headers,
+            mcp_method_header=mcp_method_header,
+            mcp_name_header=mcp_name_header,
+        )
+        if batch_header_error is not None:
+            return batch_header_error
+
+        session: MCPSession | None = None
+        if not preliminary.stateless and session_id is not None and frame_method != "initialize":
+            session = await self.session_store.get(session_id, self.caller_owner(context))
+            if session is None:
+                return self._jsonrpc_http_error(
+                    status=404,
+                    code=INVALID_PARAMS,
+                    message="Session not found or expired",
+                    req_id=frame_id,
+                )
+            if header_version is not None and header_version != session.protocol_version:
+                return self._header_error("Protocol version does not match the session", frame_id)
+
+        if session is None:
+            negotiated = preliminary
+        else:
+            renegotiated = self._negotiate_protocol(
+                header_version=header_version,
+                meta_version=meta_version,
+                session_id=session_id,
+                frame_method=frame_method,
+                session_version=session.protocol_version,
+                req_id=frame_id,
+            )
+            if isinstance(renegotiated, MCPHttpResponse):
+                return renegotiated
+            negotiated = renegotiated
+
+        batch_error = self._validate_batch_request(
+            frame_kind=frame_kind,
+            decoded_body=decoded_body,
+            lower_headers=lower_headers,
+            mcp_method_header=mcp_method_header,
+            mcp_name_header=mcp_name_header,
+            negotiated=negotiated,
+        )
+        if batch_error is not None:
+            return batch_error
+        return session, negotiated
+
     def _session_supports_lazy_sse(self, session: "MCPSession", context: AgentContext) -> bool:
         caps = self._client_capabilities(context) or session.client_capabilities
         if (
@@ -676,7 +742,7 @@ class HttpHandlers(CoreBase):
                 body=b"Method Not Allowed",
             )
 
-        accept_types = _parse_accept_header(lower_headers.get("accept"))
+        accept_types = parse_accept_header(lower_headers.get("accept"))
         if "text/event-stream" not in accept_types:
             if not accept_types or "*/*" in accept_types:
                 return MCPHttpResponse(
@@ -802,20 +868,6 @@ class HttpHandlers(CoreBase):
         return str(actual_val) == decoded_expected
 
     @staticmethod
-    def _match_etag(if_none_match: str | None, current_etag: str) -> bool:
-        if not if_none_match:
-            return False
-        tokens = [t.strip() for t in if_none_match.split(",")]
-        normalized_current = current_etag.strip('"').removeprefix("W/").removeprefix("w/").strip('"')
-        for token in tokens:
-            if token == "*":
-                return True
-            raw = token.strip('"').removeprefix("W/").removeprefix("w/").strip('"')
-            if raw == normalized_current:
-                return True
-        return False
-
-    @staticmethod
     def _jsonrpc_http_error(
         *,
         status: int,
@@ -841,31 +893,3 @@ _MCP_ROUTING_HEADERS: Final = frozenset({"mcp-protocol-version", "mcp-method", "
 def _has_mcp_param_header(headers: Mapping[str, str]) -> bool:
     """Return whether any lower-case header name starts with ``mcp-param-``."""
     return any(key.startswith("mcp-param-") for key in headers)
-
-
-@functools.lru_cache(maxsize=64)
-def _parse_accept_header(accept_header: str | None) -> tuple[str, ...]:
-    """Return the media types an ``Accept`` header admits, in order, without ``q=0`` entries.
-
-    Clients repeat a handful of distinct values, so results are cached per header string.
-    """
-    if not accept_header:
-        return ()
-    accepted: list[str] = []
-    for raw_part in accept_header.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        segments = [seg.strip().lower() for seg in part.split(";")]
-        media_type = segments[0]
-        if not media_type:
-            continue
-        excluded = False
-        for param in segments[1:]:
-            if param.startswith("q="):
-                with contextlib.suppress(ValueError):
-                    if float(param[2:]) <= 0.0:
-                        excluded = True
-        if not excluded:
-            accepted.append(media_type)
-    return tuple(accepted)

@@ -64,7 +64,7 @@ pub fn decode_pipeline_py(
     py: Python<'_>,
     items: Vec<(PipelineDecoder, RespValue)>,
 ) -> PyResult<Py<PyAny>> {
-    let list = PyList::empty(py);
+    let mut out = Vec::with_capacity(items.len());
     for (decoder, resp) in items {
         let obj = match decoder {
             PipelineDecoder::BoolOk => {
@@ -108,33 +108,36 @@ pub fn decode_pipeline_py(
             }
             PipelineDecoder::GenericPy => resp_to_py(py, resp)?,
         };
-        list.append(obj)?;
+        out.push(obj);
     }
-    Ok(list.into_any().unbind())
+    Ok(PyList::new(py, out)?.into_any().unbind())
 }
 
 pub fn extract_bytes_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    if obj.is_instance_of::<PyString>() {
-        return Ok(obj.cast::<PyString>()?.to_str()?.as_bytes().to_vec());
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(s.to_str()?.as_bytes().to_vec());
     }
-    if obj.is_instance_of::<PyBytes>() {
-        return Ok(obj.cast::<PyBytes>()?.as_bytes().to_vec());
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
     }
     obj.extract::<Vec<u8>>()
 }
 
 pub fn extract_command_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
-    if obj.is_instance_of::<PyString>() {
-        return Ok(obj.cast::<PyString>()?.to_str()?.as_bytes().to_vec());
+    if let Ok(s) = obj.cast::<PyString>() {
+        return Ok(s.to_str()?.as_bytes().to_vec());
     }
-    if obj.is_instance_of::<PyBytes>() {
-        return Ok(obj.cast::<PyBytes>()?.as_bytes().to_vec());
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
     }
-    if obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>() {
-        return Ok(obj.extract::<i64>()?.to_string().into_bytes());
+    if !obj.is_instance_of::<PyBool>()
+        && let Ok(i) = obj.cast::<PyInt>()
+    {
+        let v = i.extract::<i64>()?;
+        return Ok(itoa::Buffer::new().format(v).as_bytes().to_vec());
     }
-    if obj.is_instance_of::<PyFloat>() {
-        return Ok(obj.extract::<f64>()?.to_string().into_bytes());
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        return Ok(f.extract::<f64>()?.to_string().into_bytes());
     }
     obj.extract::<Vec<u8>>()
 }
@@ -167,7 +170,7 @@ pub fn py_to_redis_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 
 /// Convert a Python iterable of Redis arguments into byte vectors.
 pub fn py_seq_to_redis_args(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
-    let mut args = Vec::new();
+    let mut args = Vec::with_capacity(seq.len().unwrap_or(0));
     for item in seq.try_iter()? {
         let item = item?;
         args.push(py_to_redis_arg(&item)?);
@@ -176,12 +179,14 @@ pub fn py_seq_to_redis_args(seq: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
 }
 
 pub fn parse_redis_fields(fields: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out = Vec::new();
     if let Ok(dict) = fields.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             out.push((py_to_redis_arg(&k)?, py_to_redis_arg(&v)?));
         }
+        Ok(out)
     } else if let Ok(seq) = fields.cast::<PySequence>() {
+        let mut out = Vec::with_capacity(seq.len().unwrap_or(0));
         for item in seq.try_iter()? {
             let item = item?;
             if let Ok(tuple) = item.cast::<PyTuple>()
@@ -192,20 +197,24 @@ pub fn parse_redis_fields(fields: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, V
                 out.push((k, v));
             }
         }
+        Ok(out)
+    } else {
+        Ok(Vec::new())
     }
-    Ok(out)
 }
 
 pub fn parse_redis_zadd_mapping(mapping: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, f64)>> {
-    let mut out = Vec::new();
     if let Ok(dict) = mapping.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let member_bytes = py_to_redis_arg(&k)?;
             let score: f64 = v.extract()?;
             out.push((member_bytes, score));
         }
+        Ok(out)
+    } else {
+        Ok(Vec::new())
     }
-    Ok(out)
 }
 
 pub fn parse_redis_streams_arg(streams_obj: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, String)>> {

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -159,16 +160,30 @@ class WorkflowCheckpointStore(Protocol):
 class MemoryWorkflowCheckpointStore:
     """Store checkpoints with process-local atomic updates."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
-        self._runs: dict[tuple[str, str], tuple[int, bytes, dict[str, bytes], bytes, int, int | None]] = {}
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.time,
+        max_runs: int = 10_000,
+    ) -> None:
+        self._max_runs = require_positive_int(max_runs, "max_runs")
+        self._runs: OrderedDict[tuple[str, str], tuple[int, bytes, dict[str, bytes], bytes, int, int | None]] = (
+            OrderedDict()
+        )
         self._lock = threading.Lock()
         self._clock = clock
 
     async def load(self, owner_id: str, run_id: str) -> StoredCheckpoint | None:
         """Load the state, outputs, and plan of the owner's run from one revision."""
+        key = (owner_id, run_id)
+        now_ms = int(self._clock() * 1000)
         with self._lock:
-            run = self._runs.get((owner_id, run_id))
+            run = self._runs.get(key)
             if run is None:
+                return None
+            expires_at_ms = run[5]
+            if expires_at_ms is not None and expires_at_ms <= now_ms:
+                del self._runs[key]
                 return None
             return StoredCheckpoint(revision=run[0], state=run[1], outputs=dict(run[2]), plan=run[3])
 
@@ -202,6 +217,9 @@ class MemoryWorkflowCheckpointStore:
                 now_ms,
                 expires_at_ms,
             )
+            self._runs.move_to_end(key)
+            while len(self._runs) > self._max_runs:
+                self._runs.popitem(last=False)
             return True
 
     async def delete(self, owner_id: str, run_id: str) -> bool:

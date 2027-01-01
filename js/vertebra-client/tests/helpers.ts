@@ -100,11 +100,55 @@ export function createSyntheticAbortController(): {
   };
 }
 
+function createListenerBus<TArgs extends unknown[]>() {
+  const listeners = new Map<string, Set<(...args: TArgs) => void>>();
+  let closeCount = 0;
+  let connectCount = 0;
+
+  return {
+    add(key: string, cb: (...args: TArgs) => void) {
+      let set = listeners.get(key);
+      if (!set) {
+        set = new Set();
+        listeners.set(key, set);
+      }
+      set.add(cb);
+      return () => {
+        const cur = listeners.get(key);
+        if (!cur) return;
+        cur.delete(cb);
+        if (cur.size === 0) listeners.delete(key);
+      };
+    },
+    connect() {
+      connectCount += 1;
+    },
+    close() {
+      closeCount += 1;
+    },
+    emit(key: string, ...args: TArgs) {
+      const set = listeners.get(key);
+      if (!set) return;
+      for (const cb of [...set]) cb(...args);
+    },
+    listenerCount(key?: string) {
+      if (key !== undefined) return listeners.get(key)?.size ?? 0;
+      let total = 0;
+      for (const s of listeners.values()) total += s.size;
+      return total;
+    },
+    get closeCount() {
+      return closeCount;
+    },
+    get connectCount() {
+      return connectCount;
+    },
+  };
+}
+
 export function createRealtimeMocks() {
-  const wsListeners = new Map<string, Set<(data: unknown, frame: unknown) => void>>();
+  const wsBus = createListenerBus<[data: unknown, frame: unknown]>();
   const wsSubscribeOptions: Array<unknown> = [];
-  let wsCloseCount = 0;
-  let wsConnectCount = 0;
 
   const wsClient = {
     subscribe<T>(
@@ -113,88 +157,52 @@ export function createRealtimeMocks() {
       options?: { autoConnect?: boolean; autoClose?: boolean },
     ) {
       wsSubscribeOptions.push(options);
-      let set = wsListeners.get(topic);
-      if (!set) {
-        set = new Set();
-        wsListeners.set(topic, set);
-      }
-      const wrapped = cb as (data: unknown, frame: unknown) => void;
-      set.add(wrapped);
-      return () => {
-        const cur = wsListeners.get(topic);
-        if (!cur) return;
-        cur.delete(wrapped);
-        if (cur.size === 0) wsListeners.delete(topic);
-      };
+      return wsBus.add(topic, cb as (data: unknown, frame: unknown) => void);
     },
     connect() {
-      wsConnectCount += 1;
+      wsBus.connect();
     },
     close() {
-      wsCloseCount += 1;
+      wsBus.close();
     },
     emit(topic: string, data: unknown, frame: unknown) {
-      const set = wsListeners.get(topic);
-      if (!set) return;
-      for (const cb of [...set]) cb(data, frame);
+      wsBus.emit(topic, data, frame);
     },
     listenerCount(topic?: string) {
-      if (topic !== undefined) return wsListeners.get(topic)?.size ?? 0;
-      let total = 0;
-      for (const s of wsListeners.values()) total += s.size;
-      return total;
+      return wsBus.listenerCount(topic);
     },
     get closeCount() {
-      return wsCloseCount;
+      return wsBus.closeCount;
     },
     get connectCount() {
-      return wsConnectCount;
+      return wsBus.connectCount;
     },
     subscribeOptions: wsSubscribeOptions,
   };
 
-  const sseListeners = new Map<string, Set<(data: unknown, meta: { id: string | null; event: string }) => void>>();
-  let sseCloseCount = 0;
-  let sseConnectCount = 0;
+  const sseBus = createListenerBus<[data: unknown, meta: { id: string | null; event: string }]>();
 
   const sseClient = {
     on<T>(event: string, cb: (data: T, meta: { id: string | null; event: string }) => void) {
-      let set = sseListeners.get(event);
-      if (!set) {
-        set = new Set();
-        sseListeners.set(event, set);
-      }
-      const wrapped = cb as (data: unknown, meta: { id: string | null; event: string }) => void;
-      set.add(wrapped);
-      return () => {
-        const cur = sseListeners.get(event);
-        if (!cur) return;
-        cur.delete(wrapped);
-        if (cur.size === 0) sseListeners.delete(event);
-      };
+      return sseBus.add(event, cb as (data: unknown, meta: { id: string | null; event: string }) => void);
     },
     connect() {
-      sseConnectCount += 1;
+      sseBus.connect();
     },
     close() {
-      sseCloseCount += 1;
+      sseBus.close();
     },
     emit(event: string, data: unknown, id: string | null = null) {
-      const set = sseListeners.get(event);
-      if (!set) return;
-      for (const cb of [...set]) cb(data, { id, event });
+      sseBus.emit(event, data, { id, event });
     },
     listenerCount(event?: string) {
-      if (event !== undefined) return sseListeners.get(event)?.size ?? 0;
-      let total = 0;
-      for (const s of sseListeners.values()) total += s.size;
-      return total;
+      return sseBus.listenerCount(event);
     },
     get closeCount() {
-      return sseCloseCount;
+      return sseBus.closeCount;
     },
     get connectCount() {
-      return sseConnectCount;
+      return sseBus.connectCount;
     },
   };
 

@@ -87,22 +87,47 @@ class ACPSessionIndex(Protocol):
 
 
 class MemoryACPSessionIndex:
-    """In-memory owner-scoped ``ACPSessionIndex`` with bounded per-owner capacity."""
+    """In-memory owner-scoped ``ACPSessionIndex`` with per-owner and global capacity bounds."""
 
-    def __init__(self, *, max_sessions: int = 4096) -> None:
+    def __init__(self, *, max_sessions: int = 4096, max_total_sessions: int = 65_536) -> None:
         self._max_sessions = require_positive_int(max_sessions, "max_sessions")
+        self._max_total_sessions = require_positive_int(max_total_sessions, "max_total_sessions")
         self._entries_by_owner: dict[str, OrderedDict[str, ACPSessionMetadata]] = {}
+        self._global_order: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._lock = asyncio.Lock()
 
     async def put(self, metadata: ACPSessionMetadata) -> None:
-        """Upsert ``metadata`` and bump recency within the owner's bounded bucket."""
+        """Upsert ``metadata``, bumping recency and enforcing per-owner and global limits."""
         async with self._lock:
-            owner_entries = self._entries_by_owner.setdefault(metadata.owner, OrderedDict())
-            if metadata.session_id in owner_entries:
-                owner_entries.pop(metadata.session_id)
-            elif len(owner_entries) >= self._max_sessions:
-                owner_entries.popitem(last=False)
-            owner_entries[metadata.session_id] = metadata
+            owner = metadata.owner
+            session_id = metadata.session_id
+            global_key = (owner, session_id)
+            owner_entries = self._entries_by_owner.get(owner)
+            if owner_entries is not None and session_id in owner_entries:
+                owner_entries[session_id] = metadata
+                owner_entries.move_to_end(session_id)
+                self._global_order.move_to_end(global_key)
+                return
+            if owner_entries is not None and len(owner_entries) >= self._max_sessions:
+                evicted_sid, _ = owner_entries.popitem(last=False)
+                self._global_order.pop((owner, evicted_sid), None)
+                if not owner_entries:
+                    self._entries_by_owner.pop(owner, None)
+                    owner_entries = None
+            while len(self._global_order) >= self._max_total_sessions:
+                oldest_owner, oldest_sid = self._global_order.popitem(last=False)[0]
+                oldest_entries = self._entries_by_owner.get(oldest_owner)
+                if oldest_entries is not None:
+                    oldest_entries.pop(oldest_sid, None)
+                    if not oldest_entries:
+                        self._entries_by_owner.pop(oldest_owner, None)
+                        if oldest_owner == owner:
+                            owner_entries = None
+            if owner_entries is None:
+                owner_entries = OrderedDict()
+                self._entries_by_owner[owner] = owner_entries
+            owner_entries[session_id] = metadata
+            self._global_order[global_key] = None
 
     async def get(self, owner: str, session_id: str) -> ACPSessionMetadata | None:
         """Return stored metadata for ``(owner, session_id)`` or ``None``."""
@@ -118,6 +143,7 @@ class MemoryACPSessionIndex:
                 owner_entries.pop(session_id, None)
                 if not owner_entries:
                     self._entries_by_owner.pop(owner, None)
+            self._global_order.pop((owner, session_id), None)
 
     async def list_sessions(
         self,

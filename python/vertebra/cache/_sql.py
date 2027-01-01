@@ -10,6 +10,7 @@ import msgspec
 from vertebra._vertebra import IntegrityError
 from vertebra.cache import keys as cache_keys
 from vertebra.cache._memory import CacheStats
+from vertebra.utils.concurrency import SyncLoopShardedResource
 from vertebra.utils.module_loader import ensure_module, import_optional
 
 if TYPE_CHECKING:
@@ -880,7 +881,7 @@ class SyncSqlBackend(_BaseSqlBackend):
 class AsyncSqlBackend(_BaseSqlBackend):
     """Asynchronous SQL cache backend delegating to an ``AsyncDatabaseDriver``."""
 
-    __slots__ = ("_schema_lock",)
+    __slots__ = ("_schema_locks",)
 
     def __init__(
         self,
@@ -904,7 +905,7 @@ class AsyncSqlBackend(_BaseSqlBackend):
             clock=clock,
             owns_driver=owns_driver,
         )
-        self._schema_lock: asyncio.Lock | None = None
+        self._schema_locks: SyncLoopShardedResource[asyncio.Lock] = SyncLoopShardedResource(asyncio.Lock)
 
     async def remaining_ttl(self, key: str) -> float | None:
         """Return the remaining lifetime in seconds for ``key`` without updating hit/miss stats."""
@@ -1219,9 +1220,7 @@ class AsyncSqlBackend(_BaseSqlBackend):
             await self._ensure_schema_locked()
 
     async def _ensure_schema_locked(self) -> None:
-        if self._schema_lock is None:
-            self._schema_lock = asyncio.Lock()
-        async with self._schema_lock:
+        async with self._schema_locks.get():
             if self._schema_ready:
                 return
             if self._owns_driver and callable(connect_fn := getattr(self._driver, "connect", None)):

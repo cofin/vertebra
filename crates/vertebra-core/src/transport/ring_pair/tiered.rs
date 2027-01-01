@@ -97,21 +97,25 @@ impl Drop for WindowsOverflowUnlinkGuard<'_> {
 impl ResponseData {
     /// Parse a unified 24-byte `VRE2` unary or streaming response frame.
     pub fn parse_frame(data: &[u8]) -> Result<ResponseFrameView<'_>, RingPairError> {
-        if data.len() < 4 {
+        let Some(magic) = crate::util::read_u32_le(data, 0) else {
             return Err(RingPairError::InvalidResponse("too short"));
-        }
-        let magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        };
         if magic != RESPONSE_FRAME_MAGIC {
             return Err(RingPairError::InvalidResponse("bad magic"));
         }
         if data.len() < RESPONSE_HEADER_SIZE {
             return Err(RingPairError::InvalidResponse("too short"));
         }
-        let correlation_id = u64::from_le_bytes(data[4..12].try_into().unwrap());
-        let status = u16::from_le_bytes(data[12..14].try_into().unwrap());
-        let flags = u16::from_le_bytes(data[14..16].try_into().unwrap());
-        let headers_len_u32 = u32::from_le_bytes(data[16..20].try_into().unwrap());
-        let body_len_u32 = u32::from_le_bytes(data[20..24].try_into().unwrap());
+        let correlation_id =
+            crate::util::read_u64_le(data, 4).ok_or(RingPairError::InvalidResponse("too short"))?;
+        let status = crate::util::read_u16_le(data, 12)
+            .ok_or(RingPairError::InvalidResponse("too short"))?;
+        let flags = crate::util::read_u16_le(data, 14)
+            .ok_or(RingPairError::InvalidResponse("too short"))?;
+        let headers_len_u32 = crate::util::read_u32_le(data, 16)
+            .ok_or(RingPairError::InvalidResponse("too short"))?;
+        let body_len_u32 = crate::util::read_u32_le(data, 20)
+            .ok_or(RingPairError::InvalidResponse("too short"))?;
         headers_len_u32
             .checked_add(body_len_u32)
             .ok_or(RingPairError::InvalidResponse("length overflow"))?;
@@ -156,8 +160,13 @@ impl ResponseData {
         if data.len() < 16 {
             return Err(RingPairError::InvalidResponse("overflow header too short"));
         }
-        let total_size = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
-        let name_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        let total_size_u64 = crate::util::read_u64_le(data, 4)
+            .ok_or(RingPairError::InvalidResponse("overflow header too short"))?;
+        let total_size = usize::try_from(total_size_u64)
+            .map_err(|_| RingPairError::InvalidResponse("overflow length overflow"))?;
+        let name_len = crate::util::read_u32_le(data, 12)
+            .ok_or(RingPairError::InvalidResponse("overflow header too short"))?
+            as usize;
         if data.len() < 16 + name_len {
             return Err(RingPairError::InvalidResponse("overflow header truncated"));
         }
@@ -181,9 +190,7 @@ impl ResponseData {
 
     fn deserialize(data: &[u8]) -> Result<Self, RingPairError> {
         #[cfg(any(unix, windows))]
-        if data.len() >= 4
-            && u32::from_le_bytes(data[0..4].try_into().unwrap()) == RESPONSE_OVERFLOW_MAGIC
-        {
+        if crate::util::read_u32_le(data, 0) == Some(RESPONSE_OVERFLOW_MAGIC) {
             return Self::with_overflow_frame(data, |frame| Self {
                 correlation_id: frame.correlation_id,
                 status: frame.status,
@@ -705,10 +712,7 @@ impl TieredRingSet {
                         return;
                     }
                     #[cfg(any(unix, windows))]
-                    if slice.len() >= 4
-                        && u32::from_le_bytes(slice[0..4].try_into().unwrap())
-                            == RESPONSE_OVERFLOW_MAGIC
-                    {
+                    if crate::util::read_u32_le(slice, 0) == Some(RESPONSE_OVERFLOW_MAGIC) {
                         if let Err(err) = ResponseData::with_overflow_frame(slice, &mut f) {
                             parse_err = Some(err);
                         }

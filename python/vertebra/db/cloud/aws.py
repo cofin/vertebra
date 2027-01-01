@@ -60,6 +60,7 @@ __all__ = (
     "SyncAWSAuroraDSQLDialer",
     "SyncAWSRDSDialer",
     "aws_rds_root_ca_pem",
+    "derive_sigv4_signing_key",
 )
 
 _MAX_RDS_IAM_TTL_SECONDS: Final[int] = 900
@@ -955,7 +956,7 @@ def _load_aws_sso_session_settings(session_name: str) -> tuple[dict[str, str], b
 
 def _resolve_ambient_aws_region() -> str:
     """Resolve an omitted AWS region from `AWS_REGION`, `AWS_DEFAULT_REGION`, or active `~/.aws` profile."""
-    env_region = (os.environ.get("AWS_REGION") or "").strip() or (os.environ.get("AWS_DEFAULT_REGION") or "").strip()
+    env_region = _ambient_aws_region()
     if env_region:
         return env_region
     _, profile_vals, _ = _load_aws_profile_settings()
@@ -1060,7 +1061,7 @@ def _parse_sts_credentials_xml(raw_xml: bytes, *, action_label: str) -> _Resolve
         msg = "AWS STS XML response must not contain DTD or ENTITY declarations"
         raise ImproperConfigurationError(msg)
     try:
-        root = ET.fromstring(raw_xml)  # noqa: S314
+        root = ET.fromstring(raw_xml)
     except ET.ParseError as exc:
         msg = f"Malformed AWS STS {action_label} XML response"
         raise ImproperConfigurationError(msg) from exc
@@ -1108,6 +1109,19 @@ def _resolve_sts_endpoint_url(*, region: str, sts_endpoint: str | None) -> str:
     return _validate_aws_https_url(raw_url, field_name="AWS STS endpoint")
 
 
+def derive_sigv4_signing_key(
+    secret_access_key: str,
+    date_stamp: str,
+    region: str,
+    service: str,
+) -> bytes:
+    """Derive the AWS SigV4 HMAC-SHA256 signing key for a credential scope."""
+    k_date = hmac.new(f"AWS4{secret_access_key}".encode(), date_stamp.encode("utf-8"), hashlib.sha256).digest()
+    k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
+    k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
+    return hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+
+
 def _derive_sigv4_signature(
     *,
     secret_access_key: str,
@@ -1117,10 +1131,7 @@ def _derive_sigv4_signature(
     string_to_sign: str,
 ) -> str:
     """Derive the hex-encoded AWS SigV4 HMAC-SHA256 signature for `string_to_sign`."""
-    k_date = hmac.new(f"AWS4{secret_access_key}".encode(), date_stamp.encode("utf-8"), hashlib.sha256).digest()
-    k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
-    k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
-    k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+    k_signing = derive_sigv4_signing_key(secret_access_key, date_stamp, region, service)
     return hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
 
 

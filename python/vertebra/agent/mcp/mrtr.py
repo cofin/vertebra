@@ -30,7 +30,6 @@ from typing import (
 from urllib.parse import urlsplit
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.agent.core.awaitables import maybe_await
 from vertebra.agent.core.context import AgentContext, current_agent_context
@@ -39,6 +38,7 @@ from vertebra.agent.core.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JSONRPCE
 from vertebra.cache.keys import resolve_relative_key_prefix
 from vertebra.utils.concurrency import run_sync
 from vertebra.utils.serializers import decode_json, encode_json_bytes, schema_components
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from vertebra.cache import AsyncCacheStore, SyncCacheStore
@@ -354,7 +354,7 @@ def normalize_elicit_schema(
             wrapped_any["required"] = [field_name]
         return wrapped_any, field_name
 
-    if is_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner)):
+    if is_msgspec_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner)):
         try:
             (root_schema,), defs = schema_components((inner,))
         except (TypeError, ValueError, AttributeError, msgspec.EncodeError):
@@ -932,7 +932,7 @@ def _expects_mapping_or_struct(tp: Any) -> bool:
     origin = get_origin(inner)
     if inner in (Any, dict) or origin in (dict, Mapping):
         return True
-    return is_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner))
+    return is_msgspec_struct_type(inner) or (isinstance(inner, type) and dataclasses.is_dataclass(inner))
 
 
 def _expects_mapping_or_any(tp: Any) -> bool:

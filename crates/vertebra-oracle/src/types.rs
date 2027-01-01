@@ -5,6 +5,7 @@ use std::io::Read;
 use std::str::FromStr;
 
 use chrono::{Datelike, Timelike};
+use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -348,60 +349,88 @@ impl OracleVectorData {
         &self,
         py: Python<'py>,
     ) -> Result<Bound<'py, PyAny>, OracleError> {
-        if let Ok(vtb_mod) = py.import("vertebra._vertebra")
-            && let Ok(vv_cls) = vtb_mod.getattr("VectorView")
-        {
+        static VECTOR_VIEW_CLS: PyOnceLock<Option<Py<PyAny>>> = PyOnceLock::new();
+        let vv_opt = VECTOR_VIEW_CLS
+            .get_or_try_init(py, || -> PyResult<Option<Py<PyAny>>> {
+                match py.import("vertebra._vertebra") {
+                    Ok(vtb_mod) => Ok(Some(vtb_mod.getattr("VectorView")?.unbind())),
+                    Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .map_err(|e| OracleError::data_error(e.to_string()))?;
+        if let Some(vv_cls) = vv_opt {
+            let vv_cls = vv_cls.bind(py);
+            let from_bytes = pyo3::intern!(py, "from_bytes");
             match self {
                 Self::Float32(vals) => {
+                    let raw = PyBytes::new_with(py, vals.len() * 4, |dst| {
+                        for (chunk, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(vals.iter()) {
+                            chunk.copy_from_slice(&v.to_ne_bytes());
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| OracleError::data_error(e.to_string()))?;
                     return vv_cls
-                        .call_method1("from_f32", (vals.clone(), false))
+                        .call_method1(
+                            from_bytes,
+                            (raw, vals.len(), pyo3::intern!(py, "float32"), 1.0f32),
+                        )
                         .map_err(|e| OracleError::data_error(e.to_string()));
                 }
                 Self::Float64(vals) => {
-                    let mut raw = Vec::with_capacity(vals.len() * 8);
-                    for &v in vals {
-                        raw.extend_from_slice(&v.to_ne_bytes());
-                    }
+                    let raw = PyBytes::new_with(py, vals.len() * 8, |dst| {
+                        for (chunk, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(vals.iter()) {
+                            chunk.copy_from_slice(&v.to_ne_bytes());
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| OracleError::data_error(e.to_string()))?;
                     return vv_cls
                         .call_method1(
-                            "from_bytes",
-                            (PyBytes::new(py, &raw), vals.len(), "float64", 1.0f32),
+                            from_bytes,
+                            (raw, vals.len(), pyo3::intern!(py, "float64"), 1.0f32),
                         )
                         .map_err(|e| OracleError::data_error(e.to_string()));
                 }
                 Self::Int8(vals) => {
-                    let raw: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+                    let raw = PyBytes::new_with(py, vals.len(), |dst| {
+                        for (slot, &v) in dst.iter_mut().zip(vals.iter()) {
+                            *slot = v as u8;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| OracleError::data_error(e.to_string()))?;
                     return vv_cls
                         .call_method1(
-                            "from_bytes",
-                            (PyBytes::new(py, &raw), vals.len(), "int8", 1.0f32),
+                            from_bytes,
+                            (raw, vals.len(), pyo3::intern!(py, "int8"), 1.0f32),
                         )
                         .map_err(|e| OracleError::data_error(e.to_string()));
                 }
                 Self::Binary(packed) => {
                     return vv_cls
                         .call_method1(
-                            "from_bytes",
-                            (PyBytes::new(py, packed), packed.len() * 8, "binary", 1.0f32),
+                            from_bytes,
+                            (
+                                PyBytes::new(py, packed),
+                                packed.len() * 8,
+                                pyo3::intern!(py, "binary"),
+                                1.0f32,
+                            ),
                         )
                         .map_err(|e| OracleError::data_error(e.to_string()));
                 }
             }
         }
         match self {
-            Self::Float32(vals) => vals
-                .clone()
-                .into_pyobject(py)
+            Self::Float32(vals) => PyList::new(py, vals.iter().copied())
                 .map(Bound::into_any)
                 .map_err(|e| OracleError::data_error(e.to_string())),
-            Self::Float64(vals) => vals
-                .clone()
-                .into_pyobject(py)
+            Self::Float64(vals) => PyList::new(py, vals.iter().copied())
                 .map(Bound::into_any)
                 .map_err(|e| OracleError::data_error(e.to_string())),
-            Self::Int8(vals) => vals
-                .clone()
-                .into_pyobject(py)
+            Self::Int8(vals) => PyList::new(py, vals.iter().copied())
                 .map(Bound::into_any)
                 .map_err(|e| OracleError::data_error(e.to_string())),
             Self::Binary(bytes) => Ok(PyBytes::new(py, bytes).into_any()),
@@ -795,21 +824,7 @@ pub fn extract_bind_value(obj: &Bound<'_, PyAny>) -> Result<OracleCellValue, Ora
 }
 
 fn encode_json_bytes_py(obj: &Bound<'_, PyAny>) -> Result<Vec<u8>, OracleError> {
-    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let py = obj.py();
-    let encoder = ENCODER
-        .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-            let func = py
-                .import("vertebra.utils.serializers")
-                .and_then(|m| m.getattr("encode_json_bytes"))
-                .or_else(|_| py.import("msgspec.json").and_then(|m| m.getattr("encode")))?;
-            Ok(func.unbind())
-        })
-        .map_err(|e| OracleError::data_error(e.to_string()))?;
-    encoder
-        .bind(py)
-        .call1((obj,))
-        .and_then(|b| b.extract())
+    vertebra_db::py_cursor::encode_json_bytes_param(obj)
         .map_err(|e| OracleError::data_error(e.to_string()))
 }
 

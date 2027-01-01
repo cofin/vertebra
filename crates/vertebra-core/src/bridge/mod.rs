@@ -1107,6 +1107,13 @@ impl BatchBridge {
         {
             return Ok(());
         }
+        if self
+            .batch_response_sink
+            .with_ref(|sink| sink(vec![slot.take().expect("bridge response")]))
+            .is_some()
+        {
+            return Ok(());
+        }
         Err(slot.expect("bridge response"))
     }
 

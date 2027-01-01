@@ -50,6 +50,7 @@ from vertebra.extensions.litestar.queues import (
     create_sqlspec_queue_config,
     create_store_queue_config,
 )
+from vertebra.extensions.litestar.queues import _di as queues_di_mod
 from vertebra.framework.queues.backends.core import SharedQueueBackend as FrameworkSharedQueueBackend
 from vertebra.framework.queues.base import QueueConfig as FrameworkQueueConfig
 from vertebra.framework.queues.base import TaskEnvelope
@@ -2547,3 +2548,145 @@ async def test_store_queue_backend_expire_overdue_avoids_n_plus_one_and_1000_cap
     finally:
         await backend.close()
         await driver.close()
+
+
+async def test_store_queue_backend_claim_many_filters_execution_backend() -> None:
+    """claim_many honors execution_backend on both claim_job stores and release-only stores."""
+    store = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=store)
+    local_rec = await backend.enqueue("local.job", queue="q", execution_backend="local")
+    ext_rec = await backend.enqueue("ext.job", queue="q", execution_backend="cloud_run")
+
+    claimed_ext = await backend.claim_many(limit=5, queues=("q",), execution_backend="cloud_run")
+    assert [item.id for item in claimed_ext] == [ext_rec.id]
+    assert await store.get_entry_status(str(local_rec.id)) == "ready"
+
+    release_store = _ClaimOnlyQueueStore()
+    release_backend = StoreQueueBackend(store=cast("Any", release_store))
+    r_local = await release_backend.enqueue("local.job", queue="q", execution_backend="local")
+    r_ext = await release_backend.enqueue("ext.job", queue="q", execution_backend="cloud_run")
+    claimed_release_ext = await release_backend.claim_many(limit=5, queues=("q",), execution_backend="cloud_run")
+    assert [item.id for item in claimed_release_ext] == [r_ext.id]
+    assert await release_store.get_entry_status(str(r_local.id)) == "ready"
+
+
+async def test_store_queue_backend_claim_task_shields_remaining_releases_on_cancel() -> None:
+    """Cancelling claim_task during fallback release still releases all unrelated claimed entries."""
+    store = _ClaimOnlyQueueStore()
+    released: list[str] = []
+    started = asyncio.Event()
+    original_release = store.release
+
+    async def _slow_release(job_id: str, *, attempt: int, worker_id: str | None = None) -> bool:
+        if not started.is_set():
+            started.set()
+            await asyncio.sleep(0.05)
+        released.append(job_id)
+        return await original_release(job_id, attempt=attempt, worker_id=worker_id)
+
+    cast("Any", store).release = _slow_release
+    backend = StoreQueueBackend(store=cast("Any", store))
+    first_id, second_id, target_id = uuid4(), uuid4(), uuid4()
+    for uid in (first_id, second_id, target_id):
+        await store.enqueue(QueueEntry(job_id=str(uid), queue="default", task_name="t", payload=b"{}", max_attempts=2))
+
+    task = asyncio.create_task(backend.claim_task(target_id))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert set(released) == {str(first_id), str(second_id)}
+    assert await store.get_entry_status(str(first_id)) == "ready"
+    assert await store.get_entry_status(str(second_id)) == "ready"
+
+
+async def test_store_queue_backend_get_statistics_fallback_and_bounded_claimed_state() -> None:
+    """get_statistics falls back to concurrent bucket reads and _remember_claim stays bounded."""
+
+    class _NoStatsStore:
+        def __init__(self, inner: InMemoryAsyncQueueStore) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "get_statistics":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    inner = InMemoryAsyncQueueStore()
+    backend = StoreQueueBackend(store=cast("Any", _NoStatsStore(inner)))
+    await backend.enqueue("a", queue="q")
+    await backend.enqueue("b", queue="q", scheduled_at=datetime.now(UTC) + timedelta(minutes=5))
+    stats = await backend.get_statistics(queue="q")
+    assert stats.pending == 1
+    assert stats.scheduled == 1
+
+    future_ms = int(time.time() * 1000) + 60_000
+    for idx in range(4150):
+        backend._remember_claim(f"job-{idx}", "w", 1, future_ms)
+    assert len(backend._claimed_state) == 4096
+    assert "job-0" not in backend._claimed_state
+    assert "job-4149" in backend._claimed_state
+
+
+async def test_store_queue_backend_wait_for_wakeups_reuses_iterator_and_logs_close_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """wait_for_wakeups reuses one listen() iterator across timeouts and logs close errors at DEBUG."""
+    listen_calls = 0
+    closed = 0
+    signal = asyncio.Event()
+
+    class _FakeNotify:
+        async def subscribe(self, channels: Sequence[str]) -> None:
+            _ = channels
+
+        def listen(self) -> AsyncGenerator[str, None]:
+            nonlocal listen_calls
+            listen_calls += 1
+
+            async def _gen() -> AsyncGenerator[str, None]:
+                nonlocal closed
+                try:
+                    await signal.wait()
+                    yield "wake"
+                    await asyncio.Event().wait()
+                finally:
+                    closed += 1
+                    raise RuntimeError("close boom")
+
+            return _gen()
+
+    backend = StoreQueueBackend(store=InMemoryAsyncQueueStore(), notification_source=cast("Any", _FakeNotify()))
+    assert await backend.wait_for_wakeups(timeout=0.01) is False
+    signal.set()
+    assert await backend.wait_for_wakeups(timeout=0.2) is True
+    assert listen_calls == 1
+
+    with caplog.at_level(logging.DEBUG, logger="vertebra.extensions.litestar.queues.backend"):
+        await backend.close()
+    assert closed == 1
+    assert any("Failed to close queue wakeup notification iterator" in rec.message for rec in caplog.records)
+
+
+def test_di_task_dependency_provider_caches_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DITaskDependencyProvider caches task dependency bindings via WeakIdentityCache."""
+    calls = 0
+    real_inspect: Any = queues_di_mod.__dict__["inspect_callable_bindings"]
+
+    def _counting_inspect(fn: Any, *, di_plugins: Sequence[Any] = ()) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_inspect(fn, di_plugins=di_plugins)
+
+    monkeypatch.setattr(queues_di_mod, "inspect_callable_bindings", _counting_inspect)
+
+    def _sample_task(cfg: NamedDependency[_QueueTestConfigService]) -> None:
+        _ = cfg
+
+    registry = DIRegistry("cache-test", [Provider.value(_QueueTestConfigService("cached"), key="cfg")])
+    provider = DITaskDependencyProvider(registry)
+    task_obj = _TaskStub(fn=_sample_task, name="sample")
+    assert provider.dependency_parameter_names(task_obj) == frozenset({"cfg"})
+    assert provider.dependency_parameter_names(task_obj) == frozenset({"cfg"})
+    assert calls == 1

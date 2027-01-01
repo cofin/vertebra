@@ -9,8 +9,10 @@ pub mod request_task;
 pub mod scope;
 
 pub use awaitables::{EmptyAwaitable, ValueAwaitable, get_empty_awaitable};
+#[cfg(test)]
+pub(crate) use batch::BatchLoopCallback;
 pub(crate) use batch::{
-    BatchTargets, LoopExecutionMode, classify_loop_mode, collect_batch_targets,
+    BatchLoopJob, BatchTargets, collect_batch_targets, dispatch_batch_callback,
 };
 pub use batch::{drive_asgi_batch, drive_native_batch};
 #[cfg(test)]
@@ -21,9 +23,7 @@ pub(crate) use finalize::{
 };
 pub use protocol::AsgiProtocol;
 pub(crate) use protocol::encode_py_headers_into;
+pub(crate) use request_task::RequestTaskScope;
 pub use request_task::{RequestTask, active_request_tasks};
-pub(crate) use request_task::{
-    RequestTaskScope, decrement_active_request_tasks, increment_active_request_tasks,
-};
 pub(crate) use scope::mark_immortal_if_supported;
 pub use scope::{AsgiScope, AsgiScopeIterator, KNOWN_KEYS, known_key_index};

@@ -6,6 +6,8 @@ from collections.abc import Buffer, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from vertebra.utils.concurrency import run_sync
+
 __all__ = (
     "HeaderFilter",
     "PathSendResponse",
@@ -17,6 +19,7 @@ __all__ = (
 )
 
 _PARAM_RE = re.compile(r"\{[^}]+\}")
+_PATH_SEND_CHUNK_SIZE = 65536
 
 
 class ZeroCopySendResponse:
@@ -144,14 +147,30 @@ class PathSendResponse:
                 }
             )
         else:
-            data = self._path.read_bytes()
-            await send(
-                {
-                    "type": "http.response.body",
-                    "body": data,
-                    "more_body": False,
-                }
-            )
+            file_obj = await run_sync(self._path.open, "rb")
+            try:
+                chunk = await run_sync(file_obj.read, _PATH_SEND_CHUNK_SIZE)
+                if not chunk:
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": b"",
+                            "more_body": False,
+                        }
+                    )
+                else:
+                    while chunk:
+                        next_chunk = await run_sync(file_obj.read, _PATH_SEND_CHUNK_SIZE)
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": chunk,
+                                "more_body": bool(next_chunk),
+                            }
+                        )
+                        chunk = next_chunk
+            finally:
+                await run_sync(file_obj.close)
 
 
 class TrailerResponse:
@@ -262,7 +281,7 @@ class WebSocketHttpResponse:
 
 def compile_guard_pattern(pattern: str) -> re.Pattern[str]:
     """Compile a route guard pattern into a regular expression."""
-    escaped = re.sub(r"\{[^}]+\}", r"[^/]+", pattern)
+    escaped = _PARAM_RE.sub(r"[^/]+", pattern)
     return re.compile(f"^{escaped}$")
 
 

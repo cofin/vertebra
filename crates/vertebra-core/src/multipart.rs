@@ -1,10 +1,12 @@
 //! Zero-GIL streaming `multipart/form-data` parser (`multipart.rs`) powered by `multer 3.1.0`.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
-use futures::executor::block_on;
-use futures::stream;
+use futures_util::stream;
 use http::StatusCode;
 use multer::Multipart;
 
@@ -216,12 +218,28 @@ pub fn parse_multipart_body_sync(
     content_type_header: &str,
     limits: &MultipartLimits,
 ) -> Result<ParsedMultipart, MultipartError> {
-    block_on(parse_multipart_body(body, content_type_header, limits))
+    let mut fut = pin!(parse_multipart_body(body, content_type_header, limits));
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(MultipartError::Malformed(
+            "in-memory multipart parser yielded pending".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("in-memory future unexpectedly yielded pending"),
+        }
+    }
 
     fn sample_body(boundary: &str) -> Vec<u8> {
         let mut out = Vec::new();

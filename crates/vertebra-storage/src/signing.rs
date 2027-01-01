@@ -989,10 +989,6 @@ pub fn build_gcs_v4_canonical_request(
 }
 
 /// Build the GCS V4 (`GOOG4-RSA-SHA256`) canonical request and string-to-sign with optional CMEK header binding.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "GCS V4 canonical request builder accepts optional endpoint and CMEK key name"
-)]
 pub fn build_gcs_v4_canonical_request_with_headers(
     bucket: &str,
     service_account_email: &str,

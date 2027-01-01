@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import msgspec
 import pytest
@@ -49,7 +49,7 @@ from vertebra.build.codegen import (
     render_inertia_dts,
     render_page_props_ts,
 )
-from vertebra.build.codegen._ir import AnnotatedType, ArrayType, NamedTypeRef, ObjectType, PrimitiveType
+from vertebra.build.codegen._ir import AnnotatedType, ArrayType, NamedTypeRef, ObjectType, PrimitiveType, UnknownType
 from vertebra.build.codegen._json_schema import json_schema_to_type_node
 from vertebra.build.codegen.metadata import RouteCollector
 from vertebra.framework.asyncapi import AsyncAPIConfig, AsyncAPIPlugin, AsyncServerDef
@@ -169,6 +169,42 @@ def test_valibot_and_zod_generators_respect_litestar_v2_and_v3_markers() -> None
     assert "filter: z.string().min(2).max(32).regex(/^[a-z]+$/)" in zod_code
     assert "db_service" not in zod_code
     assert "hidden_token" not in zod_code
+
+
+if TYPE_CHECKING:
+
+    class _MissingRuntimeTarget:
+        pass
+
+
+type _CSPNonceAlias = NamedDependency[str]
+type _UserIdQueryAlias = Annotated[int, FromQuery[int], QueryParameter("user_id", ge=1)]
+type _UnresolvedRuntimeAlias = tuple[int, bytes | _MissingRuntimeTarget]
+
+
+def test_type_extractor_unwraps_pep695_type_aliases() -> None:
+    """Verify TypeExtractor unwraps PEP 695 aliases for DI markers and constrained query parameters."""
+
+    async def handler(nonce: _CSPNonceAlias, user_id: _UserIdQueryAlias) -> str:
+        _ = (nonce, user_id)
+        return "ok"
+
+    params, _ = TypeExtractor().extract(handler)
+    route = RouteMetadata(
+        operation_id="get.alias_check",
+        handler_fn=handler,
+        source_file=Path("alias_check.py"),
+        params=params,
+        return_type=TypeExtractor().from_hint(str),
+        path="/alias-check",
+        method="GET",
+        handler_name="handler",
+    )
+    valibot_code = ValibotGenerator().generate([route])
+    assert "nonce" not in valibot_code
+    assert "user_id" in valibot_code
+    assert "v.minValue(1)" in valibot_code
+    assert isinstance(TypeExtractor().from_hint(_UnresolvedRuntimeAlias), UnknownType)
 
 
 def test_openapi_310_generator_supports_litestar_v2_and_v3_markers() -> None:

@@ -69,7 +69,7 @@ def build_redis_client_kwargs(
         "sentinel_password": config.sentinel_password,
         "cluster_nodes": _normalize_nodes(config.cluster_nodes),
         "max_redirections": config.max_redirections,
-        "enable_client_side_caching": config.enable_client_side_caching,
+        "enable_client_side_caching": config.effective_tracking_enabled,
         "client_tracking_prefixes": list(config.client_tracking_prefixes),
         "client_cache_capacity": config.effective_cache_capacity,
         "client_cache_ttl_seconds": config.client_cache_ttl_seconds,

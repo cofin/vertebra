@@ -13,6 +13,7 @@ from vertebra.agent.core.context import AgentContext, LoweredHeaders
 from vertebra.agent.core.validation import match_allowed_host, origin_allowed
 from vertebra.agent.plugin import AgentPlugin, register_host_adapter
 from vertebra.agent.services import AgentServices
+from vertebra.extensions.litestar._compat import make_di_provider
 from vertebra.extensions.litestar.config import VertebraConfig
 from vertebra.extensions.litestar.mcp import (
     bind_skill_sources,
@@ -85,37 +86,29 @@ def on_litestar_app_init(plugin: AgentPlugin, app_config: Any) -> Any:
         if service_tier is not None:
             app_config.state["agent_service_tier"] = service_tier
 
-    if hasattr(app_config, "dependencies") and isinstance(app_config.dependencies, dict):
-        di_mod = import_optional("litestar.di")
-        provider_cls = getattr(di_mod, "Provider", None) if di_mod is not None else None
-        provide_cls = getattr(di_mod, "Provide", None) if di_mod is not None else None
-        if provider_cls is not None:
-            dependency_scopes = getattr(app_config, "dependency_scopes", None)
-            scope: Any = dependency_scopes[0] if dependency_scopes else "app"
-            app_config.dependencies["mcp_registry"] = provider_cls(
+    raw_deps = getattr(app_config, "dependencies", None)
+    if isinstance(raw_deps, Mapping):
+        deps = raw_deps if isinstance(raw_deps, dict) else dict(raw_deps)
+        if deps is not raw_deps:
+            app_config.dependencies = deps
+        deps.setdefault(
+            "mcp_registry",
+            make_di_provider(
                 lambda: plugin.mcp_registry,
                 key="mcp_registry",
-                scope=scope,
+                app_config=app_config,
                 sync_to_thread=False,
-            )
-            app_config.dependencies["agent_runtime"] = provider_cls(
+            ),
+        )
+        deps.setdefault(
+            "agent_runtime",
+            make_di_provider(
                 lambda: plugin.runtime,
                 key="agent_runtime",
-                scope=scope,
+                app_config=app_config,
                 sync_to_thread=False,
-            )
-        elif provide_cls is not None:
-            app_config.dependencies["mcp_registry"] = provide_cls(
-                lambda: plugin.mcp_registry,
-                sync_to_thread=False,
-            )
-            app_config.dependencies["agent_runtime"] = provide_cls(
-                lambda: plugin.runtime,
-                sync_to_thread=False,
-            )
-        else:
-            app_config.dependencies["mcp_registry"] = lambda: plugin.mcp_registry
-            app_config.dependencies["agent_runtime"] = lambda: plugin.runtime
+            ),
+        )
 
     handlers = getattr(app_config, "route_handlers", None)
     if handlers is not None:

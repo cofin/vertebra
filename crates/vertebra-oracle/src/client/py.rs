@@ -6,14 +6,13 @@ use std::sync::{Arc, Mutex};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};
-use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
+use vertebra_db::arrow_shm::ArrowIpcDelivery;
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::oracle::{OracleSessionAttrs, decode_oson_payload};
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status, spawn_blocking_completion,
     spawn_rust_db_task_with_attr,
 };
-use vertebra_db::py_broker::next_shm_name;
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_wire_result,
     extract_raw_json_value, validate_json, write_json_cell,
@@ -38,8 +37,6 @@ use crate::notify::{
 use crate::types::{
     OracleCellValue, OracleQueryResult, OracleValueOptions, OracleVectorData, VectorReturnFormat,
 };
-
-const ARROW_SHM_THRESHOLD_ROWS: usize = 256;
 
 /// Per-operation outcome returned by [`SyncOracleClient::execute_pipeline_batch`] and [`AsyncOracleClient::execute_pipeline_batch`].
 #[pyclass(
@@ -74,16 +71,8 @@ impl OraclePipelineOutcome {
     }
 }
 
-fn build_py_arrow_cursor(
-    py: Python<'_>,
-    ipc_bytes: Vec<u8>,
-    row_count: usize,
-    force_shm: Option<bool>,
-) -> PyResult<Py<PyAny>> {
+fn build_py_arrow_cursor(py: Python<'_>, delivery: ArrowIpcDelivery) -> PyResult<Py<PyAny>> {
     static ARROW_CURSOR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let use_shm = force_shm
-        .unwrap_or(row_count >= ARROW_SHM_THRESHOLD_ROWS || ipc_bytes.len() >= 65_536)
-        && !ipc_bytes.is_empty();
     let arrow_cls = ARROW_CURSOR_CLS
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
             Ok(py
@@ -92,23 +81,27 @@ fn build_py_arrow_cursor(
                 .unbind())
         })?
         .bind(py);
-    if use_shm {
-        let shm_name = next_shm_name("/vtb-ora-arrow", '-');
-        let (norm_name, byte_len, region) =
-            write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)
-                .map_err(|e| OracleError::operational(e).to_py_err(py))?;
-        let native_cur = construct_py_arrow_cursor(py, &norm_name, byte_len, row_count, region)?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("used_shm", true)?;
-        kwargs.set_item("shm_cursor", native_cur.bind(py))?;
-        let cur = arrow_cls.call((native_cur.bind(py),), Some(&kwargs))?;
-        Ok(cur.unbind())
-    } else {
-        let py_bytes = PyBytes::new(py, &ipc_bytes);
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("used_shm", false)?;
-        let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
-        Ok(cur.unbind())
+    match delivery {
+        ArrowIpcDelivery::Shm {
+            shm_name,
+            byte_len,
+            row_count,
+            region,
+        } => {
+            let native_cur = construct_py_arrow_cursor(py, &shm_name, byte_len, row_count, region)?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "used_shm"), true)?;
+            kwargs.set_item(pyo3::intern!(py, "shm_cursor"), native_cur.bind(py))?;
+            let cur = arrow_cls.call((native_cur.bind(py),), Some(&kwargs))?;
+            Ok(cur.unbind())
+        }
+        ArrowIpcDelivery::Inline { ipc_bytes, .. } => {
+            let py_bytes = PyBytes::new(py, &ipc_bytes);
+            let kwargs = PyDict::new(py);
+            kwargs.set_item(pyo3::intern!(py, "used_shm"), false)?;
+            let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
+            Ok(cur.unbind())
+        }
     }
 }
 
@@ -1171,15 +1164,20 @@ impl_oracle_client_pymethods!(
                         params: bind_args,
                         batch_size: batch_size.max(1),
                         lowercase_column_names: lowercase,
+                        force_shm,
                     })
                 })
                 .map_err(|e| e.to_py_err(py))?;
             match reply {
-                WorkerReply::ArrowIpc {
-                    ipc_bytes,
-                    row_count,
-                } => build_py_arrow_cursor(py, ipc_bytes, row_count, force_shm),
-                _ => build_py_arrow_cursor(py, Vec::new(), 0, force_shm),
+                WorkerReply::ArrowDelivery(delivery) => build_py_arrow_cursor(py, delivery),
+                _ => build_py_arrow_cursor(
+                    py,
+                    ArrowIpcDelivery::Inline {
+                        ipc_bytes: Vec::new(),
+                        row_count: 0,
+                        columns: Vec::new(),
+                    },
+                ),
             }
         }
 
@@ -1550,13 +1548,18 @@ impl_oracle_client_pymethods!(
                     params: bind_args,
                     batch_size: batch_size.max(1),
                     lowercase_column_names: lowercase,
+                    force_shm,
                 },
                 move |py, reply| match reply {
-                    WorkerReply::ArrowIpc {
-                        ipc_bytes,
-                        row_count,
-                    } => build_py_arrow_cursor(py, ipc_bytes, row_count, force_shm),
-                    _ => build_py_arrow_cursor(py, Vec::new(), 0, force_shm),
+                    WorkerReply::ArrowDelivery(delivery) => build_py_arrow_cursor(py, delivery),
+                    _ => build_py_arrow_cursor(
+                        py,
+                        ArrowIpcDelivery::Inline {
+                            ipc_bytes: Vec::new(),
+                            row_count: 0,
+                            columns: Vec::new(),
+                        },
+                    ),
                 },
             )
         }

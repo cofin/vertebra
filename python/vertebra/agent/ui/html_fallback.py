@@ -26,6 +26,7 @@ from vertebra.agent.ui.builder import (
     Text,
     UIComponent,
 )
+from vertebra.utils.json_pointer import resolve_json_pointer as resolve_rfc6901_pointer
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
@@ -39,7 +40,6 @@ __all__ = (
 _FORBIDDEN_PATH_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
 _SAFE_URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
 _SAFE_CSS_GAP_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:px|rem|em|%)$")
-_ARRAY_INDEX_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _MISSING = object()
 _ALIGN_ITEMS_MAP: dict[str, str] = {
     "start": "flex-start",
@@ -180,29 +180,18 @@ def render_sep1865_html(
 
 
 def _resolve_pointer_raw(pointer: str, data_model: Any) -> Any:
-    if pointer == "":
-        return data_model
-    if not pointer.startswith("/"):
+    if pointer and not pointer.startswith("/"):
         return _MISSING
-    current: Any = data_model
-    for raw_segment in pointer[1:].split("/"):
-        segment = raw_segment.replace("~1", "/").replace("~0", "~")
-        if segment in _FORBIDDEN_PATH_KEYS:
-            return _MISSING
-        if isinstance(current, Mapping):
-            if segment not in current:
-                return _MISSING
-            current = current[segment]
-        elif isinstance(current, Sequence) and not isinstance(current, (str, bytes, bytearray)):
-            if not _ARRAY_INDEX_RE.fullmatch(segment):
-                return _MISSING
-            idx = int(segment)
-            if idx >= len(current):
-                return _MISSING
-            current = current[idx]
-        else:
-            return _MISSING
-    return current
+    try:
+        return resolve_rfc6901_pointer(
+            data_model,
+            pointer,
+            unquote_fragment=False,
+            strict_array_index=True,
+            forbidden_tokens=_FORBIDDEN_PATH_KEYS,
+        )
+    except (LookupError, ValueError):
+        return _MISSING
 
 
 def _collect_ids(node: UIComponent, seen: set[str]) -> None:

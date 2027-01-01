@@ -36,20 +36,34 @@ from vertebra.agent.mcp.models import (
     coerce_mcp_icons,
 )
 
-__all__ = [
+__all__ = (
+    "MCP_DECORATOR_ATTRS",
     "UI_VISIBILITY_VALUES",
     "PromptController",
     "SkillController",
     "coerce_prompt_messages",
     "infer_prompt_arguments",
+    "is_mcp_decorated",
     "mcp_prompt",
     "mcp_resource",
     "mcp_tool",
     "prompt",
     "resource",
-]
+)
 
 UI_VISIBILITY_VALUES: frozenset[str] = frozenset({"model", "app"})
+MCP_DECORATOR_ATTRS: tuple[str, ...] = (
+    "_mcp_tool_meta",
+    "_mcp_resource",
+    "_mcp_resource_template",
+    "_mcp_prompt",
+)
+_MCP_TOOL_ATTR, _MCP_RESOURCE_ATTR, _MCP_RESOURCE_TEMPLATE_ATTR, _MCP_PROMPT_ATTR = MCP_DECORATOR_ATTRS
+
+
+def is_mcp_decorated(obj: Any) -> bool:
+    """Return True when ``obj`` carries any explicit Vertebra MCP decorator attribute."""
+    return any(hasattr(obj, attr) for attr in MCP_DECORATOR_ATTRS)
 
 
 def mcp_tool(
@@ -344,9 +358,9 @@ class PromptController:
         entries: list[PromptEntry] = []
         for attr_name in dir(self):
             val = getattr(self, attr_name)
-            if callable(val) and hasattr(val, "_mcp_prompt"):
+            if callable(val) and hasattr(val, _MCP_PROMPT_ATTR):
                 target_val: Any = val
-                meta = target_val._mcp_prompt
+                meta = getattr(target_val, _MCP_PROMPT_ATTR)
                 base_name = meta["name"]
                 full_name = f"{self.prefix}_{base_name}" if self.prefix else base_name
                 desc = meta["description"]
@@ -423,7 +437,7 @@ class SkillController(PromptController):
                             confirmation_predicate=bound_tool.confirmation_predicate,
                         )
                     tools.append(bound_tool)
-            elif callable(val) and (hasattr(val, "_tool_meta") or hasattr(val, "_mcp_tool_meta")):
+            elif callable(val) and (hasattr(val, "_tool_meta") or hasattr(val, _MCP_TOOL_ATTR)):
                 bound_tool = getattr(self, attr_name)
                 if isinstance(bound_tool, Tool):
                     if self.guards:
@@ -437,7 +451,7 @@ class SkillController(PromptController):
                         )
                     tools.append(bound_tool)
                 elif callable(bound_tool):
-                    meta = getattr(val, "_mcp_tool_meta", {})
+                    meta = getattr(val, _MCP_TOOL_ATTR, {})
                     tools.append(
                         Tool(
                             bound_tool,
@@ -460,9 +474,9 @@ class SkillController(PromptController):
         entries: list[ResourceTemplateEntry] = []
         for attr_name in dir(self):
             val = getattr(self, attr_name)
-            if callable(val) and hasattr(val, "_mcp_resource_template"):
+            if callable(val) and hasattr(val, _MCP_RESOURCE_TEMPLATE_ATTR):
                 target_val: Any = val
-                meta = target_val._mcp_resource_template
+                meta = getattr(target_val, _MCP_RESOURCE_TEMPLATE_ATTR)
                 entries.append(
                     ResourceTemplateEntry(
                         uriTemplate=meta["uriTemplate"],
@@ -483,9 +497,9 @@ class SkillController(PromptController):
         entries: list[ResourceEntry] = []
         for attr_name in dir(self):
             val = getattr(self, attr_name)
-            if callable(val) and hasattr(val, "_mcp_resource"):
+            if callable(val) and hasattr(val, _MCP_RESOURCE_ATTR):
                 target_val: Any = val
-                meta = target_val._mcp_resource
+                meta = getattr(target_val, _MCP_RESOURCE_ATTR)
                 entries.append(
                     ResourceEntry(
                         uri=meta["uri"],

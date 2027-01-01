@@ -2005,3 +2005,19 @@ async def test_wsgi_cancelled_waiter_allows_retry_before_producer_starts() -> No
 
     await asyncio.to_thread(capture.run, app, {})
     assert await asyncio.wait_for(retry, 2) == ("unary", b"ok")
+
+
+async def test_asgi_protocol_reentrant_header_iterator_does_not_deadlock() -> None:
+    """Verify reading protocol state inside a header generator does not deadlock send()."""
+    proto = AsgiProtocol(b"", request_id=7)
+    observed: list[bool] = []
+
+    def headers() -> Any:
+        observed.append(proto.started)
+        yield (b"content-type", b"text/plain")
+
+    await proto.send({"type": "http.response.start", "status": 200, "headers": headers()})
+    await proto.send({"type": "http.response.body", "body": b"ok", "more_body": False})
+    assert observed == [False]
+    assert proto.started is True
+    assert proto.complete is True
