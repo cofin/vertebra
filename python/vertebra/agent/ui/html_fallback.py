@@ -26,7 +26,7 @@ from vertebra.agent.ui.builder import (
     Text,
     UIComponent,
 )
-from vertebra.utils.json_pointer import resolve_json_pointer as _resolve_json_pointer
+from vertebra.utils.json_pointer import resolve_json_pointer as resolve_rfc6901_pointer
 from vertebra.utils.serializers import encode_json
 
 __all__ = (
@@ -183,7 +183,7 @@ def _resolve_pointer_raw(pointer: str, data_model: Any) -> Any:
     if pointer and not pointer.startswith("/"):
         return _MISSING
     try:
-        return _resolve_json_pointer(
+        return resolve_rfc6901_pointer(
             data_model,
             pointer,
             unquote_fragment=False,

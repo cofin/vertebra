@@ -42,13 +42,13 @@ from vertebra.server.dispatch.batch import (
     WEBSOCKET_HANDLER_ID,
     WEBTRANSPORT_HANDLER_ID,
     ZPAGES_HANDLER_ID,
-    _resolve_effective_ctx,
     discovery_response,
     dispatch_batch,
     dispatch_sync_native_batch,
     make_async_item_coro,
     make_native_async_item,
     partition_batch,
+    resolve_effective_ctx,
     run_worker_middleware_request,
 )
 from vertebra.server.dispatch.exceptions import (
@@ -805,7 +805,7 @@ class Worker:
                 else:
                     append_raw((req_id, 404, b"not found"))
                 continue
-            effective_ctx = _resolve_effective_ctx(base_ctx, spec, contexts_premerged=contexts_premerged)
+            effective_ctx = resolve_effective_ctx(base_ctx, spec, contexts_premerged=contexts_premerged)
             if not all_sync_native and spec.is_async:
                 try:
                     coro = spec.invoker(req)

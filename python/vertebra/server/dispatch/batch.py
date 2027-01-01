@@ -32,7 +32,7 @@ from vertebra.server.dispatch.exceptions import (
 )
 from vertebra.server.dispatch.handlers import (
     HandlerSpec,
-    _bind_context_call,
+    bind_context_call,
     clone_request_for_path,
     compile_handler_spec,
     is_middleware_awaitable,
@@ -251,7 +251,7 @@ def _dispatch_sync_item(
         submit_exception(exc, req, ctx, submit_response, scheduler)
 
 
-def _resolve_effective_ctx(
+def resolve_effective_ctx(
     base_ctx: ExceptionDispatchContext,
     spec: HandlerSpec,
     *,
@@ -278,7 +278,7 @@ def _dispatch_sync_items(
     submit_batch = submit_batch_raw
     dispatch_sync = dispatch_sync_native_result
     for request, spec in items:
-        effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+        effective_ctx = resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
         try:
             raw = spec.invoker(request)
             dispatch_sync(
@@ -383,7 +383,7 @@ def dispatch_batch(
         active_exec = executor or get_worker_executor()
         submit_thread = active_exec.submit
         for _idx, request, spec in partitioned.sync_thread:
-            thread_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+            thread_ctx = resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
             submit_thread(_dispatch_sync_item, request, spec, thread_ctx, scheduler)
 
     if partitioned.async_native:
@@ -394,7 +394,7 @@ def dispatch_batch(
         )
         if scheduler is None:
             for _idx, _request, spec in partitioned.async_native:
-                effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+                effective_ctx = resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
                 if not (
                     native_eligible
                     and not effective_ctx.has_custom_pipeline
@@ -410,7 +410,7 @@ def dispatch_batch(
         async_coros: list[Coroutine[Any, Any, None]] | None = None
         for _idx, request, spec in partitioned.async_native:
             req_id = request.request_id
-            effective_ctx = _resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
+            effective_ctx = resolve_effective_ctx(dispatch_ctx, spec, contexts_premerged=contexts_premerged)
             try:
                 coro = spec.invoker(request)
             except Exception as exc:
@@ -676,7 +676,7 @@ def compile_worker_middleware_pipeline(
                 active_exec = executor or get_worker_executor()
                 raw = await asyncio.get_running_loop().run_in_executor(
                     active_exec,
-                    _bind_context_call(spec.invoker, request),
+                    bind_context_call(spec.invoker, request),
                 )
             else:
                 raw = spec.invoker(request)

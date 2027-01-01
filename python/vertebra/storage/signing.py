@@ -17,8 +17,8 @@ from vertebra.storage.config import (
     R2Config,
     S3Config,
     StorageConfig,
-    ensure_native_module,
 )
+from vertebra.storage.config import ensure_native_module as ensure_native_module
 
 if TYPE_CHECKING:
     from vertebra.storage._common import BaseObjectStore

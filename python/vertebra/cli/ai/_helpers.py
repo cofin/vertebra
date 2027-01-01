@@ -24,7 +24,7 @@ from vertebra.agent.mcp.server import MCPServer
 from vertebra.agent.mcp.service import MCPCore
 from vertebra.agent.services import AgentServices
 from vertebra.agent.stdio import is_litestar_mcp_app
-from vertebra.framework._app_introspection import get_state_attr, iter_app_plugins
+from vertebra.framework.app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.security import JWKSConfig
 from vertebra.typing import MissingDependencyError, VertebraError
 from vertebra.utils.concurrency import TaskGroup, run_async, shield_cleanup

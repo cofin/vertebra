@@ -26,11 +26,11 @@ from vertebra.agent.mcp.skills import (
     SkillZipExportEntry,
     SkillZipExportResult,
     SyncSkillSource,
-    _matched_exclude_name,
-    _normalize_exclude_skills,
-    _read_local_file,
-    _resolve_skill_base_path,
+    matched_exclude_name,
+    normalize_exclude_skills,
     parse_skill_frontmatter,
+    read_local_file,
+    resolve_skill_base_path,
 )
 
 __all__ = ("export_skill_zips",)
@@ -67,7 +67,7 @@ def export_skill_zips(
         FileExistsError: If a target archive already exists and ``force`` is false.
         ValueError: If ``output_dir`` is invalid or any selected skill violates export bounds.
     """
-    normalized_excludes = frozenset(_normalize_exclude_skills(exclude_skills))
+    normalized_excludes = frozenset(normalize_exclude_skills(exclude_skills))
     target_dir = Path(output_dir)
     if (target_dir.exists() or target_dir.is_symlink()) and not target_dir.is_dir():
         msg = f"Skill export output path is not a directory: {target_dir}"
@@ -114,7 +114,7 @@ def _collect_export_skills(
 ) -> tuple[list[Skill], set[str], Path | None]:
     excluded_names: set[str] = set()
     if isinstance(source, (Path, str)):
-        base_path = _resolve_skill_base_path(source)
+        base_path = resolve_skill_base_path(source)
         excluded_names.update(_inspect_export_source_dir(base_path, exclude_skills))
         if not base_path.exists():
             return [], excluded_names, None
@@ -138,7 +138,7 @@ def _collect_export_skills(
 
     selected: list[Skill] = []
     for skill in raw_skills:
-        matched = _matched_exclude_name(skill, exclude_skills)
+        matched = matched_exclude_name(skill, exclude_skills)
         if matched is not None:
             excluded_names.add(matched)
             continue
@@ -168,7 +168,7 @@ def _inspect_export_source_dir(base_path: Path, exclude_skills: frozenset[str]) 
                 msg = f"Symlink rejected in skill export path: {skill_md}"
                 raise ValueError(msg)
             try:
-                raw_skill_md = _read_local_file(skill_md, _EXPORT_SOURCE_MAX_SKILL_MD_BYTES, root=root)
+                raw_skill_md = read_local_file(skill_md, _EXPORT_SOURCE_MAX_SKILL_MD_BYTES, root=root)
             except (OSError, SkillAccessError) as exc:
                 msg = f"Failed to read {SKILL_FILE_NAME} in {current}: {exc}"
                 raise ValueError(msg) from exc
@@ -259,13 +259,13 @@ def _read_export_file_bytes(
         if roots is not None:
             for root in roots:
                 if abs_candidate.is_relative_to(root) and abs_candidate != root:
-                    content = _read_local_file(abs_candidate, read_limit, root=root)
+                    content = read_local_file(abs_candidate, read_limit, root=root)
                     break
             else:
                 msg = f"Skill {skill.name!r} file {rel_path!r} escapes configured root."
                 raise ValueError(msg)
         else:
-            content = _read_local_file(abs_candidate, read_limit)
+            content = read_local_file(abs_candidate, read_limit)
     except (OSError, SkillAccessError) as exc:
         msg = f"Failed to read skill {skill.name!r} file {rel_path!r}: {exc}"
         raise ValueError(msg) from exc

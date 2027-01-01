@@ -75,8 +75,44 @@ pub enum BufferCopyError {
     Py(PyErr),
 }
 
-/// Copy a `bytes`, `bytearray`, or C-contiguous Python `u8` buffer into an owned `Vec<u8>` when
-/// its byte length does not exceed `max_len`, validating length before allocating.
+fn copy_typed_contiguous_buffer<T: pyo3::buffer::Element + Copy>(
+    source: &Bound<'_, PyAny>,
+    max_len: Option<usize>,
+) -> Result<Option<Vec<T>>, BufferCopyError> {
+    let Ok(buf) = PyBuffer::<T>::get(source) else {
+        return Ok(None);
+    };
+    if !buf.is_c_contiguous() {
+        return Err(BufferCopyError::NotContiguous);
+    }
+    let len = buf.len_bytes();
+    if let Some(limit) = max_len
+        && len > limit
+    {
+        return Err(BufferCopyError::TooLarge(len));
+    }
+    vertebra_core::py_buffer::copy_pybuffer_to_vec(source.py(), source, &buf)
+        .map(Some)
+        .map_err(BufferCopyError::Py)
+}
+
+fn copy_byte_buffer(
+    source: &Bound<'_, PyAny>,
+    max_len: Option<usize>,
+) -> Result<Option<Vec<u8>>, BufferCopyError> {
+    if let Some(bytes) = copy_typed_contiguous_buffer::<u8>(source, max_len)? {
+        return Ok(Some(bytes));
+    }
+    // Accept signed single-byte buffers (format "b"), such as `pyarrow.py_buffer`.
+    if let Some(signed) = copy_typed_contiguous_buffer::<i8>(source, max_len)? {
+        return Ok(Some(signed.into_iter().map(i8::cast_unsigned).collect()));
+    }
+    Ok(None)
+}
+
+/// Copy a `bytes`, `bytearray`, or C-contiguous Python single-byte (`u8`/`i8`) buffer into an
+/// owned `Vec<u8>` when its byte length does not exceed `max_len`, validating length before
+/// allocating.
 ///
 /// Returns `Ok(None)` when `source` does not expose a compatible buffer.
 pub fn copy_contiguous_buffer_limited(
@@ -106,33 +142,23 @@ pub fn copy_contiguous_buffer_limited(
             Err(len) => Err(BufferCopyError::TooLarge(len)),
         };
     }
-    let Ok(buf) = PyBuffer::<u8>::get(source) else {
-        return Ok(None);
-    };
-    if !buf.is_c_contiguous() {
-        return Err(BufferCopyError::NotContiguous);
-    }
-    let len = buf.len_bytes();
-    if len > max_len {
-        return Err(BufferCopyError::TooLarge(len));
-    }
-    vertebra_core::py_buffer::copy_pybuffer_to_vec(source.py(), source, &buf)
-        .map(Some)
-        .map_err(BufferCopyError::Py)
+    copy_byte_buffer(source, Some(max_len))
 }
 
-/// Copy a C-contiguous Python `u8` buffer (such as `memoryview`) into an owned `Vec<u8>`.
+/// Copy a C-contiguous Python single-byte (`u8`/`i8`) buffer (such as `memoryview` or
+/// `pyarrow.Buffer`) into an owned `Vec<u8>`.
 ///
-/// Returns `Ok(None)` when `source` does not expose a compatible `u8` buffer, and returns
+/// Returns `Ok(None)` when `source` does not expose a compatible single-byte buffer, and returns
 /// `Err(PyValueError)` when the buffer is not C-contiguous.
 pub fn copy_contiguous_buffer(source: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u8>>> {
-    let Ok(buf) = PyBuffer::<u8>::get(source) else {
-        return Ok(None);
-    };
-    if !buf.is_c_contiguous() {
-        return Err(PyValueError::new_err("buffer must be C-contiguous"));
+    match copy_byte_buffer(source, None) {
+        Ok(bytes) => Ok(bytes),
+        Err(BufferCopyError::NotContiguous) => {
+            Err(PyValueError::new_err("buffer must be C-contiguous"))
+        }
+        Err(BufferCopyError::TooLarge(_)) => unreachable!("unbounded copy cannot exceed limit"),
+        Err(BufferCopyError::Py(err)) => Err(err),
     }
-    vertebra_core::py_buffer::copy_pybuffer_to_vec(source.py(), source, &buf).map(Some)
 }
 
 #[cfg(test)]
@@ -143,7 +169,9 @@ mod tests {
     use pyo3::prelude::*;
     use pyo3::types::{PyByteArray, PyBytes, PyString};
 
-    use super::{copy_bytes_like, copy_contiguous_buffer};
+    use super::{
+        BufferCopyError, copy_bytes_like, copy_contiguous_buffer, copy_contiguous_buffer_limited,
+    };
 
     #[test]
     fn copy_bytes_like_handles_bytes_bytearray_and_others() {
@@ -210,6 +238,22 @@ mod tests {
                 .eval(&CString::new("object()").expect("cstr"), None, None)
                 .expect("object");
             assert_eq!(copy_contiguous_buffer(&obj).expect("non-buffer"), None);
+
+            let signed = py
+                .eval(
+                    &CString::new("memoryview(b'\\x01\\x80\\xff').cast('b')").expect("cstr"),
+                    None,
+                    None,
+                )
+                .expect("signed memoryview");
+            assert_eq!(
+                copy_contiguous_buffer(&signed).expect("signed contiguous"),
+                Some(vec![0x01, 0x80, 0xff])
+            );
+            assert!(matches!(
+                copy_contiguous_buffer_limited(&signed, 2),
+                Err(BufferCopyError::TooLarge(3))
+            ));
         });
     }
 }

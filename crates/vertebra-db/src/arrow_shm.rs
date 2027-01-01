@@ -566,6 +566,7 @@ impl ShmArrowStreamWriter {
         Ok(writer)
     }
 
+    #[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
     fn create_from_stream_prefix(
         shm_name: &str,
         initial_capacity: usize,

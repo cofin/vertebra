@@ -18,8 +18,8 @@ from typing import Any, cast
 
 import msgspec
 
-from vertebra.framework._app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.app import Vertebra
+from vertebra.framework.app_introspection import get_state_attr, iter_app_plugins
 from vertebra.server.realtime.sessions import collect_realtime_mounts, ingress_eligible_mounts
 from vertebra.server.routing.compiled import is_loaded_instance
 from vertebra.supervisor import EXIT_STARTUP_FAILURE

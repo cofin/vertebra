@@ -15,8 +15,8 @@ from vertebra.cli.errors import EXIT_CONFIG_ERROR, CLIError
 from vertebra.cli.launch import write_text_atomic
 from vertebra.cli.plugin_registry import app_options
 from vertebra.cli.theme import format_table
-from vertebra.framework._app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.app import Vertebra
+from vertebra.framework.app_introspection import get_state_attr, iter_app_plugins
 from vertebra.framework.plugins import (
     CLIPluginProtocol,
     DIPlugin,

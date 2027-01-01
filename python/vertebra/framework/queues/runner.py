@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import msgspec
 
-from vertebra.framework._app_introspection import get_state_attr
+from vertebra.framework.app_introspection import get_state_attr
 from vertebra.framework.queues.base import (
     QUEUE_SERVICE_STATE_KEY,
     JobCancelledError,

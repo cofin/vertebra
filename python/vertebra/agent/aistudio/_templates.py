@@ -9,7 +9,7 @@ from vertebra import __version__
 from vertebra.utils.serializers import format_json
 
 if TYPE_CHECKING:
-    from vertebra.agent.aistudio.exporter import AIStudioExportConfig, AIStudioRuntime, _InspectedApp
+    from vertebra.agent.aistudio.exporter import AIStudioExportConfig, AIStudioRuntime, InspectedApp
 
 __all__ = ("render_python_bundle", "render_web_bundle")
 
@@ -18,7 +18,7 @@ _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
 
 def render_python_bundle(
     config: "AIStudioExportConfig",
-    inspected: "_InspectedApp",
+    inspected: "InspectedApp",
     mock_payload: Mapping[str, Any],
 ) -> dict[str, str]:
     """Render the file map for a Python 3.12+ AI Studio Build bundle."""
@@ -36,7 +36,7 @@ def render_python_bundle(
 
 def render_web_bundle(
     config: "AIStudioExportConfig",
-    inspected: "_InspectedApp",
+    inspected: "InspectedApp",
     mock_payload: Mapping[str, Any],
 ) -> dict[str, str]:
     """Render the file map for a Node 22 + React + Vite AI Studio Build bundle."""
@@ -78,7 +78,7 @@ def _render_env_example(*, runtime: "AIStudioRuntime") -> str:
     return "GEMINI_API_KEY=\nGEMINI_MODEL=\nVERTEBRA_URL=\nPORT=\n"
 
 
-def _render_python_app_py(config: "AIStudioExportConfig", inspected: "_InspectedApp") -> str:
+def _render_python_app_py(config: "AIStudioExportConfig", inspected: "InspectedApp") -> str:
     app_name_lit = repr(config.app_name)
     desc_lit = repr(config.description)
     mcp_path_lit = repr(inspected.mcp_path)
@@ -329,7 +329,7 @@ export default defineConfig({{
 """
 
 
-def _render_web_server_ts(config: "AIStudioExportConfig", inspected: "_InspectedApp") -> str:
+def _render_web_server_ts(config: "AIStudioExportConfig", inspected: "InspectedApp") -> str:
     """Render the Node 22 server with the ACP WebSocket relay and streaming HTTP proxy."""
     app_name_json = format_json(config.app_name)
     mcp_path_json = format_json(inspected.mcp_path)

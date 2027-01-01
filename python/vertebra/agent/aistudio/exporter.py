@@ -268,7 +268,9 @@ def export_aistudio_app(
     )
 
 
-class _InspectedApp(msgspec.Struct, frozen=True, kw_only=True):
+class InspectedApp(msgspec.Struct, frozen=True, kw_only=True):
+    """Normalized metadata extracted from an exported Vertebra or Litestar application."""
+
     app_name: str = ""
     description: str = ""
     mcp_path: str = "/mcp"
@@ -276,25 +278,25 @@ class _InspectedApp(msgspec.Struct, frozen=True, kw_only=True):
     tools: tuple[ToolSpec, ...] = ()
 
 
-def _introspect_app(app: Any) -> _InspectedApp:
+def _introspect_app(app: Any) -> InspectedApp:
     if app is None:
-        return _InspectedApp()
+        return InspectedApp()
     if isinstance(app, MCPServer):
-        return _InspectedApp(
+        return InspectedApp(
             app_name=app.name,
             description=app.instructions,
             mcp_path=app.config.path,
             tools=tuple(app.registry.list_specs(exposure="mcp")),
         )
     if isinstance(app, MCPCore):
-        return _InspectedApp(
+        return InspectedApp(
             app_name=app.config.server_name,
             description=app.config.instructions,
             mcp_path=app.config.path,
             tools=tuple(app.registry.list_specs(exposure="mcp")),
         )
     if isinstance(app, ToolRegistry):
-        return _InspectedApp(tools=tuple(app.list_specs(exposure="mcp")))
+        return InspectedApp(tools=tuple(app.list_specs(exposure="mcp")))
 
     services = AgentServices.from_app(app)
     if services is not None:
@@ -316,7 +318,7 @@ def _introspect_app(app: Any) -> _InspectedApp:
                 resolved_desc = resolved_desc or card.description
         if services.acp is not None:
             acp_path = services.acp.config.path
-        return _InspectedApp(
+        return InspectedApp(
             app_name=resolved_name,
             description=resolved_desc,
             mcp_path=mcp_path,
@@ -325,9 +327,9 @@ def _introspect_app(app: Any) -> _InspectedApp:
         )
 
     if is_litestar_mcp_app(app):
-        return _InspectedApp(tools=_collect_litestar_specs(app))
+        return InspectedApp(tools=_collect_litestar_specs(app))
 
-    return _InspectedApp()
+    return InspectedApp()
 
 
 def _collect_litestar_specs(app: Any) -> tuple[ToolSpec, ...]:

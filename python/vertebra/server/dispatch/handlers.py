@@ -1198,7 +1198,7 @@ def _wrap_inertia_handler_spec(spec: HandlerSpec, inertia_plugin: Any, handler: 
             elif base_in_thread:
                 raw = await asyncio.get_running_loop().run_in_executor(
                     get_worker_executor(),
-                    _bind_context_call(base_invoker, request),
+                    bind_context_call(base_invoker, request),
                 )
             else:
                 raw = base_invoker(request)
@@ -1409,7 +1409,7 @@ def _wrap_route_middleware_spec(
             elif base_in_thread:
                 raw = await asyncio.get_running_loop().run_in_executor(
                     get_worker_executor(),
-                    _bind_context_call(base_invoker, request),
+                    bind_context_call(base_invoker, request),
                 )
             else:
                 raw = base_invoker(request)
@@ -1766,7 +1766,7 @@ def _wrap_response_cache_spec(spec: HandlerSpec, route_cache: CompiledRouteCache
         elif base_in_thread:
             raw = await asyncio.get_running_loop().run_in_executor(
                 get_worker_executor(),
-                _bind_context_call(base_invoker, request),
+                bind_context_call(base_invoker, request),
             )
         else:
             raw = base_invoker(request)
@@ -1852,7 +1852,7 @@ def _execute_guarded_miss_sync(
     return handler(*assemble_sync_args(compiled_plans, request, validated, app_ctx))
 
 
-def _bind_context_call[T](fn: Callable[..., T], *args: Any) -> Callable[[], T]:
+def bind_context_call[T](fn: Callable[..., T], *args: Any) -> Callable[[], T]:
     """Capture the current contextvars snapshot and return a zero-arg callable for ``run_in_executor``."""
     ctx = contextvars.copy_context()
 
@@ -1873,7 +1873,7 @@ async def _call_handler_for_cached_async(
     if offload_to_thread:
         raw = await asyncio.get_running_loop().run_in_executor(
             get_worker_executor(),
-            _bind_context_call(plan.handler, *call_args),
+            bind_context_call(plan.handler, *call_args),
         )
     else:
         raw = plan.handler(*call_args)
@@ -2087,7 +2087,7 @@ def _build_guarded_cached_threaded_spec(
         executor = get_worker_executor()
         validated, cached_path = await loop.run_in_executor(
             executor,
-            _bind_context_call(_run_threaded_guards, request),
+            bind_context_call(_run_threaded_guards, request),
         )
         key = key_builder(request)
         cached_resp = await _read_or_evict_cached_async(store, key, request.request_id)
@@ -2095,7 +2095,7 @@ def _build_guarded_cached_threaded_spec(
             return cached_resp
         result, payload, ttl = await loop.run_in_executor(
             executor,
-            _bind_context_call(_run_threaded_miss, request, validated, cached_path),
+            bind_context_call(_run_threaded_miss, request, validated, cached_path),
         )
         if inertia_is_async and inertia_cls is not None and isinstance(result, inertia_cls):
             raw = await inertia_async_mw.process(request, result)

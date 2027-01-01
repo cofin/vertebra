@@ -421,10 +421,10 @@ class FilesystemSkillSource:
         max_bytes_per_skill: int = 2_097_152,
         exclude_skills: Sequence[str] = (),
     ) -> None:
-        self.base_paths = [_resolve_skill_base_path(p) for p in base_paths]
+        self.base_paths = [resolve_skill_base_path(p) for p in base_paths]
         self.max_files_per_skill = require_positive_int(max_files_per_skill, "max_files_per_skill")
         self.max_bytes_per_skill = require_positive_int(max_bytes_per_skill, "max_bytes_per_skill")
-        self.exclude_skills: frozenset[str] = frozenset(_normalize_exclude_skills(exclude_skills))
+        self.exclude_skills: frozenset[str] = frozenset(normalize_exclude_skills(exclude_skills))
 
     def load_skills(self) -> list[Skill]:
         """Scan directories and load skills with verified digests."""
@@ -477,7 +477,7 @@ class FilesystemSkillSource:
                 continue
             root = source.resolve()
             if abs_candidate.is_relative_to(root) and abs_candidate != root:
-                return _read_local_file(abs_candidate, size_bytes, root=root)
+                return read_local_file(abs_candidate, size_bytes, root=root)
         raise SkillAccessError("Skill file path escapes configured root")
 
     def _load_directory(self, skill_dir: Path, root: Path) -> tuple[Skill | None, bool]:
@@ -489,7 +489,7 @@ class FilesystemSkillSource:
         if skill_md.is_symlink():
             return None, False
         try:
-            raw = _read_local_file(skill_md, self.max_bytes_per_skill, root=root)
+            raw = read_local_file(skill_md, self.max_bytes_per_skill, root=root)
             if len(raw) > self.max_bytes_per_skill:
                 return None, False
             frontmatter, body = parse_skill_frontmatter(raw.decode("utf-8"))
@@ -523,7 +523,7 @@ class FilesystemSkillSource:
                     complete = False
                     break
                 try:
-                    content = _read_local_file(path, self.max_bytes_per_skill - total_bytes, root=root)
+                    content = read_local_file(path, self.max_bytes_per_skill - total_bytes, root=root)
                 except (OSError, SkillAccessError):
                     complete = False
                     continue
@@ -580,12 +580,12 @@ class MCPSkillsConfig(msgspec.Struct, frozen=True, kw_only=True):
         """Validate positive integer file and byte budgets and normalize excluded skill names."""
         require_positive_int(self.max_files_per_skill, "MCPSkillsConfig.max_files_per_skill")
         require_positive_int(self.max_bytes_per_skill, "MCPSkillsConfig.max_bytes_per_skill")
-        normalized = _normalize_exclude_skills(self.exclude_skills, field_name="MCPSkillsConfig.exclude_skills")
+        normalized = normalize_exclude_skills(self.exclude_skills, field_name="MCPSkillsConfig.exclude_skills")
         msgspec.structs.force_setattr(self, "exclude_skills", normalized)
 
     def resolved_paths(self) -> tuple[Path, ...]:
         """Return configured skill search paths resolved against ``VERTEBRA_APP_ROOT`` when active."""
-        return tuple(_resolve_skill_base_path(p) for p in self.paths)
+        return tuple(resolve_skill_base_path(p) for p in self.paths)
 
 
 class SkillZipExportEntry(msgspec.Struct, frozen=True, kw_only=True):
@@ -972,7 +972,7 @@ class SkillCatalog:
             if fs_source is not None:
                 content = await run_sync(fs_source._read_rooted_file, descriptor.real_path, descriptor.size_bytes)
             else:
-                content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
+                content = await run_sync(read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -996,7 +996,7 @@ class SkillCatalog:
         elif resolved_source is not None:
             content = await resolved_source.read_file(context, skill, descriptor)
         elif descriptor.real_path is not None:
-            content = await run_sync(_read_local_file, descriptor.real_path, descriptor.size_bytes)
+            content = await run_sync(read_local_file, descriptor.real_path, descriptor.size_bytes)
         else:
             raise FileNotFoundError(f"No storage found for file '{descriptor.path}'")
         return self._verify_and_record(uri, descriptor, content)
@@ -1086,7 +1086,7 @@ class SkillCatalog:
                 source_skills = await async_src.list_skills(context)
                 seen_in_source: set[str] = set()
                 for skill in source_skills:
-                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                    if matched_exclude_name(skill, exclude_skills) is not None:
                         continue
                     if skill.name in seen_in_source:
                         msg = f"AsyncSkillSource {src!r} returned duplicate skill name {skill.name!r}"
@@ -1105,7 +1105,7 @@ class SkillCatalog:
                 static_source: AsyncSkillSource | None = src if isinstance(src, FilesystemSkillSource) else None
                 static_skills = per_source_static.get(id(src), ())
                 for skill in static_skills:
-                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                    if matched_exclude_name(skill, exclude_skills) is not None:
                         continue
                     wire_key = skill.resource_path or skill.name
                     if skill.name in by_name:
@@ -1160,12 +1160,12 @@ class SkillCatalog:
                 if skill.name != skill_name:
                     msg = f"AsyncSkillSource {src!r} returned skill {skill.name!r} for requested name {skill_name!r}"
                     raise ImproperConfigurationError(msg)
-                if _matched_exclude_name(skill, exclude_skills) is not None:
+                if matched_exclude_name(skill, exclude_skills) is not None:
                     continue
                 return skill, async_src
             for skill in per_source_static.get(id(src), ()):
                 if skill.name == skill_name:
-                    if _matched_exclude_name(skill, exclude_skills) is not None:
+                    if matched_exclude_name(skill, exclude_skills) is not None:
                         continue
                     return skill, src if isinstance(src, FilesystemSkillSource) else None
         return None
@@ -1203,7 +1203,7 @@ class SkillCatalog:
             filtered_skills: list[Skill] = []
             seen_identities: set[tuple[str, str]] = set()
             for skill in src_skills:
-                if _matched_exclude_name(skill, exclude_skills) is not None:
+                if matched_exclude_name(skill, exclude_skills) is not None:
                     continue
                 filtered_skills.append(skill)
                 identity = (skill.name, skill.resource_path or skill.name)
@@ -1352,7 +1352,7 @@ def _extract_skill_meta(frontmatter: Mapping[str, Any], explicit: Mapping[str, A
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
-def _resolve_skill_base_path(raw_path: str | Path) -> Path:
+def resolve_skill_base_path(raw_path: str | Path) -> Path:
     """Resolve relative skill directory paths against ``VERTEBRA_APP_ROOT`` when set."""
     candidate = Path(raw_path)
     if candidate.is_absolute():
@@ -1438,7 +1438,7 @@ def _is_json_value(value: Any, budget: list[int], depth: int = 0) -> bool:
     return False
 
 
-def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = None) -> bytes:
+def read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = None) -> bytes:
     """Open a regular file below its lexical path without following symlinks."""
     path = raw_path if isinstance(raw_path, Path) and raw_path.is_absolute() else Path(raw_path).absolute()
     root_path: Path | None = None
@@ -1475,11 +1475,12 @@ def _read_local_file(raw_path: Path | str, limit: int, *, root: Path | None = No
             return stream.read(limit + 1)
 
 
-def _normalize_exclude_skills(
+def normalize_exclude_skills(
     exclude_skills: Sequence[Any],
     *,
     field_name: str = "exclude_skills",
 ) -> tuple[str, ...]:
+    """Validate and trim a sequence of excluded skill names into a tuple."""
     if isinstance(exclude_skills, (str, bytes)):
         msg = f"{field_name} must be a sequence of skill names, not {type(exclude_skills).__name__}"
         raise TypeError(msg)
@@ -1496,7 +1497,8 @@ def _normalize_exclude_skills(
     return tuple(normalized)
 
 
-def _matched_exclude_name(skill: Skill, exclude_skills: frozenset[str]) -> str | None:
+def matched_exclude_name(skill: Skill, exclude_skills: frozenset[str]) -> str | None:
+    """Return the excluded skill name matching ``skill`` or its leaf resource path, if any."""
     if not exclude_skills:
         return None
     trimmed_name = skill.name.strip()
